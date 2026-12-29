@@ -1,23 +1,27 @@
 #!/usr/bin/env python3
-"""Test selection for local runs. The GitHub CI that used it was removed on
-2026-12-05; the groups below still split quick runs from slow ones.
+"""Which tests run when. `tools/run_tests.py` builds and runs a tier; this file picks
+its tests (docs/develop/test-speed.md, owner, 2026-12-28).
 
-One place decides which product test binaries make the fast selection and which
-are slow. Building only the selected targets saves the most time: building, not
-running, is what a run spends its time on.
+  quick    after each edit: the tests of the parts that changed, each under
+           `SLOW_SECONDS`, and the few of `BASIC` that look at the whole product
+  default  once before a merge: every test but the load tests. Of the slow ones
+           (tools/test_seconds.tsv) the modules in `TURNED`, and the steps, sizes
+           and seeds inside the sweeps, take turns (`LAYERFS_TEST_TURN`)
+  load     off by default, before a release: the tests marked
+           `#[ignore = "load: ..."]`, which need heavy load or a fast machine.
+           A test that would notice lost or wrong data is never one of them
 
-  fast     every default (non-ignored) test except the three nightly groups
-  slow     binaries that take 5 s or more to run (macOS host, 2026-10-23)
-  heavy    binaries that take 5 s or more of build CPU (moved by the owner,
-           2026-10-23)
-  mount    daemon targets and the control and doctor mount targets that are Linux-only (`#![cfg(target_os =
-           "linux")]`): they mount FUSE and need /dev/fuse, SYS_ADMIN and a
-           fresh container each (forced_unavailable needs fusectl unmounted)
-  nightly  slow and heavy together (the name of the removed nightly CI run)
+The tests that mount FUSE belong to these tiers too. They need /dev/fuse and
+root, so they run apart, in a container (`run_tests.py <tier> --mount`): the
+daemon targets and the control and doctor targets that are Linux-only
+(`#![cfg(target_os = "linux")]`).
 
 Usage (from the repository root):
-  ci_tests.py filter fast|nightly    nextest filterset expression
-  ci_tests.py targets fast|nightly   `--test NAME` arguments for cargo
+  ci_tests.py filter quick|default|load   nextest filterset expression; load also
+                                     needs `--run-ignored only`, quick reads the
+                                     changed paths on stdin
+  ci_tests.py record JUNIT           write tools/test_seconds.tsv from the JUnit
+                                     report of a nextest run of every test
   ci_tests.py mount-targets          `--test NAME` arguments for cargo
   ci_tests.py featured               one line `<package>\t<feature>\t--test NAME...`
                                      for each group of targets that are empty
@@ -38,10 +42,15 @@ packages (for example `postgresql` in layerfs-persistence and
 layerfs-store-service) is built for both; the filter keeps each lane to its own.
 """
 
+import functools
 import json
+import os
+import re
 import subprocess
 import sys
+import time
 from pathlib import Path
+from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "Cargo.toml"
@@ -58,210 +67,105 @@ API_MOUNT_TARGETS = {"kernel_mount_routes", "kernel_application", "observed_appl
 INSPECT_PACKAGE = "layerfs-inspect"
 INSPECT_MOUNT_TARGETS = {"doctor_747"}
 
-# (package, test target): run seconds on the macOS host, 2026-10-23.
-SLOW = {
-    # The diagnostic GET consumes its 10 s window before version-specific cleanup.
-    ("layerfs-store", "bucket", "write_test"): 10.21,
-    # Native CLI forwarded cancellation, phase 1 verification, 2026-11-09.
-    ("layerfs-cli", "exec_cancel_forwarded"): 6.09,
-    # Independent overwrite closure and interruption fixture (4096 Commits).
-    ("layerfs-persistence", "diagnostic", "overwrite"): 15.33,
-    ("layerfs-nfs", "helper_deadline"): 60.1,
-    # Six Linux FUSE teardown cases, including two bounded Join observations.
-    ("layerfs-daemon", "unmount_stalled"): 21.28,
-    # Linux native binding proof, owner-excluded from CI; run explicitly.
-    ("layerfs-node", "native_admission"): 60.52,
-    # Linux native binding proof (#508), run in the runtime image, 2026-10-30.
-    ("layerfs-node", "native_connection_wait"): 66.11,
-    # Linux SDK mount proof after the ownership move, 2026-10-27.
-    ("layerfs-sandbox", "observed_application"): 6.30,
-    # Linux functional run at the relocated tree, 2026-10-27.
-    ("layerfs-persistence", "sqlite_session", "writer_admission"): 9.74,
-    # Two cases each hold a lane 3 s (finding #20), macOS host, 2026-11-23.
-    ("layerfs-persistence", "sqlite_session", "counters_during_lane"): 6.06,
-    # 40 random ancestor-list histories (#758 phase 2), macOS host, 2026-11-23.
-    ("layerfs-persistence", "postgresql_metadata", "chain_property"): 21.83,
-    # History scaling stage 1 of 5 (#758 phase 3); stages 2-5 are #[ignore]d
-    # and run by name in the order the test file states, macOS host, 2026-11-23.
-    ("layerfs-persistence", "postgresql", "history_scaling"): 6.05,
-    ("layerfs-store-service", "history", "scale_lineage_cap"): 24.3,
-    ("layerfs-store-service", "merge", "scale"): 23.8,
-    ("layerfs-daemon", "install", "complete_installed_roots"): 9.0,
-    ("layerfs-store-service", "compare", "diff_entries"): 8.1,
-    ("layerfs-store-service", "history", "ancestry_oracle"): 7.6,
-    ("layerfs-store-service", "filesystem", "list_entries"): 7.6,
-    ("layerfs-store-service", "compare", "history_diff_oracle"): 6.0,
-    ("layerfs-store-service", "filesystem", "text_scan"): 7.0,
-    # Inspect admission waits out the 6 s hard deadline (layerfs-project#178), 2026-11-16.
-    ("layerfs-inspect", "inspect_admission"): 11.58,
-    # Two requests wait out the 4 s soft budget (layerfs-project#164), 2026-11-16.
-    ("layerfs-inspect", "machine_stats"): 8.30,
-    # Marks of 1.1 million objects and of 20,000 packs through sort files
-    # (layerfs-project#41), 2026-11-18.
-    ("layerfs-persistence", "gc_mark", "kept_objects_sort_files"): 24.54,
-    # History closures of 9,000 Commits and 24,000 Branches against the one
-    # recursive statement (layerfs-project#41), 2026-11-18.
-    ("layerfs-persistence", "gc_mark", "kept_node_closure"): 5.32,
-    # A provider call waits out its own 10 s and 30 s bounds (cp-platform
-    # fix of tool::run's deadline), estimated from those bounds, 2026-11-23.
-    ("layerfs-machine", "setup_tool_deadline"): 31.0,
-    # #768 adversarial Commit tests against the private PostgreSQL test
-    # server (each skips its PostgreSQL half without one), macOS host,
-    # 2026-11-25: a fault at every server message of one Commit's flight.
-    # Re-measured on stage 2b (fused Commit), slowest of three runs; the
-    # raced sweeps run four shares of the flight in parallel.
-    ("layerfs-store-service", "commit_fault", "drop"): 16.0,
-    ("layerfs-store-service", "commit_fault", "kill"): 16.7,
-    ("layerfs-store-service", "commit_fault", "first_drop"): 25.2,
-    ("layerfs-store-service", "commit_fault", "first_kill"): 26.5,
-    ("layerfs-store-service", "commit_fault", "race_drop"): 37.4,
-    ("layerfs-store-service", "commit_fault", "race_kill"): 40.0,
-    # The raced flight's fused replies after its refusal and the fallback's
-    # writer messages, dropped and killed (#768 verification fixes).
-    ("layerfs-store-service", "commit_fault", "race_custody"): 22.2,
-    # #816 captured Save publication, all 34 messages per fault mode.
-    ("layerfs-persistence", "postgresql", "captured_save_fault"): 19.10,
-    # #818 Phase 0 round-trip pins, both backends, macOS with PostgreSQL,
-    # 2026-11-27 (the probe fs_call_round_trips runs only with FS818_ARM).
-    ("layerfs-store-service", "round_trips", "init_10k"): 38.8,
-    ("layerfs-store-service", "history_round_trips", "counts"): 9.7,
-    # #810 read batching pins and fault sweeps, macOS with PostgreSQL.
-    ("layerfs-store-service", "commit", "batched_base_files"): 8.48,
-    ("layerfs-store-service", "commit", "batched_reads"): 21.07,
-    ("layerfs-store-service", "commit_fault", "directories"): 50.84,
-    ("layerfs-store-service", "commit_fault_wide", "drop_0"): 39.81,
-    ("layerfs-store-service", "commit_fault_wide", "drop_1"): 35.75,
-    ("layerfs-store-service", "commit_fault_wide", "drop_2"): 44.07,
-    ("layerfs-store-service", "commit_fault_wide", "drop_3"): 32.32,
-    ("layerfs-store-service", "commit_fault_wide", "kill_0"): 33.89,
-    ("layerfs-store-service", "commit_fault_wide", "kill_1"): 34.34,
-    ("layerfs-store-service", "commit_fault_wide", "kill_2"): 42.82,
-    ("layerfs-store-service", "commit_fault_wide", "kill_3"): 46.57,
-    ("layerfs-store-service", "commit_race", "lane_kill"): 15.4,
-    ("layerfs-store-service", "commit_model", "random_model"): 8.4,
-    ("layerfs-store-service", "commit_model", "stress"): 6.7,
-    # Fused Commits of 8,000 new files and of 400 rewrites over a 20,000-file
-    # seed on both backends (#768 stage 2b review), macOS host, 2026-11-25.
-    ("layerfs-store-service", "commit_fused", "held"): 45.1,
-    # A 4,200-file Commit refused after its hints spilled, both backends
-    # (#768 verification fixes), macOS host, 2026-11-25.
-    ("layerfs-store-service", "commit_fused", "hint_spill"): 16.4,
-    # Fused-versus-forced size-boundary matrix on both backends (#768 stage
-    # 2b), slowest of the a36e9b997c runs, macOS host, 2026-11-25.
-    ("layerfs-store-service", "commit_fused", "sizes"): 38.0,
-    ("layerfs-store-service", "commit_fused", "sizes_bytes"): 23.5,
-    ("layerfs-store-service", "commit_fused", "sizes_moves"): 47.0,
-    ("layerfs-store-service", "commit_fused", "sizes_rounds"): 22.5,
-    ("layerfs-store-service", "commit_fused_sizes_seeded"): 60.6,
-    # Independent verification suite of the fused Commit (#768), serial runs on
-    # the macOS host, 2026-11-25.
-    # Split into nine binaries by the writer reopen's fix round (warm halves,
-    # cold quarters, raced ninths), a direct Commit every fifth run of a part
-    # and the audit deadline scaled by located objects (review round 2),
-    # --test-threads 3, macOS host at a 1-minute load of 3-7 on 14 cores,
-    # 2026-11-26.
-    ("layerfs-store-service", "allocators", "cold_a"): 31.0,
-    ("layerfs-store-service", "allocators", "cold_b"): 30.2,
-    # Joined in one `allocators` binary (#828) the 21 sweeps ran past 120 s
-    # (2026-12-08): the other modules are binaries of their own again, each
-    # pair or triple of sweeps one binary; figures as for the modules above.
-    ("layerfs-store-service", "allocators_cold_cd"): 31.0,
-    ("layerfs-store-service", "allocators_warm"): 38.1,
-    ("layerfs-store-service", "allocators_raced"): 38.5,
-    ("layerfs-store-service", "allocators_raced_b"): 38.3,
-    ("layerfs-store-service", "allocators_raced_c"): 38.4,
-    ("layerfs-store-service", "commit_abort_paused_commit_sweeps"): 69.5,
-    # Binaries of their own again (2026-12-08): joined in `commit_abort`
-    # they ran its sweeps past 120 s.
-    ("layerfs-store-service", "commit_abort_paused_third_a"): 45.6,
-    ("layerfs-store-service", "commit_abort_paused_third_b"): 45.9,
-    ("layerfs-store-service", "ids", "generation_and_kept_ids"): 29.7,
-    ("layerfs-store-service", "commit_model", "differential_faults"): 16.1,
-    ("layerfs-store-service", "commit_abort", "fused_injected_aborts"): 10.8,
-    ("layerfs-store-service", "commit_model", "history_readback"): 10.0,
-    ("layerfs-store-service", "commit_model", "two_daemons_one_branch"): 7.7,
-    ("layerfs-store-service", "commit_model", "edge_commits"): 7.3,
-    ("layerfs-store-service", "commit_abort", "fallback_custody"): 23.9,
-    ("layerfs-store-service", "ids", "ordinal_cycles"): 11.2,
-    ("layerfs-store-service", "ids", "two_services_rounds"): 55.2,
-    # Third independent #768 round at 02059c5435, --test-threads 3, macOS host,
-    # 2026-11-25. failed_save ran in three bounded invocations (its two
-    # 6,000-file PostgreSQL halves alone); the figure is their sum.
-    ("layerfs-store-service", "ids", "interleavings"): 33.5,
-    # release_faults left `commit_abort` for two binaries of its own
-    # (2026-12-08): the reverse sweeps with the held release, and the
-    # in-order sweeps; 46.6 s for the module before the split.
-    ("layerfs-store-service", "commit_abort_release"): 46.6,
-    ("layerfs-store-service", "commit_abort_release_in_order"): 46.6,
-    ("layerfs-store-service", "commit_abort_failed_save"): 192.5,
-    # #768 review fixes, --test-threads 3, macOS host, 2026-11-25: the idle
-    # reader's check waits its 5 s cap once.
-    ("layerfs-store-service", "postgresql", "reader_idle"): 6.6,
-    # The independent #768 tester's binaries, same host and day.
-    ("layerfs-store-service", "postgresql", "stale_reader"): 9.1,
-    ("layerfs-store-service", "postgresql", "interleave"): 7.0,
-    # The independent writer-reopen tester's binaries, --test-threads 3,
-    # macOS host at a 1-minute load of 13-25, 2026-11-26 (the reopen sweep is
-    # four half-flight tests).
-    ("layerfs-store-service", "writer_reopen_sweep"): 86.4,
-    ("layerfs-store-service", "writer_reopen", "resolve_sweep"): 20.2,
-    ("layerfs-store-service", "writer_reopen", "races"): 14.9,
-    # The second writer-reopen round's audit measurement (one warm half-flight
-    # sweep, then the audit), same host, load 5-6, 2026-11-26. Its other
-    # binaries take under 5 s.
-    ("layerfs-store-service", "writer_reopen", "audit_cost"): 38.2,
-    # `store upgrade` on the PostgreSQL fixture, one restore per case, and
-    # the cut at each of its 42 server messages (#804), macOS host, 2026-11-25.
-    ("layerfs-persistence", "upgrade", "postgresql"): 5.0,
-    ("layerfs-persistence", "upgrade", "postgresql_wire"): 12.16,
-    # The fast lane's longest tests under nextest (one process per test, 14 at
-    # once, each binary its own database), Linux Sandbox, 2026-12-08: 30 s or
-    # more each, so the lane's wall time is no longer one sweep's. Faults at
-    # every server message of an acquisition flight, unit and read.
-    ("layerfs-persistence", "postgresql_acquisition", "flights"): 110.1,
-    ("layerfs-persistence", "postgresql_acquisition", "units"): 81.8,
-    ("layerfs-persistence", "postgresql_acquisition", "reads"): 30.2,
-    ("layerfs-persistence", "postgresql_gc", "mark_edges"): 62.7,
-    # Faults at every message of a similar-files and a base-files Commit.
-    ("layerfs-store-service", "commit_fault", "similar_kill"): 76.6,
-    ("layerfs-store-service", "commit_fault", "similar_drop"): 68.3,
-    ("layerfs-store-service", "commit_fault", "base_files_kill"): 70.0,
-    ("layerfs-store-service", "commit_fault", "base_files_drop"): 66.2,
-    ("layerfs-store-service", "history_round_trips", "fault_kill"): 70.1,
-    ("layerfs-store-service", "history_round_trips", "fault_drop"): 67.0,
-    # The host worker's idle, drain and write-queue bounds, waited out.
-    ("layerfs-cli", "host_worker", "idle"): 70.1,
-    ("layerfs-cli", "host_worker", "drain"): 61.0,
-    ("layerfs-cli", "host_worker_writes", "queue"): 35.7,
-    ("layerfs-cli", "host_worker_load", "calls"): 30.4,
-    ("layerfs-cli", "host_worker_load", "writes"): 30.2,
-    # Faults at every message of a mount and of a named bind: short, but they
-    # lose their race beside other tests under nextest (pass alone), 2026-12-08.
-    ("layerfs-store-service", "mount", "fault_drop"): 3.4,
-    ("layerfs-store-service", "mount", "fault_kill"): 3.4,
-    ("layerfs-store-service", "write_round_trips", "bind_named_fault"): 6.0,
+# A test that takes this many seconds or more is left out of the quick tier.
+# Lower it for a shorter one.
+SLOW_SECONDS = 0.5
+# `<package>\t<binary>\t<test>\t<seconds>`, one line per test of `SLOW_SECONDS`
+# or more; `record` writes it.
+SECONDS = ROOT / "tools" / "test_seconds.tsv"
+# A load test carries this in its source, so no run takes it unless asked to.
+LOAD_MARK = '#[ignore = "load:'
+# What every quick run takes, whatever changed: save, read, merge, publish and
+# remove, a Workspace served over NFS, a backup, the command, and a Commit whose
+# connection or answer is lost. Those of `SLOW_SECONDS` or more are here because a
+# fault in them can lose data.
+BASIC = {
+    ("layerfs-content", "filesystem", "construction::a_tiny_tree_is_created_and_read_back_exactly"),
+    ("layerfs-content", "filesystem", "hardlinks::a_child_moved_out_of_a_removed_subtree_survives"),
+    ("layerfs-persistence", "sqlite", "publication::canonical_save_read_reuse_and_persisted_reservations_survive_reopen"),
+    ("layerfs-persistence", "sqlite_compact", "compact::retained_history_and_its_objects_survive_a_rebuild"),
+    ("layerfs-persistence", "postgresql", "stale_lists::a_base_measured_elsewhere_is_refused"),
+    ("layerfs-persistence", "postgresql", "stale_lists::damage::a_ring_of_two"),
+    ("layerfs-store-service", "commit", "live_merge::a_merge_with_no_overlap_publishes_and_installs"),
+    ("layerfs-store-service", "commit", "live_merge::touched_file_is_not_truncated_by_a_merge"),
+    ("layerfs-store-service", "commit", "publish_expected_base::a_stale_base_publish_is_refused_and_main_is_unchanged"),
+    ("layerfs-store-service", "commit", "publish_expected_base::publishing_a_merged_branch_is_a_fast_forward"),
+    ("layerfs-store-service", "commit", "refused_again::a_refused_commit_made_again_keeps_every_change"),
+    ("layerfs-store-service", "commit", "sealed_unlink::an_edited_file_saved_over_after_the_capture_is_committed_as_edited"),
+    ("layerfs-store-service", "commit_abort_release", "release_faults::slot_release_held_while_another_service_reserves"),
+    ("layerfs-store-service", "commit_fault", "drop::a_connection_dropped_at_any_message_of_a_warm_commit"),
+    ("layerfs-store-service", "commit_fused", "held::large_files_beside_small_ones_commit_fused"),
+    ("layerfs-store-service", "history_round_trips", "versions::a_damaged_version_refuses_only_where_the_walk_reaches_it"),
+    ("layerfs-store-service", "merge", "paths::a_merge_names_its_paths_without_listing_the_tree"),
+    ("layerfs-store-service", "merge", "root_oracle::merged_roots_of_every_rule_case"),
+    ("layerfs-daemon", "store", "commit::a_lost_acknowledgement_has_no_second_install"),
+    ("layerfs-daemon", "store", "commit::a_lost_request_does_not_reopen_admission"),
+    ("layerfs-daemon", "store", "commit::later_mutation_survives_capture_publication_and_known_install"),
+    ("layerfs-daemon", "store", "concurrent_commits::stale_workspace_commits_of_different_files_all_publish"),
+    ("layerfs-daemon", "store", "concurrent_commits::stale_workspace_commits_of_one_file_give_one_conflict"),
+    ("layerfs-nfs", "export", "read_only::a_committed_branch_reads_completely_over_nfs"),
+    ("layerfs-api", "backup", "unchanged::an_unchanged_create_skips_only_a_clean_copy"),
+    ("layerfs-api", "project", "family::init_files_branches_move_and_remove"),
+    ("layerfs-cli", "command_line", "agent_reads::a_publication_shows_the_message_of_the_commit_it_published"),
+    ("layerfs-cli", "command_line", "file_tools::cp_from_main_takes_a_whole_file_that_one_read_would_cut"),
+    ("layerfs-cli", "command_line", "file_tools::two_writers_of_one_path_are_refused_by_the_path_guards"),
+    ("layerfs-cli", "command_line", "history_reads::a_fork_of_a_task_branch_lists_only_its_own_commits"),
 }
 
-# (package, test target): build CPU seconds in the cold mold build of CI run
-# 39924955411 (4-CPU runner, test profile without debuginfo).
-HEAVY = {
-    ("layerfs-sandbox", "mount_control"): 20.6,
-    ("layerfs-daemon", "store", "commit"): 19.1,
-    # #828 joined eleven captured_namespace* binaries of layerfs-workspace
-    # (9.3, 9.0, 9.0, 9.0, 8.4, 8.3, 7.2, 6.5, 6.4, 6.0, 5.7) into one: their sum,
-    # an upper bound until the next CI run measures it.
-    ("layerfs-vfs", "captured_namespace"): 84.8,
-    # directory_links_install (6.0) is a module of the namespace binary (#828).
-    ("layerfs-vfs", "namespace"): 6.0,
-    ("layerfs-project", "acquisition", "backed"): 5.5,
-    ("layerfs-project", "init", "complete_root"): 5.1,
-    ("layerfs-content", "filesystem_pages_localized"): 5.0,
+
+# How many turns take every case, as `TURNS` in the tests' own helper
+# (core/crates/layerfs-storage/tests/support/turn.rs, which says why).
+TURNS = 5
+# Modules whose slow tests are one check on many states or random orders: a
+# default run takes a turn of their tests, the next run the next.
+TURNED = {
+    ("layerfs-persistence", "postgresql", "stale_lists"),
+    ("layerfs-persistence", "postgresql", "random_races"),
+    ("layerfs-storage", "save", "random_races"),
+    ("layerfs-store-service", "ids", "interleavings"),
+    ("layerfs-store-service", "postgresql", "interleave"),
 }
+
+
+def turn():
+    """The turn of this run, from 0, or None for every case: what
+    `LAYERFS_TEST_TURN` names (1 to 5, or `all`), else the day's, as in the tests."""
+    named = os.environ.get("LAYERFS_TEST_TURN")
+    if named is None:
+        return int(time.time()) // 86_400 % TURNS
+    if named == "all":
+        return None
+    if named not in {str(turn + 1) for turn in range(TURNS)}:
+        raise SystemExit(f"LAYERFS_TEST_TURN={named}: 1 to {TURNS} or all")
+    return int(named) - 1
+
+
+def due(tests, now):
+    """`tests` without those of a `TURNED` module that are not due in turn `now`."""
+    families = {}
+    for key in sorted(tests):
+        families.setdefault((key[0], key[1], key[2].split("::")[0]), []).append(key)
+    kept = []
+    for family, keys in families.items():
+        every = min(len(keys), TURNS) if family in TURNED else 1
+        kept += [key for at, key in enumerate(keys) if now is None or at % every == now % every]
+    return sorted(kept)
+
+
+def recorded():
+    """`{(package, binary, test): seconds}` of tools/test_seconds.tsv."""
+    seconds = {}
+    for line in SECONDS.read_text().splitlines():
+        if line and not line.startswith("#"):
+            package, binary, test, took = line.split("\t")
+            seconds[(package, binary, test)] = float(took)
+    return seconds
+
 
 # (package, test target): the cargo feature of that package the target needs. Without
 # it the target builds empty (`#![cfg(feature = ...)]`), or, for an area binary, the
 # tests that need it are ignored (`#[cfg_attr(not(feature = ...), ignore = ...)]`)
-# and both lanes run the rest; the nightly run builds and runs each group alone, with
+# and the tiers run the rest; build and run each group alone, with
 # only that package's feature on, so no other binary is ever built with it.
 # `worker-fault` is the worker's fault switches (layerfs-project#177): run seconds
 # on the macOS host, 2026-11-16, of the three binaries (4.87, 3.26 and 19.16) #828
@@ -288,18 +192,8 @@ FEATURED = {
     ("layerfs-persistence", "store_fault"): ("store-fault", 0.18),
     ("layerfs-store", "export_race"): ("store-fault", 0.06),
     ("layerfs-store", "store_fault"): ("store-fault", 0.30),
+    ("layerfs-storage", "trial_fault"): ("trial-fault", 14.82),
 }
-
-# SDK timings are recorded above without adding the owner-excluded API to CI.
-# unmount_stalled's timing is recorded above; it runs in the mount lane.
-NIGHTLY = {
-    target
-    for target in set(SLOW) | set(HEAVY)
-    if target[0] != "layerfs-node"
-    and not (target[0] == CONTROL_PACKAGE and target[1] in API_MOUNT_TARGETS)
-    and target != (MOUNT_PACKAGE, "unmount_stalled")
-}
-
 
 def metadata():
     out = subprocess.run(
@@ -314,7 +208,7 @@ def metadata():
 def test_targets(meta):
     """Yield (package, target, source path) for every integration test target."""
     for package in meta["packages"]:
-        # The owner leaves the JavaScript API out of both CI lanes.
+        # The owner leaves the JavaScript API out of every tier.
         if package["name"] == "layerfs-node":
             continue
         for target in package["targets"]:
@@ -354,24 +248,155 @@ def mount_targets(meta):
     return sorted(found)
 
 
-def fast_targets(meta):
-    whole = {key for key in NIGHTLY | set(mount_targets(meta)) if len(key) == 2}
-    return sorted({(package, name) for package, name, _ in test_targets(meta)} - whole)
+def slow_tests(meta):
+    """The tests of `SLOW_SECONDS` or more, without the mount tests, which run apart,
+    and the JavaScript API, which is in no tier (owner)."""
+    mount = set(mount_targets(meta))
+    return sorted(
+        key
+        for key, took in recorded().items()
+        if took >= SLOW_SECONDS and key[0] != "layerfs-node" and not among(key, mount)
+    )
+
+
+def among(key, keys):
+    """Whether test `key` belongs to one of the binaries or modules `keys`."""
+    return key[:2] in keys or (key[0], key[1], key[2].split("::")[0]) in keys
+
+
+MODULE = re.compile(r"((?:#\[[^\]]*\]\s*|//[^\n]*\n\s*)*)(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;")
+# A path in the text of a test: `"../sql/schema.sql"`, `"/tests/data/x.json"`, `"list.txt"`.
+NAMED = re.compile(r'"/?((?:[\w.@+-]+/)+[\w.@+-]+|[\w-]+\.\w+)"')
+
+
+@functools.lru_cache(maxsize=None)
+def text_of(file):
+    return file.read_text() if file.is_file() else None
+
+
+@functools.lru_cache(maxsize=None)
+def sources(root):
+    """`{file: module path}` of the Rust files the program at `root` is made of."""
+    found, todo = {}, [(root, "", root.parent)]
+    while todo:
+        file, path, folder = todo.pop()
+        text = text_of(file)
+        if file in found or text is None:
+            continue
+        found[file] = path
+        for attributes, name in MODULE.findall(text):
+            elsewhere = re.search(r'#\[path\s*=\s*"([^"]+)"', attributes)
+            if elsewhere:
+                child = Path(os.path.normpath(file.parent / elsewhere[1]))
+                todo.append((child, f"{path}{name}::", child.parent))
+            else:
+                todo.append((folder / f"{name}.rs", f"{path}{name}::", folder / name))
+                todo.append((folder / name / "mod.rs", f"{path}{name}::", folder / name))
+        for part in re.findall(r'\binclude!\("([^"]+)"\)', text):
+            todo.append((Path(os.path.normpath(file.parent / part)), path, folder))
+    return found
+
+
+@functools.lru_cache(maxsize=None)
+def named(file, crate):
+    """The files and folders of the repository that the text of `file` names: what a
+    test includes or reads."""
+    found = set()
+    for text in set(NAMED.findall(text_of(file))):
+        # a bare name (`README.md`) is a file beside the test or in its crate
+        for base in (file.parent, crate, ROOT) if "/" in text else (file.parent, crate):
+            path = Path(os.path.normpath(base / text))
+            if path != ROOT and path.is_relative_to(ROOT) and path.exists() and path not in crate.parents and path != crate:
+                found.add(path)
+    return found
+
+
+def reach(meta):
+    """`{(package, binary): files and folders}` that each test program is made of or names."""
+    crates = {package["name"]: Path(package["manifest_path"]).parent for package in meta["packages"]}
+    found = {}
+    for package, name, source in test_targets(meta):
+        files = sources(source)
+        found[(package, name)] = set(files).union(*(named(file, crates[package]) for file in files))
+    return found
+
+
+def load_tests(meta):
+    """The tests that carry `LOAD_MARK`."""
+    found = set()
+    for package, name, source in test_targets(meta):
+        for file, path in sources(source).items():
+            text = text_of(file)
+            for at in re.finditer(re.escape(LOAD_MARK), text):
+                found.add((package, name, path + re.search(r"\bfn (\w+)", text[at.end() :])[1]))
+    return sorted(found)
+
+
+# Nothing here is built. A test that reads one of these files still runs.
+DOCUMENTS = {".git", ".github", ".claude", ".agents", "docs", "perf", "plugins", "skills", "LICENSE"}
+
+
+class Change:
+    """What the quick tier takes for a set of changed paths, and why."""
+
+    def __init__(self, paths, meta):
+        self.packages, self.programs = {}, {}  # each with the paths that bring it in
+        self.everything, self.tools, self.nothing, self.bindings = [], [], [], []
+        crates = {Path(p["manifest_path"]).parent.relative_to(ROOT).as_posix(): p["name"] for p in meta["packages"]}
+        reached = reach(meta)
+        for path in sorted(set(paths)):
+            self.place(path, crates, reached)
+
+    def place(self, path, crates, reached):
+        file = ROOT / path
+        users = [key for key, files in reached.items() if file in files or any(up in files for up in file.parents)]
+        for key in users:
+            self.programs.setdefault(key, []).append(path)
+        parts = path.split("/")
+        package = crates.get("/".join(parts[:3]))
+        words = file.suffix == ".md"
+        if package == "layerfs-node" or parts[0] == "api" and parts[1] in {"cli", "mcp", "node", "scripts"}:
+            self.bindings.append(path)
+        elif package and not words:
+            # a test file brings in the programs that load it; one that is gone, or that
+            # no program names, and every other file of the part bring in the part
+            if parts[3] != "tests" or not users:
+                self.packages.setdefault(package, []).append(path)
+        elif parts[0] == "tools" or path in {"install.sh", "ruff.toml"}:
+            self.tools.append(path)
+        elif words or parts[:2] == ["core", "docs"] or parts[0] in DOCUMENTS:
+            if not users:
+                self.nothing.append(path)
+        elif not users or path in {"Cargo.toml", "Cargo.lock"}:
+            self.everything.append(path)
+
+    def takes(self, key):
+        return bool(self.everything) or key[0] in self.packages or key[:2] in self.programs
+
+
+def picked(tier, meta, change=None):
+    """`(binaries to build or None for all, whether a test is in the tier)`. Mount
+    tests are in it as well: whoever runs the tier runs them apart."""
+    load, slow = set(load_tests(meta)), set(slow_tests(meta))
+    if tier == "load":
+        return sorted({key[:2] for key in load}), lambda key: key in load
+    if tier == "default":
+        later = slow - set(due(slow, turn()))
+        return None, lambda key: key not in load and key not in later
+    if tier != "quick":
+        raise SystemExit(f"unknown tier {tier!r}: quick, default or load")
+    names = {key[:2] for key in BASIC}
+    names |= {(package, name) for package, name, _ in test_targets(meta) if change.takes((package, name, ""))}
+    return sorted(names), lambda key: key in BASIC or change.takes(key) and key not in load and key not in slow
 
 
 def missing_listed(meta):
-    """Listed keys whose binary, or whose module in it, no longer exists."""
-    sources = {(package, name): source for package, name, source in test_targets(meta)}
-    gone = []
-    for key in NIGHTLY | set(FEATURED):
-        source = sources.get(key[:2])
-        if source is None:
-            gone.append(key)
-        elif len(key) == 3:
-            path = source.parent / key[2].replace("::", "/")
-            if not (path.with_suffix(".rs").exists() or (path / "mod.rs").exists()):
-                gone.append(key)
-    return sorted(gone)
+    """Listed binaries that no longer exist. A test that was renamed or removed
+    is no error: its line selects nothing until the next `record`."""
+    known = {(package, name) for package, name, _ in test_targets(meta)}
+    known |= {(package["name"], "-") for package in meta["packages"]}
+    listed = set(recorded()) | BASIC | set(FEATURED)
+    return sorted({key[:2] for key in listed} - known)
 
 
 def featured_groups():
@@ -393,20 +418,49 @@ def ids(keys):
     return " | ".join(ident(key) for key in sorted(keys))
 
 
-def lane_targets(lane, meta):
-    if lane == "fast":
-        return fast_targets(meta)
-    if lane == "nightly":
-        return sorted({key[:2] for key in NIGHTLY})
-    raise SystemExit(f"unknown lane {lane!r}: use fast or nightly")
+def tests_filter(keys):
+    """The filterset of single tests, one term for each binary. The binary `-`
+    is the package's own unit tests."""
+    binaries = {}
+    for package, binary, test in keys:
+        binaries.setdefault((package, binary), []).append(test)
+    terms = []
+    for (package, binary), tests in sorted(binaries.items()):
+        name = package if binary == "-" else f"{package}::{binary}"
+        terms.append(f"(binary_id({name}) & ({' | '.join(f'test(={test})' for test in sorted(tests))}))")
+    return " | ".join(terms)
 
 
-def filter_for(lane, meta):
-    if lane == "nightly":
-        return ids(NIGHTLY)
-    if lane == "fast":
-        return f"not ({ids(NIGHTLY | set(mount_targets(meta)))})"
-    raise SystemExit(f"unknown lane {lane!r}: use fast or nightly")
+def filter_for(tier, meta, paths=()):
+    mount = ids(mount_targets(meta))
+    slow = slow_tests(meta)
+    if tier == "load":
+        return f"({tests_filter(load_tests(meta))}) & not ({mount})"
+    if tier == "default":
+        later = sorted(set(slow) - set(due(slow, turn())))
+        return f"not ({mount}{' | ' + tests_filter(later) if later else ''})"
+    if tier != "quick":
+        raise SystemExit(f"unknown tier {tier!r}: quick, default or load")
+    change = Change(paths, meta)
+    parts = [f"package(={name})" for name in sorted(change.packages)] + [ident(key) for key in sorted(change.programs)]
+    parts = ["all()"] if change.everything else parts or ["none()"]
+    return f"(({' | '.join(parts)}) & not ({mount} | {tests_filter(slow)})) | {tests_filter(BASIC)}"
+
+
+def record(junit):
+    """The lines of tools/test_seconds.tsv for a nextest JUnit report. The
+    JavaScript API is in no tier (owner), and a program's own unit tests
+    (`<package>::bin/<name>`) stay out of it."""
+    lines = []
+    for suite in ElementTree.parse(junit).getroot().iter("testsuite"):
+        package, _, binary = suite.get("name").partition("::")
+        if package == "layerfs-node" or "/" in binary:
+            continue
+        for case in suite.iter("testcase"):
+            took = float(case.get("time"))
+            if took >= SLOW_SECONDS:
+                lines.append(f"{package}\t{binary or '-'}\t{case.get('name')}\t{took:.1f}")
+    return sorted(lines)
 
 
 def test_flags(keys):
@@ -467,12 +521,12 @@ def main(argv):
         raise SystemExit(__doc__)
     meta = metadata()
     gone = missing_listed(meta)
-    if gone:
-        raise SystemExit(f"SLOW or HEAVY names targets that no longer exist: {gone}")
+    if gone and argv[0] != "record":  # which writes the list anew
+        raise SystemExit(f"tests are listed of targets that no longer exist: {gone}")
     if argv[0] == "filter" and len(argv) == 2:
-        print(filter_for(argv[1], meta))
-    elif argv[0] == "targets" and len(argv) == 2:
-        print(test_flags(lane_targets(argv[1], meta)))
+        print(filter_for(argv[1], meta, sys.stdin.read().splitlines() if argv[1] == "quick" else ()))
+    elif argv[0] == "record" and len(argv) == 2:
+        SECONDS.write_text("\n".join(record(argv[1])) + "\n")
     elif argv[0] == "mount-targets":
         print(test_flags(mount_targets(meta)))
     elif argv[0] == "featured":

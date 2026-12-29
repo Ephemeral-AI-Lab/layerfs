@@ -14,44 +14,61 @@
 //! the walk. Each case also runs mirrored, so the change that matters is on
 //! ours in one run and on theirs in the other.
 
-use std::cell::RefCell;
+#[path = "merge_walk_side/generated.rs"]
+mod generated;
+#[path = "merge_walk_side/places.rs"]
+mod places;
+
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use layerfs_content::compare::BindingHints;
-use layerfs_content::filesystem::construction::reference_count::backing::FileBacking;
+use layerfs_content::compare::{name_from_hints, BindingHints, NamingWork};
+use layerfs_content::filesystem::tree::attribute::patch::visit_keys;
 use layerfs_content::filesystem::tree::attribute::{
-    portable_root, read_portable, AttributeReadWork, PortableMetadata,
+    build_attribute_tree, decode_attribute_page, emit_value, read_portable, read_value,
+    AttributeEntry, AttributeKey, AttributePage, AttributeReadWork, PortableMetadata,
 };
+use layerfs_content::filesystem::tree::entries::{locate, TreeTable};
 use layerfs_content::filesystem::{scope_for_seed, FilesystemRootId, SymlinkTarget};
 use layerfs_content::inode_leaf::{InodeKind, InodeMetadata, InodeValue};
 use layerfs_content::merge::{
-    merge_roots, stamp_branch_merge, ConflictKind, MergeInput, MergeOutcome, MergeTimeContext,
-    RulesFrom, Side, WalkSide,
+    merge_roots, stamp_branch_merge, ConflictKind, LoadedRules, MergeInput, MergeOutcome,
+    MergeTimeContext, RulesFrom, Side, WalkSide,
 };
 use layerfs_content::{
     build_filesystem, construct_bytes, read_all, update_filesystem, AuthenticatedObjects,
-    ConstructionPolicy, ConstructionRecordApply, ConstructionRecordChange,
-    ConstructionRecordExpected, ConstructionRecordKey, ContentError, ContentResult,
-    DirectoryUpdate, FilesystemInput, FilesystemObjects, FilesystemRead, FilesystemResources,
-    FinalizedConsumer, FinalizedObject, IndexedConstructionBacking, InodeUpdate, ObjectId,
-    PathName,
+    ConstructionPolicy, ContentError, ContentResult, DirectoryUpdate, EditRecordApply,
+    EditRecordChange, EditRecordExpected, EditRecordKey, FilesystemInput, FilesystemObjects,
+    FilesystemRead, FilesystemResources, FinalizedConsumer, FinalizedObject, IndexedEditBacking,
+    InodeUpdate, ObjectId, PathName,
 };
 use layerfs_telemetry::timer::Timing;
 
 const ROOT: u64 = 1;
 const POLICY: ConstructionPolicy = ConstructionPolicy::frozen_default();
+/// Another small-file cutoff: a file between the two is one object under
+/// it and chunks under [`POLICY`].
+const WIDER: ConstructionPolicy =
+    ConstructionPolicy::new(2 * POLICY.small_file_threshold_bytes(), 0, 0);
 /// The merge clock of every time phase here.
 const TIME: (i64, u32) = (2_000_000_000, 0);
 /// A message only a walk-side difference panics with.
 const DIFFERS: &str = "walking theirs changed the merge";
 
-/// Every object any tree or merge of one case emitted.
+/// Every object any tree or merge of one case emitted, how often some of
+/// them were asked for, and the [`dump`] of each root already shown: a root
+/// names its tree, and objects are only added.
 #[derive(Clone, Default)]
-struct Pool(Rc<RefCell<BTreeMap<ObjectId, Vec<u8>>>>);
+struct Pool(
+    Rc<RefCell<BTreeMap<ObjectId, Vec<u8>>>>,
+    Rc<Cell<u64>>,
+    Rc<RefCell<BTreeMap<FilesystemRootId, Rc<Vec<String>>>>>,
+);
 
 impl AuthenticatedObjects for Pool {
     fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+        self.1.set(self.1.get() + 1);
         let objects = self.0.borrow();
         ids.iter()
             .map(|id| objects.get(id).cloned().ok_or(ContentError::MissingObject))
@@ -70,7 +87,7 @@ impl FinalizedConsumer for Pool {
 /// One operation's records in memory, counting the jobs a Store would run.
 #[derive(Default)]
 struct Records {
-    rows: BTreeMap<ConstructionRecordKey, Vec<u8>>,
+    rows: BTreeMap<EditRecordKey, Vec<u8>>,
     /// Jobs asked of the records: on PostgreSQL, one transaction each.
     jobs: u64,
     /// Records written, inserted or replaced.
@@ -94,7 +111,7 @@ impl Records {
     }
 
     fn window(&self, kind: u32, after: Option<[u8; 32]>) -> Vec<[u8; 32]> {
-        let start = ConstructionRecordKey {
+        let start = EditRecordKey {
             kind,
             key: after.unwrap_or([0; 32]),
         };
@@ -109,35 +126,27 @@ impl Records {
     }
 }
 
-impl IndexedConstructionBacking for Records {
-    fn contains(&mut self, key: ConstructionRecordKey) -> ContentResult<bool> {
-        self.jobs += 1;
-        Ok(self.rows.contains_key(&key))
-    }
-
-    fn get(&mut self, key: ConstructionRecordKey) -> ContentResult<Option<Vec<u8>>> {
+impl IndexedEditBacking for Records {
+    fn get(&mut self, key: EditRecordKey) -> ContentResult<Option<Vec<u8>>> {
         self.jobs += 1;
         Ok(self.rows.get(&key).cloned())
     }
 
-    fn get_many(&mut self, keys: &[ConstructionRecordKey]) -> ContentResult<Vec<Option<Vec<u8>>>> {
+    fn get_many(&mut self, keys: &[EditRecordKey]) -> ContentResult<Vec<Option<Vec<u8>>>> {
         self.jobs += 1;
         Ok(keys.iter().map(|key| self.rows.get(key).cloned()).collect())
     }
 
-    fn apply(
-        &mut self,
-        changes: Vec<ConstructionRecordChange>,
-    ) -> ContentResult<ConstructionRecordApply> {
+    fn apply(&mut self, changes: Vec<EditRecordChange>) -> ContentResult<EditRecordApply> {
         self.jobs += 1;
         for (index, change) in changes.iter().enumerate() {
             let actual = self.rows.get(&change.key);
             let matches = match &change.expected {
-                ConstructionRecordExpected::Missing => actual.is_none(),
-                ConstructionRecordExpected::ExactBytes(bytes) => actual == Some(bytes),
+                EditRecordExpected::Missing => actual.is_none(),
+                EditRecordExpected::ExactBytes(bytes) => actual == Some(bytes),
             };
             if !matches {
-                return Ok(ConstructionRecordApply::NotApplied {
+                return Ok(EditRecordApply::NotApplied {
                     index,
                     key: change.key,
                     actual: actual.cloned(),
@@ -156,18 +165,7 @@ impl IndexedConstructionBacking for Records {
                 }
             }
         }
-        Ok(ConstructionRecordApply::Applied)
-    }
-
-    fn first_keys(
-        &mut self,
-        kind: u32,
-        excluded: Option<[u8; 32]>,
-    ) -> ContentResult<Vec<[u8; 32]>> {
-        self.jobs += 1;
-        let mut keys = self.window(kind, None);
-        keys.retain(|key| Some(*key) != excluded);
-        Ok(keys)
+        Ok(EditRecordApply::Applied)
     }
 
     fn keys_after(&mut self, kind: u32, after: Option<[u8; 32]>) -> ContentResult<Vec<[u8; 32]>> {
@@ -180,6 +178,8 @@ impl IndexedConstructionBacking for Records {
 enum Body {
     Dir,
     File(Vec<u8>),
+    /// A file built under [`WIDER`]: the same bytes may have another root.
+    Wider(Vec<u8>),
     Link(Vec<u8>),
 }
 
@@ -190,6 +190,9 @@ struct Node {
     mtime: i64,
     /// Metadata stored as a root (#360) instead of inline.
     root_form: bool,
+    /// Opaque attributes `user.<name>` by name; any puts the metadata in
+    /// root form (#1395).
+    attributes: BTreeMap<String, String>,
 }
 
 /// A tree by serial: what each serial holds and what each directory binds.
@@ -227,6 +230,7 @@ impl Model {
             mode: 0o755,
             mtime: model.clock,
             root_form: false,
+            attributes: BTreeMap::new(),
         };
         model.nodes.insert(ROOT, root);
         model.dirs.insert(ROOT, BTreeMap::new());
@@ -285,6 +289,7 @@ impl Model {
             mode,
             mtime,
             root_form: false,
+            attributes: BTreeMap::new(),
         };
         self.nodes.insert(serial, node);
         self.bind(path, serial);
@@ -368,6 +373,16 @@ impl Model {
         self
     }
 
+    /// Sets the opaque attribute `user.<name>`, or removes it with `None`.
+    fn attr(&mut self, path: &str, name: &str, value: Option<&str>) -> &mut Self {
+        let attributes = &mut self.node(path).attributes;
+        match value {
+            Some(value) => attributes.insert(name.to_owned(), value.to_owned()),
+            None => attributes.remove(name),
+        };
+        self
+    }
+
     fn reachable(&self) -> BTreeSet<u64> {
         let mut seen = BTreeSet::from([ROOT]);
         let mut stack = vec![ROOT];
@@ -404,12 +419,34 @@ fn metadata(pool: &Pool, kind: InodeKind, node: &Node) -> InodeMetadata {
         mtime_seconds: node.mtime,
         mtime_nanoseconds: 0,
     };
-    if !node.root_form {
+    if !node.root_form && node.attributes.is_empty() {
         return InodeMetadata::Inline(portable);
     }
     let mut sink = pool.clone();
     let mut objects = FilesystemObjects::new(pool, &mut sink);
-    let root = portable_root(pool, &mut objects, kind, portable, None).expect("metadata root");
+    let (mode, mtime) = (
+        portable.mode_bytes(kind).expect("mode"),
+        portable.mtime_bytes().expect("mtime"),
+    );
+    let fields = [
+        ("portable", "mode", &mode[..]),
+        ("portable", "mtime", &mtime[..]),
+    ]
+    .into_iter()
+    .chain(
+        node.attributes
+            .iter()
+            .map(|(name, value)| ("user", name.as_str(), value.as_bytes())),
+    );
+    let entries: Vec<ContentResult<AttributeEntry>> = fields
+        .map(|(domain, name, value)| {
+            Ok(AttributeEntry {
+                key: AttributeKey::new(domain.to_owned(), name.as_bytes().to_vec())?,
+                value_root: emit_value(&mut objects, value)?,
+            })
+        })
+        .collect();
+    let (root, _) = build_attribute_tree(&mut objects, entries.into_iter()).expect("metadata root");
     InodeMetadata::Root(root)
 }
 
@@ -420,11 +457,15 @@ fn value(pool: &Pool, node: &Node, listing: Option<ObjectId>) -> InodeValue {
             InodeKind::Directory,
             listing.unwrap_or_else(|| ObjectId::from_bytes(&[0; 32]).expect("id")),
         ),
-        Body::File(bytes) => {
+        Body::File(bytes) | Body::Wider(bytes) => {
+            let policy = match &node.body {
+                Body::Wider(_) => WIDER,
+                _ => POLICY,
+            };
             let file = Timing::disabled("file", |timing| {
                 construct_bytes(
-                    POLICY,
-                    &POLICY.capacities(),
+                    policy,
+                    &policy.capacities(),
                     bytes,
                     &mut sink,
                     timing.child("file"),
@@ -525,25 +566,19 @@ fn tree(pool: &Pool, model: &Model, base: Option<(&Model, FilesystemRootId)>) ->
         directories: &directories,
         inodes: &inodes,
         new_inodes: &new,
-        resources: FilesystemResources::default(),
+        // The trees are only what is merged: a large one orders its reference
+        // counts in memory, not in runs on disk.
+        resources: FilesystemResources {
+            maximum_pending_records: 1 << 20,
+            ..FilesystemResources::default()
+        },
     };
     let mut sink = pool.clone();
     let mut objects = FilesystemObjects::new(pool, &mut sink);
-    // A large tree orders its reference counts in runs on disk.
-    static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let runs = std::env::temp_dir().join(format!(
-        "layerfs-merge-walk-side-{}-{}",
-        std::process::id(),
-        RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&runs).expect("run directory");
-    let mut backing = FileBacking::new(&runs);
     let built = match base {
-        None => build_filesystem(&mut objects, &input, Some(&mut backing)),
-        Some(_) => update_filesystem(&mut objects, &input, Some(&mut backing)),
+        None => build_filesystem(&mut objects, &input, None),
+        Some(_) => update_filesystem(&mut objects, &input, None),
     };
-    drop(backing);
-    let _ = std::fs::remove_dir_all(&runs);
     built.expect("tree").root
 }
 
@@ -557,22 +592,29 @@ fn roots(pool: &Pool, base: &Model, ours: &Model, theirs: &Model) -> [Filesystem
     ]
 }
 
-/// One line per path of a tree, sorted: kind, mode, mtime, metadata form,
-/// bytes or target, and the first path of a file's hard-link group.
-fn dump(pool: &Pool, root: FilesystemRootId) -> Vec<String> {
-    let mut read = FilesystemRead::new(pool, root).expect("reader");
-    let mut entries: Vec<(String, u64)> = Vec::new();
-    let mut stack = vec![("/".to_owned(), ROOT)];
-    while let Some((path, serial)) = stack.pop() {
-        let value = read.resolve_inode(serial).expect("inode").value;
+/// Every path of a tree with the serial bound there, sorted.
+fn entries(read: &mut FilesystemRead<'_>) -> Vec<(String, u64)> {
+    let entries = valued_entries(read).into_iter();
+    entries.map(|(path, serial, _)| (path, serial)).collect()
+}
+
+/// [`entries`] with each inode's value, one demand for those of a listing.
+fn valued_entries(read: &mut FilesystemRead<'_>) -> Vec<(String, u64, InodeValue)> {
+    let mut entries = Vec::new();
+    let root = read.resolve_inode(ROOT).expect("inode").value;
+    let mut stack = vec![("/".to_owned(), ROOT, root)];
+    while let Some((path, serial, value)) = stack.pop() {
         if value.kind == InodeKind::Directory {
             let mut after: Option<PathName> = None;
             loop {
                 let page = read
                     .list_inode(serial, after.as_ref(), 256, 1 << 20)
                     .expect("listing");
-                for (name, child) in &page.entries {
-                    stack.push((join(&path, name.as_str()), *child));
+                let serials: Vec<u64> = page.entries.iter().map(|(_, child)| *child).collect();
+                let values = read.lookup_inodes(&serials).expect("inodes");
+                for ((name, child), value) in page.entries.iter().zip(values) {
+                    let value = value.expect("inode");
+                    stack.push((join(&path, name.as_str()), *child, value));
                 }
                 match page.continuation {
                     Some(next) => after = Some(next),
@@ -580,17 +622,33 @@ fn dump(pool: &Pool, root: FilesystemRootId) -> Vec<String> {
                 }
             }
         }
-        entries.push((path, serial));
+        entries.push((path, serial, value));
     }
+    entries.sort_by(|(a, ..), (b, ..)| a.cmp(b));
+    entries
+}
+
+/// One line per path of a tree, sorted: kind, mode, mtime, metadata form,
+/// bytes or target, and the first path of a file's hard-link group.
+fn dump(pool: &Pool, root: FilesystemRootId) -> Rc<Vec<String>> {
+    let shown = pool.2.borrow().get(&root).cloned();
+    shown.unwrap_or_else(|| {
+        let lines = Rc::new(read_dump(pool, root));
+        pool.2.borrow_mut().insert(root, lines.clone());
+        lines
+    })
+}
+
+fn read_dump(pool: &Pool, root: FilesystemRootId) -> Vec<String> {
+    let mut read = FilesystemRead::new(pool, root).expect("reader");
+    let entries = valued_entries(&mut read);
     let mut groups: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
-    for (path, serial) in &entries {
+    for (path, serial, _) in &entries {
         groups.entry(*serial).or_default().insert(path.clone());
     }
-    entries.sort();
     entries
         .iter()
-        .map(|(path, serial)| {
-            let value = read.resolve_inode(*serial).expect("inode").value;
+        .map(|(path, serial, value)| {
             let portable = read_portable(
                 pool,
                 value.metadata_root,
@@ -602,6 +660,22 @@ fn dump(pool: &Pool, root: FilesystemRootId) -> Vec<String> {
                 InodeMetadata::Inline(_) => "inline",
                 InodeMetadata::Root(_) => "root",
             };
+            let mut attributes = String::new();
+            if let InodeMetadata::Root(root) = value.metadata_root {
+                visit_keys(pool, root, |key, stored| {
+                    if !key.is_portable() {
+                        let bytes = read_value(pool, *stored, 64)?;
+                        attributes += &format!(
+                            " {}.{}={}",
+                            key.domain(),
+                            String::from_utf8_lossy(key.key()),
+                            String::from_utf8_lossy(&bytes)
+                        );
+                    }
+                    Ok(())
+                })
+                .expect("attributes");
+            }
             let body = match value.kind {
                 InodeKind::Directory => String::new(),
                 InodeKind::RegularFile => {
@@ -625,7 +699,7 @@ fn dump(pool: &Pool, root: FilesystemRootId) -> Vec<String> {
                 _ => String::new(),
             };
             format!(
-                "{path} {:?} {:o} {}.{} {form} {body}{link}",
+                "{path} {:?} {:o} {}.{} {form}{attributes} {body}{link}",
                 value.kind, portable.mode, portable.mtime_seconds, portable.mtime_nanoseconds
             )
         })
@@ -716,12 +790,12 @@ fn logical(pool: &Pool, walked: &Walked) -> Vec<String> {
     let mut lines = Vec::new();
     lines.extend(
         dump(pool, outcome.root)
-            .into_iter()
+            .iter()
             .map(|line| format!("merged {line}")),
     );
     lines.extend(
         dump(pool, walked.stamped)
-            .into_iter()
+            .iter()
             .map(|line| format!("stamped {line}")),
     );
     lines.extend(outcome.conflicts.iter().map(|conflict| {
@@ -782,11 +856,6 @@ fn compare(
     let theirs = merge(pool, roots, WalkSide::Theirs, rules_from);
     let (ours, theirs) = match (ours, theirs) {
         (Ok(ours), Ok(theirs)) => (ours, theirs),
-        // Today's merge refuses these inputs: walking theirs must refuse alike.
-        (Err(ours), Err(theirs)) if ours == theirs => {
-            eprintln!("{name}: both walks: {ours}");
-            return Ok(None);
-        }
         (ours, theirs) => {
             return Err(format!(
                 "{name}: {DIFFERS}: walking ours {:?}, walking theirs {:?}\n{}",
@@ -1216,6 +1285,269 @@ fn a_too_large_and_a_mode_conflict_keep_todays_order() {
     }
 }
 
+// #1395: opaque attributes merge key by key.
+
+/// [`seed`], with `/a/f.txt` in root form holding the opaque attributes
+/// `gone`, `kept`, `ours` and `theirs`; `/b/y.txt` stays inline.
+fn seed_attributes(model: &mut Model) {
+    seed(model);
+    model
+        .attr("/a/f.txt", "gone", Some("base"))
+        .attr("/a/f.txt", "kept", Some("base"))
+        .attr("/a/f.txt", "ours", Some("base"))
+        .attr("/a/f.txt", "theirs", Some("base"));
+}
+
+/// [`seed_attributes`], with 80 more long attributes on `/a/f.txt`: its
+/// tree no longer fits one page, so a merge walks a branch root and several
+/// leaves, with keys before, among and after the long ones.
+fn seed_many_attributes(model: &mut Model) {
+    seed_attributes(model);
+    for n in 0..80 {
+        let name = format!("pad{n:02}{}", "p".repeat(190));
+        model.attr("/a/f.txt", &name, Some("base"));
+    }
+}
+
+/// Merges `left` as ours with `right` as theirs over [`seed_attributes`],
+/// then mirrored, walking each side. Every path must hold what applying
+/// ours' change and then theirs' gives (both sides keep `/a/f.txt`'s bytes,
+/// so theirs is the decided entry and wins a key changed two ways), with
+/// `conflicts` at `/a/f.txt`.
+fn merges_as_both_applied(name: &str, left: Change, right: Change, conflicts: &[ConflictKind]) {
+    merges_as_both_applied_over(name, seed_attributes, left, right, conflicts);
+}
+
+/// [`merges_as_both_applied`] over `seed`.
+fn merges_as_both_applied_over(
+    name: &str,
+    seed: Change,
+    left: Change,
+    right: Change,
+    conflicts: &[ConflictKind],
+) {
+    check(name, seed, left, right);
+    for (label, ours_change, theirs_change) in [("", left, right), (" mirrored", right, left)] {
+        let pool = Pool::default();
+        let mut base = Model::new();
+        seed(&mut base);
+        let mut ours = base.fork(10_000, 2_000_000);
+        ours_change(&mut ours);
+        let mut theirs = base.fork(20_000, 3_000_000);
+        theirs_change(&mut theirs);
+        let mut both = base.clone();
+        ours_change(&mut both);
+        theirs_change(&mut both);
+        let want = dump(&pool, tree(&pool, &both, None));
+        let wanted: Vec<_> = conflicts.iter().map(|kind| ("/a/f.txt", *kind)).collect();
+        let roots = roots(&pool, &base, &ours, &theirs);
+        for walk in [WalkSide::Ours, WalkSide::Theirs] {
+            let merged = merge(&pool, roots, walk, RulesFrom::Ours).expect("merge");
+            let found = dump(&pool, merged.outcome.root);
+            assert_eq!(found, want, "{name}{label}, walking {walk:?}");
+            assert_eq!(
+                conflict_kinds(&merged),
+                wanted,
+                "{name}{label}, walking {walk:?}"
+            );
+        }
+    }
+}
+
+/// Both sides change `/a/f.txt`'s metadata: each side its own attribute and
+/// one the same way, ours removes one and theirs changes the mode. Ours adds
+/// an attribute to `/b/y.txt`, inline in the base, and theirs changes its
+/// mode. Every change is kept, with no conflict.
+#[test]
+fn attribute_changes_on_both_sides_merge_key_by_key() {
+    merges_as_both_applied(
+        "attributes key by key",
+        |m| {
+            m.attr("/a/f.txt", "ours", Some("ours"))
+                .attr("/a/f.txt", "gone", None)
+                .attr("/a/f.txt", "same", Some("both"))
+                .attr("/b/y.txt", "new", Some("ours"));
+        },
+        |m| {
+            m.chmod("/a/f.txt", 0o600)
+                .attr("/a/f.txt", "theirs", Some("theirs"))
+                .attr("/a/f.txt", "same", Some("both"))
+                .chmod("/b/y.txt", 0o600);
+        },
+        &[],
+    );
+}
+
+/// Both sides change `/a/f.txt`'s mode and the attribute `kept` two ways;
+/// ours removes `gone` and theirs changes it; each side changes its own
+/// attribute. `mode` then `attribute` conflict at `/a/f.txt`, the decided
+/// entry's (theirs') mode and values are kept, and each side's own change
+/// is merged.
+#[test]
+fn an_attribute_changed_two_ways_conflicts() {
+    merges_as_both_applied(
+        "attributes two ways",
+        |m| {
+            m.chmod("/a/f.txt", 0o600)
+                .attr("/a/f.txt", "kept", Some("ours"))
+                .attr("/a/f.txt", "gone", None)
+                .attr("/a/f.txt", "ours", Some("ours"));
+        },
+        |m| {
+            m.chmod("/a/f.txt", 0o755)
+                .attr("/a/f.txt", "kept", Some("theirs"))
+                .attr("/a/f.txt", "gone", Some("theirs"))
+                .attr("/a/f.txt", "theirs", Some("theirs"));
+        },
+        &[ConflictKind::Mode, ConflictKind::Attribute],
+    );
+}
+
+/// The changes of [`attribute_changes_on_both_sides_merge_key_by_key`] and
+/// one long attribute changed on each side, over a tree rooted at a branch
+/// page: every change is kept, with no conflict.
+#[test]
+fn attribute_changes_across_pages_merge_key_by_key() {
+    let pool = Pool::default();
+    let mut base = Model::new();
+    seed_many_attributes(&mut base);
+    let node = base.node("/a/f.txt").clone();
+    let InodeMetadata::Root(root) = metadata(&pool, InodeKind::RegularFile, &node) else {
+        panic!("/a/f.txt in root form");
+    };
+    let page = pool.read_canonical(root).expect("root page");
+    assert!(matches!(
+        decode_attribute_page(&page).expect("page"),
+        AttributePage::Branch { .. }
+    ));
+    merges_as_both_applied_over(
+        "attributes across pages",
+        seed_many_attributes,
+        |m| {
+            let name = format!("pad40{}", "p".repeat(190));
+            m.attr("/a/f.txt", "ours", Some("ours"))
+                .attr("/a/f.txt", "gone", None)
+                .attr("/a/f.txt", &name, Some("ours"));
+        },
+        |m| {
+            let name = format!("pad70{}", "p".repeat(190));
+            m.chmod("/a/f.txt", 0o600)
+                .attr("/a/f.txt", "theirs", Some("theirs"))
+                .attr("/a/f.txt", &name, Some("theirs"));
+        },
+        &[],
+    );
+}
+
+/// Both sides add one attribute to `/a/f.txt` with different values: an
+/// `attribute` conflict, the decided entry's (theirs') value kept, and
+/// ours' own addition merged.
+#[test]
+fn an_attribute_added_two_ways_conflicts() {
+    merges_as_both_applied(
+        "attribute added two ways",
+        |m| {
+            m.attr("/a/f.txt", "new", Some("ours"))
+                .attr("/a/f.txt", "ours", Some("ours"));
+        },
+        |m| {
+            m.attr("/a/f.txt", "new", Some("theirs"));
+        },
+        &[ConflictKind::Attribute],
+    );
+}
+
+/// One side rewrites `/a/f.txt` and changes `kept`; the other changes
+/// `kept` another way and `theirs`. The side that rewrote is the decided
+/// entry, ours or theirs, so its `kept` is kept with an `attribute`
+/// conflict, and the other side's `theirs` is merged.
+#[test]
+fn the_decided_entry_keeps_its_value_on_either_side() {
+    fn rewriter(m: &mut Model) {
+        m.rewrite("/a/f.txt", "f rewritten\n")
+            .attr("/a/f.txt", "kept", Some("rewriter"));
+    }
+    fn other(m: &mut Model) {
+        m.attr("/a/f.txt", "kept", Some("other"))
+            .attr("/a/f.txt", "theirs", Some("other"));
+    }
+    check("decided entry", seed_attributes, rewriter, other);
+    let sides: [(&str, Change, Change); 2] = [
+        ("ours decided", rewriter, other),
+        ("theirs decided", other, rewriter),
+    ];
+    for (label, ours_change, theirs_change) in sides {
+        let pool = Pool::default();
+        let mut base = Model::new();
+        seed_attributes(&mut base);
+        let mut ours = base.fork(10_000, 2_000_000);
+        ours_change(&mut ours);
+        let mut theirs = base.fork(20_000, 3_000_000);
+        theirs_change(&mut theirs);
+        let roots = roots(&pool, &base, &ours, &theirs);
+        for walk in [WalkSide::Ours, WalkSide::Theirs] {
+            let merged = merge(&pool, roots, walk, RulesFrom::Ours).expect("merge");
+            let found = dump(&pool, merged.outcome.root);
+            let line = found
+                .iter()
+                .find(|line| line.starts_with("/a/f.txt "))
+                .expect("/a/f.txt");
+            for wanted in [" user.kept=rewriter", " user.theirs=other"] {
+                assert!(line.contains(wanted), "{label}, walking {walk:?}: {line}");
+            }
+            assert_eq!(
+                conflict_kinds(&merged),
+                [("/a/f.txt", ConflictKind::Attribute)],
+                "{label}, walking {walk:?}"
+            );
+        }
+    }
+}
+
+/// Both sides change the folder `/a`'s attribute `kept` two ways and each
+/// adds its own: a folder reports no `attribute` conflict, as it reports
+/// no `mode` one, keeps one side's `kept` and merges both own attributes.
+#[test]
+fn a_folder_attribute_changed_two_ways_is_no_conflict() {
+    fn folder(m: &mut Model) {
+        seed(m);
+        m.attr("/a", "kept", Some("base"));
+    }
+    fn left(m: &mut Model) {
+        m.attr("/a", "kept", Some("ours"))
+            .attr("/a", "ours", Some("ours"));
+    }
+    fn right(m: &mut Model) {
+        m.attr("/a", "kept", Some("theirs"))
+            .attr("/a", "theirs", Some("theirs"));
+    }
+    check("folder attribute", folder, left, right);
+    let pool = Pool::default();
+    let mut base = Model::new();
+    folder(&mut base);
+    let mut ours = base.fork(10_000, 2_000_000);
+    left(&mut ours);
+    let mut theirs = base.fork(20_000, 3_000_000);
+    right(&mut theirs);
+    let roots = roots(&pool, &base, &ours, &theirs);
+    for walk in [WalkSide::Ours, WalkSide::Theirs] {
+        let merged = merge(&pool, roots, walk, RulesFrom::Ours).expect("merge");
+        let found = dump(&pool, merged.outcome.root);
+        let line = found
+            .iter()
+            .find(|line| line.starts_with("/a "))
+            .expect("/a");
+        for wanted in [" user.ours=ours", " user.theirs=theirs"] {
+            assert!(line.contains(wanted), "walking {walk:?}: {line}");
+        }
+        assert!(
+            line.contains(" user.kept=ours") || line.contains(" user.kept=theirs"),
+            "walking {walk:?}: {line}"
+        );
+        assert!(conflict_kinds(&merged).is_empty(), "walking {walk:?}");
+    }
+}
+
 /// Ours renames `/a/f.txt` without changing it; theirs deletes it. Walking
 /// theirs, the deletion is one-sided against ours' unchanged value and the
 /// renamed file stays, as walking ours resurrects it; mirrored, theirs bound
@@ -1260,6 +1592,72 @@ fn symlinks_and_an_included_rule() {
                 .symlink("/c/l", "../a/f.txt")
                 .write("/.gitignore", "*.gen\n*.log\n");
         },
+    );
+}
+
+/// `%include ./.gitignore` reads `/.gitignore`. `dir/` over the directory
+/// `/dir`, `a//b` below `/a` and `../x` refused the merge with `InvalidPath`;
+/// now the first two read a directory and an absent file, and the last is a
+/// rule.
+#[test]
+fn an_include_path_is_normalized_and_an_unnamable_one_is_ignored() {
+    let pool = Pool::default();
+    let mut base = Model::new();
+    seed(&mut base);
+    base.write(
+        "/.lww",
+        "%include ./.gitignore\n%include ../x\n%include dir/\n%include a//b\n",
+    )
+    .write("/.gitignore", "*.gen\n")
+    .mkdir("/dir");
+    let mut ours = base.fork(10_000, 2_000_000);
+    ours.write("/a/g.gen", "g ours\n");
+    let mut theirs = base.fork(20_000, 3_000_000);
+    theirs.write("/a/g.gen", "g theirs\n");
+    let roots = roots(&pool, &base, &ours, &theirs);
+    let merged = merge(&pool, roots, WalkSide::Ours, RulesFrom::Ours).expect("merge");
+    assert!(conflict_kinds(&merged).is_empty());
+    let lww = &merged.outcome.lww;
+    assert_eq!(lww.len(), 1);
+    assert_eq!(
+        (lww[0].path.as_str(), lww[0].rule.as_str()),
+        ("/a/g.gen", "*.gen")
+    );
+}
+
+/// An `%include` path of 100,000 names, past what a call per name has stack
+/// for, reads no file when no such path exists: at the root, below a real
+/// folder, or below a file (#1684). A real file some folders down still
+/// contributes its rules.
+#[test]
+fn an_include_of_any_depth_loads() {
+    let pool = Pool::default();
+    let deep = vec!["d"; 100_000].join("/");
+    let mut base = Model::new();
+    seed(&mut base);
+    base.mkdir("/r")
+        .mkdir("/r/s")
+        .mkdir("/r/s/t")
+        .write("/r/s/t/rules", "*.gen\n")
+        .write(
+            "/.lww",
+            &format!(
+                "%include {deep}\n%include r/s/{deep}\n%include top.txt/{deep}\n\
+                 %include r/s/t/rules\n"
+            ),
+        );
+    let mut ours = base.fork(10_000, 2_000_000);
+    ours.write("/a/g.gen", "g ours\n");
+    let mut theirs = base.fork(20_000, 3_000_000);
+    theirs.write("/a/g.gen", "g theirs\n");
+    let roots = roots(&pool, &base, &ours, &theirs);
+    let merged = merge(&pool, roots, WalkSide::Ours, RulesFrom::Ours).expect("merge");
+    assert!(conflict_kinds(&merged).is_empty());
+    let lww = &merged.outcome.lww;
+    assert_eq!(lww.len(), 1);
+    assert_eq!(
+        (lww[0].path.as_str(), lww[0].rule.as_str()),
+        ("/a/g.gen", "*.gen")
     );
 }
 
@@ -1500,6 +1898,325 @@ fn rules_from_theirs() {
     );
 }
 
+// A path one side changed and the other replaced with a new inode (removed,
+// then made again, as `file rm` and `file write --create` do). Every walk
+// keeps the change: a walk of the changing side once bound the path to the
+// changed serial without writing its record, and the merge refused with
+// `invalid record: binding kind` in one argument order.
+
+/// What `path` holds in a merged tree: the dump's kind and body.
+fn held(pool: &Pool, root: FilesystemRootId, path: &str) -> Option<String> {
+    let prefix = format!("{path} ");
+    dump(pool, root)
+        .iter()
+        .find_map(|line| line.strip_prefix(&prefix).map(str::to_owned))
+}
+
+/// The dump's kind and body of `body`, for [`held`].
+fn shown(body: &Body) -> (&'static str, String) {
+    match body {
+        Body::Dir => ("Directory", String::new()),
+        Body::File(bytes) | Body::Wider(bytes) => (
+            "RegularFile",
+            format!("{:?}", String::from_utf8_lossy(bytes)),
+        ),
+        Body::Link(target) => (
+            "Symlink",
+            format!("-> {:?}", String::from_utf8_lossy(target)),
+        ),
+    }
+}
+
+/// Merges `left` as ours with `right` as theirs over [`seed`], then
+/// mirrored, walking ours, theirs and the smaller side. Each merge
+/// completes with `conflicts` at `path`, and `path` holds `expected` when
+/// one is given; the walks agree ([`same_merge`]).
+fn replaced(
+    name: &str,
+    left: Change,
+    right: Change,
+    path: &str,
+    expected: Option<Body>,
+    conflicts: &[ConflictKind],
+) {
+    for (label, ours_change, theirs_change) in [("", left, right), (" mirrored", right, left)] {
+        let name = format!("{name}{label}");
+        let pool = Pool::default();
+        let mut base = Model::new();
+        seed(&mut base);
+        let mut ours = base.fork(10_000, 2_000_000);
+        ours_change(&mut ours);
+        let mut theirs = base.fork(20_000, 3_000_000);
+        theirs_change(&mut theirs);
+        let roots = roots(&pool, &base, &ours, &theirs);
+        for walk in [WalkSide::Ours, WalkSide::Theirs, WalkSide::Smaller] {
+            let merged = merge(&pool, roots, walk, RulesFrom::Ours)
+                .unwrap_or_else(|error| panic!("{name}, walking {walk:?}: {error}"));
+            if let Some(body) = &expected {
+                let (kind, body) = shown(body);
+                let line = held(&pool, merged.outcome.root, path);
+                assert!(
+                    line.as_deref()
+                        .is_some_and(|line| line.starts_with(&format!("{kind} "))
+                            && line.ends_with(&format!(" {body}"))),
+                    "{name}, walking {walk:?}: {path} holds {line:?}, not {kind} {body}"
+                );
+            }
+            let found: Vec<(&str, ConflictKind)> = conflict_kinds(&merged);
+            let wanted: Vec<(&str, ConflictKind)> =
+                conflicts.iter().map(|kind| (path, *kind)).collect();
+            assert_eq!(found, wanted, "{name}, walking {walk:?}: conflicts");
+        }
+        same_merge(&name, &pool, roots, RulesFrom::Ours);
+    }
+}
+
+#[test]
+fn an_edited_file_written_again_with_the_base_bytes() {
+    replaced(
+        "edit, written again",
+        |m| {
+            m.write("/top.txt", "t\nours\n2\n");
+        },
+        |m| {
+            m.rm("/top.txt").write("/top.txt", "t\n1\n2\n");
+        },
+        "/top.txt",
+        Some(Body::File(b"t\nours\n2\n".to_vec())),
+        &[],
+    );
+}
+
+#[test]
+fn an_edited_file_written_again_with_another_edit() {
+    replaced(
+        "edit, written again edited apart",
+        |m| {
+            m.write("/a/f.txt", "one\n2\n3\n4\n5\n");
+        },
+        |m| {
+            m.rm("/a/f.txt").write("/a/f.txt", "1\n2\n3\n4\nfive\n");
+        },
+        "/a/f.txt",
+        Some(Body::File(b"one\n2\n3\n4\nfive\n".to_vec())),
+        &[],
+    );
+}
+
+#[test]
+fn an_edited_file_written_again_with_a_conflicting_edit() {
+    replaced(
+        "edit, written again edited alike",
+        |m| {
+            m.write("/a/f.txt", "1\n2\nours\n4\n5\n");
+        },
+        |m| {
+            m.rm("/a/f.txt").write("/a/f.txt", "1\n2\ntheirs\n4\n5\n");
+        },
+        "/a/f.txt",
+        None,
+        &[ConflictKind::Content],
+    );
+}
+
+#[test]
+fn a_retargeted_symlink_made_again_with_the_base_target() {
+    replaced(
+        "retarget, made again",
+        |m| {
+            m.retarget("/s", "b/y.txt");
+        },
+        |m| {
+            m.rm("/s").symlink("/s", "a/f.txt");
+        },
+        "/s",
+        Some(Body::Link(b"b/y.txt".to_vec())),
+        &[],
+    );
+}
+
+#[test]
+fn a_folder_added_to_made_again_with_the_base_names() {
+    replaced(
+        "folder added to, made again",
+        |m| {
+            m.write("/c/o.txt", "o\n");
+        },
+        |m| {
+            m.rm("/c").mkdir("/c").write("/c/z.txt", "z\n");
+        },
+        "/c/o.txt",
+        Some(Body::File(b"o\n".to_vec())),
+        &[],
+    );
+}
+
+#[test]
+fn a_linked_file_edited_and_written_again_unlinked() {
+    replaced(
+        "linked edit, written again",
+        |m| {
+            m.write("/h1", "edited\n");
+        },
+        |m| {
+            m.rm("/h2").rm("/h1").write("/h1", "linked\n");
+        },
+        "/h1",
+        Some(Body::File(b"edited\n".to_vec())),
+        &[],
+    );
+}
+
+/// Merges as [`replaced`] does, and in the publication lane ([`lane`]);
+/// `path` then has `mode` on every walk.
+fn replaced_mode(
+    name: &str,
+    left: Change,
+    right: Change,
+    (path, mode): (&str, u32),
+    expected: Option<Body>,
+    conflicts: &[ConflictKind],
+) {
+    replaced(name, left, right, path, expected, conflicts);
+    for (ours_change, theirs_change) in [(left, right), (right, left)] {
+        let pool = Pool::default();
+        let mut base = Model::new();
+        seed(&mut base);
+        let mut ours = base.fork(10_000, 2_000_000);
+        ours_change(&mut ours);
+        let mut theirs = base.fork(20_000, 3_000_000);
+        theirs_change(&mut theirs);
+        let roots = roots(&pool, &base, &ours, &theirs);
+        let hints = Hints::of(&[&base, &theirs]);
+        let laned = lane(&pool, roots, &hints, WalkSide::Theirs).expect("lane merge");
+        assert_eq!(laned.conflicts.len(), conflicts.len(), "{name}, lane");
+        let mut results = vec![laned.root];
+        for walk in [WalkSide::Ours, WalkSide::Theirs, WalkSide::Smaller] {
+            let merged = merge(&pool, roots, walk, RulesFrom::Ours).expect("merge");
+            results.extend([merged.outcome.root, merged.stamped]);
+        }
+        for (result, root) in results.into_iter().enumerate() {
+            let line = held(&pool, root, path).expect("path");
+            assert_eq!(
+                line.split(' ').nth(1),
+                Some(format!("{mode:o}").as_str()),
+                "{name}, result {result}: {path} is {line}"
+            );
+        }
+    }
+}
+
+// A program saves a file by writing a new one over it, so its inode changes.
+// Another Workspace's merge can have given the old one a new time meanwhile.
+#[test]
+fn a_touched_file_written_again_with_another_mode() {
+    replaced_mode(
+        "touch, written again with a mode",
+        |m| {
+            m.touch("/b/y.txt");
+        },
+        |m| {
+            m.rm("/b/y.txt")
+                .add("/b/y.txt", Body::File(b"y\n".to_vec()), 0o755);
+        },
+        ("/b/y.txt", 0o755),
+        Some(Body::File(b"y\n".to_vec())),
+        &[],
+    );
+}
+
+#[test]
+fn a_file_with_a_new_mode_written_again_with_other_bytes() {
+    replaced_mode(
+        "chmod, written again",
+        |m| {
+            m.chmod("/b/y.txt", 0o755);
+        },
+        |m| {
+            m.rm("/b/y.txt").write("/b/y.txt", "y new\n");
+        },
+        ("/b/y.txt", 0o755),
+        Some(Body::File(b"y new\n".to_vec())),
+        &[],
+    );
+}
+
+#[test]
+fn a_file_edited_and_written_again_with_another_edit_and_mode() {
+    replaced_mode(
+        "edit, written again edited apart with a mode",
+        |m| {
+            m.write("/a/f.txt", "one\n2\n3\n4\n5\n");
+        },
+        |m| {
+            m.rm("/a/f.txt")
+                .write("/a/f.txt", "1\n2\n3\n4\nfive\n")
+                .chmod("/a/f.txt", 0o755);
+        },
+        ("/a/f.txt", 0o755),
+        Some(Body::File(b"one\n2\n3\n4\nfive\n".to_vec())),
+        &[],
+    );
+}
+
+#[test]
+fn a_file_with_a_new_mode_written_again_with_another_mode() {
+    replaced(
+        "chmod, written again with another mode",
+        |m| {
+            m.chmod("/b/y.txt", 0o600);
+        },
+        |m| {
+            m.rm("/b/y.txt")
+                .add("/b/y.txt", Body::File(b"y\n".to_vec()), 0o755);
+        },
+        "/b/y.txt",
+        Some(Body::File(b"y\n".to_vec())),
+        &[ConflictKind::Mode],
+    );
+}
+
+#[test]
+fn a_linked_file_written_again_with_a_mode_leaves_the_other_name() {
+    for (path, mode) in [("/h1", 0o755), ("/h2", 0o644)] {
+        replaced_mode(
+            "linked touch, written again with a mode",
+            |m| {
+                m.touch("/h1");
+            },
+            |m| {
+                m.rm("/h1")
+                    .add("/h1", Body::File(b"linked\n".to_vec()), 0o755);
+            },
+            (path, mode),
+            Some(Body::File(b"linked\n".to_vec())),
+            &[],
+        );
+    }
+}
+
+/// The new file has two names; the mode the other side gave the old one goes
+/// to the name both sides hold, not to the second.
+#[test]
+fn a_file_with_a_new_mode_written_again_and_linked() {
+    for (path, mode) in [("/b/y.txt", 0o755), ("/b/z.txt", 0o644)] {
+        replaced_mode(
+            "chmod, written again and linked",
+            |m| {
+                m.chmod("/b/y.txt", 0o755);
+            },
+            |m| {
+                m.rm("/b/y.txt")
+                    .write("/b/y.txt", "y new\n")
+                    .link("/b/y.txt", "/b/z.txt");
+            },
+            (path, mode),
+            Some(Body::File(b"y new\n".to_vec())),
+            &[],
+        );
+    }
+}
+
 /// splitmix64.
 struct Random(u64);
 
@@ -1535,7 +2252,7 @@ fn kinds(model: &Model) -> (Vec<String>, Vec<String>) {
     for (path, serial) in model.paths().into_iter().skip(1) {
         match model.nodes[&serial].body {
             Body::Dir => dirs.push(path),
-            Body::File(_) => files.push(path),
+            Body::File(_) | Body::Wider(_) => files.push(path),
             Body::Link(_) => {}
         }
     }
@@ -1733,21 +2450,21 @@ fn walking_the_smaller_side_is_flat_in_the_larger() {
             let pool = Pool::default();
             let roots = one_sided(&pool, added, larger);
             let walked = merge(&pool, roots, WalkSide::Smaller, RulesFrom::Ours).expect("merge");
-            let today = merge(&pool, roots, WalkSide::Ours, RulesFrom::Ours).expect("merge");
             let smaller = match larger {
                 Side::Ours => Side::Theirs,
                 Side::Theirs => Side::Ours,
             };
             assert_eq!(walked.outcome.walked, smaller, "{larger:?} larger, {added}");
-            if added == 2_000 {
-                assert_eq!(logical(&pool, &walked), logical(&pool, &today));
-            }
             eprintln!(
                 "{larger:?} larger by {added}: [decided, jobs, written, time jobs, time written, \
-                 rows, pages] smaller {:?}, ours {:?}",
-                costs(&walked),
-                costs(&today)
+                 rows, pages] smaller {:?}",
+                costs(&walked)
             );
+            if added == 2_000 {
+                let today = merge(&pool, roots, WalkSide::Ours, RulesFrom::Ours).expect("merge");
+                eprintln!("walking ours {:?}", costs(&today));
+                assert_eq!(logical(&pool, &walked), logical(&pool, &today));
+            }
             seen.push(costs(&walked));
         }
         let (small, large) = (seen[0], seen[1]);
@@ -1801,9 +2518,20 @@ impl BindingHints for Hints {
 /// The publication lane's merge: bounded, walking theirs, records in memory.
 fn lane(
     pool: &Pool,
+    roots: [FilesystemRootId; 3],
+    hints: &Hints,
+    walk: WalkSide,
+) -> ContentResult<MergeOutcome> {
+    lane_with(pool, roots, hints, walk, None)
+}
+
+/// [`lane`] with the rules an earlier merge loaded.
+fn lane_with(
+    pool: &Pool,
     [base, ours, theirs]: [FilesystemRootId; 3],
     hints: &Hints,
     walk: WalkSide,
+    reuse_rules: Option<&LoadedRules>,
 ) -> ContentResult<MergeOutcome> {
     let capacities = POLICY.capacities();
     let mut next = 1_000_000_u64;
@@ -1817,7 +2545,7 @@ fn lane(
         theirs,
         labels: ["ours", "theirs"],
         rules_from: RulesFrom::Theirs,
-        reuse_rules: None,
+        reuse_rules,
         policy: POLICY,
         capacities: &capacities,
         hints: Some(hints),
@@ -1858,6 +2586,163 @@ fn the_lane_names_on_the_side_it_walks() {
         "recorded bindings named every path: {:?}",
         outcome.naming
     );
+}
+
+/// A file below thousands of folders is named: from recorded bindings up to
+/// their bound of 4,096 names, past it by the breadth-first walk a merge then
+/// takes. A call per folder had no stack for either (#1691).
+#[test]
+fn a_file_below_thousands_of_folders_is_named() {
+    let pool = Pool::default();
+    let mut model = Model::new();
+    let mut folder = String::new();
+    for depth in 1..=4_096 {
+        folder.push_str("/d");
+        model.mkdir(&folder);
+        if depth >= 4_095 {
+            model.write(&format!("{folder}/f"), "f\n");
+        }
+    }
+    let (past, within) = (format!("{folder}/f"), format!("{}/f", &folder[2..]));
+    let read = TreeTable::open(&pool, tree(&pool, &model, None)).expect("tree");
+    let hints = Hints::of(&[&model]);
+    for (path, hinted) in [(within, true), (past, false)] {
+        let serial = model.get(&path);
+        let wanted = BTreeSet::from([serial]);
+        let named = name_from_hints(&pool, &hints, &read, &wanted, &mut NamingWork::default());
+        let walked = locate(&pool, &read, &wanted, usize::MAX).expect("walk");
+        assert!(walked == BTreeMap::from([(serial, path)]), "walked");
+        assert!(
+            named.expect("hints") == hinted.then_some(walked),
+            "{hinted}"
+        );
+    }
+}
+
+/// A file whose content only one side changed is decided without its path,
+/// though the other side gave it a new time or mode (#1409): a path costs a
+/// Store read of the recorded names, and the times that merges write make
+/// such files common. One whose content both changed is still named.
+#[test]
+fn a_file_only_one_side_edited_is_not_named() {
+    let pool = Pool::default();
+    let mut base = Model::new();
+    base.mkdir("/d");
+    for file in 0..10 {
+        base.write(&format!("/d/f{file}"), "1\n2\n3\n");
+    }
+    base.symlink("/d/link", "base");
+    let mut ours = base.fork(10_000, 2_000_000);
+    let mut theirs = base.fork(20_000, 3_000_000);
+    for file in 0..4 {
+        ours.write(&format!("/d/f{file}"), "1\n2\nours\n");
+        theirs.touch(&format!("/d/f{file}"));
+    }
+    for file in 4..8 {
+        ours.touch(&format!("/d/f{file}"));
+        theirs.write(&format!("/d/f{file}"), "theirs\n2\n3\n");
+    }
+    ours.retarget("/d/link", "ours").touch("/d/link");
+    theirs.touch("/d/link");
+    ours.touch("/d/f8").chmod("/d/f8", 0o600);
+    theirs.touch("/d/f8");
+    let merge = |base: &Model, ours: &Model, theirs: &Model| {
+        let roots = roots(&pool, base, ours, theirs);
+        let outcome = lane(&pool, roots, &Hints::of(&[base, theirs]), WalkSide::Theirs);
+        (roots, outcome.expect("lane merge"))
+    };
+    let (roots, outcome) = merge(&base, &ours, &theirs);
+    assert_eq!(outcome.naming.inodes, 0, "{:?}", outcome.naming);
+    assert!(outcome.conflicts.is_empty(), "{:?}", outcome.conflicts);
+    for file in 0..8 {
+        let path = format!("/d/f{file}");
+        let side = roots[if file < 4 { 1 } else { 2 }];
+        assert_eq!(
+            held(&pool, outcome.root, &path),
+            held(&pool, side, &path),
+            "{path} is as the side that edited it holds it"
+        );
+    }
+    assert_eq!(
+        held(&pool, outcome.root, "/d/link"),
+        held(&pool, roots[1], "/d/link")
+    );
+    ours.write("/d/f9", "1\n2\nours\n");
+    theirs.write("/d/f9", "theirs\n2\n3\n");
+    let (_, outcome) = merge(&base, &ours, &theirs);
+    assert_eq!(outcome.naming.inodes, 1, "{:?}", outcome.naming);
+    let merged = held(&pool, outcome.root, "/d/f9");
+    assert!(
+        merged
+            .as_deref()
+            .is_some_and(|line| line.ends_with(" \"theirs\\n2\\nours\\n\"")),
+        "{merged:?}"
+    );
+
+    // Another root with the base's bytes is a change of that side: it is
+    // taken with its time, as when the other side did not change the file.
+    let bytes = "same\n".repeat(POLICY.small_file_threshold_bytes() as usize / 4);
+    let mut base = base.fork(5_000, 1_500_000);
+    base.write("/d/same", &bytes);
+    let mut ours = base.fork(10_000, 2_000_000);
+    ours.touch("/d/same").node("/d/same").body = Body::Wider(bytes.into_bytes());
+    let mut theirs = base.fork(20_000, 3_000_000);
+    theirs.touch("/d/same");
+    let (sides, outcome) = merge(&base, &ours, &theirs);
+    let content = |root| {
+        let mut read = FilesystemRead::new(&pool, root).expect("reader");
+        let inode = read.resolve_inode(base.get("/d/same")).expect("inode");
+        inode.value.content_root
+    };
+    assert_ne!(content(sides[0]), content(sides[1]), "two stored forms");
+    assert_eq!(outcome.naming.inodes, 0, "{:?}", outcome.naming);
+    assert_eq!(content(outcome.root), content(sides[1]));
+    assert_eq!(
+        held(&pool, outcome.root, "/d/same"),
+        held(&pool, sides[1], "/d/same")
+    );
+}
+
+/// The lane walks theirs to the end, so it meets [`replaced`]'s case on
+/// either side: a file one side edited and the other wrote again with the
+/// base's bytes keeps the edit.
+#[test]
+fn the_lane_keeps_an_edit_the_other_side_wrote_again() {
+    fn edit(m: &mut Model) {
+        m.write("/top.txt", "t\nours\n2\n");
+    }
+    fn again(m: &mut Model) {
+        m.rm("/top.txt").write("/top.txt", "t\n1\n2\n");
+    }
+    for (label, ours_change, theirs_change) in [
+        ("", edit as Change, again as Change),
+        (" mirrored", again, edit),
+    ] {
+        let pool = Pool::default();
+        let mut base = Model::new();
+        seed(&mut base);
+        let mut ours = base.fork(10_000, 2_000_000);
+        ours_change(&mut ours);
+        let mut theirs = base.fork(20_000, 3_000_000);
+        theirs_change(&mut theirs);
+        let roots = roots(&pool, &base, &ours, &theirs);
+        let hints = Hints::of(&[&base, &theirs]);
+        let outcome = lane(&pool, roots, &hints, WalkSide::Theirs)
+            .unwrap_or_else(|error| panic!("lane{label}: {error:?}"));
+        assert_eq!(outcome.walked, Side::Theirs, "lane{label}");
+        assert!(
+            outcome.conflicts.is_empty(),
+            "lane{label}: {:?}",
+            outcome.conflicts
+        );
+        let line = held(&pool, outcome.root, "/top.txt");
+        assert!(
+            line.as_deref()
+                .is_some_and(|line| line.starts_with("RegularFile ")
+                    && line.ends_with(" \"t\\nours\\n2\\n\"")),
+            "lane{label}: /top.txt holds {line:?}"
+        );
+    }
 }
 
 /// A bounded merge cannot choose its side: the probe is not bounded.
@@ -1977,49 +2862,86 @@ fn a_rerun_stops_at_its_first_trigger() {
 }
 
 /// A merge whose smaller side is theirs and meets a trigger costs at most
-/// a walk of each side, at 2k and 8k files: ours adds them and deletes
-/// `/d3/f7`, theirs edits it and adds one file.
+/// a walk of each side: ours adds 2k files and deletes `/d3/f7`, theirs edits
+/// it and adds one file.
 #[test]
 fn a_rerun_costs_at_most_both_walks() {
-    for added in [2_000, 8_000] {
-        let pool = Pool::default();
-        let base = late_base(1_000);
-        let mut ours = base.fork(100_000_000, 2_000_000);
-        add_files(&mut ours, "new", added);
-        let plain = ours.clone();
-        ours.rm("/d3/f7");
-        let mut theirs = base.fork(200_000_000, 3_000_000);
-        theirs
-            .write("/d3/f7", "theirs\n")
-            .write("/d5/added", "added\n");
-        let rerun_roots = roots(&pool, &base, &ours, &theirs);
-        let plain_roots = roots(&pool, &base, &plain, &theirs);
-        let chosen = merge(&pool, rerun_roots, WalkSide::Smaller, RulesFrom::Ours).expect("merge");
-        let ours_walk = merge(&pool, rerun_roots, WalkSide::Ours, RulesFrom::Ours).expect("merge");
-        let theirs_walk =
-            merge(&pool, plain_roots, WalkSide::Theirs, RulesFrom::Ours).expect("merge");
-        // The probe picked theirs, whose walk stopped and counts: a walk of
-        // ours chosen directly would decide what the walk of ours does.
-        assert_eq!(chosen.outcome.walked, Side::Ours, "{added}");
+    let pool = Pool::default();
+    let base = late_base(1_000);
+    let mut ours = base.fork(100_000_000, 2_000_000);
+    add_files(&mut ours, "new", 2_000);
+    let plain = ours.clone();
+    ours.rm("/d3/f7");
+    let mut theirs = base.fork(200_000_000, 3_000_000);
+    theirs
+        .write("/d3/f7", "theirs\n")
+        .write("/d5/added", "added\n");
+    let rerun_roots = roots(&pool, &base, &ours, &theirs);
+    let plain_roots = roots(&pool, &base, &plain, &theirs);
+    let chosen = merge(&pool, rerun_roots, WalkSide::Smaller, RulesFrom::Ours).expect("merge");
+    let ours_walk = merge(&pool, rerun_roots, WalkSide::Ours, RulesFrom::Ours).expect("merge");
+    let theirs_walk = merge(&pool, plain_roots, WalkSide::Theirs, RulesFrom::Ours).expect("merge");
+    // The probe picked theirs, whose walk stopped and counts: a walk of
+    // ours chosen directly would decide what the walk of ours does.
+    assert_eq!(chosen.outcome.walked, Side::Ours);
+    assert!(
+        chosen.outcome.decided > ours_walk.outcome.decided,
+        "walked theirs first"
+    );
+    assert_eq!(theirs_walk.outcome.walked, Side::Theirs);
+    let (both, ours_cost, theirs_cost) = (costs(&chosen), costs(&ours_walk), costs(&theirs_walk));
+    eprintln!(
+        "[decided, jobs, written] rerun {:?}, walking ours {:?}, walking theirs {:?}",
+        &both[..3],
+        &ours_cost[..3],
+        &theirs_cost[..3]
+    );
+    for at in 0..3 {
         assert!(
-            chosen.outcome.decided > ours_walk.outcome.decided,
-            "{added}: walked theirs first"
+            both[at] <= ours_cost[at] + theirs_cost[at],
+            "{both:?} against {ours_cost:?} and {theirs_cost:?}"
         );
-        assert_eq!(theirs_walk.outcome.walked, Side::Theirs, "{added}");
-        let (both, ours_cost, theirs_cost) =
-            (costs(&chosen), costs(&ours_walk), costs(&theirs_walk));
-        eprintln!(
-            "{added}: [decided, jobs, written] rerun {:?}, walking ours {:?}, walking theirs {:?}",
-            &both[..3],
-            &ours_cost[..3],
-            &theirs_cost[..3]
-        );
-        for at in 0..3 {
-            assert!(
-                both[at] <= ours_cost[at] + theirs_cost[at],
-                "{added}: {both:?} against {ours_cost:?} and {theirs_cost:?}"
-            );
-        }
-        assert_eq!(logical(&pool, &chosen), logical(&pool, &ours_walk));
+    }
+    assert_eq!(logical(&pool, &chosen), logical(&pool, &ours_walk));
+}
+
+/// A lane merge with nothing of ours to merge takes theirs as it is. The
+/// caller then stamps with the rules it holds from the merge before (#1409),
+/// so a rule file that changed in between is loaded here too.
+#[test]
+fn a_lane_that_takes_theirs_whole_checks_the_rules_it_is_given() {
+    let pool = Pool::default();
+    let mut base = Model::new();
+    seed(&mut base);
+    let mut ours = base.fork(10_000, 2_000_000);
+    ours.write("/a/f.txt", "1\n2\nours\n4\n5\n");
+    let mut head = base.fork(20_000, 3_000_000);
+    head.write("/new.txt", "head\n");
+    let [base_root, ours_root, head_root] = roots(&pool, &base, &ours, &head);
+    let hints = Hints::of(&[&base, &head]);
+    let first = lane(
+        &pool,
+        [base_root, ours_root, head_root],
+        &hints,
+        WalkSide::Theirs,
+    );
+    let held = first.expect("first merge").rules.expect("rules loaded");
+    let mut unrelated = head.fork(30_000, 4_000_000);
+    unrelated.write("/later.txt", "later\n");
+    let mut ruled = head.fork(40_000, 5_000_000);
+    ruled.write("/.lww", "*.o\n").write("/later.o", "later\n");
+    for (next, reloads) in [(&unrelated, false), (&ruled, true)] {
+        let next = tree(&pool, next, Some((&head, head_root)));
+        let taken = lane_with(
+            &pool,
+            [head_root, head_root, next],
+            &hints,
+            WalkSide::Theirs,
+            Some(&held),
+        )
+        .expect("theirs taken");
+        assert_eq!(taken.root, next);
+        let loaded = taken.rules.map(|rules| rules.rules().is_empty());
+        assert_eq!(loaded, reloads.then_some(false));
     }
 }

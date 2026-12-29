@@ -7,97 +7,27 @@
 //! stale first merge base would bring back `newK.txt`, which A created
 //! after the first deferral (so the second publication holds it) and
 //! deleted after the second.
-//!
-//! One writeback Workspace A runs every attempt (one race file each): B
-//! changes `race/fK` and publishes, A writes a scratch file and commits
-//! while a thread opens A's `race/fK` after an adaptive delay. A deferral
-//! with no fold-back pending starts a chain (A then writes `newK.txt` and
-//! late bytes through the late descriptor); a deferral inside a chain is
-//! the second one. An attempt that installs ends the chain.
 use crate::{
-    check, clean, commit_through, conflict_of, del, head_tree, late_append, line1, live_conflict,
-    outcome, rig, rig::root, set, Window, MERGED_LATE, RACE_FILES,
+    check, clean, commit_through, conflict_of, defer_on, del, head_tree, late_append, line1,
+    mounted::until, rig, rig::root, set, MERGED_LATE,
 };
-use std::{
-    fs,
-    time::{Duration, Instant},
-};
-
-const TOTAL: Duration = Duration::from_secs(80);
+use std::fs;
 
 #[test]
-#[ignore = "precondition rarely reached: two deferrals in a row came once in a separate run and not in a whole-area run; run explicitly with --ignored"]
 fn two_deferrals_then_final_commit() {
     let rig = rig::Rig::built("wb4-two-deferrals", crate::base);
     let b = rig.mount(2);
     let a = rig.mount_writeback(1);
-    let started = Instant::now();
-    // [no fold-back pending, inside a chain]
-    let mut windows = [Window::default(), Window::default()];
-    let mut chain: Option<usize> = None;
-    let mut attempts = Vec::new();
-    let mut reached = None;
-    let mut deferrals = 0;
-    for k in 0..RACE_FILES {
-        if started.elapsed() > TOTAL {
-            break;
-        }
-        let w = usize::from(chain.is_some());
-        let delay = windows[w].delay(k);
-        fs::write(
-            root(&a).join(format!("own/scratch{k:03}")),
-            format!("s{k}\n"),
-        )
-        .unwrap();
-        let (done, took, fd) = crate::race_round(&rig, &a, &b, k, delay, &line1);
-        windows[w].took(took);
-        attempts.push(format!(
-            "{k} chain {chain:?}: {delay:?} -> {}",
-            outcome(&done)
-        ));
-        match live_conflict(&done) {
-            Some(true) => {
-                deferrals += 1;
-                if let Some(first) = chain {
-                    reached = Some((fd, first, k));
-                    break;
-                }
-                // The first deferral: newK.txt and late bytes over fK.
-                fs::write(root(&a).join(format!("new{k:03}.txt")), b"new\n").unwrap();
-                late_append(fd, b"A-late\n");
-                chain = Some(k);
-            }
-            Some(false) => {
-                windows[w].refused(delay);
-                drop(fd);
-            }
-            None => {
-                if done.is_err() || conflict_of(&done).is_some() {
-                    for line in &attempts {
-                        println!("WB4 s5: {line}");
-                    }
-                    panic!("s5 attempt {k}: unexpected answer {}", outcome(&done));
-                }
-                windows[w].merged(delay);
-                chain = None;
-                drop(fd);
-            }
-        }
-    }
-    for line in &attempts {
-        println!("WB4 s5: {line}");
-    }
-    let Some((fd2, first, second)) = reached else {
-        let _ = rig.harness.try_unmount(a.token);
-        rig.harness.unmount(&b);
-        rig.finish();
-        panic!(
-            "NOT_REACHED: no second deferral in {:?} ({} attempts, {deferrals} deferrals)",
-            started.elapsed(),
-            attempts.len()
-        );
-    };
-    println!("WB4 s5: second deferral at {second}, chain from {first}");
+    let (first, second) = (0, 1);
+    fs::write(root(&a).join("own/scratch"), b"s\n").unwrap();
+    let fd = defer_on(&rig, &a, &b, first, &line1);
+    // Late bytes over the first race file and a new file, both folded back.
+    fs::write(root(&a).join(format!("new{first:03}.txt")), b"new\n").unwrap();
+    late_append(fd, b"A-late\n");
+    until("the late descriptor released", || {
+        rig.harness.engine_resources(a.token).open.file_handles == 0
+    });
+    let fd2 = defer_on(&rig, &a, &b, second, &line1);
     let mut problems = Vec::new();
     let mut model = head_tree(&rig);
     // The second publication holds the first fold-back's merge.

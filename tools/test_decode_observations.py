@@ -1,6 +1,7 @@
 """Focused tests for the daemon numeric observation decoder."""
 
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -41,6 +42,47 @@ def group(call, scope=SCOPE):
 
 
 class DecoderTests(unittest.TestCase):
+    def test_operation_codes_match_the_daemon_and_keep_retired_ids(self):
+        root = Path(__file__).resolve().parents[1]
+        source = root / "engine/crates/layerfs-daemon/src/application/observed/records.rs"
+        match_body = source.read_text(encoding="utf-8").split("fn operation_code(", 1)[1].split("\n}", 1)[0]
+        # Both forms of the same commit operation deliberately share code 2.
+        commit = "Request::Commit(_) | Request::CommitAttempt(_, _) => 2,"
+        self.assertIn(commit, match_body)
+        match_body = match_body.replace(commit, "Request::Commit(_) => 2,", 1)
+        pairs = re.findall(r"Request::(\w+).*?=> (\d+),", match_body)
+        self.assertEqual(len(pairs), match_body.count("Request::"))
+        active = {int(code): name for name, code in pairs}
+        self.assertEqual(len(active), len(pairs), "active requests must use distinct codes")
+        retired = {5: "Fork", 6: "History", 11: "ForceUnmount", 13: "Cleanup", 14: "Branches"}
+        self.assertTrue(active.keys().isdisjoint(retired))
+        self.assertEqual(active[18], "MountNamedPlaced")
+        active[18] = "MountNamedPlaced (or legacy AttachNamed)"
+        self.assertEqual(decode_observations.OPERATIONS, active | retired)
+
+    def test_old_and_new_operation_records(self):
+        for code, expected in [
+            (2, "Commit"),
+            (5, "Fork"),
+            (11, "ForceUnmount"),
+            (13, "Cleanup"),
+            (16, "MountNamed"),
+            (17, "MountPlaced"),
+            (18, "MountNamedPlaced (or legacy AttachNamed)"),
+            (19, "AttachWith"),
+            (20, "Drain"),
+            (21, "AttachNamed"),
+            (27, "ForceUnmount"),
+            (28, 28),
+            (29, "DetachRevoked"),
+            (30, "RevokeForUnmount"),
+            (31, "ReleaseUnattached"),
+            (32, "ResumeRelease"),
+            (999, 999),
+        ]:
+            [decoded] = decode_observations.decode([row(1, 0, 0, [code, 0, 0])], {})
+            self.assertEqual(decoded["operation"], expected)
+
     def test_names_sections_and_values_from_the_source_order(self):
         lines = ["daemon starting", *group(3), "unrelated text"]
         [decoded] = list(decode_observations.decode(lines, {}))
@@ -73,7 +115,7 @@ class DecoderTests(unittest.TestCase):
         self.assertFalse(decoded[2]["complete"], "no footer means incomplete")
 
     def test_every_named_section_matches_its_source_width(self):
-        widths = {1: 15, 2: 17, 13: 61, 15: 47, 16: 42, 22: 20, 26: 47, 28: 28, 29: 42, 30: 34, 32: 11}
+        widths = {1: 15, 2: 17, 13: 61, 15: 48, 16: 42, 22: 20, 26: 47, 28: 28, 29: 42, 30: 34, 32: 11, 40: 40}
         for section, width in widths.items():
             self.assertEqual(len(decode_observations.SECTIONS[section][1]), width, section)
 
@@ -92,12 +134,19 @@ class DecoderTests(unittest.TestCase):
 
     def test_commit_namespace_decodes_old_and_current_lengths(self):
         # The 31-value layout predates window_jobs and the phase times, the
-        # 35-value one the values and update splits (#352 record 033); all stay
-        # decodable, older records lacking the newer names.
+        # 35-value one the values and update splits (#352 record 033), the
+        # 47-value one the whole-file chunk wall (#343); all stay decodable,
+        # older records lacking the newer names.
         old = list(range(31))
         new = list(range(35))
         split = list(range(47))
-        lines = [*group(7), row(7, 15, 0, old), *group(8), row(8, 15, 0, new), *group(9), row(9, 15, 0, split)]
+        current = list(range(48))
+        lines = [
+            *group(7), row(7, 15, 0, old),
+            *group(8), row(8, 15, 0, new),
+            *group(9), row(9, 15, 0, split),
+            *group(13), row(13, 15, 0, current),
+        ]
         decoded = {g["call"]: g["sections"]["commit_namespace"] for g in decode_observations.decode(lines, {})}
         self.assertEqual(decoded[7]["fresh_points"], 30)
         for name in ["window_jobs", "normalize_ns", "values_ns", "update_ns"]:
@@ -110,21 +159,42 @@ class DecoderTests(unittest.TestCase):
         self.assertNotIn("unnamed", decoded[8])
         self.assertEqual(decoded[9]["inode_page_ns"], 35)
         self.assertEqual(decoded[9]["backing_ns"], 46)
+        self.assertNotIn("file_chunk_ns", decoded[9])
         self.assertNotIn("unnamed", decoded[9])
+        self.assertEqual(decoded[13]["file_chunk_ns"], 47)
+        self.assertNotIn("unnamed", decoded[13])
+
+    def test_commit_save_decodes_its_forty_named_values(self):
+        lines = [*group(20), row(20, 40, 0, list(range(40))), *group(21), row(21, 40, 0, [], available=False)]
+        decoded = {g["call"]: g["sections"]["commit_save"] for g in decode_observations.decode(lines, {})}
+        self.assertEqual(len(decoded[20]), 40)
+        for name, value in [
+            ("begin_calls", 0),
+            ("finish_close_wall_ns", 17),
+            ("handoff_accept_ns", 18),
+            ("off_thread_published", 33),
+            ("group_read_ns", 39),
+        ]:
+            self.assertEqual(decoded[20][name], value, name)
+        self.assertNotIn("unnamed", decoded[20])
+        self.assertIsNone(decoded[21], "unavailable stays null, never zero")
 
     def test_immutable_cache_decodes_old_and_current_lengths(self):
         # The 10-value layout predates Lane A counters (#288 A0); both stay
         # decodable with older records lacking the 4 trailing names.
         old = list(range(10))
         new = list(range(14))
-        current = list(range(15))
+        batches = list(range(15))
+        current = list(range(17))
         lines = [
             *group(10),
             row(10, 10, 0, old),
             *group(11),
             row(11, 10, 0, new),
             *group(12),
-            row(12, 10, 0, current),
+            row(12, 10, 0, batches),
+            *group(13),
+            row(13, 10, 0, current),
         ]
         decoded = {g["call"]: g["sections"]["immutable_cache"] for g in decode_observations.decode(lines, {})}
         self.assertEqual(decoded[10]["seeded_lengths"], 9)
@@ -136,6 +206,9 @@ class DecoderTests(unittest.TestCase):
         self.assertEqual(decoded[11]["metadata_redemands"], 13)
         self.assertNotIn("metadata_batches", decoded[11])
         self.assertEqual(decoded[12]["metadata_batches"], 14)
+        self.assertNotIn("read_ahead_failures", decoded[12])
+        self.assertEqual(decoded[13]["background_read_aheads"], 15)
+        self.assertEqual(decoded[13]["read_ahead_failures"], 16)
 
 
 if __name__ == "__main__":

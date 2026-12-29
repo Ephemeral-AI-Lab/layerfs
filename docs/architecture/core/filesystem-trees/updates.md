@@ -32,8 +32,13 @@ and logical size, within [Filesystem trees](README.md).
 | --- | --- | --- |
 | `build_filesystem[_timed]` | none | resident `PreparedRows` |
 | `update_filesystem[_timed]` | required | resident `PreparedRows` |
+| `update_filesystem_backed` | required | resident `PreparedRows` plus a caller `IndexedEditBacking` for serial state: few rows that may release many entries |
 | `build_filesystem_streamed[_timed]`, `update_filesystem_streamed[_timed]` | none / required | `PreparedDirectoryStreams` |
-| `build_filesystem_streamed_backed[_timed]`, `update_filesystem_streamed_backed[_timed]` | none / required | streams plus a caller `IndexedConstructionBacking` for serial state |
+| `build_filesystem_streamed_backed[_timed]`, `update_filesystem_streamed_backed[_timed]` | none / required | streams plus a caller `IndexedEditBacking` for serial state |
+
+The driver borrows either source through one private input view. Each
+directory pass owns the source cursor directly. Streamed inputs keep their
+batch methods and validate point lookups against the header and change rows.
 
 A build with a base, or an update without one, is `InvalidRecord`. The
 bracketed phases are the scopes recorded through `FilesystemPhases`
@@ -43,6 +48,7 @@ when timing is on; disabled timing runs the same code.
 | Caller | Entry | Source |
 | --- | --- | --- |
 | Workspace Commit construction | `update_filesystem_streamed_backed` | [`construction/driver.rs`](../../../../engine/crates/layerfs-vfs/src/construction/driver.rs) |
+| Hidden paths taken out of a tree (`derive_root`, `materialize_commit`) | `update_filesystem_backed` | [`whiteout.rs`](../../../../engine/crates/layerfs-store-service/src/history/whiteout.rs) |
 | Branch merge | `update_filesystem_streamed_backed` | [`plan/build.rs`](../../../../core/crates/layerfs-content/src/merge/plan/build.rs) |
 | Project Init | the primitives `build_directory`, `build_table`, `FilesystemRoot::new` | [`import/namespace.rs`](../../../../engine/crates/layerfs-project/src/import/namespace.rs) |
 
@@ -81,6 +87,8 @@ under-declared source is refused
 ([`input/check.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/input/check.rs)).
 A receive path can hold rows in a charged file spool of fixed 32-byte slots
 ([`input/spool.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/input/spool.rs)).
+Each spool cursor tracks its own slot index. One binary search returns both the
+slot and its position in the run, including the rank of a fresh serial.
 On the resident route more than `ordering_bytes / 16` rows is
 `ObjectLimitExceeded`.
 
@@ -91,7 +99,9 @@ rebuilt directory roots in the caller's records instead of memory
 ([`serial_state/points.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/serial_state/points.rs),
 [`serial_state/roots.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/serial_state/roots.rs)).
 No resident container grows with the change, and no total is refused against
-the ordering budget.
+the ordering budget. Rebuilt roots are written 64 to a job. Validation counts the names that bind a new directory; only
+when they are fewer than the new directories do records say which one is left
+out.
 
 ## references/
 
@@ -113,8 +123,9 @@ references belong to [Objects](../objects/README.md).
 | Ordering record | fixed 96 bytes: serial, version, tag (1 new-inode count, 2 effect total), length, value flag, tally, optional 73-byte value, reserved zeros | [`record.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/reference_count/record.rs) |
 | Pending map | at most `maximum_pending_records` rows in memory | [`runs.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/reference_count/runs.rs) |
 | Runs | sorted spilled batches merged into tiers; the newer row wins on equal keys; at most 32 tiers | [`runs.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/reference_count/runs.rs), [`merge.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/reference_count/merge.rs) |
+| Release | inodes left without a name and, below a directory, what only it held. With backed serial state the records are searched for them only when the operation removed a binding, and the base's count is read only for an inode that lost more bindings than it gained. Only a directory is queued to be walked, and one whose last page is empty is not opened | [`reference_count_index/release.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/reference_count_index/release.rs) |
 | Ordering backing | caller-supplied run storage with one byte account, released exactly once; `FileBacking` is the local implementation | [`backing.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/reference_count/backing.rs) |
-| Indexed state | with backed serial state, the same meanings in caller records instead of runs | [`reduce.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/reference_count_index/reduce.rs), [`operation.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/reference_count/operation.rs) |
+| Indexed state | with backed serial state, the binding effects in caller records instead of runs: one record for each inode whose bindings change, with how many it gained and lost, written 64 to a job in serial order and read back in pages of 64. A pass must meet exactly as many as were written. The final rows join these records with the values of the input and the rebuilt directory roots, each read once in serial order, and ask the input which of the inodes are new ([`rows.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/reference_count_index/rows.rs)) | [`reduce.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/reference_count_index/reduce.rs), [`operation.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/reference_count/operation.rs) |
 
 ## statistics.rs
 

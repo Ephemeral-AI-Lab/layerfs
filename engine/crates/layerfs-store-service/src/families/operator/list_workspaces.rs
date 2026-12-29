@@ -40,6 +40,9 @@ pub struct WorkspaceView {
     pub binding: BranchSnapshot,
     pub activity: &'static str,
     pub mounted: bool,
+    /// Why the Workspace is broken, when it is (a failed kernel request
+    /// stopped its FUSE mount, or its overlay failed for good).
+    pub broken: Option<String>,
     pub directory: Option<String>,
     /// Changed inodes and names not yet captured, when observed.
     pub dirty: Option<(u64, u64)>,
@@ -74,7 +77,7 @@ fn workspace_value(
         .map_or((None, None), |(name, head)| {
             (Some(name.clone()), Some(*head))
         });
-    SdkValue::map([
+    let mut fields = vec![
         ("workspace", SdkValue::text(view.workspace.as_str())),
         ("namespace", SdkValue::Int(view.namespace)),
         ("branch", SdkValue::opt_text(name)),
@@ -113,7 +116,17 @@ fn workspace_value(
             "revision",
             view.revision.map_or(SdkValue::Null, SdkValue::Int),
         ),
-    ])
+    ];
+    if let Some(cause) = &view.broken {
+        fields.push(("broken", SdkValue::Bool(true)));
+        fields.push(("brokenCause", SdkValue::text(cause.as_str())));
+    }
+    SdkValue::Map(
+        fields
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value))
+            .collect(),
+    )
 }
 
 /// The snapshot answer, or `unchanged` when `since` names its version.

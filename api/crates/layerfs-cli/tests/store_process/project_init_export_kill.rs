@@ -266,7 +266,7 @@ fn project_init_worker_sigkill_and_sigint_before_and_after_commit() {
     );
     let _ = worker.root;
     drop(worker);
-    let _ = std::fs::remove_dir_all(&home);
+    common::remove_home(&home);
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
@@ -369,6 +369,6 @@ fn project_init_local_sigkill_after_commit_and_project_export_stops() {
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
 
-    let _ = std::fs::remove_dir_all(&home);
+    common::remove_home(&home);
     let _ = std::fs::remove_dir_all(&scratch);
 }

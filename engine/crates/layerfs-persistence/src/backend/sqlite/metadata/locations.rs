@@ -1,6 +1,6 @@
 //! Bounded locator reads and immutable pack descriptor decoding.
 use crate::backend::error::BackendError;
-use crate::backend::seam::{Param, Record};
+use crate::backend::seam::Record;
 use crate::backend::Transaction;
 use layerfs_content::{ObjectId, ObjectRole};
 use layerfs_storage::{
@@ -8,17 +8,19 @@ use layerfs_storage::{
     policy,
     port::PersistenceError,
 };
-use std::collections::BTreeSet;
-const LOCATE_PREFIX: &str = "SELECT CASE WHEN (CASE WHEN typeof(o.object_id)='blob' THEN length(CAST(o.object_id AS BLOB)) ELSE NULL END)=32 THEN o.object_id END,o.role,o.canonical_length,o.group_number,o.record_number,p.pack_id,p.domain,CASE WHEN (CASE WHEN typeof(p.digest)='blob' THEN length(CAST(p.digest AS BLOB)) ELSE NULL END)=32 THEN p.digest END,p.length FROM object_location o JOIN pack p ON p.pack_id=o.pack_id WHERE o.object_id IN";
-const LOCATE_ONE: &str = "SELECT CASE WHEN (CASE WHEN typeof(o.object_id)='blob' THEN length(CAST(o.object_id AS BLOB)) ELSE NULL END)=32 THEN o.object_id END,o.role,o.canonical_length,o.group_number,o.record_number,p.pack_id,p.domain,CASE WHEN (CASE WHEN typeof(p.digest)='blob' THEN length(CAST(p.digest AS BLOB)) ELSE NULL END)=32 THEN p.digest END,p.length FROM object_location o JOIN pack p ON p.pack_id=o.pack_id WHERE o.object_id IN(?)";
-fn locate_sql(count: usize) -> String {
-    format!(
-        "{}({})",
-        LOCATE_PREFIX,
-        std::iter::repeat_n("?", count)
-            .collect::<Vec<_>>()
-            .join(",")
-    )
+/// Locators with their packs' descriptors, by identity. Plain columns: a row
+/// is found by its 32-byte key, and [`typed_location`] refuses a value of
+/// another type or width, which the tables' own checks never let in.
+const LOCATE: &str = "SELECT o.object_id,o.role,o.canonical_length,o.group_number,o.record_number,p.pack_id,p.domain,p.digest,p.length FROM object_location o JOIN pack p ON p.pack_id=o.pack_id WHERE o.object_id IN";
+/// How many identities a locate statement names for `count` of them: a power
+/// of two or one of three equal steps up to the next, at least `count` and at
+/// most `limit`. A connection keeps its prepared statements by their text, so
+/// a demand finds its statement whatever number of identities it lacks, and a
+/// connection keeps four texts per doubling, 44 up to
+/// [`policy::READ_OBJECT_LIMIT`], instead of one per number.
+pub fn locate_width(count: usize, limit: usize) -> usize {
+    let step = (count.next_power_of_two() / 8).max(1);
+    count.next_multiple_of(step).min(limit)
 }
 
 pub(crate) fn info(r: &Record, start: usize) -> Result<PackInfo, BackendError> {
@@ -45,20 +47,7 @@ pub(crate) fn read(
     ids: &[ObjectId],
     out: &mut Vec<LocatedObject>,
 ) -> Result<(), PersistenceError> {
-    if ids.len() > policy::READ_OBJECT_LIMIT {
-        return Err(PersistenceError::Malformed);
-    }
-    if let [id] = ids {
-        tx.input_limit(1, 256, 2)?;
-        let bytes = id.as_bytes().as_slice();
-        let found = tx.mapped(LOCATE_ONE, &[&bytes], 32, 1, typed_location)?;
-        out.extend(found);
-        return Ok(());
-    }
-    locate_rows(tx, ids, |row| {
-        out.push(locate_row(&row, row_id(&row)?)?);
-        Ok(())
-    })
+    locate_rows(tx, ids, out, typed_location)
 }
 
 pub(crate) fn diagnostic_rows(
@@ -66,65 +55,40 @@ pub(crate) fn diagnostic_rows(
     ids: &[ObjectId],
 ) -> crate::diagnostic::reader::LocationRows {
     let mut found = Vec::new();
-    locate_rows(tx, ids, |row| {
-        let id = row_id(&row)?;
-        found.push((id, locate_row(&row, id)));
-        Ok(())
+    locate_rows(tx, ids, &mut found, |row| {
+        let id = ObjectId::from_bytes(crate::backend::sqlite::session::rows::blob(row, 0)?)
+            .map_err(|_| BackendError::Integrity)?;
+        Ok((id, typed_location(row).map_err(PersistenceError::from)))
     })?;
     Ok(found)
 }
 
-fn row_id(row: &Record) -> Result<ObjectId, PersistenceError> {
-    ObjectId::from_bytes(&row.get::<Vec<u8>>(0)?).map_err(|_| PersistenceError::Malformed)
-}
-
-fn locate_row(r: &Record, object_id: ObjectId) -> Result<LocatedObject, PersistenceError> {
-    let pack = info(r, 5)?;
-    let role =
-        ObjectRole::from_code(u8::try_from(r.get::<i64>(1)?).map_err(|_| BackendError::Integrity)?)
-            .map_err(|_| PersistenceError::Malformed)?;
-    let canonical_length =
-        usize::try_from(r.get::<i64>(2)?).map_err(|_| BackendError::Integrity)?;
-    let group_number = usize::try_from(r.get::<i64>(3)?).map_err(|_| BackendError::Integrity)?;
-    let record_number = usize::try_from(r.get::<i64>(4)?).map_err(|_| BackendError::Integrity)?;
-    Ok(LocatedObject {
-        location: ObjectLocation {
-            object_id,
-            role,
-            canonical_length,
-            pack_id: pack.pack_id,
-            group_number,
-            record_number,
-            base: None,
-        },
-        pack,
-    })
-}
-
-fn locate_rows(
+fn locate_rows<T>(
     tx: &Transaction<'_>,
     ids: &[ObjectId],
-    mut row: impl FnMut(Record) -> Result<(), PersistenceError>,
+    out: &mut Vec<T>,
+    mut decode: impl FnMut(&rusqlite::Row<'_>) -> Result<T, BackendError>,
 ) -> Result<(), PersistenceError> {
     if ids.len() > policy::READ_OBJECT_LIMIT {
         return Err(PersistenceError::Malformed);
     }
-    let ids: Vec<_> = ids
-        .iter()
-        .copied()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    for page in ids.chunks(tx.input_limit(1, 256, 2)?) {
-        let sql = locate_sql(page.len());
-        for found in tx.query(
-            &sql,
-            page.iter()
-                .map(|id| Param::Bytes(id.as_bytes().to_vec()))
-                .collect(),
-        )? {
-            row(found)?;
-        }
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    let limit = tx.input_limit(1, 256, 2)?;
+    for page in ids.chunks(limit) {
+        // The last identity fills the statement up: an identity named again
+        // finds the row it found before, once.
+        let width = locate_width(page.len(), limit);
+        let named = page.iter().chain(std::iter::repeat(&page[page.len() - 1]));
+        let keys: Vec<&[u8]> = named.take(width).map(|id| &id.as_bytes()[..]).collect();
+        let values: Vec<&dyn rusqlite::ToSql> = keys.iter().map(|key| key as _).collect();
+        let sql = format!("{LOCATE}({}?)", "?,".repeat(width - 1));
+        let bytes = keys.iter().map(|key| key.len() as u64).sum();
+        let found = tx
+            .prepare(&sql)?
+            .mapped_bulk(&values, bytes, page.len(), &mut decode)?;
+        out.extend(found);
     }
     Ok(())
 }

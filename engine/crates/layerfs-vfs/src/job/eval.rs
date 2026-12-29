@@ -1,5 +1,5 @@
 //! Owner-job evaluation: current local rows over supplied immutable base facts.
-use crate::{BaseFacts, Need, Refusal, Time, WorkspaceError, WorkspaceResult};
+use crate::{BaseFacts, BaseView, Need, Refusal, Time, WorkspaceError, WorkspaceResult};
 use layerfs_content::filesystem::PathName;
 use layerfs_content::ContentError;
 use layerfs_overlay::{
@@ -12,6 +12,12 @@ use layerfs_overlay::{
 pub(crate) struct Eval<'a> {
     pub rows: SourceRows<'a>,
     pub facts: &'a BaseFacts,
+    /// The job's own base read from memory only: it answers what `facts`
+    /// lacks where it is asked, without another round. What memory does not
+    /// hold is a need.
+    pub resident: Option<&'a BaseView>,
+    /// The base inode of the name `resident` answered last.
+    pub named: Option<Inode>,
     pub root: u64,
     pub open_serial: Option<u64>,
     /// The kernel connection whose retained parent index this job may read.
@@ -32,13 +38,17 @@ impl Eval<'_> {
         if let Some(row) = self.rows.inode(serial)? {
             return Ok(Some(Some(row)));
         }
-        match self.facts.inode(serial) {
-            Some(fact) => Ok(Some(fact.clone())),
-            None => {
-                self.need(Need::Inode(serial));
-                Ok(None)
-            }
+        if let Some(fact) = self.facts.inode(serial) {
+            return Ok(Some(fact.clone()));
         }
+        if let Some(named) = self.named.take_if(|named| named.serial == serial) {
+            return Ok(Some(Some(named)));
+        }
+        if let Some(Ok(fact)) = self.resident.map(|base| base.base_inode(serial)) {
+            return Ok(Some(fact));
+        }
+        self.need(Need::Inode(serial));
+        Ok(None)
     }
     /// A removed inode keeps a row with no references; the root has none by
     /// canonical grammar and cannot be removed.
@@ -73,11 +83,15 @@ impl Eval<'_> {
         if parent.is_some_and(|inode| self.rows.source().created_above(inode.born)) {
             return Some(None);
         }
-        let fact = self.facts.name(serial, name);
-        if fact.is_none() {
-            self.need(Need::Name(serial, name.clone()));
+        if let Some(fact) = self.facts.name(serial, name) {
+            return Some(fact);
         }
-        fact
+        if let Some(Ok(named)) = self.resident.map(|base| base.base_binding(serial, name)) {
+            self.named = named;
+            return Some(self.named.as_ref().map(|named| named.serial));
+        }
+        self.need(Need::Name(serial, name.clone()));
+        None
     }
     /// Current view binding of one name.
     pub fn bound(
@@ -143,32 +157,23 @@ impl Eval<'_> {
     }
 }
 /// The parent's final value after one entry change at `now`. `added` and
-/// `removed` are the kinds of the binding the directory gains and loses, so
-/// its entry count and its child-directory count move in the same row, in
-/// the transaction that changes the binding. A count that would leave its
-/// range is a definite error, never a clamped value.
+/// `removed` update `entries` in the same row; an out-of-range count is a
+/// definite error, never clamped.
 pub(crate) fn touched(
     parent: &Inode,
     now: Time,
-    added: Option<InodeKind>,
-    removed: Option<InodeKind>,
+    added: bool,
+    removed: bool,
 ) -> WorkspaceResult<Inode> {
-    let moved = |count: u64, added: bool, removed: bool| {
-        count
-            .checked_add(u64::from(added))
-            .and_then(|count| count.checked_sub(u64::from(removed)))
-    };
-    let directory = |kind: Option<InodeKind>| kind == Some(InodeKind::Directory);
-    let entries = moved(parent.entries, added.is_some(), removed.is_some())
+    let entries = parent
+        .entries
+        .checked_add(u64::from(added))
+        .and_then(|count| count.checked_sub(u64::from(removed)))
         .ok_or(ContentError::InvalidRecord("directory entry count"))?;
-    let subdirs = moved(parent.subdirs, directory(added), directory(removed))
-        .filter(|subdirs| *subdirs <= entries)
-        .ok_or(ContentError::InvalidRecord("directory child count"))?;
     Ok(Inode {
         mtime_seconds: now.seconds,
         mtime_nanoseconds: now.nanoseconds,
         entries,
-        subdirs,
         ..parent.clone()
     })
 }

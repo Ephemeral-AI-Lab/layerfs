@@ -1,10 +1,10 @@
 //! #41: the bounded mark on PostgreSQL at its edges. PostgreSQL hands the
-//! Store's locators in signed-prefix order, so the blocks of 512 a mark
-//! finds identities by are cut in that order, and the identities whose first
-//! byte is 0x80 or more come first. These Stores sit on a block, on one read
-//! of 16 blocks and on two, and retain the identities at every such edge and
-//! at the wrap between the two halves; then every object of a Store is
-//! reached, some of them many times.
+//! Store's locators in the order of the unique `object_location_object_id`
+//! key, the identities' bytes (#1417), so the blocks of 512 a mark finds
+//! identities by are cut in byte order. These Stores sit on a block, on one
+//! read of 16 blocks and on two, and retain the identities at every such
+//! edge (ranks 511/512, 8191/8192, 16383/16384 in byte order); then every
+//! object of a Store is reached, some of them many times.
 //!
 //! Each test creates disposable schemas. Needs `LAYERFS_TEST_POSTGRES_URL`;
 //! NOT_RUN without it.
@@ -165,15 +165,6 @@ fn leaf(handles: &PostgresHandles, files: &[ObjectId]) -> ObjectId {
     object.id()
 }
 
-/// PostgreSQL's locator order: the signed first eight bytes, then all bytes.
-fn signed_key(id: &ObjectId) -> (i64, [u8; 32]) {
-    let mut head = [0u8; 8];
-    head.copy_from_slice(&id.as_bytes()[..8]);
-    let mut all = [0u8; 32];
-    all.copy_from_slice(id.as_bytes());
-    (i64::from_be_bytes(head), all)
-}
-
 /// Makes every identity of `roots` the root of a retained Commit.
 fn retain(history: &dyn HistoryCatalog, roots: &[ObjectId]) {
     let (_stack, work, _layer) = project_with_genesis(history, 1, roots[0]);
@@ -186,34 +177,26 @@ fn retain(history: &dyn HistoryCatalog, roots: &[ObjectId]) {
 /// blocks and around two.
 const TOTALS: &[usize] = &[1, 2, 511, 512, 513, 8191, 8192, 8193, 16384, 16385];
 
-/// Only the identities at the edges of the signed-prefix blocks, at the wrap
-/// and at both ends are retained: each is found, and nothing else is.
+/// Only the identities at the edges of the blocks, cut in byte order, and at
+/// both ends are retained: each is found, and nothing else is.
 #[test]
-fn sparse_roots_at_block_edges_and_the_wrap() {
+fn sparse_roots_at_block_edges() {
     let Some(url) = url() else { return };
     for &total in TOTALS {
         let schema = Schema::new(url.clone(), &format!("edge{total}"));
         let handles = schema.create(BINDING, CURSOR);
         let files: Vec<_> = (0..total as u64).map(small_file).collect();
         publish_files(&handles, &files);
-        let mut signed: Vec<ObjectId> = files.iter().map(FinalizedObject::id).collect();
-        signed.sort_unstable_by_key(signed_key);
-        let negatives = signed.iter().filter(|id| id.as_bytes()[0] >= 0x80).count();
+        let mut ids: Vec<ObjectId> = files.iter().map(FinalizedObject::id).collect();
+        ids.sort_unstable();
         let mut ranks: Vec<usize> = vec![
             0, 1, 510, 511, 512, 513, 1023, 1024, 1025, 8190, 8191, 8192, 8193, 16383, 16384,
         ];
-        ranks.extend([
-            negatives.saturating_sub(2),
-            negatives.saturating_sub(1),
-            negatives,
-            negatives + 1,
-            total.saturating_sub(2),
-            total - 1,
-        ]);
+        ranks.extend([total.saturating_sub(2), total - 1]);
         let kept: BTreeSet<ObjectId> = ranks
             .iter()
             .filter(|rank| **rank < total)
-            .map(|rank| signed[*rank])
+            .map(|rank| ids[*rank])
             .collect();
         let mut roots: Vec<ObjectId> = kept.iter().copied().collect();
         roots.reverse();
@@ -222,7 +205,7 @@ fn sparse_roots_at_block_edges_and_the_wrap() {
         assert_eq!(
             mark.objects().objects(),
             kept.iter().copied().collect::<Vec<_>>(),
-            "total {total} negatives {negatives}"
+            "total {total}"
         );
         assert_eq!(mark.objects().len(), kept.len(), "total {total}");
     }

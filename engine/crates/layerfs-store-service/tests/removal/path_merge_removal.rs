@@ -7,6 +7,7 @@
 //! leaves the path visible.
 use crate::support;
 
+use layerfs_content::filesystem::FilesystemResources;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store_service::lookup;
 use std::fs;
@@ -72,6 +73,18 @@ fn rows(fixture: &Fixture, table: &str) -> i64 {
             row.get(0)
         })
         .unwrap()
+}
+
+/// Every path marker of the installed Store: its path and its frontier.
+fn markers(fixture: &Fixture) -> Vec<(Vec<u8>, i64)> {
+    let connection = rusqlite::Connection::open(&fixture.host.config.path).unwrap();
+    let mut statement = connection
+        .prepare("SELECT path, frontier_serial FROM path_removed ORDER BY path")
+        .unwrap();
+    let rows = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap();
+    rows.map(Result::unwrap).collect()
 }
 
 fn merge(fixture: &Fixture, left: &str, right: &str, name: &str) -> Result<SdkValue, SdkRefusal> {
@@ -148,6 +161,60 @@ fn publishing_an_at_or_below_commit_yields_a_hidden_layer_and_a_layer_headed_mou
     absent(&fixture, "layer", "/a");
     assert_eq!(visible(&fixture, "layer", "/n"), "n");
     assert_eq!(visible(&fixture, "layer", "/b"), "b\n");
+    fixture.cleanup();
+}
+
+/// A hidden folder whose files, with the folder and its parent, are one row
+/// more than the reference rows a tree update holds in memory. Every merge
+/// and publication of a head from before the hide takes the folder out of
+/// that head's tree, so each was refused, and `main` could never move again.
+#[test]
+fn a_hidden_folder_past_the_rows_held_in_memory_still_merges_and_publishes() {
+    let files = FilesystemResources::default().maximum_pending_records - 1;
+    let fixture = Fixture::new("t123c-large", |source| {
+        fs::create_dir(source.join("big")).unwrap();
+        for file in 0..files {
+            fs::write(source.join(format!("big/f{file}")), format!("{file}\n")).unwrap();
+        }
+        fs::write(source.join("b"), "b\n").unwrap();
+        files + 2
+    });
+    for branch in ["left", "right"] {
+        fixture.fork(branch);
+        fixture.apply(branch, vec![write(&format!("/{branch}"), "x\n")]);
+    }
+    remove(&fixture, "/big");
+
+    // Both sides and their base still hold the folder.
+    for (left, right, name) in [("left", "right", "lr"), ("right", "left", "rl")] {
+        merge(&fixture, left, right, name).unwrap_or_else(|refusal| panic!("{name}: {refusal:?}"));
+        absent(&fixture, name, "/big/f0");
+        absent(&fixture, name, &format!("/big/f{}", files - 1));
+        assert_eq!(visible(&fixture, name, "/left"), "x\n");
+        assert_eq!(visible(&fixture, name, "/right"), "x\n");
+        assert_eq!(visible(&fixture, name, "/b"), "b\n");
+    }
+
+    // A Commit from before the hide is published over a Layer from before
+    // it, then a later one of the same Branch over that publication.
+    let publish = |branch: &str| {
+        let published = fixture.call("branch.publish", vec![("branch", text(branch))]);
+        assert_eq!(published.get_text("kind"), Some("Added"), "{published:?}");
+    };
+    publish("left");
+    let refusal = read(&fixture, "main", "/big/f0").expect_err("the folder is hidden on main");
+    assert_eq!(refusal.code, "Removed", "{refusal:?}");
+    // The head moves after the Workspace binds, so its Commit merges.
+    let moved = || {
+        fixture.apply("left", vec![write("/later", "x\n")]);
+    };
+    fixture.workspace_commit("left", &[Change::Create("/work", b"x\n")], 43, moved);
+    publish("left");
+    absent(&fixture, "main", "/big/f0");
+    for path in ["/left", "/later", "/work"] {
+        assert_eq!(visible(&fixture, "main", path), "x\n");
+    }
+    assert_eq!(visible(&fixture, "main", "/b"), "b\n");
     fixture.cleanup();
 }
 
@@ -234,11 +301,12 @@ fn a_merge_that_cannot_materialize_a_whiteout_is_refused_removed() {
     // the sides cannot whiteout it, so the merge refuses `Removed` with the
     // full element instead of building a tree that leaves it visible.
     let stack = lookup::project(&fixture.service.store, "installed").expect("installed project");
-    fixture
-        .service
-        .store
-        .history()
-        .mark_path_removed(stack.id, b"../bad", 1_000_000, 7)
+    rusqlite::Connection::open(&fixture.host.config.path)
+        .expect("the Store file")
+        .execute(
+            "INSERT INTO path_removed VALUES (?1, zeroblob(32), CAST('../bad' AS BLOB), 1000000, 7)",
+            [stack.id.as_slice()],
+        )
         .expect("write the malformed marker");
     let refusal = merge(&fixture, "left", "right", "merged")
         .expect_err("the merge cannot materialize the whiteout");
@@ -277,6 +345,7 @@ fn a_merge_and_a_removal_started_together_never_leave_the_path_visible() {
         fixture.apply(&left, vec![write(&format!("/l-{round}"), "l\n")]);
         fixture.apply(&right, vec![write(&format!("/r-{round}"), "r\n")]);
 
+        let before = markers(&fixture);
         // A deterministic barrier starts the merge and the removal together.
         let barrier = std::sync::Barrier::new(2);
         let (merge_result, remove_result) = std::thread::scope(|scope| {
@@ -294,15 +363,29 @@ fn a_merge_and_a_removal_started_together_never_leave_the_path_visible() {
         });
 
         // The loser retries: a removal refused by the live merge (or its
-        // operation) is repeated after it, and a merge refused by the epoch
-        // fence is repeated with the marker in place.
+        // operation), or because the whole merge landed after the removal
+        // checked the project's heads (`Conflict`; `path_checked_heads.rs`
+        // forces that order), is repeated after it, and a merge refused by
+        // the epoch fence is repeated with the marker in place.
         if let Err(refusal) = &remove_result {
-            assert!(
-                matches!(
-                    refusal.code.as_str(),
-                    "MountsActive" | "Busy" | "Unresolved"
-                ),
-                "round {round}: {refusal:?}"
+            match refusal.code.as_str() {
+                "MountsActive" | "Busy" | "Unresolved" => {}
+                "Conflict" => {
+                    assert!(
+                        refusal.message.contains("project heads"),
+                        "round {round}: {refusal:?}"
+                    );
+                    assert!(
+                        merge_result.is_ok(),
+                        "round {round}: no merge landed, yet a head moved: {merge_result:?}"
+                    );
+                }
+                _ => panic!("round {round}: {refusal:?}"),
+            }
+            assert_eq!(
+                markers(&fixture),
+                before,
+                "round {round}: a refused removal wrote a marker: {refusal:?}"
             );
             remove(&fixture, "/a");
         }

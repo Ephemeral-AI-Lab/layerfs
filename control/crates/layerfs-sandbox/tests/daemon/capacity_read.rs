@@ -109,7 +109,7 @@ enum Behavior {
     SilentEnd,
 }
 
-const TRICKLE: Duration = Duration::from_millis(400);
+const TRICKLE: Duration = Duration::from_millis(200);
 
 /// A stand-in daemon at its own loopback port.
 fn daemon(answer: Behavior) -> (SocketAddr, Arc<Seen>) {
@@ -192,12 +192,13 @@ fn serve(stream: TcpStream, answer: Behavior, seen: &Seen) {
 }
 
 /// Keeps the far side waiting without ever completing a record, until it ends
-/// the connection itself.
+/// the connection itself: the length of a valid record of 64 bytes, then one
+/// byte of it at a time.
 fn trickle(raw: &mut TcpStream, seen: &Seen) {
-    let byte = [0u8; 1];
-    for _ in 0..20 {
+    let _ = raw.write_all(&64u16.to_be_bytes());
+    for _ in 0..40 {
         std::thread::sleep(TRICKLE);
-        if raw.write_all(&byte).and_then(|()| raw.flush()).is_err() {
+        if raw.write_all(&[0u8]).and_then(|()| raw.flush()).is_err() {
             seen.fenced.store(true, Ordering::SeqCst);
             return;
         }
@@ -205,8 +206,7 @@ fn trickle(raw: &mut TcpStream, seen: &Seen) {
 }
 
 /// Sandbox `s1`'s folder in `home`, recording the daemon keys its queries
-/// read (`control.json`) and, with `forward`, the record that reaches its
-/// daemon through that forward.
+/// read (`control.json`).
 fn sandbox_folder(home: &Path, endpoint: SocketAddr, registered: bool) {
     let dir = paths::sandbox_dir(home, "s1");
     std::fs::create_dir_all(&dir).unwrap();
@@ -224,7 +224,7 @@ fn sandbox_folder(home: &Path, endpoint: SocketAddr, registered: bool) {
     if registered {
         // records layout 4: the environment, and its daemon of Store `shop`
         let record = SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("name", t("s1")),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("id", t("s-1")),
@@ -245,6 +245,8 @@ fn sandbox_folder(home: &Path, endpoint: SocketAddr, registered: bool) {
             &SdkValue::map([("name", t("layerfs-0-s1"))]),
         )
         .unwrap();
+        // the incarnation this process's state is of
+        keys::save_daemon_keys(&daemon, &keys).unwrap();
     }
 }
 
@@ -274,6 +276,10 @@ fn a_trickling_daemon_is_fenced_at_the_deadline() {
     let refused = capacity::read(&home, &record("s1"), endpoint).err();
     let elapsed = at.elapsed();
     assert!(refused.is_some(), "{refused:?}");
+    assert!(
+        elapsed >= capacity::WAIT,
+        "refused before its deadline: {refused:?} after {elapsed:?}"
+    );
     assert!(
         elapsed < capacity::WAIT + Duration::from_millis(1500),
         "the read outlived its deadline: {elapsed:?}"
@@ -326,7 +332,6 @@ fn the_worker_s_side_reads_the_capacity_model() {
         deploy: None,
         postgresql: None,
         message: Message::Absent,
-        started: None,
         reach_hint: None,
         others: Vec::new(),
     };
@@ -399,7 +404,7 @@ fn a_process_ends_the_sessions_of_the_sandboxes_it_reached() {
     let (endpoint, seen) = daemon(Behavior::Model);
     let dial = dial(endpoint);
     let first = dial.open().unwrap();
-    // a forwarded Sandbox: its daemon is in a machine, never on this Mac
+    // a daemon this process reached
     let directory = tempdir("registry");
     let state = Arc::new(SandboxState {
         id: "s1".to_owned(),
@@ -520,10 +525,16 @@ fn a_quarantined_connection_attempts_nothing() {
 }
 
 /// A close here has no mounted Workspace to drain.
-struct NoDrain;
+pub(crate) struct NoDrain;
 
 impl layerfs_sandbox::lifecycle::serve::WorkspaceDrain for NoDrain {
-    fn drain(&self, _: &layerfs_sandbox::route::machine::Host, _: &str) {}
+    fn drain(
+        &self,
+        _: &layerfs_sandbox::route::machine::Host,
+        _: &str,
+        _: &layerfs_store::data::project::record::discovery::Guard,
+    ) {
+    }
 }
 
 /// `what`'s outcome: an answer, or its refusal.

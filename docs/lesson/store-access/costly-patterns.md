@@ -35,7 +35,7 @@ and these calls ran 57–419× slower than on SQLite (5–33× locally) (measure
 | 5 | One base-file read per changed file | 725 trips, ~1.2 s on C4 (estimated) | Fixed |
 | 6 | Reading a whole deleted subtree | 1,417 pages read to write 4 objects (measured) | Open |
 | 7 | Very large statements on a long-lived connection | ~15 MiB more retained on B4 (measured) | Fixed |
-| 8 | Locate, then read, as two trips | joining them saved nothing (measured) | Lesson only |
+| 8 | Locate, then read, as two trips | joining them saved nothing in a Commit (measured); 4 of 9 trips of random reads of a large file (measured) | Fixed for reads (#412) |
 | 9 | Cold per-item reader reads | 25–34 trips (measured) | Open |
 | 10 | A per-item loop hidden by a cache or size threshold | 31,041 trips, Init of 10k files in one directory (measured) | Open, #818 |
 | 11 | Fetching what the call already computed | 10,142 locates, Init of 10k files (measured) | Open, #818 |
@@ -50,7 +50,7 @@ and these calls ran 57–419× slower than on SQLite (5–33× locally) (measure
 
 - **What it looks like.** After the Save, a walk over the old and new roots reads
   each changed directory version with its own locate and value read:
-  `collect_new_bindings` (`engine/crates/layerfs-store-service/src/workspace/commit/hints.rs`)
+  `record_new_bindings` (`engine/crates/layerfs-store-service/src/workspace/commit/hints.rs`)
   over `new_bindings` (`core/crates/layerfs-content/src/compare/tree.rs`).
 - **Cost seen.** C4s4 (10,000 files added in 3,942 directories): 15,570 locates and
   1,558 value reads at `ca4be0bf3c`, about 15 s (estimated). After F1 the
@@ -172,11 +172,17 @@ and these calls ran 57–419× slower than on SQLite (5–33× locally) (measure
   (`pipeline` in `engine/crates/layerfs-persistence/src/backend/postgresql/session/pipeline.rs`).
   Joining helps only where the locate is still its own sequential trip, such as an
   uncached read that locates and then fetches each object; count that path first.
-  #818 found one: the SDK's control reader (session 0) caches nothing
+  A cold random read is such a path: it took a locate and a range statement, one
+  waiting for the other, and takes one statement since the locate carries the chunk
+  groups (`carried_packs.sql`, #412). A read-ahead step of 8 MiB is one too, but a
+  statement with all its groups stays open three times as long, so it carries none.
+  #818 found another: the SDK's control reader (session 0) caches nothing for a
+  demand outside a call's own caches
   (`ReadSession::cached`, `engine/crates/layerfs-store-service/src/workspace/bind/reader.rs`),
   so each object read is a locate, then a pack fetch (pattern 15).
-- **Status.** In Commit construction, landed in #820 as a measured miss. For the
-  uncached SDK reader, joining is proposed in #818 (open).
+- **Status.** In Commit construction, landed in #820 as a measured miss. Fixed for
+  cold reads of a few chunks (#412). For the uncached SDK reader's metadata,
+  joining is proposed in #818 (open).
 
 ### 9. Cold per-item reader reads
 

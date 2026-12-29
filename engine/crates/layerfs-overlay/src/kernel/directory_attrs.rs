@@ -8,7 +8,7 @@ use crate::{
 /// One seek by serial in the existing (inode,generation) primary key. The
 /// fixed statement accepts one bounded JSON array of nonnegative integers.
 const INODES: &str = "SELECT i.inode,i.kind,i.mode,i.mtime_seconds,i.mtime_nanoseconds,i.nlink,
-    i.size,i.inherited_cutoff,i.born,i.entries,i.subdirs
+    i.size,i.inherited_cutoff,i.born,i.entries
     FROM json_each(?1) AS requested JOIN fs_inode i ON i.inode=requested.value
     AND i.generation=(SELECT max(j.generation) FROM fs_inode j
         WHERE j.inode=requested.value AND j.generation>?2 AND j.generation<=?3)";

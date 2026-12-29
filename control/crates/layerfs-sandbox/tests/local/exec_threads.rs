@@ -2,7 +2,7 @@
 //! start (layerfs-project#213): the command is the error, with nothing
 //! launched, and the same Sandbox runs it once threads are admitted.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::thread_limit;
+use crate::thread_limit::{self, running};
 use layerfs_os::process::LocalProcess;
 use layerfs_sandbox::process::Sandbox;
 use layerfs_sandbox::{CommandIdentity, ContainerId, ExecRequest, RuntimeError};
@@ -20,7 +20,7 @@ fn exec_copy(copy: &thread_limit::Copy) {
     let request = request(&base);
     copy.ready();
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let (before, tasks) = (open_fds(), threads());
+    let (before, tasks) = (open_fds(), running());
     let refused = match sandbox.run(&request, &mut out, &mut err) {
         Ok(exit) => format!("ran with code {}", exit.code),
         Err(failure) => {
@@ -37,7 +37,7 @@ fn exec_copy(copy: &thread_limit::Copy) {
         out.len(),
         err.len(),
         open_fds(),
-        threads()
+        running()
     ));
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let exit = sandbox.run(&request, &mut out, &mut err).unwrap();
@@ -47,7 +47,7 @@ fn exec_copy(copy: &thread_limit::Copy) {
         String::from_utf8_lossy(&out),
         String::from_utf8_lossy(&err),
         base.join("ran").exists(),
-        threads()
+        running()
     ));
 }
 
@@ -134,11 +134,6 @@ fn request(base: &Path) -> ExecRequest {
         directory: base.display().to_string(),
         stdin: None,
     }
-}
-
-/// The threads of this process (Linux's `/proc`; 0 elsewhere).
-fn threads() -> usize {
-    std::fs::read_dir("/proc/self/task").map_or(0, |tasks| tasks.count())
 }
 
 /// The descriptors this process holds (Linux's `/proc`; 0 elsewhere).

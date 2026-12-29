@@ -178,3 +178,66 @@ fn reused_and_poisoned_decode_regions_give_byte_identical_output() {
         start.elapsed().as_secs_f64() * 1e6 / 64.0
     );
 }
+
+/// A read hands its decoder to the next read as it is, also to one on another
+/// thread and also after a decode that failed or came out short. The next
+/// output must be a fresh decoder's, and a decode that is refused must hand out
+/// no byte: not its own, not an earlier object's, not what the buffer held.
+#[test]
+fn a_kept_decoder_decodes_like_a_fresh_one_after_failed_decodes() {
+    let capacities = StorageCapacities::from_policy(StoragePolicy::new(1, 131_072, 8, 4)).unwrap();
+    let profile = CodecProfile::whole_file(&capacities);
+    let frames = frames(&mut CompressionWorkspace::new().unwrap(), profile);
+    let fresh = decoded(
+        &mut DecompressionWorkspace::new().unwrap(),
+        profile,
+        &frames,
+    );
+    let inputs = inputs();
+    let mut refused = Vec::new();
+    for (at, frame) in frames[..6].iter().enumerate() {
+        let mut damaged = frame.clone();
+        let middle = damaged.len() / 2;
+        damaged[middle] ^= 0x55;
+        let (length, base) = match at {
+            4 => (50_000, Some(&inputs[1])),
+            5 => (inputs[3].len(), Some(&inputs[0])),
+            _ => (inputs[at].len(), None),
+        };
+        refused.push((damaged, length, base));
+    }
+    // An intact frame against a base it was not made from.
+    refused.push((frames[4].clone(), 50_000, Some(&inputs[0])));
+    // Frames of fewer bytes than asked for: by the header, by the frame's
+    // length, and one whose header claims 100 bytes more than it decodes to.
+    refused.push((frames[3].clone(), 50_000, None));
+    refused.push((frames[1][..frames[1].len() - 5].to_vec(), 60_000, None));
+    let mut claims = frames[1].clone();
+    assert_eq!(claims[4] & 0xe0, 0x60, "one segment, a size of two bytes");
+    let size = u16::from_le_bytes([claims[5], claims[6]]);
+    assert_eq!(usize::from(size) + 256, 60_000);
+    claims[5..7].copy_from_slice(&(size + 100).to_le_bytes());
+    refused.push((claims, 60_100, None));
+    let mut kept = DecompressionWorkspace::new().unwrap();
+    for (at, (frame, length, base)) in refused.iter().enumerate() {
+        let mut out = vec![0xee; 3 + length];
+        out.truncate(3);
+        let base = base.map(Vec::as_slice);
+        let result = kept.decompress_onto(profile, frame, *length, base, &mut out);
+        assert!(result.is_err(), "frame {at} is refused");
+        assert_eq!(out, [0xee; 3], "frame {at} handed out bytes");
+        // The next object goes to the very same buffer.
+        kept.decompress_onto(profile, &frames[3], inputs[3].len(), None, &mut out)
+            .unwrap();
+        assert_eq!(out[3..], inputs[3], "after refusing frame {at}");
+        let (output, workspace) = std::thread::scope(|scope| {
+            let (frames, mut workspace) = (&frames, kept);
+            scope
+                .spawn(move || (decoded(&mut workspace, profile, frames), workspace))
+                .join()
+                .unwrap()
+        });
+        assert_eq!(output, fresh, "after refusing frame {at}");
+        kept = workspace;
+    }
+}

@@ -6,7 +6,6 @@ use crate::admin::record::settle;
 use crate::admin::record::store::StoreRecord;
 use crate::admin::route::executor::{self, Executor};
 use crate::admin::stage::stage;
-use crate::backup::copy as remote;
 use crate::backup::copy::link::StoreLink;
 use crate::data::project::record::project::ProjectRecord;
 use crate::data::project::record::restored::{self, records, Found, Restored};
@@ -14,7 +13,7 @@ use layerfs_home::disk::{self, paths};
 use layerfs_home::record::intent::Op;
 use layerfs_home::record::settle::Decision;
 use layerfs_home::reply::outcome::failed;
-use layerfs_protocol::sdk::{hex, SdkRefusal, SdkValue};
+use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
@@ -48,40 +47,22 @@ enum InstallState {
     BeforeUnknown,
 }
 
-fn settled_state(
-    destination: &Path,
-    record: &StoreRecord,
-    bucket: &str,
-    op: &Op,
-) -> Result<InstallState> {
-    let resolved_not_installed = op.phase() == "install" || !op.uncertain();
-    let Some(current) = file_identity_if_exists(destination)? else {
-        return Ok(if resolved_not_installed {
-            InstallState::BeforeKnown
-        } else {
+fn settled_state(destination: &Path, op: &Op) -> Result<InstallState> {
+    // A legacy or malformed intent cannot prove a rename. The current
+    // heads may have changed independently of this restore.
+    let Some(staged) = staged_identity(op.args()) else {
+        return Ok(if op.uncertain() {
             InstallState::BeforeUnknown
+        } else {
+            InstallState::BeforeKnown
         });
     };
-    if let Some(staged) = staged_identity(op.args()) {
-        return Ok(if current == staged {
-            InstallState::After
-        } else if resolved_not_installed {
-            InstallState::BeforeKnown
-        } else {
-            InstallState::BeforeUnknown
-        });
-    }
-    if !op.uncertain() {
-        return Ok(InstallState::BeforeKnown);
-    }
-    let linked = record.link(bucket).and_then(|link| link.heads());
-    let now = remote::heads(destination).map_err(failed)?;
-    Ok(if linked.as_deref() != Some(hex(&now).as_str()) {
+    Ok(if file_identity_if_exists(destination)? == Some(staged) {
         InstallState::After
-    } else if op.uncertain() {
-        InstallState::BeforeUnknown
-    } else {
+    } else if op.phase() == "install" || !op.uncertain() {
         InstallState::BeforeKnown
+    } else {
+        InstallState::BeforeUnknown
     })
 }
 
@@ -150,6 +131,16 @@ impl Rebuild {
     /// call after it ends (S3); a lease or mount then goes on
     /// (`settle::settle_dead`, #373 review F7).
     pub(crate) fn refuse_live(&self, home: &Path, ended: &Op) -> Result<()> {
+        if !matches!(
+            settled_state(&self.restored.file, ended)?,
+            InstallState::After
+        ) {
+            return Err(settle::busy(
+                &self.store,
+                ended,
+                "the installed Store changed",
+            ));
+        }
         let entries = paths::store_dir(home, &self.store).join("project");
         for name in paths::names(&entries).map_err(failed)? {
             // an entry that does not read is rewritten or removed as before
@@ -197,7 +188,7 @@ pub(crate) fn settle(home: &Path, record: &StoreRecord, op: &Op) -> settle::Deci
     };
     let file = op.args().get_text("file").unwrap_or_else(|| record.name());
     let destination = paths::store_file(home, record.name());
-    let state = settled_state(&destination, record, bucket, op)?;
+    let state = settled_state(&destination, op)?;
     let left = if op.phase() != "check" || op.uncertain() {
         vec![settle::Leftover {
             kind: settle::Kind::RestoreStaging,

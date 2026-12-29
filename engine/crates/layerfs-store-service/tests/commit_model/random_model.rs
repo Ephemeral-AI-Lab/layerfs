@@ -21,7 +21,17 @@ use adversary::{
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_store_service::store::BoundWorkspace;
 
-const SEEDS: [u64; 8] = [1, 7, 42, 99, 768, 1024, 4096, 65537];
+// Roots from e2abd8b35, newest first. Keep the original workloads fixed.
+const SEEDS: &[(u64, &str)] = &[
+    (1, include_str!("ids/1.txt")),
+    (7, include_str!("ids/7.txt")),
+    (42, include_str!("ids/42.txt")),
+    (99, include_str!("ids/99.txt")),
+    (768, include_str!("ids/768.txt")),
+    (1024, include_str!("ids/1024.txt")),
+    (4096, include_str!("ids/4096.txt")),
+    (65537, include_str!("ids/65537.txt")),
+];
 const OPS: usize = 64;
 const SEED_FILES: &[(&str, &[u8])] = &[("/seed", b"seed\n"), ("/d0/inner", b"inner\n")];
 
@@ -292,15 +302,30 @@ fn run_on(store: &TestStore, seed: u64, steps: &[Step]) -> Recorded {
         store.kind
     );
     Recorded {
-        roots: chain.iter().map(|r| format!("{:?}", r.root)).collect(),
+        roots: chain.iter().map(|r| r.root.to_string()).collect(),
         logical,
     }
 }
 
 #[test]
+fn quick_seed_matches_the_model_on_sqlite() {
+    let store = TestStore::sqlite("random-quick", SEED_FILES);
+    check_seeds(&[store], &SEEDS[..1]);
+}
+
+#[test]
 fn seeded_workloads_match_the_model_on_both_backends() {
+    // Later roots depend on the preceding workloads in this Store.
+    // Running seed 7 first, for example, changes its final root.
     let stores = TestStore::both("random-model", SEED_FILES);
-    for seed in SEEDS {
+    // Rotate prefixes so we replay each selected seed with its original history.
+    // The last turn and LAYERFS_TEST_TURN=all both check the entire sequence.
+    let ends = turn::this_turn("seed prefixes", [2, 3, 4, 6, SEEDS.len()]);
+    check_seeds(&stores, &SEEDS[..*ends.last().unwrap()]);
+}
+
+fn check_seeds(stores: &[TestStore], seeds: &[(u64, &str)]) {
+    for &(seed, ids) in seeds {
         let steps = workload(seed);
         let commits = steps.iter().filter(|s| matches!(s, Step::Commit)).count();
         let recorded: Vec<Recorded> = stores.iter().map(|s| run_on(s, seed, &steps)).collect();
@@ -309,25 +334,33 @@ fn seeded_workloads_match_the_model_on_both_backends() {
             steps.len(),
             recorded.iter().map(|r| r.roots.len()).collect::<Vec<_>>()
         );
-        if let [sqlite, postgres] = &recorded[..] {
-            let differing: Vec<usize> = (0..sqlite.roots.len().max(postgres.roots.len()))
-                .filter(|n| sqlite.roots.get(*n) != postgres.roots.get(*n))
-                .collect();
-            assert!(
-                differing.is_empty(),
-                "seed {seed}: roots differ at Commits {differing:?} (newest first) of {}",
-                sqlite.roots.len()
+        let expected: Vec<_> = ids.lines().collect();
+        for (store, run) in stores.iter().zip(&recorded) {
+            assert_eq!(
+                run.roots.len(),
+                expected.len(),
+                "{:?} seed {seed}: Commit count",
+                store.kind
             );
+            for (index, (root, want)) in run.roots.iter().zip(&expected).enumerate() {
+                assert_eq!(
+                    root, want,
+                    "{:?} seed {seed}: Commit {index} (newest first)",
+                    store.kind
+                );
+            }
+        }
+        if let [sqlite, postgres] = &recorded[..] {
             assert_eq!(
                 sqlite.logical, postgres.logical,
                 "seed {seed}: equal logical sizes"
             );
         }
     }
-    for store in &stores {
-        let rows: usize = SEEDS
+    for store in stores {
+        let rows: usize = seeds
             .iter()
-            .map(|seed| store.chain(store.branch(&format!("s{seed}"))).len())
+            .map(|(seed, _)| store.chain(store.branch(&format!("s{seed}"))).len())
             .sum();
         assert_eq!(
             store.commit_rows(),
@@ -337,5 +370,85 @@ fn seeded_workloads_match_the_model_on_both_backends() {
         assert_eq!(store.duplicate_locators(), 0);
         let failures = store.integrity_failures();
         assert!(failures.is_empty(), "{:?} audit: {failures:#?}", store.kind);
+    }
+}
+
+#[allow(dead_code)]
+#[path = "../../../../../core/crates/layerfs-storage/tests/support/turn.rs"]
+mod turn;
+
+/// Use a fresh Store per seed so selecting a turn cannot change other roots.
+#[test]
+fn seeded_moves_merges_and_hidden_paths() {
+    use layerfs_history::{HistoryError, NodeId};
+    use layerfs_store_service::store::{CommitError, CommitOptions};
+    let text = |s: &str| SdkValue::text(s);
+    for seed in turn::this_turn("moves", [507, 492, 768, 1595, 1688]) {
+        let mut rng = Rng(seed);
+        let moved = format!("/parent/d{}", rng.below(100));
+        let data = rng.next().to_le_bytes().to_vec();
+        for store in TestStore::both(&format!("moves-{seed}"), SEED_FILES) {
+            println!("moves seed {seed} {:?}", store.kind);
+            let left = store.fork("left");
+            let right = store.fork("right");
+            let service = store.open();
+            let ws = service.bind(left);
+            let mut model = seed_tree(SEED_FILES);
+            let mkdir = Op::Mkdir("/parent".into());
+            apply(&ws, &mkdir).unwrap();
+            model_apply(&mut model, &mkdir);
+            assert!(matches!(verdict(&commit(&ws)), Verdict::Committed(_)));
+            let rename = Op::Rename("/d0".into(), moved.clone());
+            apply(&ws, &rename).unwrap();
+            model_apply(&mut model, &rename);
+            // The first Commit displaced the base layer. A stale expectation
+            // must leave the head and the pending rename untouched.
+            let refused = ws
+                .commit_captured(&CommitOptions {
+                    force: false,
+                    caller: None,
+                    message: None,
+                    writeback: false,
+                    expected: Some(NodeId::Layer(store.layer)),
+                })
+                .expect_err("stale base layer");
+            assert!(matches!(
+                refused.error,
+                CommitError::History(HistoryError::HeadMoved(_))
+            ));
+            assert_eq!(store.chain(left).len(), 1);
+            assert_eq!(tree_of(&ws), model);
+            assert!(matches!(verdict(&commit(&ws)), Verdict::Committed(_)));
+            service.unmount(ws);
+            let ws = service.bind(right);
+            let write = Op::Write("/other".into(), data.clone());
+            apply(&ws, &write).unwrap();
+            model_apply(&mut model, &write);
+            assert!(matches!(verdict(&commit(&ws)), Verdict::Committed(_)));
+            service.unmount(ws);
+            service
+                .call(
+                    "branch.merge",
+                    vec![
+                        ("branch", text("left")),
+                        ("with", text("right")),
+                        ("name", text("merged")),
+                    ],
+                )
+                .unwrap();
+            assert_eq!(store.tree(store.branch("merged")), model, "seed {seed}");
+            let read = || {
+                service.call(
+                    "file.read",
+                    vec![("branch", text("merged")), ("path", text("/seed"))],
+                )
+            };
+            assert_eq!(read().unwrap().get_text("text"), Some("seed\n"));
+            service
+                .call("project.hide_path", vec![("path", text("/seed"))])
+                .unwrap();
+            assert_eq!(read().unwrap_err().code, "Removed");
+            service.stop();
+        }
     }
 }

@@ -4,13 +4,14 @@ use super::fetch::{CanonicalClient, CANONICAL_BYTES, DEMAND_BYTES, DEMAND_IDS};
 use crate::{BaseView, WorkspaceResult};
 use layerfs_content::file::mapping::FILE_STATE_CANONICAL_BYTES;
 use layerfs_content::policy::WHOLE_FILE_CANONICAL_OVERHEAD;
-use layerfs_content::{ContentError, ObjectId};
+use layerfs_content::{ContentError, ContentResult, ObjectId};
+use std::collections::HashSet;
 
 /// Most canonical bytes one prefetch batch names, by the upper bound the
 /// provided lengths give: a bounded transient copy, and with the cache's
 /// allowance at least four times larger every root of a batch stays cached
 /// until its file is opened.
-const PREFETCH_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const PREFETCH_BYTES: usize = 4 * 1024 * 1024;
 // One batch is one upstream demand within its byte bound.
 const _: () = assert!(PREFETCH_BYTES <= DEMAND_BYTES);
 
@@ -66,6 +67,56 @@ impl CanonicalClient {
         }
         Ok(lengths)
     }
+    /// Whether the cache has the object `id`.
+    fn holds(&self, id: ObjectId) -> ContentResult<bool> {
+        Ok(self.state()?.cache.within(id, usize::MAX))
+    }
+    /// Bytes one batch asks for: with the cache's allowance at least four
+    /// times larger, all of it is still there when its files are built.
+    pub(super) fn batch_budget(&self) -> ContentResult<usize> {
+        Ok(PREFETCH_BYTES.min(self.state()?.cache.capacity() / 4))
+    }
+}
+/// The largest canonical root a file of `length` bytes has: its payload and a
+/// fixed overhead when whole, else its small state object.
+fn root_bound(length: u64, whole_file_raw_limit: usize) -> usize {
+    match usize::try_from(length) {
+        Ok(length) if length <= whole_file_raw_limit => length
+            .saturating_add(WHOLE_FILE_CANONICAL_OVERHEAD)
+            .max(FILE_STATE_CANONICAL_BYTES),
+        _ => FILE_STATE_CANONICAL_BYTES,
+    }
+}
+/// File roots, each with its file's length, as one batch or on their own.
+pub(super) type Roots = Vec<(ObjectId, u64)>;
+/// `lengths` in order, in batches of at most `budget` canonical bytes, as each
+/// length bounds them, and [`DEMAND_IDS`] roots; then the roots larger than a
+/// batch, or than the cache keeps, which are read on their own.
+pub(super) fn root_batches(
+    lengths: &[(ObjectId, u64)],
+    budget: usize,
+    whole_file_raw_limit: usize,
+) -> (Vec<Roots>, Roots) {
+    let (mut batches, mut alone) = (Vec::new(), Vec::new());
+    let mut batch = Vec::new();
+    let mut bytes = 0_usize;
+    for (root, length) in lengths {
+        let bound = root_bound(*length, whole_file_raw_limit);
+        if bound > budget || bound > CANONICAL_BYTES {
+            alone.push((*root, *length));
+            continue;
+        }
+        if bytes + bound > budget || batch.len() == DEMAND_IDS {
+            batches.push(std::mem::take(&mut batch));
+            bytes = 0;
+        }
+        batch.push((*root, *length));
+        bytes += bound;
+    }
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    (batches, alone)
 }
 impl BaseView {
     /// One window of base files to open, with the `lengths` the provider
@@ -91,37 +142,72 @@ impl BaseView {
         if files.lengths.is_empty() || client.resident {
             return Ok(files);
         }
-        let budget = {
-            let state = client.state()?;
-            PREFETCH_BYTES.min(state.cache.capacity() / 4)
-        };
-        let mut batch = Vec::new();
-        let mut bytes = 0_usize;
-        for (root, length) in &files.lengths {
-            // A whole file's root is its payload plus a fixed overhead; a
-            // chunked or empty file's root is its small state object.
-            let bound = match usize::try_from(*length) {
-                Ok(length) if length <= whole_file_raw_limit => length
-                    .saturating_add(WHOLE_FILE_CANONICAL_OVERHEAD)
-                    .max(FILE_STATE_CANONICAL_BYTES),
-                _ => FILE_STATE_CANONICAL_BYTES,
-            };
-            if bound > budget || bound > CANONICAL_BYTES {
-                continue;
-            }
-            if bytes + bound > budget || batch.len() == DEMAND_IDS {
-                client.fetch_ahead(&batch)?;
-                files.prefetch_batches += 1;
-                batch.clear();
-                bytes = 0;
-            }
-            batch.push(*root);
-            bytes += bound;
-        }
-        if !batch.is_empty() {
-            client.fetch_ahead(&batch)?;
+        let budget = client.batch_budget()?;
+        let (batches, _) = root_batches(&files.lengths, budget, whole_file_raw_limit);
+        for batch in batches {
+            let ids: Vec<ObjectId> = batch.iter().map(|(root, _)| *root).collect();
+            client.fetch_ahead(&ids)?;
             files.prefetch_batches += 1;
         }
         Ok(files)
+    }
+    /// Base files the changes of one call come to: the lengths of those
+    /// with the content roots `named` are remembered after one demand, and
+    /// the contents of `read`, which are among them, are placed in the
+    /// cache by another. Those of `read` past one batch ([`PREFETCH_BYTES`],
+    /// a quarter of the cache's allowance) stay with the change that reads
+    /// them. A file alone is left to its own lookup, whose demand brings its
+    /// siblings' lengths too. One attempt: a failed demand fails with the
+    /// provider's cause.
+    pub fn provide_files(
+        &self,
+        mut named: Vec<ObjectId>,
+        read: &[ObjectId],
+        whole_file_raw_limit: usize,
+    ) -> WorkspaceResult<()> {
+        let client = self.client();
+        named.sort_unstable();
+        named.dedup();
+        if named.len() < 2 {
+            return Ok(());
+        }
+        named.retain(|root| !client.remembers_length(*root));
+        client.provided_lengths(&named)?;
+        let mut taken = HashSet::new();
+        let lengths: Vec<_> = (read.iter())
+            .filter(|root| taken.insert(**root))
+            .filter_map(|root| Some((*root, client.remembered_length(*root)?)))
+            .collect();
+        let (batches, _) = root_batches(&lengths, client.batch_budget()?, whole_file_raw_limit);
+        if let Some(batch) = batches.first() {
+            let ids: Vec<ObjectId> = batch.iter().map(|(root, _)| *root).collect();
+            client.fetch_ahead(&ids)?;
+        }
+        Ok(())
+    }
+    /// [`Self::provide_files`] for the base files `serials`, which a copy
+    /// reads in this order: it asks again before each, and nothing is read
+    /// while the next one's content is in the cache, or when it is the last.
+    pub fn provide_next(
+        &self,
+        mut serials: impl Iterator<Item = u64>,
+        whole_file_raw_limit: usize,
+    ) -> WorkspaceResult<()> {
+        let roots = |serials: &[u64]| -> ContentResult<Vec<ObjectId>> {
+            let values = self.values(serials)?;
+            Ok((values.into_iter().flatten())
+                .map(|value| value.content_root)
+                .collect())
+        };
+        let mut next = roots(&serials.next().into_iter().collect::<Vec<_>>())?;
+        if next.is_empty() || self.client().holds(next[0])? {
+            return Ok(());
+        }
+        let after = roots(&serials.collect::<Vec<_>>())?;
+        if after.is_empty() {
+            return Ok(());
+        }
+        next.extend(after);
+        self.provide_files(next.clone(), &next, whole_file_raw_limit)
     }
 }

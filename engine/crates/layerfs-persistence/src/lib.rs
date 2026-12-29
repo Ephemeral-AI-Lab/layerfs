@@ -14,7 +14,9 @@ mod history;
 pub mod internals;
 mod storage;
 pub mod upgrade;
-pub use backend::error::{outdated_store, upgradable_store};
+pub use backend::error::{
+    outdated_store, store_before_2_0, upgradable_store, GC_INTENT_COMMIT, OLD_STORE_UPGRADER,
+};
 pub use backend::postgresql::compact::PostgresCompactError;
 pub use backend::postgresql::server::access::{
     access as postgresql_access, access_before as postgresql_access_before, PostgresAccess,
@@ -23,13 +25,17 @@ pub use backend::postgresql::server::status::{
     compact_status as postgresql_compact_status, status as postgresql_status,
     PostgresCompactOpStatus, PostgresStatus, PostgresStatusError,
 };
-pub use backend::postgresql::session::connection::HANDSHAKE as POSTGRESQL_HANDSHAKE;
+pub use backend::postgresql::session::connection::{
+    dial_limit as postgresql_dial_limit, HANDSHAKE as POSTGRESQL_HANDSHAKE,
+};
+pub use backend::postgresql::session::first::FirstRead;
 pub use backend::postgresql::session::reopen::one_call;
 pub use backend::sqlite::acquisition::AcquisitionProvider;
 pub use backend::sqlite::compact::{compact_op_status, CompactOpStatus};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use backend::sqlite::lifecycle::headroom::STORE_HEADROOM_BYTES;
 pub use backend::sqlite::lifecycle::heads::{heads_digest, read_heads};
+pub use backend::sqlite::lifecycle::lost::{lost, Losses, Lost};
 pub use backend::sqlite::lifecycle::reclamation::{SpaceReclamation, RECLAMATION_PAGE_LIMIT};
 pub(crate) use backend::sqlite::objects::provider as storage_provider;
 pub use backend::sqlite::session::connection::{ConnectionProfile, SqlWork};
@@ -65,8 +71,9 @@ pub use postgres::config::{
     Config as PostgresConfig, Host as PostgresHost, LoadBalanceHosts as PostgresLoadBalanceHosts,
 };
 pub use storage::local_disk::{local_filesystem, one_kernel, NotLocal, LOCAL_NAMES};
-pub use storage::merge_records::{
+pub(crate) use storage::publication;
+pub use storage::spill::merge_records::{
     MergeRecords, MergeRecordsWork, MergeScratch, BUFFER_BYTES, MERGE_LEASE, RESIDENT_BYTES,
 };
-pub(crate) use storage::publication;
+pub use storage::spill::sort::unnamed_file;
 pub use storage_provider::StorageProvider;

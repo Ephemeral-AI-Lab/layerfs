@@ -9,20 +9,15 @@ use layerfs_history::{
 use layerfs_overlay::Capture;
 use layerfs_storage::Save;
 use layerfs_telemetry::timer::{Active, TimingScope};
-use layerfs_vfs::{CanonicalCache, CanonicalClient, ConstructedObjects, WorkspaceError};
+use layerfs_vfs::{ConstructedObjects, WorkspaceError};
 use std::sync::{atomic::Ordering, Arc};
 use {
-    super::{super::bind::run::checked_base, captured::Candidate},
+    super::captured::Candidate,
     crate::store::{
         BoundWorkspace, CommitError, CommitFailure, CommitOptions, CommitPhase, CommitSuccess,
         MergeReport,
     },
 };
-
-/// The private cache allowance of one validation over a built set: the
-/// candidate's root, the pages down to its root inode and that directory's
-/// first page and attributes.
-const VALIDATION_CACHE_BYTES: usize = 4 * 1024 * 1024;
 
 /// The node a Branch answers as its head: its head Commit, else its base
 /// Layer (`branch get`, `--expected`).
@@ -33,29 +28,11 @@ pub(super) fn answered(snapshot: &BranchSnapshot) -> NodeId {
         .map_or(NodeId::Layer(snapshot.branch.base_layer), NodeId::Commit)
 }
 
-/// A definite refusal for a lane or lock wait: a lock timeout, a busy lane
-/// or another live operation.
-fn busy(error: &CommitError) -> bool {
-    match error {
-        CommitError::History(error) => {
-            matches!(error.cause(), HistoryError::Busy | HistoryError::BusyOp(_))
-        }
-        CommitError::Storage(layerfs_storage::StorageError::Busy)
-        | CommitError::Construction {
-            storage: layerfs_storage::StorageError::Busy,
-            ..
-        } => true,
-        _ => false,
-    }
-}
-
 /// A fresh Commit attempt (#776 R1): 16 bytes from the kernel's random
 /// source. A failed read fails the Commit before anything is published.
 fn fresh_attempt() -> Result<CommitAttempt, CommitError> {
-    use std::io::Read;
     let mut bytes = [0; 16];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut source| source.read_exact(&mut bytes))
+    layerfs_os::random::fill(&mut bytes)
         .map_err(|_| CommitError::Context("Commit attempt: /dev/urandom read failed"))?;
     Ok(CommitAttempt::from_bytes(bytes))
 }
@@ -74,18 +51,31 @@ pub(super) fn expected_moved(expected: NodeId, current: &BranchSnapshot) -> Comm
     })))
 }
 
-/// Admission belongs to exactly one invocation. It stays held unless that
-/// invocation establishes a safe disposition, including its captured releases.
-/// Unwinding or an unknown result conservatively retains admission.
+/// Admission belongs to exactly one invocation through its captured releases.
+/// Unwinding or an unknown result permanently fences further Commits.
 pub(super) struct CommitAdmission<'a> {
     workspace: &'a BoundWorkspace,
     pub(super) released: bool,
+    pub(super) mounted: bool,
+    pub(super) attempt: Option<CommitAttempt>,
 }
 impl Drop for CommitAdmission<'_> {
     fn drop(&mut self) {
-        if self.released {
-            self.workspace.committing.store(false, Ordering::Release);
+        if !self.released {
+            self.workspace.revoke_publication();
+            if self.mounted {
+                if std::thread::panicking() {
+                    self.workspace
+                        .lost_publication
+                        .store(true, Ordering::Release);
+                }
+                self.workspace
+                    .owner
+                    .break_commit(self.workspace.route(), self.attempt);
+            }
         }
+        // A broken binding stays revoked, but the finalizer can now close it.
+        self.workspace.committing.store(false, Ordering::Release);
     }
 }
 
@@ -126,7 +116,7 @@ impl BoundWorkspace {
                 || None,
                 || (),
                 &CommitOptions::default(),
-                CommitVia::Workspace,
+                (CommitVia::Workspace, None),
                 timing,
             )
         });
@@ -135,7 +125,10 @@ impl BoundWorkspace {
             Err(failure) => failure.locally_settled,
         };
         if let Err(failure) = &result {
-            self.retain(failure, None);
+            admission.attempt = failure
+                .intent
+                .as_ref()
+                .and_then(|intent| intent.meta.attempt);
         }
         result
     }
@@ -149,9 +142,19 @@ impl BoundWorkspace {
                     self.route(),
                 ))
             })?;
+        if self.owner.retired() {
+            self.committing.store(false, Ordering::Release);
+            return Err(Box::new(CommitFailure::new(
+                CommitError::InFlight,
+                self.identity,
+                self.route(),
+            )));
+        }
         Ok(CommitAdmission {
             workspace: self,
             released: false,
+            mounted: true,
+            attempt: None,
         })
     }
     /// The admitted invocation owns the flag through any wrapper's releases.
@@ -175,7 +178,7 @@ impl BoundWorkspace {
         staged: impl Fn() -> Option<Arc<ConstructedObjects>>,
         published: impl FnOnce(),
         options: &CommitOptions,
-        via: CommitVia,
+        (via, supplied): (CommitVia, Option<CommitAttempt>),
         timing: &TimingScope<'_, Active>,
     ) -> Result<CommitSuccess, Box<CommitFailure>> {
         let force = options.force;
@@ -190,6 +193,7 @@ impl BoundWorkspace {
         // reuses them while the head's rule files keep their identities.
         let mut merge_rules = None;
         let mut replaced = None;
+        let mut fold = None;
         let result = (|| {
             let snapshot = self.snapshot().map_err(CommitError::Workspace)?;
             retained.binding = Some(snapshot.clone());
@@ -202,6 +206,7 @@ impl BoundWorkspace {
                 self.job(|job_client: &crate::OwnerClient, job_route| job_client.state(job_route))
                     .map_err(CommitError::Owner)
             })?;
+            let mut required = options.expected;
             if state.dirty_inodes == 0
                 && state.dirty_directory_entries == 0
                 && state.captured.is_none()
@@ -216,6 +221,9 @@ impl BoundWorkspace {
                         .map_err(CommitError::History)?
                         .ok_or(CommitError::Context("bound Branch is absent"))
                 })?;
+                if force {
+                    required.get_or_insert_with(|| answered(&current));
+                }
                 if current.branch.head_commit == snapshot.branch.head_commit
                     && current.branch.base_layer == snapshot.branch.base_layer
                 {
@@ -237,7 +245,7 @@ impl BoundWorkspace {
             }
             // The attempt this Commit publishes under, drawn before anything
             // is captured: a failed draw leaves nothing to fold back.
-            let attempt = fresh_attempt()?;
+            let attempt = supplied.map_or_else(fresh_attempt, Ok)?;
             retained.phase = CommitPhase::Capture;
             let capture = phase(timing, "capture", || {
                 self.job(|job_client: &crate::OwnerClient, job_route| job_client.capture(job_route))
@@ -256,6 +264,9 @@ impl BoundWorkspace {
                     .map_err(CommitError::Storage)
             })?;
             let built = (|| {
+                // The merge, the logical count and the binding hints walk
+                // inode pages this Commit's Saves already read.
+                let _pages = storage.carrying_pages();
                 let save = phase(timing, "begin", || {
                     storage
                         .begin_save()
@@ -291,6 +302,7 @@ impl BoundWorkspace {
                         )
                         .map_err(crate::history::whiteout::commit_error)?;
                     crate::history::whiteout::materialize_commit(
+                        &self.store,
                         &save,
                         FilesystemRootId(local),
                         found,
@@ -325,7 +337,7 @@ impl BoundWorkspace {
                     || current.branch.base_layer != snapshot.branch.base_layer;
                 // `expected`: the Commit is made over that head only; the
                 // publication checks it again in its own transaction.
-                if let Some(expected) = options.expected {
+                if let Some(expected) = required {
                     if answered(&current) != expected {
                         return Err(expected_moved(expected, &current));
                     }
@@ -335,13 +347,10 @@ impl BoundWorkspace {
                 let mut changed = Vec::new();
                 let root = if moved && !force {
                     let (root, report, rules) = phase(timing, "merge", || {
-                        self.merge_candidate(&save, &snapshot, &current, candidate)
+                        self.merge_candidate(&save, &snapshot, &current, candidate, via)
                     })?;
                     merge = Some(report);
                     merge_rules = rules;
-                    changed = phase(timing, "merge.changed", || {
-                        super::live::changed_serials(&save, candidate, root)
-                    })?;
                     root
                 } else {
                     candidate
@@ -379,10 +388,11 @@ impl BoundWorkspace {
                 // Use the canonical construction transitions only if the chosen
                 // comparison has exactly those roots. A merge or whiteout
                 // rewrite can require the ordinary inode-table difference.
+                let counted = merge.as_ref().map_or(root, |report| report.untimed);
                 let (logical, directories, prepared_bindings) =
                     phase(timing, "logical.count", || {
                         if let Some(changes) = captured_logical.filter(|changes| {
-                            changes.matches(FilesystemRootId(current.effective_root), root)
+                            changes.matches(FilesystemRootId(current.effective_root), counted)
                         }) {
                             let (logical, directories, bindings) =
                                 changes.count(&self.owner, &reader, known)?;
@@ -392,7 +402,7 @@ impl BoundWorkspace {
                         let logical = self.logical_after(
                             &reader,
                             current.effective_root,
-                            root,
+                            counted,
                             known,
                             Some(&mut directories),
                         )?;
@@ -413,7 +423,15 @@ impl BoundWorkspace {
                     )
                     .map(|_| None),
                 })?;
-                drop(reader);
+                // Read from the finished Save, as stored: the count stops at
+                // the root from before the merge's times, and no page those
+                // rewrote is published unread (#1409).
+                if merge.is_some() {
+                    changed = phase(timing, "merge.changed", || {
+                        super::live::changed_serials(&reader, candidate, root)
+                    })?;
+                }
+                reader.leave();
                 // Rows written since the capture are checked first here,
                 // before the lane and unheld: an overlap already present
                 // refuses without taking the lane. The held check before the
@@ -465,7 +483,14 @@ impl BoundWorkspace {
                 retained.phase = CommitPhase::Validate;
                 let early_target = if merge.is_some() { &current } else { &snapshot };
                 let early = phase(timing, "validate", || {
-                    self.validate_candidate(early_target, root, capture, &original_base, staged())
+                    self.validate_candidate(
+                        early_target,
+                        root,
+                        capture,
+                        &original_base,
+                        staged(),
+                        false,
+                    )
                 })?;
                 let early = (Self::target_key(early_target, root), early);
                 let mut fused_outcome = None;
@@ -496,6 +521,7 @@ impl BoundWorkspace {
                         root,
                         logical,
                         options,
+                        via,
                         &mut retained,
                         timing,
                     )?;
@@ -531,6 +557,7 @@ impl BoundWorkspace {
                                     capture,
                                     &original_base,
                                     staged(),
+                                    false,
                                 )
                             })?;
                             (Self::target_key(&again.current, again.root), checked)
@@ -563,8 +590,8 @@ impl BoundWorkspace {
                     .map_err(CommitError::History)?;
                     (Some(lane), unmoved)
                 };
-                // A forced Commit is decided by the publication itself,
-                // which reads the head inside the lane.
+                // Force keeps the observed head for the transaction to check.
+                // A later head must not be merged or displaced.
                 let (current, root, logical) = if force || conflicted || unmoved || fused_published
                 {
                     (current, root, logical)
@@ -595,6 +622,7 @@ impl BoundWorkspace {
                                 root,
                                 candidate,
                                 merge_rules.as_ref(),
+                                via,
                             )
                         })?;
                         let step_saved = phase(timing, "finish.lane", || {
@@ -610,7 +638,7 @@ impl BoundWorkspace {
                             self.logical_after(
                                 &reader,
                                 root.0,
-                                stepped,
+                                step.untimed,
                                 logical,
                                 Some(&mut directories),
                             )
@@ -629,10 +657,18 @@ impl BoundWorkspace {
                             // The stepped root is saved and will not be published.
                             // Its reply can name paths after releasing the writer.
                             drop(lane.take());
-                            (step.written, step.written_truncated) =
-                                phase(timing, "merge.written", || {
-                                    super::merge::written_paths(&reader, candidate, stepped)
-                                })?;
+                            let written = phase(timing, "merge.written", || {
+                                super::merge::written_paths(
+                                    &reader,
+                                    candidate,
+                                    stepped,
+                                    &step.verdicts,
+                                    &step.conflicts,
+                                )
+                            })?;
+                            step.written = written.paths;
+                            step.written_truncated = written.truncated;
+                            step.marked = written.marked;
                         }
                         changed = super::live::union(&changed, &step_changed);
                         merge = Some(match merge.take() {
@@ -682,7 +718,7 @@ impl BoundWorkspace {
                     .saved
                     .as_ref()
                     .ok_or(CommitError::Context("finished Save"))?;
-                retained.intent = Some(super::fused::commit_request(
+                let mut intent = super::fused::commit_request(
                     &snapshot,
                     target,
                     candidate,
@@ -692,7 +728,13 @@ impl BoundWorkspace {
                     options,
                     via,
                     attempt,
-                ));
+                );
+                // The bound snapshot stays the parent. Only the head read
+                // before taking the lane may be displaced, even without --expected.
+                if force {
+                    intent.required_head = Some(answered(&current));
+                }
+                retained.intent = Some(intent);
             }
             retained.phase = CommitPhase::Validate;
             let mut next = target.clone();
@@ -701,7 +743,14 @@ impl BoundWorkspace {
                 early.1
             } else {
                 phase(timing, "validate.lane", || {
-                    self.validate_candidate(target, candidate, capture, &original_base, staged())
+                    self.validate_candidate(
+                        target,
+                        candidate,
+                        capture,
+                        &original_base,
+                        staged(),
+                        lane.is_some(),
+                    )
                 })?
             });
             // A merge installs a root other than our own. Rows written since
@@ -721,8 +770,6 @@ impl BoundWorkspace {
                     return Err(self.live_conflict(snapshot.scope, ours, candidate, &overlap));
                 }
                 let changed: Arc<[u64]> = changed.into();
-                retained.merged_over = Some((ours, changed.clone()));
-                retained.writeback = options.writeback;
                 retained.prepared = retained
                     .prepared
                     .take()
@@ -742,6 +789,10 @@ impl BoundWorkspace {
                         .as_ref()
                         .map(|report| report.conflicts.iter().map(|c| c.path.clone()).collect())
                         .unwrap_or_default(),
+                    marked: merge
+                        .as_ref()
+                        .map(|report| report.marked.clone())
+                        .unwrap_or_default(),
                     verdicts: merge
                         .as_ref()
                         .map(|report| report.verdicts.clone())
@@ -754,6 +805,7 @@ impl BoundWorkspace {
                 let outcome = match fused_outcome.take() {
                     Some(outcome) => Ok(outcome),
                     None => phase(timing, "publish", || {
+                        self.authorize_publication()?;
                         self.store
                             .history
                             .commit_branch(intent)
@@ -795,10 +847,20 @@ impl BoundWorkspace {
             retained.phase = CommitPhase::Install;
             let prepared = retained.prepared.take().expect("prepared install");
             phase(timing, "install", || {
+                // Preserve the publication receipt if revocation won while
+                // the Store was answering. The owner rechecks under its lock.
+                if self.owner.retired() {
+                    return Err(CommitError::Context("mount revoked"));
+                }
                 self.job(|job_client: &crate::OwnerClient, route| {
                     job_client.install_prepared(route, self.workspace.clone(), prepared)
                 })
-                .map_err(|error| self.install_refused(error, snapshot.scope, ours, candidate))
+                .map_err(|error| {
+                    if options.writeback && !conflicted && !crate::store::owner_uncertain(&error) {
+                        fold = Some((local, ours.0));
+                    }
+                    self.install_refused(error, snapshot.scope, ours, candidate)
+                })
             })?;
             // Mutations resume before the daemon invalidates the kernel's
             // caches: a held FUSE mutation keeps its directory's inode lock
@@ -815,8 +877,17 @@ impl BoundWorkspace {
                 .map_err(|_| CommitError::Workspace(WorkspaceError::BindingPoisoned))? = pending;
             Ok(())
         })();
+        // A file call's handle goes to the Store's one idle slot when its
+        // Workspace closes, with the packs its Save read. A mounted
+        // Workspace keeps its own, one of many, without them.
+        if let Some(storage) = producer.as_ref().filter(|_| via != CommitVia::Files) {
+            storage.forget_reads();
+        }
         if let Err(error) = result {
             retained.error = error;
+            if retained.published.is_none() && !retained.unpublished() {
+                self.lost_publication.store(true, Ordering::Release);
+            }
             // A failed Commit drops its handle: on a definite failure the
             // ordinals it kept (from a finished Save, or the unused rest of
             // one that failed definitely) go back to the Store first, one
@@ -827,15 +898,24 @@ impl BoundWorkspace {
             // returns it at unmount or Store close if unused.
             if let Some(storage) = producer.take() {
                 if !retained.uncertain() && !retained.error.uncertain() {
-                    if busy(&retained.error) {
+                    if retained.error.is_busy() {
                         self.producer.keep(storage);
                     } else {
                         let _ = storage.release_kept_ordinals();
                     }
                 }
             }
-            return Err(self.settle_failure(retained));
+            let mut failed = self.settle_failure(retained, fold);
+            if failed.locally_settled && failed.published.is_some() {
+                failed.folded_merge = merge.map(Box::new);
+            }
+            return Err(failed);
         }
+        let save = producer.as_ref().and_then(|storage| {
+            let history = storage.save_work();
+            let last = history.completed.checked_sub(1)?;
+            Some(history.recent[(last % 4) as usize])
+        });
         if let Some(storage) = producer {
             self.producer.keep(storage);
         }
@@ -844,63 +924,11 @@ impl BoundWorkspace {
             merge,
             saved: retained.saved.expect("known Save"),
             storage: retained.storage.expect("producer observations"),
+            save,
             capture: retained.capture,
             namespace: None,
             replaced,
         })
-    }
-
-    /// Checks the candidate root as the next base of `target` and prepares
-    /// its local install; reads only immutable objects. What `built` holds
-    /// (the objects this Commit's construction built, which its Save has
-    /// finished) is checked from those bytes; anything else is read through
-    /// the Workspace's own reader, opened at bind (#95: a Commit opens no
-    /// control reader for them). The checks are the same either way, and the
-    /// install gets the ordinary client: the built set is not kept.
-    pub(super) fn validate_candidate(
-        &self,
-        target: &BranchSnapshot,
-        candidate: FilesystemRootId,
-        capture: Capture,
-        original_base: &layerfs_vfs::BaseView,
-        built: Option<Arc<ConstructedObjects>>,
-    ) -> Result<layerfs_vfs::PreparedBase, CommitError> {
-        let mut next = target.clone();
-        next.effective_root = candidate.0;
-        let ports = self.store.ports_for(target.scope, self.identity);
-        let ordinary = ports.client();
-        // A private allowance: the built bytes reach the shared cache only
-        // once the Commit is published (`admit_constructed`).
-        let client = match built {
-            Some(objects) => Arc::new(CanonicalClient::with_cache(
-                Arc::new(super::captured::Built {
-                    objects,
-                    store: ordinary.clone(),
-                }),
-                Some(ports.clone()),
-                Arc::new(CanonicalCache::new(VALIDATION_CACHE_BYTES)),
-            )),
-            None => ordinary.clone(),
-        };
-        let checked =
-            checked_base(client.clone(), &next).map_err(|error| CommitError::Content {
-                error,
-                provider: ports
-                    .failure()
-                    .unwrap_or_else(|error| Some(Arc::new(error))),
-            })?;
-        if checked.root().root_inode() != original_base.root().root_inode() {
-            return Err(CommitError::Context(
-                "candidate changes root inode identity",
-            ));
-        }
-        let prepared = self
-            .workspace
-            .scoped(client)
-            .map_err(CommitError::Workspace)?
-            .prepare_base_install(capture, candidate)
-            .map_err(CommitError::Workspace)?;
-        Ok(prepared.with_client(ordinary))
     }
 
     /// What a validation depends on: the target's head, base, root, scope

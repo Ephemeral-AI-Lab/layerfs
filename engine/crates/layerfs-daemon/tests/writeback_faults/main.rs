@@ -9,9 +9,7 @@ mod bytes;
 #[allow(dead_code)]
 #[path = "../support/complete/fixture.rs"]
 mod fixture;
-#[allow(dead_code)]
-#[path = "../support/kernel/fusectl.rs"]
-mod fusectl;
+use mounted::fusectl;
 #[allow(dead_code)]
 #[path = "../support/installed_store.rs"]
 mod installed;

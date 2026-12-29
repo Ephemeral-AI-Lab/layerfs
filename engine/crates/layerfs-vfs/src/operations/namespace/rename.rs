@@ -121,12 +121,12 @@ pub(crate) fn rename(
         return Ok(None);
     };
     if let Some(old) = &replaced {
-        // Two names of one inode: POSIX leaves both and reports success.
-        if old.serial == moved.serial {
-            return Ok(Some(None));
-        }
+        // NOREPLACE tests the destination name, even if it aliases the source.
         if !action.replace {
             return refuse(Refusal::Exists);
+        }
+        if old.serial == moved.serial {
+            return Ok(Some(None));
         }
         match (
             moved.kind == InodeKind::Directory,
@@ -141,16 +141,13 @@ pub(crate) fn rename(
     // The source parent loses the moved binding; the destination gains it and
     // loses the binding it replaces. In one parent the moved binding only
     // changes its name, so the row's net change is the replaced binding alone.
-    let lost = replaced.as_ref().map(|old| old.kind);
+    let lost = replaced.is_some();
     let mut inodes = if same {
-        match lost {
-            Some(lost) => vec![touched(&from, now, None, Some(lost))?],
-            None => vec![touched(&from, now, Some(moved.kind), Some(moved.kind))?],
-        }
+        vec![touched(&from, now, false, lost)?]
     } else {
         vec![
-            touched(&from, now, None, Some(moved.kind))?,
-            touched(&to, now, Some(moved.kind), lost)?,
+            touched(&from, now, false, true)?,
+            touched(&to, now, true, lost)?,
         ]
     };
     // A regular file put in place of another offers that one to its Commit

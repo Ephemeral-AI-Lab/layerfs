@@ -92,6 +92,7 @@ impl Application {
                     self.export.as_ref(),
                     l.serial_low_water,
                     &self.setup.overlay,
+                    &self.quiet,
                 ));
                 state.startup.installed = Some(installed);
                 state.startup.phase = DaemonPhase::ControlReady;
@@ -117,6 +118,7 @@ impl Application {
                         self.export.as_ref(),
                         l.serial_low_water,
                         &self.setup.overlay,
+                        &self.quiet,
                     ));
                     state.startup.phase = DaemonPhase::ControlReady;
                 } else {

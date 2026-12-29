@@ -15,7 +15,6 @@ use crate::store::Store;
 use layerfs_history::{GcScopeKind, LayerStackRecord};
 use layerfs_protocol::sdk::SdkValue;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// `branch.remove(project, branch)`: `{kind: "Removed", project, branch, removed_ms}`.
 pub fn remove(store: &Arc<Store>, stack: &LayerStackRecord, name: &str) -> Answer {
@@ -37,15 +36,19 @@ pub fn remove(store: &Arc<Store>, stack: &LayerStackRecord, name: &str) -> Answe
     let admitted = match catalog.gc_register(&intent) {
         Ok(()) => true,
         Err(error) if error.no_admission() => false,
-        // The row's durability is unknown, so no durable op is named.
+        // The row's durability is unknown, so no durable op is named. One that
+        // a lost reply left is given up.
         Err(error) => {
+            if error.unknown() {
+                let _ = catalog.gc_release_lost(&intent.op_id);
+            }
             return Err(args::history_in(
                 error,
                 GcScopeKind::Branch,
                 entity,
                 None,
                 None,
-            ))
+            ));
         }
     };
     // A durable op is known only after the registration committed; without
@@ -55,14 +58,13 @@ pub fn remove(store: &Arc<Store>, stack: &LayerStackRecord, name: &str) -> Answe
     } else {
         (None, None)
     };
-    // Release on every exit path after a successful registration. A failed
-    // delete marks the row uncertain instead of leaving it `live`, so a later
-    // call reports `Unresolved` rather than a permanent `Busy`.
+    // Release on every exit path after a successful registration. Once the
+    // marker is written, only an unknown release is still answered.
     let removed = catalog
         .gc_remove_branch(branch.id, removed_ms, &intent)
         .map_err(|error| args::history_in(error, GcScopeKind::Branch, entity, phase, durable));
     let settled = if admitted {
-        crate::history::gc_admission::release_or_mark(catalog, &intent.op_id)
+        crate::history::gc_admission::release_landed(catalog, &intent.op_id)
             .map_err(|error| args::history_in(error, GcScopeKind::Branch, entity, phase, durable))
     } else {
         Ok(())
@@ -77,8 +79,4 @@ pub fn remove(store: &Arc<Store>, stack: &LayerStackRecord, name: &str) -> Answe
     ]))
 }
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_millis() as i64)
-}
+use layerfs_os::clock::wrapping_ms as now_ms;

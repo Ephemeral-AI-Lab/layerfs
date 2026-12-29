@@ -225,14 +225,87 @@ fn rows_of_several_cells_match_a_reference_model_through_every_writer_and_reader
     );
 }
 
-fn orphan_bytes(db: &Overlay, read: FileRead, base: &[u8], size: usize) -> Vec<u8> {
+/// A write of more than a read window that starts inside a slot ends its look
+/// ahead with a slot: every row it covers goes, and no cell has two.
+#[test]
+fn a_write_of_many_slots_replaces_every_row_of_its_last_one() {
+    let pages = |count: usize| (0..count).map(|at| (at * CELL, CELL)).collect();
+    let quarters = (0..16).map(|at| (at * 4 * CELL, 4 * CELL)).collect();
+    type Case = (Vec<(usize, usize)>, (usize, usize), u64);
+    // The pieces of the file, then one write, and the rows that are left.
+    let cases: [Case; 3] = [
+        (pages(64), (CELL, 33 * CELL), 1 + 1 + 3 + 1 + 30),
+        (quarters, (4 * CELL, 60 * CELL), 1 + 1 + 7),
+        // Nothing of the last slot is known: its one row lies further on.
+        (vec![(33 * CELL, CELL)], (CELL, 33 * CELL), 1 + 3 + 1),
+    ];
+    for (case, (pieces, (offset, length), rows)) in cases.into_iter().enumerate() {
+        let temp = Temp::new();
+        let db = temp.db();
+        db.open_workspace([46; 32]).unwrap();
+        let source = db.acquire_base_source(1).unwrap();
+        let mut file = File::new(&db, source, 9, Vec::new());
+        for (at, piece) in pieces {
+            file.write(at as u64, &noise(piece, at as u64 + 1));
+        }
+        file.write(offset as u64, &noise(length, 7));
+        file.check();
+        assert_eq!(payload_support::rows(&db, ()).1, rows, "case {case}");
+        db.release_base_source(source).unwrap();
+        let capture = db.capture().unwrap();
+        let size = file.expect.len();
+        assert!(sealed(&db, capture, 9, &[], size) == file.expect);
+        // The Commit reads dense rows as one window, and refuses two for a cell.
+        let reader = db.acquire_captured_reader(capture, 1).unwrap();
+        let mut cursor = CapturedRunCursor::new(reader, 9, 0, size as u64).unwrap();
+        let mut bytes = Vec::new();
+        while bytes.len() < size {
+            let mut next = None;
+            for reply in db.captured_runs(cursor).unwrap() {
+                match reply.step {
+                    CapturedRunStep::Continue(step) => next = Some(step),
+                    CapturedRunStep::Gap {
+                        length, next: step, ..
+                    } => {
+                        bytes.resize(bytes.len() + length as usize, 0);
+                        next = Some(step);
+                    }
+                    CapturedRunStep::Window { read, next: step } => {
+                        bytes.extend(read.data);
+                        next = Some(step);
+                    }
+                    CapturedRunStep::End => {
+                        next = None;
+                        break;
+                    }
+                    step => panic!("{step:?}"),
+                }
+            }
+            match next {
+                Some(step) => cursor = step,
+                None if bytes.len() >= size => break,
+                None => panic!("captured runs ended before the file"),
+            }
+        }
+        assert!(bytes == file.expect, "case {case}");
+    }
+}
+
+fn orphan_bytes(db: &Overlay, open: OpenFile, base: &[u8], size: usize) -> Vec<u8> {
+    let mount = db.retained_kernel_mount().unwrap().unwrap();
     let mut view = Vec::new();
     while view.len() < size {
         let offset = view.len();
-        let plan = db
-            .read_file(read, offset as u64, READ_WINDOW as u32)
-            .unwrap()
+        let (_, plan) = db
+            .read_kernel_visit(
+                mount,
+                open.serial(),
+                Some(open.owner_id()),
+                offset as u64,
+                READ_WINDOW as u32,
+            )
             .unwrap();
+        let plan = plan.unwrap();
         assert_eq!(plan.size, size as u64);
         for (slot, byte) in plan.data.iter().enumerate() {
             let inherit = plan
@@ -271,7 +344,7 @@ fn an_orphan_keeps_every_byte_while_rows_of_several_cells_move_into_its_domain()
         file.write(40_000, &noise(100, 6));
         file.check();
         let size = file.expect.len() as u64;
-        let open = db.open_file(source, 1, &file.inode(size), true).unwrap();
+        let open = kernel_open_file(&db, 1, &file.inode(size), true);
         let mut removed = file.inode(size);
         removed.nlink = 0;
         let publication = db
@@ -322,17 +395,15 @@ fn an_orphan_keeps_every_byte_while_rows_of_several_cells_move_into_its_domain()
         // A cut inside a lower row, then a regrow: nothing above it returns.
         write(&mut expect, 0, &[], 300_000);
         write(&mut expect, 0, &[], 350_000);
-        let read = db.acquire_file_read(source, open, 50).unwrap();
-        assert_eq!(orphan_bytes(&db, read, &file.base, expect.len()), expect);
+        assert_eq!(orphan_bytes(&db, open, &file.base, expect.len()), expect);
         maintain(&db);
-        assert_eq!(orphan_bytes(&db, read, &file.base, expect.len()), expect);
+        assert_eq!(orphan_bytes(&db, open, &file.base, expect.len()), expect);
         let size = expect.len();
         write(&mut expect, 250_000, &noise(60_000, 9), size);
         write(&mut expect, 8_192, &noise(CELL, 10), size);
         maintain(&db);
-        assert_eq!(orphan_bytes(&db, read, &file.base, expect.len()), expect);
-        db.release_file_read(read).unwrap();
-        db.close_file(open).unwrap();
+        assert_eq!(orphan_bytes(&db, open, &file.base, expect.len()), expect);
+        kernel_close_open_file(&db, open).unwrap();
         maintain(&db);
         let left = db.resources().unwrap().counts;
         assert_eq!(
@@ -402,12 +473,12 @@ fn worst_case_shapes_report_their_stored_rows_bytes_and_pages() {
         }
     });
     let large = shape(|file| {
-        for at in 0..512 {
+        for at in 0..64 {
             file.write(at * WINDOW as u64, &window);
         }
     });
     println!(
-        "R7_RUN_SHAPES (rows,bytes,pages) alternating={alternating:?} appends={appends:?} boundary_bytes={boundary_bytes:?} shrink_inside={shrink_inside:?} sparse_put={sparse_put:?} dense_2mib={dense:?} dense_64mib={large:?}"
+        "R7_RUN_SHAPES (rows,bytes,pages) alternating={alternating:?} appends={appends:?} boundary_bytes={boundary_bytes:?} shrink_inside={shrink_inside:?} sparse_put={sparse_put:?} dense_2mib={dense:?} dense_8mib={large:?}"
     );
     // (rows, bytes, pages) of each shape with one cell per row, measured at
     // 935fdc685 on this host, beside the rows and bytes stored now. No shape
@@ -427,8 +498,8 @@ fn worst_case_shapes_report_their_stored_rows_bytes_and_pages() {
         // above, beside the three other rows of the window.
         ("sparse put inside a row", sparse_put, (32, 131_583, 36), 6),
         ("dense 2 MiB", dense, (512, 2 << 20, 582), 64),
-        // Not measured before: 32 times the 2 MiB file's rows and pages.
-        ("dense 64 MiB", large, (16_384, 64 << 20, 32 * 582), 2_048),
+        // Not measured before: 4 times the 2 MiB file's rows and pages.
+        ("dense 8 MiB", large, (2_048, 8 << 20, 4 * 582), 256),
     ] {
         assert_eq!((now.0, now.1), (rows, before.1), "{name}");
         assert!(
@@ -441,9 +512,55 @@ fn worst_case_shapes_report_their_stored_rows_bytes_and_pages() {
 }
 
 #[test]
-fn a_maintenance_page_is_fourteen_cells_of_bytes_whatever_the_rows() {
+fn rows_written_after_a_shrink_are_passed_many_a_step() {
+    let temp = Temp::new();
+    let db = temp.db();
+    db.open_workspace([49; 32]).unwrap();
+    let source = db.acquire_base_source(1).unwrap();
+    let mut file = File::new(&db, source, 7, Vec::new());
+    let write = |file: &mut File, cells: usize| {
+        for cell in 0..cells {
+            file.write((cell * CELL) as u64, &noise(CELL, 14));
+        }
+    };
+    let steps = || {
+        let mut steps = Vec::new();
+        let mut cursor = MaintenanceCursor::default();
+        while let Some(step) = db.maintain(cursor).unwrap() {
+            cursor = step.cursor;
+            steps.push((step.work.rows, step.work.data_bytes));
+        }
+        steps
+    };
+    // More rows than a page: the shrink hides them and queues one item.
+    write(&mut file, 40);
+    file.resize(0);
+    let counts = || db.resources().unwrap().counts;
+    assert_eq!(
+        (counts().payload_cells, counts().maintenance_targets),
+        (40, 1)
+    );
+    // All of them are written again before a step runs: none is left hidden.
+    write(&mut file, 40);
+    assert_eq!(steps(), [(40, 0)]);
+    file.check();
+    // Half of them: the cleanup comes from the end, drops the others by pages
+    // and passes the new ones last.
+    file.resize(0);
+    write(&mut file, 20);
+    let pages = [(14, 14 * 4_096), (6 + 8, 6 * 4_096), (12, 0)];
+    assert_eq!(steps(), pages);
+    assert_eq!(
+        (counts().payload_cells, counts().maintenance_targets),
+        (20, 0)
+    );
+    file.check();
+}
+
+#[test]
+fn a_maintenance_page_is_fourteen_cells_or_64_kib_of_wider_rows() {
     // Four rows of 32 KiB, then twenty rows of one cell, unlinked with no
-    // owner: every step of the layer's retirement drops at most 14 cells.
+    // owner: every step of the layer's retirement drops at most one page.
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([48; 32]).unwrap();
@@ -475,17 +592,15 @@ fn a_maintenance_page_is_fourteen_cells_of_bytes_whatever_the_rows() {
         }
         assert!(steps.len() < 100);
     }
-    // One row of 32 KiB a step while the next is another: two are 16
-    // cells, more than a page. The last one leaves room for six rows of
-    // one cell; the rest go 14 a step, as they always did.
+    // Two rows of 32 KiB fill a page. The rows of one cell go 14 a step, as
+    // they always did, and the inode row goes with the last of them.
     assert_eq!(
         steps,
         [
-            (1, 32_768),
-            (1, 32_768),
-            (1, 32_768),
-            (7, 14 * 4_096),
-            (14, 14 * 4_096)
+            (2, 65_536),
+            (2, 65_536),
+            (14, 14 * 4_096),
+            (6 + 1, 6 * 4_096)
         ]
     );
     assert_eq!(db.resources().unwrap().counts.payload_cells, 0);

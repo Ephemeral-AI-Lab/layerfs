@@ -133,7 +133,7 @@ fn postgresql_round_trip_counts() {
 /// TOAST (`pg_total_relation_size`), heap and TOAST, after every scenario.
 fn print_sizes(client: &mut postgres::Client, schema: &str) {
     if let Ok(row) = client.query_one(
-        &format!("SELECT logical,canonical,stored,metadata FROM {schema}.store_totals"),
+        &format!("SELECT coalesce(sum(logical),0)::bigint,coalesce(sum(canonical),0)::bigint,coalesce(sum(stored),0)::bigint,coalesce(sum(metadata),0)::bigint FROM {schema}.store_totals"),
         &[],
     ) {
         let (logical, canonical, stored, metadata): (i64, i64, i64, i64) =

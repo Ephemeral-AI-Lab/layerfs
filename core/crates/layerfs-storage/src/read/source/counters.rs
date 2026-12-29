@@ -13,6 +13,10 @@ pub struct Diagnostics {
     pub joined_packs: u64,
     /// Bytes of whole metadata packs returned with a chain locator call.
     pub joined_pack_bytes: u64,
+    /// Chunk packs whose groups came with a read's locate.
+    pub located_group_packs: u64,
+    /// Bytes of those groups.
+    pub located_group_bytes: u64,
     /// Batched physical-body calls.
     pub read_packs: u64,
     /// Whole/selected acquisition calls through the backend-neutral read port.
@@ -102,12 +106,16 @@ pub struct Diagnostics {
     pub chain_members: u64,
     /// Bases located from a member, with no locate.
     pub chain_hinted_bases: u64,
-    /// Hinted bases a Save kept as authoritative after hashing their chains.
+    /// Always 0: a Save binds no hint, so it verifies none (#1439). Kept only
+    /// because it is a public field.
     pub chain_verified_bases: u64,
     /// Hints dropped at the walk or at reconstruction.
     pub chain_hint_stale: u64,
     /// Delta roots a read walked without a chain, level by level.
     pub chain_unhinted_roots: u64,
+    /// Delta records a Save read back before it sent them, once another
+    /// writer was found to have stored an object of it (#1439).
+    pub read_back: u64,
     /// `read_groups` calls.
     pub group_reads: u64,
     /// Packs those calls named.

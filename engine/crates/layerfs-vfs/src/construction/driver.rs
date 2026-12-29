@@ -63,7 +63,6 @@ pub struct CapturedNamespace<'a, P: OverlayCapturedNamespace + OverlayOperationR
     operation: OperationOwner,
     digests: Option<&'a dyn FileDigests>,
     inode_read_ahead: bool,
-    logical_transitions: bool,
 }
 /// The borrowed inputs of the single running attempt.
 struct Attempt<'s, 'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> {
@@ -77,7 +76,6 @@ struct Attempt<'s, 'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?
     objects: &'s dyn AuthenticatedObjects,
     digests: Option<&'a dyn FileDigests>,
     inode_read_ahead: bool,
-    logical_transitions: bool,
 }
 impl<'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> CapturedNamespace<'a, P> {
     /// Binds exact inputs. Performs no I/O: the Workspace's selected binding
@@ -103,7 +101,6 @@ impl<'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Capture
                 failure: None,
                 file: None,
                 work: CapturedNamespaceWork::default(),
-                directories: Vec::new(),
                 record_ns: 0,
             }),
             route: workspace.route(),
@@ -112,7 +109,6 @@ impl<'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Capture
             operation,
             digests: None,
             inode_read_ahead: false,
-            logical_transitions: false,
         }
     }
     /// Records each fresh file's whole-content digest, when the overlay
@@ -121,16 +117,10 @@ impl<'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Capture
         self.digests = Some(digests);
         self
     }
-    /// Enables bounded inode-leaf demands for a remote Store's Commit.
+    /// Enables what a remote Store's Commit reads ahead: inode leaves in
+    /// bounded demands, and the earlier versions of replaced files together.
     pub fn with_inode_read_ahead(mut self, enabled: bool) -> Self {
         self.inode_read_ahead = enabled;
-        self
-    }
-
-    /// Retains the canonical inode transitions for the caller's later logical
-    /// count. The operation owner must stay held through that count.
-    pub fn with_logical_transitions(mut self, enabled: bool) -> Self {
-        self.logical_transitions = enabled;
         self
     }
 
@@ -155,7 +145,6 @@ impl<'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Capture
             operation,
             digests,
             inode_read_ahead,
-            logical_transitions,
         } = self;
         let attempt = Attempt {
             provider,
@@ -168,7 +157,6 @@ impl<'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Capture
             objects,
             digests,
             inode_read_ahead,
-            logical_transitions,
         };
         let (result, logical_changes) =
             match scope.run(|timing| attempt.run(base, consumer, timing)) {
@@ -261,7 +249,7 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Attempt<'_,
         let initial = begin(shared, facts)?;
         // Normalize names: one header per changed parent that survives.
         let started = Instant::now();
-        let (headers, same) = names(self.provider, shared, facts, &base)?;
+        let (headers, same) = names(self.provider, shared, facts, &base, self.inode_read_ahead)?;
         elapsed(shared, started, |work| &mut work.normalize_ns);
         // Normalize inodes: typed values and dense fresh ranks, one file at a
         // time through the existing changed-file constructor.
@@ -276,6 +264,7 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Attempt<'_,
             capacities: self.capacities,
             objects: self.objects,
             digests: self.digests,
+            batched: self.inode_read_ahead,
         };
         let started = Instant::now();
         let mut timed = Timed { consumer, ns: 0 };
@@ -318,7 +307,7 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Attempt<'_,
         let started = Instant::now();
         let result = timing.child("update").run(|_| {
             let mut backing = Backing(shared);
-            if self.logical_transitions && many_rows {
+            if many_rows {
                 update_filesystem_streamed_backed_counted(&mut output, &input, &mut backing)
                     .map(|(built, logical)| (built, Some(logical)))
             } else {
@@ -330,14 +319,7 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Attempt<'_,
         let mut owner = shared.borrow_mut();
         owner.work.update_emit_ns = timed.ns;
         owner.work.update_record_ns = owner.record_ns.saturating_sub(recorded);
-        let directories = std::mem::take(&mut owner.directories);
         drop(owner);
-        // Each changed directory's new root gets the count its row holds, so
-        // the next change there need not list it again (#367). A cache fill:
-        // it never changes this attempt's result.
-        if let Ok((built, _)) = &result {
-            let _ = base.remember_constructed_counts(self.objects, built.root, &directories);
-        }
         result
     }
 }

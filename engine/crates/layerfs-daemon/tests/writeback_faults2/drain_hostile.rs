@@ -82,8 +82,11 @@ fn directory_swapped_with_symlink_during_drains() {
     fs::write(decoy.join("f"), b"DECOY").unwrap();
     fs::create_dir_all(mount.join("w/sub2")).unwrap();
     let fd = rw(&mount.join("w/sub2/f"));
+    // Outside the mount: the helper swaps until this file is there.
+    let stop = rig.fixture.directory.join("stop-swapping");
     let script = format!(
-        "echo go; i=0; while [ $i -lt 1500 ]; do mv sub2 tmp; ln -s {} sub2; rm sub2; mv tmp sub2; i=$((i+1)); done; echo done; read x; true",
+        "echo go; i=0; while [ ! -e {} ]; do mv sub2 tmp; ln -s {} sub2; rm sub2; mv tmp sub2; i=$((i+1)); done; echo $i; read x; true",
+        stop.display(),
         decoy.display()
     );
     let mut written = Vec::new();
@@ -125,7 +128,8 @@ fn directory_swapped_with_symlink_during_drains() {
             Err(failure) => other.push(format!("{n}: {}", crate::short(&failure))),
         }
     }
-    let finished = helper.line(Duration::from_secs(60));
+    fs::write(&stop, b"").unwrap();
+    let swaps = helper.line(Duration::from_secs(60));
     assert!(helper.release());
     drop(fd);
     let done = bounded_commit(&rig, ready.token, "symlink_race: final");
@@ -137,7 +141,7 @@ fn directory_swapped_with_symlink_during_drains() {
     .expect("no conflict");
     same_bytes(file(&tree, "w/sub2/f"), &written, "final");
     assert_eq!(fs::read(decoy.join("f")).unwrap(), b"DECOY");
-    println!("WB2 symlink_race: ok {ok} busy {busy} other {other:#?}; helper {finished:?}");
+    println!("WB2 symlink_race: ok {ok} busy {busy} other {other:#?}; swaps {swaps:?}");
     assert!(other.is_empty(), "{other:#?}");
     rig.harness.unmount(&ready);
     rig.finish();

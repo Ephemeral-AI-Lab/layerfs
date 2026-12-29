@@ -91,12 +91,7 @@ impl Overlay {
                 to = own.offset;
             }
         } else {
-            self.execute(
-                StatementKind::Inode,
-                sql::LAYER_REFERENCED,
-                &[&serial, &upper.gen],
-                24,
-            )?;
+            self.reference_layer(serial, upper.gen)?;
         }
         let moved = (
             piece.offset,

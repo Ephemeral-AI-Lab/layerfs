@@ -11,6 +11,7 @@ use layerfs_storage::{Storage, StoragePolicy};
 use layerfs_telemetry::timer::Timing;
 use std::{
     path::PathBuf,
+    sync::atomic::{AtomicU32, Ordering},
     time::{Duration, Instant},
 };
 
@@ -51,8 +52,13 @@ impl Fixture {
     /// `build` fills the kernel source and returns its entry count below the
     /// root; it may read the finished tree before the source is removed.
     pub fn built(label: &str, build: impl FnOnce(&std::path::Path) -> usize) -> Self {
-        let directory =
-            std::env::temp_dir().join(format!("layerfs-installed-{}-{label}", std::process::id()));
+        // Two tests of one program may use the same label at the same time.
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "layerfs-installed-{}-{}-{label}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         std::fs::create_dir(&directory).unwrap();
         let store_directory = directory.join("store");
         private_directory(&store_directory);

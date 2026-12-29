@@ -389,7 +389,7 @@ fn stored(rig: &Rig, tag: u8, root: ObjectId) -> Flat {
     let flat = model::canonical(operation.client(), root);
     assert!(operation.ports().failure().unwrap().is_none());
     drop(operation);
-    let closed = rig.harness.try_unmount(token).unwrap();
+    let closed = rig.harness.release(token).unwrap();
     assert_eq!(closed.reply, Reply::Unmounted(token));
     flat
 }
@@ -806,7 +806,7 @@ fn wait_logged(mount: &Path, least: usize) -> io::Result<usize> {
     }
 }
 /// The live mount stopped answering. Prints what the daemon reports about
-/// it, reaps the writer, makes the one normal unmount attempt for its
+/// it, reaps the writer, makes the one unmount attempt for its
 /// receipt, and fails the test. Nothing here is retried or settled.
 fn stopped(
     rig: &Rig,
@@ -1019,11 +1019,11 @@ fn prefix(
     // holds exactly k numbered files, so every number above k was renamed
     // into place after the capture, and the sample read them before the
     // call returned.
-    // A Commit that returned within one writer iteration (at most one number
-    // logged between its call and its return) leaves no iteration for a
-    // sample to follow: its `during` is printed above and not required.
+    // A Commit that returned before a second number was logged after its
+    // capture leaves no iteration for a sample to follow the first one: its
+    // `during` is printed above and not required.
     assert!(
-        under.during > k || under.at_return <= under.before_call + 1,
+        under.during > k || under.at_return <= k + 1,
         "{what}: no write was seen between the capture and the return: {k} captured, {} logged while committing in {} samples",
         under.during,
         under.samples
@@ -1063,9 +1063,9 @@ fn prefix(
 /// sample to follow it. The first Commit constructs the 300 prepared files
 /// and must show it: the first root is required to have seen a write. The
 /// second constructs only what was written during the first and can return
-/// within one iteration; then it is excused from the sample, its counts are
-/// printed, and the later assertions still require a write after its capture
-/// and that write in the next root.
+/// before the writer has logged two numbers after its capture; then it is
+/// excused from the sample, its counts are printed, and the later assertions
+/// still require a write after its capture and that write in the next root.
 ///
 /// Limits. Every capture observed so far landed between two iterations of
 /// the writer (log lines equal to k, no pending file): the oracle allows a

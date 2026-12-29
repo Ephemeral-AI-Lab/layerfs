@@ -1,7 +1,7 @@
 //! Independent #768 check (not the author's tests): a Commit refused `Busy`
 //! keeps its handle and block, on SQLite (an external process holds the
 //! write lock) and on PostgreSQL (another session holds the lane row past
-//! the service's 300 ms lock timeout).
+//! the service's 60 ms lock timeout).
 //!
 //! * `repeated_busy_then_commit_uses_the_kept_block`: a fresh service's
 //!   first Commit (a new handle) is refused Busy three times in a row, the
@@ -38,8 +38,8 @@ fn close(service: Service) {
     service.owner.stop().expect("the overlay owner stops");
 }
 
-/// A Commit while the write lock (SQLite) or the lane row (PostgreSQL) is
-/// held by another party.
+/// A Commit while the write lock (SQLite) or the totals rows (PostgreSQL:
+/// since #389 a Commit takes no lane row) are held by another party.
 fn held_commit(
     store: &TestStore,
     workspace: &BoundWorkspace,
@@ -57,7 +57,7 @@ fn held_commit(
         Kind::Postgres => {
             let mut blocker = store.admin();
             blocker
-                .batch_execute("BEGIN; SELECT 1 FROM store_lane FOR UPDATE")
+                .batch_execute("BEGIN; SELECT 1 FROM store_totals FOR UPDATE")
                 .unwrap();
             let answer = commit(workspace);
             blocker.batch_execute("ROLLBACK").unwrap();
@@ -82,7 +82,7 @@ fn stores(label: &str) -> Vec<TestStore> {
 }
 
 fn open(store: &TestStore) -> Service {
-    Service::open(store, store.with_lock_timeout(&store.selection, 300))
+    Service::open(store, store.with_lock_timeout(&store.selection, 60))
 }
 
 #[test]

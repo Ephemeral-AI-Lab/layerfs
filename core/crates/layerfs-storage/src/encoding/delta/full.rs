@@ -34,6 +34,9 @@ pub struct EncodedRecord {
     pub raw_length: usize,
     /// Direct physical base, absent for a FULL record.
     pub base: Option<ObjectId>,
+    /// Delta records from this one down to its chain's FULL record, as the
+    /// selection that chose `base` counted them; 0 for a FULL record.
+    pub depth: u8,
 }
 
 impl EncodedRecord {
@@ -165,6 +168,7 @@ fn encode_representation(
                 canonical_length: canonical.len(),
                 raw_length: canonical.len(),
                 base: None,
+                depth: 0,
             })
         }
         PackLane::WholeFile | PackLane::Chunk => {
@@ -208,6 +212,7 @@ fn encode_representation(
                             canonical_length: canonical.len(),
                             raw_length: raw.len(),
                             base: None,
+                            depth: 0,
                         });
                     }
                     let frame = workspace.compress(profile, raw)?;
@@ -224,6 +229,7 @@ fn encode_representation(
                             canonical_length: canonical.len(),
                             raw_length: raw.len(),
                             base: None,
+                            depth: 0,
                         });
                     }
                     frame
@@ -236,6 +242,8 @@ fn encode_representation(
                 canonical_length: canonical.len(),
                 raw_length: raw.len(),
                 base,
+                // Set by the selection, which knows the base's own.
+                depth: 0,
             })
         }
         PackLane::Singleton => Err(StorageError::Integrity("singleton lane is planned")),

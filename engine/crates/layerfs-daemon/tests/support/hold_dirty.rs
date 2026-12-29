@@ -45,8 +45,8 @@ fn run(program: &str, args: &[&str], path: &Path) -> Result<(), String> {
     Err(String::from_utf8_lossy(&done.stderr).trim().to_owned())
 }
 
-/// Raises the share of the device under `mount`, or says why it cannot.
-pub fn hold_dirty_pages(mount: &Path) -> Result<Held, String> {
+/// Returns None only when the kernel rejects the min_ratio write with EINVAL.
+pub fn hold_dirty_pages(mount: &Path) -> Result<Option<Held>, String> {
     let device = fs::metadata(mount)
         .map_err(|error| format!("{}: {error}", mount.display()))?
         .dev();
@@ -75,9 +75,13 @@ pub fn hold_dirty_pages(mount: &Path) -> Result<Held, String> {
         held.remounted = true;
         raised = fs::write(&held.knob, "1");
     }
+    if matches!(&raised, Err(e) if e.raw_os_error() == Some(nix::libc::EINVAL)) {
+        eprintln!("NOT_RUN: dirty-page reservation (min_ratio write returned EINVAL)");
+        return Ok(None);
+    }
     raised.map_err(|e| failed(e, &held.knob))?;
     held.previous = Some(previous.trim().to_owned());
-    Ok(held)
+    Ok(Some(held))
 }
 
 impl Drop for Held {

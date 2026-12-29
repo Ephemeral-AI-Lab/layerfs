@@ -6,7 +6,9 @@
 use super::common::{name, Store};
 use super::harness::Bench;
 use super::oracle::{self, Model, Stamp, Walked};
-use layerfs_content::object::inode_leaf::InodeKind as CanonicalKind;
+use layerfs_content::object::inode_leaf::{
+    decode_inode_value, InodeKind as CanonicalKind, InodeValue,
+};
 use layerfs_content::{
     filesystem::{FilesystemRootId, FilesystemUpdateCounters, SymlinkTarget},
     ConstructionPolicy, ContentError, ContentResult, FinalizedConsumer, FinalizedObject, ObjectId,
@@ -15,8 +17,8 @@ use layerfs_content::{
 use layerfs_overlay::{
     Capture, CapturedReader, CapturedRunCursor, CapturedRunReply, DirectoryEntry,
     IndexedOperationRecordChange, IndexedOperationRecordKey, IndexedOperationRecordScope, Inode,
-    InodeKind, LookupOwner, MaintenanceCursor, OpenFile, OperationOwner, Overlay, PAGE_ROWS,
-    WRITE_WINDOW,
+    InodeKind, KernelDecision, KernelMount, MaintenanceCursor, OpenFile, OperationOwner, Overlay,
+    PAGE_ROWS, WRITE_WINDOW,
 };
 use layerfs_telemetry::timer::Timing;
 use layerfs_vfs::{
@@ -37,7 +39,6 @@ use std::{
 pub const CONTEXT: u32 = 0x434E_0000;
 pub const HEADER: u32 = 0x434E_0001;
 pub const VALUE: u32 = 0x434E_0002;
-pub const FRESH: u32 = 0x434E_0003;
 pub const PRODUCER_KINDS: std::ops::RangeInclusive<u32> = 0x434E_0000..=0x434E_000F;
 /// The three documented terminal labels of an attempt.
 pub const ORIGINAL: &str = "captured namespace original refusal";
@@ -104,20 +105,21 @@ pub fn construct<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized>
 }
 /// Both engine owners of this attempt are still exactly retained.
 pub fn retained(b: &Bench, taken: &Taken) {
-    assert_eq!(
-        b.overlay
-            .retained_captured_reader(taken.reader_request)
-            .unwrap(),
-        Some(taken.reader),
-        "the captured reader was released"
-    );
-    assert_eq!(
-        b.overlay
-            .retained_operation(taken.operation_request)
-            .unwrap(),
-        Some(taken.operation),
-        "the operation owner was released"
-    );
+    b.overlay
+        .reader_inode(taken.reader, 1)
+        .expect("the captured reader was released");
+    OverlayOperationRecords::operation_record_get(
+        &b.overlay,
+        IndexedOperationRecordScope {
+            owner: taken.operation,
+            file_scope: 0,
+        },
+        IndexedOperationRecordKey {
+            kind: 0,
+            key: [0; 32],
+        },
+    )
+    .expect("the operation owner was released");
 }
 /// One record of the namespace's own scope, read through the port.
 pub fn record(b: &Bench, taken: &Taken, kind: u32, serial: u64) -> Option<Vec<u8>> {
@@ -133,6 +135,14 @@ pub fn record(b: &Bench, taken: &Taken, kind: u32, serial: u64) -> Option<Vec<u8
     )
     .unwrap()
     .value
+}
+/// The sealed value of one serial behind its rank among the fresh ones: eight
+/// bytes, 0 for an inode of the base or the rank from 1.
+pub fn sealed(b: &Bench, taken: &Taken, serial: u64) -> Option<(Option<u64>, InodeValue)> {
+    let row = record(b, taken, VALUE, serial)?;
+    let (rank, value) = row.split_first_chunk::<8>().unwrap();
+    let rank = u64::from_be_bytes(*rank).checked_sub(1);
+    Some((rank, decode_inode_value(value).unwrap()))
 }
 /// The caller's real fences after every consumer of the custody has ended.
 pub fn release(b: &Bench, taken: Taken, custody: CapturedNamespaceCustody) {
@@ -168,26 +178,64 @@ pub fn fact(b: &Bench, serial: u64) -> Inode {
         inherited_cutoff: stat.logical_len,
         born: 0,
         entries,
-        subdirs: 0,
     }
+}
+fn ensure_mount(b: &Bench) -> KernelMount {
+    b.overlay
+        .retained_kernel_mount()
+        .unwrap()
+        .unwrap_or_else(|| b.overlay.create_kernel_mount_named(1, false).unwrap())
 }
 /// A real writable descriptor of a file: the engine's own open custody.
 pub fn hold(b: &Bench, serial: u64) -> OpenFile {
+    let mount = ensure_mount(b);
     let fact = fact(b, serial);
-    b.window(|view| {
-        b.overlay
-            .open_file(view.source(), request(), &fact, true)
-            .unwrap()
-    })
+    let lookup = b
+        .overlay
+        .observe_kernel_visit(mount, 1, None, Some(b"held"), |_, _| {
+            Ok(KernelDecision::Finished {
+                inode: Some(fact.clone()),
+                value: (),
+            })
+        });
+    assert!(lookup.result.is_ok(), "{:?}", lookup.result);
+    let opened = b
+        .overlay
+        .open_kernel_visit(mount, request(), serial, true, |_, _| {
+            Ok(KernelDecision::Finished {
+                inode: Some(fact.clone()),
+                value: (),
+            })
+        });
+    assert!(opened.result.is_ok(), "{:?}", opened.result);
+    let file = opened.open_candidate.unwrap();
+    b.overlay.kernel_forget(mount, serial, 1).unwrap();
+    file
+}
+pub fn unhold(b: &Bench, file: OpenFile) {
+    let mount = b.overlay.retained_kernel_mount().unwrap().unwrap();
+    b.overlay
+        .kernel_close_file(mount, file.serial(), file.owner_id())
+        .unwrap();
 }
 /// A real kernel-lookup hold of any inode: no descriptor, only the lookup.
-pub fn look(b: &Bench, serial: u64) -> LookupOwner {
+pub fn look(b: &Bench, serial: u64) -> u64 {
+    let mount = ensure_mount(b);
     let fact = fact(b, serial);
-    b.window(|view| {
-        b.overlay
-            .acquire_lookup(view.source(), request(), &fact, 1)
-            .unwrap()
-    })
+    let lookup = b
+        .overlay
+        .observe_kernel_visit(mount, 1, None, Some(b"looked"), |_, _| {
+            Ok(KernelDecision::Finished {
+                inode: Some(fact.clone()),
+                value: (),
+            })
+        });
+    assert!(lookup.result.is_ok(), "{:?}", lookup.result);
+    serial
+}
+pub fn unlook(b: &Bench, serial: u64) {
+    let mount = b.overlay.retained_kernel_mount().unwrap().unwrap();
+    b.overlay.kernel_forget(mount, serial, 1).unwrap();
 }
 /// Bounded maintenance until idle.
 pub fn drain(b: &Bench) {
@@ -573,9 +621,12 @@ pub enum Call {
     InodePage,
     InodePoint,
     NamePage,
+    ChangePage,
     ParentPage,
     NamePoint,
     Symlink,
+    SmallFiles,
+    WrittenFiles,
     RunStep,
     NamespaceApply,
     NamespaceGet,
@@ -584,17 +635,19 @@ pub enum Call {
     FileApply,
     FileRead,
 }
-pub const CALLS: [Call; 13] = [
+/// The calls an attempt makes. Neither a name point nor an inode point is among
+/// them: the page its pass has just read answers it. A page of one directory's
+/// names is read only for a directory out of its turn.
+pub const CALLS: [Call; 12] = [
     Call::InodePage,
-    Call::InodePoint,
     Call::NamePage,
-    Call::ParentPage,
-    Call::NamePoint,
+    Call::ChangePage,
     Call::Symlink,
+    Call::SmallFiles,
+    Call::WrittenFiles,
     Call::RunStep,
     Call::NamespaceApply,
     Call::NamespaceGet,
-    Call::NamespaceContains,
     Call::NamespaceKeys,
     Call::FileApply,
     Call::FileRead,
@@ -637,7 +690,8 @@ pub fn slots(custody: &CapturedNamespaceCustody) -> Vec<Slot> {
     held
 }
 
-/// One page of the whole-capture name sequence.
+/// One page of the whole-capture name sequence, or of what the update reads
+/// of it from a directory on.
 pub struct NamePage {
     pub after: Option<(u64, Vec<u8>)>,
     pub rows: Vec<DirectoryEntry>,
@@ -676,9 +730,13 @@ pub struct Log {
     pub inode_pages: Vec<(u64, Vec<Inode>)>,
     pub inode_points: Vec<(u64, Option<Inode>)>,
     pub name_pages: Vec<NamePage>,
+    pub change_pages: Vec<NamePage>,
     pub parent_pages: Vec<ParentPage>,
     pub points: Vec<Point>,
     pub symlinks: Vec<u64>,
+    /// The files each job was asked for, by serial and size, and how many of
+    /// them it gave.
+    pub small_files: Vec<(Vec<(u64, u64)>, usize)>,
     pub applies: Vec<Applied>,
     pub key_windows: Vec<KeyWindow>,
     pub gets: Vec<IndexedOperationRecordKey>,
@@ -713,6 +771,25 @@ impl Log {
             .find(|row| row.parent == parent && row.name == name.as_bytes())
             .map(|row| row.serial)
     }
+    /// The names pass ends before the first inode page. A page of names over
+    /// several directories that is read later is the update's.
+    pub fn names_call(&self) -> Call {
+        match self.count(Call::InodePage) {
+            0 => Call::NamePage,
+            _ => Call::ChangePage,
+        }
+    }
+    pub fn names_read(&mut self, page: NamePage) {
+        match self.names_call() {
+            Call::NamePage => self.name_pages.push(page),
+            _ => self.change_pages.push(page),
+        }
+    }
+    /// Every row the update was given, of one directory or of several.
+    pub fn update_names(&self) -> impl Iterator<Item = &DirectoryEntry> {
+        let wide = self.change_pages.iter().flat_map(|page| &page.rows);
+        wide.chain(self.parent_pages.iter().flat_map(|page| &page.rows))
+    }
     /// Every parent with at least one row in the whole-capture name sequence.
     pub fn parents(&self) -> Vec<u64> {
         let mut parents: Vec<u64> = self
@@ -744,7 +821,7 @@ impl Log {
             .nth(1)
             .map(|job| job.seq)
     }
-    /// Where each header, value and fresh rank of the producer was applied,
+    /// Where each header and value of the producer was applied,
     /// by kind and serial. Content's own update records share the scope under
     /// other kinds and are not the producer's rows. A producer key applied
     /// twice is a failure of the proof.
@@ -862,9 +939,9 @@ impl OverlayCapturedRuns for Recording<'_> {
             .push((serial, answer.clone()));
         Ok(answer)
     }
-    fn captured_run_step(&self, cursor: CapturedRunCursor) -> WorkspaceResult<CapturedRunReply> {
+    fn captured_runs(&self, cursor: CapturedRunCursor) -> WorkspaceResult<Vec<CapturedRunReply>> {
         self.enter(Call::RunStep)?;
-        OverlayCapturedRuns::captured_run_step(self.overlay, cursor)
+        OverlayCapturedRuns::captured_runs(self.overlay, cursor)
     }
 }
 impl OverlayCapturedNamespace for Recording<'_> {
@@ -886,15 +963,18 @@ impl OverlayCapturedNamespace for Recording<'_> {
         &self,
         reader: CapturedReader,
         after: Option<(u64, Vec<u8>)>,
+        limit: usize,
     ) -> WorkspaceResult<Vec<DirectoryEntry>> {
-        self.enter(Call::NamePage)?;
+        let call = self.log.borrow().names_call();
+        self.enter(call)?;
         let rows = OverlayCapturedNamespace::captured_directory_entry_page(
             self.overlay,
             reader,
             after.clone(),
+            limit,
         )?;
         self.page(rows.len());
-        self.log.borrow_mut().name_pages.push(NamePage {
+        self.log.borrow_mut().names_read(NamePage {
             after,
             rows: rows.clone(),
         });
@@ -942,23 +1022,31 @@ impl OverlayCapturedNamespace for Recording<'_> {
         self.log.borrow_mut().symlinks.push(serial);
         OverlayCapturedNamespace::captured_symlink(self.overlay, reader, serial)
     }
+    fn captured_small_files(
+        &self,
+        reader: CapturedReader,
+        files: &[(u64, u64)],
+    ) -> WorkspaceResult<Vec<Option<Vec<u8>>>> {
+        self.enter(Call::SmallFiles)?;
+        let answer = OverlayCapturedNamespace::captured_small_files(self.overlay, reader, files)?;
+        let given = answer.iter().flatten().count();
+        let mut log = self.log.borrow_mut();
+        log.small_files.push((files.to_vec(), given));
+        Ok(answer)
+    }
+    fn captured_written_files(
+        &self,
+        reader: CapturedReader,
+        serials: &[u64],
+    ) -> WorkspaceResult<Option<Vec<bool>>> {
+        self.enter(Call::WrittenFiles)?;
+        OverlayCapturedNamespace::captured_written_files(self.overlay, reader, serials)
+    }
 }
 fn own(scope: IndexedOperationRecordScope) -> bool {
     scope.file_scope == 0
 }
 impl OverlayOperationRecords for Recording<'_> {
-    fn operation_record_contains(
-        &self,
-        scope: IndexedOperationRecordScope,
-        key: IndexedOperationRecordKey,
-    ) -> WorkspaceResult<OperationRecordReply<bool>> {
-        self.enter(if own(scope) {
-            Call::NamespaceContains
-        } else {
-            Call::FileRead
-        })?;
-        OverlayOperationRecords::operation_record_contains(self.overlay, scope, key)
-    }
     fn operation_record_get(
         &self,
         scope: IndexedOperationRecordScope,
@@ -990,22 +1078,6 @@ impl OverlayOperationRecords for Recording<'_> {
             keys: changes.iter().map(|change| change.key).collect(),
         });
         OverlayOperationRecords::operation_record_apply(self.overlay, scope, changes)
-    }
-    fn operation_record_keys(
-        &self,
-        scope: IndexedOperationRecordScope,
-        kind: u32,
-        excluded: Option<[u8; 32]>,
-    ) -> WorkspaceResult<OperationRecordReply<Vec<[u8; 32]>>> {
-        self.enter(if own(scope) {
-            Call::NamespaceKeys
-        } else {
-            Call::FileRead
-        })?;
-        let reply =
-            OverlayOperationRecords::operation_record_keys(self.overlay, scope, kind, excluded)?;
-        self.page(reply.value.len());
-        Ok(reply)
     }
     fn operation_record_keys_after(
         &self,
@@ -1085,6 +1157,7 @@ impl<'a> Perturbed<'a> {
                 self.inner.overlay,
                 reader,
                 after.clone(),
+                PAGE_ROWS,
             )?;
             let short = page.len() < PAGE_ROWS;
             for row in page {
@@ -1114,8 +1187,8 @@ impl OverlayCapturedRuns for Perturbed<'_> {
     ) -> WorkspaceResult<Option<Inode>> {
         self.inner.captured_inode(reader, serial)
     }
-    fn captured_run_step(&self, cursor: CapturedRunCursor) -> WorkspaceResult<CapturedRunReply> {
-        self.inner.captured_run_step(cursor)
+    fn captured_runs(&self, cursor: CapturedRunCursor) -> WorkspaceResult<Vec<CapturedRunReply>> {
+        self.inner.captured_runs(cursor)
     }
 }
 impl OverlayCapturedNamespace for Perturbed<'_> {
@@ -1130,8 +1203,10 @@ impl OverlayCapturedNamespace for Perturbed<'_> {
         &self,
         reader: CapturedReader,
         after: Option<(u64, Vec<u8>)>,
+        limit: usize,
     ) -> WorkspaceResult<Vec<DirectoryEntry>> {
-        self.inner.enter(Call::NamePage)?;
+        let call = self.inner.log.borrow().names_call();
+        self.inner.enter(call)?;
         let rows: Vec<DirectoryEntry> = self
             .merged(reader)?
             .into_iter()
@@ -1140,10 +1215,10 @@ impl OverlayCapturedNamespace for Perturbed<'_> {
                     .as_ref()
                     .is_none_or(|last| (last.0, last.1.as_slice()) < (row.parent, &row.name[..]))
             })
-            .take(PAGE_ROWS)
+            .take(limit)
             .collect();
         self.inner.page(rows.len());
-        self.inner.log.borrow_mut().name_pages.push(NamePage {
+        self.inner.log.borrow_mut().names_read(NamePage {
             after,
             rows: rows.clone(),
         });
@@ -1194,13 +1269,6 @@ impl OverlayCapturedNamespace for Perturbed<'_> {
     }
 }
 impl OverlayOperationRecords for Perturbed<'_> {
-    fn operation_record_contains(
-        &self,
-        scope: IndexedOperationRecordScope,
-        key: IndexedOperationRecordKey,
-    ) -> WorkspaceResult<OperationRecordReply<bool>> {
-        self.inner.operation_record_contains(scope, key)
-    }
     fn operation_record_get(
         &self,
         scope: IndexedOperationRecordScope,
@@ -1214,14 +1282,6 @@ impl OverlayOperationRecords for Perturbed<'_> {
         changes: Vec<IndexedOperationRecordChange>,
     ) -> WorkspaceResult<OperationRecordReply<OperationRecordApply>> {
         self.inner.operation_record_apply(scope, changes)
-    }
-    fn operation_record_keys(
-        &self,
-        scope: IndexedOperationRecordScope,
-        kind: u32,
-        excluded: Option<[u8; 32]>,
-    ) -> WorkspaceResult<OperationRecordReply<Vec<[u8; 32]>>> {
-        self.inner.operation_record_keys(scope, kind, excluded)
     }
     fn operation_record_keys_after(
         &self,

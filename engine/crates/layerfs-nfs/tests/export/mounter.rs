@@ -8,7 +8,7 @@ use crate::rig;
 use client::Client;
 use layerfs_daemon::workspace::{ExportServing, ExportServingConfig, Failure, Helper, Mounter};
 use layerfs_history::WorkspaceId;
-use layerfs_protocol::daemon::{CommitControl, ControlCode, Reply, Request, UnmountControl};
+use layerfs_protocol::daemon::{CommitControl, ControlCode, Reply, Request};
 use std::{
     fs,
     net::{Ipv4Addr, SocketAddr},
@@ -53,9 +53,13 @@ fn default_flush_commits_with_the_export_volume_and_refuses_without_it() {
 
     let rig = rig::Rig::new(&source, &work, Duration::from_secs(60));
     let noop = Helper(vec!["sh".into(), "-c".into(), "true".into()]);
+    let told = base.join("export-path");
     let mounter = Mounter {
-        mount: noop.clone(),
-        unmount: noop.clone(),
+        mount: Helper(vec![
+            "sh".into(),
+            "-c".into(),
+            format!("echo {{export}} > {}", told.display()),
+        ]),
         force: noop,
         flush: None,
     };
@@ -88,7 +92,7 @@ fn default_flush_commits_with_the_export_volume_and_refuses_without_it() {
     };
     let port = u16::try_from(ready.receipt.mount_id).unwrap();
     let mut nfs = Client::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, port)), 501, 20);
-    let root = nfs.mnt("/");
+    let root = nfs.mnt(fs::read_to_string(&told).unwrap().trim());
 
     // 1. Live export directory: the default flush is the volume's own
     // `sync_volume_np`, which succeeds; the Commit runs.
@@ -142,15 +146,8 @@ fn default_flush_commits_with_the_export_volume_and_refuses_without_it() {
 
     fs::create_dir_all(&ready.directory).unwrap();
     drop(nfs);
-    match service
-        .execute_control(&Request::Unmount(UnmountControl {
-            token,
-            discard: true,
-        }))
-        .unwrap()
-        .reply
-    {
-        Reply::Unmounted(unmounted) => assert_eq!(unmounted, token),
+    match service.unmount(token).unwrap().reply {
+        Reply::ForceUnmounted(done) => assert_eq!(done.token, token),
         other => panic!("{other:?}"),
     }
     let released = service.export_released(token).unwrap();

@@ -1,16 +1,18 @@
 //! An SDK file call does not pay its fixed costs again on every call (#352
-//! F-025 fix 4). Each call binds a private Workspace, and each used to open
-//! its own read-only connection, make its own producer Storage (reading the
-//! policy row and content hints) and reserve 64 inode serials in a Store
-//! writer transaction. Now a closed private Workspace's reader goes back to
-//! the Store's idle readers, its producer to the Store's idle slot, and
-//! serials come from the Store's pool, refilled 4,096 at a time.
+//! F-025 fix 4). Each call binds a private Workspace and borrows its readers
+//! per demand from the daemon's pool (never opening a new one once warm),
+//! reuses the idle producer Storage, and takes serials from the Store's
+//! serial pool refilled 4,096 at a time.
 use crate::support;
 
 use std::fs;
 use support::{write, Fixture};
 
 const CALLS: u64 = 8;
+/// Pool reader borrows per warm SDK file call, measured on the pooled build:
+/// each `StorePorts` demand borrows one pooled reader and returns it, and a
+/// warm call makes two pooled demands.
+const EXPECTED_BORROWS_PER_CALL: u64 = 2;
 
 #[test]
 fn repeated_file_calls_reuse_their_reader_producer_and_serials() {
@@ -40,7 +42,11 @@ fn repeated_file_calls_reuse_their_reader_producer_and_serials() {
     );
     // Before: one of each per call (8, 0, 8, 8).
     assert_eq!(opened, 0, "no reader opened after the first call");
-    assert_eq!(reused, CALLS, "each call reuses an idle reader");
+    assert_eq!(
+        reused,
+        EXPECTED_BORROWS_PER_CALL * CALLS,
+        "each call borrows pooled readers per demand"
+    );
     assert_eq!(producers, 0, "no producer made after the first call");
     assert_eq!(reservations, 0, "serials come from the pool");
     fixture.cleanup();

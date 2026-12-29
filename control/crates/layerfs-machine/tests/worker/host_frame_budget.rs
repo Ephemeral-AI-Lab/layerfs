@@ -56,26 +56,32 @@ fn the_value_check_matches_the_printed_check_at_every_bound() {
     // size: around the 4 MiB decoded estimate, with escapes counted
     let around =
         |len: usize, fill: &str| SdkValue::map([("oldText", SdkValue::text(fill.repeat(len)))]);
-    let mut fits = 0;
     // `{"change":{"oldText":"x…"}}`: 3 × (len + 25) + 4 × 256 <= 4 MiB,
     // so len <= 1,397,735
-    for len in (1_397_650..1_397_800).step_by(7) {
-        fits += usize::from(agrees(&around(len, "x")));
-    }
-    assert_eq!(fits, 13, "the bound was not crossed where computed");
+    let last = last_that_fits(|len| around(len, "x"));
+    assert_eq!(last, 1_397_735, "the bound was not crossed where computed");
     // the frame's own cost counts: the same change unframed would fit
     let past = around(1_397_736, "x");
     assert!(!value_within_budget(&past));
     assert!(within_budget(json::print(&past).as_bytes()));
     assert!(!within_budget(framed(&past).as_bytes()));
-    for len in (699_000..699_100).step_by(3) {
-        agrees(&around(len, "\n"));
+    last_that_fits(|len| around(len, "\n"));
+    last_that_fits(|len| around(len, "\u{2}"));
+    last_that_fits(|len| SdkValue::map([("bytes", SdkValue::Bytes(vec![0xff; len]))]));
+}
+
+/// The largest `len` whose value the value check lets through; the printed
+/// check agrees there and at the next one, so both have the same bound.
+fn last_that_fits(value: impl Fn(usize) -> SdkValue) -> usize {
+    let (mut fits, mut past) = (1, 4 << 20);
+    while past - fits > 1 {
+        let len = (fits + past) / 2;
+        match value_within_budget(&value(len)) {
+            true => fits = len,
+            false => past = len,
+        }
     }
-    for len in (232_990..233_060).step_by(2) {
-        agrees(&around(len, "\u{2}"));
-    }
-    let bytes = |len: usize| SdkValue::map([("bytes", SdkValue::Bytes(vec![0xff; len]))]);
-    for len in (1_048_000..1_048_700).step_by(31) {
-        agrees(&bytes(len));
-    }
+    assert!(agrees(&value(fits)), "{fits} fits");
+    assert!(!agrees(&value(past)), "{past} does not");
+    fits
 }

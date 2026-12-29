@@ -7,9 +7,7 @@ use crate::producer;
 use harness::{create, rename, unlink, write, Bench};
 use layerfs_overlay::PAGE_ROWS;
 use layerfs_vfs::{Operation, Time};
-use producer::{
-    build_over, build_taken, evidence, take, Call, Drive, Recording, FRESH, HEADER, VALUE,
-};
+use producer::{build_over, build_taken, evidence, take, Call, Drive, Recording, HEADER, VALUE};
 use std::collections::BTreeSet;
 
 const WINDOW: usize = PAGE_ROWS;
@@ -43,7 +41,7 @@ fn each_captured_page_is_applied_before_the_next_page_is_requested() {
     // The name pass is complete before the inode pass begins.
     assert!(name_calls.last().unwrap() < inode_calls.first().unwrap());
 
-    // Inode page k: every value and fresh rank of its live rows was applied
+    // Inode page k: every value of its live rows, with its rank, was applied
     // after page k was returned and before page k + 1 was requested; the
     // last page's before the seal.
     let mut values = 0;
@@ -54,28 +52,22 @@ fn each_captured_page_is_applied_before_the_next_page_is_requested() {
         }
         for row in rows {
             let live = row.serial == 1 || row.nlink != 0;
-            let fresh = live && row.serial != 1 && built.taken.reader.created_above(row.born);
-            for (kind, expected) in [(VALUE, live), (FRESH, fresh)] {
-                match applied.get(&(kind, row.serial)) {
-                    Some(seq) => {
-                        assert!(expected, "kind {kind:#x} for serial {}", row.serial);
-                        assert!(
-                            inode_calls[page] < *seq && *seq < next,
-                            "inode page {page} at {}: kind {kind:#x} of serial {} applied at {seq}, next page requested at {next}",
-                            inode_calls[page],
-                            row.serial
-                        );
-                        values += 1;
-                    }
-                    None => assert!(!expected, "kind {kind:#x} for serial {}", row.serial),
+            match applied.get(&(VALUE, row.serial)) {
+                Some(seq) => {
+                    assert!(live, "a value for serial {}", row.serial);
+                    assert!(
+                        inode_calls[page] < *seq && *seq < next,
+                        "inode page {page} at {}: value of serial {} applied at {seq}, next page requested at {next}",
+                        inode_calls[page],
+                        row.serial
+                    );
+                    values += 1;
                 }
+                None => assert!(!live, "no value for serial {}", row.serial),
             }
         }
     }
-    assert_eq!(
-        values as u64,
-        built.work.values_written + built.work.fresh_serials
-    );
+    assert_eq!(values as u64, built.work.values_written);
 
     // Name page k: the header of every parent the page finished (a later row
     // of the same page has another parent, or the page ends the sequence)
@@ -111,7 +103,7 @@ fn each_captured_page_is_applied_before_the_next_page_is_requested() {
         .count();
     assert_eq!(early as u64, built.work.headers_written);
     evidence(format_args!(
-        "R4-5 order: inode pages at {inode_calls:?}, name pages at {name_calls:?}, sealed at {sealed}, {values} values and ranks and {finished} of {early} headers checked page by page, record_jobs={}",
+        "R4-5 order: inode pages at {inode_calls:?}, name pages at {name_calls:?}, sealed at {sealed}, {values} values and {finished} of {early} headers checked page by page, record_jobs={}",
         built.work.record_jobs
     ));
     drop(log);
@@ -164,8 +156,8 @@ fn mutations_published_between_producer_passes_do_not_reach_the_captured_root() 
         };
         b.applied(chmod, later);
     });
-    // Before the update's second parent page: the same names again.
-    recording.before(Call::ParentPage, 1, || {
+    // Before the update's second page of names: the same names again.
+    recording.before(Call::ChangePage, 1, || {
         b.applied(unlink(directory, "f01"), later);
         b.applied(rename((1, "top"), (directory, "f01"), true, None), later);
         b.applied(create(1, "alias"), later);
@@ -176,7 +168,7 @@ fn mutations_published_between_producer_passes_do_not_reach_the_captured_root() 
 
     let log = recording.log.borrow();
     assert_eq!(recording.pending_hooks(), 0, "a hook never ran");
-    assert!(log.count(Call::InodePage) >= 2 && log.count(Call::ParentPage) >= 2);
+    assert!(log.count(Call::InodePage) >= 2 && log.count(Call::ChangePage) >= 2);
     // The later mutations are real: the live view has moved on.
     assert_eq!(b.lookup(1, "top"), None);
     assert_eq!(b.lookup(directory, "f01").unwrap().serial, top);
@@ -189,9 +181,9 @@ fn mutations_published_between_producer_passes_do_not_reach_the_captured_root() 
     assert_eq!(built.walked.serial("dir/f00"), first);
     assert!(!built.walked.has("alias"));
     evidence(format_args!(
-        "R4-1 later mutations: inode pages={} parent pages={} name points={}",
+        "R4-1 later mutations: inode pages={} change pages={} name points={}",
         log.count(Call::InodePage),
-        log.count(Call::ParentPage),
+        log.count(Call::ChangePage),
         log.count(Call::NamePoint)
     ));
     drop(log);

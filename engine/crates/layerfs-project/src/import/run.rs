@@ -7,6 +7,7 @@ use crate::{
     backing::Backing,
     error::{acquisition, storage},
     files,
+    import::git_index::{CommandUser, GitIndexes},
     namespace::{self, ImportProgress},
     scan,
 };
@@ -107,19 +108,41 @@ pub fn init_observed(
     timer: &TimingScope<'_, Active>,
     counters: Arc<InitCounters>,
 ) -> ProjectResult<Initialized> {
-    init_observed_stoppable(store, catalog, request, None, timer, counters)
+    import(
+        store,
+        catalog,
+        request,
+        ImportControl::default(),
+        timer,
+        counters,
+        |stack| {
+            catalog
+                .initialize_layerstack(stack)
+                .map(|record| (record, ()))
+        },
+    )
+    .map(|(initialized, ())| initialized)
 }
 
-/// [`init_observed`], checking `stop` between phases and per 8 MiB file chunk.
 #[cfg(unix)]
-pub fn init_observed_stoppable(
+#[derive(Default)]
+pub(crate) struct ImportControl {
+    pub user: CommandUser,
+    pub stop: Option<Arc<AtomicBool>>,
+}
+
+/// The namespace-only port publishes a stack. Store Init also publishes its
+/// first Branch in that transaction, before releasing the shared admission.
+#[cfg(unix)]
+pub(crate) fn import<T>(
     store: &Storage,
     catalog: &dyn HistoryCatalog,
     request: InitRequest<'_>,
-    stop: Option<Arc<AtomicBool>>,
+    ImportControl { user, stop }: ImportControl,
     timer: &TimingScope<'_, Active>,
     counters: Arc<InitCounters>,
-) -> ProjectResult<Initialized> {
+    publish: impl FnOnce(&StackInitialization) -> layerfs_history::HistoryResult<(LayerStackRecord, T)>,
+) -> ProjectResult<(Initialized, T)> {
     use std::os::unix::fs::MetadataExt;
     if stop
         .as_ref()
@@ -164,9 +187,12 @@ pub fn init_observed_stoppable(
     let mut progress = ImportProgress::observed_with_stop(request.deadline, stop, counters);
     progress.tick()?;
     let source = scan::check_root(request.source)?;
-    if let Some(placement) = request.acquisition.placement() {
-        super::source::outside_source(&source, &placement)?;
+    let placement = request.acquisition.placement();
+    if let Some(placement) = &placement {
+        super::source::outside_source(&source, placement)?;
     }
+    let beside = placement.unwrap_or_else(std::env::temp_dir);
+    let indexes = GitIndexes::new(request.source, user, beside);
     let scope = scope_for_seed(request.scope_seed);
     let mut stack = [0; 16];
     stack.copy_from_slice(&request.stack.to_bytes()[1..]);
@@ -184,6 +210,7 @@ pub fn init_observed_stoppable(
         op,
         &source,
         &backing,
+        indexes,
         &mut progress,
         timer,
     );
@@ -229,34 +256,36 @@ pub fn init_observed_stoppable(
             other => other,
         })
     })?;
-    let stack = timer.child("history.initialize_layerstack").run(|_| {
-        catalog
-            .initialize_layerstack(&StackInitialization {
-                stack: request.stack,
-                name: request.name,
-                scope: scope.object(),
-                profile: profile_id(),
-                genesis_root: root,
-                logical,
-            })
-            .map_err(|error| ProjectError::History(error.with_unknown(unknown.clone())))
+    let (stack, first) = timer.child("history.initialize_layerstack").run(|_| {
+        publish(&StackInitialization {
+            stack: request.stack,
+            name: request.name,
+            scope: scope.object(),
+            profile: profile_id(),
+            genesis_root: root,
+            logical,
+        })
+        .map_err(|error| ProjectError::History(error.with_unknown(unknown.clone())))
     })?;
     admission
         .release()
         .map_err(|error| ProjectError::History(error.with_unknown(unknown)))?;
-    Ok(Initialized {
-        stack,
-        root,
-        root_serial,
-        entries,
-        diagnostics: store.diagnostics(),
-        namespace_work: progress.work,
-    })
+    Ok((
+        Initialized {
+            stack,
+            root,
+            root_serial,
+            entries,
+            diagnostics: store.diagnostics(),
+            namespace_work: progress.work,
+        },
+        first,
+    ))
 }
 
 /// Scans with attributes, constructs each file once, consumes serials and
 /// builds the tree. The returned tree save is unfinished.
-// Eight arguments: the run's op id is already `init_observed`'s, but the
+// Nine arguments: the run's op id is already `init_observed`'s, but the
 // `reserve_inodes` failure here needs it for the retained Unknown state
 // (F43R6-1), so it is passed beside the acquisition it names.
 #[cfg(unix)]
@@ -268,6 +297,7 @@ fn acquire<'a>(
     op: [u8; 16],
     source: &std::fs::Metadata,
     backing: &Backing<'_>,
+    mut indexes: GitIndexes,
     progress: &mut ImportProgress,
     timer: &TimingScope<'_, Active>,
 ) -> ProjectResult<(ObjectId, u64, u64, u128, Save<'a>)> {
@@ -280,7 +310,14 @@ fn acquire<'a>(
         let built = timer.child("history.import_scan").run(|_| {
             let mut sink = save.sink();
             let mut objects = FilesystemObjects::new(&provider, &mut sink);
-            scan::scan(request.source, source, backing, &mut objects, progress)
+            scan::scan(
+                request.source,
+                source,
+                backing,
+                &mut objects,
+                &mut indexes,
+                progress,
+            )
         });
         let scanned = match save.take_failure() {
             Some(error) => Err(storage(error)),
@@ -295,7 +332,7 @@ fn acquire<'a>(
     let save = store.begin_save().map_err(storage)?.publishing_in_flights();
     let logical = timer
         .child("history.import_files")
-        .run(|_| files::save_files(backing, scanned.aliases, store, &save, progress))?;
+        .run(|_| files::save_files(backing, scanned.aliases, store, &save, &indexes, progress))?;
     progress.tick()?;
     timer
         .child("history.import_finish_save")
@@ -323,6 +360,7 @@ fn acquire<'a>(
             reservation.start,
             &scanned,
             backing,
+            indexes,
             progress,
         )
     })?;
@@ -360,25 +398,9 @@ fn owner_tokens(op: [u8; 16]) -> (String, String) {
             .unwrap_or(0);
         let boot = layerfs_os::process::boot()
             .map_or_else(|_| "unknown".to_owned(), |boot| format!("{boot:032x}"));
-        let namespace = {
-            #[cfg(target_os = "linux")]
-            {
-                std::fs::read_link("/proc/self/ns/pid")
-                    .ok()
-                    .and_then(|target| target.to_str().map(str::to_owned))
-                    .and_then(|text| {
-                        text.strip_prefix("pid:[")
-                            .and_then(|body| body.strip_suffix(']'))
-                            .and_then(|body| body.parse::<u64>().ok())
-                    })
-                    .map(|inode| format!("@ns:{inode}"))
-                    .unwrap_or_default()
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                String::new()
-            }
-        };
+        let namespace = layerfs_os::process::pid_namespace()
+            .map(|inode| format!("@ns:{inode}"))
+            .unwrap_or_default();
         (
             format!("pid:{pid}@{start}{namespace}"),
             format!("boot:{boot}:op:{suffix}"),
@@ -429,6 +451,8 @@ struct InitAdmission<'a> {
 }
 
 impl InitAdmission<'_> {
+    /// Releases the intent of an Init that is published: only a release whose
+    /// outcome is unknown is reported, as the project exists either way.
     fn release(&mut self) -> Result<(), layerfs_history::HistoryError> {
         self.released = true;
         if !self.admitted {
@@ -440,7 +464,11 @@ impl InitAdmission<'_> {
                 // The owner cannot settle its row; mark it uncertain so a
                 // later call reports `Unresolved` and its owner can adopt it.
                 let _ = self.catalog.gc_mark_uncertain(&self.op_id);
-                Err(error)
+                if error.unknown() {
+                    Err(error)
+                } else {
+                    Ok(())
+                }
             }
         }
     }

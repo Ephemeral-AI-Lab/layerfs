@@ -1,6 +1,6 @@
 # store family
 
-> **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
+> **Status:** Current architecture guide for LayerFS 2.0.1; maintained with the source.
 
 The `store` calls: list and read Stores, create a sqlite Store, connect a PostgreSQL database as a Store with its login, attach machines to it, move, remove, compact, upgrade and check a Store, within the [SDK](README.md). `store.doctor` is one of [the doctors](../../control/doctor/README.md).
 
@@ -71,7 +71,7 @@ operation clears `last_op` while preserving any `last_op` of another operation. 
 upgrade, restore) refuses `Busy` for reads; a live compaction or backup does
 not refuse reads. This is the one records-only derivation `store list`,
 `store get` and the Store nodes of `home get --with tree` use
-([`tree.rs`](../../../../control/crates/layerfs-inspect/src/home/tree.rs)).
+([`children.rs`](../../../../control/crates/layerfs-inspect/src/node/children.rs)).
 
 ### store.list
 
@@ -224,13 +224,16 @@ starting nothing: a sqlite Store's file header on a raw read-only
 connection (through its machine's worker, `store.format`, on another
 machine), one `SELECT` on a PostgreSQL Store. So it answers on a Store this
 build refuses to open, where `--with live` and `--with stats` fail. The
-`format` section: `version` (one integer per engine: SQLite 2, 3;
-PostgreSQL 3, 4; null when unrecognized), `latest` (the format this build
+`format` section: `version` (one integer per engine: SQLite 2 to 5;
+PostgreSQL 2 to 8; null when unrecognized), `latest` (the format this build
 writes), `status` (`current`; `outdated`, an upgrade path exists;
 `unsupported`, none: below the floor, transient or unrecognized; `newer`,
 written by a newer build) and `fix` (`layerfs store upgrade <store>` when
-outdated, `layerfs store remove <store>` or `layerfs store disconnect
-<store>` when unsupported, else null). `store list --with format` adds each
+outdated, `layerfs store disconnect <store>` for an unsupported PostgreSQL
+Store, else null). An unsupported sqlite Store has no fix, as `store remove`
+would delete its file (#1706). Neither has a PostgreSQL Store of format 3 to 5:
+[an earlier release upgrades it](../../engine/store/README.md#a-store-written-before-layerfs-200).
+`store list --with format` adds each
 item's `format`; a machine or PostgreSQL server that did not answer one
 Store's read (for PostgreSQL: no answer within the dial limit, or a
 refusal with no SQLSTATE) is not asked again for its other Stores, which
@@ -361,11 +364,27 @@ On a connected Store `connect` changes its address, user, password or
 `synchronous_commit`: an omitted user or password keeps the saved one, and
 the server must be reached with the result and hold the same Store (its
 `binding`) before anything is saved. The Store's open connections in this
-process are closed; a running Sandbox keeps the connection it started with.
-Short `{"ok":true}`, long `outcome` `updated`. A connect that is saved,
-first or not, records its check as this computer's reach (`store get`'s
-`reach`: `ok` and how long the check took), as `store doctor` does; a
-refused connect records nothing. Attachments are kept: each
+process are closed. A running Sandbox's daemon keeps the connection it started
+with until the Store's next mount there, which [replaces
+it](../../control/stores-and-projects/sqlite-and-postgresql.md#a-running-daemon-and-a-changed-address-or-login)
+once it holds no Workspace; `sandbox doctor` warns of it (`daemon.login`).
+Then, as a first connect does, the projects the schema holds that this home
+has no record of become its project records: those another home made since
+this one connected (#1372). Only missing records are added: a project
+already recorded is left as it is, its `stack` too, so one another home
+removed and made again under the same name is not matched again here. The
+schema is listed with no lock held and the Store's record read again under
+the home lock: when it was disconnected or connected to another database
+meanwhile, nothing is recorded. A schema of an older format that `store
+upgrade` brings forward records none and answers as before (the upgrade
+records them). Any other failure
+there refuses the connect with its own code, saying the update was saved
+and the projects not recorded. Short `{"ok":true}`, or `projects` (and
+`projects_count`) when it recorded any; long `outcome` `updated`. A connect
+that is saved, first or not, records its check as this computer's reach
+(`store get`'s `reach`: `ok` and how long the check took), as `store doctor`
+does; a refused connect records nothing, except that one refused only at
+recording projects keeps its saved update and reach. Attachments are kept: each
 attached machine dials the new address and login from its next connection.
 So a change of the address, user or password is checked from every
 attached machine too, one after another, after this computer's check and
@@ -408,6 +427,7 @@ Store's saved one is used when none is given. Input refusals (`InvalidInput`,
 | `Exists` | a sqlite Store of that name, or another Store of this home with that database's id |
 | `Unavailable` | no server answered, the server refused the login or the database, or the address holds another Store; `step` says which |
 | `Conflict` | an attached machine does not reach a new address or login (`machines`); the Store was disconnected or connected to another database meanwhile |
+| the failure's own | an update was saved, but the projects made in the Store since could not be recorded ("was updated, but the projects made in it since were not recorded") |
 
 Run on macOS (`macos-host`) against a local `postgres:17`, with a debug build:
 
@@ -783,7 +803,7 @@ active.
 | Refusal | When | Next |
 | --- | --- | --- |
 | `Unavailable` | the Store's machine is stopped, records no worker, or its worker does not answer (the Store is `blocked`) | `fix: layerfs machine start <machine>` |
-| `Unavailable` | the machine's worker is of another build | `fix: layerfs machine start <machine>`, which replaces the worker and keeps the machine's Sandboxes |
+| `Unavailable` | the machine's worker is of another build | no `fix`: the message names `layerfs machine start <machine>` with the CLI meant, which replaces the worker and closes the Sandboxes on the machine |
 | `Unavailable` | the machine's record has no `vm_name` (the Store is `blocked`, `outdated`), or a live read found its VM gone (`blocked`, `missing`; LF14); it carries `blocked_by {machine, reason}` and nothing is dialled (LF10) | `fix`: the machine's own, `layerfs store remove <store> && … && layerfs machine remove <machine>` (UI2-8) |
 | `Busy` | a machine operation holds the machine, or a compaction of the Store runs here or in the worker; it carries `op` (`{name: compact, phase, started_at}`) | |
 | `InUse` | Workspaces of the Store are mounted (raised `MountsActive`) | |
@@ -829,12 +849,15 @@ call of [`src/admin/with_users.rs`](../../../../control/crates/layerfs-store/src
 `upgrade`). After readiness is confirmed, any dead operation on the record
 is settled via `settle::touch` into `last_op` (never refusing `Unresolved`).
 Nothing else converts a Store: open refuses an older one
-(`OldStore`, whose `fix` names this call when a step exists). The steps
-today: SQLite 2 → 3 and PostgreSQL 3 → 4. It runs where the Store's record
+(`OldStore`, whose `fix` names this call when a step exists; the message of
+a Store written before LayerFS 2.0.0, SQLite 2 to 4 or PostgreSQL 3 to 5,
+says to keep it and to run this call on it once with the release it names). The steps
+today: PostgreSQL 6 → 7 → 8. SQLite has none: this release writes the format
+LayerFS 2.0.0 wrote, so a Store of 2.0.0 or later answers `current`. It runs where the Store's record
 says: a sqlite Store on the host machine in this process, on another machine in that
 machine's worker, a PostgreSQL Store from this process. `outcome` is
 `upgraded`, or `current` for a Store already at the latest format, which is
-not changed; `steps` lists the steps applied (`["2->3"]`, `[]` when
+not changed; `steps` lists the steps applied (`["6->7", "7->8"]`, `[]` when
 current) and `warnings` what failed after COMMIT (a busy checkpoint, a
 sidecar left, the confirming open), which never fails the call. Progress
 phases, sent as each starts with null counts (and `alive_ms` heartbeats every 3 s
@@ -859,9 +882,9 @@ whatever was asked. A lost reply or killed process leaves `Unknown` with
 | Refusal | When | Next |
 | --- | --- | --- |
 | `InUse` | a Workspace of the Store is mounted, a lease is held, a Sandbox uses it, or (sqlite) another process has the file open; a gone host daemon (daemon liveness, one-root §3.4a: it ended itself idle, crashed or was killed, or was never recorded; a busy one holds) holds it no longer, whatever Workspace records it left: once the Store is free, the call closes it with its Workspaces, their overlays with them (one-root §3.4a; `built_ins::forget_gone`, [sandboxes](../../control/sandboxes/README.md)). | the call that releases it, when known |
-| `Busy` | another Store op runs (named, with `op`), the Writer lane or a lock was not granted at once, or live or uncertain `gc_intent` rows this run's process cannot prove dead name this Store (#300: rows proven dead — another boot of this machine, or a vanished or reused pid in this namespace — settle with the upgrade; an uncertain row, and one this build cannot read, is never settled by the upgrade) | this build does not open the Store before its upgrade: release the rows with the build that wrote it, then upgrade again. An owner that still runs releases its own; a Branch's or project's row whose owner is gone takes `store repair-mount-holders` `settle`, then `release` (a settle alone leaves it uncertain, which still holds the Store); a Store-scope row is cleared at the engine with `gc_mark_uncertain`, then `gc_release`. The refusal names at most three rows this build cannot read and counts the rest |
+| `Busy` | another Store op runs (named, with `op`), the Writer lane or a lock was not granted at once, or live or uncertain `gc_intent` rows this run's process cannot prove dead name this Store (#300: rows proven dead — another boot of this machine, or a vanished, ended or reused pid in this PID namespace, or this kernel on macOS; a pid this process may not read proves nothing — settle with the upgrade; an uncertain row, and one this build cannot read, is never settled by the upgrade) | this build does not open the Store before its upgrade: release the rows with the build that wrote it, then upgrade again. An owner that still runs releases its own; a Branch's or project's row whose owner is gone takes `store repair-mount-holders` `settle`, then `release` (a settle alone leaves it uncertain, which still holds the Store); a Store-scope row is cleared at the engine with `gc_mark_uncertain`, then `gc_release`. The refusal names at most three rows this build cannot read and counts the rest |
 | `Unavailable` | the Store's machine is stopped, its worker is of another build, or the OS refused to start the run's cancel watcher thread over a worker (no upgrade request was sent) | as for `store.compact` |
-| `Unsupported` | not a format this build can upgrade: an unrecognized source, a version with no step, a pre-2.0 Store, or one newer than this build (said as such) | `fix: layerfs store remove <store>` (sqlite), `layerfs store disconnect <store>` (PostgreSQL); none for a newer Store |
+| `Unsupported` | not a format this build can upgrade: an unrecognized source, a version with no step, a 1.x Store, one written before LayerFS 2.0.0 (the message names the release that upgrades it), or one newer than this build (said as such) | `fix: layerfs store disconnect <store>` (PostgreSQL, but not for formats 3 to 5); none for a sqlite Store (#1706) or a newer one. For a LayerFS format without a step the message says to keep the Store; a foreign file gets no such words |
 | `Failed` | a check before COMMIT failed (named), or the OS refused to start the run's cancel watcher thread in this process (named; SQLite changed nothing and PostgreSQL sent no conversion request) | |
 | `Stopped` | stopped by the caller before `commit` (`detail { phase, committed: false, where }`, where `where` is the Store's machine for sqlite, `null` for PostgreSQL), by a per-call stop request, a worker's `store.cancel`, or a PostgreSQL cancel request | |
 | `Unknown` | a lost reply or a killed process; the Store is wholly old or wholly new | `fix: layerfs store upgrade <store>`, which answers `current` or does the work |
@@ -934,6 +957,33 @@ const report = await layerfs.store.verify("shop", {
   signal: controller.signal,
 });
 ```
+
+**Reading a lineage finding.** Run `layerfs store verify shop --json` and
+check the report's `status`. The [CLI](../../../../api/crates/layerfs-cli/src/run.rs)
+can exit 0 even when the report says `error`. Check `layers` and
+`problems_count` too. The [report](../../../../control/crates/layerfs-store/src/admin/verify/layers.rs)
+lists only the first 64 problems.
+
+After a merge and publish, look for these [fields](../../../../control/crates/layerfs-store/src/admin/verify/reach.rs)
+together in one `problems` entry.
+
+| Field | Value |
+| --- | --- |
+| `layer` | `structural` |
+| `check` | `store.history.lineage` |
+| `message` | `absorption differs from independent authoritative-graph reconstruction` |
+
+In the 2.0.1 release this can be a false positive. For example, fork
+`piece` from `task` at a Commit, commit on `piece` first, then on `task`,
+merge `piece` into `task` and publish `task`. The [publication walk](../../../../engine/crates/layerfs-persistence/src/history/lineage/records.rs)
+can save a redundant absorption row. The [lineage check](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/lineage.rs)
+in that release reports the same message for this row and for a missing
+row. A clean [`store doctor`](../../control/doctor/checks.md#what-is-not-a-doctor-check)
+does not rule out a history problem.
+
+Keep the JSON report, the output of `layerfs --version` and the order
+of the fork, Commits, merge and publish. Investigate other findings
+separately. Do not edit Store records based on this message alone.
 
 The result and cancellation rules are in [data verification](../../../versioned/2.0.0/calls.md#data-verification).
 Source: [`store.verify`](../../../../api/crates/layerfs-api/src/families/store/status/verify.rs).

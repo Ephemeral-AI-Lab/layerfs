@@ -45,7 +45,7 @@ fn answer(store_session: StoreSession) -> Answer {
 /// The answer up to the trailing fields, byte by byte: magic, correlation,
 /// tag 8, instance, phase, the two version blobs.
 fn before_trailing(phase: u8, versions: [&str; 2]) -> Vec<u8> {
-    let mut bytes = b"LFSA\x02".to_vec();
+    let mut bytes = b"LFSA\x04".to_vec();
     bytes.extend_from_slice(&5u64.to_be_bytes());
     bytes.push(8);
     bytes.extend_from_slice(&[9; 32]);
@@ -76,6 +76,29 @@ fn every_store_session_round_trips_as_one_byte_before_the_build() {
         assert_eq!(usize::from(bytes[head.len()]), byte, "{session:?}");
         assert_eq!(bytes[head.len() + 1..], build[..], "{session:?}");
         assert_eq!(Answer::decode(&bytes).unwrap(), answer(session));
+    }
+}
+
+/// A daemon that is ready says so for an ordinary connection (4) and for one
+/// on its reserved slot (5), with the same facts; no other phase follows.
+#[test]
+fn a_ready_daemon_says_when_a_connection_is_on_its_reserved_slot() {
+    let trailing = |bytes: &mut Vec<u8>| {
+        bytes.push(StoreSession::Open as u8);
+        bytes.extend_from_slice(&blob(&build().to_text()));
+    };
+    let mut expected = answer(StoreSession::Open);
+    if let Reply::Hello(status) = &mut expected.reply {
+        status.phase = DaemonPhase::Recovery;
+    }
+    let mut bytes = before_trailing(5, ["3.50.4", "postgresql/17.6"]);
+    trailing(&mut bytes);
+    assert_eq!(expected.encode().unwrap(), bytes);
+    assert_eq!(Answer::decode(&bytes).unwrap(), expected);
+    for (phase, versions) in [(5, ["", ""]), (6, ["3.50.4", "postgresql/17.6"])] {
+        let mut bytes = before_trailing(phase, versions);
+        trailing(&mut bytes);
+        assert!(Answer::decode(&bytes).is_err(), "{phase}");
     }
 }
 

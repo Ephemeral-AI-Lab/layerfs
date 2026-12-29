@@ -22,7 +22,6 @@ use layerfs_sandbox::image::copy::lock::PruneGate;
 use layerfs_sandbox::image::tar::Filtered;
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -94,8 +93,7 @@ impl Standin {
     fn new(dir: &Path) -> Self {
         fs::create_dir_all(dir.join("images")).unwrap();
         let program = dir.join("docker");
-        fs::write(&program, SCRIPT).unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::script::write(&program, SCRIPT, 0o755);
         fs::write(dir.join("rootfs_size"), "0\n").unwrap();
         Self {
             dir: dir.to_owned(),

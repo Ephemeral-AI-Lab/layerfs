@@ -52,7 +52,7 @@ pub fn glob(service: &StoreService, args: &SdkValue) -> Answer {
                 &seen,
                 query::result_page(args)?,
             )
-            .map(|value| visibility::settle(value, &seen, removed)),
+            .map(|value| visibility::with_removed_count(value, removed)),
         );
     }
     let (limit, pos) = paging(args)?;
@@ -76,6 +76,6 @@ pub fn glob(service: &StoreService, args: &SdkValue) -> Answer {
             // Wide windows where a demand costs a round trip (#818 R6).
             cached.wide(),
         )
-        .map(|value| visibility::settle(value, &seen, removed)),
+        .map(|value| visibility::with_removed_count(value, removed)),
     )
 }

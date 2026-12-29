@@ -23,7 +23,6 @@ use crate::admin::stage::stage;
 use crate::backend::sqlite::step_run::CHUNK;
 use crate::data::project::frame::CopyCounts;
 use layerfs_content::filesystem::name::symlink::SymlinkTarget;
-use layerfs_content::PathName;
 use layerfs_home::reply::events::Events;
 use layerfs_home::reply::outcome::{refused, stopped};
 use layerfs_project::SourceRefusal;
@@ -205,7 +204,7 @@ fn walk(folder: &Path, project: &str, visit: &mut Visitor<'_>) -> Result<()> {
         }
         rel.extend_from_slice(name.as_bytes());
         let path = folder.join(OsStr::from_bytes(&rel));
-        PathName::from_bytes(name.as_bytes()).map_err(|e| refusal(project, &path, &e))?;
+        SourceRefusal::check_name(name.as_bytes()).map_err(|e| refusal(project, &path, &e))?;
         let meta = fs::symlink_metadata(&path).map_err(|e| io(&path, e))?;
         let kind = meta.file_type();
         if kind.is_symlink() {
@@ -226,8 +225,7 @@ fn walk(folder: &Path, project: &str, visit: &mut Visitor<'_>) -> Result<()> {
             portable(project, &path, &meta, 0o777)?;
             visit(&rel, &path, Visit::File(&meta))?;
         } else {
-            let why = "a socket, FIFO or device file; Init takes regular files, directories and symbolic links";
-            return Err(refusal(project, &path, &why));
+            return Err(refusal(project, &path, &SourceRefusal::Special));
         }
     }
     Ok(())
@@ -377,22 +375,23 @@ impl Sender<'_, '_> {
             Visit::Enter => self.push(Record::Directory { path: rel }),
             Visit::File(meta) => {
                 self.file(rel, path, meta)?;
-                self.meta(rel, meta)
+                self.meta(rel, meta, Some(layerfs_project::evidence(meta)))
             }
             Visit::Link(meta, target) => {
                 self.push(Record::Link { path: rel, target })?;
-                self.meta(rel, meta)
+                self.meta(rel, meta, None)
             }
-            Visit::Leave(meta) => self.meta(rel, meta),
+            Visit::Leave(meta) => self.meta(rel, meta, None),
         }
     }
 
-    fn meta(&mut self, rel: &[u8], meta: &Metadata) -> Result<()> {
+    fn meta(&mut self, rel: &[u8], meta: &Metadata, evidence: Option<u64>) -> Result<()> {
         self.push(Record::Meta {
             path: rel,
             mode: meta.mode() & 0o7777,
             seconds: meta.mtime(),
             nanoseconds: meta.mtime_nsec() as u32,
+            evidence,
         })
     }
 

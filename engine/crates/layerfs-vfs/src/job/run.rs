@@ -111,6 +111,8 @@ impl NamespaceJob {
         let mut eval = Eval {
             rows,
             facts: &self.facts,
+            resident: None,
+            named: None,
             root: self.root,
             open_serial: open.map(|file| file.serial()),
             kernel: kernel.map(|mount| (db, mount)),

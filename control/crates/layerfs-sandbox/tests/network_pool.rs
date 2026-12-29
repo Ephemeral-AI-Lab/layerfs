@@ -63,6 +63,38 @@ fn the_pool_of_existing_links_wins_and_a_clash_is_refused() {
 }
 
 #[test]
+fn a_sandbox_that_comes_or_goes_while_the_facts_are_read_is_no_clash() {
+    let links = [(1, "lo"), (2, "eth0"), (7, "lfs0123456789ab")];
+    let own = (7, net("10.213.0.0/31"));
+    // link 8 is another Sandbox's: its route and address were read, its link not
+    let facts = Facts::of(
+        &[
+            (net("0.0.0.0/0"), Some(2)),
+            (net("10.213.0.0/31"), Some(7)),
+            (net("10.213.0.2/31"), Some(8)),
+        ],
+        &[own, (8, net("10.213.0.2/31"))],
+        &links,
+    );
+    assert_eq!(pool(&facts).unwrap(), net("10.213.0.0/16"));
+    let held = vec![("lfs0123456789ab".to_owned(), vec![own.1])];
+    assert_eq!(facts.links, held);
+    // its slot is not given out
+    let next = (Ipv4Addr::new(10, 213, 0, 4), Ipv4Addr::new(10, 213, 0, 5));
+    assert_eq!(slot(net("10.213.0.0/16"), &facts).unwrap(), next);
+    // the same of a link that is there, or a route of no link, is a clash
+    let clash = [
+        Facts::of(&[(net("10.213.9.0/24"), Some(2))], &[own], &links),
+        Facts::of(&[(net("10.213.9.0/24"), None)], &[own], &links),
+        Facts::of(&[], &[own, (2, net("10.213.9.1/24"))], &links),
+    ];
+    for facts in clash {
+        let error = pool(&facts).unwrap_err();
+        assert!(error.contains("10.213.9.0/24"), "{error}");
+    }
+}
+
+#[test]
 fn links_in_two_pools_are_refused() {
     let facts = Facts {
         links: vec![

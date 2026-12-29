@@ -97,7 +97,7 @@ predecessors to new chunks so Physical storage may store a PREFIX record
 | --- | --- | --- | --- | --- |
 | `construct_bytes_with_predecessor` | a caller `PredecessorBase` | the base extent overlapping the chunk's own range | 4,096 base extents | [`mapping/predecessor.rs`](../../../../core/crates/layerfs-content/src/file/mapping/predecessor.rs) |
 | `construct_runs_with_predecessor`, chunked edits | the replaced file (for example a rename target) or the edited base | `Aligner`: re-anchored at every chunk equal to an old payload; otherwise the old payload sharing most bytes, else the successor of the nearest unchanged neighbour | 64 old extents ahead, 128 held | [`mapping/align.rs`](../../../../core/crates/layerfs-content/src/file/mapping/align.rs) |
-| Whole-file edit result | the edited base root | `OriginalBase` | one | [`edit/apply.rs`](../../../../core/crates/layerfs-content/src/file/edit/apply.rs) |
+| Whole-file edit result, `construct_next_whole` | the edited base root | `OriginalBase` | one | [`edit/apply.rs`](../../../../core/crates/layerfs-content/src/file/edit/apply.rs), [`construction/runs.rs`](../../../../core/crates/layerfs-content/src/file/construction/runs.rs) |
 
 Chunks appended past the old end all get the old last chunk as hint; Storage
 keeps trying it while it saves at least 1/8 of the FULL record. A whole-file
@@ -112,6 +112,7 @@ never a payload read.
 | `construct_stream` | any `Read` | buffers at most the cutoff; a longer prefix is chained back into the chunker without a reread | same |
 | `construct_runs` | `FileRuns`: `Data(n)`, `Zero(n)`, `End` | same root as streaming the same bytes; full zero chunks and identical pages are reused; returns byte, chunk and page counts | [`construction/runs.rs`](../../../../core/crates/layerfs-content/src/file/construction/runs.rs) |
 | `*_with_predecessor` | plus a base | same root, plus advisory hints | same files |
+| `construct_next_whole` | the stored version and the `FileRuns` of a next version that is stored whole | the root an edit of the stored version gives, without an edit plan: the bytes go once into one pre-sized object; with no byte changed the stored root, and nothing is emitted | [`construction/runs.rs`](../../../../core/crates/layerfs-content/src/file/construction/runs.rs) |
 
 ```text
  validate policy --> probe up to cutoff --> representation(len)
@@ -124,11 +125,11 @@ never a payload read.
 
 Engine callers: Project Init imports with `construct_stream`
 ([`import/files.rs`](../../../../engine/crates/layerfs-project/src/import/files.rs));
-Commit builds captured files with `construct_runs`, its predecessor form or
-an edit ([`file/owner.rs`](../../../../engine/crates/layerfs-vfs/src/construction/file/owner.rs)).
+Commit builds captured files with `construct_runs`, its predecessor form,
+`construct_next_whole` or an edit ([`file/owner.rs`](../../../../engine/crates/layerfs-vfs/src/construction/file/owner.rs)).
 A whole-file payload peaks at about twice its size during complete
 construction (value and envelope are separate allocations); the edit route
-writes into one pre-sized object.
+and `construct_next_whole` write into one pre-sized object.
 
 ### Reads and views
 
@@ -158,12 +159,13 @@ writes into one pre-sized object.
 | `read_all`, `read_all_bounded(max)` | whole file; the bounded form refuses a longer file with `BoundedCapacityExceeded { what: "read.logical_length" }` | [`read.rs`](../../../../core/crates/layerfs-content/src/file/read.rs) |
 | `read_range` | exactly `start..end` or refused, never partly served under `Ok`; returns `ReadCounters` (with `length_lookups`, `length_ids`, `max_payload_bytes`) | same |
 | `mapping::read_range_within`, `FileView::read_range_within` | the same read within a `ReadBudget`; `SMALL` for a reader that may stop early (`text/window.rs`'s scan) | [`mapping/read.rs`](../../../../core/crates/layerfs-content/src/file/mapping/read.rs), [`view.rs`](../../../../core/crates/layerfs-content/src/file/view.rs) |
-| `ObjectBatcher`, `ReadBudget`, `Served` | ordered demands grouped into bounded calls; knows nothing of chunks: decoding and its checks are the consumer's | [`object/batch.rs`](../../../../core/crates/layerfs-content/src/object/batch.rs) |
-| `AuthenticatedObjects::canonical_lengths`, `read_canonical_batch_within` | lengths in request order without bodies, all or nothing, `None` when the provider has no answer (the default); a fetch within a byte budget, checked after the fetch by default | [`object/access.rs`](../../../../core/crates/layerfs-content/src/object/access.rs) |
+| `ObjectBatcher`, `ReadBudget`, `Served` | ordered demands grouped into bounded calls; knows nothing of chunks: decoding and its checks are the consumer's. Its sink either writes each borrowed range or retains it as a `SharedSlice` of the authenticated chunk body | [`object/batch.rs`](../../../../core/crates/layerfs-content/src/object/batch.rs), [`mapping/read.rs`](../../../../core/crates/layerfs-content/src/file/mapping/read.rs) |
+| `AuthenticatedObjects::canonical_lengths`, `read_canonical_batch_within` | lengths in request order without bodies, all or nothing, `None` when the provider has no answer (the default); a fetch within a byte budget, checked after the fetch by default. Every read asks the provider's shared forms, so a page or chunk a caching provider holds is lent, not copied (layerfs-project#393) | [`object/access.rs`](../../../../core/crates/layerfs-content/src/object/access.rs) |
 | `inspect`, `classify` | `FileContent::WholeFile { logical_len }` or `Chunked(FileState)` | [`construction/bytes.rs`](../../../../core/crates/layerfs-content/src/file/construction/bytes.rs) |
-| `FileView` | one base root read and classified once per operation (`open`, or `from_canonical` for a root already read) | [`view.rs`](../../../../core/crates/layerfs-content/src/file/view.rs) |
-| `RangeCursor` + `PageCache` | several ascending ranges of one file on one walk: a range resumes where the previous one stopped, so a shared page is read once and no range descends from the root again; `read_ahead_to(until)` lets ranges fetch pages ahead past their own end (the marker scan reads ahead to the end of the file; payload is never read ahead); a range starting before the previous end is refused | [`mapping/read.rs`](../../../../core/crates/layerfs-content/src/file/mapping/read.rs) |
-| `MappingWalk` (crate-private) | the forward walk every mapping reader uses: a stack of one page's pending entries per level, fetched pages held until reached; a `PageSource` one page wide (`ExtentCursor`, the edit aligner, the predecessor cursor) or 32 wide (reads, through the `PageCache`) | [`mapping/walk.rs`](../../../../core/crates/layerfs-content/src/file/mapping/walk.rs) |
+| `FileView` | one base root read and classified once per operation (`open`, or `from_canonical` for a root already read), keeping the root's shared body; `whole_file_slice(range)` is a whole-file range as a `SharedSlice` of that body, `None` for a chunked base. `read_shared_range` returns one shared slice for a whole file and one per demanded chunk range, with the same bounds, checks and wave counters as the legacy sink (layerfs-project#393) | [`view.rs`](../../../../core/crates/layerfs-content/src/file/view.rs), [`mapping/read.rs`](../../../../core/crates/layerfs-content/src/file/mapping/read.rs) |
+| `RangeCursor` + `PageCache` | several ascending ranges of one file on one walk: a range resumes where the previous one stopped, so a shared page is read once and no range descends from the root again; `read_ahead_to(until)` lets ranges fetch pages ahead past their own end (the marker scan reads ahead to the end of the file; payload is never read ahead); a range starting before the previous end is refused. A `PageCache` page is the body its provider answered (`Arc<Vec<u8>>`), lent to the walk on a hit | [`mapping/read.rs`](../../../../core/crates/layerfs-content/src/file/mapping/read.rs) |
+| `ReadStream` | one forward reader of a chunked file kept between reads by its owner (a mount's stream of kernel windows): each read, into a sink or as shared slices, resumes the walk where the previous one stopped, so each page is acquired and decoded once per stream; between reads it holds the walk's pending entries and one decoded leaf, no page bytes; a read starting before the previous end is refused (layerfs-project#413) | [`mapping/read.rs`](../../../../core/crates/layerfs-content/src/file/mapping/read.rs) |
+| `MappingWalk` (crate-private) | the forward walk every mapping reader uses: a stack of one page's pending entries per level, fetched pages held until reached; a `PageSource` one page wide (`ExtentCursor`, the edit aligner, the predecessor cursor) or 32 wide (reads, through the `PageCache`). A read on its own (`read_range`, `ReadStream`) first looks among the decoded pages its provider keeps (`AuthenticatedObjects::decoded_pages`) and leaves those it decodes there; a call for one leaf leaves out those after it that are kept, and a kept page is checked again wherever a walk meets it (layerfs-project#412) | [`mapping/walk.rs`](../../../../core/crates/layerfs-content/src/file/mapping/walk.rs) |
 | `ExtentCursor` | extents in order (`next`) or from an offset (`seek`), one page per call, one decoded leaf and one page's pending entries per level, no payload reads | [`mapping/extents.rs`](../../../../core/crates/layerfs-content/src/file/mapping/extents.rs) |
 
 | Read window | Value | Source |
@@ -223,4 +225,4 @@ of at most 120 s.
 
 | Page | What it covers |
 | --- | --- |
-| [Edits](edits.md) | `file/edit` (localized edits, plans, runs, backed state, cost) and `file/mapping` (extent-page layout and the streaming builder). |
+| [Edits](edits.md) | `file/edit` (localized edits, plans, runs, held pages, cost) and `file/mapping` (extent-page layout and the streaming builder). |

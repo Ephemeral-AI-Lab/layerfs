@@ -1,43 +1,32 @@
 //! Atomic filesystem calls over a private, indexed Workspace. One capture and
 //! canonical construction publishes the whole change list; validation failures
-//! close only that private overlay. An uncertain Commit keeps its Workspace in
-//! the StoreService with its failure.
+//! close only that private overlay. An uncertain Commit is answered `Unknown`
+//! and leaves its Workspace to `StoreService::retain`.
 use super::copy_at::Sources;
-use super::mutation::Mutation;
+use super::mutation::{unpublished, Mutation};
 use super::preview::Preview;
 use crate::filesystem::{root, tree::visibility::Visibility};
 use crate::lookup::{self as args, Answer, Arg};
 use crate::service::NamedBindFailure;
 use crate::store::{BindError, BindPhase};
 use crate::StoreService;
-use layerfs_content::compare::TreeTable;
+use layerfs_content::filesystem::tree::entries::TreeTable;
 use layerfs_content::filesystem::FilesystemRootId;
 use layerfs_history::{BranchRecord, CommitOutcome, CommitVia, LayerStackRecord, WorkspaceId};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::sync::Arc;
 
-pub fn path(value: &str) -> Result<String, SdkRefusal> {
-    if value.len() > 4096
-        || value.as_bytes().contains(&0)
-        || !(value == "/"
-            || (value.starts_with('/')
-                && !value.ends_with('/')
-                && value[1..]
-                    .split('/')
-                    .all(|s| !s.is_empty() && s != "." && s != "..")))
-    {
-        return Err(args::invalid(
-            "expected an absolute path without empty, dot or parent components",
-        ));
-    }
-    Ok(value.to_owned())
-}
-
 /// The changes of one call, pulled while they are applied, and the content
 /// of each streamed write among them. Only one change and one piece are held
-/// at a time. The source ends only after its whole input was received, so a
-/// call whose input stops early is refused and commits nothing.
+/// at a time, or what [`Ahead`](super::ahead::Ahead) takes together. The
+/// source ends only after its whole input was received, so a call whose
+/// input stops early is refused and commits nothing.
 pub trait Source {
+    /// The next changes, when the source has just taken several together,
+    /// for the plan of their reads.
+    fn ahead(&mut self) -> Vec<&SdkValue> {
+        Vec::new()
+    }
     /// The next change, in the engine's form; `None` after the last one.
     fn next(&mut self) -> Result<Option<SdkValue>, SdkRefusal>;
     /// The next piece of the streamed write last returned; `None` at its end.
@@ -119,6 +108,12 @@ pub struct WriteOptions<'a> {
     pub create_parents: bool,
 }
 
+type Bound<'a> = (
+    &'a str,
+    Arc<crate::store::BoundWorkspace>,
+    Option<super::guard::Since>,
+);
+
 /// Applies `changes` in order to a private Workspace on Branch `branch` of
 /// `project` and commits them once, with `message` or the default one. A
 /// change the caller refused is refused at its index, after the changes
@@ -135,44 +130,8 @@ pub fn commit(
     changes: Changes<'_, '_>,
     options: WriteOptions<'_>,
 ) -> Answer {
-    let store = &service.store;
-    let (branch_name, workspace, since) = match (branch, options.expected) {
-        // #818 W2: the bind finds the project and Branch by name with its
-        // snapshot, in one read.
-        (Ok(name), None) if name != crate::history::MAIN && options.unchanged_since.is_none() => {
-            (name, bind_named(service, project, name)?, None)
-        }
-        (branch, expected) => {
-            let (branch_name, branch, stack) =
-                crate::telemetry::timed("files.resolve", |_| resolve(store, project, branch))?;
-            let id = workspace_id()?;
-            store.prepare_history_write().map_err(args::history)?;
-            let workspace = crate::telemetry::timed("files.bind", |timing| {
-                service.bind(id, branch.id, timing)
-            })?;
-            let mut since = None;
-            if expected.is_some() || options.unchanged_since.is_some() {
-                let bound = workspace
-                    .snapshot()
-                    .map_err(crate::filesystem::change::mutation::failure);
-                let guard = bound.and_then(|base| {
-                    let head = crate::history::whiteout::node_of(&base);
-                    let what = format!("Branch {branch_name}");
-                    crate::history::resolve::expect(store, &stack, expected, &what, head)?;
-                    let given = options.unchanged_since;
-                    let resolve =
-                        |text| super::guard::since(store, &stack, branch_name, text, head);
-                    since = given.map(resolve).transpose()?;
-                    Ok(())
-                });
-                if let Err(refusal) = guard {
-                    close(service, &workspace)?;
-                    return Err(refusal);
-                }
-            }
-            (branch_name, workspace, since)
-        }
-    };
+    let (branch_name, workspace, since) =
+        bind(service, project, branch, &options).map_err(unpublished)?;
     let result = crate::telemetry::timed("files.change", |_| {
         let call = Call {
             project,
@@ -180,13 +139,14 @@ pub fn commit(
             since: since.as_ref(),
         };
         change(&workspace, changes, &options, call)
-    })?;
+    });
     let (replaced, preview) = match result {
         Ok(result) => result,
-        Err(error) if error.code == "Unknown" => return Err(error),
+        // `Unknown` too: before the Commit nothing is published, so no
+        // outcome depends on the Workspace.
         Err(error) => {
-            close(service, &workspace)?;
-            return Err(error);
+            close(service, &workspace);
+            return Err(unpublished(error));
         }
     };
     let outcome = workspace.commit_captured_via(
@@ -207,20 +167,14 @@ pub fn commit(
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(failure) => {
-            if failure.locally_settled
-                && failure.local_error.is_none()
-                && failure
-                    .namespace
-                    .as_ref()
-                    .is_none_or(|held| !held.retained())
-            {
+            // Nothing was published, so no outcome depends on the Workspace,
+            // even when its overlay broke and still holds the capture.
+            if failure.unpublished() {
                 let code = match &failure.error {
                     crate::store::CommitError::History(
                         layerfs_history::HistoryError::HeadMoved(_),
                     ) => "HeadMoved",
-                    crate::store::CommitError::History(layerfs_history::HistoryError::Busy) => {
-                        "Busy"
-                    }
+                    error if error.is_busy() => "Busy",
                     // Spec 5: the project epoch moved (a removal raced this
                     // write) or is gone after compaction; the Commit is
                     // refused with the spec's `Conflict`, nothing written.
@@ -238,18 +192,27 @@ pub fn commit(
                     }
                     _ => "Failed",
                 };
-                let refusal = match &failure.error {
+                let mut refusal = match &failure.error {
                     crate::store::CommitError::Storage(error) => args::spill_refusal(error),
                     _ => None,
                 }
                 .unwrap_or_else(|| args::refuse(code, failure.to_string(), SdkValue::Null));
-                close(service, &workspace)?;
+                let settled = failure.locally_settled
+                    && failure.local_error.is_none()
+                    && (failure.namespace.as_ref()).is_none_or(|held| !held.retained());
+                if !settled {
+                    refusal.message = format!(
+                        "the call failed in its Commit. Nothing was committed; retrying the call is safe ({})",
+                        refusal.message
+                    );
+                }
+                close(service, &workspace);
                 return Err(refusal);
             }
             return Err(service.retain(workspace, failure));
         }
     };
-    close(service, &workspace)?;
+    close(service, &workspace);
     // The Branch moved since the private binding and changed a path this call
     // changed too: nothing was published, as for a Workspace Commit.
     let Some(history) = outcome.history else {
@@ -281,6 +244,18 @@ pub fn commit(
         ));
     };
     let committed = matches!(&history, CommitOutcome::Committed { .. });
+    // the Layer the Branch stands on, read only when an unchanged Branch has
+    // no head Commit: then it is the head `branch get` names (#1628)
+    let base = match &history {
+        CommitOutcome::UpToDate { head: None, .. } => Some(
+            workspace
+                .snapshot()
+                .map_err(crate::filesystem::change::mutation::read_failure)?
+                .branch
+                .base_layer,
+        ),
+        _ => None,
+    };
     let mut answer = match history {
         CommitOutcome::Committed { record, .. } => SdkValue::map([
             ("kind", SdkValue::text("Committed")),
@@ -295,6 +270,10 @@ pub fn commit(
             (
                 "head",
                 SdkValue::opt_text(head.map(|id| args::hex(id.as_slice()))),
+            ),
+            (
+                "baseLayer",
+                SdkValue::opt_text(base.map(|id| args::hex(id.as_slice()))),
             ),
             ("root", SdkValue::text(args::hex(root.as_bytes()))),
             ("replaced", SdkValue::Int(replaced as i64)),
@@ -331,6 +310,54 @@ fn resolve<'a>(
     Ok((branch_name, branch, stack))
 }
 
+/// The Branch's name, the call's private Workspace on it, and the Commit
+/// `unchanged_since` resolved to. A refusal leaves no Workspace open.
+fn bind<'a>(
+    service: &StoreService,
+    project: &str,
+    branch: Arg<&'a str>,
+    options: &WriteOptions<'_>,
+) -> Result<Bound<'a>, SdkRefusal> {
+    let store = &service.store;
+    match (branch, options.expected) {
+        // #818 W2: the bind finds the project and Branch by name with its
+        // snapshot, in one read.
+        (Ok(name), None) if name != crate::history::MAIN && options.unchanged_since.is_none() => {
+            Ok((name, bind_named(service, project, name)?, None))
+        }
+        (branch, expected) => {
+            let (branch_name, branch, stack) =
+                crate::telemetry::timed("files.resolve", |_| resolve(store, project, branch))?;
+            let id = workspace_id()?;
+            store.prepare_history_write().map_err(args::history)?;
+            let workspace = crate::telemetry::timed("files.bind", |timing| {
+                service.bind(id, branch.id, timing)
+            })?;
+            let mut since = None;
+            if expected.is_some() || options.unchanged_since.is_some() {
+                let bound = workspace
+                    .snapshot()
+                    .map_err(crate::filesystem::change::mutation::failure);
+                let guard = bound.and_then(|base| {
+                    let head = crate::history::whiteout::node_of(&base);
+                    let what = format!("Branch {branch_name}");
+                    crate::history::resolve::expect(store, &stack, expected, &what, head)?;
+                    let given = options.unchanged_since;
+                    let resolve =
+                        |text| super::guard::since(store, &stack, branch_name, text, head);
+                    since = given.map(resolve).transpose()?;
+                    Ok(())
+                });
+                if let Err(refusal) = guard {
+                    close(service, &workspace);
+                    return Err(refusal);
+                }
+            }
+            Ok((branch_name, workspace, since))
+        }
+    }
+}
+
 /// A fresh identity for the call's private Workspace.
 fn workspace_id() -> Result<WorkspaceId, SdkRefusal> {
     let key = layerfs_protocol::duplex::generate_keypair().map_err(args::failed)?;
@@ -340,10 +367,10 @@ fn workspace_id() -> Result<WorkspaceId, SdkRefusal> {
 /// The private Workspace on Branch `branch` of `project`, bound by name
 /// (#818 W2) with the refusals [`resolve`] gives, in its order: a refusal
 /// the call meets before the bind reads the project and Branch (no
-/// Workspace key, SQLite's deferred writer refused, overlay maintenance
-/// stopped or its start failed, call capacity full, a reader that did not
-/// open) comes after the lookups, as before, and is `Failed` (the writer's
-/// own refusal for the writer) when they pass.
+/// Workspace key, SQLite's deferred writer refused, the overlay owner's
+/// start failed, call capacity full, a reader that did not open) comes after
+/// the lookups, as before, and is `Failed` (the writer's own refusal for the
+/// writer) when they pass.
 fn bind_named(
     service: &StoreService,
     project: &str,
@@ -407,13 +434,14 @@ struct Call<'c> {
 
 /// Applies `changes` to the private Workspace: how many texts its edits
 /// replaced, or the first refused change's refusal, after the changes
-/// before it are finished in the overlay.
+/// before it are finished in the overlay. The caller closes the Workspace
+/// on any refusal.
 fn change(
     workspace: &crate::store::BoundWorkspace,
     mut changes: Changes<'_, '_>,
     options: &WriteOptions<'_>,
     call: Call<'_>,
-) -> Result<Result<(u64, Option<Preview>), SdkRefusal>, SdkRefusal> {
+) -> Result<(u64, Option<Preview>), SdkRefusal> {
     let Call {
         project,
         branch,
@@ -470,23 +498,27 @@ fn change(
     let (mut result, mut replaced) = (Ok(()), 0u64);
     let mut preview = options.show_changes.then(Preview::default);
     let mut sources = Sources::default();
-    // the paths the call changed, for `unchanged_since`
+    // Listed changes own their paths until the end of the call. Only
+    // streamed records expire before the guard compares the snapshots.
+    let guarded = since.is_some_and(|since| since.root != base.effective_root);
     let mut changed = Vec::new();
     for index in 0.. {
-        // #818 W6: a listed call's next window of paths is planned before
-        // its first change; a failed plan read refuses at that change. A
-        // change refused before any read is never planned over
-        // (`Mutation::plan`). Streamed changes are not planned: the plan
-        // needs the window's paths ahead, which a stream does not give, so
-        // each streamed change walks its own paths, as on SQLite.
-        let planned = match &changes {
+        // #818 W6: the next window of changes is planned before its first
+        // one: of a listed call's, or those the source took together. A
+        // failed plan read refuses at that change. A change refused before
+        // any read is never planned over (`Mutation::plan`).
+        let planned = match &mut changes {
             Changes::Listed(listed)
                 if index % super::plan::PLAN_PATHS == 0 && index < listed.len() =>
             {
                 let end = listed.len().min(index + super::plan::PLAN_PATHS);
-                mutation.plan(&listed[index..end])
+                mutation.plan(&listed[index..end], false)
             }
-            _ => Ok(()),
+            Changes::Listed(_) => Ok(()),
+            Changes::Streamed { source, parse } => {
+                let next: Vec<_> = source.ahead().into_iter().map(*parse).collect();
+                mutation.plan(&next, true)
+            }
         };
         let (record, parsed);
         let (change, source): (Result<&Change<'_>, SdkRefusal>, Option<&mut dyn Source>) =
@@ -513,8 +545,10 @@ fn change(
         result = planned
             .and(change)
             .and_then(|change| {
-                if since.is_some() {
-                    super::guard::changed(change, &mut changed);
+                if guarded && source.is_some() {
+                    super::guard::changed(change, |path, deep| {
+                        changed.push((std::borrow::Cow::Owned(path.to_owned()), deep));
+                    });
                 }
                 match change {
                     Change::Write { path, .. } | Change::Streamed { path, .. }
@@ -536,33 +570,17 @@ fn change(
                     old,
                     new,
                     all,
-                } => {
-                    let before = preview
-                        .as_ref()
-                        .and_then(|preview| preview.text(&mutation, path));
-                    match mutation.edit(path, old, new, *all) {
-                        Ok(count) => {
-                            replaced += count;
-                            if let Some(preview) = &mut preview {
-                                if old != new {
-                                    let after = preview.text(&mutation, path);
-                                    preview.record(
-                                        path,
-                                        index,
-                                        before.as_deref(),
-                                        after.as_deref(),
-                                    );
-                                }
-                            }
-                            Ok(())
-                        }
-                        Err(refusal) if refusal.code == "NoSuchPath" => match removed(path)? {
-                            Some(hidden) => Err(hidden),
-                            None => Err(refusal),
-                        },
-                        Err(refusal) => Err(refusal),
+                } => match mutation.edit(path, [old, new], *all, index, preview.as_mut()) {
+                    Ok(count) => {
+                        replaced += count;
+                        Ok(())
                     }
-                }
+                    Err(refusal) if refusal.code == "NoSuchPath" => match removed(path)? {
+                        Some(hidden) => Err(hidden),
+                        None => Err(refusal),
+                    },
+                    Err(refusal) => Err(refusal),
+                },
                 Change::Patch {
                     path,
                     action,
@@ -605,7 +623,7 @@ fn change(
         }
     }
     if result.as_ref().is_err_and(|e| e.code == "Unknown") {
-        return Ok(result.map(|()| (replaced, preview)));
+        return result.map(|()| (replaced, preview));
     }
     if let (Ok(()), Some(since)) = (&result, since) {
         let (reader, head) = opened()?;
@@ -615,10 +633,17 @@ fn change(
             visibility: &visibility,
             head_root: base.effective_root,
         };
+        if let Changes::Listed(listed) = changes {
+            if guarded {
+                for change in listed.iter().flatten() {
+                    super::guard::changed(change, |path, deep| changed.push((path.into(), deep)));
+                }
+            }
+        }
         result = super::guard::unchanged(&workspace.store, &sides, since, branch, node, changed);
     }
     mutation.finish()?;
-    Ok(result.map(|()| (replaced, preview)))
+    result.map(|()| (replaced, preview))
 }
 
 /// A refused change's refusal with the change named in its detail: its
@@ -667,12 +692,9 @@ fn open_tree(
     Ok((reader, tree.map_err(args::content)?))
 }
 
-/// Closes the call's private Workspace and discards its overlay.
-fn close(
-    service: &StoreService,
-    workspace: &crate::store::BoundWorkspace,
-) -> Result<(), SdkRefusal> {
-    crate::telemetry::timed("files.close", |_| {
-        service.release(workspace).map_err(args::failed)
-    })
+/// Closes the call's private Workspace and discards its overlay. The call has
+/// its own answer by now, a landed Commit or a refusal, and a failure to clean
+/// up after it says nothing about that, so it never replaces it.
+fn close(service: &StoreService, workspace: &crate::store::BoundWorkspace) {
+    let _ = crate::telemetry::timed("files.close", |_| service.release(workspace));
 }

@@ -12,18 +12,21 @@ pub use super::workspace::commit::hints::CatalogHints;
 pub use super::workspace::commit::live::LIVE_CONFLICT_PATHS;
 pub use super::workspace::commit::merge::{Stale, StaleError, LANE_MERGE_PATHS};
 
-pub use super::workspace::bind::operation::{BoundWorkspace, EntryNotifier, StoreOperation};
+pub use super::workspace::bind::operation::{
+    BoundWorkspace, EntryNotifier, RequestScope, StoreOperation,
+};
 pub use super::workspace::bind::reader::StoreReader;
-pub use super::workspace::bind::readers::{ReadAdmissionError, ReadServiceWork, ReaderFactory};
+pub use super::workspace::bind::readers::{
+    ReadAdmissionError, ReadServiceWork, ReaderFactory, POOL_CAP, POOL_MIN,
+};
 pub use super::workspace::bind::request::{
     BindError, BindIntent, BindPhase, BindRefusal, BindRequest, BindSuccess, CloseError,
     NamedBindRequest,
 };
 pub use super::workspace::commit::outcome::{
-    CapturedConstruction, CommitError, CommitFailure, CommitOptions, CommitPhase, CommitSuccess,
-    MergeReport, ReleasedOwner,
+    CapturedConstruction, CommitError, CommitFailure, CommitHandoff, CommitOptions, CommitPhase,
+    CommitSuccess, MergeReport, ReleasedOwner,
 };
-pub use super::workspace::commit::resolve::{Resolution, Unresolved};
 pub use handle::{MergeCounters, ReuseWork, SaveCounters, Store, StoreWork};
 pub use ports::{PortError, StorePorts};
 pub use recognizer::{Recognizer, RecognizerWork, RECOGNIZER_SLOTS};

@@ -17,6 +17,12 @@ pub(crate) struct PendingBatch {
     canonical_bytes: u64,
     object_limit: usize,
     byte_limit: u64,
+    /// The preparation waves the object bound ended (#346).
+    pub(crate) object_bound_waves: u64,
+    /// Those the byte bound ended.
+    pub(crate) byte_bound_waves: u64,
+    /// Those that were the batch the Save drained at its finish.
+    pub(crate) finish_tail_waves: u64,
 }
 
 impl PendingBatch {
@@ -27,6 +33,9 @@ impl PendingBatch {
             canonical_bytes: 0,
             object_limit: capacities.batch_objects,
             byte_limit: capacities.batch_bytes,
+            object_bound_waves: 0,
+            byte_bound_waves: 0,
+            finish_tail_waves: 0,
         }
     }
 
@@ -42,11 +51,15 @@ impl PendingBatch {
     /// pays for it because nothing else is held at that point.
     pub fn push(&mut self, object: FinalizedObject) -> StorageResult<Option<Vec<FinalizedObject>>> {
         let length = object.canonical_len() as u64;
-        if !self.objects.is_empty()
-            && (self.objects.len() >= self.object_limit
-                || self.canonical_bytes.saturating_add(length) > self.byte_limit)
-        {
-            let drained = self.drain();
+        let object_bound = self.objects.len() >= self.object_limit;
+        let byte_bound = self.canonical_bytes.saturating_add(length) > self.byte_limit;
+        if !self.objects.is_empty() && (object_bound || byte_bound) {
+            if object_bound {
+                self.object_bound_waves += 1;
+            } else {
+                self.byte_bound_waves += 1;
+            }
+            let drained = std::mem::take(&mut self.objects);
             self.canonical_bytes = length;
             self.objects.push(object);
             return Ok(Some(drained));
@@ -63,9 +76,14 @@ impl PendingBatch {
         Ok(None)
     }
 
-    /// Takes every held object, releasing their allocations to the caller.
-    pub fn drain(&mut self) -> Vec<FinalizedObject> {
+    /// Takes every held object at the Save's finish, releasing their
+    /// allocations to the caller, and counts them as its tail wave when any
+    /// is held. A bound's wave is taken by [`Self::push`] instead.
+    pub fn drain_finish_tail(&mut self) -> Vec<FinalizedObject> {
         self.canonical_bytes = 0;
+        if !self.objects.is_empty() {
+            self.finish_tail_waves += 1;
+        }
         std::mem::take(&mut self.objects)
     }
 

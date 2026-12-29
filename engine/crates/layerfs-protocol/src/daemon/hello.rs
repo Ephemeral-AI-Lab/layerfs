@@ -3,6 +3,30 @@ use crate::{
     provision::install::ControlError,
     wire::{Reader, Writer},
 };
+/// The answer in this build's protocol to a first control record of another
+/// version. The previous client recognizes an unreadable answer as another
+/// build. It treats a refusal in its own format as temporary and EOF as busy.
+pub fn version_refusal(bytes: &[u8]) -> Option<Vec<u8>> {
+    use crate::daemon::{Answer, ControlCode, ControlRefusal, Reply};
+    let rest = bytes.strip_prefix(b"LFSC")?;
+    if bytes.starts_with(crate::daemon::request::MAGIC) {
+        return None;
+    }
+    let id = u64::from_be_bytes(rest.get(1..9)?.try_into().ok()?);
+    let refusal = ControlRefusal {
+        code: ControlCode::Failed,
+        phase: "hello:version".into(),
+        moved: None,
+        published: None,
+        detail: "this daemon runs another LayerFS build, whose control protocol differs".into(),
+    };
+    Answer {
+        id,
+        reply: Reply::Refused(refusal),
+    }
+    .encode()
+    .ok()
+}
 pub(crate) fn put_request(out: &mut Writer, request: &HelloRequest) -> Result<(), ControlError> {
     if request.expected_instance == Some([0; 32]) {
         return Err(ControlError("daemon incarnation"));
@@ -47,6 +71,7 @@ pub(crate) fn status(input: &mut Reader<'_>) -> Result<DaemonStatus, ControlErro
         2 => DaemonPhase::Installing,
         3 => DaemonPhase::Retained,
         4 => DaemonPhase::ControlReady,
+        5 => DaemonPhase::Recovery,
         _ => return Err(ControlError("daemon phase")),
     };
     let overlay = input.text(64)?;
@@ -88,8 +113,10 @@ fn check(status: &DaemonStatus) -> Result<(), ControlError> {
     if text.len() > DaemonBuild::MAX || DaemonBuild::parse(&text).as_ref() != Ok(&status.build) {
         return Err(ControlError("daemon build"));
     }
-    if status.phase == DaemonPhase::ControlReady
-        && (status.overlay_sqlite.is_none() || status.store_sqlite.is_none())
+    if matches!(
+        status.phase,
+        DaemonPhase::ControlReady | DaemonPhase::Recovery
+    ) && (status.overlay_sqlite.is_none() || status.store_sqlite.is_none())
     {
         return Err(ControlError("daemon readiness facts"));
     }
@@ -116,6 +143,11 @@ pub enum DaemonPhase {
     Retained = 3,
     /// Actual direct Store and Overlay-backed control Service are published.
     ControlReady = 4,
+    /// `ControlReady`, answered on the reserved slot because every ordinary
+    /// one is taken: this connection serves one request of the recovery set
+    /// and is then closed. Said here so that a caller knows it before it
+    /// sends a request.
+    Recovery = 5,
 }
 /// One correlated startup observation or explicitly requested startup wait.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

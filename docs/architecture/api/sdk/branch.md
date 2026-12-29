@@ -221,7 +221,9 @@ The `/.lww` rules of `branch` decide paths both sides changed:
 `overwritten` lists the paths a newer-write-wins rule took (the first 20,
 then `overwritten_count`). `--units` groups paths into units; a unit both
 sides changed comes whole from the side with the later write, and
-overlapping units belong to the first listed
+overlapping units belong to the first listed, and a `workspace commit` that
+took in the other Commits counts as a write of what it took in
+([merge times](../../core/compare-and-merge/merge.md#workspace-commit-merge-times))
 ([`history/merge_units.rs`](../../../../engine/crates/layerfs-store-service/src/history/merge_units.rs)).
 The long form's `units` reports each unit's decision (the first 20, then
 `units_count`). All merge work happens before the publication lane; only
@@ -346,7 +348,7 @@ Commits and objects stay until a later
 | --- | --- | --- |
 | `InvalidInput` | the Branch is `main` (raised `ReservedName`) | [`families/branch/remove.rs`](../../../../engine/crates/layerfs-store-service/src/families/branch/remove.rs) |
 | `NotFound` | the Branch is missing or already removed | same |
-| `InUse` | a Workspace of the Branch is mounted (raised `MountsActive`) | [`history/gc_admission.rs`](../../../../engine/crates/layerfs-store-service/src/history/gc_admission.rs) |
+| `InUse` | a Workspace of the Branch is mounted, a file write runs on it (`workspace list` does not show one), or a mount hold was left behind (raised `MountsActive`); `fix` is the call again once running writes have ended, then the Workspaces to unmount, then `store repair-mount-holders` for a hold that stays while no other computer mounts the Branch | [`history/gc_admission.rs`](../../../../engine/crates/layerfs-store-service/src/history/gc_admission.rs) |
 | `Busy`, `Unresolved` | another operation holds the Branch, or a gone owner left one uncertain | |
 | `Unknown` | worker route: the answer was lost; it names the Branch | [`unknown.rs`](../../../../control/crates/layerfs-store/src/data/unknown.rs) |
 

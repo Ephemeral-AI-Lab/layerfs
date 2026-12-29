@@ -346,7 +346,7 @@ impl ExtentBuilder {
             .hints
             .as_ref()
             .and_then(|hints| hints.at(level as u8, start));
-        emit_node(consumer, &node, &mut self.build, root, hint)
+        emit_node(consumer, &node, start, &mut self.build, root, hint)
     }
 
     fn push_summary(&mut self, level: usize, summary: NodeSummary) -> ContentResult<()> {
@@ -419,6 +419,7 @@ pub fn emit_empty_leaf(
             subtree_logical_bytes: 0,
             extents: Vec::new(),
         },
+        0,
         build,
         true,
         None,
@@ -444,11 +445,13 @@ pub fn emit_file_state(
     Ok(id)
 }
 
-/// Emits one mapping page; `hint` is the stored page offered as its advisory
-/// delta base (#92), which never changes the page's identity.
+/// Emits one mapping page that starts at logical `start`; `hint` is the stored
+/// page offered as its advisory delta base (#92), which never changes the
+/// page's identity.
 pub(super) fn emit_node(
     consumer: &mut dyn FinalizedConsumer,
     node: &ExtentNode,
+    start: u64,
     build: &mut MappingBuild,
     root: bool,
     hint: Option<ObjectId>,
@@ -473,7 +476,7 @@ pub(super) fn emit_node(
         extents: node.extent_count(),
         level: node.level(),
     };
-    consumer.accept(object)?;
+    consumer.accept_page(object, start)?;
     build.nodes = add(build.nodes, 1)?;
     Ok(summary)
 }

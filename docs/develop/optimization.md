@@ -205,6 +205,10 @@ Required practices:
 - Use prepared statements for repeated operations and keyset pagination rather
   than growing OFFSET. Inspect covering access where it removes unnecessary
   lookups without unacceptable write/index amplification.
+- PostgreSQL plans a prepared statement again at each execution while it judges
+  that cheaper than one plan for any values. Compare planning with execution time
+  (`pg_stat_statements.track_planning`) for a statement that reads a few keys, and
+  see [one plan per statement](../architecture/engine/store/postgresql.md#transactions).
 - Project metadata/length without payload BLOBs for metadata operations. Binary
   payload remains BLOB; string concatenation is not a safe append/layout strategy.
 - Bound actual touched rows, cells, pages and bytes. A set-based DELETE/UPDATE or
@@ -669,7 +673,10 @@ Counts are normal but time is spent waiting.
 #### E. Overlay database
 
 - **Count.** Rank statement families by `executions` and by `vm_steps` over
-  the slow phase.
+  the slow phase. The overlay records `vm_steps`, elapsed time, returned bytes
+  and the plan counters only for jobs that run while its daemon serves a traced
+  request; a kernel request outside one leaves its attempts, executions and
+  rows. For its plan, use `EXPLAIN` with those counts.
 - **Tell apart.**
   - Many executions, few steps each: the caller asks too often. This is a
     batching problem (groups C and H), not a SQL problem.
@@ -1120,6 +1127,11 @@ work is `sql_foreground`; background work is `sql_maintenance`.
 | Must be zero on a request path | `fullscan_steps`, `sorts`, `autoindex_rows`, `reprepares` |
 
 Write transactions are the Commit family's `attempts`.
+
+In the overlay's records, `vm_steps`, the elapsed time, the returned bytes and
+the counters of the last row cover the jobs that ran while the daemon served a
+traced request, and no others. Attempts, executions, rows and bound bytes cover
+every job.
 
 #### Store and immutable cache
 

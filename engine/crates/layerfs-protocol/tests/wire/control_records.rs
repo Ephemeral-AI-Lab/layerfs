@@ -1,9 +1,8 @@
 //! Bounded public control records preserve exact identities and failure knowledge.
 use layerfs_content::ObjectId;
 use layerfs_history::{
-    error::MovedState, BranchId, BranchRecord, BranchSnapshot, CommitHistoryRequest, CommitId,
-    CommitMeta, CommitOutcome, CommitRecord, CommitVia, ForkRequest, ForkSource, HistoryName,
-    LayerId, LayerStackId, Page, PageResult, WorkspaceId,
+    error::MovedState, BranchId, BranchRecord, BranchSnapshot, CommitId, CommitMeta, CommitOutcome,
+    CommitRecord, CommitVia, HistoryName, LayerId, LayerStackId, WorkspaceId,
 };
 use layerfs_protocol::daemon::*;
 fn binding() -> BranchSnapshot {
@@ -44,28 +43,6 @@ fn record() -> CommitRecord {
 }
 
 #[test]
-fn dirty_reply_flags_a_clipped_path() {
-    let path = format!("/{}", "a".repeat(4096));
-    let answer = Answer {
-        id: 1,
-        reply: Reply::Dirty(Box::new(DirtyReport {
-            token: token(),
-            paths: vec![path.clone()],
-            inodes: 1,
-            entries: 0,
-            pending_merge: false,
-            truncated: false,
-        })),
-    };
-    let decoded = Answer::decode(&answer.encode().unwrap()).unwrap();
-    let Reply::Dirty(report) = decoded.reply else {
-        panic!("expected a dirty reply");
-    };
-    assert!(report.truncated);
-    assert_eq!(report.paths, [&path[..4096]]);
-}
-
-#[test]
 fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
     let binding = binding();
     let token = token();
@@ -103,11 +80,18 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
             message: Some("agent".into()),
             expected: None,
         }),
+        Request::CommitAttempt(
+            CommitControl {
+                caller: Some("builder".into()),
+                token,
+                force: true,
+                message: Some("agent".into()),
+                expected: None,
+            },
+            layerfs_history::CommitAttempt::from_bytes([0x3b; 16]),
+        ),
         Request::Status(token),
-        Request::Unmount(UnmountControl {
-            token,
-            discard: true,
-        }),
+        Request::RevokeForUnmount(token),
         Request::Attach(token),
         Request::AttachNamed {
             token,
@@ -159,28 +143,6 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
         },
         Request::Drain(token),
         Request::Locate(token.workspace),
-        Request::Fork(ForkRequest {
-            stack: binding.branch.stack,
-            branch: BranchId::from_authority([4; 16]),
-            name: HistoryName::new("fork").unwrap(),
-            source: ForkSource::Commit {
-                branch: binding.branch.id,
-                commit: record().id,
-            },
-        }),
-        Request::Branches {
-            stack: binding.branch.stack,
-            page: Page {
-                cursor: Some(vec![5; 160]),
-                limit: 1,
-            },
-        },
-        Request::History(CommitHistoryRequest {
-            branch: binding.branch.id,
-            start: None,
-            cursor: Some(vec![5; 160]),
-            limit: 1,
-        }),
     ];
     for (index, request) in commands.into_iter().enumerate() {
         let call = Call {
@@ -197,17 +159,6 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
         extra.push(0);
         assert!(Call::decode(&extra).is_err());
     }
-    assert!(Call {
-        id: 1,
-        request: Request::History(CommitHistoryRequest {
-            branch: binding.branch.id,
-            start: None,
-            cursor: None,
-            limit: HISTORY_WINDOW + 1
-        })
-    }
-    .encode()
-    .is_err());
     assert!(Call {
         id: 1,
         request: Request::Status(WorkspaceToken {
@@ -334,10 +285,13 @@ fn replies_preserve_scoped_status_conflict_and_known_publication() {
             binding: binding.clone(),
         },
         Reply::Committed(outcome.clone()),
-        Reply::Branches(PageResult {
-            records: vec![binding.branch.clone()],
-            continuation: Some(vec![5; 160]),
-        }),
+        Reply::Folded(outcome.clone()),
+        Reply::MergeFolded(Box::new(layerfs_protocol::daemon::MergedCommit {
+            outcome: outcome.clone(),
+            from: None,
+            head: binding.branch.head_commit,
+            lww: Vec::new(),
+        })),
         Reply::Status(Box::new(WorkspaceStatus {
             token,
             binding: binding.clone(),
@@ -357,15 +311,13 @@ fn replies_preserve_scoped_status_conflict_and_known_publication() {
                 base_readers: 1,
             }),
             local_failure: None,
+            broken: Some("database disk image is malformed".into()),
             kernel: None,
         })),
         Reply::Unmounted(token),
+        Reply::UnmountedWithCommit(token, CommitKnowledge::Unknown),
+        Reply::UnmountedWithCommit(token, CommitKnowledge::Published(Box::new(outcome.clone()))),
         Reply::Drained(token),
-        Reply::Forked(binding.clone()),
-        Reply::History(PageResult {
-            records: vec![record(); HISTORY_WINDOW as usize],
-            continuation: Some(vec![8; 160]),
-        }),
         Reply::Refused(ControlRefusal {
             code: ControlCode::HeadMoved,
             phase: "Commit Publish".into(),
@@ -455,6 +407,7 @@ fn duplex_replies(binding: &BranchSnapshot, token: WorkspaceToken) -> Vec<Reply>
             published: None,
             detail: "y".repeat(2048),
         }),
+        broken: None,
         kernel,
     };
     let kernel = |phase, ready, detached, work| MountStatus {
@@ -532,6 +485,7 @@ fn duplex_block_is_additive_and_bounded_fields_are_refused_before_send() {
             base_readers: 0,
         }),
         local_failure: None,
+        broken: None,
         kernel: None,
     };
     let original = Answer {
@@ -588,40 +542,4 @@ fn duplex_block_is_additive_and_bounded_fields_are_refused_before_send() {
         .encode()
         .is_err());
     }
-}
-
-#[test]
-fn branch_page_bounds_are_checked_before_encoding_or_allocating_records() {
-    let binding = binding();
-    for limit in [0, HISTORY_WINDOW + 1] {
-        assert!(Call {
-            id: 1,
-            request: Request::Branches {
-                stack: binding.branch.stack,
-                page: Page {
-                    cursor: None,
-                    limit
-                },
-            }
-        }
-        .encode()
-        .is_err());
-    }
-    assert!(Answer {
-        id: 1,
-        reply: Reply::Branches(PageResult {
-            records: vec![binding.branch; HISTORY_WINDOW as usize + 1],
-            continuation: None,
-        })
-    }
-    .encode()
-    .is_err());
-    let mut bytes = b"LFSA\x02".to_vec();
-    bytes.extend_from_slice(&1u64.to_be_bytes());
-    bytes.push(17);
-    bytes.extend_from_slice(&(HISTORY_WINDOW + 1).to_be_bytes());
-    assert_eq!(
-        Answer::decode(&bytes).unwrap_err().0,
-        "branches result window"
-    );
 }

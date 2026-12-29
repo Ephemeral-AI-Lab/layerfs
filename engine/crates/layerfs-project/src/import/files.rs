@@ -18,7 +18,7 @@ use crate::error::ProjectError as Failure;
 use crate::error::{content, malformed, storage, SourceRefusal};
 use crate::{
     batch::{BatchProducer, Event, ImportBatch, QUEUE_SLOTS},
-    import::observe::InitStep,
+    import::{git_index::GitIndexes, observe::InitStep, sha1::Sha1},
     namespace::ImportProgress,
 };
 use layerfs_content::{construct_stream, ObjectId};
@@ -62,11 +62,15 @@ impl Job {
 /// Returns the tree's logical bytes: each constructed identity's length once
 /// per path that names it (its first path and every later alias), which is
 /// what `statistics::logical_size` sums over the built root (#818 I1).
+///
+/// A git index of `indexes` is counted here but set aside: the tree save
+/// constructs it, once every file it names was compared with it.
 pub(crate) fn save_files(
     backing: &Backing<'_>,
     aliases: usize,
     store: &Storage,
     save: &Save<'_>,
+    indexes: &GitIndexes,
     progress: &mut ImportProgress,
 ) -> Result<u128, Failure> {
     let policy = store.policy().construction();
@@ -81,6 +85,8 @@ pub(crate) fn save_files(
     let mut roots: Vec<(u64, ObjectId)> = Vec::new();
     let mut logical = std::thread::scope(|workers| -> Result<u128, Failure> {
         let mut feed = Some(feed);
+        // The bytes of the indexes set aside.
+        let mut aside = 0u128;
         // Each job's constructor, in job order: noted while the job queue is
         // held, so the notes come in the order the jobs were fed.
         let (took, taken) = mpsc::channel::<(u64, usize)>();
@@ -106,6 +112,7 @@ pub(crate) fn save_files(
                     while let Some(job) = next_job(jobs, (&took, me), &mut producer) {
                         let result = construct_file(
                             &job,
+                            indexes,
                             policy,
                             &capacities,
                             &mut producer,
@@ -154,6 +161,11 @@ pub(crate) fn save_files(
                         }
                     },
                 };
+                if indexes.set_aside(&job.path, job.id, job.stamp) {
+                    counters.built(job.stamp.len);
+                    aside += u128::from(job.stamp.len);
+                    continue;
+                }
                 match sender.try_send(job) {
                     Ok(()) => sent += 1,
                     Err(mpsc::TrySendError::Full(job)) => {
@@ -169,7 +181,7 @@ pub(crate) fn save_files(
                 // Every completion arrived and the job queue is closed, so
                 // each constructor ends with nothing left to send.
                 drop(outputs);
-                let mut logical = 0u128;
+                let mut logical = aside;
                 for constructor in constructors {
                     logical += constructor.join().map_err(|_| Failure::WorkerUnavailable)?;
                 }
@@ -275,7 +287,8 @@ fn check_aliases(backing: &Backing<'_>, progress: &mut ImportProgress) -> Result
             return Err(malformed());
         };
         let path = directory.join(OsStr::from_bytes(&entry.key.name));
-        if !stamp.matches_file(&fs::symlink_metadata(&path)?) {
+        let found = fs::symlink_metadata(&path).map_err(Failure::unreadable(&path))?;
+        if !stamp.matches_file(&found) {
             return Err(Failure::refused(SourceRefusal::Changed, path));
         }
         logical += u128::from(stamp.len);
@@ -287,13 +300,25 @@ struct StopReader<'a, R> {
     inner: R,
     stop: Option<&'a AtomicBool>,
     since_check: usize,
+    /// git's digest of the content, when an index asks for it.
+    blob: Option<Sha1>,
+    /// The last read the host failed; a failed construction does not say
+    /// why. One that went on (an interrupted read) leaves this unused.
+    failed: Option<std::io::Error>,
 }
 
 impl<R: std::io::Read> std::io::Read for StopReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         const CHUNK: usize = 8 << 20;
         let max = buf.len().min(CHUNK);
-        let n = self.inner.read(&mut buf[..max])?;
+        let n = self.inner.read(&mut buf[..max]).map_err(|error| {
+            let kind = error.kind();
+            self.failed = Some(error);
+            kind
+        })?;
+        if let Some(blob) = &mut self.blob {
+            blob.update(&buf[..n]);
+        }
         self.since_check += n;
         if self.since_check >= CHUNK {
             self.since_check %= CHUNK;
@@ -310,6 +335,7 @@ impl<R: std::io::Read> std::io::Read for StopReader<'_, R> {
 
 fn construct_file(
     job: &Job,
+    indexes: &GitIndexes,
     policy: layerfs_content::ConstructionPolicy,
     capacities: &layerfs_content::ConstructionCapacities,
     producer: &mut BatchProducer<'_>,
@@ -322,14 +348,20 @@ fn construct_file(
     if Instant::now() >= deadline {
         return Err(Failure::Deadline);
     }
-    let file = File::open(&job.path)?;
-    if !job.stamp.matches_file(&file.metadata()?) {
+    let unreadable = || Failure::unreadable(&job.path);
+    let file = File::open(&job.path).map_err(unreadable())?;
+    let metadata = file.metadata().map_err(unreadable())?;
+    if !job.stamp.matches_file(&metadata) {
         return Err(Failure::refused(SourceRefusal::Changed, &job.path));
     }
+    let tracked = indexes.find(&job.path)?;
+    let looked_at = tracked.as_ref().filter(|entry| !entry.unchanged(&metadata));
     let mut reader = StopReader {
         inner: file,
         stop,
         since_check: 0,
+        blob: looked_at.map(|_| Sha1::blob(job.stamp.len)),
+        failed: None,
     };
     let (result, _) = Timing::disabled("history.import_file", |scope| {
         construct_stream(
@@ -340,19 +372,36 @@ fn construct_file(
             scope.child("content.construct"),
         )
     });
-    let file = reader.inner;
+    let StopReader {
+        inner: file,
+        blob,
+        failed,
+        ..
+    } = reader;
     if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
         return Err(Failure::History(layerfs_history::HistoryError::Stopped));
     }
-    let built = result.map_err(content)?;
+    let built = result.map_err(|error| match failed {
+        Some(read) => unreadable()(read),
+        None => content(error),
+    })?;
     if built.logical_len != job.stamp.len
-        || !job.stamp.matches_file(&file.metadata()?)
-        || !job.stamp.matches_file(&fs::symlink_metadata(&job.path)?)
+        || !job
+            .stamp
+            .matches_file(&file.metadata().map_err(unreadable())?)
+        || !job
+            .stamp
+            .matches_file(&fs::symlink_metadata(&job.path).map_err(unreadable())?)
     {
         return Err(Failure::refused(SourceRefusal::Changed, &job.path));
     }
     if Instant::now() >= deadline {
         return Err(Failure::Deadline);
+    }
+    if let Some(entry) = tracked {
+        if blob.is_none_or(|content| entry.names(content)) {
+            entry.fill(job.id, &job.stamp)?;
+        }
     }
     Ok(built.root)
 }

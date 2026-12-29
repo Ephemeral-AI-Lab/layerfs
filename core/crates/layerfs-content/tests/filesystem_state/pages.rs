@@ -60,8 +60,6 @@ fn initial_construction_needs_no_provisional_seed() {
     .expect("initial build");
     assert!(store.len() >= 3, "a 900-entry directory is several pages");
     // No provisional empty seed survives: the base is the real result.
-    let observed = with_objects(&mut store.clone(), |_| Ok(())).is_ok();
-    assert!(observed);
     assert!(store.canonical(root).is_some());
 }
 
@@ -110,10 +108,6 @@ fn leaf_and_branch_boundaries_are_partitioned_canonically() {
         let mut after = None;
         let mut observed = Vec::new();
         loop {
-            let page = with_objects(&mut store.clone(), |_| Ok(()))
-                .map(|_| ())
-                .ok();
-            assert!(page.is_some());
             let reader = store.clone();
             let listed = layerfs_content::filesystem::tree::directory::read::list_after(
                 &reader,
@@ -180,7 +174,7 @@ fn an_unsorted_duplicate_or_repeating_change_is_refused_once() {
 
 #[test]
 fn a_tiny_supported_budget_works_or_refuses_before_allocating() {
-    let mut outcomes = Vec::new();
+    let mut succeeded = false;
     for limit in [64_usize, 512, 4096, 65_536, MAXIMUM_SCRATCH_BYTES] {
         let mut store = TreeStore::new();
         let outcome = with_objects(&mut store, |objects| {
@@ -196,42 +190,22 @@ fn a_tiny_supported_budget_works_or_refuses_before_allocating() {
                 &mut none,
             )
         });
-        outcomes.push((limit, outcome.is_ok()));
+        match outcome {
+            Ok(_) => succeeded = true,
+            Err(error) => assert!(
+                matches!(
+                    error,
+                    ContentError::ObjectLimitExceeded { .. }
+                        | ContentError::ResourceUnavailable { .. }
+                ),
+                "{limit}: {error:?}"
+            ),
+        }
     }
     assert!(
-        outcomes.iter().any(|(_, ok)| *ok),
+        succeeded,
         "a supported budget must succeed for a small directory"
     );
-    let (smallest_failure, _) = outcomes
-        .iter()
-        .find(|(_, ok)| !*ok)
-        .copied()
-        .unwrap_or((0, true));
-    assert!(outcomes
-        .iter()
-        .filter(|(limit, ok)| !*ok && *limit > smallest_failure)
-        .all(|(_, _)| true));
-    let mut store = TreeStore::new();
-    let refused = with_objects(&mut store, |objects| {
-        let mut none = |_: Option<u64>, _: Option<u64>| Ok(());
-        apply_bindings(
-            objects,
-            None,
-            (0..40)
-                .map(|index| Ok((name(&format!("k{index:02}")), Some(index as u64 + 1))))
-                .collect::<Vec<_>>()
-                .into_iter(),
-            64,
-            &mut none,
-        )
-    });
-    match refused {
-        Ok(_) => {}
-        Err(error) => assert!(matches!(
-            error,
-            ContentError::ObjectLimitExceeded { .. } | ContentError::ResourceUnavailable { .. }
-        )),
-    }
 }
 
 #[test]
@@ -332,4 +306,370 @@ fn page_widths_running_total_matches_the_recorded_partition() {
             "{count} entries must partition exactly as recorded"
         );
     }
+}
+
+/// Every serial of a directory of `count` names in name order, its leaf pages
+/// 32 a demand: exactly as many demands as that takes, and not one less.
+#[test]
+fn all_serials_are_read_with_neighbouring_leaves_together() {
+    use layerfs_content::filesystem::tree::directory::{list_after, visit_serials};
+    use layerfs_content::filesystem::DirectoryRoot;
+    // One page; one branch over some 50 leaves; and names of 255 bytes, whose
+    // branches name so few leaves that there are several of them.
+    for (count, wide, levels) in [(300_usize, false, 1), (10_000, false, 2), (3_000, true, 3)] {
+        let mut store = TreeStore::new();
+        let root = with_objects(&mut store, |objects| {
+            let base = empty_directory(objects)?;
+            let changes = (0..count).map(|index| {
+                let short = format!("entry-{index:05}");
+                let long = format!("{short}{}", "n".repeat(255 - short.len()));
+                Ok((
+                    name(if wide { &long } else { &short }),
+                    Some(index as u64 + 1),
+                ))
+            });
+            let mut none = |_: Option<u64>, _: Option<u64>| Ok(());
+            let scratch = MAXIMUM_SCRATCH_BYTES;
+            Ok(apply_bindings(objects, Some(base), changes, scratch, &mut none)?.0)
+        })
+        .expect("build");
+        let root = DirectoryRoot(root.0);
+        // `partition` reports a page as two numbers.
+        let pages: Vec<usize> = partition(&store, root.0)
+            .iter()
+            .map(|level| level.len() / 2)
+            .collect();
+        assert_eq!(pages.len(), levels, "{count}");
+
+        let walk = |demands: u64| {
+            let reader = support::filesystem::FailingReader::new(&store, demands);
+            let mut serials = Vec::new();
+            visit_serials(&reader, root, |serial| {
+                serials.push(serial);
+                Ok(())
+            })
+            .map(|()| serials)
+        };
+        // Every branch page alone, and the leaves of all in groups of 32 that
+        // a branch page can cut short.
+        let above: usize = pages[..levels - 1].iter().sum();
+        let least = (above + pages[levels - 1].div_ceil(32)) as u64;
+        let demands = (1..).find(|demands| walk(*demands).is_ok()).unwrap();
+        let cut = levels
+            .checked_sub(2)
+            .map_or(0, |level| pages[level] as u64 - 1);
+        assert!(
+            (least..=least + cut).contains(&demands),
+            "{count}: {demands} demands for {pages:?}"
+        );
+        let limit = usize::MAX;
+        let listed = list_after(&store, root, None, limit, limit, &mut Default::default());
+        let listed: Vec<u64> = listed
+            .expect("list")
+            .entries
+            .iter()
+            .map(|(_, s)| *s)
+            .collect();
+        assert_eq!(listed.len(), count);
+        assert!(walk(demands).unwrap() == listed, "{count}");
+        assert!(matches!(
+            walk(demands - 1),
+            Err(ContentError::MissingObject)
+        ));
+    }
+}
+
+#[test]
+fn list_after_bytes_ahead_matches_list_after_and_batches_missing_leaves() {
+    use layerfs_content::filesystem::tree::directory::{
+        list_after_bytes, list_after_bytes_ahead, DirectoryReadWork,
+    };
+    use layerfs_content::filesystem::tree::pages::decoded::{DecodedPages, DECODED_PAGE_BYTES};
+    use layerfs_content::filesystem::DirectoryRoot;
+    use layerfs_content::AuthenticatedObjects;
+    use std::cell::Cell;
+
+    struct CachedReader<'a> {
+        store: &'a TreeStore,
+        decoded: DecodedPages,
+        batches: Cell<usize>,
+        ids: Cell<usize>,
+    }
+    impl AuthenticatedObjects for CachedReader<'_> {
+        fn decoded_pages(&self) -> Option<&DecodedPages> {
+            Some(&self.decoded)
+        }
+        fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+            self.batches.set(self.batches.get() + 1);
+            self.ids.set(self.ids.get() + ids.len());
+            self.store.read_canonical_batch(ids)
+        }
+        fn read_canonical_each(
+            &self,
+            ids: &[ObjectId],
+        ) -> ContentResult<Vec<ContentResult<Vec<u8>>>> {
+            self.batches.set(self.batches.get() + 1);
+            self.ids.set(self.ids.get() + ids.len());
+            self.store.read_canonical_each(ids)
+        }
+        fn reads_each_at_once(&self) -> bool {
+            true
+        }
+    }
+
+    for (count, wide, levels) in [(200_usize, false, 1), (4_000, false, 2), (1_500, true, 3)] {
+        let mut store = TreeStore::new();
+        let root = with_objects(&mut store, |objects| {
+            let base = empty_directory(objects)?;
+            let changes = (0..count).map(|index| {
+                let short = format!("entry-{index:05}");
+                let long = format!("{short}{}", "n".repeat(255 - short.len()));
+                Ok((
+                    name(if wide { &long } else { &short }),
+                    Some(index as u64 + 1),
+                ))
+            });
+            let mut none = |_: Option<u64>, _: Option<u64>| Ok(());
+            Ok(apply_bindings(
+                objects,
+                Some(base),
+                changes,
+                MAXIMUM_SCRATCH_BYTES,
+                &mut none,
+            )?
+            .0)
+        })
+        .expect("build");
+        let root = DirectoryRoot(root.0);
+        let pages: Vec<usize> = partition(&store, root.0)
+            .iter()
+            .map(|level| level.len() / 2)
+            .collect();
+        assert_eq!(pages.len(), levels, "{count}");
+
+        let reader = CachedReader {
+            store: &store,
+            decoded: DecodedPages::new(DECODED_PAGE_BYTES),
+            batches: Cell::new(0),
+            ids: Cell::new(0),
+        };
+        let mut after: Option<Vec<u8>> = None;
+        let mut observed = Vec::new();
+        loop {
+            let listed = list_after_bytes_ahead(
+                &reader,
+                root,
+                after.as_deref(),
+                120,
+                128 * 1024,
+                &mut DirectoryReadWork::default(),
+            )
+            .expect("list ahead");
+            observed.extend(listed.entries);
+            match listed.continuation {
+                Some(next) => after = Some(next.as_bytes().to_vec()),
+                None => break,
+            }
+        }
+        let expected = list_after_bytes(
+            &store,
+            root,
+            None,
+            usize::MAX,
+            usize::MAX,
+            &mut DirectoryReadWork::default(),
+        )
+        .expect("expected")
+        .entries;
+        assert_eq!(observed, expected, "{count}: exact entry match");
+
+        let total_pages: usize = pages.iter().sum();
+        assert_eq!(
+            reader.ids.get(),
+            total_pages,
+            "{count}: every page read once"
+        );
+        let above: usize = pages[..levels - 1].iter().sum();
+        let max_batches = above + pages[levels - 1].div_ceil(32) + above;
+        assert!(
+            reader.batches.get() <= max_batches,
+            "{count}: {} batches for {pages:?} (max {max_batches})",
+            reader.batches.get()
+        );
+        // Re-reading from already-cached leaves issues zero upstream demands.
+        let before = reader.batches.get();
+        let again = list_after_bytes_ahead(
+            &reader,
+            root,
+            Some(b"entry-00010\xff"),
+            50,
+            64 * 1024,
+            &mut DirectoryReadWork::default(),
+        )
+        .expect("cached binary cursor");
+        assert_eq!(
+            reader.batches.get(),
+            before,
+            "{count}: cached hit does 0 I/O"
+        );
+        assert_eq!(again.entries.len(), 50);
+        assert_eq!(again.entries[0].0.as_str()[..11], *"entry-00011");
+    }
+}
+
+#[test]
+fn list_after_bytes_ahead_isolates_missing_speculative_leaf_without_retry() {
+    use layerfs_content::filesystem::tree::directory::codec::{
+        decode_directory_page, DirectoryPage,
+    };
+    use layerfs_content::filesystem::tree::directory::{
+        list_after_bytes, list_after_bytes_ahead, DirectoryReadWork,
+    };
+    use layerfs_content::filesystem::tree::pages::decoded::{DecodedPages, DECODED_PAGE_BYTES};
+    use layerfs_content::filesystem::DirectoryRoot;
+    use layerfs_content::AuthenticatedObjects;
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    let entries: Vec<(usize, usize)> = (0..4_000).map(|i| (i, i + 1)).collect();
+    let (store, root_id) = build(&entries);
+    let root = DirectoryRoot(root_id);
+    let DirectoryPage::Branch { children, .. } =
+        decode_directory_page(store.canonical(root_id).expect("root")).expect("decode root")
+    else {
+        panic!("expected multi-leaf branch");
+    };
+    assert!(children.len() >= 10);
+    // Drop the leaf right after the one holding `entry-00500` so a 10-entry
+    // read stays in the readable leaf while a 400-entry read spans into it.
+    let start_leaf = children
+        .iter()
+        .position(|(max_key, _)| max_key.as_str() > "entry-00500")
+        .expect("leaf");
+    let blocked_leaf = children[start_leaf + 1].1;
+
+    struct FaultReader<'a> {
+        store: &'a TreeStore,
+        decoded: DecodedPages,
+        blocked: ObjectId,
+        counts: RefCell<BTreeMap<ObjectId, usize>>,
+    }
+    impl AuthenticatedObjects for FaultReader<'_> {
+        fn decoded_pages(&self) -> Option<&DecodedPages> {
+            Some(&self.decoded)
+        }
+        fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+            let mut counts = self.counts.borrow_mut();
+            for &id in ids {
+                *counts.entry(id).or_default() += 1;
+            }
+            drop(counts);
+            if ids.contains(&self.blocked) {
+                return Err(ContentError::MissingObject);
+            }
+            self.store.read_canonical_batch(ids)
+        }
+        fn read_canonical_each(
+            &self,
+            ids: &[ObjectId],
+        ) -> ContentResult<Vec<ContentResult<Vec<u8>>>> {
+            let mut counts = self.counts.borrow_mut();
+            for &id in ids {
+                *counts.entry(id).or_default() += 1;
+            }
+            drop(counts);
+            Ok(ids
+                .iter()
+                .map(|&id| {
+                    if id == self.blocked {
+                        Err(ContentError::MissingObject)
+                    } else {
+                        self.store.read_canonical(id)
+                    }
+                })
+                .collect())
+        }
+        fn reads_each_at_once(&self) -> bool {
+            true
+        }
+    }
+
+    let expected = list_after_bytes(
+        &store,
+        root,
+        Some(b"entry-00500"),
+        10,
+        64 * 1024,
+        &mut DirectoryReadWork::default(),
+    )
+    .expect("plain list");
+
+    // 1. Short window (max_entries = 1) does not touch speculative leaves.
+    let reader_short = FaultReader {
+        store: &store,
+        decoded: DecodedPages::new(DECODED_PAGE_BYTES),
+        blocked: blocked_leaf,
+        counts: RefCell::new(BTreeMap::new()),
+    };
+    let one = list_after_bytes_ahead(
+        &reader_short,
+        root,
+        Some(b"entry-00500"),
+        1,
+        64 * 1024,
+        &mut DirectoryReadWork::default(),
+    )
+    .expect("short list");
+    assert_eq!(one.entries.len(), 1);
+    assert_eq!(one.entries[0], expected.entries[0]);
+    assert!(
+        !reader_short.counts.borrow().contains_key(&blocked_leaf),
+        "short read must not request speculative leaves"
+    );
+
+    // 2. Normal window stays within readable leaf; missing speculative leaf
+    //    does not fail the page and is requested at most once.
+    let reader_ok = FaultReader {
+        store: &store,
+        decoded: DecodedPages::new(DECODED_PAGE_BYTES),
+        blocked: blocked_leaf,
+        counts: RefCell::new(BTreeMap::new()),
+    };
+    let page = list_after_bytes_ahead(
+        &reader_ok,
+        root,
+        Some(b"entry-00500"),
+        10,
+        64 * 1024,
+        &mut DirectoryReadWork::default(),
+    )
+    .expect("speculative leaf failure must not fail readable page");
+    assert_eq!(page.entries, expected.entries);
+    assert_eq!(
+        reader_ok.counts.borrow().get(&blocked_leaf).copied(),
+        Some(1)
+    );
+
+    // 3. When a single call's window genuinely reaches the missing leaf, it
+    //    fails with MissingObject and never retries that leaf.
+    let reader_span = FaultReader {
+        store: &store,
+        decoded: DecodedPages::new(DECODED_PAGE_BYTES),
+        blocked: blocked_leaf,
+        counts: RefCell::new(BTreeMap::new()),
+    };
+    let err = list_after_bytes_ahead(
+        &reader_span,
+        root,
+        Some(b"entry-00500"),
+        400,
+        128 * 1024,
+        &mut DirectoryReadWork::default(),
+    );
+    assert!(matches!(err, Err(ContentError::MissingObject)));
+    assert_eq!(
+        reader_span.counts.borrow().get(&blocked_leaf).copied(),
+        Some(1),
+        "failed speculative leaf must not be retried when reached"
+    );
 }

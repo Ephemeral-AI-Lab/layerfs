@@ -7,9 +7,13 @@ pub mod boot;
 mod connection;
 pub(crate) mod create;
 pub use create::{ensure_host, store_allowed, workspaces_bound, workspaces_k};
+/// The crash-safe whole-Sandbox removal sequence.
+pub mod destroy;
 pub use remove::settle_dead as settle_remove;
 /// The forced close of a `native` Sandbox, from its own records alone.
 pub mod force_remove;
+/// A host mount on its way, which a stop of the host machine sees.
+pub mod host_mount;
 #[cfg(unix)]
 pub(crate) mod launch;
 /// The Sandbox side of `machine start` and `machine stop`: the close of

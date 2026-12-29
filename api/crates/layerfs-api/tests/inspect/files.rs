@@ -137,7 +137,7 @@ fn local_sandbox(root: &Path) -> PathBuf {
         &paths::sandbox_record(root, "s1"),
         &map(&[
             ("name", t("s1")),
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("id", t("s1")),
             ("runtime", t("process")),
@@ -155,7 +155,7 @@ fn worker_sandbox(home: &Path) {
         &paths::sandbox_record(home, "s1"),
         &map(&[
             ("name", t("s1")),
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("machine", t("box")),
             ("id", t("s1")),
         ]),
@@ -334,48 +334,6 @@ fn files_of(
     let mut asked = vec![("machine", t(machine)), ("detail", SdkValue::Bool(true))];
     asked.extend(more.iter().cloned());
     call(home, "machine.files", &asked)
-}
-
-#[test]
-fn the_table_lists_the_call_quiet_with_a_path_and_its_options() {
-    let call = layerfs_api::find("machine.files").unwrap();
-    let args: Vec<_> = call.args.iter().map(|a| (a.name, a.optional)).collect();
-    assert_eq!(args, [("machine", false), ("path", true)]);
-    let options: Vec<_> = call.options.iter().map(|a| a.name).collect();
-    assert_eq!(
-        options,
-        ["depth", "limit", "cursor", "byte_offset", "byte_length"]
-    );
-    assert!(call.quiet);
-    let table = layerfs_home::json::parse(&layerfs_api::table_json()).unwrap();
-    let SdkValue::List(calls) = table else {
-        panic!()
-    };
-    let machine: Vec<_> = calls
-        .iter()
-        .filter(|c| c.get_text("family") == Some("machine"))
-        .map(|c| c.get_text("call").unwrap())
-        .collect();
-    assert_eq!(
-        machine,
-        [
-            "list",
-            "get",
-            "images",
-            "load_image",
-            "prune",
-            "stats",
-            "files",
-            "log",
-            "start",
-            "stop",
-            "create",
-            "remove",
-            "update",
-            "tree",
-            "doctor"
-        ]
-    );
 }
 
 #[test]

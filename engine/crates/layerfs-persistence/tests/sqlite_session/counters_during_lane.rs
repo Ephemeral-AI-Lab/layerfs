@@ -11,6 +11,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use support::Temp;
 
+/// How long the lane is held when nothing reads meanwhile. It is let go as soon
+/// as the reads have returned.
 const HELD: Duration = Duration::from_secs(3);
 const LIMIT: Duration = Duration::from_millis(750);
 
@@ -31,11 +33,12 @@ fn counters_are_read_while_the_lane_is_held() {
     .unwrap();
     let took = std::thread::scope(|scope| {
         let (held, holding) = mpsc::channel();
+        let (release, released) = mpsc::channel();
         let history = &handles.history;
         let holder = scope.spawn(move || {
             let lane = history.publish_lane().expect("publication lane");
             held.send(()).ok();
-            std::thread::sleep(HELD);
+            released.recv_timeout(HELD).ok();
             drop(lane);
         });
         holding
@@ -44,6 +47,7 @@ fn counters_are_read_while_the_lane_is_held() {
         let started = Instant::now();
         let counters = handles.storage.diagnostics();
         let took = started.elapsed();
+        release.send(()).ok();
         holder.join().expect("lane holder");
         counters.expect("writer counters");
         took
@@ -75,11 +79,12 @@ fn counters_are_read_while_the_session_waits_for_another_sessions_lane() {
         SqliteHandles::open_writable(config, &authority.binding_key, authority.cursor_key).unwrap();
     let (took, reserved) = std::thread::scope(|scope| {
         let (held, holding) = mpsc::channel();
+        let (release, released) = mpsc::channel();
         let history = &holder.history;
         let lane = scope.spawn(move || {
             let lane = history.publish_lane().expect("publication lane");
             held.send(()).ok();
-            std::thread::sleep(HELD);
+            released.recv_timeout(HELD).ok();
             drop(lane);
         });
         holding
@@ -97,6 +102,7 @@ fn counters_are_read_while_the_session_waits_for_another_sessions_lane() {
         let started = Instant::now();
         let counters = waiter.diagnostics();
         let took = started.elapsed();
+        release.send(()).ok();
         lane.join().expect("lane holder");
         let reserved = writer.join().expect("waiting writer");
         counters.expect("waiting Session counters");
@@ -136,11 +142,12 @@ fn reads_are_served_while_the_session_waits_for_another_sessions_lane() {
     let missing = ObjectId::from_bytes(&[23; 32]).unwrap();
     let (located, policy, reserved) = std::thread::scope(|scope| {
         let (held, holding) = mpsc::channel();
+        let (release, released) = mpsc::channel();
         let history = &holder.history;
         let lane = scope.spawn(move || {
             let lane = history.publish_lane().expect("publication lane");
             held.send(()).ok();
-            std::thread::sleep(HELD);
+            released.recv_timeout(HELD).ok();
             drop(lane);
         });
         holding
@@ -162,6 +169,7 @@ fn reads_are_served_while_the_session_waits_for_another_sessions_lane() {
         let started = Instant::now();
         let policy = waiter.storage.policy();
         let policy = (policy.is_ok(), started.elapsed());
+        release.send(()).ok();
         lane.join().expect("lane holder");
         let reserved = writer.join().expect("waiting writer");
         (located, policy, reserved)

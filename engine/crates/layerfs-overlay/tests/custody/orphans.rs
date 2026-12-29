@@ -2,7 +2,7 @@ use crate::support::fixture as payload_support;
 use layerfs_overlay::*;
 use payload_support::*;
 use std::sync::Arc;
-fn maintain(db: &Overlay) {
+pub(crate) fn maintain(db: &Overlay) {
     let mut cursor = MaintenanceCursor::default();
     for _ in 0..2000 {
         let Some(step) = db.maintain(cursor).unwrap() else {
@@ -13,8 +13,18 @@ fn maintain(db: &Overlay) {
     }
     panic!("maintenance deadline");
 }
-fn bytes(db: &Overlay, read: FileRead, base: &[u8]) -> Vec<u8> {
-    let plan = db.read_file(read, 0, READ_WINDOW as u32).unwrap().unwrap();
+fn bytes(db: &Overlay, open: OpenFile, base: &[u8]) -> Vec<u8> {
+    let mount = db.retained_kernel_mount().unwrap().unwrap();
+    let (_, plan) = db
+        .read_kernel_visit(
+            mount,
+            open.serial(),
+            Some(open.owner_id()),
+            0,
+            READ_WINDOW as u32,
+        )
+        .unwrap();
+    let plan = plan.unwrap();
     let mut data = plan.data;
     for (slot, byte) in data.iter_mut().enumerate() {
         if plan
@@ -27,19 +37,35 @@ fn bytes(db: &Overlay, read: FileRead, base: &[u8]) -> Vec<u8> {
     }
     data
 }
+/// `request` still names its open descriptor: a second open under it is refused.
+fn refuses_a_second_open(db: &Overlay, request: u64, inode: &Inode) {
+    let mount = db.retained_kernel_mount().unwrap().unwrap();
+    let finished = || {
+        Ok(KernelDecision::Finished {
+            inode: Some(inode.clone()),
+            value: (),
+        })
+    };
+    let lookup = db.observe_kernel_visit(mount, 1, None, Some(b"f"), |_, _| finished());
+    lookup.result.unwrap();
+    let again = db.open_kernel_visit(mount, request, inode.serial, true, |_, _| finished());
+    assert!(matches!(
+        again.result,
+        Err(OverlayError::Invalid("duplicate open request"))
+    ));
+    assert!(again.open_candidate.is_none());
+    db.kernel_forget(mount, inode.serial, 1).unwrap();
+}
 #[test]
-fn independent_orphan_survives_many_installs_and_failures_and_last_read_owner() {
+fn independent_orphan_survives_many_installs_and_failures() {
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([112; 32]).unwrap();
     let mut source = db.acquire_base_source(1).unwrap();
     let mut file = File::new(&db, source, i64::MAX as u64, pattern(8199, 3));
     file.write(4000, b"before unlink");
-    let open = db
-        .open_file(source, 1, &file.inode(file.expect.len() as u64), true)
-        .unwrap();
-    assert_eq!(db.retained_file(1).unwrap(), Some(open));
-    assert!(db.open_file(source, 1, &file.inode(8199), true).is_err());
+    let open = kernel_open_file(&db, 1, &file.inode(file.expect.len() as u64), true);
+    refuses_a_second_open(&db, 1, &file.inode(file.expect.len() as u64));
     let mut removed = file.inode(file.expect.len() as u64);
     removed.nlink = 0;
     let p = db
@@ -54,11 +80,7 @@ fn independent_orphan_survives_many_installs_and_failures_and_last_read_owner() 
     db.reply_attempted(p).unwrap();
     let mut expect = file.expect.clone();
     for round in 0..20 {
-        let read = db.acquire_file_read(source, open, 100 + round).unwrap();
-        assert_eq!(bytes(&db, read, &file.base), expect);
-        assert_eq!(db.retained_file_read(100 + round).unwrap(), Some(read));
-        db.release_file_read(read).unwrap();
-        assert!(db.read_file(read, 0, 1).is_err());
+        assert_eq!(bytes(&db, open, &file.base), expect);
         let mut inode = db.source_inode(source, i64::MAX as u64).unwrap().unwrap();
         let tail = format!("round{round:02}").into_bytes();
         let offset = inode.size;
@@ -91,16 +113,14 @@ fn independent_orphan_survives_many_installs_and_failures_and_last_read_owner() 
         assert!(db.capture_ready().unwrap());
         source = db.acquire_base_source(round + 2).unwrap();
     }
-    let read = db.acquire_file_read(source, open, 999).unwrap();
-    db.close_file(open).unwrap();
-    assert!(db.check_file(open, false).is_err());
-    maintain(&db);
-    assert_eq!(bytes(&db, read, &file.base), expect);
+    assert_eq!(bytes(&db, open, &file.base), expect);
+    let mount = db.retained_kernel_mount().unwrap().unwrap();
     db.close().unwrap();
     db.release_base_source(source).unwrap();
     assert_eq!(db.cleanup_state().unwrap(), CleanupState::Held);
-    assert_eq!(bytes(&db, read, &file.base), expect);
-    db.release_file_read(read).unwrap();
+    kernel_close_open_file(&db, open).unwrap();
+    assert!(db.check_file(open, false).is_err());
+    db.revoke_kernel_mount(mount).unwrap();
     maintain(&db);
     assert_eq!(db.cleanup_state().unwrap(), CleanupState::Queued);
     db.close_database().unwrap();
@@ -116,16 +136,14 @@ fn captured_reader_preserves_sealed_bytes_across_install_and_blocks_failed_fold(
     db.release_base_source(source).unwrap();
     let capture = db.capture().unwrap();
     let reader = db.acquire_captured_reader(capture, 1).unwrap();
-    assert_eq!(db.retained_captured_reader(1).unwrap(), Some(reader));
-    let sealed_rows = db.reader_inodes(reader, 0).unwrap();
-    let sealed_names = db.reader_directory_entries(reader, None).unwrap();
+    let rows = |reader| db.reader_inodes(reader, 0, layerfs_overlay::PAGE_ROWS);
+    let sealed_rows = rows(reader).unwrap();
+    let names = |reader| db.reader_directory_entries(reader, None, layerfs_overlay::PAGE_ROWS);
+    let sealed_names = names(reader).unwrap();
     db.install(capture, [115; 32]).unwrap();
     maintain(&db);
-    assert_eq!(db.reader_inodes(reader, 0).unwrap(), sealed_rows);
-    assert_eq!(
-        db.reader_directory_entries(reader, None).unwrap(),
-        sealed_names
-    );
+    assert_eq!(rows(reader).unwrap(), sealed_rows);
+    assert_eq!(names(reader).unwrap(), sealed_names);
     assert_eq!(
         db.read_captured(reader, 9, 0, 32).unwrap().unwrap().data,
         b"sealed"
@@ -157,7 +175,6 @@ fn operation_custody_never_reuses_an_exposed_owner() {
     let db = temp.db();
     db.open_workspace([122; 32]).unwrap();
     let first = db.acquire_operation(1).unwrap();
-    assert_eq!(db.retained_operation(1).unwrap(), Some(first));
     assert!(db.acquire_operation(1).is_err());
     db.release_operation(first).unwrap();
     let second = db.acquire_operation(1).unwrap();
@@ -222,11 +239,28 @@ fn custody_and_orphan_jobs_keep_point_work_beside_unrelated_owners() {
         let serial = 17;
         let mut f = File::new(&db, source, serial, Vec::new());
         f.write(0, &pattern(8199, 3));
+        let mount = ensure_mount(&db);
+        let lookup_inode = f.inode(8199);
+        let lookup = db.observe_kernel_visit(mount, 1, None, Some(b"f"), |_, _| {
+            Ok(KernelDecision::Finished {
+                inode: Some(lookup_inode.clone()),
+                value: (),
+            })
+        });
+        assert!(lookup.result.is_ok());
         let mut open = None;
         let a = work(&db, || {
-            open = Some(db.open_file(source, scale, &f.inode(8199), true).unwrap());
+            let obs = db.open_kernel_visit(mount, scale, serial, true, |_, _| {
+                Ok(KernelDecision::Finished {
+                    inode: Some(lookup_inode.clone()),
+                    value: (),
+                })
+            });
+            assert!(obs.result.is_ok());
+            open = obs.open_candidate;
         });
         let open = open.unwrap();
+        db.kernel_forget(mount, serial, 1).unwrap();
         let mut inode = f.inode(8199);
         inode.nlink = 0;
         let b = work(&db, || {
@@ -241,13 +275,8 @@ fn custody_and_orphan_jobs_keep_point_work_beside_unrelated_owners() {
                 .unwrap();
             db.reply_attempted(p).unwrap();
         });
-        let mut read = None;
-        let c = work(&db, || {
-            read = Some(db.acquire_file_read(source, open, scale).unwrap());
-        });
-        let read = read.unwrap();
         let d = work(&db, || {
-            assert_eq!(bytes(&db, read, &[]), f.expect);
+            assert_eq!(bytes(&db, open, &[]), f.expect);
         });
         inode.size += 4;
         let e = work(&db, || {
@@ -268,15 +297,14 @@ fn custody_and_orphan_jobs_keep_point_work_beside_unrelated_owners() {
                 .unwrap();
             db.reply_attempted(p).unwrap();
         });
-        let row = [a, b, c, d, e];
-        println!("S6_CUSTODY_PROFILE unrelated={scale} open={a:?} unlink={b:?} acquire_read={c:?} read={d:?} descriptor_append={e:?} fullscan=0 sorts=0 autoindex=0 reprepare=0");
+        let row = [a, b, d, e];
+        println!("S6_CUSTODY_PROFILE unrelated={scale} open={a:?} unlink={b:?} read={d:?} descriptor_append={e:?} fullscan=0 sorts=0 autoindex=0 reprepare=0");
         if let Some(expected) = reference {
             assert_eq!(row, expected)
         } else {
             reference = Some(row)
         }
-        db.close_file(open).unwrap();
-        db.release_file_read(read).unwrap();
+        kernel_close_open_file(&db, open).unwrap();
         maintain(&db);
     }
 }
@@ -301,7 +329,7 @@ fn logical_close_refuses_new_captured_owners_and_keeps_existing_consumers() {
         db.read_captured(reader, 4, 0, 64).unwrap().unwrap().data,
         b"sealed before close"
     );
-    db.release_closed_capture(capture).unwrap();
+    db.install(capture, [137; 32]).unwrap();
     assert_eq!(db.cleanup_state().unwrap(), CleanupState::Held);
     db.release_captured_reader(reader).unwrap();
     assert_eq!(db.cleanup_state().unwrap(), CleanupState::Queued);
@@ -325,7 +353,7 @@ fn three_layer_orphan_composition_preserves_cutoffs_and_an_independent_pre_unlin
     f.resize(5000);
     f.resize(9000);
     f.write(8199, b"new tail");
-    let open = db.open_file(source, 1, &f.inode(9000), true).unwrap();
+    let open = kernel_open_file(&db, 1, &f.inode(9000), true);
     let mut inode = f.inode(9000);
     inode.nlink = 0;
     let p = db
@@ -338,12 +366,11 @@ fn three_layer_orphan_composition_preserves_cutoffs_and_an_independent_pre_unlin
         )
         .unwrap();
     db.reply_attempted(p).unwrap();
-    let read = db.acquire_file_read(source, open, 1).unwrap();
-    assert_eq!(bytes(&db, read, &f.base), f.expect);
+    assert_eq!(bytes(&db, open, &f.base), f.expect);
     db.resolve_failed_capture(capture).unwrap();
     let mut cursor = MaintenanceCursor::default();
     for _ in 0..1000 {
-        assert_eq!(bytes(&db, read, &f.base), f.expect);
+        assert_eq!(bytes(&db, open, &f.base), f.expect);
         let Some(step) = db.maintain(cursor).unwrap() else {
             break;
         };
@@ -364,9 +391,8 @@ fn three_layer_orphan_composition_preserves_cutoffs_and_an_independent_pre_unlin
     db.release_captured_reader(reader).unwrap();
     maintain(&db);
     assert!(db.capture_ready().unwrap());
-    assert_eq!(bytes(&db, read, &f.base), f.expect);
-    db.close_file(open).unwrap();
-    db.release_file_read(read).unwrap();
+    assert_eq!(bytes(&db, open, &f.base), f.expect);
+    kernel_close_open_file(&db, open).unwrap();
     maintain(&db);
     assert_eq!(db.inode(7).unwrap().unwrap().nlink, 0);
 }
@@ -386,7 +412,7 @@ fn a_last_release_under_a_generation_hold_parks_the_layer_for_the_queue() {
     let reader = db.acquire_captured_reader(capture, 1).unwrap();
     let source = db.acquire_base_source(2).unwrap();
     f.source = source;
-    let open = db.open_file(source, 1, &f.inode(8199), true).unwrap();
+    let open = kernel_open_file(&db, 1, &f.inode(8199), true);
     let mut inode = f.inode(8199);
     inode.nlink = 0;
     let p = db
@@ -410,7 +436,7 @@ fn a_last_release_under_a_generation_hold_parks_the_layer_for_the_queue() {
     // The last reference leaves with no owner step in between. Its job
     // releases both lower layers and deletes the orphan and its queued
     // item; the held layer keeps its cells and is parked, not ready.
-    db.close_file(open).unwrap();
+    kernel_close_open_file(&db, open).unwrap();
     let after = counts();
     assert_eq!(
         (
@@ -443,8 +469,10 @@ fn inode_reads_probe_the_orphan_domain_only_while_an_orphan_exists() {
     let db = temp.db();
     db.open_workspace([142; 32]).unwrap();
     let source = db.acquire_base_source(1).unwrap();
-    // One inode observation and the Inode-family statements it attempted.
+    // One inode observation and the Inode-family statements it attempted,
+    // when no copy of the row is kept from the job before it.
     let read = |source: BaseSource, serial: u64| {
+        forget_rows(&db);
         let before = db.diagnostics();
         let inode = db.source_inode(source, serial).unwrap();
         let work = db.diagnostics().since(&before);
@@ -472,9 +500,10 @@ fn inode_reads_probe_the_orphan_domain_only_while_an_orphan_exists() {
     let mut unowned = File::new(&db, source, 8, Vec::new());
     unowned.write(0, b"gone");
 
-    // No orphan has been created by this engine: one seek per inode.
+    // No orphan has been created by this engine: one seek per inode, and none
+    // for one this Workspace never changed.
     assert_eq!(read(source, 7).1, 1);
-    assert_eq!(read(source, 9), (None, 1));
+    assert_eq!(read(source, 9), (None, 0));
     // An unlink with no owner creates none either: its row is a tombstone.
     unlink(&unowned);
     let (tombstone, attempts) = read(source, 8);
@@ -482,7 +511,7 @@ fn inode_reads_probe_the_orphan_domain_only_while_an_orphan_exists() {
     assert_eq!(read(source, 7).1, 1);
 
     // The last unlink of an open file creates the first orphan.
-    let open = db.open_file(source, 1, &kept.inode(4), true).unwrap();
+    let open = kernel_open_file(&db, 1, &kept.inode(4), true);
     unlink(&kept);
     // Its orphan-domain row is found by the probe, which answers alone.
     let (orphan, attempts) = read(source, 7);
@@ -490,7 +519,7 @@ fn inode_reads_probe_the_orphan_domain_only_while_an_orphan_exists() {
     assert_eq!((orphan.nlink, orphan.size, attempts), (0, 4, 1));
     // While it exists, a read of any other serial asks the orphan map in
     // memory and costs the seek alone (#359 F-B2).
-    assert_eq!(read(source, 9), (None, 1));
+    assert_eq!(read(source, 9), (None, 0));
     assert_eq!(read(source, 8).1, 1);
 
     // A descriptor write lands in the orphan domain and is read back from it.
@@ -512,28 +541,26 @@ fn inode_reads_probe_the_orphan_domain_only_while_an_orphan_exists() {
     db.reply_attempted(publication).unwrap();
     let (orphan, attempts) = read(source, 7);
     assert_eq!((orphan.unwrap().size, attempts), (6, 1));
-    let window = db.acquire_file_read(source, open, 50).unwrap();
-    assert_eq!(bytes(&db, window, &[]), b"kept+2");
-    db.release_file_read(window).unwrap();
+    assert_eq!(bytes(&db, open, &[]), b"kept+2");
 
     // A second orphan keeps the probe on when the first is reclaimed after
     // its last owner; other serials still cost the seek alone.
     let mut also = File::new(&db, source, 10, Vec::new());
     also.write(0, b"also");
-    let held = db.open_file(source, 2, &also.inode(4), true).unwrap();
+    let held = kernel_open_file(&db, 2, &also.inode(4), true);
     unlink(&also);
-    db.close_file(open).unwrap();
+    kernel_close_open_file(&db, open).unwrap();
     maintain(&db);
     assert_eq!(db.resources().unwrap().open.orphan_files, 1);
     assert_eq!(read(source, 10).1, 1);
-    assert_eq!(read(source, 9), (None, 1));
+    assert_eq!(read(source, 9), (None, 0));
     // The engine's last orphan is reclaimed: the probe stops in every
     // namespace, one seek per inode.
-    db.close_file(held).unwrap();
+    kernel_close_open_file(&db, held).unwrap();
     maintain(&db);
     assert_eq!(db.resources().unwrap().open.orphan_files, 0);
     assert_eq!(read(source, 7).1, 1);
-    assert_eq!(read(source, 9), (None, 1));
+    assert_eq!(read(source, 9), (None, 0));
 }
 
 #[test]
@@ -548,7 +575,7 @@ fn a_closed_workspace_keeps_its_last_orphan_for_file_disposal() {
     let mut file = File::new(&db, source, 7, Vec::new());
     file.write(0, &pattern(14 * 4096, 3));
     file.write(14 * 4096, &pattern(4096, 4));
-    let open = db.open_file(source, 1, &file.inode(SIZE), true).unwrap();
+    let open = kernel_open_file(&db, 1, &file.inode(SIZE), true);
     let mut removed = file.inode(SIZE);
     removed.nlink = 0;
     let publication = db
@@ -566,15 +593,17 @@ fn a_closed_workspace_keeps_its_last_orphan_for_file_disposal() {
     // maintenance turn in between. The release drops one page and leaves
     // the orphan: terminal reclamation deletes the orphan row, after the
     // namespace's inode rows.
+    let mount = db.retained_kernel_mount().unwrap().unwrap();
     db.close().unwrap();
     db.release_base_source(source).unwrap();
-    db.close_file(open).unwrap();
+    kernel_close_open_file(&db, open).unwrap();
+    db.revoke_kernel_mount(mount).unwrap();
     assert_eq!(db.resources().unwrap().open.orphan_files, 1);
     assert_eq!(db.cleanup_state().unwrap(), CleanupState::Queued);
     db.close_database().unwrap();
 }
 
-fn full(result: OverlayResult<()>) -> bool {
+pub(crate) fn full(result: OverlayResult<()>) -> bool {
     match result {
         Ok(()) => false,
         Err(OverlayError::Sql(rusqlite::Error::SqliteFailure(code, _)))
@@ -585,7 +614,7 @@ fn full(result: OverlayResult<()>) -> bool {
         Err(error) => panic!("original database failure: {error:?}"),
     }
 }
-fn plain(serial: u64, size: u64, nlink: u64) -> Inode {
+pub(crate) fn plain(serial: u64, size: u64, nlink: u64) -> Inode {
     Inode {
         serial,
         kind: InodeKind::File,
@@ -597,11 +626,10 @@ fn plain(serial: u64, size: u64, nlink: u64) -> Inode {
         inherited_cutoff: 0,
         born: 0,
         entries: 0,
-        subdirs: 0,
     }
 }
 /// One compound job of one inode row and at most one write, its reply attempted.
-fn put(
+pub(crate) fn put(
     db: &Overlay,
     source: BaseSource,
     inode: Inode,
@@ -655,7 +683,7 @@ fn a_failed_release_keeps_exact_custody_until_terminal_file_disposal() {
     let reader = db.acquire_captured_reader(capture, 1).unwrap();
     let source = db.acquire_base_source(2).unwrap();
     file.source = source;
-    let open = db.open_file(source, 1, &file.inode(SIZE), true).unwrap();
+    let open = kernel_open_file(&db, 1, &file.inode(SIZE), true);
     put(&db, source, plain(ORPHAN, SIZE, 0), None).unwrap();
     for serial in 2000..4000 {
         put(&db, source, plain(serial, 0, 1), None).unwrap();
@@ -688,19 +716,14 @@ fn a_failed_release_keeps_exact_custody_until_terminal_file_disposal() {
         .find(|serial| full(put(&db, source, plain(*serial, 0, 0), None)))
         .expect("the page quota is reached by a queue row");
 
-    // Inode-family statements of one read of a serial that has no row: the
-    // seek alone, also while an orphan exists (#359 F-B2).
+    // Inode-family statements of one read of a serial that is no orphan: the
+    // seek of its row alone, also while an orphan exists (#359 F-B2).
     let probes = |db: &Overlay| {
         let before = db.diagnostics();
-        assert_eq!(db.source_inode(source, 9).unwrap(), None);
+        assert_eq!(db.source_inode(source, 1000).unwrap().unwrap().nlink, 0);
         db.diagnostics().since(&before).statements[StatementKind::Inode as usize].attempts
     };
-    let view = |db: &Overlay| {
-        let read = db.acquire_file_read(source, open, 77).unwrap();
-        let data = bytes(db, read, &[]);
-        db.release_file_read(read).unwrap();
-        data
-    };
+    let view = |db: &Overlay| bytes(db, open, &[]);
     let observed = |db: &Overlay| {
         let all = db.resources().unwrap();
         (
@@ -723,7 +746,7 @@ fn a_failed_release_keeps_exact_custody_until_terminal_file_disposal() {
     // The last reference leaves. Its job deletes the engine's only orphan,
     // then fails on the queue row of the layer the capture holds.
     let sql = db.diagnostics();
-    assert!(full(db.close_file(open)));
+    assert!(full(kernel_close_open_file(&db, open)));
     let work = db.diagnostics().since(&sql);
     // SQLITE_FULL can roll SQLite back itself; exact custody and restored
     // state below establish the result without requiring a ROLLBACK statement.
@@ -733,9 +756,9 @@ fn a_failed_release_keeps_exact_custody_until_terminal_file_disposal() {
     assert_eq!(observed(&db), before);
     assert_eq!(db.maintenance_pending(), pending);
     db.check_file(open, true).unwrap();
-    assert_eq!(db.retained_file(1).unwrap(), Some(open));
     assert_eq!(probes(&db), 1);
     assert!(view(&db) == file.expect);
+    refuses_a_second_open(&db, 1, &file.inode(SIZE));
     let sealed = db
         .read_captured(reader, ORPHAN, 0, 131072)
         .unwrap()
@@ -757,7 +780,7 @@ fn a_failed_release_keeps_exact_custody_until_terminal_file_disposal() {
     db.close_database().unwrap();
 }
 
-fn kernel_lookup_file(db: &Overlay, mount: KernelMount, serial: u64, size: u64) {
+pub(crate) fn kernel_lookup_file(db: &Overlay, mount: KernelMount, serial: u64, size: u64) {
     let obs = db.observe_kernel_visit(mount, 1, None, Some(b"f"), |_, _| {
         Ok(KernelDecision::Finished {
             inode: Some(plain(serial, size, 1)),
@@ -767,7 +790,7 @@ fn kernel_lookup_file(db: &Overlay, mount: KernelMount, serial: u64, size: u64) 
     assert!(obs.result.is_ok());
 }
 
-fn unlink_with_lookup(db: &Overlay, source: BaseSource, serial: u64, size: u64) {
+pub(crate) fn unlink_with_lookup(db: &Overlay, source: BaseSource, serial: u64, size: u64) {
     let p = db
         .apply(
             source,
@@ -794,7 +817,7 @@ fn forget_after_first_publish_shrinks(compound: bool) {
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([178; 32]).unwrap();
-    let mount = db.create_kernel_mount(1).unwrap();
+    let mount = db.create_kernel_mount_named(1, false).unwrap();
     let source = db.acquire_base_source(1).unwrap();
     let serial = 8;
     let old_size = (2 * CELL_BYTES) as u64;
@@ -817,7 +840,8 @@ fn forget_after_first_publish_shrinks(compound: bool) {
     .unwrap();
     db.reply_attempted(published).unwrap();
     assert_eq!(db.deferred_orphan_counts(), (1, 1));
-    assert_eq!(db.resources().unwrap().counts.shrink_rows, 1);
+    // The new row's layer holds nothing the shrink could hide: no step.
+    assert_eq!(db.resources().unwrap().counts.shrink_rows, 0);
 
     db.kernel_forget(mount, serial, 1).unwrap();
     maintain(&db);
@@ -837,7 +861,7 @@ fn readlink_keeps_lookup_only_orphan_deferred() {
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([179; 32]).unwrap();
-    let mount = db.create_kernel_mount(1).unwrap();
+    let mount = db.create_kernel_mount_named(1, false).unwrap();
     let source = db.acquire_base_source(1).unwrap();
     let target = b"../target";
     let serial = 9;
@@ -910,7 +934,7 @@ fn deferred_orphan_unlink_then_open_read_and_forget_after_materialize() {
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([180; 32]).unwrap();
-    let mount = db.create_kernel_mount(1).unwrap();
+    let mount = db.create_kernel_mount_named(1, false).unwrap();
     let source = db.acquire_base_source(1).unwrap();
 
     // Write local bytes, hold only a kernel lookup, then unlink.
@@ -968,7 +992,8 @@ fn deferred_orphan_unlink_then_open_read_and_forget_after_materialize() {
     assert_eq!(local.unwrap().data, b"hello deferred orphan");
 
     // Close descriptor, then FORGET after materialize (queued path cleans up).
-    db.close_file(open).unwrap();
+    db.kernel_close_file(mount, open.serial(), open.owner_id())
+        .unwrap();
     db.kernel_forget(mount, 10, 1).unwrap();
     maintain(&db);
 
@@ -987,7 +1012,7 @@ fn deferred_orphan_fast_forget_and_unlink_rollback() {
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([181; 32]).unwrap();
-    let mount = db.create_kernel_mount(1).unwrap();
+    let mount = db.create_kernel_mount_named(1, false).unwrap();
     let source = db.acquire_base_source(1).unwrap();
 
     // 1) Clean active-only unlink + FORGET: FORGET begins zero SQLite transactions.
@@ -1016,7 +1041,7 @@ fn deferred_orphan_fast_forget_and_unlink_rollback() {
     )
     .unwrap();
     tight.open_workspace([182; 32]).unwrap();
-    let tmount = tight.create_kernel_mount(1).unwrap();
+    let tmount = tight.create_kernel_mount_named(1, false).unwrap();
     let tsource = tight.acquire_base_source(1).unwrap();
     kernel_lookup_file(&tight, tmount, 21, 64);
 
@@ -1052,7 +1077,7 @@ fn rejected_kernel_entry_rolls_back_a_lookup_only_detach() {
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([186; 32]).unwrap();
-    let mount = db.create_kernel_mount(1).unwrap();
+    let mount = db.create_kernel_mount_named(1, false).unwrap();
     let source = db.acquire_base_source(1).unwrap();
 
     // A different orphan already occupies the deferred index.
@@ -1154,7 +1179,7 @@ fn deferred_orphan_nospace_on_open_materialization_keeps_orphan_deferred() {
         )
         .unwrap();
         candidate.open_workspace([183; 32]).unwrap();
-        let mount = candidate.create_kernel_mount(1).unwrap();
+        let mount = candidate.create_kernel_mount_named(1, false).unwrap();
         let source = candidate.acquire_base_source(1).unwrap();
         kernel_lookup_file(&candidate, mount, 30, 64);
         if candidate
@@ -1220,7 +1245,7 @@ fn deferred_orphan_getattr_from_memory_and_setattr_materializes_first() {
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([184; 32]).unwrap();
-    let mount = db.create_kernel_mount(1).unwrap();
+    let mount = db.create_kernel_mount_named(1, false).unwrap();
     let source = db.acquire_base_source(1).unwrap();
 
     kernel_lookup_file(&db, mount, 40, 256);
@@ -1282,6 +1307,12 @@ fn deferred_orphan_getattr_from_memory_and_setattr_materializes_first() {
         before_inodes + 1,
         "SETATTR must materialize the generation=-1 row first"
     );
+    let changed = db.source_inode(source, 40).unwrap().unwrap();
+    assert_eq!(
+        (changed.mode, changed.nlink, changed.size),
+        (0o600, 0, 256),
+        "the change is not in the row the removed file is read from"
+    );
 
     db.kernel_forget(mount, 40, 1).unwrap();
     maintain(&db);
@@ -1295,7 +1326,7 @@ fn deferred_orphan_cap_overflow_and_mixed_forgets_match_main_counts() {
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([185; 32]).unwrap();
-    let mount = db.create_kernel_mount(1).unwrap();
+    let mount = db.create_kernel_mount_named(1, false).unwrap();
     let source = db.acquire_base_source(1).unwrap();
 
     let overflow = MAX_DEFERRED_ORPHANS as u64;
@@ -1349,7 +1380,7 @@ fn deferred_orphan_terminal_unmount_disposes_cleanly() {
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([186; 32]).unwrap();
-    let mount = db.create_kernel_mount(1).unwrap();
+    let mount = db.create_kernel_mount_named(1, false).unwrap();
     let source = db.acquire_base_source(1).unwrap();
 
     for serial in 2000..2010 {

@@ -7,7 +7,8 @@ use layerfs_overlay::{CapturedReader, CapturedRunCursor, CapturedRunReply, Inode
 pub trait OverlayCapturedRuns {
     fn captured_inode(&self, reader: CapturedReader, serial: u64)
         -> WorkspaceResult<Option<Inode>>;
-    fn captured_run_step(&self, cursor: CapturedRunCursor) -> WorkspaceResult<CapturedRunReply>;
+    /// The units of one forward pass from `cursor` on, as many as one job gives.
+    fn captured_runs(&self, cursor: CapturedRunCursor) -> WorkspaceResult<Vec<CapturedRunReply>>;
 }
 impl OverlayCapturedRuns for layerfs_overlay::Overlay {
     fn captured_inode(
@@ -17,7 +18,7 @@ impl OverlayCapturedRuns for layerfs_overlay::Overlay {
     ) -> WorkspaceResult<Option<Inode>> {
         self.reader_inode(reader, serial).map_err(Into::into)
     }
-    fn captured_run_step(&self, cursor: CapturedRunCursor) -> WorkspaceResult<CapturedRunReply> {
-        layerfs_overlay::Overlay::captured_run_step(self, cursor).map_err(Into::into)
+    fn captured_runs(&self, cursor: CapturedRunCursor) -> WorkspaceResult<Vec<CapturedRunReply>> {
+        layerfs_overlay::Overlay::captured_runs(self, cursor).map_err(Into::into)
     }
 }

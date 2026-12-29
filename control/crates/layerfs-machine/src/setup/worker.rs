@@ -10,6 +10,7 @@ use crate::setup::spec::{
     Bundle, Endpoint, Spec, BUNDLE, DATA, IMAGE, STATE, WORKER_LOG, WORKER_PORT,
 };
 use layerfs_home::log::rotate::ROTATE_AT;
+use layerfs_os::process::heap;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::Path;
 use std::thread;
@@ -83,6 +84,19 @@ if [ -f $c/cgroup.type ] && [ -f $c/cgroup.controllers ] && mkdir -p $c/layerfs-
   fi
 fi"#;
 
+/// What a launcher's shell runs right before it starts a worker: the
+/// daemon's glibc limits ([`heap`]), counted on the machine the worker runs
+/// on. One arena per processor, at least [`heap::ARENAS`]; a guest without
+/// `nproc` gets that many.
+pub(crate) fn heap_limits() -> String {
+    format!(
+        r#"n=$(nproc 2>/dev/null || echo {least}); [ "$n" -ge {least} ] || n={least}
+export GLIBC_TUNABLES="{}""#,
+        heap::allocator_limits("$n"),
+        least = heap::ARENAS
+    )
+}
+
 /// Step 3: ends a worker an earlier start left (by its pid, if that pid's
 /// command line is still exactly the bundle's `layerfs worker`: a guest
 /// that restarted reuses pids, even this script's own), then starts it
@@ -103,9 +117,11 @@ fi
 LAYERFS_WORKER_LOG="$3"
 {}
 {CGROUP_LEAF}
+{}
 LAYERFS_WORKER_LISTEN="$1" LAYERFS_WORKER_SECRET=$s/secret LAYERFS_WORKER_INCARNATION="$4" setsid nohup "$2/layerfs" worker >> "$LAYERFS_WORKER_LOG" 2>&1 < /dev/null &
 echo $! > $s/worker.pid"#,
-        log_start()
+        log_start(),
+        heap_limits()
     )
 }
 

@@ -9,7 +9,7 @@
 use crate::support;
 
 use layerfs_content::{construct_bytes, read_range, ObjectId};
-use layerfs_history::HistoryCatalogConfig;
+use layerfs_history::{HistoryCatalog, HistoryCatalogConfig};
 use layerfs_persistence::{PersistenceConfig, SqliteHandles, SqlitePersistenceProfile, StoreFile};
 use layerfs_storage::port::{PackPersistence, Reserve};
 use layerfs_storage::{Storage, StoragePolicy};
@@ -277,9 +277,9 @@ fn automatic_idle_checkpoints_do_not_disturb_concurrent_saves() {
 
 /// Back-to-back writes each probe the log with NOOP. A probe that read a
 /// half-written wal-index header would take SQLite's WAL write lock for the
-/// re-read, and the next `BEGIN IMMEDIATE`, which has no busy handler, would
-/// fail `Busy`; each probe runs under its own writer's turn and lane, where no
-/// laned commit writes that header. An 8 MiB Store sets the routine threshold
+/// re-read, and the next `BEGIN IMMEDIATE` would wait for it; each probe runs
+/// under its own writer's turn and lane, where no laned commit writes that
+/// header. An 8 MiB Store sets the routine threshold
 /// to 4 MiB and an explicit TRUNCATE every 64 writes keeps the log under it,
 /// so no routine PASSIVE runs and only the probes meet the writes.
 #[test]
@@ -304,6 +304,42 @@ fn back_to_back_writes_meet_no_busy_from_the_log_probe() {
     assert!(handles.checkpoint_failure().is_none());
 }
 
+/// #1414: the quiet pass copies nothing while a writer holds the lane, since
+/// that writer may be writing the wal-index header the pass would re-read
+/// under SQLite's write lock. A free lane alone starts no pass: this session's
+/// next committed write starts another quiet period, and that pass empties
+/// the log.
+#[test]
+fn the_quiet_pass_leaves_the_log_to_a_writer_in_the_lane() {
+    let temp = Temp::new("background-checkpoint-laned");
+    let path = temp.join("store.sqlite");
+    let handles = create(&path, SqlitePersistenceProfile::Normal);
+    let storage = Storage::new(handles.storage.clone()).unwrap();
+    let other = SqliteHandles::open_writable(
+        PersistenceConfig::sqlite(&path).with_sqlite_profile(SqlitePersistenceProfile::Normal),
+        b"background-checkpoint",
+        [47; 32],
+    )
+    .unwrap();
+    // On a stalled host the quiet pass can come before the lane is taken;
+    // another write then starts another quiet period.
+    let held = (0..20u8).find_map(|n| {
+        save(&storage, &[n; 4096]);
+        let lane = other.history.publish_lane().unwrap();
+        let (_, log, checkpointed) = checkpoint_counts(&path);
+        (checkpointed < log).then_some((lane, log, checkpointed))
+    });
+    let (lane, log, checkpointed) = held.expect("a log the quiet pass has not copied");
+    std::thread::sleep(Duration::from_millis(750));
+    assert_eq!(checkpoint_counts(&path), (0, log, checkpointed));
+    drop(lane);
+    save(&storage, b"the next write");
+    assert!(wait_until(Duration::from_secs(5), || {
+        size(&wal_path(&path)) == 0
+    }));
+    assert!(handles.checkpoint_failure().is_none());
+}
+
 /// A read commits nothing to the log, so reads polled faster than the quiet
 /// period must not keep postponing the automatic idle TRUNCATE. Each read is
 /// a short transaction on the same session; one that overlaps the TRUNCATE
@@ -325,45 +361,4 @@ fn polling_reads_do_not_postpone_the_quiet_truncate() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert_eq!(size(&wal), 0, "polling reads kept the log");
-}
-
-/// Writers that keep this Session's queue occupied still have the log copied
-/// while they write: each write counts the log under its own turn and lane,
-/// so the routine pass never waits for the queue to empty. `Busy` from a
-/// writer meeting that unlaned PASSIVE is the documented known limit and is
-/// not what this test checks.
-#[test]
-fn queued_writers_do_not_starve_routine_checkpoints() {
-    let temp = Temp::new("background-checkpoint-queued");
-    let path = temp.join("store.sqlite");
-    let handles = create(&path, SqlitePersistenceProfile::Normal);
-    std::thread::scope(|scope| {
-        for _ in 0..4 {
-            scope.spawn(|| {
-                for _ in 0..5_000 {
-                    match handles.storage.reserve(Reserve {
-                        packs: 1,
-                        ordinals: 0,
-                    }) {
-                        Ok(_) | Err(layerfs_storage::port::PersistenceError::Busy) => {}
-                        Err(error) => panic!("reserve: {error:?}"),
-                    }
-                }
-            });
-        }
-    });
-    // Read at once, well inside the 250 ms quiet period, so only routine
-    // passes made while the writers queued can have copied these frames; no
-    // writer is left for this NOOP to meet. Starved, what is left uncopied is
-    // the whole burst, tens of MiB; copied, it stays near the threshold.
-    let (_, log, checkpointed) = checkpoint_counts(&path);
-    let page: i64 = rusqlite::Connection::open(&path)
-        .unwrap()
-        .query_row("PRAGMA page_size", [], |row| row.get(0))
-        .unwrap();
-    assert!(
-        (log - checkpointed) * page <= 8 << 20,
-        "{checkpointed} of {log} log frames copied while writers queued"
-    );
-    assert!(handles.checkpoint_failure().is_none());
 }

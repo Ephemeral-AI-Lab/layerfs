@@ -1,7 +1,6 @@
 //! `workspace.changes`: every uncommitted change of a Workspace, one page
 //! at a time, where `workspace.status` lists those of one bounded read.
-use crate::dispatch::guard::scope::Rule;
-use crate::dispatch::guard::scope::IN_PROJECT;
+use crate::dispatch::guard::scope::{bound_workspaces, Rule};
 use crate::dispatch::table::Kind::{Int, Text};
 use crate::dispatch::table::{a, call, opt, Call};
 use crate::dispatch::{Context, Form, Paging, Part};
@@ -46,7 +45,7 @@ pub(crate) const CALL: Call = call(
 /// on. Under `path` the daemon reads on past pages that hold nothing, up to
 /// 16 of them, so an empty page with a cursor is rare (#1146); a page is
 /// never larger than one control record (#1145). `partial` says a row's
-/// path was not found.
+/// path was not found or a Commit holds changes the page cannot list.
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     let ws = args.get_text("workspace").unwrap_or("").to_owned();
     let rows = limit(NAME, args.get_int("limit"), DEFAULT_LIMIT)?;
@@ -64,6 +63,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     let path = (args.get_text("path"))
         .or_else(|| carried.as_ref().and_then(|carried| carried.text("path")))
         .map(str::to_owned);
+    super::status::check_path(path.as_deref())?;
     let after = (carried.as_ref())
         .and_then(|carried| match carried.place() {
             SdkValue::Text(place) => Some(place.as_str()),
@@ -75,7 +75,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         path: path.clone(),
         after,
         limit: Some(rows),
-        scope: args.get_text(IN_PROJECT).map(str::to_owned),
+        scope: bound_workspaces(args),
     };
     let (home, events) = context.parts();
     let answer = status(home, events, &request)?;

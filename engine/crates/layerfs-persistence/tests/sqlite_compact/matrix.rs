@@ -779,6 +779,64 @@ fn arm_commit_during_rebuild() {
     clean(&reopened);
 }
 
+/// Even after the mount record disappears, an open SQLite publisher
+/// prevents the swap. A later rebuild must mark its late Commit as live.
+#[test]
+fn sqlite_retains_a_late_publication_after_holder_release() {
+    let (_temp, old, path, stack, branch) = mounted_store();
+    let mount = mount_intent(stack, branch, 51, [51; 32], "s", "m");
+    old.history.gc_register(&mount).unwrap();
+    let over = old.history.branch_snapshot(branch).unwrap().unwrap();
+    let candidate = filesystem_root(&old, 2);
+    assert!(located(&old, candidate));
+    let attempt = layerfs_history::CommitAttempt::from_bytes([52; 16]);
+    let publish = CommitRequest {
+        branch,
+        expected_head: over.branch.head_commit,
+        expected_base: over.branch.base_layer,
+        expected_root: over.effective_root,
+        candidate_root: candidate,
+        profile: over.profile,
+        scope: over.scope,
+        second_parent: None,
+        meta: CommitMeta {
+            attempt: Some(attempt),
+            ..CommitMeta::new(CommitVia::Files)
+        },
+        force: false,
+        required_head: None,
+    };
+    old.history.gc_release(&mount.op_id).unwrap();
+    let error = reopen(&path).compact(&request(53)).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            HistoryError::Conflict("Store sidecar remains after seal")
+        ),
+        "{error:?}"
+    );
+    assert!(located(&old, candidate));
+    assert_eq!(old.history.commit_by_attempt(attempt).unwrap(), None);
+    let CommitOutcome::Committed { record, .. } = old.history.commit_branch(&publish).unwrap()
+    else {
+        panic!("the candidate must advance the Branch");
+    };
+    drop(old);
+    let receipt = reopen(&path).compact(&request(54)).unwrap();
+    assert_eq!(receipt.path, CompactPath::Rebuild);
+    let fresh = reopen(&path);
+    let new = mount_intent(stack, branch, 55, [55; 32], "s", "m");
+    fresh.history.gc_register(&new).unwrap();
+    let found = fresh.history.commit_by_attempt(attempt).unwrap().unwrap();
+    assert_eq!(found.id, record.id);
+    let now = fresh.history.branch_snapshot(branch).unwrap().unwrap();
+    assert_eq!(now.branch.head_commit, Some(record.id));
+    assert_eq!(now.effective_root, candidate);
+    assert!(located(&fresh, candidate));
+    fresh.history.gc_release(&new.op_id).unwrap();
+    clean(&fresh);
+}
+
 fn arm_random_store_shapes() {
     // A seeded property arm over reachability shapes: every live object stays
     // readable and every wholly dead object is collected, for the retained
@@ -1126,7 +1184,7 @@ const MATRIX: [Row; 60] = [
         note: "Owner liveness and Unresolved settlement; machine_stopped and the other-home intent are partial." },
     Row { id: "AC-30", backend: Backend::Both, tier: "E2", status: Status::Partial,
         evidence: &["engine/crates/layerfs-persistence/tests/history/branch_removal.rs#a_live_holder_is_reported_for_branch_and_project_names",
-                    "api/crates/layerfs-api/tests/calls/gc.rs#wrong_kinds_and_unknown_options_are_refused_before_any_effect"],
+                    "api/crates/layerfs-api/tests/calls/table.rs#unknown_calls_and_arguments_are_refused_before_any_effect"],
         note: "Holder detail and refusal codes are named; the full exact-message matrix (AC-55) is partial." },
     Row { id: "AC-31", backend: Backend::Both, tier: "E2", status: Status::Covered,
         evidence: &["api/crates/layerfs-api/tests/calls/log_redaction.rs#path_arguments_are_byte_counts_in_the_call_log",

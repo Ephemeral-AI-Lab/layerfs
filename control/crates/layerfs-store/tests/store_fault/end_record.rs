@@ -154,7 +154,7 @@ fn phase_of(event: &SdkValue) -> Option<String> {
 /// B4: a dead upgrade that died at its commit point settles by the Store's
 /// format. A current Store is the upgraded one: its `op` ends as the run's
 /// success would, never `stopped`. One that died before the commit point,
-/// or at it on an outdated Store, still settles `stopped`.
+/// or at it on a Store still of an older format, still settles `stopped`.
 #[test]
 fn a_dead_upgrade_at_its_commit_point_settles_by_the_store_s_format() {
     let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -181,14 +181,13 @@ fn a_dead_upgrade_at_its_commit_point_settles_by_the_store_s_format() {
     assert_eq!(last.get_text("phase"), Some("convert"), "{last:?}");
     assert_eq!(last.get_text("outcome"), Some("stopped"), "{last:?}");
 
-    // at the commit point on a Store still outdated: stopped
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../fixtures/store-formats/sqlite/v2/store.sqlite");
-    if !fixture.exists() {
-        crate::not_run::not_run(&format!("outdated half: {} is missing", fixture.display()));
-        return;
-    }
-    std::fs::copy(&fixture, paths::store_file(home, "shop")).unwrap();
+    // at the commit point on a Store still of an older format, here by what
+    // its header says: stopped
+    let file = paths::store_file(home, "shop");
+    layerfs_store::admin::open::close::close(&file).unwrap();
+    let mut bytes = std::fs::read(&file).unwrap();
+    bytes[60..64].copy_from_slice(&82u32.to_be_bytes());
+    std::fs::write(&file, bytes).unwrap();
     dead_upgrade(home, "shop", "commit");
     settle_dead(home, "shop").unwrap();
     let last = last_op(home, "shop").expect("an uncommitted upgrade's last_op");
@@ -223,6 +222,7 @@ fn a_dead_worker_upgrade_at_its_commit_point_waits_for_a_write_call() {
                         SdkValue::Int(layerfs_persistence::upgrade::SQLITE_LATEST),
                     ),
                     ("status", t("current")),
+                    ("guarded", SdkValue::Bool(true)),
                     ("fix", SdkValue::Null),
                 ]);
                 value_frame(stream, section);
@@ -342,6 +342,59 @@ fn an_upgrade_refusal_whose_end_is_not_written_carries_detail_settle() {
     assert_eq!(settle.get_text("code"), Some("Unavailable"), "{refusal:?}");
 }
 
+/// Local dispatch may finish while a progress callback unwinds.
+#[test]
+fn local_upgrade_panic_after_dispatch_keeps_format_evidence() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(temp) = TempHome::new("local-progress-panic") else {
+        return;
+    };
+    let home = temp.path();
+    if !create_local_store(home, "shop") {
+        return;
+    }
+    let result = std::panic::catch_unwind(|| {
+        let mut sink = |event: SdkValue| {
+            if phase_of(&event).is_some() {
+                panic!("lost progress consumer");
+            }
+        };
+        upgrade(home, &mut Events::new(&mut sink), "shop")
+    });
+    assert!(result.is_err());
+    let op = StoreRecord::of(home, "shop").unwrap().op().unwrap();
+    assert!(op.uncertain());
+    assert_eq!(op.phase(), "commit");
+}
+
+/// A lost reply before the commit event still requires format evidence.
+#[test]
+fn a_lost_upgrade_reply_cannot_downgrade_the_recovery_point() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(temp) = TempHome::new("lost-progress") else {
+        return;
+    };
+    let home = temp.path();
+    if !create_local_store(home, "shop") {
+        return;
+    }
+    let _worker = FakeWorker::on(
+        home,
+        Some("shop"),
+        Box::new(|op: &str, stream: &mut TcpStream| {
+            if op == "store.upgrade" {
+                phase_frame(stream, "verify");
+            }
+        }),
+    );
+    let mut sink = |_| {};
+    let refusal = upgrade(home, &mut Events::new(&mut sink), "shop").unwrap_err();
+    assert_eq!(refusal.code, "Unknown");
+    let op = StoreRecord::of(home, "shop").unwrap().op().unwrap();
+    assert!(op.uncertain());
+    assert_eq!(op.phase(), "commit");
+}
+
 /// N11: an unknown outcome leaves the `op` at the phase the run reached,
 /// even when the record could not follow it there.
 #[test]
@@ -442,6 +495,66 @@ fn a_stop_is_not_held_up_by_a_phase_write_before_the_commit_point() {
     );
 }
 
+/// A stop past the last check preserves progress and the recovery point.
+#[test]
+fn upgrade_progress_does_not_rewrite_the_recovery_point() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(temp) = TempHome::new("b5") else {
+        return;
+    };
+    let home = temp.path();
+    if !create_local_store(home, "shop") {
+        return;
+    }
+    let _worker = FakeWorker::on(
+        home,
+        Some("shop"),
+        Box::new(|op: &str, stream: &mut TcpStream| {
+            if op == "store.upgrade" {
+                phase_frame(stream, "verify");
+                phase_frame(stream, "commit");
+                let answer = SdkValue::map([
+                    ("outcome", t("upgraded")),
+                    ("store", t("shop")),
+                    ("engine", t("sqlite")),
+                    ("format_before", SdkValue::Int(4)),
+                    ("format_after", SdkValue::Int(5)),
+                    ("steps", SdkValue::List(vec![t("4->5")])),
+                    ("warnings", SdkValue::List(Vec::new())),
+                ]);
+                value_frame(stream, answer);
+            }
+        }),
+    );
+    let flag = Arc::new(AtomicBool::new(false));
+    let recorded = || {
+        let record = StoreRecord::of(home, "shop").unwrap();
+        record.op().map(|op| op.phase().to_owned())
+    };
+    let mut seen = Vec::new();
+    let outcome = {
+        let mut sink = |event: SdkValue| {
+            if let Some(phase) = phase_of(&event) {
+                if phase == "verify" {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                seen.push((phase, recorded()));
+            }
+        };
+        let mut events = Events::with_stop(&mut sink, Stop::from_flag(flag.clone()));
+        upgrade(home, &mut events, "shop")
+    };
+    let at = |phase: &str| (phase.to_owned(), Some("commit".to_owned()));
+    assert!(
+        seen.ends_with(&[at("verify"), at("commit")]),
+        "the recovery point changed during progress: {seen:?}"
+    );
+    let answer = outcome.expect("a stop past the last check is not read");
+    assert_eq!(answer.get_text("outcome"), Some("upgraded"), "{answer:?}");
+    assert_eq!(recorded(), None, "the upgrade's op ended");
+    assert_eq!(last_op(home, "shop"), None, "it never reads stopped");
+}
+
 /// B6 for a compaction's marker: a refusal carries the end it could not
 /// write as `detail.settle`; a report, which has no place for it, leaves
 /// it in `sweep.jsonl`.
@@ -484,6 +597,9 @@ fn a_compaction_whose_marker_end_is_not_written_says_so() {
         let held: RefCell<Option<EntityLock>> = RefCell::new(None);
         let mut sink = |event: SdkValue| {
             if phase_of(&event).as_deref() == Some("build") {
+                let op = StoreRecord::of(home, "shop").unwrap().op().unwrap();
+                assert_eq!(op.phase(), "mark");
+                assert!(op.uncertain());
                 *held.borrow_mut() = Some(lock(home, "shop").unwrap());
             }
         };
@@ -840,7 +956,10 @@ fn a_dead_worker_upgrade_whose_format_status_is_unknown_keeps_its_op() {
         Some("shop"),
         Box::new(|op: &str, stream: &mut TcpStream| {
             if op == "store.format" {
-                value_frame(stream, SdkValue::map([("status", t("garbled"))]));
+                value_frame(
+                    stream,
+                    SdkValue::map([("status", t("garbled")), ("guarded", SdkValue::Bool(true))]),
+                );
             }
         }),
     );

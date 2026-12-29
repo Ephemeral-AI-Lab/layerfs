@@ -91,9 +91,7 @@ fn reclaim_unrecorded(env: &Sandbox, paths: &LocalPaths) -> Result<(), RuntimeEr
             }
             process.signal(signal)?;
             let deadline = Instant::now() + wait;
-            while process.alive() && Instant::now() < deadline {
-                std::thread::sleep(PAUSE);
-            }
+            layerfs_os::process::wait_while(deadline, PAUSE, || process.alive());
         }
         if process.alive() {
             return Err(RuntimeError::Protocol(
@@ -300,9 +298,8 @@ impl Daemon {
         })
     }
 
-    /// Its recorded endpoint. Whether it is gone is not judged here
-    /// (one-root §3.4a): one look at its endpoint decides
-    /// (`Dial::hello_once`).
+    /// Its recorded endpoint, used for operations only. Exact-process
+    /// evidence, never this address, decides whether it is gone.
     pub fn endpoint(&self) -> Result<SocketAddr, Box<WireFailure>> {
         if self.process.is_none() {
             return Err(self.invalid("running endpoint admission"));
@@ -331,9 +328,7 @@ impl Daemon {
                 }
                 process.signal(signal).map_err(|error| self.io(error))?;
                 let deadline = Instant::now() + wait;
-                while process.alive() && Instant::now() < deadline {
-                    std::thread::sleep(PAUSE);
-                }
+                layerfs_os::process::wait_while(deadline, PAUSE, || process.alive());
             }
             if process.alive() {
                 return Err(self.invalid("namespaces daemon still runs after KILL"));
@@ -408,10 +403,11 @@ impl Daemon {
 }
 
 impl Sandbox {
-    /// Lazily detaches, in this running Sandbox's mount namespace, the
-    /// Workspace mounts `points` (paths inside it) a dead daemon left: one
-    /// run of the helper's `clear` stage. A Sandbox whose inner stage is
-    /// gone took its mounts with it: nothing is run.
+    /// Forces off, in this running Sandbox's mount namespace, the Workspace
+    /// mounts `points` (paths inside it) a dead daemon left, which also
+    /// frees a killed one still waiting on them: one run of the helper's
+    /// `clear` stage. A Sandbox whose inner stage is gone took its mounts
+    /// with it: nothing is run.
     pub fn clear_mounts(&self, points: &[PathBuf]) -> Result<(), Box<WireFailure>> {
         let local = |cause| WireFailure::local(cause);
         let Some(inner) = self.inner().filter(|inner| inner.alive()) else {

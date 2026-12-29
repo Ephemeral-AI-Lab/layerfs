@@ -1,6 +1,6 @@
 //! Machines (host only): the kernels Sandboxes run on (H §7.1, §7.10.1). One
 //! adapter per kind makes and starts its kernel and runs setup steps 1 to 4
-//! (VM and data disk, bundle, worker, forward and readiness), returning the
+//! (VM and data disk, bundle, worker and readiness), returning the
 //! worker's endpoint; it knows nothing of the LayerFS home, so the caller
 //! passes every path and setting and writes every record.
 //!
@@ -22,15 +22,15 @@ pub(crate) mod error;
 pub(crate) mod host;
 pub(crate) mod lima;
 pub use super::setup::find_tool;
-pub use super::setup::probe::{native_missing, probe, Probe};
+pub use super::setup::probe::{native_missing, probe, Probe, ANSWER as PROBE_ANSWER};
 pub use super::setup::spec::{
-    parse_size, search_path, tool_fallbacks, Bundle, Endpoint, Forward, Lasting, NameLimit,
-    Running, Spec, Tools, Volume, BUNDLE, DATA, IMAGE, STATE, WORKER_LOG, WORKER_PORT,
+    parse_size, search_path, tool_fallbacks, Bundle, Endpoint, Lasting, NameLimit, Running, Spec,
+    Tools, Volume, BUNDLE, DATA, IMAGE, STATE, WORKER_LOG, WORKER_PORT,
 };
 pub use super::setup::{
-    cached_image, copy_in, copy_out, create, data_volume, forward, forward_close, load_image,
-    loopback_hint, name_limit, provider_state, provider_within, reach, remove, shares_loopback,
-    start, status, status_within, stop, stop_force, worker_port, State, Status,
+    cached_image, copy_in, copy_out, create, data_volume, load_image, loopback_hint, name_limit,
+    provider_state, provider_within, reach, remove, shares_loopback, start, status, status_within,
+    stop, stop_force, worker_port, State, Status,
 };
 pub use super::table::options::{OptKind, OptSpec};
 pub use super::table::profile::{ExecutorKind, HostOs, How, Platform, Profile, Route};
@@ -52,6 +52,5 @@ pub use layerfs_protocol::StoreKind;
 // The VM kinds (the port of `api/runtime/src/platform/vm/`): one VM
 // per machine, named `<prefix><machine>`, with one data disk at
 // `/layerfs/data` holding many Stores and one worker. No guest mounts the
-// host home. `crate::setup::vm` holds what the adapters share;
-// `crate::setup::forward` is the detached `ssh -L` that `lima` uses.
-// `host` and `docker` are the built-in kinds.
+// host home. `crate::setup::vm` holds what the adapters share. `host` and
+// `docker` are the built-in kinds.

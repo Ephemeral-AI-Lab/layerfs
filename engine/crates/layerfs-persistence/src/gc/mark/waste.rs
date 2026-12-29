@@ -249,14 +249,12 @@ pub(super) fn waste(
     // projection can render `{value, cap}`. One more than the cap is read so
     // the cut is known.
     let mut ranks = Vec::new();
-    for (from, to) in table.byte_order() {
-        marks.each(from, to, |rank, kinds| {
-            if kinds == records::BASE {
-                ranks.push(rank);
-            }
-            Ok(ranks.len() <= MAX_KEPT_WASTE_REFERENCES)
-        })?;
-    }
+    marks.each(0, table.count(), |rank, kinds| {
+        if kinds == records::BASE {
+            ranks.push(rank);
+        }
+        Ok(ranks.len() <= MAX_KEPT_WASTE_REFERENCES)
+    })?;
     let mut delta_base_references = Vec::new();
     for rank in ranks.into_iter().take(MAX_KEPT_WASTE_REFERENCES + 1) {
         delta_base_references.push(table.at(source.mechanics, rank)?.object_id);

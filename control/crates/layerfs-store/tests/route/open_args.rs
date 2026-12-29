@@ -5,6 +5,41 @@ use layerfs_store::admin::open::args::ROUTING;
 use layerfs_store::admin::route::call::CallFrame;
 
 #[test]
+fn owned_frame_moves_the_first_payload_and_keeps_refusal_order() {
+    let bytes = vec![7; 1024];
+    let original = bytes.as_ptr();
+    let args = SdkValue::map([
+        ("store", SdkValue::text("first")),
+        ("bytes", SdkValue::Bytes(bytes)),
+    ]);
+    let method = String::from("file.write");
+    let original_method = method.as_ptr();
+    let frame = SdkValue::map([
+        ("args", args),
+        ("args", SdkValue::Null),
+        ("op", SdkValue::Text(method)),
+        ("op", SdkValue::Null),
+    ]);
+    let call = CallFrame::decode_owned(frame).unwrap();
+    assert_eq!(call.method, "file.write");
+    assert_eq!(call.method.as_ptr(), original_method);
+    assert_eq!(call.store, "first");
+    let Some(SdkValue::Bytes(moved)) = call.fields.get("bytes") else {
+        panic!("missing payload")
+    };
+    assert_eq!(moved.as_ptr(), original);
+    for frame in [
+        SdkValue::Null,
+        SdkValue::map([("op", SdkValue::text("file.write"))]),
+    ] {
+        let expected = CallFrame::decode(&frame).err().unwrap();
+        let actual = CallFrame::decode_owned(frame).err().unwrap();
+        assert_eq!(actual.code, expected.code);
+        assert_eq!(actual.message, expected.message);
+    }
+}
+
+#[test]
 fn reads_the_routing_fields_and_refuses_a_missing_store_path() {
     let args = SdkValue::map([
         ("home", SdkValue::text("/h")),

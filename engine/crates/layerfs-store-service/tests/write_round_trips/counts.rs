@@ -72,9 +72,9 @@
 //!   nothing and keeps the full-stat walk: every SQLite pin is unchanged
 //!   (SPEC §3 guardrail; a kind-only walk there cost `write.overwrite` and
 //!   `cp.file` cold 2 statements each).
-//! - W4: the SDK's PostgreSQL Store open prepares the create statements in
-//!   one flight (`OpenedStore::prepare_sdk_writes`; the harness's open does
-//!   too), and the serial reservation is one message. Every `.cold` writer
+//! - W4: the SDK's first file-changing call prepares the create statements in
+//!   one flight (`OpenedStore::prepare_sdk_writes`; the harness does at its
+//!   open), and the serial reservation is one message. Every `.cold` writer
 //!   pays fewer prepares: -16 trips for a create that reserves serials
 //!   (`write.new_file`, `mkdir`, `cp.file`, `apply.10_*`; +2 statements,
 //!   the message's simple texts), -11 for `mv.file`, -10 for `rm.*`, -1
@@ -96,6 +96,28 @@
 //!   and 1 of each less on PostgreSQL `cp.file.warm`, `rm.file.warm`,
 //!   `rm.dir_100_recursive.warm` and `apply.10_dirs.warm`. Writer and control
 //!   pins are unchanged.
+//! - layerfs PR #1298 (148ffdd93, layerfs-project#389), not lane W: a
+//!   publication takes no lane row. Every PostgreSQL writer pin of a call
+//!   that publishes before its Commit is 1 trip and 1 statement lower; the
+//!   fused `write.overwrite` and `edit` are unchanged.
+//! - layerfs #1409: a Commit's logical count and merge read the inode pages
+//!   its Save read or wrote from memory. Every writer pin is lower, none
+//!   higher: 1 to 11 statements on SQLite, 1 to 5 trips on PostgreSQL.
+//! - layerfs #1433 (layerfs-project#394), not lane W: a Store reader kept
+//!   across private binds serves its `KeptReads` instead of reopening its
+//!   caches per call. Its PR moved the SQLite `.warm` pins; PostgreSQL's
+//!   `.warm` workspace reader moves one round trip and statement lower in
+//!   five cases: `write.new_file` [0, 5, 5, 0] -> [0, 4, 4, 0], `cp.file`
+//!   [0, 2, 2, 0] -> [0, 1, 1, 0], `apply.10_writes` [0, 2, 2, 0] ->
+//!   [0, 1, 1, 0], `rm.dir_100_recursive` [0, 9, 9, 0] -> [0, 8, 8, 0] and
+//!   `apply.10_dirs` [0, 7, 7, 0] -> [0, 6, 6, 0]. Cold cases, the other
+//!   `.warm` cases and the writer and control roles are unchanged.
+//! - layerfs-project#433, not lane W: a Save reads a page of its bases' groups
+//!   with the text its other group reads use (`read_groups_classified`), no
+//!   longer with that of `read_groups` too. The writer of `overwrite.cold` and
+//!   `edit.2000_lines.cold` read groups with both, and now prepares one text
+//!   less: one `Parse`, one round trip (35 to 34, 32 to 31). The statements
+//!   stay 35: the same four group reads are sent, none is left out.
 use crate::rt;
 
 use layerfs_protocol::sdk::SdkValue;
@@ -103,190 +125,224 @@ use rt::{branch_arg as branch, path_arg as path, t, Backend, Counts, Measured, P
 
 /// SQLite: `[0, 0, statements, transactions]` per role. Baseline,
 /// 3a904ac225 (production source identical to 056e920166), then lane W's
-/// items (module comment).
+/// items (module comment). #394: `.warm` pool-reader statements drop where
+/// a pooled reader kept across private binds serves its `KeptReads` instead
+/// of reopening its caches per call (cold and writer/control unchanged).
+/// - #412: a Save finds the packs and groups that the last one read:
+///   statements `apply.10_writes.warm` 53 → 41, `apply.10_dirs.warm` 66 → 52,
+///   `write.overwrite.warm` 36 → 29, `mv.file.warm` 50 → 41,
+///   `edit.2000_lines.warm` 35 → 29, `cp.file.warm` 46 → 39 and 7 cases more.
+/// - #469 Step 5: directory stat no longer derives `subdirs` by scanning child
+///   inodes, so cold workspace readers drop `write.new_file.cold` 63 -> 61,
+///   `apply.10_writes.cold` 76 -> 71, `rm.dir_100_recursive.cold` 69 -> 64 and
+///   `apply.10_dirs.cold` 112 -> 92, while single-path `write.overwrite.cold`
+///   (72 -> 74) and `cp.file.cold` (85 -> 87) no longer inherit warmed child
+///   inodes from the parent's `subdirs` scan (the same +2 noted under W6).
 const SQLITE: &[Pin] = &[
     // probe write.new_file: 77 statements
     pin(
         "write.new_file.cold",
-        [0, 0, 72, 12],
+        [0, 0, 67, 12],
         [0, 0, 0, 0],
-        [0, 0, 63, 4],
+        [0, 0, 61, 4],
     ),
     pin(
         "write.new_file.warm",
-        [0, 0, 42, 7],
+        [0, 0, 32, 7],
         [0, 0, 0, 0],
-        [0, 0, 14, 2],
+        [0, 0, 10, 2],
     ),
     // probe write.overwrite: 54
     pin(
         "write.overwrite.cold",
-        [0, 0, 59, 7],
+        [0, 0, 52, 7],
         [0, 0, 0, 0],
-        [0, 0, 72, 4],
+        [0, 0, 74, 4],
     ),
     pin(
         "write.overwrite.warm",
-        [0, 0, 35, 3],
+        [0, 0, 21, 3],
         [0, 0, 0, 0],
         [0, 0, 8, 2],
     ),
     // probe edit.2000_lines: 52
     pin(
         "edit.2000_lines.cold",
-        [0, 0, 65, 6],
+        [0, 0, 56, 6],
         [0, 0, 0, 0],
         [0, 0, 69, 4],
     ),
     pin(
         "edit.2000_lines.warm",
-        [0, 0, 32, 3],
+        [0, 0, 21, 3],
         [0, 0, 0, 0],
-        [0, 0, 9, 2],
+        [0, 0, 8, 2],
     ),
     // probe mkdir: 69
-    pin("mkdir.cold", [0, 0, 77, 11], [0, 0, 0, 0], [0, 0, 64, 4]),
-    pin("mkdir.warm", [0, 0, 46, 7], [0, 0, 0, 0], [0, 0, 17, 2]),
+    pin("mkdir.cold", [0, 0, 70, 11], [0, 0, 0, 0], [0, 0, 64, 4]),
+    pin("mkdir.warm", [0, 0, 32, 7], [0, 0, 0, 0], [0, 0, 10, 2]),
     // probe cp.file: 64
-    pin("cp.file.cold", [0, 0, 73, 11], [0, 0, 0, 0], [0, 0, 85, 4]),
-    pin("cp.file.warm", [0, 0, 45, 7], [0, 0, 0, 0], [0, 0, 9, 2]),
+    pin("cp.file.cold", [0, 0, 66, 11], [0, 0, 0, 0], [0, 0, 87, 4]),
+    pin("cp.file.warm", [0, 0, 31, 7], [0, 0, 0, 0], [0, 0, 8, 2]),
     // probe mv.file: 60
-    pin("mv.file.cold", [0, 0, 77, 10], [0, 0, 0, 0], [0, 0, 80, 4]),
-    pin("mv.file.warm", [0, 0, 49, 7], [0, 0, 0, 0], [0, 0, 17, 2]),
+    pin("mv.file.cold", [0, 0, 68, 10], [0, 0, 0, 0], [0, 0, 80, 4]),
+    pin("mv.file.warm", [0, 0, 31, 7], [0, 0, 0, 0], [0, 0, 10, 2]),
     // probe rm.file: 58
-    pin("rm.file.cold", [0, 0, 83, 9], [0, 0, 0, 0], [0, 0, 86, 4]),
-    pin("rm.file.warm", [0, 0, 33, 6], [0, 0, 0, 0], [0, 0, 8, 2]),
+    pin("rm.file.cold", [0, 0, 72, 9], [0, 0, 0, 0], [0, 0, 86, 4]),
+    pin("rm.file.warm", [0, 0, 30, 6], [0, 0, 0, 0], [0, 0, 8, 2]),
     // probe apply.10_writes: 74
     pin(
         "apply.10_writes.cold",
-        [0, 0, 91, 12],
+        [0, 0, 80, 12],
         [0, 0, 0, 0],
-        [0, 0, 76, 4],
+        [0, 0, 71, 4],
     ),
     pin(
         "apply.10_writes.warm",
-        [0, 0, 56, 7],
+        [0, 0, 34, 7],
         [0, 0, 0, 0],
-        [0, 0, 9, 2],
+        [0, 0, 7, 2],
     ),
     // probe rm.dir_100_recursive: 179
     pin(
         "rm.dir_100_recursive.cold",
-        [0, 0, 66, 9],
+        [0, 0, 61, 9],
         [0, 0, 0, 0],
-        [0, 0, 69, 4],
+        [0, 0, 64, 4],
     ),
     pin(
         "rm.dir_100_recursive.warm",
-        [0, 0, 42, 6],
+        [0, 0, 32, 6],
         [0, 0, 0, 0],
-        [0, 0, 17, 2],
+        [0, 0, 14, 2],
     ),
     pin(
         "apply.10_dirs.cold",
-        [0, 0, 86, 12],
+        [0, 0, 77, 12],
         [0, 0, 0, 0],
-        [0, 0, 112, 4],
+        [0, 0, 92, 4],
     ),
     pin(
         "apply.10_dirs.warm",
-        [0, 0, 51, 7],
+        [0, 0, 33, 7],
         [0, 0, 0, 0],
-        [0, 0, 27, 2],
+        [0, 0, 19, 2],
     ),
 ];
 
 /// PostgreSQL: `[connects, round_trips, statements, transactions]` per
 /// role. Baseline, 3a904ac225, then lane W's items (module comment).
+/// - #412: a Commit's row goes in one message with the read of its parents'
+///   lineage: round trips `rm.file.warm` 26 → 25, `cp.file.warm` 27 → 26,
+///   `apply.10_writes.warm` 28 → 27, `write.new_file.warm` 30 → 29,
+///   `mkdir.warm` 30 → 29, `mv.file.warm` 30 → 29 and 10 cases more.
+/// - #412: a Save finds the packs and groups that the last one read: round
+///   trips `edit.2000_lines.warm` 10 → 8, `apply.10_dirs.warm` 34 → 29,
+///   `rm.file.warm` 25 → 22, `write.overwrite.warm` 9 → 8,
+///   `apply.10_writes.warm` 27 → 24, `cp.file.warm` 26 → 24 and 7 cases more.
+/// - #412: a new session prepares what its call sends with its check: round
+///   trips `edit.2000_lines.cold` 47 → 34, `write.overwrite.cold` 55 → 42,
+///   `rm.file.cold` 70 → 67, `rm.dir_100_recursive.cold` 76 → 73,
+///   `apply.10_dirs.cold` 92 → 89, `mv.file.cold` 72 → 70 and 4 cases more.
+/// - #412: a Save's small transactions take one message each: round trips
+///   `write.overwrite.cold` 42 → 37, `write.new_file.cold` 73 → 68,
+///   `apply.10_writes.cold` 82 → 77, `edit.2000_lines.cold` 34 → 32,
+///   `apply.10_dirs.cold` 89 → 84, `rm.file.cold` 67 → 65 and 4 cases more.
+/// - layerfs-project#469: a stat of a directory no longer reads the kinds of
+///   its children, as on SQLite above. Workspace reader, trips and statements:
+///   `write.new_file.cold` 17 → 15, `apply.10_writes.cold` 22 → 17,
+///   `rm.dir_100_recursive.cold` 20 → 17, `apply.10_dirs.cold` 30 → 25;
+///   `write.overwrite.cold` 18 → 20 and `cp.file.cold` 25 → 27, where the page
+///   of the neighbours whose lengths are asked for was one of those read.
 const POSTGRESQL: &[Pin] = &[
     // probe write.new_file: 66 trips (its process's first create)
     pin(
         "write.new_file.cold",
-        [2, 61, 46, 10],
+        [2, 51, 46, 8],
         [0, 0, 0, 0],
-        [1, 19, 17, 1],
+        [1, 15, 15, 1],
     ),
     pin(
         "write.new_file.warm",
-        [0, 28, 26, 5],
+        [0, 23, 22, 5],
         [0, 0, 0, 0],
-        [0, 5, 5, 0],
+        [0, 4, 4, 0],
     ),
     // probe write.overwrite: 24
     pin(
         "write.overwrite.cold",
-        [1, 37, 37, 7],
+        [1, 19, 38, 5],
         [0, 0, 0, 0],
-        [1, 20, 18, 1],
+        [1, 20, 20, 1],
     ),
     pin(
         "write.overwrite.warm",
-        [0, 9, 25, 3],
+        [0, 6, 22, 3],
         [0, 0, 0, 0],
         [0, 2, 2, 0],
     ),
     // probe edit.2000_lines: 23
     pin(
         "edit.2000_lines.cold",
-        [1, 34, 37, 6],
+        [1, 19, 38, 5],
         [0, 0, 0, 0],
-        [1, 15, 13, 1],
+        [1, 13, 13, 1],
     ),
     pin(
         "edit.2000_lines.warm",
-        [0, 11, 27, 3],
+        [0, 6, 22, 3],
         [0, 0, 0, 0],
         [0, 2, 2, 0],
     ),
     // probe mkdir: 45
-    pin("mkdir.cold", [2, 63, 51, 9], [0, 0, 0, 0], [1, 18, 16, 1]),
-    pin("mkdir.warm", [0, 31, 29, 5], [0, 0, 0, 0], [0, 4, 4, 0]),
+    pin("mkdir.cold", [2, 55, 50, 8], [0, 0, 0, 0], [1, 16, 16, 1]),
+    pin("mkdir.warm", [0, 23, 22, 5], [0, 0, 0, 0], [0, 4, 4, 0]),
     // probe cp.file: 44
-    pin("cp.file.cold", [2, 60, 48, 9], [0, 0, 0, 0], [1, 27, 25, 1]),
-    pin("cp.file.warm", [0, 30, 28, 5], [0, 0, 0, 0], [0, 2, 2, 0]),
+    pin("cp.file.cold", [2, 52, 47, 8], [0, 0, 0, 0], [1, 27, 27, 1]),
+    pin("cp.file.warm", [0, 23, 22, 5], [0, 0, 0, 0], [0, 1, 1, 0]),
     // probe mv.file: 40
-    pin("mv.file.cold", [2, 59, 44, 8], [0, 0, 0, 0], [1, 19, 17, 1]),
-    pin("mv.file.warm", [0, 30, 28, 5], [0, 0, 0, 0], [0, 4, 4, 0]),
+    pin("mv.file.cold", [2, 51, 43, 7], [0, 0, 0, 0], [1, 17, 17, 1]),
+    pin("mv.file.warm", [0, 23, 22, 5], [0, 0, 0, 0], [0, 4, 4, 0]),
     // probe rm.file: 37
-    pin("rm.file.cold", [2, 57, 44, 7], [0, 0, 0, 0], [1, 19, 17, 1]),
-    pin("rm.file.warm", [0, 26, 26, 4], [0, 0, 0, 0], [0, 1, 1, 0]),
+    pin("rm.file.cold", [2, 48, 43, 6], [0, 0, 0, 0], [1, 17, 17, 1]),
+    pin("rm.file.warm", [0, 21, 22, 4], [0, 0, 0, 0], [0, 1, 1, 0]),
     // probe apply.10_writes: 46
     pin(
         "apply.10_writes.cold",
-        [2, 66, 51, 10],
+        [2, 55, 50, 8],
         [0, 0, 0, 0],
-        [1, 24, 22, 1],
+        [1, 17, 17, 1],
     ),
     pin(
         "apply.10_writes.warm",
-        [0, 31, 29, 5],
+        [0, 23, 22, 5],
         [0, 0, 0, 0],
-        [0, 2, 2, 0],
+        [0, 1, 1, 0],
     ),
     // probe rm.dir_100_recursive: 151
     pin(
         "rm.dir_100_recursive.cold",
-        [2, 59, 45, 7],
+        [2, 51, 45, 6],
         [0, 0, 0, 0],
-        [1, 22, 20, 1],
+        [1, 17, 17, 1],
     ),
     pin(
         "rm.dir_100_recursive.warm",
-        [0, 28, 28, 4],
+        [0, 23, 24, 4],
         [0, 0, 0, 0],
-        [0, 9, 9, 0],
+        [0, 8, 8, 0],
     ),
     pin(
         "apply.10_dirs.cold",
-        [2, 65, 49, 10],
+        [2, 54, 48, 8],
         [0, 0, 0, 0],
-        [1, 32, 30, 1],
+        [1, 25, 25, 1],
     ),
     pin(
         "apply.10_dirs.warm",
-        [0, 32, 30, 5],
+        [0, 23, 22, 5],
         [0, 0, 0, 0],
-        [0, 7, 7, 0],
+        [0, 6, 6, 0],
     ),
 ];
 

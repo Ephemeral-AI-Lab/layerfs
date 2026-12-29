@@ -42,26 +42,26 @@ pub(super) fn errno(fenced: bool, stale: bool) -> Errno {
         Errno::EIO
     }
 }
-pub(super) async fn read(fence: &Fence, failure: ReadFailure) -> RequestDisposition {
+pub(super) fn read(fence: &Fence, failure: ReadFailure) -> RequestDisposition {
     if failure.fenced() {
         fence.replied();
     } else if failure.base_demand().is_none() && !failure.stale() {
         return RequestDisposition::Retained(Box::new(failure));
     }
-    match failure.relinquish().await {
+    match failure.relinquish() {
         Ok(()) => RequestDisposition::Complete,
         Err(failure) => RequestDisposition::Retained(Box::new(failure)),
     }
 }
 /// Neither kind of failure follows a publication; a mutation that holds a
 /// ticket is retained by its relinquisher.
-pub(super) async fn mutation(fence: &Fence, failure: MutationFailure) -> RequestDisposition {
+pub(super) fn mutation(fence: &Fence, failure: MutationFailure) -> RequestDisposition {
     if failure.fenced() {
         fence.replied();
     } else if failure.base_demand().is_none() {
         return coherence::retained(failure);
     }
-    match failure.relinquish().await {
+    match failure.relinquish() {
         Ok(()) => RequestDisposition::Complete,
         Err(failure) => coherence::retained(failure),
     }

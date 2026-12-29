@@ -60,8 +60,9 @@ impl Service {
                         Some((
                             value.workspace.clone(),
                             value.snapshot.clone(),
-                            value.activity,
+                            value.activity(),
                             value.kernel.block(),
+                            value.broken(),
                         ))
                     }
                     _ => None,
@@ -71,7 +72,7 @@ impl Service {
         };
         let views = copies
             .into_iter()
-            .map(|(workspace, binding, state, kernel)| {
+            .map(|(workspace, binding, state, kernel, broken)| {
                 let route = workspace.route();
                 // An observation: it leaves queued maintenance queued (#679).
                 let observed = self
@@ -83,6 +84,7 @@ impl Service {
                     namespace: route.namespace(),
                     activity: activity(state),
                     mounted: kernel.phase == MountPhase::Ready,
+                    broken,
                     directory: kernel.ready.map(|ready| ready.directory),
                     revision: observed.map(|s| s.revision),
                     dirty: observed.map(|s| (s.dirty_inodes, s.dirty_directory_entries)),

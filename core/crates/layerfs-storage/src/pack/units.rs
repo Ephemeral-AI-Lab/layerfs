@@ -5,6 +5,7 @@ use crate::{
     pack::layout::{self, GroupView, PackHeader},
     port::{AcquiredPackUnits, PackRangeBodies, PersistedPackRanges},
 };
+use std::sync::Arc;
 
 /// One immutable complete encoded group; construction validates the full directory
 /// and exact selected extent. Canonical consumers authenticate requested records;
@@ -111,8 +112,9 @@ pub enum PackAcquisition {
     Whole {
         /// Real persisted descriptor, when this is acknowledged input.
         info: Option<PackInfo>,
-        /// Complete real bytes.
-        body: Vec<u8>,
+        /// Complete real bytes, as the body the source answered: one a Save
+        /// of the handle published is shared with its own records (#393).
+        body: Arc<Vec<u8>>,
     },
     /// Complete structurally checked groups; consumers authenticate used records.
     Units(Vec<PackUnit>),

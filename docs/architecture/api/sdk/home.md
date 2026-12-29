@@ -102,7 +102,7 @@ with the fix `mv <home> <home>.old && layerfs home init`, writing nothing;
 `Unsupported` for a home whose data is there but whose marker is missing
 without `--adopt`, with the fix `layerfs home init --adopt`; `Unsupported`
 for a machine's worker root this process does not serve, with the fix
-`unset LAYERFS_HOME` and never `mv` or `home init`, writing nothing; and as
+`unset LAYERFS_ROOT` and never `mv` or `home init`, writing nothing; and as
 opening a home is refused otherwise (an unreadable `layerfs.json` is
 `Failed`) ([opening a home](../../control/home/README.md#opening-a-home)).
 
@@ -137,7 +137,7 @@ and it answers for a home that does not exist yet, creating nothing.
 | Field | Meaning |
 | --- | --- |
 | `home` | the home's path |
-| `state`, `reason`, `fix` | `ready`, or `broken` with why and the one shell line that fixes it ([`state.rs`](../../../../control/crates/layerfs-home/src/reply/state.rs)): `missing` (no folder, or one holding only `layerfs.lock`, the integration folders `runtime/`, `job/`, `stat/`, `preset/` and `.DS_Store`; `layerfs home init`; or a home whose data is there but whose `layerfs.json` is missing, `layerfs home init --adopt`), `outdated` (a folder that is not a LayerFS 2.0 home: a `layerfs.json` of another layout, or other files and no `layerfs.json`; `mv <home> <home>.old && layerfs home init`), `unsupported` (a machine's worker root, its data disk's content; `unset LAYERFS_HOME`, never `mv` or `home init`), `failed` (a `layerfs.json` this build cannot read; `message` says why; no fix line) |
+| `state`, `reason`, `fix` | `ready`, or `broken` with why and the one shell line that fixes it ([`state.rs`](../../../../control/crates/layerfs-home/src/reply/state.rs)): `missing` (no folder, or one holding only `layerfs.lock`, the integration folders `runtime/`, `job/`, `stat/`, `preset/` and `.DS_Store`; `layerfs home init`; or a home whose data is there but whose `layerfs.json` is missing, `layerfs home init --adopt`), `outdated` (a folder that is not a LayerFS 2.0 home: a `layerfs.json` of another layout, or other files and no `layerfs.json`; `mv <home> <home>.old && layerfs home init`), `unsupported` (a machine's worker root, its data disk's content; `unset LAYERFS_ROOT`, never `mv` or `home init`), `failed` (a `layerfs.json` this build cannot read; `message` says why; no fix line) |
 | `version` | this build's version |
 | `generation` | the home's [generation](../../control/home/README.md#the-generation-counter): a number that moves when a record is written or removed and never for a read. Null unless the home is ready |
 | `message` | a sentence saying what is wrong, null when ready |
@@ -186,8 +186,7 @@ cannot be read or names none; the key's secret is never answered.
 A sqlite Store is under its machine; a PostgreSQL Store lives on no machine
 and is in the top-level `stores`, with `machines` naming the machines
 attached to it (`store attach`); `store get` answers each one's reach. A Sandbox's `workspaces` are listed
-only where the home keeps their records (on the host machine, or a Sandbox reached
-directly); otherwise `workspaces_not_listed` is true, and for a blocked
+only where the home keeps their records (on the Sandbox's own machine); otherwise `workspaces_not_listed` is true, and for a blocked
 Sandbox `workspaces` is null. States come from the records: a recorded
 operation whose process lives is `busy` with `op { name, phase, started_at }`,
 one whose process is gone with its outcome unknown is `broken` `unresolved`;
@@ -384,7 +383,7 @@ entries that records hold (`rewritten`, paths relative to the new home): a
 machine record's `daemon` and `image_archive`, every text in a Sandbox
 record's `daemon` (layout 3) and `environment`, the `directory`, `inner`
 and `labels` of each of its Store daemons' records
-(`sandbox/<n>/daemon/<store>/record.json`, records layout 4), each run
+(`sandbox/<n>/daemon/<store>/record.json`, records layout 5), each run
 folder's `owner` marker. A path into a folder
 that stayed is left as it is. It never copies: a copy would keep the id and
 drive the same machines.

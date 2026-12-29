@@ -35,6 +35,7 @@ request carries what its operation needs. Which calls take a worker is the
             LAYERFS_WORKER_LISTEN=<bind>:7070
             LAYERFS_WORKER_SECRET=/layerfs/state/secret
             LAYERFS_WORKER_INCARNATION=<the start's ordered token>
+            GLIBC_TUNABLES=<the heap's limits, see below>
             >> /layerfs/data/log/worker.log   (rotated first, see below)
  4 ready    guest /proc/net/tcp listens on the port AND host 127.0.0.1:<port>
             accepts; every 200 ms, at most 60 s
@@ -51,7 +52,7 @@ The `docker` machine does steps 2 and 3 in its own container start (bundle
 mounted read-only, entry script makes the folders and the log and writes
 `/layerfs/state/worker.pid`; its one sysctl write is `ip_forward` on Docker
 Desktop, never on a Linux Engine, whose namespace is the host's);
-step 4 is shared ([Platforms](platforms.md#docker-platformsdocker)).
+step 4 is shared ([Platforms](platforms.md#docker-platformdocker)).
 
 ### Where the bundle and the host daemon come from
 
@@ -61,6 +62,11 @@ and `bundle/linux-<arch>/` (the sealed Linux bundle: `layerfs`,
 `bundle.json`). LayerFS reads both from beside the program it runs as, and
 from nowhere else: no cache folder, no record and no call chooses them
 ([`setup/bundle.rs`](../../../../control/crates/layerfs-machine/src/setup/bundle.rs)).
+
+The [release workflow](../../../../.github/workflows/nightly.yml) builds host and
+bundle archives at one commit. [`install.sh`](../../../../install.sh) assembles
+them under one release and links `~/.local/bin/layerfs` through `current` to
+its `bin/layerfs`. Both lookups resolve the links before choosing the folder.
 
 | What | Where | When it is not there |
 | --- | --- | --- |
@@ -127,7 +133,7 @@ output to `/layerfs/data/log/worker.log` (`$LAYERFS_WORKER_LOG`; folder
 | Rule | Detail |
 | --- | --- |
 | Rotation | only by a launcher, only at a start, only when the log is past 16 MiB. A smaller log is appended to, so a failed start or a restart loop keeps the lines of the run before, and a reader's position in the log holds across restarts |
-| While the worker runs | never rotated: a rename would not move the worker's descriptor. The log grows until the next start (start-only is the rule for 2.0). `forward.log`, which a machine's forwards share, is the one log copied and emptied in place, when a forward starts |
+| While the worker runs | never rotated: a rename would not move the worker's descriptor. The log grows until the next start (start-only is the rule for 2.0) |
 | Content | the worker's own lines (`layerfs worker: …`) and a panic's message. Never a request's arguments, the secret, or a PostgreSQL URL |
 | `docker` | the container's own output (what the entry says before it becomes the worker) is bounded too: `--log-driver local --log-opt max-size=16m --log-opt max-file=2`, always the three together, since `--log-opt max-size` alone fails `docker run` where the Engine's default driver is journald |
 
@@ -146,6 +152,22 @@ output to `/layerfs/data/log/worker.log` (`$LAYERFS_WORKER_LOG`; folder
 | `tool::detach`: a helper reparented to init, stderr to a log, pid returned | 10 s to start | same |
 | `vm::call`, `checked`: one provider CLI call | 30 s; 120 s create; 300 s boot | [`setup/vm.rs`](../../../../control/crates/layerfs-machine/src/setup/vm.rs) |
 | `vm::recorded_port`, `new_port`: the worker's host port | — | same |
+
+### Giving memory back
+
+A worker has no idle stop, so what glibc keeps of its calls' freed memory
+stays for as long as it runs (1.7 GB after 2,000 small writes from 64
+callers, about 60 MB of it in use). It is kept as small as a daemon's, in the
+same two ways:
+
+| Part | Detail | Source |
+| --- | --- | --- |
+| Limits | the launcher's shell exports the daemon's [allocator limits](../sandboxes/backends.md) right before it starts the worker: one arena per processor of the machine (`nproc`), at least 8, a fixed 8 MiB `mmap` threshold, a 512 KiB trim threshold and 16 freed blocks of one size kept by a thread | [`setup/worker.rs`](../../../../control/crates/layerfs-machine/src/setup/worker.rs) `heap_limits` |
+| Trim | each operation is noted once it ended, also when it panicked or its answer could not be written. The worker's `layerfs-trim` thread gives the free pages back when none came for 2 s, or 10 s after a burst began ([Daemon: giving memory back](../../engine/daemon/README.md#giving-memory-back)) | [`worker.rs`](../../../../api/crates/layerfs-cli/src/worker.rs), [`process/heap.rs`](../../../../engine/crates/layerfs-os/src/process/heap.rs) |
+
+Where the kernel's transparent huge pages are `always`, `khugepaged` can fill
+the given-back gaps of an idle worker again (78 to 208 MiB in 4 minutes); the
+next trim gives them back.
 
 ### Where the worker listens
 
@@ -205,8 +227,10 @@ It serves until `machine.stop`: it never stops by itself
 | Build check | same protocol and same bundle hash as the bundle this build deploys; a worker outside a sealed bundle is checked by protocol alone | same, `Hello::expected` |
 | Byte values | travel raw in attached frames, never base64; a plain frame's `{"base64": ..}` still reads as bytes | [`guest/frame.rs`](../../../../control/crates/layerfs-machine/src/route/guest/frame.rs) |
 | Oversize frame | `TooLarge` from its length, before its body is read; a malformed attached frame `Failed` | same |
+| Reply ownership | The normal and diagnostic clients move events and results out of the received frame. The normal client reads trace steps before taking the result. SQLite moves pass a read chunk on to the write step without cloning the payload. | [`guest/client.rs`](../../../../control/crates/layerfs-machine/src/route/guest/client.rs), [`guest/diagnostic.rs`](../../../../control/crates/layerfs-machine/src/route/guest/diagnostic.rs) |
+| File input | The dispatcher lends its arguments. The file writer moves the one owned text or byte copy into the Store request. | [`file/write.rs`](../../../../control/crates/layerfs-store/src/data/file/write.rs) |
 | Concurrency | one thread per connection; one request per connection; no cap on connections ([below](#one-connection-never-stops-the-worker)) | [`serve.rs`](../../../../api/crates/layerfs-api/src/worker/serve.rs) |
-| Diagnostic connection | an allowlisted hello and ping (`doctor.sandbox`, `store.diagnose`) under one absolute deadline; never starts a worker. The cancel watcher of a cut `store.diagnose` audit starts before its request goes out: a thread the OS refuses is `Unavailable`, nothing sent | [`guest/diagnostic.rs`](../../../../control/crates/layerfs-machine/src/route/guest/diagnostic.rs) |
+| Diagnostic connection | an allowlisted hello and ping (`doctor.sandbox`, `store.diagnose`) under one absolute deadline; never starts a worker. The cancel watcher of a cut `store.diagnose` audit starts before its request goes out: a thread the OS refuses is `Unavailable`, nothing sent. One channel signals that the full frame was sent. Closing it ends the watcher on return, failed send or unwind. A cancelled call still allows 900 ms for a partial reply | [`guest/diagnostic.rs`](../../../../control/crates/layerfs-machine/src/route/guest/diagnostic.rs) |
 
 | Outcome | Error | Request sent? |
 | --- | --- | --- |
@@ -253,7 +277,7 @@ waits at most 10 s; other operations wait as long as they run
 | `store.call` | one Store method on `store/<name>/store.sqlite` under the root, holding the Store's lease there |
 | `store.compact` | one sqlite Store's compaction on `store/<name>/store.sqlite` under the root, holding the Store's lease there; `{ store, store_record, op }`, each phase sent as a `progress` event; an event that cannot be written does not end the run (spec S6, #42 D5). Its cancel flag is registered under `op` until the run ends |
 | `store.upgrade` | one sqlite Store's format upgrade in place on `store/<name>/store.sqlite` under the root (#804): `{ store, store_record, op }`; it closes the worker's own open copy, is refused `InUse` while another process holds the Store's lease under the root and `Busy` while a compaction runs there, then holds the lease for the run; each phase (`check`, `convert`, `verify`, `commit`) is sent as a `progress` event as it starts, and an event that cannot be written does not end the run. Its cancel flag is registered under `op` until the run ends |
-| `store.cancel` | sets the cancel flag of the running `store.upgrade` or `store.compact` named `{ op }` and answers `{}`; `NotFound` when none of that id runs there. The host sends it once on a second connection, after the run's first phase came back, from a thread nobody joins, bounded by `executor::READ`, while the first connection keeps reading the answer, which decides the outcome (no reliance on half-close through a port forwarder; a cancel never answered holds nothing of the call, stopfix C1); a cancel at or after `commit` (upgrade) or `install` (compaction) changes nothing |
+| `store.cancel` | sets the cancel flag of the running `store.upgrade` or `store.compact` named `{ op }` and answers `{}`; `NotFound` when none of that id runs there. The host admits one detached sender before dispatch. The first real phase arms it to watch the call flag every 25 ms. Return or unwind closes the channel after forwarding a final stop if requested. The sender checks for closure after sampling the flag so a later stop cannot cancel a finished call. It sends at most once on a second connection, bounded by `executor::READ`, while the first connection keeps reading the answer, which decides the outcome (no reliance on half-close through a port forwarder; a cancel never answered holds nothing of the call, stopfix C1); a cancel at or after `commit` (upgrade) or `install` (compaction) changes nothing |
 | `store.format` | read-only: `{ store }` → the `format` section (`version`, `latest`, `status`, `fix`) of the file under the root from its header on a raw read-only connection, `status: unknown` when it has no such file; for `store get/list --with format` |
 | `store.file` | one step of a `store.move` (either direction), `store.remove`, stat or backup, with `progress` events for hashing steps; `Create`, `Snapshot`, `Stage`, `Unstage`, `Write`, `Verify`, `Install`, `Retire` and `Remove` serialize per Store on `store/.<s>.steps.lock` (120 s wait, `Unavailable`; removed by `Remove` and `store.remove`), while `Stat`, `Heads`, `CompactOp` and `Read` run unlocked |
 | `store.reach` | the check of this machine's connection to a PostgreSQL Store with the address and login the host saved (or a new one `store.connect` checks before saving it), for `store.attach`, `store.connect` and `store.doctor`; a refusal names its connection `step` |
@@ -396,45 +420,18 @@ part of the URL but a loopback host. Each adapter declares its `Loopback`.
 | Loopback | `localhost` (any case, with or without its final dot); every address of 127.0.0.0/8 and the unspecified `0.0.0.0`, in every form the machine's `getaddrinfo` reads through `inet_aton` (`127.1`, `2130706433`, `127.000.000.001`, `0x7f.1`, `017700000001`); `::1` and `::` in any spelling, with or without brackets or a zone id (`::1%lo`), and their IPv4-mapped forms; in any host the URL names | same, `loopback`, `ip` |
 | Host parameters | `host=` and `hostaddr=` are checked like the URL's hosts, then dialled as given | same, `url_hosts` |
 | TLS | No host is rewritten, so a certificate's name still matches. The client reads `sslmode` `disable`, `prefer` or `require` only, and `require` verifies the server's certificate chain and host name (the engine's `native-tls` connector, with its defaults); `verify-full`, `verify-ca`, `sslrootcert`, `sslcert` and `sslkey` are refused at `store connect` (`refuse_login`, naming the one met) and never dialled | `reach.rs`; [`address.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/address.rs) `refuse_login` |
-| A name resolving to loopback | Not resolved to be refused: a hosts entry that maps a name to 127.0.0.1 on the machine fails at its one dial (the create's reach check, `store.reach`, the create's daemon), and that failure carries the refusal's advice (`loopback_hint`, sent to the worker as `reach_hint`). The hint is added only on an `Apart` machine, only when the URL names at least one host by name and gives no `hostaddr` (an address is read, never resolved, every loopback one was refused, and with a `hostaddr` the client dials that address alone, `url_hostaddr`), and only when no connection was made (`not_connected`: the client's `error connecting to server` or `timeout waiting for server`, a silent dial, the session's `no connection to the server was made`; for a create's daemon, its last line saying `cannot reach PostgreSQL Store`, read by `launch/local.rs` `unreached`), never when the server answered (a refused login, a missing database, any error it sent). One attempt: nothing redials | [`platform/dispatch.rs`](../../../../control/crates/layerfs-machine/src/platform/dispatch.rs) `loopback_hint`, [`open.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/open.rs) `not_connected`, [`send.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/send.rs) `reach_check`, [`src/admin/with_users.rs`](../../../../control/crates/layerfs-store/src/admin/with_users.rs) `from_machine`, [`lifecycle/boot.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/boot.rs) `unreached` |
+| A name resolving to loopback | Not resolved to be refused: a hosts entry that maps a name to 127.0.0.1 on the machine fails at its one dial (a mount's daemon, `store.reach`, a reach check), and that failure carries the refusal's advice (`loopback_hint`, sent to the worker as `reach_hint`). The hint is added only on an `Apart` machine, only when the URL names at least one host by name and gives no `hostaddr` (an address is read, never resolved, every loopback one was refused, and with a `hostaddr` the client dials that address alone, `url_hostaddr`), and only when no connection was made (`not_connected`: the client's `error connecting to server` or `timeout waiting for server`, a silent dial, the session's `no connection to the server was made`; for a mount's daemon, its last line saying `cannot reach PostgreSQL Store`, read by `launch/local.rs` `unreached`), never when the server answered (a refused login, a missing database, any error it sent). One attempt: nothing redials | [`platform/dispatch.rs`](../../../../control/crates/layerfs-machine/src/platform/dispatch.rs) `loopback_hint`, [`open.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/open.rs) `not_connected`, [`send.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/send.rs) `reaches`, [`src/admin/with_users.rs`](../../../../control/crates/layerfs-store/src/admin/with_users.rs) `from_machine`, [`lifecycle/boot.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/boot.rs) `unreached` |
 | Names in the Sandbox | A `namespaces` Sandbox resolves names with its machine's resolver files, bound into its root at start ([Backends](../sandboxes/backends.md)); a remote host is reached through the machine's own NAT and DNS | [`helper root.rs`](../../../../control/crates/layerfs-sandbox/src/bin/layerfs-sandbox-helper/root.rs) `resolver` |
-| Per call | Only the operations that dial the Store's URL on their side build it in the caller (`Op::store_url`): `sandbox.create` (its daemon and reach check), Commit (its Branch's head and `expected`) and a Workspace status (its head). The worker process reads the Store per call, and the password travels only in that one request; building it is a record read and this check, no provider command. A close resolves it only to end the mount intents a forced unmount left. It runs without it only when the machine cannot dial it (`platform::reach` refuses it): its side then hands the intents bound by id back in `ending`, and the caller, where PostgreSQL Store calls run, ends each once with the Store's own URL (`mount_intents::end_handed`); one not ended is a `left` sentence. Any other failure to build it (a password this home does not hold, a record naming no user, an unreadable machine record) refuses the close with its own message and fix, forced or not. The handed intents live only in the close's answer: a lost answer (`Unknown`), a failed removal of the Sandbox's folder after stop and delete (`Failed`) or a caller that ends before `end_handed` leaves them, and a retried remove answers `AlreadyGone` with an empty `left` (S1 of the 3cf2cfc246 review; no record holds them). Every other operation (`sandbox.get`'s reads, mount, exec, cancel, unmount) asks only the Sandbox's daemon, which dials the URL its create gave it, and never reads the URL: a Sandbox whose URL its machine cannot dial can always be read and removed, while a password this home does not hold refuses its close | [`send.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/send.rs) `host_op`, `in_worker`; [`machine/call.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/call.rs) `store_url`; [`serve.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/serve.rs) `close`; [`mount_intents.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/mount_intents.rs) `end_handed` |
+| Per call | Only the operations that dial the Store's URL on their side build it in the caller (`Op::store_url`): `workspace.mount` (its daemon), Commit (its Branch's head and `expected`) and a Workspace status (its head). The worker process reads the Store per call, and the password travels only in that one request; building it is a record read and this check, no provider command. A close resolves it only to end the mount intents a forced unmount left (`StoreUrl::Cleanup`). It runs without it only when the machine cannot dial it (`platform::reach` refuses it): its side then hands the intents bound by id back in `ending`, and the caller, where PostgreSQL Store calls run, ends each once with the Store's own URL (`mount_intents::end_handed`); one not ended is a `left` sentence. Any other failure to build it (a password this home does not hold, a record naming no user, an unreadable machine record) refuses the close with its own message and fix, forced or not. The handed intents live only in the close's answer: a lost answer (`Unknown`), a failed removal of the Sandbox's folder after stop and delete (`Failed`) or a caller that ends before `end_handed` leaves them, and a retried remove answers `AlreadyGone` with an empty `left` (S1 of the 3cf2cfc246 review; no record holds them). Every other operation (`sandbox.create`, `sandbox.get`'s reads, exec, cancel, unmount) asks only the Sandbox's daemon or environment and never resolves or sends a PostgreSQL Store's login-bearing URL (`StoreUrl::Unused`): an unmount that reclaims a gone PostgreSQL daemon hands its reclaimed intents back in `ending` and the caller strips that field and ends each once for Stores belonging to that Sandbox with its own Store record when available (`mount_intents::end_reclaimed_handed`), never refusing the unmount when none can be built. A Sandbox whose URL its machine cannot dial can always be read and removed, while a password this home does not hold refuses its close | [`send.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/send.rs) `host_op`, `in_worker`; [`machine/call.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/call.rs) `store_url`; [`serve.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/serve.rs) `close`; [`mount_intents.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/mount_intents.rs) `end_handed`, `end_reclaimed`, `end_reclaimed_handed` |
 
 `url_hosts` keeps no userinfo and nothing here puts any part of the URL in a
 message but a host
 ([`table/postgresql_url.rs`](../../../../control/crates/layerfs-machine/src/table/postgresql_url.rs)).
 
-## Forwards
-
-A Sandbox daemon listens on `127.0.0.1:<guest_port>` in its machine.
-`forward(spec, guest_port)` answers the host loopback address at which this
-process reaches it, so Workspace calls skip the worker
-([`setup/forward.rs`](../../../../control/crates/layerfs-machine/src/setup/forward.rs)).
-
-```text
- host                                       machine guest
- Workspace call -> 127.0.0.1:<free>         Sandbox daemon 127.0.0.1:<gp>
-                     | ssh -N (detached, pid kept)          ^
-                     +======================================+
- ssh -N -o ExitOnForwardFailure=yes <opts> -L 127.0.0.1:<free>:127.0.0.1:<gp>
-```
-
-| Platform | Answer |
-| --- | --- |
-| `host` | `127.0.0.1:<guest_port>`, no pid |
-| `lima` | a free host port through Lima's `ssh.config` with `ControlMaster=no`; the `ssh` pid |
-| `docker`, `apple-container` | `Unsupported`: "the <platform> machine <name> forwards no Sandbox daemon port: …"; Workspace calls stay on the worker |
-
-| Step | Bound |
-| --- | --- |
-| port 0 refused `InvalidInput`; pick a free host port; `tool::detach` the `ssh`, stderr appended to `<work_dir>/forward.log`, which the machine's forwards share. A log past 16 MiB is first copied to `forward.1.log` and emptied in place: it is never renamed, since the other forwards hold it open and would go on writing into the renamed file (a line one of them writes between the copy and the emptying is lost) | 10 s to start |
-| wait, then check the pid runs with `127.0.0.1:<port>:` on its command line; dead is `Failed` with the log's last 3 lines, not retried | 600 ms |
-| `forward_close`: only if the marker is still on the pid's command line; SIGTERM, then SIGKILL | 3 s |
-
 ## Related
 
 - [Machines](README.md): the adapter that runs step 1.
-- [Sandboxes: daemon channel and exec](../sandboxes/daemon-channel-and-exec.md): who dials a forwarded daemon.
+- [Sandboxes: daemon channel and exec](../sandboxes/daemon-channel-and-exec.md): the Sandbox control channel.
 - [Stores and projects](../stores-and-projects/README.md): `store.call`, `store.file` and `project.*` routes.
 - [Stores and projects: SQLite and PostgreSQL](../stores-and-projects/sqlite-and-postgresql.md): the password inside the URL.
 - [Bridge](../../engine/bridge/README.md): the daemon wire contract.
@@ -508,6 +505,12 @@ is; a streamed one comes in on the write socket. Each runs on a held write
 session, at most 2 write slots per Store and 4 per process, so writes never
 take the session slots or lane threads reads keep
 ([held write sessions](../stores-and-projects/sqlite-and-postgresql.md#held-write-sessions-819-p-b-writes)).
+
+Before choosing a route, the client counts the JSON bytes and decoded cost
+of the envelope with borrowed arguments. Before dialing it checks the actual
+request with a fixed-width generation placeholder. A rejected request uses
+the encoder to preserve the original error ordering. A valid request is
+encoded once, after the authenticated generation replaces the placeholder.
 
 The v1 host request and answer bodies are plain JSON with byte ceilings of
 64 KiB and 1 MiB respectively. Hello and management requests are limited to
@@ -621,7 +624,9 @@ frame the worker decodes, `{"change": …}` included (one more level and
 it, fits too). A change larger than a 64
 KiB frame is sent spilled; the worker builds it from its data frames under
 that budget, holding one frame and the value, and refuses one past it
-`InvalidInput` before any effect. The caller checks before sending
+`InvalidInput` before any effect. The Store call of an apply on PostgreSQL
+takes changes ahead, up to 512 KiB of them and the last one whole
+([file changes](../../engine/store-calls/README.md#file-changes)). The caller checks before sending
 anything: it reads the list once (from its regular file or its spool),
 holding one element at a time and measuring it without printing it, and,
 if any change is past the budget, routes the whole call direct (a route,
@@ -782,12 +787,9 @@ the call starts the worker in the background unless one is starting:
 | both locks free | direct; this caller starts the worker | `worker started` |
 | the start failed | direct; the failure is recorded | `worker start failed: <message>` |
 
-The host-worker planner counts pre-send direct fallbacks in
-`host_worker::read::route_counts()` and records the reason in `LAYERFS_TRACE`
-(`worker.route`, layerfs-project#290 R1). The `worker` counter counts
-successful host-worker replies. Failures during the handshake or request
-do not increment it. SQLite Stores on another machine follow that machine's
-worker route outside the host counters.
+The host-worker planner records the reason of each pre-send direct fallback
+in `LAYERFS_TRACE` (`worker.route`, layerfs-project#290 R1). SQLite Stores on
+another machine follow that machine's worker route.
 
 The call takes the startup lock without waiting, re-probes (a start that
 finished meanwhile is used), checks that `worker.lock` is free and the host

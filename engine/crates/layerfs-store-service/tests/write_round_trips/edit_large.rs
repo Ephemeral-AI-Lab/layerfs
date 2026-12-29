@@ -37,6 +37,16 @@
 //! window. A batched pass over the committed content (one mapping walk,
 //! about 1 MiB object calls by byte budget) was measured at 73–83 for
 //! 16 MiB with the SDK's cache, above these pins, and was not kept.
+//!
+//! #1492 (layerfs-project#413, #451) gives a whole-file stream of a file of
+//! at most 64 MiB a three-quarter window (6 MiB) instead of the 8 MiB
+//! window, so a 16 MiB edit's sequential read makes more Store demands.
+//! The five 16 MiB cases move: the Workspace reader's statements on SQLite
+//! 82/88/96/101/99 -> 92/99/107/112/110, and on PostgreSQL the Workspace
+//! reader [1, 28, 26, 1]/[1, 32, 30, 1]/[1, 33, 31, 1]/[1, 33, 31, 1]/
+//! [1, 35, 33, 1] -> [1, 38, 36, 1]/[1, 43, 41, 1]/[1, 44, 42, 1]/
+//! [1, 44, 42, 1]/[1, 46, 44, 1]. The 1 MiB and 4 MiB cases and the control
+//! reader are unchanged; the writer stays within the SPREAD.
 use crate::rt;
 
 use layerfs_protocol::sdk::SdkValue;
@@ -44,192 +54,201 @@ use layerfs_store_service::SDK_CACHE_BYTES;
 use rt::{branch_arg as branch, path_arg as path, t, Backend, Counts, Measured, Pin, Store};
 
 /// SQLite: `[0, 0, statements, transactions]` per role, measured on main's
-/// `edit.rs` with layerfs#1007's 128 KiB windows.
+/// `edit.rs` with layerfs#1007's 128 KiB windows. #1409 (pages carried
+/// through a Commit) took 1 to 9 of the writer's statements off each.
 const SQLITE: &[Pin] = &[
     pin(
         "edit.01mib.start.same",
-        [0, 0, 52, 6],
+        [0, 0, 49, 6],
         [0, 0, 0, 0],
         [0, 0, 66, 4],
     ),
     pin(
         "edit.01mib.start.longer",
-        [0, 0, 57, 6],
+        [0, 0, 53, 6],
         [0, 0, 0, 0],
         [0, 0, 71, 4],
     ),
     pin(
         "edit.01mib.start.shorter",
-        [0, 0, 63, 6],
+        [0, 0, 58, 6],
         [0, 0, 0, 0],
         [0, 0, 77, 4],
     ),
     pin(
         "edit.01mib.end.same",
-        [0, 0, 67, 6],
+        [0, 0, 61, 6],
         [0, 0, 0, 0],
         [0, 0, 81, 4],
     ),
     pin(
         "edit.01mib.end.longer",
-        [0, 0, 74, 6],
+        [0, 0, 67, 6],
         [0, 0, 0, 0],
         [0, 0, 86, 4],
     ),
     pin(
         "edit.04mib.start.same",
-        [0, 0, 72, 6],
+        [0, 0, 64, 6],
         [0, 0, 0, 0],
         [0, 0, 84, 4],
     ),
     pin(
         "edit.04mib.start.longer",
-        [0, 0, 46, 6],
+        [0, 0, 45, 6],
         [0, 0, 0, 0],
         [0, 0, 67, 4],
     ),
     pin(
         "edit.04mib.start.shorter",
-        [0, 0, 50, 6],
+        [0, 0, 48, 6],
         [0, 0, 0, 0],
         [0, 0, 75, 4],
     ),
     pin(
         "edit.04mib.end.same",
-        [0, 0, 54, 6],
+        [0, 0, 51, 6],
         [0, 0, 0, 0],
         [0, 0, 79, 4],
     ),
     pin(
         "edit.04mib.end.longer",
-        [0, 0, 60, 6],
+        [0, 0, 56, 6],
         [0, 0, 0, 0],
         [0, 0, 85, 4],
     ),
     pin(
         "edit.16mib.start.same",
-        [0, 0, 62, 6],
+        [0, 0, 56, 6],
         [0, 0, 0, 0],
-        [0, 0, 82, 4],
+        [0, 0, 92, 4],
     ),
     pin(
         "edit.16mib.start.longer",
-        [0, 0, 70, 6],
+        [0, 0, 64, 6],
         [0, 0, 0, 0],
-        [0, 0, 88, 4],
+        [0, 0, 99, 4],
     ),
     pin(
         "edit.16mib.start.shorter",
-        [0, 0, 74, 6],
+        [0, 0, 67, 6],
         [0, 0, 0, 0],
-        [0, 0, 96, 4],
+        [0, 0, 107, 4],
     ),
     pin(
         "edit.16mib.end.same",
-        [0, 0, 75, 6],
+        [0, 0, 67, 6],
         [0, 0, 0, 0],
-        [0, 0, 101, 4],
+        [0, 0, 112, 4],
     ),
     pin(
         "edit.16mib.end.longer",
-        [0, 0, 73, 6],
+        [0, 0, 64, 6],
         [0, 0, 0, 0],
-        [0, 0, 99, 4],
+        [0, 0, 110, 4],
     ),
 ];
 
 /// PostgreSQL: `[connects, round_trips, statements, transactions]` per role,
 /// measured on the same code.
+/// #412: a new session prepares what its call sends with its check:
+/// `edit.01mib.start.same` 57 to 42, `edit.01mib.start.longer` 58 to 44,
+/// `edit.01mib.start.shorter` 58 to 44, `edit.01mib.end.same` 58 to 44,
+/// `edit.01mib.end.longer` 58 to 44 and 10 cases more.
+/// #412: a Save's small transactions take one message each:
+/// `edit.01mib.start.same` 42 to 40, `edit.01mib.start.longer` 44 to 42,
+/// `edit.01mib.start.shorter` 44 to 42, `edit.01mib.end.same` 44 to 42,
+/// `edit.01mib.end.longer` 44 to 42 and 10 cases more.
 const POSTGRESQL: &[Pin] = &[
     pin(
         "edit.01mib.start.same",
-        [1, 35, 38, 6],
+        [1, 20, 39, 5],
         [0, 0, 0, 0],
-        [1, 22, 20, 1],
+        [1, 20, 20, 1],
     ),
     pin(
         "edit.01mib.start.longer",
-        [1, 35, 38, 6],
+        [1, 21, 40, 5],
         [0, 0, 0, 0],
-        [1, 23, 21, 1],
+        [1, 21, 21, 1],
     ),
     pin(
         "edit.01mib.start.shorter",
-        [1, 35, 38, 6],
+        [1, 21, 40, 5],
         [0, 0, 0, 0],
-        [1, 23, 21, 1],
+        [1, 21, 21, 1],
     ),
     pin(
         "edit.01mib.end.same",
-        [1, 35, 38, 6],
+        [1, 21, 40, 5],
         [0, 0, 0, 0],
-        [1, 23, 21, 1],
+        [1, 21, 21, 1],
     ),
     pin(
         "edit.01mib.end.longer",
-        [1, 35, 38, 6],
+        [1, 21, 40, 5],
         [0, 0, 0, 0],
-        [1, 23, 21, 1],
+        [1, 21, 21, 1],
     ),
     pin(
         "edit.04mib.start.same",
-        [1, 34, 37, 6],
+        [1, 19, 38, 5],
         [0, 0, 0, 0],
-        [1, 24, 22, 1],
+        [1, 23, 23, 1],
     ),
     pin(
         "edit.04mib.start.longer",
-        [1, 33, 37, 6],
+        [1, 20, 39, 5],
         [0, 0, 0, 0],
-        [1, 27, 25, 1],
+        [1, 27, 27, 1],
     ),
     pin(
         "edit.04mib.start.shorter",
-        [1, 36, 39, 6],
+        [1, 22, 41, 5],
         [0, 0, 0, 0],
-        [1, 29, 27, 1],
+        [1, 29, 29, 1],
     ),
     pin(
         "edit.04mib.end.same",
-        [1, 36, 39, 6],
+        [1, 22, 41, 5],
         [0, 0, 0, 0],
-        [1, 29, 27, 1],
+        [1, 29, 29, 1],
     ),
     pin(
         "edit.04mib.end.longer",
-        [1, 36, 39, 6],
+        [1, 22, 41, 5],
         [0, 0, 0, 0],
-        [1, 30, 28, 1],
+        [1, 30, 30, 1],
     ),
     pin(
         "edit.16mib.start.same",
-        [1, 36, 39, 6],
+        [1, 20, 39, 5],
         [0, 0, 0, 0],
-        [1, 28, 26, 1],
+        [1, 36, 36, 1],
     ),
     pin(
         "edit.16mib.start.longer",
-        [1, 37, 40, 6],
+        [1, 23, 42, 5],
         [0, 0, 0, 0],
-        [1, 32, 30, 1],
+        [1, 41, 41, 1],
     ),
     pin(
         "edit.16mib.start.shorter",
-        [1, 37, 40, 6],
+        [1, 23, 42, 5],
         [0, 0, 0, 0],
-        [1, 33, 31, 1],
+        [1, 42, 42, 1],
     ),
     pin(
         "edit.16mib.end.same",
-        [1, 36, 39, 6],
+        [1, 22, 41, 5],
         [0, 0, 0, 0],
-        [1, 33, 31, 1],
+        [1, 42, 42, 1],
     ),
     pin(
         "edit.16mib.end.longer",
-        [1, 39, 42, 6],
+        [1, 24, 43, 5],
         [0, 0, 0, 0],
-        [1, 35, 33, 1],
+        [1, 44, 44, 1],
     ),
 ];
 

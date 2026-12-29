@@ -142,7 +142,7 @@ fn a_sandbox_running_its_daemon_refuses_in_use() {
     let before = file_state(&home);
     let sandbox = SdkValue::map([
         ("v", SdkValue::Int(1)),
-        ("layout", SdkValue::Int(4)),
+        ("layout", SdkValue::Int(5)),
         ("name", t("s1")),
         ("machine", t(layerfs_home::names::HOST_MACHINE)),
         (
@@ -203,7 +203,7 @@ fn another_call_s_dead_operation_settles_to_last_op_without_refusal() {
 
 /// A dead uncertain upgrade reads `ready` (never `broken` `unresolved`),
 /// does not block leases or other calls, and settles to `last_op` on the next
-/// call taking the Store's record.
+/// explicit recovery call.
 #[test]
 fn a_dead_upgrade_reads_ready_and_settles_to_last_op() {
     let Some(home) = home_with_shop("settle-upgrade") else {
@@ -214,9 +214,11 @@ fn a_dead_upgrade_reads_ready_and_settles_to_last_op() {
     let record = StoreRecord::of(&home, "shop").unwrap();
     assert_eq!(record.op().unwrap().standing(), Standing::Unresolved);
     assert!(layerfs_store::admin::status::state::held(&record).is_none());
-    // Taking a lease is not refused; it settles the dead op into `last_op`.
     let held = layerfs_store::admin::open::lease::hold(&home, "shop").unwrap();
     drop(held);
+    let after = StoreRecord::of(&home, "shop").unwrap();
+    assert_eq!(after.to_record(), record.to_record());
+    layerfs_store::admin::record::settle::settle_dead(&home, "shop").unwrap();
     let settled = StoreRecord::of(&home, "shop").unwrap();
     assert!(settled.op().is_none());
     let last = settled
@@ -233,6 +235,61 @@ fn a_dead_upgrade_reads_ready_and_settles_to_last_op() {
     let answer = outcome.unwrap_or_else(|refusal| panic!("{refusal:?}"));
     assert_eq!(answer.get_text("outcome"), Some("current"), "{answer:?}");
     assert!(op_of(&home).is_none(), "settled op stays cleared");
+}
+
+/// A dead upgrade at its commit point may have committed, so the Store's
+/// format decides (B4). A current Store is the upgraded one: its `op` ends
+/// with no `last_op`, and a retry answers `current`. An old one never got its
+/// COMMIT: `last_op` says `stopped` in `commit`, and a retry runs again, here
+/// refused, as this release has no step for it. Neither changes the file.
+#[test]
+fn a_dead_upgrade_at_commit_settles_by_the_store_s_format_and_a_retry_runs() {
+    for (user_version, committed) in [(None, true), (Some(82u32), false)] {
+        let Some(home) = home_with_shop(&format!("settle-commit-{committed}")) else {
+            return;
+        };
+        let file = paths::store_file(&home, "shop");
+        layerfs_store::admin::open::close::close(&file).unwrap();
+        if let Some(version) = user_version {
+            let mut bytes = std::fs::read(&file).unwrap();
+            bytes[60..64].copy_from_slice(&version.to_be_bytes());
+            std::fs::write(&file, bytes).unwrap();
+        }
+        let before = file_state(&home);
+        let dead = || {
+            let op = intent::begin(&home, "shop", intent::UPGRADE, "commit", SdkValue::Null);
+            intent::leave(&home, "shop", &op.unwrap(), "killed at the COMMIT").unwrap();
+        };
+        let last = || {
+            let record = StoreRecord::of(&home, "shop").unwrap();
+            assert!(record.op().is_none(), "{committed}: {:?}", record.op());
+            let last = record.field(layerfs_store::admin::record::store::LAST_OP);
+            last.map(|last| {
+                let word = |key| last.get_text(key).unwrap_or_default().to_owned();
+                [word("name"), word("phase"), word("outcome")]
+            })
+        };
+        let stopped = ["store.upgrade", "commit", "stopped"].map(str::to_owned);
+        // any call that takes the Store's record settles it
+        dead();
+        layerfs_store::admin::record::settle::settle_dead(&home, "shop").unwrap();
+        assert_eq!(last(), (!committed).then(|| stopped.clone()));
+        // so does the retry, which then does its own work
+        dead();
+        match upgrade(&home).0 {
+            Ok(answer) => {
+                assert!(committed, "{answer:?}");
+                assert_eq!(answer.get_text("outcome"), Some("current"), "{answer:?}");
+                assert_eq!(last(), None);
+            }
+            Err(refusal) => {
+                assert!(!committed, "{refusal:?}");
+                assert_eq!(refusal.code, "Unsupported", "{refusal:?}");
+                assert!(op_of(&home).is_none());
+            }
+        }
+        assert_eq!(file_state(&home), before, "{committed}: the file changed");
+    }
 }
 
 /// H: the worker's `store.cancel` sets the flag of the upgrade of that id
@@ -278,6 +335,10 @@ fn the_worker_refuses_an_upgrade_of_a_store_another_process_holds() {
     disk::private_dir(&paths::lease_dir(&fixture.root, "shop")).unwrap();
     let lease = paths::lease_dir(&fixture.root, "shop").join(holder.id().to_string());
     std::fs::write(&lease, "1\n").unwrap();
+    use layerfs_store::backend::sqlite::step_request::{StepFrame, StoreStep};
+    let frame = StepFrame::on("shop", StoreStep::Remove);
+    let result = layerfs_store::backend::sqlite::step_run::run(&fixture.root, &frame);
+    assert_eq!(result.unwrap_err().code, "InUse");
     // the worker op alone
     let args = SdkValue::map([
         ("store", t("shop")),
@@ -295,6 +356,151 @@ fn the_worker_refuses_an_upgrade_of_a_store_another_process_holds() {
     assert!(events.is_empty(), "{events:?}");
     assert!(op_of(&fixture.home).is_none());
     assert_eq!(file_state(&fixture.root), before);
+    fixture.remove();
+}
+
+/// A worker may outlive its caller. Keep the shared guard in the child,
+/// then kill it without unwinding or deleting its PID file.
+#[test]
+fn killed_worker_releases_file_protection_without_lease_cleanup() {
+    use layerfs_store::admin::open::lease::hold_worker;
+    use layerfs_store::backend::sqlite::step_request::{StepFrame, StoreStep};
+    use layerfs_store::backend::sqlite::step_run;
+    use std::io::{BufRead, BufReader, Read};
+    use std::process::{Command, Stdio};
+
+    const ROOT: &str = "LAYERFS_TEST_GUARD_ROOT";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let _held = hold_worker(Path::new(&root), "shop").unwrap();
+        println!("GUARD_READY");
+        let _ = std::io::stdin().read(&mut [0]);
+        return;
+    }
+
+    let fixture = placed("kill-worker-guard", |_, _| {});
+    let root = &fixture.root;
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "killed_worker_releases_file_protection_without_lease_cleanup",
+            "--nocapture",
+        ])
+        .env(ROOT, root)
+        .stdout(Stdio::piped())
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ready = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .any(|line| line.unwrap().contains("GUARD_READY"));
+    assert!(ready);
+    let lease = paths::lease_dir(root, "shop").join(child.id().to_string());
+    let snapshot = StepFrame {
+        store: "shop".to_owned(),
+        store_record: Some(store_record(&fixture.home)),
+        step: StoreStep::Snapshot,
+    }
+    .placement("snapshot");
+    let second = hold_worker(root, "shop").unwrap();
+    drop(second);
+    assert_eq!(step_run::run(root, &snapshot).unwrap_err().code, "InUse");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(lease.is_file());
+    step_run::run(root, &snapshot).unwrap();
+    assert!(lease.is_file());
+    fixture.remove();
+}
+
+#[test]
+fn guest_upgrade_and_live_file_steps_exclude_each_other_even_if_progress_is_lost() {
+    use layerfs_home::lock::entity;
+    use layerfs_store::backend::sqlite::step_request::{StepFrame, StoreStep};
+    use layerfs_store::backend::sqlite::step_run;
+    use std::time::Duration;
+
+    let fixture = placed("upgrade-step", |listener, root| {
+        std::thread::spawn(move || {
+            layerfs_api::worker::serve::serve(listener, worker_store::SECRET.into(), root)
+        });
+    });
+    let args = SdkValue::map([
+        ("store", t("shop")),
+        ("store_record", store_record(&fixture.home)),
+        ("op", t("op-step")),
+    ]);
+    let root = &fixture.root;
+    let path = paths::store_steps_lock(root, "shop");
+    let before = file_state(root);
+    let held = entity::take_current(&path, Duration::ZERO, "existing step").unwrap();
+    let blocked = layerfs_store::upgrade::in_worker(root, &args, &mut |_| unreachable!());
+    assert_eq!(blocked.unwrap_err().code, "Busy");
+    let recover = SdkValue::map([("store", t("shop")), ("recover_upgrade", t("op-step"))]);
+    let probe = || route::call(&fixture.endpoint, FORMAT_OP, recover.clone(), &mut |_| {});
+    assert_eq!(probe().unwrap_err().code, "Busy");
+    assert_eq!(file_state(root), before);
+    drop(held);
+    assert!(probe().unwrap().get_bool("guarded"));
+
+    let read = StepFrame::on(
+        "shop",
+        StoreStep::Read {
+            offset: 0,
+            len: 16,
+            staged: false,
+        },
+    );
+    use layerfs_store::admin::open::lease::hold_worker;
+    let first = hold_worker(root, "shop").unwrap();
+    let last = first.share();
+    drop(first);
+    assert_eq!(step_run::run(root, &read).unwrap_err().code, "InUse");
+    drop(last);
+    let mut observed = false;
+    let answer = layerfs_store::upgrade::in_worker(root, &args, &mut |_| {
+        if !observed {
+            let reconcile = SdkValue::map([
+                ("store", t("shop")),
+                ("machine", t("box")),
+                ("incarnation", t("1")),
+                ("store_record", store_record(&fixture.home)),
+            ]);
+            let result = route::call(&fixture.endpoint, "store.reconcile", reconcile, &mut |_| {});
+            assert_eq!(result.unwrap_err().code, "InUse");
+        }
+        observed = true;
+        assert_eq!(hold_worker(root, "shop").err().unwrap().code, "InUse");
+        let _other = hold_worker(root, "other").unwrap();
+        let heads = StepFrame::on("shop", StoreStep::Heads);
+        assert_eq!(step_run::run(root, &heads).unwrap_err().code, "InUse");
+        let probe = route::call(&fixture.endpoint, FORMAT_OP, args.clone(), &mut |_| {});
+        assert_eq!(probe.unwrap_err().code, "InUse");
+        assert_eq!(step_run::run(root, &read).unwrap_err().code, "Busy");
+        for step in [StoreStep::Install, StoreStep::Retire, StoreStep::Remove] {
+            let frame = StepFrame::on("shop", step);
+            assert_eq!(step_run::run(root, &frame).unwrap_err().code, "InUse");
+        }
+        for step in [StoreStep::Snapshot, StoreStep::Create] {
+            let frame = StepFrame::on("shop", step);
+            assert_eq!(step_run::run(root, &frame).unwrap_err().code, "Busy");
+        }
+        Err(layerfs_home::reply::outcome::refused(
+            "Unknown",
+            "caller gone",
+        ))
+    })
+    .unwrap();
+    assert!(observed);
+    assert_eq!(answer.get_text("outcome"), Some("current"));
+    let snapshot = StepFrame {
+        store: "shop".to_owned(),
+        store_record: Some(store_record(&fixture.home)),
+        step: StoreStep::Snapshot,
+    }
+    .placement("op-read");
+    step_run::run(root, &snapshot).unwrap();
+    step_run::run(root, &read.placement("op-read")).unwrap();
+    assert_eq!(file_state(root), before);
     fixture.remove();
 }
 
@@ -426,10 +632,8 @@ fn the_format_section_names_each_status_and_its_fix() {
         Some("layerfs store upgrade 'my shop'")
     );
     let unsupported = section(&format(Some(1), FormatStatus::Unsupported), "shop", false);
-    assert_eq!(
-        unsupported.get_text("fix"),
-        Some("layerfs store remove shop")
-    );
+    // no fix: `store remove` would delete a file another version reads (#1706)
+    assert_eq!(unsupported.get("fix"), Some(&SdkValue::Null));
     let unsupported = section(&format(None, FormatStatus::Unsupported), "pg", true);
     assert_eq!(unsupported.get("version"), Some(&SdkValue::Null));
     assert_eq!(
@@ -551,7 +755,7 @@ fn a_postgresql_store_s_upgrade_is_refused_before_anything_is_dialled() {
     // the format of a server that does not answer is not known
     let format = get_format(&home).unwrap();
     assert_eq!(format.get_text("status"), Some("unknown"), "{format:?}");
-    assert_eq!(format.get_int("latest"), Some(6));
+    assert_eq!(format.get_int("latest"), Some(8));
 }
 
 /// A compaction record beside the Store's path under the home does not

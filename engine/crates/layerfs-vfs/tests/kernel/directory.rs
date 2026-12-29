@@ -51,7 +51,7 @@ fn decide(b: &Bench, mount: KernelMount, request: u64, serial: u64) -> Option<Ke
         let before = b.demand();
         let outcome = visit.perform(&b.overlay);
         assert_eq!(b.demand(), before, "owner made provider demand");
-        assert!(matches!(outcome.result, Ok(None)), "{:?}", outcome.result);
+        assert!(matches!(outcome.result, Ok(())), "{:?}", outcome.result);
         match outcome.decision {
             Some(KernelReadDecision::Needs(needs)) => facts
                 .supply(&b.workspace.base().unwrap(), &needs, None)
@@ -93,6 +93,7 @@ fn visit_with(
                 offset,
                 after,
                 attributes,
+                names: PAGE_ROWS,
             },
         )
         .unwrap();
@@ -104,6 +105,32 @@ fn visit_with(
 /// The reply's entries, merged outside the owner when memory held too little.
 fn batch(b: &Bench, window: KernelDirectoryWindow) -> KernelDirectoryBatch {
     window.finish(Some(&b.workspace.base().unwrap())).unwrap()
+}
+/// A window names how much it reads: at least one name, at most a page.
+#[test]
+fn a_window_outside_its_bounds_is_refused() {
+    let b = Bench::new("kernel-directory-window-bounds");
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
+    let directory = open(&b, mount, 1, 1);
+    let read = |names| {
+        let read = KernelDirectoryRead {
+            offset: 2,
+            after: None,
+            attributes: false,
+            names,
+        };
+        b.overlay
+            .read_kernel_directory_visit(mount, 1, directory.owner_id(), &read)
+            .map(|_| ())
+    };
+    assert!(read(1).is_ok() && read(PAGE_ROWS).is_ok());
+    for names in [0, PAGE_ROWS + 1] {
+        assert!(matches!(read(names), Err(OverlayError::Invalid(_))));
+    }
+    b.overlay
+        .close_kernel_directory(mount, 1, directory.owner_id())
+        .unwrap();
+    b.overlay.revoke_kernel_mount(mount).unwrap();
 }
 #[test]
 fn empty_whiteout_pages_continue_and_only_accepted_names_become_resume_cookies() {
@@ -143,7 +170,7 @@ fn empty_whiteout_pages_continue_and_only_accepted_names_become_resume_cookies()
         b.applied(unlink(1, &format!("!{n:04}")), T1);
     }
     let local = b.applied(create(1, "zz-local"), T2).unwrap().serial;
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     let directory = open(&b, mount, 1, 1);
     // READDIR needs inode kinds, not file lengths or portable attributes.
     // Make the otherwise valid fixture's length provider unavailable here.
@@ -211,10 +238,9 @@ fn empty_whiteout_pages_continue_and_only_accepted_names_become_resume_cookies()
     assert_eq!(window.page.cursor().after_name(), Some(b"alias".as_slice()));
     let next = batch(&b, window);
     assert!(!next.entries.is_empty() && next.publish.is_some());
-    assert!(next
-        .entries
-        .iter()
-        .all(|e| e.name.as_slice() > b"alias" && e.name != b"file"));
+    assert!(next.entries.iter().all(
+        |e| e.name.as_slice() > b"alias".as_slice() && e.name.as_slice() != b"file".as_slice()
+    ));
     b.overlay
         .close_kernel_directory(directory.mount(), directory.serial(), directory.owner_id())
         .unwrap();
@@ -228,7 +254,7 @@ fn empty_whiteout_pages_continue_and_only_accepted_names_become_resume_cookies()
 fn a_reply_listed_from_offset_0_again_is_published_afresh_and_earlier_offsets_list_nothing() {
     let b = Bench::new("kernel-directory-rewind");
     b.applied(create(1, "zz-local"), T1);
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     let directory = open(&b, mount, 1, 1);
     let publish = |listed: &KernelDirectoryBatch, accepted: usize| {
         let names: Vec<_> = listed.entries.iter().map(|e| e.name.clone()).collect();
@@ -283,7 +309,7 @@ fn a_reply_listed_from_offset_0_again_is_published_afresh_and_earlier_offsets_li
 fn opened_directory_retains_parent_and_metadata_after_forget_and_rmdir() {
     let b = Bench::new("kernel-directory-removed");
     let serial = b.applied(mkdir(1, "empty"), T1).unwrap().serial;
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     assert_eq!(decide(&b, mount, 0, 0), None);
     let directory = open(&b, mount, 2, serial);
     b.overlay.kernel_forget(mount, serial, 1).unwrap();
@@ -311,7 +337,7 @@ fn opened_directory_retains_parent_and_metadata_after_forget_and_rmdir() {
 fn next_directory_read_observes_parent_moved_by_the_atomic_namespace_job() {
     let b = Bench::new("kernel-directory-moved");
     let serial = b.applied(mkdir(1, "moving"), T1).unwrap().serial;
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     assert_eq!(decide(&b, mount, 0, 1), None);
     let directory = open(&b, mount, 2, serial);
     b.overlay.kernel_forget(mount, serial, 1).unwrap();
@@ -334,7 +360,7 @@ fn next_directory_read_observes_parent_moved_by_the_atomic_namespace_job() {
 #[test]
 fn a_re_sent_reply_reads_no_fact_of_a_name_it_does_not_send() {
     let b = Bench::over("kernel-directory-resend", window_fixture(8), 4 << 20);
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     let directory = open(&b, mount, 1, 1);
     let first = batch(&b, visit(&b, directory, 2, None).unwrap());
     assert_eq!(first.entries.len(), 9, "eight names and the subdirectory");
@@ -465,7 +491,7 @@ fn window_reads(files: u64) -> (u64, u64, u64, usize) {
         window_fixture(files),
         4 << 20,
     );
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     let directory = open(&b, mount, 1, 1);
     // The cache starts empty, so the window's names and facts come from the
     // Store; the OPENDIR and reading visit below fill the inode table's upper
@@ -495,7 +521,7 @@ fn window_reads(files: u64) -> (u64, u64, u64, usize) {
         .find(|entry| entry.name == b"sub")
         .expect("the subdirectory");
     let sub = sub.stat.as_ref().unwrap();
-    assert_eq!((sub.kind, sub.subdirs), (InodeKind::Directory, 0));
+    assert_eq!(sub.kind, InodeKind::Directory);
     assert_eq!(listed.entries.len() as u64, files + 1);
     (
         after.0 - before.0,
@@ -507,34 +533,47 @@ fn window_reads(files: u64) -> (u64, u64, u64, usize) {
 #[test]
 fn a_window_that_shows_facts_reads_it_in_batches() {
     let small = window_reads(8);
+    let medium = window_reads(120);
     let large = window_reads(200);
-    assert_eq!((small.3, large.3), (9, 201), "every inherited name");
+    assert_eq!(
+        (small.3, medium.3, large.3),
+        (9, 121, 201),
+        "every inherited name"
+    );
     // One length demand for the whole window, and it is a batch: no entry
     // asks the provider for its own length.
-    assert_eq!((small.1, large.1), (1, 1), "one batch length demand");
-    assert_eq!((small.2, large.2), (0, 0), "no single length demand");
-    // The window's object batches do not grow with the names it lists: an
-    // inode tree level whose pages are resident costs no demand, and the rest
-    // come one batch per level, not one read per name. (What the count is
-    // here depends on the levels the visits before the window left unread: in
-    // this fixture they read the tree's upper level into the same cache, so
-    // this is not a fully cold window's count.) This fixture
-    // keeps every metadata root inline and builds its subdirectory's child
-    // count during construction, so neither costs a demand here; a tree whose
-    // metadata roots are objects, or a subdirectory counted by a scan, pays
-    // one read per entry that needs it, as before.
     assert_eq!(
-        small.0, large.0,
-        "the same object batches for 8 and 200 names"
+        (small.1, medium.1, large.1),
+        (1, 1, 1),
+        "one batch length demand"
     );
-    assert!(large.0 < 3, "{} object batches", large.0);
+    assert_eq!(
+        (small.2, medium.2, large.2),
+        (0, 0, 0),
+        "no single length demand"
+    );
+    // The window's object batches do not grow with the names it lists: an
+    // inode tree level whose pages are resident costs no demand (8 names fit
+    // on the single leaf OPENDIR already read, and `sub` reads no directory
+    // page now that live directories always project nlink = 1), and the rest
+    // come one batch per unread level (120 and 200 names both pay one batch),
+    // not one read per name.
+    assert_eq!(
+        small.0, 0,
+        "8 names fit on the cached leaf with no subdirs read"
+    );
+    assert_eq!(
+        medium.0, large.0,
+        "the same object batches for 120 and 200 names"
+    );
+    assert_eq!(large.0, 1, "{} object batches", large.0);
 }
 #[test]
 fn a_local_window_shows_its_rows_without_a_store_reader() {
     use std::sync::atomic::Ordering;
     let b = Bench::new("kernel-directory-local-facts");
     let made = b.applied(mkdir(1, "all-local"), T1).unwrap().serial;
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     // The kernel's own first LOOKUP of the name records the directory's
     // parent, which its OPENDIR reads.
     let lookup = b

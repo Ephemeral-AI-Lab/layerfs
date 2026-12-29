@@ -15,28 +15,32 @@
 //! where a rule needs one (a decision's path, a deleted directory that keeps
 //! a changed descendant, a revived parent, a moved directory's checks). Two
 //! passes run over the changes: the first decides and writes its decisions
-//! and corrections as records, the second writes the plan's directory rows
-//! with them applied. [`super::places`] holds the structural corrections and
-//! [`super::names`] the name points.
+//! as records, the second writes the plan's directory rows with them applied.
+//! Between them, each directory one side moved, deleted or made again gets its
+//! place ([`super::settle`]), and what one side deleted and the other changed
+//! its contents ([`super::keep`]). [`super::names`] holds the name points and
+//! [`super::places`] the directories the second pass does not visit.
 
 use layerfs_telemetry::timer::{Active, TimingScope};
 
 use super::names::{Listing, Mode, PathSlot};
-use crate::compare::tree::{inode_changes, same_value, EntryFacts};
+use super::settle::Settling;
+use crate::compare::tree::{inode_changes, same_value};
 use crate::compare::{BindingHints, DifferenceWork, NamingWork};
 use crate::error::{ContentError, ContentResult};
+use crate::filesystem::tree::entries::EntryFacts;
 use crate::filesystem::FilesystemObjects;
 use crate::merge::decide::entries::{Decider, Pick, Resolver, BASE, OURS, THEIRS};
 use crate::merge::plan::build::{Plan, Writer};
-use crate::merge::plan::codec::{put_entry, Cursor};
-use crate::merge::plan::spill::{
-    single, Run, RunReader, RunWriter, Spill, DROP, REVIVE, REVIVE_ALL, SURVIVE,
-};
-use crate::object::inode_leaf::{InodeKind, InodeValue};
+use crate::merge::plan::spill::{single, Run, RunWriter, Spill, REVIVE, SURVIVE, TARGET};
+use crate::object::inode_leaf::{InodeKind, InodeMetadata, InodeValue};
 use crate::object::{AuthenticatedObjects, FinalizedConsumer, FinalizedObject, ObjectId};
 
 /// Changed serials whose other values are read together.
 const WINDOW: usize = 256;
+/// Files a bounded merge takes whose inline mode or time alone the walked
+/// side changed, for each other change its bound allows.
+pub(crate) const TIMES_PER_BOUND: usize = 8;
 
 /// One changed serial: its base, `from` and `into` values.
 #[derive(Clone, Copy)]
@@ -76,6 +80,19 @@ pub(crate) fn built(value: InodeValue) -> ContentResult<InodeValue> {
     })
 }
 
+/// True when nothing about the metadata and kinds of an inode's three values
+/// needs its path: all are of one kind, with inline metadata and no mode
+/// changed two ways.
+fn nameless([b, f, i]: [InodeValue; 3]) -> bool {
+    let [InodeMetadata::Inline(pb), InodeMetadata::Inline(pf), InodeMetadata::Inline(pi)] =
+        [b, f, i].map(|side| side.metadata_root)
+    else {
+        return false;
+    };
+    let modes_differ = pf.mode != pb.mode && pi.mode != pb.mode && pf.mode != pi.mode;
+    !modes_differ && f.kind == b.kind && i.kind == b.kind
+}
+
 /// One merge's state.
 pub(crate) struct Ctx<'a, 'r> {
     pub(crate) reader: &'a dyn AuthenticatedObjects,
@@ -95,10 +112,13 @@ pub(crate) struct Ctx<'a, 'r> {
     pub(crate) paths: std::collections::HashMap<(usize, u64), String>,
     /// Changed serials decided, and the caller's bound on them.
     pub(crate) decided: usize,
+    /// Of them, the files whose inline metadata alone the walked side changed.
+    pub(crate) times: usize,
     pub(crate) bound: Option<usize>,
     /// Set when a walk of theirs meets a case only a walk of ours decides
     /// as today: the merge walks ours instead.
     pub(crate) rerun: bool,
+    pub(crate) settling: Settling,
 }
 
 /// What a decision gives one name or serial: nothing, an entry, or a file
@@ -216,16 +236,32 @@ impl Ctx<'_, '_> {
         }
     }
 
-    /// Counts one decided serial against the caller's bound.
-    fn count(&mut self) -> ContentResult<()> {
+    /// Counts one decided serial against the caller's bound. A file whose
+    /// inline mode or time alone the walked side changed costs no lookup and
+    /// no payload, and another Workspace's merge can write such times to all
+    /// the files of one large change (#1409): those are held to
+    /// [`TIMES_PER_BOUND`] times the bound.
+    fn count(&mut self, c: Change) -> ContentResult<()> {
         self.decided += 1;
-        match self.bound {
-            Some(limit) if self.decided > limit => Err(ContentError::BoundedCapacityExceeded {
+        if let (Some(b), Some(f), Some(i)) = (c.b, c.f, c.i) {
+            let content = f.content_root == b.content_root;
+            if content && f.kind != InodeKind::Directory && nameless([b, f, i]) {
+                self.times += 1;
+            }
+        }
+        let (times, others) = (self.times, self.decided - self.times);
+        let refused = |limit: usize| {
+            let most = limit.saturating_mul(TIMES_PER_BOUND);
+            let over = |count, limit| (count > limit).then_some((count, limit));
+            over(others, limit).or(over(times, most))
+        };
+        match self.bound.and_then(refused) {
+            Some((actual, limit)) => Err(ContentError::BoundedCapacityExceeded {
                 what: "merge.bound",
                 limit: limit as u64,
-                actual: self.decided as u64,
+                actual: actual as u64,
             }),
-            _ => Ok(()),
+            None => Ok(()),
         }
     }
 
@@ -239,17 +275,15 @@ impl Ctx<'_, '_> {
             return Ok(false);
         }
         let deferred = deferred.ok_or(ContentError::InvalidRecord("merge deferred run"))?;
-        timing.child("merge.places").run(|_| {
-            self.moved()?;
-            self.deferred(deferred)?;
-            self.survivors()
-        })?;
+        let whole = timing
+            .child("merge.places")
+            .run(|_| self.places(deferred))?;
         if self.rerun {
             return Ok(false);
         }
         timing.child("merge.plan").run(|_| {
             self.changes(Mode::Emit)?;
-            self.rest()
+            self.rest(whole)
         })?;
         Ok(true)
     }
@@ -261,7 +295,7 @@ impl Ctx<'_, '_> {
     }
 
     /// One pass over `from`'s changed serials. Deciding, it returns the
-    /// serials `into` lacks for [`Self::deferred`]; it stops at the first
+    /// serials one side deleted and the other changed; it stops at the first
     /// case only a walk of ours decides ([`Self::rerun`]) and returns none.
     fn changes(&mut self, mode: Mode) -> ContentResult<Option<Run>> {
         let reader = self.reader;
@@ -330,7 +364,7 @@ impl Ctx<'_, '_> {
             match mode {
                 Mode::Decide => self.decide_change(change, deferred)?,
                 Mode::Emit => self.emit_change(change)?,
-                Mode::Count => unreachable!("a count is per directory"),
+                Mode::Note => unreachable!("a note is per directory"),
             }
         }
         Ok(())
@@ -365,7 +399,7 @@ impl Ctx<'_, '_> {
 
     /// Deciding pass, one changed serial.
     fn decide_change(&mut self, c: Change, deferred: &mut RunWriter) -> ContentResult<()> {
-        self.count()?;
+        self.count(c)?;
         let one_sided = same(c.i, c.b);
         let deleted_and_changed = match (c.b, c.f, c.i) {
             (Some(_), Some(_), None) => true,
@@ -380,27 +414,21 @@ impl Ctx<'_, '_> {
         }
         match (c.b, c.f, c.i) {
             (_, Some(f), _) if f.kind == InodeKind::Directory => {
-                if let (Some(b), None) = (c.b, c.i) {
-                    if let Some((path, there)) = self.replacement(c.serial, b, f)? {
-                        let facts = |value| EntryFacts {
-                            serial: c.serial,
-                            value,
-                        };
-                        if self.absorb_replaced(&path, facts(b), facts(f), there)? {
-                            return Ok(());
-                        }
-                    }
-                }
+                let deleted = c.i.is_none() && c.b.is_some();
+                let mode = if deleted { Mode::Note } else { Mode::Decide };
                 let mut listing = self.listing_of(c, PathSlot::Name(self.namer(c), c.serial));
-                self.names(&mut listing, Mode::Decide)?;
-                if self.rerun {
-                    return Ok(());
-                }
-                if c.i.is_none() && c.b.is_some() {
+                self.names(&mut listing, mode)?;
+                if deleted && !self.rerun {
                     self.defer(deferred, c)?;
                 }
             }
             (_, Some(f), Some(i)) if !one_sided => {
+                if let Some(value) = self.unnamed(c)? {
+                    if !same_value(&value, &i) && !self.plan.given(c.serial)? {
+                        self.plan.value(c.serial, value)?;
+                    }
+                    return Ok(());
+                }
                 let path = self.path(self.namer(c), c.serial)?;
                 let entry = |value| {
                     Some(EntryFacts {
@@ -410,38 +438,16 @@ impl Ctx<'_, '_> {
                 };
                 let result = self.decide(&path, [c.b.and_then(entry), entry(f), entry(i)])?;
                 if let Some(value) = self.result_value(c, result, Some(&path))? {
-                    if !same_value(&value, &i) {
+                    if !same_value(&value, &i) && !self.plan.given(c.serial)? {
                         self.plan.value(c.serial, value)?;
                     }
                 }
             }
             (Some(_), Some(_), None) => self.defer(deferred, c)?,
-            (Some(b), None, Some(i)) if !one_sided => self.deleted_and_changed(c.serial, b, i)?,
+            (Some(_), None, Some(_)) if !one_sided => self.defer(deferred, c)?,
             _ => {}
         }
         Ok(())
-    }
-
-    fn defer(&self, deferred: &mut RunWriter, c: Change) -> ContentResult<()> {
-        let (Some(b), Some(f)) = (c.b, c.f) else {
-            return Err(ContentError::InvalidRecord("merge deferred change"));
-        };
-        let mut bytes = Vec::new();
-        put_entry(
-            &mut bytes,
-            &EntryFacts {
-                serial: c.serial,
-                value: b,
-            },
-        );
-        put_entry(
-            &mut bytes,
-            &EntryFacts {
-                serial: c.serial,
-                value: f,
-            },
-        );
-        deferred.push(self.spill, &bytes)
     }
 
     /// The value a decision gives one serial present on both sides: the
@@ -469,6 +475,116 @@ impl Ctx<'_, '_> {
         Ok(Some(value))
     }
 
+    /// What a decision gives a name whose entries `[base, from, into]` are
+    /// not one serial, with the metadata merged as [`Self::result_value`]
+    /// merges one serial's. A program that saves a file by writing a new one
+    /// over it changes its inode, and a mode it gave the new one is a change
+    /// of the file like any other. Entries of different kinds, folders and a
+    /// name one side does not bind keep the decided entry's metadata.
+    pub(super) fn merge_replaced(
+        &mut self,
+        path: &str,
+        entries: [Option<EntryFacts>; 3],
+        result: Decided,
+    ) -> ContentResult<Decided> {
+        let (Some(decided), [Some(b), Some(f), Some(i)]) = (result, entries) else {
+            return Ok(result);
+        };
+        let (like, value) = match decided {
+            Ok(entry) => (entry, entry.value),
+            Err(written) => written,
+        };
+        let sides = [b.value, f.value, i.value];
+        if value.kind == InodeKind::Directory || sides.iter().any(|side| side.kind != value.kind) {
+            return Ok(result);
+        }
+        let reported = self.decider.conflicts.len();
+        let metadata_root = self.merged_metadata(sides, value, Some(path))?;
+        // Whether a side changed the mode is told by its own entry, as for the
+        // content ([`Self::with_both`]): what the other changed in it can hide
+        // a conflict, unless the two agree by now.
+        let own_f = self.value(self.from, f.serial)?.unwrap_or(f.value);
+        let own_i = self.value(self.into, i.serial)?.unwrap_or(i.value);
+        let changed = own_f.metadata_root != f.value.metadata_root
+            || own_i.metadata_root != i.value.metadata_root;
+        let hidden = changed && self.decider.conflicts.len() == reported;
+        if hidden && !self.same_but_time(f.value, i.value)? {
+            self.merged_metadata([b.value, own_f, own_i], value, Some(path))?;
+        }
+        if metadata_root == value.metadata_root {
+            return Ok(result);
+        }
+        let value = InodeValue {
+            metadata_root,
+            ..value
+        };
+        Ok(Some(Err((like, value))))
+    }
+
+    /// The value of a file both sides changed, when nothing about it needs
+    /// its path (#1409): at most one side changed its content root, and its
+    /// inline metadata has no mode changed two ways, so no `/.lww` rule and
+    /// no conflict applies. The side that changed the content gives it,
+    /// theirs when neither did. The times other Commits' merges write make
+    /// most files two Workspaces of one Branch edit such files, and naming
+    /// one asks the Store for its recorded names.
+    fn unnamed(&mut self, c: Change) -> ContentResult<Option<InodeValue>> {
+        match (c.b, c.f, c.i) {
+            (Some(b), Some(f), Some(i)) if nameless([b, f, i]) => self.one_content(c),
+            _ => Ok(None),
+        }
+    }
+
+    /// The value of a file both sides hold when at most one of them changed
+    /// its content root, with the metadata of both.
+    fn one_content(&mut self, c: Change) -> ContentResult<Option<InodeValue>> {
+        let (Some(b), Some(f), Some(i)) = (c.b, c.f, c.i) else {
+            return Ok(None);
+        };
+        let (o, t) = if self.from == OURS { (f, i) } else { (i, f) };
+        let value = if [b.content_root, t.content_root].contains(&o.content_root) {
+            t
+        } else if t.content_root == b.content_root {
+            o
+        } else {
+            return Ok(None);
+        };
+        let serial = c.serial;
+        self.result_value(c, Some(Ok(EntryFacts { serial, value })), None)
+    }
+
+    /// The entries `[base, from, into]` at a name to decide them by: each
+    /// side's with what the other side changed in it, when it holds the entry
+    /// too, at another name. Whether a side changed the name is told by its own
+    /// entry. Where the other's change gives that the content the base has
+    /// there, the base would hide it, and is left out: the two are decided as
+    /// files both sides put there.
+    pub(super) fn with_both(
+        &mut self,
+        mut entries: [Option<EntryFacts>; 3],
+    ) -> ContentResult<[Option<EntryFacts>; 3]> {
+        let (base, reader) = (entries[0], self.reader);
+        for at in [1, 2] {
+            let Some(own) = entries[at] else {
+                continue;
+            };
+            let serial = own.serial;
+            let [b, f, i] = [BASE, self.from, self.into].map(|side| self.value(side, serial));
+            let (b, f, i) = (b?, f?, i?);
+            let Some(value) = self.one_content(Change { serial, b, f, i })? else {
+                continue;
+            };
+            entries[at] = Some(EntryFacts { serial, value });
+            if value.content_root != own.value.content_root
+                && self.decider.same(reader, base, entries[at])?
+                && !self.decider.same(reader, base, Some(own))?
+            {
+                entries[0] = None;
+            }
+        }
+        Ok(entries)
+    }
+
     /// The three listings of one changed directory, built on its own serial.
     fn listing_of(&self, c: Change, path: PathSlot) -> Listing {
         Listing {
@@ -477,6 +593,7 @@ impl Ctx<'_, '_> {
             from: listing(c.f),
             into: listing(c.i),
             path,
+            whole: false,
         }
     }
 
@@ -489,7 +606,7 @@ impl Ctx<'_, '_> {
         let one_sided = same(c.i, c.b);
         match (c.b, c.f, c.i) {
             (_, Some(f), i) if f.kind == InodeKind::Directory => {
-                if self.spill.get(REVIVE_ALL, single(s))?.is_some() {
+                if self.revived(s)? {
                     return self.emit_resurrected(s, f);
                 }
                 let new = i.is_none();
@@ -535,123 +652,17 @@ impl Ctx<'_, '_> {
                 self.plan.fresh(s)?;
                 self.plan.value(s, f)?;
             }
-            (_, Some(f), Some(_)) if one_sided => self.plan.value(s, f)?,
+            // As is a changed file whose result a decision at a name gave.
+            (_, Some(f), Some(_)) if one_sided && !self.plan.given(s)? => self.plan.value(s, f)?,
             (Some(b), None, Some(_))
-                if is_directory(Some(b)) && self.spill.get(SURVIVE, single(s))?.is_some() =>
+                if is_directory(Some(b))
+                    && self.spill.get(SURVIVE, single(s))?.is_some()
+                    && self.spill.get(TARGET, single(s))?.is_none() =>
             {
                 let mut listing = self.listing_of(c, PathSlot::Name(self.into, s));
                 self.names(&mut listing, Mode::Emit)?;
             }
             _ => {}
-        }
-        Ok(())
-    }
-
-    /// The serials `into` lacks that `from` changed: decided once every
-    /// moved directory is known, so a resurrected subtree takes `from`'s.
-    fn deferred(&mut self, run: Run) -> ContentResult<()> {
-        let mut reader = RunReader::new(run);
-        while let Some(bytes) = reader.next(self.spill)? {
-            let mut cursor = Cursor(&bytes);
-            let (b, f) = (cursor.entry()?, cursor.entry()?);
-            cursor.end()?;
-            self.deferred_one(b, f)?;
-        }
-        Ok(())
-    }
-
-    fn deferred_one(&mut self, b: EntryFacts, f: EntryFacts) -> ContentResult<()> {
-        let s = f.serial;
-        if self.spill.get(REVIVE_ALL, single(s))?.is_some() {
-            if f.value.kind != InodeKind::Directory {
-                // A file `from` edited in a subtree `into` deleted: decided
-                // as a deletion against an edit, as it is the other way.
-                let path = self.path(self.from, s)?;
-                match self.decide(&path, [Some(b), Some(f), None])? {
-                    Some(Ok(kept)) => self.plan.value(s, kept.value)?,
-                    Some(Err((_, value))) => self.plan.value(s, value)?,
-                    None => self.spill.insert(DROP, single(s), Vec::new())?,
-                }
-            }
-            return Ok(());
-        }
-        if f.value.kind == InodeKind::Directory {
-            if let Some((path, there)) = self.replacement(s, b.value, f.value)? {
-                return self.replaced_directory(&path, b, f, there);
-            }
-            let c = Change {
-                serial: s,
-                b: Some(b.value),
-                f: Some(f.value),
-                i: None,
-            };
-            let mut listing = self.listing_of(c, PathSlot::Name(self.from, s));
-            if self.names(&mut listing, Mode::Count)? > 0 {
-                self.revive(s)?;
-            }
-            return Ok(());
-        }
-        let from_path = self.path(self.from, s)?;
-        if let Some(there) = self.rebound_at(s, &from_path)? {
-            return self.replaced(&from_path, b, f, there);
-        }
-        let result = self.decide(&from_path, [Some(b), Some(f), None])?;
-        let c = Change {
-            serial: s,
-            b: Some(b.value),
-            f: Some(f.value),
-            i: None,
-        };
-        if let Some(value) = self.result_value(c, result, None)? {
-            self.plan.fresh(s)?;
-            self.plan.value(s, value)?;
-            self.place(s, &from_path)?;
-        }
-        Ok(())
-    }
-
-    /// The inode `into` binds at `path`, `from`'s path of a serial `into`
-    /// lacks, when that is the serial's base path: another inode `into`
-    /// put there, decided at the path.
-    fn rebound_at(&mut self, serial: u64, path: &str) -> ContentResult<Option<EntryFacts>> {
-        if path != self.path(BASE, serial)? {
-            return Ok(None);
-        }
-        self.resolver.entry(self.into, path)
-    }
-
-    /// A directory `from` changed the names of and `into` lacks: its path
-    /// and the inode `into` put there instead, if any.
-    fn replacement(
-        &mut self,
-        serial: u64,
-        b: InodeValue,
-        f: InodeValue,
-    ) -> ContentResult<Option<(String, EntryFacts)>> {
-        if f.content_root == b.content_root {
-            return Ok(None);
-        }
-        let path = self.path(self.from, serial)?;
-        Ok(self.rebound_at(serial, &path)?.map(|there| (path, there)))
-    }
-
-    /// A deferred file whose path `into` rebound to `there`.
-    fn replaced(
-        &mut self,
-        path: &str,
-        b: EntryFacts,
-        f: EntryFacts,
-        there: EntryFacts,
-    ) -> ContentResult<()> {
-        let result = self.decide(path, [Some(b), Some(f), Some(there)])?;
-        let carrier = self.carrier(result, Some(there))?;
-        if carrier != Some(there.serial) {
-            let (parent, name) = crate::merge::decide::entries::split(path);
-            let parent = self
-                .resolver
-                .entry(self.into, parent)?
-                .ok_or(ContentError::InvalidRecord("merge replaced parent"))?;
-            self.extra(parent.serial, name, carrier)?;
         }
         Ok(())
     }
@@ -675,52 +686,5 @@ impl Ctx<'_, '_> {
                 here,
             )?),
         })
-    }
-
-    /// A deleted `from` serial `into` changed: kept if the rules keep it.
-    fn deleted_and_changed(&mut self, s: u64, b: InodeValue, i: InodeValue) -> ContentResult<()> {
-        if self.rebound_by_from(s)? {
-            // `from` bound something else at its name: decided there.
-            return Ok(());
-        }
-        if b.kind == InodeKind::Directory {
-            if self.keeps_names(b, i)? {
-                self.spill.insert(SURVIVE, single(s), Vec::new())?;
-                self.survive(s)?;
-            }
-            return Ok(());
-        }
-        let path = self.path(self.into, s)?;
-        let entry = |value| Some(EntryFacts { serial: s, value });
-        let result = self.decide(&path, [entry(b), None, entry(i)])?;
-        let c = Change {
-            serial: s,
-            b: Some(b),
-            f: None,
-            i: Some(i),
-        };
-        if let Some(value) = self.result_value(c, result, None)? {
-            if !same_value(&value, &i) {
-                self.plan.value(s, value)?;
-            }
-            self.survive(s)?;
-        }
-        Ok(())
-    }
-
-    /// True when the directory `into` changed binds a name the base did not.
-    fn keeps_names(&mut self, b: InodeValue, i: InodeValue) -> ContentResult<bool> {
-        let mut kept = false;
-        crate::compare::tree::binding_changes(
-            self.reader,
-            Some(b.content_root),
-            Some(i.content_root),
-            &mut self.work,
-            |_, _, now| {
-                kept |= now.is_some();
-                Ok(())
-            },
-        )?;
-        Ok(kept)
     }
 }

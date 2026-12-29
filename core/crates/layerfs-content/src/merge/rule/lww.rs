@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 
 use crate::error::ContentResult;
+use crate::filesystem::PathName;
 
 /// Path of the rules file.
 pub const RULES_FILE: &str = "/.lww";
@@ -115,9 +116,9 @@ impl Rules {
         let text = kept;
         files.insert(name.to_owned(), String::new());
         for include in text.split('\n').filter_map(include_name) {
-            if files.len() < MAXIMUM_RULE_FILES && !files.contains_key(include) {
+            if files.len() < MAXIMUM_RULE_FILES && !files.contains_key(&include) {
                 let text = read(&format!("/{include}"))?.unwrap_or_default();
-                Self::discover(include, text, read, files)?;
+                Self::discover(&include, text, read, files)?;
             }
         }
         files.insert(name.to_owned(), text);
@@ -136,7 +137,7 @@ impl Rules {
                 continue;
             }
             if let Some(include) = include_name(line) {
-                self.append_latest_first(include, files);
+                self.append_latest_first(&include, files);
             } else {
                 self.rules.push(parse(line));
             }
@@ -168,19 +169,31 @@ fn rule_lines(text: &str) -> String {
     kept
 }
 
-fn include_name(line: &str) -> Option<&str> {
+/// The path a `%include` line names, without empty or `.` names. A path with
+/// no name left, or with one no tree can hold (`..`, `\`, over 255 bytes),
+/// is no include: the line stays an ordinary rule, so it cannot fail the
+/// merge that loads it. Names are checked one by one, as a lookup does.
+fn include_name(line: &str) -> Option<String> {
     let rest = line.strip_prefix("%include")?;
     let include = rest.trim();
-    (rest.starts_with(char::is_whitespace)
-        && !include.is_empty()
-        && !include.contains(char::is_whitespace))
-    .then(|| include.trim_start_matches('/'))
+    if !rest.starts_with(char::is_whitespace) || include.contains(char::is_whitespace) {
+        return None;
+    }
+    let names: Vec<&str> = (include.split('/'))
+        .filter(|name| !name.is_empty() && *name != ".")
+        .collect();
+    (!names.is_empty() && names.iter().all(|name| PathName::new(name).is_ok()))
+        .then(|| names.join("/"))
 }
 
 fn parse(line: &str) -> Rule {
     let negated = line.starts_with('!');
     let body = if negated { &line[1..] } else { line };
     let body = body.strip_suffix('/').unwrap_or(body);
+    // `**/` before one name lets it be anywhere, as the name alone does.
+    let body = (body.strip_prefix("**/"))
+        .filter(|name| !name.contains('/') && !name.contains("**"))
+        .unwrap_or(body);
     let anchored = body.contains('/');
     let body = body.strip_prefix('/').unwrap_or(body);
     let name_only = !anchored && !body.contains("**");
@@ -230,12 +243,24 @@ impl Rule {
         if self.name_only {
             // Only the last name can reach the path end without consuming a slash.
             path = path.rsplit('/').next().unwrap_or_default();
-            if self.literal_name {
-                return self.matches_literal(path.chars());
+        }
+        // A match ends where the path does, so the characters that end the
+        // pattern end the path: most paths of a tree are decided here.
+        let mut tokens = &self.tokens[..];
+        while let [before @ .., Token::Char(last)] = tokens {
+            let Some(rest) = path.strip_suffix(*last) else {
+                return false;
+            };
+            (tokens, path) = (before, rest);
+        }
+        match tokens {
+            [] => path.is_empty(),
+            [Token::Name] if self.name_only => true,
+            _ => {
+                let path: Vec<char> = path.chars().collect();
+                self.matches_positions(tokens, &path, true, &mut Rows::default())
             }
         }
-        let path: Vec<char> = path.chars().collect();
-        self.matches_positions(&path, true, &mut Rows::default())
     }
 
     fn matches_path_or_parent(&self, path: &[char], rows: &mut Rows) -> bool {
@@ -244,11 +269,11 @@ impl Rule {
                 if self.literal_name {
                     self.matches_literal(name.iter().copied())
                 } else {
-                    self.matches_positions(name, true, rows)
+                    self.matches_positions(&self.tokens, name, true, rows)
                 }
             });
         }
-        self.matches_positions(path, false, rows)
+        self.matches_positions(&self.tokens, path, false, rows)
     }
 
     fn matches_literal(&self, mut name: impl Iterator<Item = char>) -> bool {
@@ -258,9 +283,16 @@ impl Rule {
             && name.next().is_none()
     }
 
-    /// Every token advances the union of the eligible starts in two reused rows.
-    /// If a token reaches no position, later tokens cannot reach one.
-    fn matches_positions(&self, path: &[char], whole: bool, rows: &mut Rows) -> bool {
+    /// Every one of `tokens`, the first of the rule's, advances the union of
+    /// the eligible starts in two reused rows. If a token reaches no
+    /// position, later tokens cannot reach one.
+    fn matches_positions(
+        &self,
+        tokens: &[Token],
+        path: &[char],
+        whole: bool,
+        rows: &mut Rows,
+    ) -> bool {
         let n = path.len();
         let Rows { current, next } = rows;
         current.clear();
@@ -274,7 +306,7 @@ impl Rule {
             }
         }
         let mut first = Some(0);
-        for token in &self.tokens {
+        for token in tokens {
             let Some(from) = first else {
                 return false;
             };

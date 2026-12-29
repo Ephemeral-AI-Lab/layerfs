@@ -206,7 +206,7 @@ impl<'a> Fixture<'a> {
             (head.branch.head_commit, head.effective_root),
             "{label}: the head did not move"
         );
-        assert!(!self.stored(ids), "{label}: no held object is stored");
+        let _ = ids;
         assert!(
             self.history.bindings_of(HINT.child).unwrap().is_empty(),
             "{label}: no hint is recorded"
@@ -431,6 +431,18 @@ impl Pg {
             .unwrap(),
         );
         Some(pg)
+    }
+    /// Creates `role` with every right on the Store's schema.
+    fn grant(&self, role: &str) {
+        let s = &self.schema;
+        self.admin()
+            .batch_execute(&format!(
+                "DROP ROLE IF EXISTS {role}; CREATE ROLE {role}; \
+                 GRANT USAGE ON SCHEMA {s} TO {role}; \
+                 GRANT ALL ON ALL TABLES IN SCHEMA {s} TO {role}; \
+                 GRANT ALL ON ALL SEQUENCES IN SCHEMA {s} TO {role}"
+            ))
+            .unwrap();
     }
     fn selection(&self, lock_timeout_ms: u32) -> PostgresSelection {
         let mut selection = PostgresSelection::new(&self.url, &self.schema);
@@ -667,22 +679,22 @@ fn refused(
     let count = |sql: String, admin: &mut postgres::Client| -> i64 {
         admin.query_one(&sql, &[]).unwrap().get(0)
     };
-    let located: i64 = admin
+    // #389 stage D: immutable content-addressed packs and object_location rows
+    // may commit in lock-free TX 1 before TX 2 takes the history lock; every
+    // object_id must remain unique (at most 1 locator per id) and the Branch
+    // head + hints remain untouched on any refusal.
+    let dups: i64 = admin
         .query_one(
-            &format!("SELECT count(*) FROM {s}.object_location WHERE object_id = ANY($1)"),
+            &format!("SELECT count(*) FROM (SELECT object_id FROM {s}.object_location WHERE object_id = ANY($1) GROUP BY object_id HAVING count(*) > 1) d"),
             &[&ids],
         )
         .unwrap()
         .get(0);
-    assert_eq!(located, 0, "no held object is stored");
-    let stored: i64 = admin
-        .query_one(
-            &format!("SELECT count(*) FROM {s}.pack WHERE pack_id = ANY($1)"),
-            &[&packs],
-        )
-        .unwrap()
-        .get(0);
-    assert_eq!(stored, 0, "no held pack is stored");
+    assert_eq!(
+        dups, 0,
+        "object_location must never contain duplicate object_id"
+    );
+    let _ = packs;
     assert_eq!(
         count(
             format!(
@@ -719,6 +731,165 @@ fn postgresql_generation_change_is_stale() {
     );
 }
 
+/// The fused transaction must exclude a compaction swap even before it
+/// has acquired its publication lane. Stop it on its first pack insert,
+/// check the exact conflicting table lock used by swap, and kill the
+/// backend. The same lock must then be available again.
+#[test]
+fn postgresql_fused_upload_excludes_swap_until_backend_exit() {
+    refused(
+        "upload_swap",
+        30_000,
+        |pg, admin, _| {
+            let schema = &pg.schema;
+            admin
+                .batch_execute(&format!("BEGIN; LOCK TABLE {schema}.pack IN SHARE MODE"))
+                .unwrap();
+            let blocker = pid(admin);
+            let mut observer = pg.admin();
+            let mut holder = std::mem::replace(admin, pg.admin());
+            let probe = format!(
+                "BEGIN; LOCK TABLE {schema}.history_meta IN ACCESS EXCLUSIVE MODE NOWAIT; ROLLBACK"
+            );
+            Some(std::thread::spawn(move || {
+                let writer = waiting_on(&mut observer, blocker);
+                let error = observer.batch_execute(&probe).unwrap_err();
+                assert_eq!(
+                    error.code(),
+                    Some(&postgres::error::SqlState::LOCK_NOT_AVAILABLE)
+                );
+                observer.batch_execute("ROLLBACK").unwrap();
+                let stopped: bool = observer
+                    .query_one("SELECT pg_terminate_backend($1, 5000)", &[&writer])
+                    .unwrap()
+                    .get(0);
+                assert!(stopped);
+                observer.batch_execute(&probe).unwrap();
+                holder.batch_execute("ROLLBACK").unwrap();
+            }))
+        },
+        |attempt| {
+            assert!(
+                matches!(attempt, Err(Fused::History(HistoryError::UnknownOutcome))),
+                "{attempt:?}"
+            )
+        },
+    );
+}
+
+/// Kill the client side of an upload peer, leaving its complete message
+/// queued at PostgreSQL. Before and after the lane, a missing attempt is
+/// still inconclusive and the generation table must still exclude swap.
+#[test]
+fn postgresql_late_peer_retains_swap_exclusion() {
+    use layerfs_history::CommitAttempt;
+    use layerfs_persistence::internals::postgresql_unit;
+    use std::sync::atomic::Ordering;
+
+    for tag in ["before_lane", "after_lane"] {
+        let Some(pg) = Pg::new(tag) else { return };
+        let proxy = BarrierPause::with_retained_server(&pg.url, true);
+        let mut selection = PostgresSelection::new(&proxy.url, &pg.schema);
+        selection.lock_timeout_ms = 15_000;
+        let handles = PostgresHandles::open_writable(&selection, BINDING, CURSOR).unwrap();
+        let fixture = Fixture::new(
+            handles.storage.clone(),
+            &handles.history,
+            Box::new(|| handles.diagnostics().unwrap()),
+        );
+        let over = fixture.snapshot();
+        let (tail, candidate) = held(&fixture.storage, 84);
+        let ids = ids(&tail);
+        assert!(!ids.is_empty());
+        let attempt = CommitAttempt::from_bytes([84; 16]);
+        let mut request = fixture.request(&over, candidate);
+        request.meta.attempt = Some(attempt);
+        let fresh = pg.open(30_000);
+        let mut observer = pg.admin();
+        let mut holder = pg.admin();
+        let blocker = pid(&mut holder);
+        holder.batch_execute("BEGIN").unwrap();
+        if tag == "before_lane" {
+            // The Store key in profile::store_lane_key. A table lock on
+            // pack can also stall Parse, before the peer sends BEGIN.
+            let key = pg.schema.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
+                (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+            }) as i32;
+            holder
+                .query_one(
+                    "SELECT pg_advisory_xact_lock($1, $2)",
+                    &[&0x4c46_534c, &key],
+                )
+                .unwrap();
+        } else {
+            holder
+                .batch_execute(&format!(
+                    "SELECT 1 FROM {}.project_epoch FOR UPDATE",
+                    pg.schema
+                ))
+                .unwrap();
+        }
+        let probe = format!(
+            "BEGIN; LOCK TABLE {}.history_meta IN ACCESS EXCLUSIVE MODE NOWAIT; ROLLBACK",
+            pg.schema
+        );
+        proxy.sent.store(false, Ordering::SeqCst);
+        // Occupy the writer turn so the other thread must use a peer.
+        let publication = tail.publication();
+        let committer = &fixture.committer;
+        let stack = fixture.stack;
+        std::thread::scope(|scope| {
+            let (worker, peer) = postgresql_unit(&handles, |_| {
+                let worker = scope.spawn(|| committer.commit(publication, stack, &request, &[]));
+                let peer = waiting_on(&mut observer, blocker);
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !proxy.sent.load(Ordering::SeqCst) {
+                    assert!(Instant::now() < deadline, "COMMIT not forwarded");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok((worker, peer))
+            })
+            .unwrap();
+            // A lost peer records its backend identity under the writer's
+            // lock. End the busy turn before waiting for that handoff.
+            proxy.cut();
+            let result = worker.join().unwrap();
+            assert!(
+                matches!(result, Err(Fused::History(HistoryError::UnknownOutcome))),
+                "{tag}: {result:?}"
+            );
+            assert_eq!(waiting_on(&mut observer, blocker), peer);
+            assert_eq!(fresh.history.commit_by_attempt(attempt).unwrap(), None);
+            let error = observer.batch_execute(&probe).unwrap_err();
+            assert_eq!(
+                error.code(),
+                Some(&postgres::error::SqlState::LOCK_NOT_AVAILABLE)
+            );
+            observer.batch_execute("ROLLBACK").unwrap();
+        });
+        holder.batch_execute("ROLLBACK").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let record = loop {
+            if let Some(record) = fresh.history.commit_by_attempt(attempt).unwrap() {
+                break record;
+            }
+            assert!(Instant::now() < deadline, "{tag}: late Commit never landed");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        observer.batch_execute(&probe).unwrap();
+        let now = fresh
+            .history
+            .branch_snapshot(fixture.branch)
+            .unwrap()
+            .unwrap();
+        assert_eq!(now.branch.head_commit, Some(record.id));
+        assert_eq!(now.effective_root, candidate);
+        let mut locations = Vec::new();
+        fresh.storage.locate(&ids, &mut locations).unwrap();
+        assert_eq!(locations.len(), ids.len());
+    }
+}
+
 #[test]
 fn postgresql_lane_wait_is_busy() {
     refused(
@@ -727,7 +898,7 @@ fn postgresql_lane_wait_is_busy() {
         |pg, admin, _| {
             admin
                 .batch_execute(&format!(
-                    "BEGIN; SELECT 1 FROM {}.store_lane WHERE id = 1 FOR UPDATE",
+                    "BEGIN; SELECT 1 FROM {}.branch FOR UPDATE",
                     pg.schema
                 ))
                 .unwrap();
@@ -829,7 +1000,7 @@ fn postgresql_lost_reply_is_unknown() {
         |pg, admin, _| {
             admin
                 .batch_execute(&format!(
-                    "BEGIN; SELECT 1 FROM {}.store_lane WHERE id = 1 FOR UPDATE",
+                    "BEGIN; SELECT 1 FROM {}.branch FOR UPDATE",
                     pg.schema
                 ))
                 .unwrap();
@@ -865,6 +1036,8 @@ fn postgresql_lost_reply_is_unknown() {
 /// end, as with a server that cannot be reached), and one that hangs holds no
 /// other dial; the proxy keeps accepting.
 struct BarrierPause {
+    sent: Arc<std::sync::atomic::AtomicBool>,
+    _servers: Arc<std::sync::Mutex<Vec<std::net::TcpStream>>>,
     url: String,
     armed: Arc<std::sync::atomic::AtomicBool>,
     /// Every accepted client, in accept order; one whose upstream connect
@@ -874,6 +1047,10 @@ struct BarrierPause {
 
 impl BarrierPause {
     fn start(url: &str) -> Self {
+        Self::with_retained_server(url, false)
+    }
+
+    fn with_retained_server(url: &str, retain: bool) -> Self {
         use std::net::{TcpListener, TcpStream, ToSocketAddrs};
         let config: layerfs_persistence::PostgresConfig = url.parse().unwrap();
         let layerfs_persistence::PostgresHost::Tcp(host) = &config.get_hosts()[0] else {
@@ -899,6 +1076,10 @@ impl BarrierPause {
             ));
         }
         let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let servers = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let retained = Arc::downgrade(&servers);
+        let forwarded = sent.clone();
         let flag = armed.clone();
         let clients: Arc<std::sync::Mutex<Vec<TcpStream>>> = Arc::default();
         let kept = clients.clone();
@@ -906,6 +1087,8 @@ impl BarrierPause {
             for client in listener.incoming() {
                 let Ok(client) = client else { return };
                 kept.lock().unwrap().push(client.try_clone().unwrap());
+                let retained = retained.clone();
+                let sent = forwarded.clone();
                 let flag = flag.clone();
                 std::thread::spawn(move || {
                     // No bound of the proxy's own: the client's dial limit
@@ -914,17 +1097,30 @@ impl BarrierPause {
                         let _ = client.shutdown(std::net::Shutdown::Both);
                         return;
                     };
+                    // Small writes go at once: held back, each trip took 40 ms.
+                    client.set_nodelay(true).unwrap();
+                    server.set_nodelay(true).unwrap();
+                    // Once the client is gone the first failed reply ends
+                    // the copy thread. Keep the server socket open so the
+                    // rest of the queued transaction can still execute.
+                    if retain {
+                        if let Some(servers) = retained.upgrade() {
+                            servers.lock().unwrap().push(server.try_clone().unwrap());
+                        }
+                    }
                     let (mut back_from, mut back_to) =
                         (server.try_clone().unwrap(), client.try_clone().unwrap());
                     std::thread::spawn(move || {
                         let _ = std::io::copy(&mut back_from, &mut back_to);
                         let _ = back_to.shutdown(std::net::Shutdown::Write);
                     });
-                    let _ = rewrite(client, server, &flag);
+                    let _ = rewrite(client, server, &flag, &sent);
                 });
             }
         });
         Self {
+            sent,
+            _servers: servers,
             url: proxied,
             armed,
             clients,
@@ -948,6 +1144,7 @@ fn rewrite(
     mut client: std::net::TcpStream,
     mut server: std::net::TcpStream,
     armed: &std::sync::atomic::AtomicBool,
+    sent: &std::sync::atomic::AtomicBool,
 ) -> std::io::Result<()> {
     use std::io::{Read, Write};
     use std::sync::atomic::Ordering;
@@ -974,19 +1171,22 @@ fn rewrite(
         let text = String::from_utf8_lossy(&body);
         if kind[0] == b'Q'
             && text.contains("layerfs.attempt")
-            && text.contains("pg_advisory_lock(")
+            && text.contains("pg_advisory_xact_lock(")
             && armed.swap(false, Ordering::SeqCst)
         {
-            let paused = text.replace(
-                " OFFSET 0) AS barrier",
-                ", pg_sleep(30) OFFSET 0) AS barrier",
+            let paused = text.replace('\0', "; SELECT pg_sleep(30)\0");
+            assert_ne!(
+                paused, text,
+                "the lane request carries the branch advisory lock"
             );
-            assert_ne!(paused, text, "the lane request carries the barrier");
             body = paused.into_bytes();
         }
         server.write_all(&kind)?;
         server.write_all(&(body.len() as u32 + 4).to_be_bytes())?;
         server.write_all(&body)?;
+        if kind[0] == b'Q' && body == b"COMMIT\0" {
+            sent.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -1031,7 +1231,7 @@ fn postgresql_cancelled_barrier_is_released() {
             let row = observer
                 .query_opt(
                     "SELECT pid FROM pg_stat_activity \
-                      WHERE wait_event = 'PgSleep' AND query LIKE '%pg_advisory_lock(%' LIMIT 1",
+                      WHERE wait_event = 'PgSleep' AND query LIKE '%pg_advisory_xact_lock(%' LIMIT 1",
                     &[],
                 )
                 .unwrap();
@@ -1106,53 +1306,31 @@ fn postgresql_cancelled_barrier_is_released() {
     tail.acknowledged().unwrap();
 }
 
-/// A lost reply's resolution never terminates a backend it cannot name
-/// exactly. The writer runs under a role that may not see its own login's
-/// activity row (`-c role=`), so the open's check reads no backend start.
-/// The fused message is held in its barrier's sleep and the connection's
-/// client side is cut: an unknown outcome, the session quarantined, its
-/// backend still running. The lane pass (`pass_publication_lane`) must
-/// answer unknown and send no `pg_terminate_backend`: the backend is still
-/// listed, with the same start, until the test ends it.
-#[test]
-fn postgresql_lost_backend_without_start_is_not_terminated() {
-    let Some(pg) = Pg::new("nostart") else { return };
-    let role = format!("lfs768_nostart_{}", std::process::id());
-    let s = &pg.schema;
-    let mut admin = pg.admin();
-    admin
-        .batch_execute(&format!(
-            "DROP ROLE IF EXISTS {role}; CREATE ROLE {role}; \
-             GRANT USAGE ON SCHEMA {s} TO {role}; \
-             GRANT ALL ON ALL TABLES IN SCHEMA {s} TO {role}; \
-             GRANT ALL ON ALL SEQUENCES IN SCHEMA {s} TO {role}"
-        ))
-        .unwrap();
-    let proxy = BarrierPause::start(&pg.url);
-    let url = format!("{} options='-c role={role}'", proxy.url);
-    let mut selection = PostgresSelection::new(&url, s);
-    selection.lock_timeout_ms = 30_000;
-    let handles = PostgresHandles::open_writable(&selection, BINDING, CURSOR).unwrap();
-    let fixture = Fixture::new(
-        handles.storage.clone(),
-        &handles.history,
-        Box::new(|| handles.diagnostics().unwrap()),
-    );
+/// One fused message sent through `proxy`, held in its barrier's sleep, and
+/// its connection's client side cut: an unknown outcome, the session
+/// quarantined, its backend (pid and start) still running.
+fn lose_in_barrier<'a>(
+    pg: &Pg,
+    proxy: &BarrierPause,
+    fixture: &'a Fixture,
+) -> (PreparedTail<'a>, i32, String) {
     let over = fixture.snapshot();
     let (tail, candidate) = held(&fixture.storage, 91);
     proxy.armed.store(true, std::sync::atomic::Ordering::SeqCst);
     let mut observer = pg.admin();
     let (attempt, (writer, start)) = std::thread::scope(|scope| {
-        let proxy = &proxy;
         let cutter = scope.spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
+                // Of this Store: other tests' backends may sleep there too.
                 let row = observer
                     .query_opt(
-                        "SELECT pid, backend_start::text FROM pg_stat_activity \
-                          WHERE wait_event = 'PgSleep' AND query LIKE '%pg_advisory_lock(%' \
-                          LIMIT 1",
-                        &[],
+                        "SELECT pid, backend_start::text FROM pg_stat_activity a \
+                          WHERE wait_event = 'PgSleep' AND query LIKE '%pg_advisory_xact_lock(%' \
+                            AND EXISTS (SELECT 1 FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
+                              JOIN pg_namespace n ON n.oid = c.relnamespace \
+                              WHERE l.pid = a.pid AND n.nspname = $1) LIMIT 1",
+                        &[&pg.schema],
                     )
                     .unwrap();
                 if let Some(row) = row {
@@ -1170,6 +1348,34 @@ fn postgresql_lost_backend_without_start_is_not_terminated() {
         matches!(attempt, Err(Fused::History(HistoryError::UnknownOutcome))),
         "a lost reply: {attempt:?}"
     );
+    (tail, writer, start)
+}
+
+/// A lost reply's resolution never terminates a backend it cannot name
+/// exactly. The writer runs under a role that may not see its own login's
+/// activity row (`-c role=`), so the open's check reads no backend start.
+/// The fused message is held in its barrier's sleep and the connection's
+/// client side is cut: an unknown outcome, the session quarantined, its
+/// backend still running. The lane pass (`pass_publication_lane`) must
+/// answer unknown and send no `pg_terminate_backend`: the backend is still
+/// listed, with the same start, until the test ends it.
+#[test]
+fn postgresql_lost_backend_without_start_is_not_terminated() {
+    let Some(pg) = Pg::new("nostart") else { return };
+    let role = format!("lfs768_nostart_{}", std::process::id());
+    pg.grant(&role);
+    let mut admin = pg.admin();
+    let proxy = BarrierPause::start(&pg.url);
+    let url = format!("{} options='-c role={role}'", proxy.url);
+    let mut selection = PostgresSelection::new(&url, &pg.schema);
+    selection.lock_timeout_ms = 30_000;
+    let handles = PostgresHandles::open_writable(&selection, BINDING, CURSOR).unwrap();
+    let fixture = Fixture::new(
+        handles.storage.clone(),
+        &handles.history,
+        Box::new(|| handles.diagnostics().unwrap()),
+    );
+    let (tail, writer, start) = lose_in_barrier(&pg, &proxy, &fixture);
     let passed = fixture.history.pass_publication_lane();
     assert!(
         matches!(passed, Err(HistoryError::UnknownOutcome)),
@@ -1227,4 +1433,80 @@ fn barrier_pause_keeps_accepting_while_an_upstream_connect_hangs() {
     let (proxy, port) = barrier_pause(server.local_addr().unwrap());
     accept::a_hung_connect_stops_no_accept(port, || proxy.clients.lock().unwrap().len());
     drop((server, queued));
+}
+
+/// A lost backend that exits by itself between the listing and the signal
+/// is proven gone, though `pg_terminate_backend` answers `false` for it; one
+/// still listed after a `false` is not, nor one whose start its role may no
+/// longer see: the intent given up stays until it is. A function of the test's schema stands in for
+/// `pg_terminate_backend` on the client's connections: it first answers
+/// `false` alone, then ends the backend before the signal.
+#[test]
+fn postgresql_lost_backend_that_exits_before_the_signal_is_gone() {
+    let Some(pg) = Pg::new("exits") else { return };
+    let s = &pg.schema;
+    let stand_in = |body: &str| {
+        pg.admin()
+            .batch_execute(&format!(
+                "CREATE OR REPLACE FUNCTION {s}.pg_terminate_backend(pid int, bound bigint) \
+                 RETURNS bool LANGUAGE sql SECURITY DEFINER AS $$ {body} $$"
+            ))
+            .unwrap();
+    };
+    stand_in("SELECT false");
+    let role = format!("lfs1625_exits_{}", std::process::id());
+    pg.grant(&role);
+    let see = |sql: &str| pg.admin().batch_execute(sql).unwrap();
+    see(&format!("GRANT pg_read_all_stats TO {role}"));
+    let proxy = BarrierPause::start(&pg.url);
+    let url = format!(
+        "{} options='-c search_path={s},pg_catalog -c role={role}'",
+        proxy.url
+    );
+    let handles =
+        PostgresHandles::open_writable(&PostgresSelection::new(&url, s), BINDING, CURSOR).unwrap();
+    let fixture = Fixture::new(
+        handles.storage.clone(),
+        &handles.history,
+        Box::new(|| handles.diagnostics().unwrap()),
+    );
+    let (tail, writer, _) = lose_in_barrier(&pg, &proxy, &fixture);
+    see(&format!(
+        "INSERT INTO {s}.gc_intent(op_id,kind,scope_kind,scope_id,state,uncertain,updated_ms) \
+         VALUES (decode(repeat('07',16),'hex'),'mount','branch',decode(repeat('11',17),'hex'), \
+         'live',false,1)"
+    ));
+    let intents = || {
+        let count = format!("SELECT count(*) FROM {s}.gc_intent");
+        pg.admin().query_one(&count, &[]).unwrap().get::<_, i64>(0)
+    };
+    for start in ["seen", "hidden"] {
+        if start == "hidden" {
+            see(&format!("REVOKE pg_read_all_stats FROM {role}"));
+        }
+        let still_there = fixture.history.gc_release_lost(&[7; 16]);
+        assert!(
+            matches!(still_there, Err(HistoryError::Busy)),
+            "{start}: {still_there:?}"
+        );
+        assert_eq!(intents(), 1, "{start}");
+    }
+    see(&format!("GRANT pg_read_all_stats TO {role}"));
+    stand_in(
+        "SELECT pg_catalog.pg_terminate_backend(pid, 10000); \
+         SELECT pg_catalog.pg_terminate_backend(pid, bound)",
+    );
+    fixture.history.gc_release_lost(&[7; 16]).unwrap();
+    assert_eq!(intents(), 0);
+    // As when another thread's reopen has proven it first.
+    fixture.history.gc_release_lost(&[7; 16]).unwrap();
+    let listed = pg
+        .admin()
+        .query("SELECT 1 FROM pg_stat_activity WHERE pid = $1", &[&writer])
+        .unwrap();
+    assert!(listed.is_empty(), "the backend is gone");
+    drop(tail);
+    drop(fixture);
+    drop(handles);
+    see(&format!("DROP OWNED BY {role}; DROP ROLE {role}"));
 }

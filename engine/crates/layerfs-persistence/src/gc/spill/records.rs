@@ -1,6 +1,6 @@
 //! The fixed-width values one mark sorts in bounded memory ([`super::spill`]):
 //! what it reached, in which order it walks it, and what it read.
-use super::sort::Item;
+use crate::storage::spill::sort::Item;
 use layerfs_content::{ObjectId, ObjectRole};
 use layerfs_storage::{
     location::ObjectLocation,
@@ -58,10 +58,6 @@ impl Item for Edge {
 
 pub(in crate::gc) fn edges_by_bytes(left: &Edge, right: &Edge) -> Ordering {
     super::super::mark::table::by_bytes(&left.id, &right.id)
-}
-
-pub(in crate::gc) fn edges_by_signed_prefix(left: &Edge, right: &Edge) -> Ordering {
-    super::super::mark::table::by_signed_prefix(&left.id, &right.id)
 }
 
 /// One located object and its rank in the engine's locator order.

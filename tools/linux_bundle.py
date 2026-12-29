@@ -60,8 +60,11 @@ where a time limit ended it.
 Each build step records the source inputs it built. `seal` refuses unless all three
 built the inputs the tree has now; it exports the binaries, saves the image, writes
 bundle.json and swaps the finished folder into place. Cargo runs with `--jobs`
-(6 by default). Every build sets LAYERFS_BUILD_COMMIT and LAYERFS_BUILD_DIRTY from
-the clone's git state: the daemon's and the API's build.rs record them.
+(6 by default). Every build sets LAYERFS_BUILD_COMMIT and LAYERFS_BUILD_DIRTY: the
+daemon's and the API's build.rs record them, and bundle.json's `source` names the
+same. They come from the clone's git state, or, when the caller sets both, from the
+caller, and git is not asked: a tree whose git is not its source (a LayerFS export,
+a `git archive`) is built that way.
 """
 
 import argparse
@@ -124,6 +127,9 @@ ARCHES = {"arm64": "aarch64", "aarch64": "aarch64", "amd64": "x86_64", "x86_64":
 RUNTIME = "runtime"
 LOADERS = {"aarch64": "ld-linux-aarch64.so.1", "x86_64": "ld-linux-x86-64.so.2"}
 STATIC = {"bash": ("bash-static", "bin/bash-static"), "busybox": ("busybox-static", "bin/busybox")}
+# a package the three binaries link into themselves, named in `licenses/SOURCES`
+# instead of a runtime/ file
+LINKED = "binaries/linked-into"
 LICENSES = "licenses"
 # the runtime layer's written source offer (GPL-2.0 §3(b), GPL-3.0 §6(b), LGPL-2.1 §6(c)):
 # `licenses/SOURCES` names every Debian source package and version it was built from,
@@ -131,9 +137,11 @@ LICENSES = "licenses"
 SOURCES = "SOURCES"
 SNAPSHOT = "https://snapshot.debian.org"
 OFFER = """The Sandbox runtime layer (runtime/) of this LayerFS bundle holds unmodified
-binaries from Debian packages: each file below names its Debian package and
-the Debian source package and version it was built from. Their licences are in this
-folder (<package>.copyright); several are GPL or LGPL.
+binaries from Debian packages, and the bundle's layerfs, layerfs-daemon and
+layerfs-sandbox-helper link OpenSSL into themselves from the build image's Debian
+libssl-dev. Each entry below names its Debian package and the Debian source
+package and version it was built from. Their licences are in this folder
+(<package>.copyright); several are GPL or LGPL.
 
 Written offer. For at least three years after this bundle was published, the LayerFS
 maintainers will give anyone who asks a complete machine-readable copy of the
@@ -196,15 +204,31 @@ def operation(record, name):
     return path
 
 
+def given_identity():
+    """The caller's build identity, `(commit, dirty)`, when it sets LAYERFS_BUILD_COMMIT;
+    else None. Checked as the daemon's and the API's build.rs check it: a full 40-hex
+    commit, and LAYERFS_BUILD_DIRTY `true` or `false` beside it."""
+    if "LAYERFS_BUILD_COMMIT" not in os.environ:
+        return None
+    commit, dirty = os.environ["LAYERFS_BUILD_COMMIT"], os.environ.get("LAYERFS_BUILD_DIRTY")
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", commit):
+        raise Refused(f"LAYERFS_BUILD_COMMIT must be a full 40-hex commit, not {commit!r}")
+    if dirty not in ("true", "false"):
+        raise Refused("LAYERFS_BUILD_DIRTY must be true or false beside LAYERFS_BUILD_COMMIT")
+    return commit, dirty == "true"
+
+
 def identity(record):
-    """The build identity the daemon's and the API's build.rs record."""
+    """The build identity the daemon's and the API's build.rs record: the caller's,
+    else the clone's git HEAD and whether anything in the clone differs from it."""
     for name in OVERRIDES:
         if os.environ.get(name):
             raise Refused(f"unset {name}: the build uses the repository's ARMv8 profile (.cargo/config.toml)")
-    return {
-        "LAYERFS_BUILD_COMMIT": git(record["repo"], "rev-parse", "HEAD"),
-        "LAYERFS_BUILD_DIRTY": str(bool(git(record["repo"], "status", "--porcelain"))).lower(),
-    }
+    commit, dirty = given_identity() or (
+        git(record["repo"], "rev-parse", "HEAD"),
+        bool(git(record["repo"], "status", "--porcelain")),
+    )
+    return {"LAYERFS_BUILD_COMMIT": commit, "LAYERFS_BUILD_DIRTY": str(dirty).lower()}
 
 
 def target_volume(record):
@@ -230,13 +254,18 @@ def target_volume(record):
     return name
 
 
-def docker_build(record, command, extra=(), network="none", root=False):
+def docker_build(record, command, extra=(), network="none", root=False, env=None):
     """`command` in the build image: the clone read-only at /work, its Linux target
     at /work/target and its Cargo home at /cargo-home. Cargo runs as this user, so
     what it writes in the clone is the user's; `root` is for apt and dpkg."""
     Path(record["cargo_home"]).mkdir(parents=True, exist_ok=True)
     volume = target_volume(record)
-    env = {**identity(record), "CARGO_HOME": "/cargo-home", "CARGO_TARGET_DIR": "/work/target"}
+    env = {
+        **identity(record),
+        "CARGO_HOME": "/cargo-home",
+        "CARGO_TARGET_DIR": "/work/target",
+        **(env or {}),
+    }
     user = [] if root else ["--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp"]
     return [
         "docker",
@@ -298,8 +327,8 @@ def execute(command, cwd, timeout=None, log=None):
 
 
 def inputs(record):
-    """The build's source: every input file's sha256, their hash, and git's HEAD
-    and whether the inputs differ from it."""
+    """The build's source: every input file's sha256, their hash, and the commit
+    and whether the inputs differ from it: the caller's identity, else git's."""
     root = Path(record["repo"])
     result = {}
     for relative in INPUTS:
@@ -320,9 +349,13 @@ def inputs(record):
                 raise Refused("build inputs need explicit handling of source links: " + str(path))
             result[str(path.relative_to(root))] = digest(path)
     encoded = json.dumps(result, sort_keys=True).encode()
+    head, dirty = given_identity() or (
+        git(root, "rev-parse", "HEAD"),
+        bool(git(root, "status", "--porcelain", "--", *INPUTS)),
+    )
     return {
-        "head": git(root, "rev-parse", "HEAD"),
-        "dirty": bool(git(root, "status", "--porcelain", "--", *INPUTS)),
+        "head": head,
+        "dirty": dirty,
         "files": result,
         "sha256": hashlib.sha256(encoded).hexdigest(),
     }
@@ -393,18 +426,34 @@ def build(record, step, profile, timeout):
     """One package, in the clone's Linux target; records the inputs it built."""
     if not (Path(record["cargo_home"]) / "registry").is_dir():
         raise Refused("fetch the dependencies first: python3 tools/linux_bundle.py fetch")
+    # OpenSSL (`native-tls` on Linux) is linked into the three binaries only in
+    # this build, whose image's Debian `libssl-dev` archives stand alone: a
+    # process start then loads none of it. A build on a host links the system
+    # OpenSSL as before (Debian 13's archives need zlib; Fedora's live elsewhere).
+    static_openssl = {
+        "OPENSSL_STATIC": "1",
+        "X86_64_UNKNOWN_LINUX_GNU_OPENSSL_LIB_DIR": "/usr/lib/x86_64-linux-gnu",
+        "X86_64_UNKNOWN_LINUX_GNU_OPENSSL_INCLUDE_DIR": "/usr/include",
+        "AARCH64_UNKNOWN_LINUX_GNU_OPENSSL_LIB_DIR": "/usr/lib/aarch64-linux-gnu",
+        "AARCH64_UNKNOWN_LINUX_GNU_OPENSSL_INCLUDE_DIR": "/usr/include",
+    }
     before = inputs(record)
     command = cargo_command(step, profile, record["jobs"])
     receipt = operation(record, "bundle-" + step)
     started = time.monotonic()
-    execute(docker_build(record, command), record["repo"], timeout=timeout, log=receipt / "output.log")
+    execute(
+        docker_build(record, command, env=static_openssl),
+        record["repo"],
+        timeout=timeout,
+        log=receipt / "output.log",
+    )
     seconds = round(time.monotonic() - started, 1)
     if inputs(record) != before:
         raise Refused(f"the source changed while {step} built; build it again")
     path = steps_file(record, profile)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     steps = read_steps(record, profile)
-    source = {"head": before["head"], "sha256": before["sha256"]}
+    source = {"head": before["head"], "dirty": before["dirty"], "sha256": before["sha256"]}
     steps[step] = {"source": source, "command": command, "seconds": seconds, "at": timestamp()}
     write(path, steps)
     write(receipt / "receipt.json", {"status": "built", "step": step, **steps[step]})
@@ -507,9 +556,18 @@ def sources_text(by_source):
         lines.append(f"{source} {version}")
         lines.append(f"  {snapshot_url(source, version)}")
         for package, files in sorted(binaries.items()):
-            lines.append(f"  {package}: " + ", ".join(sorted(files)))
+            if files == [LINKED]:
+                lines.append(f"  {package}: linked into " + ", ".join(BINARIES))
+            else:
+                lines.append(f"  {package}: " + ", ".join(sorted(files)))
         lines.append("")
     return "\n".join(lines)
+
+
+def upstream_version(version):
+    """A Debian version's upstream part: the epoch and the Debian revision out."""
+    version = version.split(":", 1)[-1]
+    return version.rsplit("-", 1)[0]
 
 
 def interpreter(path):
@@ -550,6 +608,15 @@ awk '$2 == "=>" && $3 ~ /^\// { print $1, $3 } $1 ~ /^\// { n = split($1, a, "/"
 cp /usr/bin/getent "$bin/getent"
 owner=$(dpkg -S "$(readlink -f /usr/bin/getent)" | head -n 1 | cut -d: -f1)
 echo "$owner" >> /export/.owners; printf 'bin/getent\t%s\n' "$owner" >> /export/.files
+# OpenSSL is linked into the three binaries (the build sets OPENSSL_STATIC):
+# the package that owns the archives is part of the bundle, its licence and
+# version with it. A build without a static archive records none.
+for archive in /usr/lib/*-linux-gnu/libssl.a; do
+  [ -f "$archive" ] || continue
+  owner=$(dpkg -S "$archive" 2>/dev/null | head -n 1 | cut -d: -f1)
+  [ -n "$owner" ] || continue
+  echo "$owner" >> /export/.owners; printf 'binaries/linked-into\t%s\n' "$owner" >> /export/.files
+done
 for pkg in $(sort -u /export/.owners); do
   cp "/usr/share/doc/$pkg/copyright" "/export/licenses/$pkg.copyright"
   dpkg-query -W -f='${Package}\t${Version}\t${source:Package}\t${source:Version}\n' "$pkg" >> /export/.sources
@@ -624,6 +691,23 @@ def runtime_layer(stage, arch_name, fetched):
         if not package or package not in built:
             raise Refused(f"runtime/{path} has no Debian package and source on record")
         by_source.setdefault(built[package], {}).setdefault(package, []).append(path)
+    # packages linked into the binaries themselves (static OpenSSL from the
+    # build image): their licences and sources travel with the bundle though
+    # no runtime/ file belongs to them
+    linked = {}
+    for path, package in sorted(owners.items()):
+        if path.startswith(RUNTIME + "/") or path.startswith("bin/") or not path.startswith("binaries/"):
+            continue
+        if package not in built:
+            raise Refused(f"{path} has no Debian package and source on record")
+        source, version = built[package]
+        linked[package] = {
+            "source": source,
+            "source_version": version,
+            "upstream": upstream_version(version),
+            "linked_into": list(BINARIES),
+        }
+        by_source.setdefault((source, version), {}).setdefault(package, []).append(path)
     versions = {}
     for source, version in by_source:
         if versions.setdefault(source, version) != version:
@@ -645,7 +729,7 @@ def runtime_layer(stage, arch_name, fetched):
         "packages": {p: v["version"] for p, v in fetched_record["packages"].items()},
         "sources": dict(sorted(versions.items())),
     }
-    return sandbox_runtime, files
+    return sandbox_runtime, files, linked
 
 
 def bundle_hash(files):
@@ -672,6 +756,14 @@ def seal(record, profile, image, dest, timeout):
     stale = [s for s in STEPS if steps[s]["source"]["sha256"] != now["sha256"]]
     if stale:
         raise Refused("the source changed since these steps built; build them again: " + ", ".join(stale))
+    # the binaries carry the identity they were built with: bundle.json must name that one
+    built_as = {s: (steps[s]["source"].get("head"), steps[s]["source"].get("dirty")) for s in STEPS}
+    other = [s for s in STEPS if built_as[s] != (now["head"], now["dirty"])]
+    if other:
+        raise Refused(
+            "these steps were built as another commit or dirty state than the source's now"
+            " (LAYERFS_BUILD_COMMIT, LAYERFS_BUILD_DIRTY or git); build them again: " + ", ".join(other)
+        )
     image = image or record["images"]["sandbox"]
     name = "linux-" + arch(record["images"]["build"])
     parent = bundle_root(dest)
@@ -703,7 +795,9 @@ def seal(record, profile, image, dest, timeout):
         saved.unlink()
         # a guest and the docker worker read it as root through a mount
         (stage / ARCHIVE).chmod(0o644)
-        sandbox_runtime, layer = runtime_layer(stage, name.removeprefix("linux-"), runtime_dir(record))
+        sandbox_runtime, layer, linked = runtime_layer(
+            stage, name.removeprefix("linux-"), runtime_dir(record)
+        )
         files = {f: digest(stage / f) for f in (*BINARIES, ARCHIVE)}
         files.update(layer)
         manifest = {
@@ -715,6 +809,7 @@ def seal(record, profile, image, dest, timeout):
             "protocol": protocol(record["repo"]),
             "runtime": bundle_hash({f: files[f] for f in BINARIES}),
             "sandbox_runtime": sandbox_runtime,
+            "linked": linked,
             "saved_from": image,
             "source": {"head": now["head"], "dirty": now["dirty"], "sha256": now["sha256"]},
             "toolchain": TOOLCHAIN,

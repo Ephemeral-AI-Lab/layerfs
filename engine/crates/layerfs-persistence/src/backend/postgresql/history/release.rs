@@ -267,6 +267,33 @@ pub(crate) fn release_orphan(
     outcome?
 }
 
+/// The row's release alone, on a client that holds none of the op's keys
+/// (`Session::release_lost`): the same fenced delete, each step answered
+/// before the next.
+pub(crate) fn alone(
+    session: &Session,
+    op_id: [u8; 16],
+) -> Result<impl FnOnce(&mut postgres::Client) -> Result<(), BackendError>, BackendError> {
+    let delete = delete_sql(session.settings.schema.as_str())?;
+    let expected = i64::try_from(session.incarnation.load(Ordering::SeqCst))
+        .map_err(|_| BackendError::Integrity)?;
+    let attempt = nonce();
+    let begin = begin_sql(session, &attempt);
+    Ok(move |client: &mut postgres::Client| {
+        let mut run = || -> Result<i64, postgres::Error> {
+            client.batch_execute(&begin)?;
+            let params: [&(dyn ToSql + Sync); 4] = [&op_id.as_slice(), &expected, &"", &attempt];
+            let row = client.query_one(&delete, &params)?;
+            client.batch_execute("COMMIT")?;
+            row.try_get(0)
+        };
+        match run().map_err(|error| rows::error(&error))? {
+            generation if expected != 0 && generation != expected => Err(BackendError::Stale),
+            _ => Ok(()),
+        }
+    })
+}
+
 /// An op whose release could not be sent on a quarantined writer: its keys
 /// went with the connection, and its row is left for the next reopen.
 fn orphaned(session: &Session, op_id: &[u8; 16]) {

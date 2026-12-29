@@ -66,6 +66,8 @@ steps.
     forward.log, forward.1.log what a lima machine's ssh forwards said, and its one rotated file
   machine/<host>/serve.lock    taken by the first host mount while it makes the built-in
                                host environment (concurrent first mounts wait on it)
+  machine/<host>/mount.lock    held (shared) by each host mount until its daemon is recorded,
+                               so a stop of the host machine sees a mount that is starting
   machine/<host>/run/          the host machine's Sandboxes' run folders and image cache
                                (<host> is macos-host or linux-host)
     layerfs-<id16>-<sandbox>/  one run folder per Sandbox (the host environment's too)
@@ -185,9 +187,9 @@ worker's root:
   an environment) and, once started, its id, `backend`, kernel `route`
   (`fuse`, or `nfs` on a macOS `process` Sandbox), `runtime_id` and its
   `environment` (what reopens the runtime); one `daemons` entry per Store
-  a daemon of runs in it (`store`, `workspaces` its K, `state` `starting`
-  or `started`, written under the home lock before the mount that starts
-  it); and,
+  a daemon of runs in it (`store`, and once its daemon answers,
+  `workspaces` its K), written under the home lock before the mount that
+  starts it; and,
   while a `sandbox.create` or `sandbox.remove` runs or after one lost its
   answer, one `op` intent (`{id, name, phase, args, owner: {pid,
   pid_start, pid_boot}, started, updated, uncertain}`, #536 §7.1). Its

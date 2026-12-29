@@ -10,6 +10,8 @@ pub struct MemoryHistory {
     pub fail_register: bool,
     /// The `gc_release` answer is lost when set (F43R4-2).
     pub fail_release: bool,
+    /// The `gc_release` is refused `Busy`, definitely, when set (#1415).
+    pub refuse_release: bool,
 }
 impl HistoryCatalog for MemoryHistory {
     fn catalog_id(&self) -> CatalogId {
@@ -28,6 +30,8 @@ impl HistoryCatalog for MemoryHistory {
     fn gc_release(&self, _op_id: &[u8; 16]) -> HistoryResult<()> {
         if self.fail_release {
             Err(HistoryError::UnknownOutcome)
+        } else if self.refuse_release {
+            Err(HistoryError::Busy)
         } else {
             Ok(())
         }
@@ -108,12 +112,6 @@ impl HistoryCatalog for MemoryHistory {
         &self,
         _request: &CommitHistoryRequest,
     ) -> HistoryResult<PageResult<CommitRecord>> {
-        Err(HistoryError::Unsupported("memory Init fixture operation"))
-    }
-    fn layer_history(
-        &self,
-        _request: &LayerHistoryRequest,
-    ) -> HistoryResult<PageResult<LayerRecord>> {
         Err(HistoryError::Unsupported("memory Init fixture operation"))
     }
     fn fork(&self, _request: &ForkRequest) -> HistoryResult<BranchSnapshot> {

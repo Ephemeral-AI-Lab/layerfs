@@ -25,7 +25,10 @@ pub fn grep(service: &StoreService, args: &SdkValue) -> Answer {
     if pattern.is_empty() {
         return Err(invalid("pattern is empty"));
     }
-    let options = Options::of(args, pattern)?;
+    // Whole texts are not searched on a SQLite Store, whose one reader the
+    // calls of a host worker share: a search that computes less between its
+    // demands leaves the small reads beside it fewer gaps to take it in.
+    let options = Options::of(args, pattern, cached.wide())?;
     let path =
         if options.paths.is_empty() || args.get_text("path").is_some_and(|path| !path.is_empty()) {
             Some(optional_path(args)?)

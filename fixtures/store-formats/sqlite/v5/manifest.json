@@ -1,0 +1,1229 @@
+{
+  "engine": "sqlite",
+  "format": "sqlite-schema-5",
+  "user_version": 102,
+  "journal_mode": "delete",
+  "old_build": {
+    "runtime": "2.0.1-c4dda4357882",
+    "commit": "c4dda4357882ff5e1bfd3f47db68c519e3766604",
+    "version": "2.0.1",
+    "bundle": null
+  },
+  "captured_at": "2026-12-28T10:11:51Z",
+  "machine": "linux-host",
+  "scenario": {
+    "seed": 804,
+    "large_file_bytes": 1572864,
+    "store": "fx",
+    "events": {
+      "web_init": "326b3927c76944499bd1e4679c2b90adff8d2a3188839823f067e464861b431f9a",
+      "lib_init": "32248e042d655b0a9a563ccade890cb5562ede85a40bd05fffdd33a38128a865c7",
+      "feature_rm_dir": "12532c9af37f46a9680389c3a555327b3ac2585144ae8fef978de74aa6639d5325",
+      "merge": "12b6f224db65954b2d68684671f4054625e0cb4042252b796b4b6fbf63c699c99e",
+      "merge_second_parent": "12e2af139266a51e7a7c1150b45e0257ee78536f5fd8238182264e4c242cc8918d",
+      "publish_feature": "329b48a7d5974a9f6e80a4dde9024d7f3000edf921d5a0e314bce132adec4ea717",
+      "publish_forced": "32d7948f6d99571de194f5c9a1ab4e7317f6ce12b7d67f6bbc693cd093d21d5a72",
+      "publish_forced_previous": "329b48a7d5974a9f6e80a4dde9024d7f3000edf921d5a0e314bce132adec4ea717",
+      "compact": {
+        "outcome": "compacted",
+        "freed_bytes": 667648,
+        "generation_before": 1,
+        "generation_after": 2
+      },
+      "ws_commit_1": "12bc21c896a1b7f72db6ce650e3280d0fe976fa73671eb752f19e7ca2c58e1e204",
+      "ws_commit_config_v6": "12bd201c2110721ab628ae19b66d1142d39c0eb55a01973b94b0e4016df2bd0c93",
+      "ws_commit_config_v7": "1238be1a74c4c70675c372034ed86c3f02d3f7ccbf50fb7abb0805dcd007d36dcf",
+      "ws_moved_head": "12562c3a20f359fd28cb108942b320941e880458c21b8f223aba70ce203c0352f5",
+      "ws_forced": "12f89213cfb442438c95b016d2eba612ff8f21d26fbddeb29de7180377083ceaab",
+      "ws_forced_displaced": "12562c3a20f359fd28cb108942b320941e880458c21b8f223aba70ce203c0352f5",
+      "lib_publish": "3243b62db48bcc405204c073e537c2763ab29d7ec401da88109b66aa45c5086e33"
+    }
+  },
+  "projects": {
+    "lib": {
+      "branches": {
+        "dev": {
+          "head": "12abcf5eae42c736241e570142f989d6f02d1ca7e0e7e9fc709eeb204e3a16a2a4",
+          "commits": [
+            "12cf14818b70107d980535cbce73904dac4bdd57fc1e79efa790865b00ac2650ba",
+            "1226d69e2756c3b68e71f39031211f1f15fd7df9e8833b29e3fe0983f6deb2bc5a",
+            "12c6294cad59fc475dadeb88f289b647ed8180a8e8fb37260bf7dd39c47239a4e7",
+            "127d5f1a4a0fb2bc5fff2ea8aad8c6e1baea768b9f783b9cc394a20115c3352c76",
+            "123eb8314553062fa814072513a63c11068a5f38d19fc1dcb6b89b1db5fc6dc68c",
+            "12abcf5eae42c736241e570142f989d6f02d1ca7e0e7e9fc709eeb204e3a16a2a4"
+          ],
+          "files": {
+            "/include": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/include/lib.h": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "7ee525ddadf0a4bbc18efa21b20ca2cfb69d5af22ed8ed14342f4f9211f57b34",
+              "size": 14
+            },
+            "/lib.c": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "deb989dd50c20ac1254196a3ba8ee8a6f61335fac6f0bc1e303ba8ce188fbf69",
+              "size": 2220
+            },
+            "/tests": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/tools": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/tools/gen.sh": {
+              "kind": "file",
+              "mode": "0755",
+              "sha256": "86d663ece8d51af9cef174cd57cf7ebfd1a93310e24160ae2a41d64b8e1fd0a9",
+              "size": 22
+            }
+          }
+        },
+        "main": {
+          "head": "3243b62db48bcc405204c073e537c2763ab29d7ec401da88109b66aa45c5086e33",
+          "commits": [
+            "32248e042d655b0a9a563ccade890cb5562ede85a40bd05fffdd33a38128a865c7",
+            "3243b62db48bcc405204c073e537c2763ab29d7ec401da88109b66aa45c5086e33"
+          ],
+          "files": {
+            "/include": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/include/lib.h": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "7ee525ddadf0a4bbc18efa21b20ca2cfb69d5af22ed8ed14342f4f9211f57b34",
+              "size": 14
+            },
+            "/lib.c": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "deb989dd50c20ac1254196a3ba8ee8a6f61335fac6f0bc1e303ba8ce188fbf69",
+              "size": 2220
+            },
+            "/tests": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/tools": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/tools/gen.sh": {
+              "kind": "file",
+              "mode": "0755",
+              "sha256": "86d663ece8d51af9cef174cd57cf7ebfd1a93310e24160ae2a41d64b8e1fd0a9",
+              "size": 22
+            }
+          }
+        },
+        "old": {
+          "head": "12cc87f48d779b6dcc9a2176562d96f2dd05b608374d4f2de753c830f47344acf8",
+          "commits": [
+            "12cc87f48d779b6dcc9a2176562d96f2dd05b608374d4f2de753c830f47344acf8"
+          ],
+          "files": {
+            "/include": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/include/lib.h": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "a857289aa363321c38455284e247b30f8c8d58f446ae4385fb29e7ed69505f53",
+              "size": 29
+            },
+            "/lib.c": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "5244dfd1b0a877331e2ef3d88838ee0f32acdae6a719f0a139a07d4cd60e47af",
+              "size": 2220
+            },
+            "/tests": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/tests/test_lib.py": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "3d6b48723e147a682ade9fd7955c738c9cc2e5180ed3c27d7b2996f3503b1c78",
+              "size": 2222
+            },
+            "/tools": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/tools/gen.sh": {
+              "kind": "file",
+              "mode": "0755",
+              "sha256": "8123eebcad9f179fdb329d41d6012c67e54ab67a8220264017da0396f66881b1",
+              "size": 19
+            }
+          }
+        }
+      },
+      "commit_count": 9
+    },
+    "web": {
+      "branches": {
+        "feature": {
+          "head": "12b6f224db65954b2d68684671f4054625e0cb4042252b796b4b6fbf63c699c99e",
+          "commits": [
+            "1288dbe775ad029b915c52d4cc90028fefe27e38687cfd43fcdf4ae38bd64c80f1",
+            "12cadba2a16809a320d21a8cb46baced69ded9e60ef443c968feea6ba45becb1a9",
+            "122f2b4a7625effc1aeeadec6ad958abf9e2075c95c28ddba51116ff2997c008b3",
+            "1234f451b3512eaae5195ad7de6a82cfaba696fa225cb5ab740988f6315973f807",
+            "12148a6240e6ac9b8a0e637c68bcc3f806d8b464c558495744c06e102020eebd1d",
+            "129cda4608ca8a8deb0d2327f96dd4dbba2c03921cf8f55056f569af269da5d3b0",
+            "1232987cf012331b0af7009744c0865126ed28eeae9f221bb304333645491089b4",
+            "12532c9af37f46a9680389c3a555327b3ac2585144ae8fef978de74aa6639d5325",
+            "12b6f224db65954b2d68684671f4054625e0cb4042252b796b4b6fbf63c699c99e"
+          ],
+          "files": {
+            "/.git": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/.git/HEAD": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "28d25bf82af4c0e2b72f50959b2beb859e3e60b9630a5e8c603dad4ddb2b6e80",
+              "size": 21
+            },
+            "/.git/config": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "850b95ebbbb9dc7827cb07d1099222cebf6e0d98f7294879fbdbb49c1fc6de64",
+              "size": 50
+            },
+            "/.git/objects": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/.git/objects/01": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/.git/objects/01/23456789abcdef0123456789abcdef01234567": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "4a53117119a4c71aa6e2f5b42f0745ff02c8cf22cbc4dc4ac9542e643896d9b8",
+              "size": 300
+            },
+            "/.git/objects/pack": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/.git/refs": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/.git/refs/heads": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/.git/refs/heads/main": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "3d51eb31d2eaa0c0163e0e6e240f4370d06d484c91f4db87d14778c6140c67e3",
+              "size": 41
+            },
+            "/.gitignore": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "de5185a4083f817943cc27f76b1a5ab7060b525e2870bc4558385f441cd09566",
+              "size": 13
+            },
+            "/README.md": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "07cf0c0cbd08911c564eb12f3cbd6b5b509a36d227c7a3193f16d04a4ecc879c",
+              "size": 54
+            },
+            "/bin": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/bin/run.sh": {
+              "kind": "file",
+              "mode": "0755",
+              "sha256": "a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35",
+              "size": 19
+            },
+            "/dangling-link": {
+              "kind": "symlink",
+              "mode": "0777",
+              "target": "missing/target"
+            },
+            "/data": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/data/large.bin": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "eb56eafd30d58302cbc38130eb923794c6ac72de936ab5c8b2f06544b20fee88",
+              "size": 1572864
+            },
+            "/docs": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/docs/src-dir-link": {
+              "kind": "symlink",
+              "mode": "0777",
+              "target": "../src"
+            },
+            "/docs/ünïcødé-名前.txt": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "f6bda4bb1378be4351d27fc74bdbe1db18866e938dbbaab07215d90a342f20d4",
+              "size": 37
+            },
+            "/données": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/données/été.md": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "48b1abd43f44834d24dc243de1fb8ba8a370b5975fa70ff7ae72f70b3af889fb",
+              "size": 8
+            },
+            "/empty": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/feature-empty": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/link-to-readme": {
+              "kind": "symlink",
+              "mode": "0777",
+              "target": "README.md"
+            },
+            "/notes": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/notes/config.json": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "92d91ecefe71a55e5bd96f1d7fdfd63ca9383881d5c618d5d5b3f19bd017f252",
+              "size": 7926
+            },
+            "/notes/other-config.json": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "66ccb330059c0376e8d437da55dd9c4683e9d96b90948a015616deb39a5a7601",
+              "size": 7924
+            },
+            "/other.txt": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "356382d2a8679573b45027111bd22debdc4d16346f8f74bc9591af1daace7408",
+              "size": 22
+            },
+            "/secret.key": {
+              "kind": "file",
+              "mode": "0600",
+              "sha256": "d7257c641d8d9492a98756b875389ee1c3de227f26c5cc5e579a36c9913b6926",
+              "size": 129
+            },
+            "/src": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/src/app-hardlink.py": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "81cb1424fee40b3ca5464be8f325bc9937cf94ab88c10f1c6642574061557e41",
+              "size": 2214,
+              "hard_links": [
+                "/src/app-hardlink.py",
+                "/src/app.py"
+              ]
+            },
+            "/src/app.py": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "81cb1424fee40b3ca5464be8f325bc9937cf94ab88c10f1c6642574061557e41",
+              "size": 2214,
+              "hard_links": [
+                "/src/app-hardlink.py",
+                "/src/app.py"
+              ]
+            },
+            "/src/helpers.py": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "9df260636b2de8419543f6373641204221b295ac7c9dbf71a0e5d8ed161a7f8c",
+              "size": 2218
+            }
+          }
+        },
+        "hotfix": {
+          "head": "120f8afb1354bdc1f2e9a54139727d8e36408bff95dc820bef98dc9ac5c0480908",
+          "commits": [
+            "120f8afb1354bdc1f2e9a54139727d8e36408bff95dc820bef98dc9ac5c0480908"
+          ],
+          "files": {
+            "/.git": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/.git/HEAD": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "28d25bf82af4c0e2b72f50959b2beb859e3e60b9630a5e8c603dad4ddb2b6e80",
+              "size": 21
+            },
+            "/.git/config": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "850b95ebbbb9dc7827cb07d1099222cebf6e0d98f7294879fbdbb49c1fc6de64",
+              "size": 50
+            },
+            "/.git/objects": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/.git/objects/01": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/.git/objects/01/23456789abcdef0123456789abcdef01234567": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "4a53117119a4c71aa6e2f5b42f0745ff02c8cf22cbc4dc4ac9542e643896d9b8",
+              "size": 300
+            },
+            "/.git/objects/pack": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/.git/refs": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/.git/refs/heads": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/.git/refs/heads/main": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "3d51eb31d2eaa0c0163e0e6e240f4370d06d484c91f4db87d14778c6140c67e3",
+              "size": 41
+            },
+            "/.gitignore": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "de5185a4083f817943cc27f76b1a5ab7060b525e2870bc4558385f441cd09566",
+              "size": 13
+            },
+            "/HOTFIX": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "3c8573979c73a09adf425351fd34f0acc910f7ef97fe12a5e0e393cd467ea2fb",
+              "size": 7
+            },
+            "/README.md": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "07cf0c0cbd08911c564eb12f3cbd6b5b509a36d227c7a3193f16d04a4ecc879c",
+              "size": 54
+            },
+            "/bin": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/bin/run.sh": {
+              "kind": "file",
+              "mode": "0755",
+              "sha256": "a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35",
+              "size": 19
+            },
+            "/build": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/build/out.o": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "b354da2c1ac9e4dc04b58d168ed58c6e4e862774cd91a28a380a943019b00f7e",
+              "size": 512
+            },
+            "/dangling-link": {
+              "kind": "symlink",
+              "mode": "0777",
+              "target": "missing/target"
+            },
+            "/data": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/data/large.bin": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "eb56eafd30d58302cbc38130eb923794c6ac72de936ab5c8b2f06544b20fee88",
+              "size": 1572864
+            },
+            "/debug.log": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "b022f5b9ba5ad1d669aa607cebc31701a935d90f96ab00945a939182e31e5c21",
+              "size": 17
+            },
+            "/docs": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/docs/src-dir-link": {
+              "kind": "symlink",
+              "mode": "0777",
+              "target": "../src"
+            },
+            "/docs/ünïcødé-名前.txt": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "f6bda4bb1378be4351d27fc74bdbe1db18866e938dbbaab07215d90a342f20d4",
+              "size": 37
+            },
+            "/données": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/données/été.md": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "48b1abd43f44834d24dc243de1fb8ba8a370b5975fa70ff7ae72f70b3af889fb",
+              "size": 8
+            },
+            "/empty": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/link-to-readme": {
+              "kind": "symlink",
+              "mode": "0777",
+              "target": "README.md"
+            },
+            "/notes": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/notes/config.json": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "dfe79ce00574b1e2a9add54eab30b176e40d82f0079458969365e03cfcec3622",
+              "size": 7935
+            },
+            "/secret.key": {
+              "kind": "file",
+              "mode": "0600",
+              "sha256": "d7257c641d8d9492a98756b875389ee1c3de227f26c5cc5e579a36c9913b6926",
+              "size": 129
+            },
+            "/src": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/src/app-hardlink.py": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "1f1bd722ae6636c03ea589ee9bd6eacd1e63d583beea04b87b649ec2288b7685",
+              "size": 2213,
+              "hard_links": [
+                "/src/app-hardlink.py",
+                "/src/app.py"
+              ]
+            },
+            "/src/app.py": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "1f1bd722ae6636c03ea589ee9bd6eacd1e63d583beea04b87b649ec2288b7685",
+              "size": 2213,
+              "hard_links": [
+                "/src/app-hardlink.py",
+                "/src/app.py"
+              ]
+            },
+            "/src/util.py": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "9df260636b2de8419543f6373641204221b295ac7c9dbf71a0e5d8ed161a7f8c",
+              "size": 2218
+            }
+          }
+        },
+        "main": {
+          "head": "32d7948f6d99571de194f5c9a1ab4e7317f6ce12b7d67f6bbc693cd093d21d5a72",
+          "commits": [
+            "326b3927c76944499bd1e4679c2b90adff8d2a3188839823f067e464861b431f9a",
+            "329b48a7d5974a9f6e80a4dde9024d7f3000edf921d5a0e314bce132adec4ea717",
+            "32d7948f6d99571de194f5c9a1ab4e7317f6ce12b7d67f6bbc693cd093d21d5a72"
+          ],
+          "files": {
+            "/.git": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/.git/HEAD": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "28d25bf82af4c0e2b72f50959b2beb859e3e60b9630a5e8c603dad4ddb2b6e80",
+              "size": 21
+            },
+            "/.git/config": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "850b95ebbbb9dc7827cb07d1099222cebf6e0d98f7294879fbdbb49c1fc6de64",
+              "size": 50
+            },
+            "/.git/objects": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/.git/objects/01": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/.git/objects/01/23456789abcdef0123456789abcdef01234567": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "4a53117119a4c71aa6e2f5b42f0745ff02c8cf22cbc4dc4ac9542e643896d9b8",
+              "size": 300
+            },
+            "/.git/objects/pack": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/.git/refs": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/.git/refs/heads": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/.git/refs/heads/main": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "3d51eb31d2eaa0c0163e0e6e240f4370d06d484c91f4db87d14778c6140c67e3",
+              "size": 41
+            },
+            "/.gitignore": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "de5185a4083f817943cc27f76b1a5ab7060b525e2870bc4558385f441cd09566",
+              "size": 13
+            },
+            "/HOTFIX": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "3c8573979c73a09adf425351fd34f0acc910f7ef97fe12a5e0e393cd467ea2fb",
+              "size": 7
+            },
+            "/README.md": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "07cf0c0cbd08911c564eb12f3cbd6b5b509a36d227c7a3193f16d04a4ecc879c",
+              "size": 54
+            },
+            "/bin": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/bin/run.sh": {
+              "kind": "file",
+              "mode": "0755",
+              "sha256": "a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35",
+              "size": 19
+            },
+            "/build": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/build/out.o": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "b354da2c1ac9e4dc04b58d168ed58c6e4e862774cd91a28a380a943019b00f7e",
+              "size": 512
+            },
+            "/dangling-link": {
+              "kind": "symlink",
+              "mode": "0777",
+              "target": "missing/target"
+            },
+            "/data": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/data/large.bin": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "eb56eafd30d58302cbc38130eb923794c6ac72de936ab5c8b2f06544b20fee88",
+              "size": 1572864
+            },
+            "/debug.log": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "b022f5b9ba5ad1d669aa607cebc31701a935d90f96ab00945a939182e31e5c21",
+              "size": 17
+            },
+            "/docs": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/docs/src-dir-link": {
+              "kind": "symlink",
+              "mode": "0777",
+              "target": "../src"
+            },
+            "/docs/ünïcødé-名前.txt": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "f6bda4bb1378be4351d27fc74bdbe1db18866e938dbbaab07215d90a342f20d4",
+              "size": 37
+            },
+            "/données": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/données/été.md": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "48b1abd43f44834d24dc243de1fb8ba8a370b5975fa70ff7ae72f70b3af889fb",
+              "size": 8
+            },
+            "/empty": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/link-to-readme": {
+              "kind": "symlink",
+              "mode": "0777",
+              "target": "README.md"
+            },
+            "/notes": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/notes/config.json": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "dfe79ce00574b1e2a9add54eab30b176e40d82f0079458969365e03cfcec3622",
+              "size": 7935
+            },
+            "/secret.key": {
+              "kind": "file",
+              "mode": "0600",
+              "sha256": "d7257c641d8d9492a98756b875389ee1c3de227f26c5cc5e579a36c9913b6926",
+              "size": 129
+            },
+            "/src": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/src/app-hardlink.py": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "1f1bd722ae6636c03ea589ee9bd6eacd1e63d583beea04b87b649ec2288b7685",
+              "size": 2213,
+              "hard_links": [
+                "/src/app-hardlink.py",
+                "/src/app.py"
+              ]
+            },
+            "/src/app.py": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "1f1bd722ae6636c03ea589ee9bd6eacd1e63d583beea04b87b649ec2288b7685",
+              "size": 2213,
+              "hard_links": [
+                "/src/app-hardlink.py",
+                "/src/app.py"
+              ]
+            },
+            "/src/util.py": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "9df260636b2de8419543f6373641204221b295ac7c9dbf71a0e5d8ed161a7f8c",
+              "size": 2218
+            }
+          }
+        },
+        "other": {
+          "head": "12e2af139266a51e7a7c1150b45e0257ee78536f5fd8238182264e4c242cc8918d",
+          "commits": [
+            "12867f1e70b1805079b03e35bb7bcca116fac5638b1f27b1eb95f0ab582fb9b341",
+            "12e2af139266a51e7a7c1150b45e0257ee78536f5fd8238182264e4c242cc8918d"
+          ],
+          "files": {
+            "/.git": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/.git/HEAD": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "28d25bf82af4c0e2b72f50959b2beb859e3e60b9630a5e8c603dad4ddb2b6e80",
+              "size": 21
+            },
+            "/.git/config": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "850b95ebbbb9dc7827cb07d1099222cebf6e0d98f7294879fbdbb49c1fc6de64",
+              "size": 50
+            },
+            "/.git/objects": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/.git/objects/01": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/.git/objects/01/23456789abcdef0123456789abcdef01234567": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "4a53117119a4c71aa6e2f5b42f0745ff02c8cf22cbc4dc4ac9542e643896d9b8",
+              "size": 300
+            },
+            "/.git/objects/pack": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/.git/refs": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/.git/refs/heads": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/.git/refs/heads/main": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "3d51eb31d2eaa0c0163e0e6e240f4370d06d484c91f4db87d14778c6140c67e3",
+              "size": 41
+            },
+            "/.gitignore": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "de5185a4083f817943cc27f76b1a5ab7060b525e2870bc4558385f441cd09566",
+              "size": 13
+            },
+            "/README.md": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "07cf0c0cbd08911c564eb12f3cbd6b5b509a36d227c7a3193f16d04a4ecc879c",
+              "size": 54
+            },
+            "/bin": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/bin/run.sh": {
+              "kind": "file",
+              "mode": "0755",
+              "sha256": "a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35",
+              "size": 19
+            },
+            "/build": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/build/out.o": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "b354da2c1ac9e4dc04b58d168ed58c6e4e862774cd91a28a380a943019b00f7e",
+              "size": 512
+            },
+            "/dangling-link": {
+              "kind": "symlink",
+              "mode": "0777",
+              "target": "missing/target"
+            },
+            "/data": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/data/large.bin": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "eb56eafd30d58302cbc38130eb923794c6ac72de936ab5c8b2f06544b20fee88",
+              "size": 1572864
+            },
+            "/debug.log": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "b022f5b9ba5ad1d669aa607cebc31701a935d90f96ab00945a939182e31e5c21",
+              "size": 17
+            },
+            "/docs": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/docs/src-dir-link": {
+              "kind": "symlink",
+              "mode": "0777",
+              "target": "../src"
+            },
+            "/docs/ünïcødé-名前.txt": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "f6bda4bb1378be4351d27fc74bdbe1db18866e938dbbaab07215d90a342f20d4",
+              "size": 37
+            },
+            "/données": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/données/été.md": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "48b1abd43f44834d24dc243de1fb8ba8a370b5975fa70ff7ae72f70b3af889fb",
+              "size": 8
+            },
+            "/empty": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/link-to-readme": {
+              "kind": "symlink",
+              "mode": "0777",
+              "target": "README.md"
+            },
+            "/notes": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/notes/config.json": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "dfe79ce00574b1e2a9add54eab30b176e40d82f0079458969365e03cfcec3622",
+              "size": 7935
+            },
+            "/notes/other-config.json": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "66ccb330059c0376e8d437da55dd9c4683e9d96b90948a015616deb39a5a7601",
+              "size": 7924
+            },
+            "/other.txt": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "356382d2a8679573b45027111bd22debdc4d16346f8f74bc9591af1daace7408",
+              "size": 22
+            },
+            "/secret.key": {
+              "kind": "file",
+              "mode": "0600",
+              "sha256": "d7257c641d8d9492a98756b875389ee1c3de227f26c5cc5e579a36c9913b6926",
+              "size": 129
+            },
+            "/src": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/src/app-hardlink.py": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "1f1bd722ae6636c03ea589ee9bd6eacd1e63d583beea04b87b649ec2288b7685",
+              "size": 2213,
+              "hard_links": [
+                "/src/app-hardlink.py",
+                "/src/app.py"
+              ]
+            },
+            "/src/app.py": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "1f1bd722ae6636c03ea589ee9bd6eacd1e63d583beea04b87b649ec2288b7685",
+              "size": 2213,
+              "hard_links": [
+                "/src/app-hardlink.py",
+                "/src/app.py"
+              ]
+            },
+            "/src/util.py": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "9df260636b2de8419543f6373641204221b295ac7c9dbf71a0e5d8ed161a7f8c",
+              "size": 2218
+            }
+          }
+        },
+        "ws": {
+          "head": "12f89213cfb442438c95b016d2eba612ff8f21d26fbddeb29de7180377083ceaab",
+          "commits": [
+            "12bc21c896a1b7f72db6ce650e3280d0fe976fa73671eb752f19e7ca2c58e1e204",
+            "12bd201c2110721ab628ae19b66d1142d39c0eb55a01973b94b0e4016df2bd0c93",
+            "1238be1a74c4c70675c372034ed86c3f02d3f7ccbf50fb7abb0805dcd007d36dcf",
+            "12f89213cfb442438c95b016d2eba612ff8f21d26fbddeb29de7180377083ceaab"
+          ],
+          "files": {
+            "/.git": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/.git/HEAD": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "28d25bf82af4c0e2b72f50959b2beb859e3e60b9630a5e8c603dad4ddb2b6e80",
+              "size": 21
+            },
+            "/.git/config": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "c36286e3d0f906969be55fd67045a06d2ae06c3120ea19cc736dc827ecfcac18",
+              "size": 59
+            },
+            "/.git/objects": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/.git/objects/01": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/.git/objects/01/23456789abcdef0123456789abcdef01234567": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "4a53117119a4c71aa6e2f5b42f0745ff02c8cf22cbc4dc4ac9542e643896d9b8",
+              "size": 300
+            },
+            "/.git/objects/pack": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/.git/refs": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/.git/refs/heads": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/.git/refs/heads/main": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "3d51eb31d2eaa0c0163e0e6e240f4370d06d484c91f4db87d14778c6140c67e3",
+              "size": 41
+            },
+            "/.gitignore": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "de5185a4083f817943cc27f76b1a5ab7060b525e2870bc4558385f441cd09566",
+              "size": 13
+            },
+            "/HOTFIX": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "3c8573979c73a09adf425351fd34f0acc910f7ef97fe12a5e0e393cd467ea2fb",
+              "size": 7
+            },
+            "/README.md": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "8ec995fe90e037dd31af8760f92de317a3d9840c266d4e821c741ccc39c5d3b8",
+              "size": 69
+            },
+            "/bin": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/bin/run.sh": {
+              "kind": "file",
+              "mode": "0755",
+              "sha256": "a4e0317eafab5cf1bc4a0041c7c8aeb6ece56fe72e7b2b3017a8a6574614cd35",
+              "size": 19
+            },
+            "/bin/tool.sh": {
+              "kind": "file",
+              "mode": "0755",
+              "sha256": "bf664cf84f00f6ed76164c8457fdeaf8e4dee547226e9ffcf8274e2d2246fed9",
+              "size": 20
+            },
+            "/build": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/build/out.o": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "b354da2c1ac9e4dc04b58d168ed58c6e4e862774cd91a28a380a943019b00f7e",
+              "size": 512
+            },
+            "/dangling-link": {
+              "kind": "symlink",
+              "mode": "0777",
+              "target": "missing/target"
+            },
+            "/data": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/data/large.bin": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "eb56eafd30d58302cbc38130eb923794c6ac72de936ab5c8b2f06544b20fee88",
+              "size": 1572864
+            },
+            "/debug.log": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "b022f5b9ba5ad1d669aa607cebc31701a935d90f96ab00945a939182e31e5c21",
+              "size": 17
+            },
+            "/docs": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/docs/readme-link": {
+              "kind": "symlink",
+              "mode": "0777",
+              "target": "../README.md"
+            },
+            "/docs/src-dir-link": {
+              "kind": "symlink",
+              "mode": "0777",
+              "target": "../src"
+            },
+            "/docs/ünïcødé-名前.txt": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "f6bda4bb1378be4351d27fc74bdbe1db18866e938dbbaab07215d90a342f20d4",
+              "size": 37
+            },
+            "/docs/ワークスペース.txt": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "0cc27c6624143e9096e542b8f8920a35603c63d91cc9b4f51d8b1b2eb2dbb12d",
+              "size": 29
+            },
+            "/données": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/données/été.md": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "48b1abd43f44834d24dc243de1fb8ba8a370b5975fa70ff7ae72f70b3af889fb",
+              "size": 8
+            },
+            "/empty": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/forced.txt": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "7e3b822bbdabebed4f2c9623d6cd4b3b8197a19a26d33b4ef9c2b9aad56929be",
+              "size": 7
+            },
+            "/link-to-readme": {
+              "kind": "symlink",
+              "mode": "0777",
+              "target": "README.md"
+            },
+            "/new.log": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "66f22f7c6281ce8dfd93723cb4adab1f7203001addeb075c41e2b80dbd9cf843",
+              "size": 8
+            },
+            "/notes": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/notes/config.json": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "17f9a5d0b4b6a505a847b176738da303a13c0c88e0102395c0c7d3d3c2cd0cc1",
+              "size": 7919
+            },
+            "/private.txt": {
+              "kind": "file",
+              "mode": "0600",
+              "sha256": "25bc6f78b121a07272cc30e64fcac1bafac8b7fe6c72fdf8526caf15a4c6b7b9",
+              "size": 8
+            },
+            "/src": {
+              "kind": "dir",
+              "mode": "0755"
+            },
+            "/src/app-hardlink.py": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "1f1bd722ae6636c03ea589ee9bd6eacd1e63d583beea04b87b649ec2288b7685",
+              "size": 2213,
+              "hard_links": [
+                "/src/app-hardlink.py",
+                "/src/app-link2.py",
+                "/src/app.py"
+              ]
+            },
+            "/src/app-link2.py": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "1f1bd722ae6636c03ea589ee9bd6eacd1e63d583beea04b87b649ec2288b7685",
+              "size": 2213,
+              "hard_links": [
+                "/src/app-hardlink.py",
+                "/src/app-link2.py",
+                "/src/app.py"
+              ]
+            },
+            "/src/app.py": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "1f1bd722ae6636c03ea589ee9bd6eacd1e63d583beea04b87b649ec2288b7685",
+              "size": 2213,
+              "hard_links": [
+                "/src/app-hardlink.py",
+                "/src/app-link2.py",
+                "/src/app.py"
+              ]
+            },
+            "/src/util.py": {
+              "kind": "file",
+              "mode": "0644",
+              "sha256": "9df260636b2de8419543f6373641204221b295ac7c9dbf71a0e5d8ed161a7f8c",
+              "size": 2218
+            },
+            "/ws-empty": {
+              "kind": "dir",
+              "mode": "0700"
+            }
+          }
+        }
+      },
+      "commit_count": 19
+    }
+  },
+  "removed_branches": {
+    "web": {
+      "scratch": "removed before the compaction, which freed it",
+      "dropped": "removed after it"
+    }
+  },
+  "notes": [
+    "the old build's `project init` imports hard-linked host files as separate files (distinct inodes); the fixture's hard links come from `ln` in a mounted Workspace (web ws)",
+    "scenario.events names notable Commits: the merge, the forced publish and the forced Workspace Commit with the heads they displaced",
+    "the Store stayed on this host (linux-host) and the Workspace Commits went through a Workspace mounted on it (`workspace mount --host`, Sandbox `host`): no machine ran",
+    "the host Store daemon ended by itself once idle and left store.sqlite closed",
+    "store.sqlite is the Store's file on this host once nothing held it: closed, no -wal or -shm, journal_mode delete in its header",
+    "files: content, size and symlink targets from the old build's `project export` of each Branch head; kind and mode from its `file stat`; hard_links lists paths whose `file stat` shares one inode"
+  ]
+}

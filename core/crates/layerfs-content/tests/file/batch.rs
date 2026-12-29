@@ -235,6 +235,34 @@ fn without_lengths_the_calls_are_a_wave_reads_calls() {
     }
 }
 
+/// Up to one wave of objects the lookahead searches its list, past that a map:
+/// on both sides of that edge every repeated payload finds its own object and
+/// is fetched once per call.
+#[test]
+fn repeated_payloads_find_their_object_around_one_wave() {
+    for distinct in [1, 31, 32, 33, 34, 65] {
+        let extents: Vec<(usize, u32)> = (0..3)
+            .flat_map(|slice| (0..distinct).map(move |index| (index, slice)))
+            .collect();
+        let (store, root, bytes, order) = build(&extents);
+        let (out, counters) = read(&store, root, bytes.len()).unwrap();
+        assert_eq!(out, bytes, "{distinct} payloads in waves");
+        assert_eq!(
+            (
+                counters.payload_batches_read,
+                counters.payload_ids_read,
+                counters.max_payload_batch
+            ),
+            waves(&order),
+            "{distinct} payloads in waves"
+        );
+        let sized = Sized::new(&store, Answer::Exact);
+        let (out, counters) = read(&sized, root, bytes.len()).unwrap();
+        assert_eq!(out, bytes, "{distinct} payloads with lengths");
+        assert_eq!(counters.payload_ids_read, distinct as u64);
+    }
+}
+
 #[test]
 fn with_lengths_calls_are_cut_by_bytes_within_the_budget() {
     let extents: Vec<(usize, u32)> = (0..2_048)
@@ -323,6 +351,20 @@ fn a_read_of_at_most_one_wave_asks_no_lengths() {
     assert_eq!(sized.lookups.get(), 0);
     assert_eq!(counters.payload_batches_read, 1);
     assert_eq!(counters.max_payload_batch, 32);
+}
+
+#[test]
+fn a_second_full_wave_can_reverse_the_same_slots() {
+    let mut extents: Vec<_> = (0..4)
+        .flat_map(|slice| (0..32).map(move |index| (index, slice)))
+        .collect();
+    extents.extend((0..32).rev().map(|index| (index, 0)));
+    let (store, root, bytes, _) = build(&extents);
+    let (out, counters) = read(&store, root, bytes.len()).unwrap();
+    assert_eq!(out, bytes);
+    assert_eq!(counters.payload_batches_read, 2);
+    assert_eq!(counters.payload_ids_read, 64);
+    assert_eq!(counters.length_lookups, 0);
 }
 
 /// Fails its call number `at`, of any kind, and counts every call.

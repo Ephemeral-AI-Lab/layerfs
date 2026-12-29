@@ -71,7 +71,7 @@ impl ExtentCursor {
                 u64::MAX,
                 &mut SinglePage(|id, _| {
                     *pages += 1;
-                    reader.read_canonical_scoped(id, scope.child("mapping.extents"))
+                    reader.read_canonical_shared_scoped(id, scope.child("mapping.extents"))
                 }),
             )?;
             let Some((from, to, slice)) = found else {

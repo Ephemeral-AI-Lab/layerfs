@@ -13,6 +13,7 @@ pub use crate::backend::postgresql::compact::{
 pub use crate::backend::postgresql::objects::probe::{
     reads as postgresql_reads, Outcome as PostgresReadOutcome, Read as PostgresRead,
 };
+pub use crate::backend::postgresql::objects::read::placed as postgresql_placed;
 pub use crate::backend::postgresql::session::pipeline::{
     Refusal as PipelineRefusal, Reply as PipelineReply, Request as PipelineRequest, UnitStatements,
 };
@@ -23,12 +24,37 @@ pub use crate::backend::sqlite::compact::{
     verify_inode_blocks, windows, PackLengths, PackScan, Rewritten, StagedLocators, Window,
     GAP_BYTES, SRC_MMAP_BYTES, WINDOW_BYTES,
 };
+pub use crate::backend::sqlite::metadata::locations::locate_width;
 pub use crate::gc::compact::{cap_delta_references, DELTA_BASE_REFERENCES_CAP};
 pub use crate::history::spill::{Space, BUDGET_BYTES, LEAST_BUDGET_BYTES};
+pub use crate::storage::spill::packs::{
+    room as pack_spill_room, spilled_bytes as pack_spill_bytes,
+};
 pub use crate::upgrade::chain::{
     check_chain as upgrade_check_chain, plan as upgrade_plan, run as upgrade_run,
     Step as UpgradeStep,
 };
+
+/// [`crate::MergeScratch::pack_spills`] with a process budget of
+/// `process_bytes` instead of `SPILL_PROCESS_BYTES` (#414).
+pub fn pack_spills_within(
+    scratch: &crate::MergeScratch,
+    process_bytes: usize,
+) -> Option<std::sync::Arc<dyn layerfs_storage::port::PackSpills>> {
+    scratch.pack_spills_within(process_bytes)
+}
+
+/// What a new pack spill file in `directory` names itself in its refusals
+/// (#414: "pack spill", not "merge spill").
+pub fn pack_spill_label(
+    directory: &std::path::Path,
+) -> Result<&'static str, layerfs_storage::port::PersistenceError> {
+    let folder = crate::storage::spill::packs::PackSpillFolder {
+        directory: directory.into(),
+        process_bytes: 0,
+    };
+    folder.file().map(|file| file.spill.what())
+}
 
 /// Last recorded failure from a Store's SQLite WAL checkpointer thread, if any.
 #[cfg(feature = "store-fault")]
@@ -41,12 +67,34 @@ pub type StepData = (i64, i64, &'static [(i64, i64)], &'static [&'static str]);
 
 /// The SQLite chain's steps, oldest first, and its floor.
 pub fn sqlite_upgrade_steps() -> (Vec<StepData>, i64) {
-    let steps = crate::backend::sqlite::upgrade::step::steps();
-    let data = steps
+    use crate::backend::sqlite::upgrade::step::{Chain, Shipped};
+    let data = Shipped::steps()
         .iter()
         .map(|s| (s.from, s.to, s.raw, s.variants))
         .collect();
-    (data, crate::backend::sqlite::upgrade::step::FLOOR)
+    (data, Shipped::FLOOR)
+}
+
+/// What a test needs to run a SQLite upgrade with a small step of its own:
+/// this release ships none.
+pub use crate::backend::sqlite::upgrade::step::{
+    Chain as SqliteUpgradeChain, Context as SqliteUpgradeContext,
+};
+
+/// [`crate::upgrade::upgrade_sqlite`] through the steps of `C`.
+pub fn sqlite_upgrade_through<C: SqliteUpgradeChain>(
+    path: &std::path::Path,
+    request: &crate::upgrade::UpgradeRequest<'_>,
+    phase: &mut dyn FnMut(&'static str),
+) -> Result<crate::upgrade::UpgradeReport, crate::upgrade::UpgradeError> {
+    crate::backend::sqlite::upgrade::run::upgrade_through::<C>(path, None, request, phase)
+}
+
+/// [`crate::upgrade::sqlite_format_evidence`] as the steps of `C` read it.
+pub fn sqlite_format_evidence_through<C: SqliteUpgradeChain>(
+    path: &std::path::Path,
+) -> Result<crate::upgrade::FormatEvidence, crate::upgrade::UpgradeError> {
+    crate::backend::sqlite::upgrade::run::evidence_through::<C>(path)
 }
 
 /// `(schema, acquisition * 3 + layout)` of a SQLite `user_version`.
@@ -54,38 +102,13 @@ pub fn sqlite_decode_user_version(user_version: i64) -> Option<(i64, i64)> {
     crate::backend::sqlite::upgrade::format::decode(user_version)
 }
 
-/// For a schema-5 `user_version`: the last step's frozen target source and
+/// For a schema-5 `user_version`: the frozen source of the latest schema and
 /// the source this build's schema constants write.
 pub fn sqlite_target_and_current_source(user_version: i64) -> (String, String) {
     let selection = crate::backend::sqlite::upgrade::verify::selection(user_version);
     (
         crate::backend::sqlite::upgrade::frozen::source_v5(user_version),
         crate::backend::sqlite::schema::source(selection),
-    )
-}
-
-/// The frozen schema-2 (d) source of a schema-2 `user_version`.
-pub fn sqlite_v2_source(user_version: i64) -> String {
-    crate::backend::sqlite::upgrade::frozen::source_v2(user_version)
-}
-
-/// The frozen schema-3 source of a schema-3 `user_version` and the
-/// `(type, name, sql)` rows a fresh schema-3 Store of it has.
-pub fn sqlite_v3_source_and_rows(user_version: i64) -> (String, Vec<(String, String, String)>) {
-    use crate::backend::sqlite::upgrade::frozen;
-    (
-        frozen::source_v3(user_version),
-        frozen::rows_v3(user_version).expect("the frozen schema-3 scripts build"),
-    )
-}
-
-/// The frozen schema-4 source of a schema-4 `user_version` and the
-/// `(type, name, sql)` rows a fresh schema-4 Store of it has.
-pub fn sqlite_v4_source_and_rows(user_version: i64) -> (String, Vec<(String, String, String)>) {
-    use crate::backend::sqlite::upgrade::frozen;
-    (
-        frozen::source_v4(user_version),
-        frozen::rows_v4(user_version).expect("the frozen schema-4 scripts build"),
     )
 }
 
@@ -96,6 +119,11 @@ pub fn decode_value_block(
     body: &[u8],
 ) -> Result<Vec<[u8; layerfs_content::inode_leaf::INODE_VALUE_BYTES]>, BackendError> {
     crate::storage::blocks::values::decode(first, last, body)
+}
+
+/// The sum that ends a block's body (`blocks::frame::crc32c`).
+pub fn block_sum(body: &[u8]) -> u32 {
+    crate::storage::blocks::frame::crc32c(body)
 }
 
 /// One binding hint block's hints (`blocks::hints::decode`).
@@ -118,6 +146,98 @@ pub fn postgresql_barrier_key(schema: &str) -> (i32, i32) {
 /// explain its plans and run it against an oracle.
 pub fn postgresql_values_sql(schema: &str) -> String {
     crate::backend::postgresql::metadata::values::values_sql(schema)
+}
+
+/// The two statements of a full open check that read the schema's tables
+/// (`postgresql::schema`), so a test can compare them with the information
+/// schema's views.
+pub fn postgresql_open_texts() -> [&'static str; 2] {
+    use crate::backend::postgresql::schema::{COLUMNS, TABLE_NAMES};
+    [TABLE_NAMES, COLUMNS]
+}
+
+/// Statements that a connection may run by one plan for any values, as the
+/// sessions of a Store send them ([`postgresql_kept_texts`]).
+pub struct KeptTexts {
+    /// The reads by key that show the planner no array, each by a short name.
+    pub reads: Vec<(&'static str, String)>,
+    /// The history's reads of many rows by key, whose values the planner sees.
+    pub history: Vec<(&'static str, String)>,
+    /// What begins the transaction of a publish, a fused Commit or a mount,
+    /// and what each sends in it.
+    pub publish_begin: String,
+    pub publish: Vec<(&'static str, String)>,
+}
+
+/// The [`KeptTexts`] of the Store of `handles`, so a test can explain them.
+pub fn postgresql_kept_texts(handles: &crate::PostgresHandles) -> KeptTexts {
+    use crate::backend::postgresql::{history, metadata, objects, session::prepare::fenced};
+    use metadata::{chains, locations};
+    use objects::{publish, publish_flight, read};
+    let settings = &handles.storage.session.settings;
+    let schema = &settings.schema;
+    let alone = |sql: &str| fenced(&sql.replace("{schema}", schema), schema);
+    let names = [
+        "chains",
+        "chains and packs",
+        "ranges",
+        "values",
+        "packs",
+        "chains and groups",
+    ];
+    let mut reads: Vec<_> = names
+        .into_iter()
+        .zip(history::mount::reader_texts(schema))
+        .collect();
+    reads.extend([
+        ("locate", alone(locations::LOCATE)),
+        ("locate twice", alone(&locations::diagnostic_sql())),
+        (
+            "chains and base packs",
+            history::mount::with_roots(chains::WHOLE_PACKS, schema),
+        ),
+        ("ranges each", alone(&read::classified_sql(schema))),
+        ("whole packs", alone(&read::read_sql(schema))),
+        ("heads ahead", read::expect_sql(schema)),
+        ("prefixes", read::prefixes_sql(schema)),
+    ]);
+    let named = |key| {
+        let sql = history::statements::arrays(key).or(history::statements::qualified(key));
+        alone(&sql.expect("a shipped statement").replace("{s}", schema))
+    };
+    let names = [
+        "packs", "rows", "head", "hints", "Commit", "line", "new line", "advance", "epoch",
+    ];
+    let mut writes: Vec<_> = names
+        .into_iter()
+        .zip(history::fused::texts(schema))
+        .collect();
+    let mount = history::mount::insert_sql().expect("a shipped statement");
+    writes.extend([
+        ("plain rows", publish::ROWS.to_owned()),
+        ("lists to clear", publish_flight::r5_clear_sql(schema)),
+        ("mount", mount),
+    ]);
+    KeptTexts {
+        reads,
+        history: vec![
+            ("hint blocks", named("hint_blocks_of_groups")),
+            ("newest hint blocks", named("hint_blocks_recent")),
+            ("publications", named("layerstack_publications")),
+            ("Commits by prefix", named("commit_identity_range")),
+            ("Layers by prefix", named("layerstack_identity_range")),
+        ],
+        publish_begin: settings.publish_begin(),
+        publish: writes,
+    }
+}
+
+/// The statements of the Store in `schema` that are sent as a transaction of
+/// one message (`postgresql::session::alone`), so a test can run them outside
+/// of one.
+pub fn postgresql_alone_texts(schema: &str) -> [String; 2] {
+    use crate::backend::postgresql::metadata::allocation::{alone_sql, give_back_sql};
+    [alone_sql(schema), give_back_sql(schema)]
 }
 
 /// One pipelined flight on the session of `handles`
@@ -285,38 +405,24 @@ pub fn postgresql_upgrade_steps() -> (Vec<StepData>, i64) {
 /// frozen target source and the source this build's schema constants write.
 pub fn postgresql_target_and_current_source(acquisition: bool) -> (String, String) {
     (
-        crate::backend::postgresql::upgrade::frozen::source_v6(acquisition),
+        crate::backend::postgresql::upgrade::frozen::source_v8(acquisition),
         crate::backend::postgresql::schema::recorded_source(acquisition),
     )
 }
 
-/// The frozen PostgreSQL column definitions of a schema-3 Store and of one
-/// the chain 3 -> 4 -> 5 -> 6 brought to the latest schema.
-pub fn postgresql_step_columns(acquisition: bool) -> (String, String) {
-    use crate::backend::postgresql::upgrade::frozen;
-    (
-        frozen::columns_v3(acquisition),
-        frozen::columns_v6(acquisition, true),
-    )
+/// The frozen PostgreSQL column definition of a latest-schema Store that was
+/// upgraded from schema 3.
+pub fn postgresql_upgraded_columns(acquisition: bool) -> String {
+    crate::backend::postgresql::upgrade::frozen::columns_v8(acquisition, true)
 }
 
-/// The frozen schema-4 PostgreSQL source and the column definitions of a
-/// fresh schema-4 Store (the shape step 4 -> 5 recognizes as `"4"`).
-pub fn postgresql_v4_source_and_columns(acquisition: bool) -> (String, String) {
+/// The frozen schema-6 PostgreSQL source and the column definitions of a
+/// fresh schema-6 Store (the shape step 6 -> 7 recognizes as `"6"`).
+pub fn postgresql_v6_source_and_columns(acquisition: bool) -> (String, String) {
     use crate::backend::postgresql::upgrade::frozen;
     (
-        frozen::source_v4(acquisition),
-        frozen::columns_v4_of(acquisition, false),
-    )
-}
-
-/// The frozen schema-5 PostgreSQL source and the column definitions of a
-/// fresh schema-5 Store (the shape step 5 -> 6 recognizes as `"5"`).
-pub fn postgresql_v5_source_and_columns(acquisition: bool) -> (String, String) {
-    use crate::backend::postgresql::upgrade::frozen;
-    (
-        frozen::source_v5(acquisition),
-        frozen::columns_v5(acquisition, false),
+        frozen::source_v6(acquisition),
+        frozen::columns_v6(acquisition, false),
     )
 }
 

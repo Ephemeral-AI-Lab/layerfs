@@ -188,7 +188,7 @@ fn merge_records_past_resident(
                 after = window.last().copied();
             }
             assert_eq!(seen as u32, total - 1);
-            let first = records.first_keys(7, Some(key(1).key)).unwrap();
+            let first = records.keys_after(7, Some(key(1).key)).unwrap();
             assert_eq!(first.first(), Some(&key(2).key));
             assert!(records.keys_after(8, None).unwrap().is_empty());
             records.work()

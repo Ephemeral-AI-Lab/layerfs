@@ -4,13 +4,14 @@
 //! reads stays. Public engine API only.
 use crate::support::fixture as payload_support;
 use layerfs_overlay::*;
-use payload_support::Temp;
+use payload_support::{kernel_close_open_file, kernel_open_file, Temp};
 use std::sync::Arc;
 
 const DIRECTORY: u64 = 50;
 /// A file the immutable base holds: it has no row until a job writes one.
 const BASE: u64 = 60;
-const BYTES: &[u8] = b"next version";
+/// The shortest content a digest is kept for.
+const BYTES: &[u8] = &[7; DIGEST_FLOOR as usize];
 
 fn node(serial: u64, kind: InodeKind, size: u64, nlink: u64) -> Inode {
     Inode {
@@ -28,7 +29,6 @@ fn node(serial: u64, kind: InodeKind, size: u64, nlink: u64) -> Inode {
         inherited_cutoff: 0,
         born: 0,
         entries: u64::from(kind == InodeKind::Directory),
-        subdirs: 0,
     }
 }
 fn directory() -> Inode {
@@ -134,6 +134,49 @@ fn digest() -> Option<[u8; 32]> {
 }
 
 #[test]
+fn the_predecessors_of_a_page_are_answered_with_one_statement_over_their_serials() {
+    let (_temp, db) = opened(223);
+    // Every file but each fifth is put in place of a base file by a rename.
+    let files = 10_000..11_500_u64;
+    let replaced = |serial: u64| (serial % 5 != 0).then_some(serial - 9_000);
+    for serial in files.clone() {
+        apply(
+            &db,
+            Changes {
+                created: Some(serial),
+                inodes: vec![directory(), file(serial, 0)],
+                directory_entries: vec![bound(&format!("n{serial}"), serial)],
+                ..Changes::default()
+            },
+        );
+        if let Some(base) = replaced(serial) {
+            let (from, to) = (format!("n{serial}"), format!("b{base}"));
+            rename_over(&db, serial, &from, base, &to);
+        }
+    }
+    let capture = db.capture().unwrap();
+    let reader = db.acquire_captured_reader(capture, 1).unwrap();
+    // Between the first and the last file asked for lie 819 records, or all
+    // 1,200: more than one page of them.
+    for (step, statements) in [(1, 1), (2, 2), (64, 2)] {
+        let asked: Vec<u64> = files.clone().step_by(step).take(PAGE_ROWS).collect();
+        let before = db.diagnostics();
+        let answer = db.captured_predecessors(reader, &asked).unwrap();
+        let work = db.diagnostics().since(&before);
+        let expected: Vec<_> = asked.iter().map(|serial| replaced(*serial)).collect();
+        assert_eq!(answer, expected, "each {step}. file");
+        let executed = work.statements[StatementKind::Capture as usize].executions;
+        assert_eq!(executed, statements, "each {step}. file");
+    }
+    assert!(db.captured_predecessors(reader, &[]).unwrap().is_empty());
+    assert!(matches!(
+        db.captured_predecessors(reader, &[10_002, 10_001]),
+        Err(OverlayError::Invalid("captured predecessor window"))
+    ));
+    db.release_captured_reader(reader).unwrap();
+}
+
+#[test]
 fn repeated_commits_and_cleanup_leave_no_digest_or_predecessor() {
     let (_temp, db) = opened(221);
     let mut current = BASE;
@@ -198,9 +241,7 @@ fn an_unlinked_open_file_leaves_no_digest_after_its_last_close() {
     put(&db, 100, "f");
     assert_eq!(rows(&db).1, 1);
     let source = db.acquire_base_source(2).unwrap();
-    let open = db
-        .open_file(source, 1, &file(100, BYTES.len() as u64), true)
-        .unwrap();
+    let open = kernel_open_file(&db, 1, &file(100, BYTES.len() as u64), true);
     let publication = db
         .apply(
             source,
@@ -212,7 +253,7 @@ fn an_unlinked_open_file_leaves_no_digest_after_its_last_close() {
         .unwrap();
     db.reply_attempted(publication).unwrap();
     db.release_base_source(source).unwrap();
-    db.close_file(open).unwrap();
+    kernel_close_open_file(&db, open).unwrap();
     // The tombstone in the active generation stays until a Commit retires it.
     let capture = db.capture().unwrap();
     db.install(capture, [3; 32]).unwrap();

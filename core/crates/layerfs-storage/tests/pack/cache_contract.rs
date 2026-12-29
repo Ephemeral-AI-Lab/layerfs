@@ -1,5 +1,6 @@
 //! Public cache behavior: capacity release, cohort protection and owner lifetime.
 use layerfs_storage::{encoding::PackCache, policy};
+use std::sync::Arc;
 
 #[test]
 fn pressure_evicts_only_cold_bodies_and_keeps_recent_siblings() {
@@ -67,4 +68,33 @@ fn singleton_is_isolated_and_new_owner_has_no_retained_input() {
     cache.clear();
     assert_eq!(cache.retained_bytes(), 0);
     assert!(!PackCache::new().contains_key(&3));
+}
+
+/// A whole body the cache admits is its caller's own body, not a copy (#393):
+/// eviction gives up the cache's reference and charge, and the last holder's
+/// drop is what frees the bytes.
+#[test]
+fn whole_body_is_shared_until_the_last_owner_drops() {
+    let mut cache = PackCache::new();
+    let body = Arc::new(vec![7; policy::PACK_LIMIT]);
+    let weak = Arc::downgrade(&body);
+    cache.insert(1, Arc::clone(&body)).unwrap();
+    assert!(Arc::ptr_eq(cache.get(&1).unwrap(), &body));
+    assert!(Arc::ptr_eq(&cache.remove(&1).unwrap(), &body));
+    assert_eq!(cache.retained_bytes(), 0);
+
+    cache.insert(1, Arc::clone(&body)).unwrap();
+    for id in 2..=9 {
+        cache.insert(id, vec![8; policy::PACK_LIMIT]).unwrap();
+    }
+    assert!(cache.get(&1).is_none());
+    assert_eq!(cache.work().evictions, 1);
+    assert_eq!(cache.retained_bytes(), policy::DEPENDENCY_PACK_CACHE_BYTES);
+    let kept = weak
+        .upgrade()
+        .expect("eviction leaves the body to its other holder");
+    assert_eq!(kept.len(), policy::PACK_LIMIT);
+    drop(kept);
+    drop(body);
+    assert!(weak.upgrade().is_none(), "the last holder's drop frees it");
 }

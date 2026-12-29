@@ -128,6 +128,76 @@ pub fn checked(history: &dyn HistoryCatalog, stack: LayerStackId) -> Vec<NodeId>
     heads
 }
 
+/// Hides a path as `store-service` does: admitted, with every head checked.
+/// An unknown project names no head.
+pub fn hide_path(
+    history: &dyn HistoryCatalog,
+    request: &layerfs_history::PathRemovalRequest,
+) -> layerfs_history::HistoryResult<layerfs_history::PathRemovalOutcome> {
+    use layerfs_history::{GcIntent, GcIntentKind, GcScopeKind};
+    let intent = GcIntent::operation(
+        [0x6d; 16],
+        GcIntentKind::Removal,
+        GcScopeKind::Project,
+        request.stack.as_slice(),
+    )
+    .named(Some("shop"), None);
+    let heads = match history.layer_stack(request.stack)? {
+        Some(_) => checked(history, request.stack),
+        None => Vec::new(),
+    };
+    history.gc_remove_path(request, &heads, &intent)
+}
+
+/// Statements that take one project's history rows away for good, as only a
+/// compaction does; `stack` is its id as a literal. The caller runs them in one
+/// transaction with deferred foreign keys, after the Store totals.
+pub fn project_row_deletes(stack: &str) -> String {
+    let runs = format!(
+        "SELECT l.run FROM commit_lineage l JOIN \"commit\" c ON c.commit_id=l.commit_id \
+         WHERE c.layer_stack_id={stack}"
+    );
+    format!(
+        "DELETE FROM absorbed WHERE run IN ({runs});
+         DELETE FROM reach WHERE key={stack} OR key IN ({runs});
+         DELETE FROM commit_lineage WHERE commit_id IN \
+             (SELECT commit_id FROM \"commit\" WHERE layer_stack_id={stack});
+         DELETE FROM layer_lineage WHERE layer_stack_id={stack};
+         DELETE FROM branch WHERE layer_stack_id={stack};
+         DELETE FROM \"commit\" WHERE layer_stack_id={stack};
+         DELETE FROM layer WHERE layer_stack_id={stack};
+         DELETE FROM layer_stack WHERE layer_stack_id={stack};"
+    )
+}
+
+/// The logical bytes of one project's Layers and Commits.
+pub fn project_logical(stack: &str) -> String {
+    format!(
+        "(SELECT coalesce(sum(logical),0) FROM layer WHERE layer_stack_id={stack})+\
+         (SELECT coalesce(sum(logical),0) FROM \"commit\" WHERE layer_stack_id={stack})"
+    )
+}
+
+/// The project's rows gone from a SQLite Store another handle has open.
+pub fn delete_project_rows(path: &std::path::Path, stack: LayerStackId) {
+    let mut literal = String::from("X'");
+    for byte in stack.as_slice() {
+        std::fmt::Write::write_fmt(&mut literal, format_args!("{byte:02X}")).unwrap();
+    }
+    let stack = literal + "'";
+    let sql = rusqlite::Connection::open(path).unwrap();
+    sql.busy_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    sql.execute_batch(&format!(
+        "BEGIN IMMEDIATE; PRAGMA defer_foreign_keys=ON;
+         UPDATE store_totals SET logical=logical-({}) WHERE id=1;
+         {} COMMIT;",
+        project_logical(&stack),
+        project_row_deletes(&stack)
+    ))
+    .unwrap();
+}
+
 // Test-only public API fixture facade; no engine imports in domain source.
 pub mod sqlite {
     use layerfs_history::{HistoryCatalogConfig, HistoryError, HistoryResult};
@@ -167,4 +237,5 @@ pub mod doctor;
 pub mod marks;
 pub mod metrics;
 pub mod pg;
+pub mod small_step;
 pub mod upgrade;

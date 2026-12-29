@@ -4,7 +4,7 @@
 //! prints it first on stderr); a `sleep 600` started by one process (a
 //! `layerfs` command) is cancelled by another (this test) and its exec
 //! answers `cancelled` with its background children gone; cancelling an
-//! ended command answers `already_ended`; unmount and close are refused
+//! ended command answers `already_ended`; Sandbox close is refused
 //! `Busy` while a command runs and `force` cancels it first; a stale record
 //! (its owner gone) is ended, removed and logged. While that command runs,
 //! `sandbox.get` from this other process lists it under its Workspace's
@@ -18,7 +18,6 @@
 use layerfs_api::home;
 use layerfs_protocol::sdk::SdkValue;
 use std::io::{BufRead, BufReader};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -27,11 +26,7 @@ use std::time::{Duration, Instant};
 const LAYERFS: &str = env!("CARGO_BIN_EXE_layerfs");
 
 fn tempdir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("lfs-cli-cancel-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
+    crate::common::tempdir(&format!("cancel-{tag}"))
 }
 
 fn t(s: &str) -> SdkValue {
@@ -270,8 +265,7 @@ fn exec_ids_records_and_cancel_on_native() {
         _ => panic!("{got:?}"),
     };
     assert_eq!(stats.get_int("overlay_bytes"), Some(bytes), "{got:?}");
-    // ...unmount and close are refused while it runs
-    assert_eq!(refused(&home, "workspace.unmount", &[ws()]), "Busy");
+    // ...Sandbox close is refused while it runs
     assert_eq!(
         refused(&home, "sandbox.remove", &[("sandbox", t("s1"))]),
         "Busy"
@@ -351,14 +345,10 @@ fn exec_ids_records_and_cancel_on_native() {
         ]),
     )
     .unwrap();
-    // force: a second command is cancelled first; the stale one is ended
+    // Unmount: a second command is cancelled first; the stale one is ended
     let (second, long_2) = started(&home, "s1:w", "sleep 600");
     recorded(&execs.join(format!("{long_2}.json")));
-    ok(
-        &home,
-        "workspace.unmount",
-        &[ws(), ("force", SdkValue::Bool(true))],
-    );
+    ok(&home, "workspace.unmount", &[ws()]);
     let answer = answered(second);
     assert!(answer.contains("\"cancelled\":true"), "{answer}");
     let status = orphan.wait().unwrap();

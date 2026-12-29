@@ -7,8 +7,7 @@ use layerfs_content::{
     ObjectId, ObjectRole,
 };
 use support::{
-    disabled_scope, noise, patterned, repeat, CountingSource, FailingAfter, MemoryStore,
-    TrackingConsumer,
+    disabled_scope, noise, repeat, CountingSource, FailingAfter, MemoryStore, TrackingConsumer,
 };
 
 fn stream<R: std::io::Read>(
@@ -60,15 +59,6 @@ fn input_requests_stay_bounded_by_the_declared_windows() {
         bytes.len() as u64,
         "the source was read exactly once, with no re-read and no over-read"
     );
-}
-
-#[test]
-fn a_short_source_is_a_definitive_whole_file_result() {
-    let mut consumer = MemoryStore::new();
-    let bytes = patterned(4_000);
-    let constructed = stream(bytes.as_slice(), &mut consumer).unwrap();
-    assert_eq!(constructed.logical_len, 4_000);
-    assert_eq!(consumer.roles(), vec![ObjectRole::WholeFile]);
 }
 
 #[test]
@@ -155,6 +145,7 @@ fn unknown_length_and_known_length_agree_object_by_object() {
         let mut streamed = MemoryStore::new();
         let streamed_root = stream(bytes.as_slice(), &mut streamed).unwrap();
         assert_eq!(known_root.root, streamed_root.root, "len={len}");
+        assert_eq!(streamed_root.logical_len, len as u64, "len={len}");
         assert_eq!(known.order(), streamed.order(), "len={len}");
     }
 }
@@ -166,6 +157,7 @@ fn a_discarding_consumer_never_allocates_a_payload_copy() {
     let constructed = stream(bytes.as_slice(), &mut consumer).unwrap();
     assert_eq!(constructed.logical_len, bytes.len() as u64);
     assert!(consumer.objects() > 0);
+    assert!(consumer.canonical_bytes() >= constructed.logical_len);
     assert!(
         consumer.peak_object_bytes() <= 32_768 + 32,
         "no emitted object exceeds the chunk window plus its framing"

@@ -40,10 +40,10 @@ pub(super) use std::path::Path;
 pub(super) use std::sync::{Arc, Mutex};
 
 pub use super::super::spill::lists::{Sequence, Spans};
-pub(super) use super::super::spill::sort::{Sealed, Sorter, Space};
 pub(super) use super::ids::IdMap;
 pub(super) use super::plan::MarkGroups;
 pub(super) use super::table::Locators;
+pub(super) use crate::storage::spill::sort::{Sealed, Sorter, Space};
 const LIVE_STACKS: &str = "gc_live_stacks";
 const LIVE_BRANCHES: &str = "gc_live_branches";
 pub(super) const INODE_BLOCKS: &str = "gc_inode_blocks";
@@ -193,7 +193,7 @@ pub(crate) fn mark_gc_reached(
 ) -> HistoryResult<(MarkResult, GcTuple, Reach)> {
     let tx = Transaction::new(backend);
     let tuple = gc_tuple(&tx)?;
-    let (mark, reach) = mark_recorded(&tx, false, super::super::spill::sort::BUDGET_BYTES)?;
+    let (mark, reach) = mark_recorded(&tx, false, crate::storage::spill::sort::BUDGET_BYTES)?;
     Ok((mark, tuple, reach))
 }
 
@@ -473,11 +473,7 @@ fn mark_recorded(
     let mut reached: Sorter<super::super::spill::records::Edge> = Sorter::new(
         &space,
         EDGE_SORT_BYTES,
-        if mechanics.locators_by_signed_prefix() {
-            super::super::spill::records::edges_by_signed_prefix
-        } else {
-            super::super::spill::records::edges_by_bytes
-        },
+        super::super::spill::records::edges_by_bytes,
     );
     let mut history = KeptHistory::default();
     history::each(tx, |node, root| {
@@ -809,7 +805,7 @@ impl Source for ClosureSource<'_> {
                 self.note_whole_body(pack_id, u64::try_from(body.len()).unwrap_or(u64::MAX));
                 Ok(PackAcquisition::Whole {
                     info: Some(info),
-                    body,
+                    body: Arc::new(body),
                 })
             }
             AcquiredPackRead::Units(row) => {

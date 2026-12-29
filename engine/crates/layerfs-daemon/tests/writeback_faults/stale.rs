@@ -120,18 +120,13 @@ fn an_error_a_status_drain_consumed_still_refuses_the_commit() {
     rig.finish();
 }
 
-/// A normal unmount refuses at `unmount:drain` and leaves the Workspace
-/// serving; a discarding unmount ends it.
+/// A failed Drain leaves the Workspace serving until teardown.
 #[test]
-fn a_failed_drain_refuses_a_normal_unmount_and_discard_succeeds() {
+fn discard_succeeds_after_a_failed_drain() {
     let (rig, ready) = writeback("wbf-stale-unmount");
     let path = root(&ready).join("again.bin");
     let held = stale_error(&rig, &ready, &path);
-    failed(
-        rig.harness.try_unmount_kept(ready.token),
-        "unmount:drain",
-        "/again.bin",
-    );
+    failed(rig.harness.try_drain(ready.token), "drain", "/again.bin");
     assert_eq!(rig.harness.status(ready.token).activity, Activity::Idle);
     assert_eq!(fs::read(&path).unwrap(), b"fits", "still serving");
     drop(held);
@@ -151,7 +146,7 @@ fn a_forced_unmount_succeeds_after_a_failed_drain() {
     failed(met, "commit:writeback", "/again.bin");
     drop(held);
     released(&rig, &ready);
-    let forced = rig.harness.try_force(ready.token, false).unwrap();
+    let forced = rig.harness.try_unmount(ready.token).unwrap();
     assert!(
         matches!(forced.reply, Reply::ForceUnmounted(_)),
         "{:?}",
@@ -322,7 +317,7 @@ fn write_outs_held_while_the_drain_s_fsync_fails() {
             expected: None,
         })));
     });
-    let early = receive.recv_timeout(Duration::from_secs(1)).ok();
+    let early = receive.recv_timeout(Duration::from_millis(300)).ok();
     println!(
         "WB_STALE held: Commit returned while held: {}",
         early.is_some()

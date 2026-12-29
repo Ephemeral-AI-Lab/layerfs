@@ -11,6 +11,8 @@ use std::{
 
 pub enum Boundary {
     HeldWriter,
+    #[allow(dead_code)]
+    AfterPublication(Box<dyn Fn() + Send + Sync>),
     LostAcknowledgement,
     /// The request is lost before it reaches the Store: unknown to the
     /// caller, nothing published.
@@ -40,7 +42,6 @@ impl HistoryCatalog for ObservedHistory {
         commit(id: CommitId) -> HistoryResult<Option<CommitRecord>>;
         layer(id: LayerId) -> HistoryResult<Option<LayerRecord>>;
         commit_history(request: &CommitHistoryRequest) -> HistoryResult<PageResult<CommitRecord>>;
-        layer_history(request: &LayerHistoryRequest) -> HistoryResult<PageResult<LayerRecord>>;
         initialize_layerstack(request: &StackInitialization) -> HistoryResult<LayerStackRecord>;
         fork(request: &ForkRequest) -> HistoryResult<BranchSnapshot>;
         merge_base(left: NodeId, right: NodeId) -> HistoryResult<Option<NodeId>>;
@@ -54,6 +55,11 @@ impl HistoryCatalog for ObservedHistory {
             return self.handles.history.commit_branch(request);
         }
         match self.boundary {
+            Boundary::AfterPublication(ref stop) => {
+                let outcome = self.handles.history.commit_branch(request)?;
+                stop();
+                Ok(outcome)
+            }
             Boundary::HeldWriter => {
                 let held = super::held_writer::HeldWriter::acquire(&self.database);
                 let before = self.handles.diagnostics().unwrap();

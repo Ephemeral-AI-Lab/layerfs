@@ -172,18 +172,14 @@ fn forget(home: &Path, name: &str) -> Result<()> {
 }
 
 /// What holds host machine `name` once it is stopped: the Sandboxes still
-/// on it (the stop closed the others first), and each Store on it that a
-/// process holds. This process's own
-/// idle copies close first, as a move's settle does (Store I/O, so before
-/// any record lock); a Store that cannot be closed or read is a holder
-/// naming why.
+/// on it (the stop closed the others first; the host environment, which is
+/// never removed, only while a daemon of it runs), a host mount on its
+/// way, and each Store on it that a process holds. This process's own idle
+/// copies close first, as a move's settle does (Store I/O, so before any
+/// record lock); a Store that cannot be closed or read is a holder naming
+/// why.
 fn host_holders(home: &Path, name: &str) -> Result<Vec<String>> {
     let mut blocking = Vec::new();
-    for sandbox in inventory::sandboxes(home)? {
-        if sandbox.machine() == name {
-            blocking.push(format!("Sandbox {}", sandbox.name()));
-        }
-    }
     let stores = inventory::stores_on(home, name)?;
     // this process's own idle copies close first, as a move's settle does
     // (Store I/O, so before any record lock): only other processes and a
@@ -204,6 +200,14 @@ fn host_holders(home: &Path, name: &str) -> Result<Vec<String>> {
                 error.message
             ));
         }
+    }
+    // a mount is looked for before the daemons: it holds until its daemon
+    // is recorded, so one of the two looks sees it
+    if crate::lifecycle::host_mount::on_its_way(home)? {
+        blocking.push("a host mount that is starting (stop again once it has ended)".to_owned());
+    }
+    for sandbox in inventory::sandboxes_on(home, name)? {
+        blocking.push(format!("Sandbox {sandbox}"));
     }
     Ok(blocking)
 }

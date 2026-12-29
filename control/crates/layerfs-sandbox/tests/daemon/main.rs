@@ -1,9 +1,10 @@
 mod attach_choice;
 mod capacity_read;
-mod connect_heard;
+mod changed_login;
 mod exec_busy;
 mod exec_running;
 mod exec_start_race;
+mod hello_eof_refusal;
 mod host_frame;
 mod pool_admission;
 mod pool_recovery;

@@ -37,7 +37,10 @@ use layerfs_history::{
 use layerfs_persistence::Fused;
 use layerfs_storage::{PreparedTail, Storage, WriteOutcome};
 use layerfs_telemetry::timer::{Active, TimingScope};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use {
     super::outcome::{CommitFailure, CommitPhase},
     crate::store::{BoundWorkspace, CommitError, CommitOptions, MergeReport},
@@ -69,11 +72,62 @@ pub(super) fn add_saved(total: &mut WriteOutcome, saved: &WriteOutcome) {
     total.metadata_bytes += saved.metadata_bytes;
 }
 
+/// Per-Branch contention window: after `HOT_BRANCH_THRESHOLD` fused races on
+/// the same Branch within `HOT_BRANCH_WINDOW`, concurrent Commits on that
+/// Branch skip the doomed optimistic CAS round-trip and go straight to
+/// lock-free pack upload + per-Branch advisory lock (`publish_lane_unmoved`),
+/// automatically returning to 1-RTT fused once contention subsides.
+const HOT_BRANCH_WINDOW: Duration = Duration::from_millis(250);
+const HOT_BRANCH_THRESHOLD: u32 = 2;
+
+struct HotBranchState {
+    races: u32,
+    last_race: Instant,
+}
+
 /// Fused Commits made, and fused attempts a race sent on the separate path.
 #[derive(Default)]
 pub(crate) struct FusedCounts {
     committed: AtomicU64,
     fallbacks: AtomicU64,
+    hot_branches: Mutex<HashMap<layerfs_history::BranchId, HotBranchState>>,
+}
+
+impl FusedCounts {
+    fn note_race(&self, branch: layerfs_history::BranchId) {
+        let now = Instant::now();
+        if let Ok(mut map) = self.hot_branches.lock() {
+            // A daemon that touches many Branches keeps only recent racers.
+            if map.len() >= 64 {
+                map.retain(|_, state| {
+                    now.saturating_duration_since(state.last_race) <= HOT_BRANCH_WINDOW
+                });
+            }
+            let entry = map.entry(branch).or_insert(HotBranchState {
+                races: 0,
+                last_race: now,
+            });
+            if now.saturating_duration_since(entry.last_race) <= HOT_BRANCH_WINDOW {
+                entry.races = entry.races.saturating_add(1);
+            } else {
+                entry.races = 1;
+            }
+            entry.last_race = now;
+        }
+    }
+
+    fn is_hot(&self, branch: layerfs_history::BranchId) -> bool {
+        let now = Instant::now();
+        if let Ok(mut map) = self.hot_branches.lock() {
+            if let Some(state) = map.get(&branch) {
+                if now.saturating_duration_since(state.last_race) <= HOT_BRANCH_WINDOW {
+                    return state.races >= HOT_BRANCH_THRESHOLD;
+                }
+            }
+            map.remove(&branch);
+        }
+        false
+    }
 }
 
 impl crate::store::Store {
@@ -91,8 +145,8 @@ impl crate::store::Store {
 /// `target`, as the separate path's `commit_branch` and the fused
 /// transaction both receive it. Both carry the Commit's one `attempt`
 /// (#776 R1): a fused race wrote nothing, so the separate path publishes
-/// under the same attempt, and a lost reply on either is settled by looking
-/// that attempt up, never by publishing again.
+/// under the same attempt. A lookup can confirm publication after a lost
+/// reply. Absence never warrants another dispatch.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn commit_request(
     snapshot: &BranchSnapshot,
@@ -139,8 +193,7 @@ pub(super) fn commit_request(
             attempt: Some(attempt),
             ..CommitMeta::new(via)
         },
-        // The transaction reads the head in the lane: forced over whatever
-        // head it finds there, unless `expected`.
+        // The separate publication path also pins an implicit forced head.
         force: options.force,
         required_head: options.expected,
     }
@@ -148,8 +201,8 @@ pub(super) fn commit_request(
 
 impl BoundWorkspace {
     /// Whether this Commit is made fused: the Store has a committer, the
-    /// Commit is not forced (a forced Commit reads the head it displaces in
-    /// the lane), the head it must be made over, if any, is the bound one,
+    /// Commit is not forced (force reads the head before the lane),
+    /// the head it must be made over, if any, is the bound one,
     /// and no fold-back merge base is pending.
     pub(super) fn fused_eligible(
         &self,
@@ -169,6 +222,7 @@ impl BoundWorkspace {
             && !options.force
             && options.expected.is_none_or(|node| node == bound)
             && !merging
+            && !self.store.fused.is_hot(snapshot.branch.id)
     }
 
     /// After a fused attempt that published no Commit: the head read and,
@@ -184,6 +238,7 @@ impl BoundWorkspace {
         root: FilesystemRootId,
         logical: u64,
         options: &CommitOptions,
+        via: CommitVia,
         retained: &mut CommitFailure,
         timing: &TimingScope<'_, Active>,
     ) -> Result<Reread, CommitError> {
@@ -214,10 +269,7 @@ impl BoundWorkspace {
         }
         let save = storage.begin_save().map_err(CommitError::Storage)?;
         let (merged, report, rules) = phase(timing, "merge", || {
-            self.merge_candidate(&save, snapshot, &current, root)
-        })?;
-        let changed = phase(timing, "merge.changed", || {
-            super::live::changed_serials(&save, root, merged)
+            self.merge_candidate(&save, snapshot, &current, root, via)
         })?;
         retained.phase = CommitPhase::Finish;
         let saved = phase(timing, "finish", || {
@@ -230,11 +282,17 @@ impl BoundWorkspace {
         let reader = storage.reader_after_save().map_err(CommitError::Storage)?;
         let mut directories = layerfs_content::compare::ChangedDirectories::default();
         let logical = phase(timing, "logical.count", || {
-            self.logical_after(&reader, root.0, merged, logical, Some(&mut directories))
+            let counted = report.untimed;
+            self.logical_after(&reader, root.0, counted, logical, Some(&mut directories))
         })?;
         phase(timing, "bindings", || {
             super::hints::record_directory_bindings(&reader, &*self.store.history, &directories)
         })?;
+        // Read as stored, as on the separate path (`run.rs`).
+        let changed = phase(timing, "merge.changed", || {
+            super::live::changed_serials(&reader, root, merged)
+        })?;
+        reader.leave();
         Ok(Reread {
             current,
             root: merged,
@@ -302,9 +360,26 @@ impl BoundWorkspace {
             retained.intent = Some(request.clone());
             let publication = tail.as_ref().and_then(|tail| tail.publication());
             let rows = hints.as_deref().unwrap_or(&[]);
+            enum Dispatch {
+                Revoked(CommitError),
+                Sent(Fused),
+            }
             let reply = phase(timing, "publish.fused", || {
-                committer.commit(publication, stack, &request, rows)
+                self.authorize_publication().map_err(Dispatch::Revoked)?;
+                committer
+                    .commit(publication, stack, &request, rows)
+                    .map_err(Dispatch::Sent)
             });
+            let reply = match reply {
+                Err(Dispatch::Revoked(revoked)) => {
+                    if let Some(tail) = tail {
+                        tail.refused();
+                    }
+                    return Err(revoked);
+                }
+                Err(Dispatch::Sent(error)) => Err(error),
+                Ok(outcome) => Ok(outcome),
+            };
             // Too large for one message: the tail and the hints go first,
             // each on its own as the separate path sends them, then the
             // Commit alone.
@@ -318,12 +393,8 @@ impl BoundWorkspace {
             Ok(outcome) => {
                 retained.published = Some(outcome.clone());
                 if let Some(tail) = tail {
-                    // The Commit is known published; what is left is local:
-                    // the Save's settlement, then the install. A failure
-                    // there keeps the custody of a known publication whose
-                    // install is still to come, which the next Commit's
-                    // resolution installs (`resolve.rs`), as after a failed
-                    // install.
+                    // A subsequent local failure cannot undo this publication.
+                    // Unsettled local custody breaks the binding.
                     retained.phase = CommitPhase::Install;
                     let saved = tail.acknowledged().map_err(CommitError::Storage)?;
                     self.settle_saved(saved, retained);
@@ -334,6 +405,7 @@ impl BoundWorkspace {
             }
             Err(Fused::Race) => {
                 self.store.fused.fallbacks.fetch_add(1, Ordering::Relaxed);
+                self.store.fused.note_race(snapshot.branch.id);
                 self.publish_apart(tail, hints, retained)?;
                 Ok(None)
             }
@@ -371,6 +443,12 @@ impl BoundWorkspace {
     ) -> Result<Option<WriteOutcome>, CommitError> {
         retained.phase = CommitPhase::Finish;
         retained.intent = None;
+        if let Err(revoked) = self.authorize_publication() {
+            if let Some(tail) = tail {
+                tail.refused();
+            }
+            return Err(revoked);
+        }
         let saved = match tail {
             Some(tail) => {
                 let saved = tail.publish().map_err(CommitError::Storage)?;

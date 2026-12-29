@@ -71,6 +71,7 @@ pub fn admit_project(root: &Path, frame: &DeleteAdmitFrame) -> Outcome {
             "project.delete.admit needs the Store's record",
         )
     })?;
+    let _lease = crate::admin::open::lease::hold_worker(root, frame.store.as_str())?;
     let open = OpenArgs::in_root(root, frame.store.as_str(), Some(store_record));
     service::with_service(&open, |service| {
         let project = worker_project(service.store.history(), frame.stack, frame.project.clone())?;
@@ -104,6 +105,7 @@ pub fn release_project(root: &Path, frame: &DeleteReleaseFrame) -> Outcome {
             "project.delete.release needs the Store's record",
         )
     })?;
+    let _lease = crate::admin::open::lease::hold_worker(root, frame.store.as_str())?;
     let open = OpenArgs::in_root(root, frame.store.as_str(), Some(store_record));
     service::with_service(&open, |service| {
         match store_admission::release_or_mark(service.store.history(), &frame.op) {
@@ -124,6 +126,7 @@ pub fn delete_project(root: &Path, frame: &DeleteFrame) -> Outcome {
         .store_record
         .clone()
         .ok_or_else(|| refused("InvalidInput", "project.delete needs the Store's record"))?;
+    let _lease = crate::admin::open::lease::hold_worker(root, store)?;
     let open = OpenArgs {
         project: frame.project.clone(),
         ..OpenArgs::in_root(root, store, Some(store_record))
@@ -188,16 +191,27 @@ pub fn remove_worker_entry(
         None => paths::names(&paths::store_dir(root, store).join("project")).map_err(failed)?,
     };
     let mut removed = None;
+    let mut fallback = None;
     for name in names {
         let record = paths::project_record(root, store, &name);
         let Some(value) = layerfs_home::disk::read_record(&record)? else {
             continue;
         };
-        let matches = ProjectRecord::from_record(store, &name, value).stack_id() == Some(stack)
-            || name == store;
-        if matches {
+        let recorded = ProjectRecord::from_record(store, &name, value).stack_id();
+        // A recorded Stack matches only itself. The Store-name fallback is
+        // only for a record that never stored a usable Stack id, and only
+        // when no entry names the requested Stack.
+        if recorded == Some(stack) {
             remove_tree(&paths::project_dir(root, store, &name))?;
             removed.get_or_insert(name);
+        } else if recorded.is_none() && name == store {
+            fallback = Some(name);
+        }
+    }
+    if removed.is_none() {
+        if let Some(name) = fallback {
+            remove_tree(&paths::project_dir(root, store, &name))?;
+            removed = Some(name);
         }
     }
     Ok(removed)

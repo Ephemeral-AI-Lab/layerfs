@@ -14,10 +14,10 @@ use layerfs_content::filesystem::{
 };
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::{
-    ConstructionRecordApply, ConstructionRecordChange, ConstructionRecordExpected,
-    ConstructionRecordKey, ContentError, ContentResult, IndexedConstructionBacking, ObjectId,
-    ObjectRole,
+    ContentError, ContentResult, EditRecordApply, EditRecordChange, EditRecordExpected,
+    EditRecordKey, IndexedEditBacking, ObjectId, ObjectRole,
 };
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use support::filesystem::{name_of, synthetic, value, Session, TreeStore};
 
@@ -25,12 +25,13 @@ const CONTEXT: u32 = 0x4653_0000;
 const PARENT: u32 = CONTEXT + 1;
 const ROOT: u32 = CONTEXT + 2;
 const COUNT: u32 = CONTEXT + 3;
+const ROW: u32 = CONTEXT + 5;
 const LENGTHS: u32 = CONTEXT + 0x30;
 const PROVISIONAL: u32 = CONTEXT + 0x31;
 const CERTIFIED: u32 = CONTEXT + 0x32;
 #[derive(Default)]
 struct Records {
-    values: BTreeMap<ConstructionRecordKey, Vec<u8>>,
+    values: BTreeMap<EditRecordKey, Vec<u8>>,
     calls: usize,
     after_failure: usize,
     terminal: bool,
@@ -40,15 +41,17 @@ struct Records {
     corrupt_root: bool,
     missing_root: bool,
     missing_count: bool,
-    disappear_replayed_root: bool,
+    /// The first rebuilt root is lost before the pass that reads them back.
+    lose_root: bool,
     root_reads: usize,
+    root_pages: usize,
     fail_count_read: Option<usize>,
     count_reads: usize,
     maximum_job: usize,
     binding_pages: [usize; 2],
     binding_writes: [usize; 2],
     spare_binding_capacity: bool,
-    original: Option<Vec<ConstructionRecordChange>>,
+    original: Option<Vec<EditRecordChange>>,
 }
 impl Records {
     fn enter(&mut self) -> ContentResult<()> {
@@ -68,23 +71,14 @@ impl Records {
         }
     }
 }
-impl IndexedConstructionBacking for Records {
-    fn contains(&mut self, key: ConstructionRecordKey) -> ContentResult<bool> {
-        self.enter()?;
-        Ok(self.values.contains_key(&key))
-    }
-    fn get(&mut self, key: ConstructionRecordKey) -> ContentResult<Option<Vec<u8>>> {
+impl IndexedEditBacking for Records {
+    fn get(&mut self, key: EditRecordKey) -> ContentResult<Option<Vec<u8>>> {
         self.enter()?;
         if self.fail_get == Some(key.kind) {
             return Err(self.fail());
         }
-        if self.disappear_replayed_root && key.kind == ROOT {
+        if key.kind == ROOT {
             self.root_reads += 1;
-            if self.root_reads == 2 {
-                self.values.remove(&key);
-                self.terminal = true;
-                return Ok(None);
-            }
         }
         if key.kind == COUNT {
             self.count_reads += 1;
@@ -114,13 +108,23 @@ impl IndexedConstructionBacking for Records {
         kind: u32,
         after: Option<[u8; 32]>,
     ) -> ContentResult<Option<layerfs_content::IndexedRecordPage>> {
-        let index = match kind {
-            PROVISIONAL if !self.spare_binding_capacity => 0,
-            CERTIFIED if !self.spare_binding_capacity => 1,
+        match kind {
+            PROVISIONAL | CERTIFIED if self.spare_binding_capacity => return Ok(None),
+            PROVISIONAL | CERTIFIED | ROW | ROOT => self.enter()?,
             _ => return Ok(None),
-        };
-        self.enter()?;
-        self.binding_pages[index] += 1;
+        }
+        match kind {
+            PROVISIONAL => self.binding_pages[0] += 1,
+            CERTIFIED => self.binding_pages[1] += 1,
+            ROOT => {
+                self.root_pages += 1;
+                if self.lose_root {
+                    let lost = self.values.keys().find(|key| key.kind == ROOT).copied();
+                    self.values.remove(&lost.expect("a rebuilt root"));
+                }
+            }
+            _ => {}
+        }
         let mut bytes = 0;
         let mut page = Vec::new();
         for (key, value) in &self.values {
@@ -136,10 +140,7 @@ impl IndexedConstructionBacking for Records {
         Ok(Some((page, ended)))
     }
 
-    fn apply(
-        &mut self,
-        changes: Vec<ConstructionRecordChange>,
-    ) -> ContentResult<ConstructionRecordApply> {
+    fn apply(&mut self, changes: Vec<EditRecordChange>) -> ContentResult<EditRecordApply> {
         self.enter()?;
         assert!(changes.windows(2).all(|p| p[0].key < p[1].key));
         // Serial state and reference rows, plus the validation's topology
@@ -149,13 +150,13 @@ impl IndexedConstructionBacking for Records {
             .all(|c| (CONTEXT..=CONTEXT + 9).contains(&c.key.kind)
                 || (CONTEXT + 0x20..=LENGTHS).contains(&c.key.kind)
                 || matches!(c.key.kind, PROVISIONAL | CERTIFIED)));
-        let bytes = changes.capacity() * std::mem::size_of::<ConstructionRecordChange>()
+        let bytes = changes.capacity() * std::mem::size_of::<EditRecordChange>()
             + changes
                 .iter()
                 .map(|change| {
                     let old = match &change.expected {
-                        ConstructionRecordExpected::Missing => 0,
-                        ConstructionRecordExpected::ExactBytes(bytes) => bytes.capacity(),
+                        EditRecordExpected::Missing => 0,
+                        EditRecordExpected::ExactBytes(bytes) => bytes.capacity(),
                     };
                     old + change.value.as_ref().map_or(0, Vec::capacity)
                 })
@@ -176,14 +177,12 @@ impl IndexedConstructionBacking for Records {
         for (index, change) in changes.iter().enumerate() {
             let actual = self.values.get(&change.key);
             let valid = match (&change.expected, actual) {
-                (ConstructionRecordExpected::Missing, None) => true,
-                (ConstructionRecordExpected::ExactBytes(expected), Some(actual)) => {
-                    expected == actual
-                }
+                (EditRecordExpected::Missing, None) => true,
+                (EditRecordExpected::ExactBytes(expected), Some(actual)) => expected == actual,
                 _ => false,
             };
             if !valid || self.refuse_apply == Some(change.key.kind) {
-                let result = ConstructionRecordApply::NotApplied {
+                let result = EditRecordApply::NotApplied {
                     index,
                     key: change.key,
                     actual: actual.cloned(),
@@ -200,33 +199,15 @@ impl IndexedConstructionBacking for Records {
                 self.values.remove(&change.key);
             }
         }
-        Ok(ConstructionRecordApply::Applied)
-    }
-    fn first_keys(
-        &mut self,
-        kind: u32,
-        excluded: Option<[u8; 32]>,
-    ) -> ContentResult<Vec<[u8; 32]>> {
-        self.enter()?;
-        assert_eq!(
-            kind,
-            CONTEXT + 7,
-            "only the destructive release FIFO uses first_keys"
-        );
-        Ok(self
-            .values
-            .keys()
-            .filter(|key| key.kind == kind && excluded != Some(key.key))
-            .take(64)
-            .map(|key| key.key)
-            .collect())
+        Ok(EditRecordApply::Applied)
     }
     fn keys_after(&mut self, kind: u32, after: Option<[u8; 32]>) -> ContentResult<Vec<[u8; 32]>> {
         self.enter()?;
-        // The rooted proof enumerates the placements classification sealed.
+        // The rooted proof enumerates the placements classification sealed; the
+        // destructive release FIFO always asks from the start.
         assert!(
-            kind == CONTEXT + 6 || kind == CONTEXT + 0x20,
-            "only sealed touched membership and sealed placements use this cursor"
+            kind == CONTEXT + 0x20 || (kind == CONTEXT + 7 && after.is_none()),
+            "rows and roots are paged"
         );
         Ok(self
             .values
@@ -252,7 +233,13 @@ impl DirectoryChangeSource for Changes<'_> {
         Ok(self.0.next().cloned())
     }
 }
-struct Rows<'a>(&'a FilesystemInput<'a>);
+/// The rows, and how many names were asked for one at a time.
+struct Rows<'a>(&'a FilesystemInput<'a>, Cell<usize>);
+impl<'a> Rows<'a> {
+    fn of(input: &'a FilesystemInput<'a>) -> Self {
+        Self(input, Cell::new(0))
+    }
+}
 impl StreamedRowSource for Rows<'_> {
     fn directory_rows(&self) -> usize {
         self.0.directories.len()
@@ -291,6 +278,7 @@ impl StreamedRowSource for Rows<'_> {
         parent: u64,
         name: &PathName,
     ) -> ContentResult<DirectoryChangeLookup> {
+        self.1.set(self.1.get() + 1);
         Ok(self
             .0
             .directories
@@ -403,7 +391,7 @@ fn build(
     sink: &mut TreeStore,
 ) -> ContentResult<FilesystemResult> {
     let input = fixture.input(resources);
-    let rows = Rows(&input);
+    let rows = Rows::of(&input);
     build_filesystem_streamed_backed(
         &mut FilesystemObjects::new(&TreeStore::new(), sink),
         &prepared(&rows),
@@ -546,8 +534,9 @@ fn exact_context_marker_refuses_reuse_before_new_effects_and_retains_original_ba
 
 #[test]
 fn original_parent_count_and_post_accept_root_failures_stop_without_another_job() {
-    let fixture = directory_fixture(2, false);
-    for kind in [PARENT, COUNT, ROOT] {
+    // The parents' records are written only when a new one is left out.
+    for (kind, left_out) in [(PARENT, true), (COUNT, false), (ROOT, false)] {
+        let fixture = directory_fixture(2, left_out);
         let mut records = Records {
             fail_apply: Some(kind),
             ..Default::default()
@@ -670,7 +659,7 @@ fn stale_serial_state_refuses_its_missing_guard_and_file_editor_kinds_remain_sep
     let mut records = Records::default();
     records
         .values
-        .insert(ConstructionRecordKey { kind: 1, key }, vec![7]);
+        .insert(EditRecordKey { kind: 1, key }, vec![7]);
     let mut sink = TreeStore::new();
     build(
         &fixture,
@@ -680,7 +669,7 @@ fn stale_serial_state_refuses_its_missing_guard_and_file_editor_kinds_remain_sep
     )
     .unwrap();
     assert_eq!(
-        records.values.get(&ConstructionRecordKey { kind: 1, key }),
+        records.values.get(&EditRecordKey { kind: 1, key }),
         Some(&vec![7])
     );
     let mut stale = Records::default();
@@ -688,7 +677,7 @@ fn stale_serial_state_refuses_its_missing_guard_and_file_editor_kinds_remain_sep
     value.extend_from_slice(&999u64.to_be_bytes());
     stale
         .values
-        .insert(ConstructionRecordKey { kind: COUNT, key }, value.clone());
+        .insert(EditRecordKey { kind: COUNT, key }, value.clone());
     let mut sink = TreeStore::new();
     assert_eq!(
         build(
@@ -702,9 +691,7 @@ fn stale_serial_state_refuses_its_missing_guard_and_file_editor_kinds_remain_sep
         })
     );
     assert_eq!(
-        stale
-            .values
-            .get(&ConstructionRecordKey { kind: COUNT, key }),
+        stale.values.get(&EditRecordKey { kind: COUNT, key }),
         Some(&value)
     );
     assert!(sink.is_empty());
@@ -800,7 +787,7 @@ fn backed_update_consumes_rebuilt_roots_in_order_before_values_and_matches_move_
         inodes: &[],
         new_inodes: &[],
     };
-    let rows = Rows(&input);
+    let rows = Rows::of(&input);
     let mut records = Records::default();
     let mut emitted = TreeStore::new();
     let actual = update_filesystem_streamed_backed(
@@ -843,7 +830,85 @@ fn backed_update_consumes_rebuilt_roots_in_order_before_values_and_matches_move_
 }
 
 #[test]
-fn disappearing_replayed_root_cannot_be_overwritten_by_a_supplied_directory_value() {
+fn a_backed_update_checks_each_name_once_and_asks_no_file_for_a_root() {
+    let mut session = Session::new(1).unwrap();
+    let dir = session.allocate();
+    let folder = InodeUpdate {
+        serial: dir,
+        value: typed(InodeKind::Directory),
+    };
+    session
+        .apply(
+            &[
+                DirectoryUpdate {
+                    parent: 1,
+                    changes: vec![(name_of("dir"), Some(dir))],
+                },
+                DirectoryUpdate {
+                    parent: dir,
+                    changes: Vec::new(),
+                },
+            ],
+            &[folder],
+            &[dir],
+        )
+        .unwrap();
+    let new: Vec<u64> = (0..5).map(|_| session.allocate()).collect();
+    let directories = [
+        DirectoryUpdate {
+            parent: 1,
+            changes: vec![(name_of("a"), Some(new[0])), (name_of("b"), Some(new[1]))],
+        },
+        DirectoryUpdate {
+            parent: dir,
+            changes: vec![
+                (name_of("c"), Some(new[2])),
+                (name_of("d"), Some(new[3])),
+                (name_of("e"), Some(new[4])),
+            ],
+        },
+    ];
+    let mut inodes = vec![folder];
+    inodes.extend(new.iter().map(|serial| InodeUpdate {
+        serial: *serial,
+        value: typed(InodeKind::RegularFile),
+    }));
+    let input = FilesystemInput {
+        base: Some(FilesystemRootId(session.root)),
+        scope: session.scope,
+        root_serial: 1,
+        resources: FilesystemResources::default(),
+        directories: &directories,
+        inodes: &inodes,
+        new_inodes: &new,
+    };
+    let rows = Rows::of(&input);
+    let mut records = Records::default();
+    let mut emitted = TreeStore::new();
+    let actual = update_filesystem_streamed_backed(
+        &mut FilesystemObjects::new(&session.store, &mut emitted),
+        &prepared(&rows),
+        &mut records,
+        None,
+    )
+    .unwrap();
+    let expected = update_filesystem(
+        &mut FilesystemObjects::new(&session.store, &mut TreeStore::new()),
+        &input,
+        None,
+    )
+    .unwrap();
+    assert_eq!((actual.root, actual.value), (expected.root, expected.value));
+    assert_eq!(rows.1.get(), new.len());
+    // The final rows read both rebuilt roots as one page, and none by itself.
+    assert_eq!((records.root_pages, records.root_reads), (1, 0));
+    // Only the five new files changed a binding.
+    let rows = records.values.keys().filter(|key| key.kind == ROW).count();
+    assert_eq!(rows, new.len());
+}
+
+#[test]
+fn a_lost_rebuilt_root_cannot_be_replaced_by_a_supplied_directory_value() {
     let mut session = Session::new(1).unwrap();
     let file = session.allocate();
     session
@@ -881,9 +946,9 @@ fn disappearing_replayed_root_cannot_be_overwritten_by_a_supplied_directory_valu
         inodes: &inodes,
         new_inodes: &[],
     };
-    let rows = Rows(&input);
+    let rows = Rows::of(&input);
     let mut records = Records {
-        disappear_replayed_root: true,
+        lose_root: true,
         ..Default::default()
     };
     let mut sink = TreeStore::new();
@@ -898,10 +963,7 @@ fn disappearing_replayed_root_cannot_be_overwritten_by_a_supplied_directory_valu
             "filesystem rebuilt root missing"
         ))
     );
-    assert_eq!(
-        records.root_reads, 2,
-        "original root was replayed before the missing lookup"
-    );
+    assert_eq!(records.root_pages, 1);
     assert_eq!(records.after_failure, 0);
     assert!(
         sink.order()
@@ -920,7 +982,7 @@ fn disappearing_replayed_root_cannot_be_overwritten_by_a_supplied_directory_valu
         directories: &[],
         ..input
     };
-    let rows = Rows(&metadata);
+    let rows = Rows::of(&metadata);
     let mut records = Records::default();
     let mut sink = TreeStore::new();
     let unchanged = update_filesystem_streamed_backed(
@@ -970,7 +1032,7 @@ fn canonical_logical_transitions_match_root_diff_across_the_length_window() {
         new_inodes: &[fresh],
         ..fixture.input(FilesystemResources::default())
     };
-    let rows = Rows(&input);
+    let rows = Rows::of(&input);
     let mut records = Records {
         spare_binding_capacity: true,
         ..Records::default()
@@ -1115,7 +1177,7 @@ fn canonical_logical_transitions_count_dropped_descendants_and_skip_unchanged_va
     let mut emitted = TreeStore::new();
     let (built, changes) = update_filesystem_streamed_backed_counted(
         &mut FilesystemObjects::new(&session.store, &mut emitted),
-        &prepared(&Rows(&input)),
+        &prepared(&Rows::of(&input)),
         &mut records,
     )
     .unwrap();
@@ -1147,7 +1209,8 @@ fn canonical_logical_transitions_count_dropped_descendants_and_skip_unchanged_va
 
 #[test]
 fn certified_bindings_match_canonical_order_inside_a_large_directory() {
-    use layerfs_content::compare::{new_bindings, TreeTable};
+    use layerfs_content::compare::new_bindings;
+    use layerfs_content::filesystem::tree::entries::TreeTable;
     let mut session = Session::new(1).unwrap();
     let child = session.allocate();
     session
@@ -1183,7 +1246,7 @@ fn certified_bindings_match_canonical_order_inside_a_large_directory() {
     let mut emitted = TreeStore::new();
     let (built, mut changes) = update_filesystem_streamed_backed_counted(
         &mut FilesystemObjects::new(&session.store, &mut emitted),
-        &prepared(&Rows(&input)),
+        &prepared(&Rows::of(&input)),
         &mut records,
     )
     .unwrap();
@@ -1219,8 +1282,9 @@ fn certified_bindings_match_canonical_order_inside_a_large_directory() {
 
 #[test]
 fn supplied_directory_root_without_a_merge_uses_authoritative_bindings() {
-    use layerfs_content::compare::{new_bindings, TreeTable};
+    use layerfs_content::compare::new_bindings;
     use layerfs_content::filesystem::tree::directory::update::build_directory;
+    use layerfs_content::filesystem::tree::entries::TreeTable;
     let mut session = Session::new(1).unwrap();
     let child = session.allocate();
     session
@@ -1265,7 +1329,7 @@ fn supplied_directory_root_without_a_merge_uses_authoritative_bindings() {
     let mut emitted = TreeStore::new();
     let (built, mut changes) = update_filesystem_streamed_backed_counted(
         &mut FilesystemObjects::new(&session.store, &mut emitted),
-        &prepared(&Rows(&input)),
+        &prepared(&Rows::of(&input)),
         &mut records,
     )
     .unwrap();

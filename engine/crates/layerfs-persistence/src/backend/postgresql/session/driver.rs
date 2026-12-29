@@ -1,18 +1,21 @@
 //! The ordinary driver and the deadline-owned observational driver, both
 //! tokio-postgres on a current-thread runtime of their own.
 use super::{
-    connection::Dial,
-    pipeline::{self, Bound, Flight},
+    connection::{Connector, Dial},
+    first::{Answered, First},
+    pipeline::{self, Bound, Flight, Reply},
     rows,
+    tls::Tls,
 };
-use crate::backend::error::BackendError;
+use crate::backend::{error::BackendError, seam::Param};
 use crate::PostgresSelection;
+use futures_core::Stream;
 use postgres::{types::ToSql, Row, SimpleQueryMessage, SimpleQueryRow, Statement};
-use postgres_native_tls::MakeTlsConnector;
 use std::{
-    future::Future,
-    pin::Pin,
+    future::{poll_fn, Future},
+    pin::{pin, Pin},
     str::FromStr,
+    task::Poll,
     time::{Duration, Instant},
 };
 
@@ -97,8 +100,9 @@ pub(crate) enum Driver {
 /// on the runtime, so the socket is served only while a call waits for it,
 /// exactly as the synchronous `postgres` client did (it is the same client
 /// with its connection polled inline). Unlike that client, several requests
-/// can be sent before any reply is awaited ([`Driver::pipeline`]). There is
-/// no deadline: a call waits for its reply or for the connection to fail.
+/// can be sent before any reply is awaited ([`Driver::pipeline`]). A call has
+/// no deadline: it waits for its reply or for the connection to end, which a
+/// selection's `closes_after` bounds.
 pub(crate) struct Ordinary {
     pub(super) client: tokio_postgres::Client,
     connection: tokio::task::JoinHandle<()>,
@@ -107,15 +111,19 @@ pub(crate) struct Ordinary {
     /// server error; set at the connect): how long the connection has been
     /// silent, which the idle reader's check reads (#768).
     heard: std::cell::Cell<Instant>,
+    /// What the last check brought with it ([`Driver::serves`]), for the
+    /// first statement of its call.
+    pub(super) answered: std::cell::Cell<Option<Answered>>,
 }
+
+mod diagnostic;
 
 pub(crate) struct Diagnostic {
     client: tokio_postgres::Client,
     connection: tokio::task::JoinHandle<()>,
     runtime: tokio::runtime::Runtime,
     deadline: Option<Instant>,
-    tls: Option<MakeTlsConnector>,
-    released: std::cell::Cell<Option<bool>>,
+    released: std::cell::Cell<Option<diagnostic::Release>>,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     cleanup_until: std::sync::Arc<std::sync::OnceLock<Instant>>,
     stopped: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -314,50 +322,25 @@ impl Driver {
                 "{original} -c statement_timeout={milliseconds} -c lock_timeout={milliseconds}"
             ));
         }
-        let tls = match config.get_ssl_mode() {
-            tokio_postgres::config::SslMode::Disable => None,
-            _ => Some(MakeTlsConnector::new(
-                native_tls::TlsConnector::new().map_err(|_| BackendError::Integrity)?,
-            )),
-        };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|_| BackendError::Closed)?;
-        let (client, connection) = match &tls {
-            Some(tls) => {
-                let (client, connection) = connect(
-                    &runtime,
-                    Some(connect_deadline),
-                    cancelled,
-                    stopped.as_deref(),
-                    config.connect(tls.clone()),
-                )?;
-                let connection = runtime.spawn(async move {
-                    let _ = connection.await;
-                });
-                (client, connection)
-            }
-            None => {
-                let (client, connection) = connect(
-                    &runtime,
-                    Some(connect_deadline),
-                    cancelled,
-                    stopped.as_deref(),
-                    config.connect(tokio_postgres::NoTls),
-                )?;
-                let connection = runtime.spawn(async move {
-                    let _ = connection.await;
-                });
-                (client, connection)
-            }
-        };
+        let (client, connection) = connect(
+            &runtime,
+            Some(connect_deadline),
+            cancelled,
+            stopped.as_deref(),
+            config.connect(Tls),
+        )?;
+        let connection = runtime.spawn(async move {
+            let _ = connection.await;
+        });
         Ok(Self::Diagnostic(Diagnostic {
             client,
             connection,
             runtime,
             deadline,
-            tls,
             released: std::cell::Cell::new(None),
             cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stopped,
@@ -388,13 +371,48 @@ impl Driver {
             Self::Closed => Err(Error::Refused(BackendError::Unknown)),
         }
     }
-    pub(crate) fn query_one(
+    /// [`Self::query`], whose rows `each` takes one at a time as the server
+    /// sends them, answering whether it takes more. The socket is read only
+    /// when `each` waits for a row, so a long reply waits in the kernel's
+    /// socket buffers, not here. The rest of a reply `each` ended is read and
+    /// dropped: the server's statement, with its snapshot and locks, is over
+    /// when this returns.
+    pub(crate) fn query_each(
         &mut self,
+        statement: &Statement,
+        params: &[&(dyn ToSql + Sync)],
+        mut each: impl FnMut(Row) -> bool,
+    ) -> Result<(), Error> {
+        let Self::Ordinary(client) = self else {
+            let rows = self.query(statement, params)?;
+            let _ = rows.into_iter().all(each);
+            return Ok(());
+        };
+        client.run(async {
+            let rows = client.client.query_raw(statement, params.iter().copied());
+            let mut rows = std::pin::pin!(rows.await?);
+            let mut taking = true;
+            while let Some(row) = std::future::poll_fn(|cx| rows.as_mut().poll_next(cx)).await {
+                let row = row?;
+                taking = taking && each(row);
+            }
+            Ok(())
+        })
+    }
+    /// Preflight owns this connection and can borrow the caller's flag for
+    /// both SQL phases without storing it in a reusable diagnostic session.
+    pub(crate) fn preflight_row(
+        &self,
+        cancelled: Option<&std::sync::atomic::AtomicBool>,
         sql: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Row, Error> {
-        let statement = self.prepare(sql)?;
-        let mut rows = self.query(&statement, params)?;
+        let Self::Diagnostic(client) = self else {
+            return Err(Error::Refused(BackendError::Unknown));
+        };
+        let flag = cancelled.unwrap_or(&client.cancelled);
+        let statement = client.run_with_flag(flag, client.client.prepare(sql))?;
+        let mut rows = client.run_with_flag(flag, client.client.query(&statement, params))?;
         if rows.len() != 1 {
             return Err(Error::Refused(BackendError::Integrity));
         }
@@ -533,33 +551,92 @@ impl Driver {
                 let check = client.client.simple_query("");
                 let check = async { tokio::time::timeout(timeout, check).await };
                 // No answer in time: whether the connection works is unknown.
-                let answered = matches!(client.runtime.block_on(check), Ok(Ok(_)));
-                if answered {
-                    client.heard.set(Instant::now());
-                }
-                answered
+                let answer =
+                    (client.runtime.block_on(check).ok()).map(|answer| answer.map_err(Error::from));
+                client.heard_from(answer.as_slice());
+                matches!(answer, Some(Ok(_)))
             }
             Self::Diagnostic(client) => client.run(client.client.batch_execute("")).is_ok(),
             Self::Closed => false,
         }
     }
-    /// The first row `sql` answers within `timeout` (one round trip): a
-    /// held session's readiness check, never a retry. `None` when no row
-    /// answered in time.
-    pub(crate) fn first_row(&mut self, sql: &str, timeout: Duration) -> Option<SimpleQueryRow> {
+    /// Whether `judge` takes the first row `sql` answers within `timeout` (one
+    /// round trip): a held session's readiness check, never a retry. `first`
+    /// travels in the same message and shares neither the time nor the
+    /// verdict: once the session is taken, its reply is waited for as any
+    /// read's is, and [`Self::answered`] gives it.
+    pub(crate) fn serves(
+        &mut self,
+        sql: &str,
+        timeout: Duration,
+        first: Option<First>,
+        judge: impl FnOnce(SimpleQueryRow) -> bool,
+    ) -> bool {
+        let Self::Ordinary(client) = self else {
+            return false;
+        };
+        client.answered.take();
+        let bound = first.as_ref().and_then(First::values);
+        let values: Vec<&(dyn ToSql + Sync)> =
+            (bound.iter().flatten().map(|value| value.as_ref())).collect();
+        let c = &client.client;
+        let read = async {
+            match (&first, &bound) {
+                (Some(first), Some(_)) => Some(c.query(&first.statement, &values).await),
+                _ => None,
+            }
+        };
+        let taken = client.runtime.block_on(async {
+            let (mut check, mut read) = (pin!(c.simple_query(sql)), pin!(read));
+            // Each is sent when first polled: both go in one message.
+            let mut reply = Poll::Pending;
+            let check = poll_fn(|cx| {
+                let checked = check.as_mut().poll(cx);
+                if checked.is_pending() && reply.is_pending() {
+                    reply = read.as_mut().poll(cx);
+                }
+                checked
+            });
+            let messages = tokio::time::timeout(timeout, check).await.ok()?.ok()?;
+            client.heard.set(Instant::now());
+            let row = messages.into_iter().find_map(|message| match message {
+                SimpleQueryMessage::Row(row) => Some(row),
+                _ => None,
+            });
+            match (judge(row?), reply) {
+                (false, _) => None,
+                (true, Poll::Ready(reply)) => Some(reply),
+                (true, Poll::Pending) => Some(read.await),
+            }
+        });
+        let Some(reply) = taken else {
+            return false;
+        };
+        let reply = reply.map(|reply| reply.map(Reply::Rows).map_err(Error::from));
+        client.heard_from(reply.as_slice());
+        let answered = (first.zip(reply)).map(|(first, reply)| Answered::to(first, reply));
+        client.answered.set(answered);
+        true
+    }
+    /// The reply to `sql` with `params` if the last check brought it
+    /// ([`Self::serves`]) and nothing was asked since. It answers that call
+    /// alone: any other statement forgets it.
+    pub(crate) fn answered(
+        &mut self,
+        sql: &str,
+        params: &[Param],
+    ) -> Option<Result<Vec<Row>, Error>> {
         let Self::Ordinary(client) = self else {
             return None;
         };
-        let query = client.client.simple_query(sql);
-        let answer = client
-            .runtime
-            .block_on(async { tokio::time::timeout(timeout, query).await });
-        let messages = answer.ok()?.ok()?;
-        client.heard.set(Instant::now());
-        messages.into_iter().find_map(|message| match message {
-            SimpleQueryMessage::Row(row) => Some(row),
-            _ => None,
-        })
+        let answered = client.answered.take()?;
+        answered.is(sql, params).then(|| answered.rows())
+    }
+    /// Forgets that reply: the call it came with is over.
+    pub(crate) fn forget_answer(&mut self) {
+        if let Self::Ordinary(client) = self {
+            client.answered.take();
+        }
     }
     /// How long the server has not answered on this connection: zero for
     /// the diagnostic driver and a closed one.
@@ -571,16 +648,32 @@ impl Driver {
     }
     pub(crate) fn cancellation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
         match self {
-            Self::Ordinary(_) => None,
             Self::Diagnostic(client) => Some(client.cancelled.clone()),
-            Self::Closed => None,
+            _ => None,
         }
     }
+    /// CancelRequest is fire-and-forget. Even a confirmed ROLLBACK on the
+    /// main socket cannot prove that a separate cancel reached the backend.
+    pub(super) fn finish_observation(&mut self) -> bool {
+        let Self::Diagnostic(client) = self else {
+            return true;
+        };
+        if client.cleanup_until.get().is_some() {
+            let Some(until) = std::sync::Arc::get_mut(&mut client.cleanup_until) else {
+                return false;
+            };
+            until.take();
+        }
+        client
+            .released
+            .take()
+            .is_none_or(|r| r.rollback && !r.cancel_sent)
+    }
+
     pub(crate) fn released(&self) -> Option<bool> {
         match self {
-            Self::Ordinary(_) => None,
-            Self::Diagnostic(client) => client.released.get(),
-            Self::Closed => None,
+            Self::Diagnostic(client) => client.released.get().map(|r| r.rollback),
+            _ => None,
         }
     }
     /// Closes the connection; the server ends its backend, rolling back any
@@ -597,45 +690,87 @@ impl Driver {
     }
 }
 
+/// Ends a session's connection from another thread, for good: a call waiting
+/// on it fails as on a connection that was lost, and so does every later one,
+/// a new connection's included (layerfs-project#413).
+#[derive(Clone, Default)]
+pub(crate) struct Stop(std::sync::Arc<(std::sync::atomic::AtomicBool, tokio::sync::Notify)>);
+impl Stop {
+    pub(crate) fn stop(&self) {
+        self.0 .0.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.0 .1.notify_waiters();
+    }
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.0 .0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    async fn stopped(&self) {
+        loop {
+            // Made before the look, so a stop after it wakes this one.
+            let told = self.0 .1.notified();
+            if self.is_stopped() {
+                return;
+            }
+            told.await;
+        }
+    }
+}
+
+/// Serves `connection` until it ends, until `closes`, or until `stop`.
+async fn until(connection: impl Future, closes: Option<Instant>, stop: Stop) {
+    let served = async {
+        match closes {
+            Some(at) => drop(tokio::time::timeout_at(at.into(), connection).await),
+            None => drop(connection.await),
+        }
+    };
+    let (mut served, mut stopped) = (std::pin::pin!(served), std::pin::pin!(stop.stopped()));
+    std::future::poll_fn(|cx| {
+        match served.as_mut().poll(cx).is_ready() || stopped.as_mut().poll(cx).is_ready() {
+            true => std::task::Poll::Ready(()),
+            false => std::task::Poll::Pending,
+        }
+    })
+    .await
+}
+
+impl Connector {
+    /// One new ordinary session connection, within the connector's limit,
+    /// dialed on its own runtime instead of a thread. None is dialed once
+    /// stopped.
+    pub(crate) fn connect_ordinary(&self) -> Result<Ordinary, BackendError> {
+        if self.stop.is_stopped() {
+            return Err(BackendError::Closed);
+        }
+        let limits = (self.limit(), self.closes_after);
+        Ordinary::connect(&self.config, limits, &self.stop).map_err(Dial::refused)
+    }
+}
+
 impl Ordinary {
     /// One new connection made and logged in within `limit`, or
     /// [`Dial::Silent`]: the driver bounds only the socket, so a server that
     /// accepts it and then says nothing (paused or stopped behind a live
-    /// port) would hold the call forever. One attempt, no retry.
+    /// port) would hold the call forever. One attempt, no retry. With
+    /// `closes_after`, the connection closes that long after now, and a call
+    /// waiting on it then fails; `stop` closes it whenever it is stopped.
     pub(crate) fn connect(
         config: &tokio_postgres::Config,
-        tls: Option<&MakeTlsConnector>,
-        limit: Duration,
+        (limit, closes_after): (Duration, Option<Duration>),
+        stop: &Stop,
     ) -> Result<Self, Dial> {
+        let closes = closes_after.map(|within| Instant::now() + within);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|_| Dial::Silent(Duration::ZERO))?;
-        // Each arm spawns its own connection: the TLS and plain connections
-        // are different types.
         let made = runtime.block_on(async {
-            match tls {
-                Some(tls) => tokio::time::timeout(limit, config.connect(tls.clone()))
-                    .await
-                    .map(|made| {
-                        made.map(|(client, connection)| {
-                            let task = tokio::spawn(async move {
-                                let _ = connection.await;
-                            });
-                            (client, task)
-                        })
-                    }),
-                None => tokio::time::timeout(limit, config.connect(tokio_postgres::NoTls))
-                    .await
-                    .map(|made| {
-                        made.map(|(client, connection)| {
-                            let task = tokio::spawn(async move {
-                                let _ = connection.await;
-                            });
-                            (client, task)
-                        })
-                    }),
-            }
+            let dial = tokio::time::timeout(limit, config.connect(Tls)).await;
+            dial.map(|made| {
+                made.map(|(client, connection)| {
+                    let task = tokio::spawn(until(connection, closes, stop.clone()));
+                    (client, task)
+                })
+            })
         });
         match made {
             Ok(Ok((client, connection))) => Ok(Self {
@@ -643,6 +778,7 @@ impl Ordinary {
                 connection,
                 runtime,
                 heard: std::cell::Cell::new(Instant::now()),
+                answered: std::cell::Cell::new(None),
             }),
             Ok(Err(error)) => Err(Dial::Driver(error)),
             Err(_) => {
@@ -659,8 +795,10 @@ impl Ordinary {
         answer
     }
     /// Notes that the server answered when any of `replies` is its reply or
-    /// a server error.
-    fn heard_from<T>(&self, replies: &[Result<T, Error>]) {
+    /// a server error. They end the time of a reply kept for a call
+    /// ([`Driver::answered`]).
+    pub(super) fn heard_from<T>(&self, replies: &[Result<T, Error>]) {
+        self.answered.take();
         if replies.iter().any(|reply| match reply {
             Ok(_) => true,
             Err(error) => error.code().is_some(),
@@ -707,63 +845,6 @@ impl CopyRows<'_> {
     }
 }
 
-impl Diagnostic {
-    fn run<T>(&self, future: impl Future<Output = Result<T, postgres::Error>>) -> Result<T, Error> {
-        let result = self.runtime.block_on(async {
-            let mut future = std::pin::pin!(future);
-            loop {
-                if self.cancelled.load(std::sync::atomic::Ordering::Relaxed)
-                    || self
-                        .stopped
-                        .as_ref()
-                        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
-                    || self.deadline.is_some_and(|d| Instant::now() >= d)
-                {
-                    break Err(());
-                }
-                let wait = self.deadline.map_or(Duration::from_millis(20), |d| {
-                    d.saturating_duration_since(Instant::now())
-                        .min(Duration::from_millis(20))
-                });
-                if let Ok(result) = tokio::time::timeout(wait, future.as_mut()).await {
-                    break Ok(result);
-                }
-            }
-        });
-        match result {
-            Ok(result) => result.map_err(Into::into),
-            Err(()) => {
-                if let Some(released) = self.released.get() {
-                    return Err(Error::Deadline { released });
-                }
-                // Cancellation uses the established numeric endpoint, then drains
-                // a ROLLBACK reply before claiming source snapshot release.
-                let token = self.client.cancel_token();
-                let released = self.runtime.block_on(async {
-                    let until = *self
-                        .cleanup_until
-                        .get_or_init(|| Instant::now() + Duration::from_millis(750));
-                    tokio::time::timeout_at(until.into(), async {
-                        match &self.tls {
-                            Some(tls) => token.cancel_query(tls.clone()).await?,
-                            None => token.cancel_query(tokio_postgres::NoTls).await?,
-                        }
-                        self.client.batch_execute("ROLLBACK").await
-                    })
-                    .await
-                    .is_ok_and(|r| r.is_ok())
-                });
-                self.released.set(Some(released));
-                Err(Error::Deadline { released })
-            }
-        }
-    }
-}
-impl Drop for Diagnostic {
-    fn drop(&mut self) {
-        self.connection.abort();
-    }
-}
 fn connect<T>(
     runtime: &tokio::runtime::Runtime,
     deadline: Option<Instant>,
@@ -839,4 +920,14 @@ fn resolved_config(
             .port(address.port());
     }
     Ok(config)
+}
+
+impl Driver {
+    pub(crate) fn is_closed(&self) -> bool {
+        match self {
+            Self::Ordinary(ordinary) => ordinary.client.is_closed(),
+            Self::Diagnostic(diagnostic) => diagnostic.client.is_closed(),
+            Self::Closed => true,
+        }
+    }
 }

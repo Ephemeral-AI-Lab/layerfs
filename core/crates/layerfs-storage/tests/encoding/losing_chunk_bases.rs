@@ -2,12 +2,14 @@
 //! winning by less than 1/8 of the FULL record, and keeps trying one that wins
 //! by more: chunks appended past the old end of a file are all offered the old
 //! last chunk, which incompressible bytes never beat and text resembling it
-//! does.
+//! does. A run of trials that store FULL, across the bases of one file, skips
+//! the file's offers for a few chunks; a stored PREFIX, however small its
+//! saving, ends that run (rule D: the base build stores that delta too).
 use crate::metadata;
 
 use layerfs_content::{AdvisoryPredecessors, FinalizedObject, ObjectId, ObjectRole};
-use layerfs_storage::encoding::delta::select::{
-    LosingBases, LOSING_BASE_MIN_SAVING, LOSING_BASE_TRIALS,
+use layerfs_storage::encoding::delta::losing::{
+    LosingBases, Pending, LOSING_BASE_MIN_SAVING, LOSING_BASE_TRIALS, LOSING_FILE_TRIALS,
 };
 use layerfs_storage::{Storage, StoragePolicy, WriteOutcome};
 use std::sync::Arc;
@@ -178,17 +180,127 @@ fn the_memo_backs_off_doubling_and_forgets_a_base_on_a_win() {
     for offer in 1..=40_u32 {
         if memo.admits(base) {
             tried.push(offer);
-            memo.note(base, false);
+            memo.note(base, false, false);
         }
     }
     assert_eq!(tried, [1, 2, 3, 4, 5, 6, 7, 8, 10, 13, 18, 27]);
-    memo.note(base, true);
+    memo.note(base, true, true);
     assert!((0..10).all(|_| memo.admits(base)));
     // Another base is unaffected by this one's losses.
     let other = ObjectId::from_bytes(&[8; 32]).unwrap();
     for _ in 0..LOSING_BASE_TRIALS {
-        memo.note(base, false);
+        memo.note(base, false, false);
     }
     assert!(memo.admits(other));
     assert!(!memo.admits(base));
+}
+
+#[test]
+fn the_losses_of_one_file_add_up_over_its_bases_until_one_wins_or_the_file_ends() {
+    let base = |number: u32| {
+        let mut id = [9; 32];
+        id[..4].copy_from_slice(&number.to_be_bytes());
+        ObjectId::from_bytes(&id).unwrap()
+    };
+    let mut memo = LosingBases::new();
+    let lose = |memo: &mut LosingBases, first: u32| {
+        for number in first..first + LOSING_FILE_TRIALS {
+            assert!(memo.admits(base(number)), "offer {number}");
+            memo.note(base(number), false, false);
+        }
+        assert!(!memo.admits(base(first + 100)));
+        assert!(memo.admits(base(first + 101)));
+    };
+    lose(&mut memo, 0);
+    // A stored PREFIX ends the file run, even one saving under 1/8 of FULL.
+    memo.note(base(101), true, false);
+    assert!((200..210).all(|number| memo.admits(base(number))));
+    lose(&mut memo, 1_000);
+    memo.end_file();
+    assert!((1_200..1_210).all(|number| memo.admits(base(number))));
+}
+
+#[test]
+fn a_small_prefix_win_ends_the_file_run_and_a_full_trial_continues_it() {
+    let base = |number: u32| {
+        let mut id = [10; 32];
+        id[..4].copy_from_slice(&number.to_be_bytes());
+        ObjectId::from_bytes(&id).unwrap()
+    };
+    let mut memo = LosingBases::new();
+    // Thirty-two trials that stored FULL make the file skip.
+    for offer in 0..LOSING_FILE_TRIALS {
+        assert!(memo.admits(base(offer)));
+        memo.note(base(offer), false, false);
+    }
+    assert!(!memo.admits(base(500)));
+    // A PREFIX win, even saving less than 1/8 of FULL, admits every offer.
+    // It counts as a loss for the per-base memo only (as in the base build).
+    memo.note(base(501), true, false);
+    assert!((600..620).all(|offer| memo.admits(base(offer))));
+}
+
+/// [`LosingBases::certain`] answers what `admits` will, for every outcome of
+/// the offers still open: those of the same base and of others, in this file
+/// and in the next.
+#[test]
+fn a_certain_trial_is_admitted_whatever_the_open_offers_turn_out_to_be() {
+    let [base, other] = [7, 8].map(|byte| ObjectId::from_bytes(&[byte; 32]).unwrap());
+    let mut certain = [0; 2];
+    // Losses of the base alone, and of other bases in the same file.
+    for (of_base, of_file) in (0..12).flat_map(|n| [(n, 0), (n, 24), (n, 27), (n, 31), (0, 28 + n)])
+    {
+        let memo = || {
+            let mut memo = LosingBases::new();
+            for loss in 0..of_file {
+                let id = ObjectId::from_bytes(&[100 + loss as u8; 32]).unwrap();
+                while !memo.admits(id) {}
+                memo.note(id, false, false);
+            }
+            for _ in 0..of_base {
+                while !memo.admits(base) {}
+                memo.note(base, false, false);
+            }
+            memo
+        };
+        // Which of the open offers are of the base, and where the file ends.
+        for (open, same) in (0..5_u32).flat_map(|n| (0..1_u32 << n).map(move |same| (n, same))) {
+            for end in 0..=open + 1 {
+                let mut pending = Pending::default();
+                for offer in 0..open {
+                    if offer == end {
+                        pending.end_file();
+                    }
+                    pending.offer((same >> offer) & 1 == 1);
+                }
+                if !memo().certain(base, pending) {
+                    continue;
+                }
+                certain[usize::from(of_file > 0)] += 1;
+                for outcomes in 0..1_u32 << open {
+                    let mut memo = memo();
+                    for offer in 0..open {
+                        if offer == end {
+                            memo.end_file();
+                        }
+                        let id = if (same >> offer) & 1 == 1 {
+                            base
+                        } else {
+                            other
+                        };
+                        if memo.admits(id) {
+                            let won = (outcomes >> offer) & 1 == 1;
+                            memo.note(id, won, won);
+                        }
+                    }
+                    assert!(
+                        memo.admits(base),
+                        "{of_base} and {of_file} losses, {open} open ({same:b}, file ends at \
+                         {end}), {outcomes:b}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(certain.iter().all(|&count| count > 100), "{certain:?}");
 }

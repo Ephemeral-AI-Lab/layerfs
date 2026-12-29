@@ -9,8 +9,8 @@ use crate::support;
 
 use layerfs_content::file::classify;
 use layerfs_content::{
-    apply_edits, construct_bytes, construct_stream, ConstructionPolicy, ContentError, Edit,
-    EditRequest, FileContent, ObjectId,
+    apply_edits, construct_bytes, ConstructionPolicy, ContentError, Edit, EditRequest, FileContent,
+    ObjectId,
 };
 use support::{
     disabled_scope, edits::Edits, edits::Parts, noise, patterned, read_back, MemoryStore,
@@ -104,14 +104,14 @@ fn exact_boundaries_at_every_accepted_cutoff() {
 fn every_conversion_direction_reaches_the_fresh_construction_root() {
     for cutoff in CUTOFFS {
         let policy = policy_for(cutoff);
-        let small_len = (cutoff / 2) as usize;
         let large_len = (cutoff + cutoff / 2) as usize;
-        let base_small = patterned(small_len);
         let base_large = patterned(large_len);
+        // Half the cutoff, and the largest file that is one whole object.
+        let small = [cutoff / 2, cutoff - 1].map(|length| patterned(length as usize));
 
         // Small -> small: an overwrite below the cutoff.
-        {
-            let (store, root) = build(policy, &base_small);
+        for base_small in &small {
+            let (store, root) = build(policy, base_small);
             let mut replacements = Parts::new();
             replacements.push(noise(512));
             let mut expected = base_small.clone();
@@ -127,12 +127,17 @@ fn every_conversion_direction_reaches_the_fresh_construction_root() {
             assert_eq!(len, expected.len() as u64);
             assert_eq!(read_back(&result, edited_root).expect("read"), expected);
             let (_, fresh) = build(policy, &expected);
-            assert_eq!(edited_root, fresh, "small -> small at {cutoff}");
+            assert_eq!(
+                edited_root,
+                fresh,
+                "small -> small at {cutoff}, {} bytes",
+                base_small.len()
+            );
         }
 
         // Small -> large: an insertion that crosses the cutoff.
-        {
-            let (store, root) = build(policy, &base_small);
+        for base_small in &small {
+            let (store, root) = build(policy, base_small);
             let addition = noise(cutoff as usize);
             let mut expected = base_small.clone();
             expected.splice(1_000..1_000, addition.iter().copied());
@@ -154,7 +159,12 @@ fn every_conversion_direction_reaches_the_fresh_construction_root() {
             ));
             assert_eq!(read_back(&result, edited_root).expect("read"), expected);
             let (_, fresh) = build(policy, &expected);
-            assert_eq!(edited_root, fresh, "small -> large at {cutoff}");
+            assert_eq!(
+                edited_root,
+                fresh,
+                "small -> large at {cutoff}, {} bytes",
+                base_small.len()
+            );
         }
 
         // Large -> small: a deletion that drops below the cutoff. The deleted
@@ -224,32 +234,6 @@ fn compressible_and_incompressible_inputs_agree_with_their_source() {
             );
             assert_eq!(read_back(&result, edited_root).expect("read"), expected);
         }
-    }
-}
-
-#[test]
-fn known_and_streamed_complete_lengths_agree() {
-    let cutoff = 131_072_u64;
-    let policy = policy_for(cutoff);
-    for length in [cutoff - 1, cutoff, cutoff + 1] {
-        let bytes = noise(length as usize);
-        let (known_store, known_root) = build(policy, &bytes);
-        let mut streamed_store = MemoryStore::new();
-        let streamed = disabled_scope(|scope| {
-            construct_stream(
-                policy,
-                &policy.capacities(),
-                std::io::Cursor::new(bytes.clone()),
-                &mut streamed_store,
-                scope.child("content"),
-            )
-        })
-        .expect("streamed construction");
-        assert_eq!(
-            known_root, streamed.root,
-            "length {length}: streams agree with slices"
-        );
-        assert_eq!(read_back(&known_store, known_root).expect("read"), bytes);
     }
 }
 

@@ -1,7 +1,10 @@
 //! One kernel mutation: owner visits that record no request source, fact
 //! reads between undecided visits, a single publishing visit, then the exact
 //! post-reply release of its ticket.
-use crate::ports::mount::{BaseDemandFailed, Fenced, RequestServices, ServiceError, ServiceReply};
+use crate::ports::{
+    mount::{BaseDemandFailed, Fenced, RequestServices, ServiceError, ServiceReply},
+    wait::wait,
+};
 use crate::{
     JobOutcome, KernelMutationOutcome, KernelVisitRequest, Position, Refusal, Time, ViewStat,
     VisitFacts, WorkspaceError,
@@ -34,23 +37,26 @@ pub enum Declined {
     /// returned direct SQLite Full after known rollback and allocation
     /// observation. SQL/transient allocation work is paid; no filesystem
     /// mutation or publication ticket exists. Unknown outcomes stay retained.
+    /// Or the serial allocator's Store was full: its write was rolled back,
+    /// nothing was reserved.
     NoSpace,
     /// The serial allocator's writer was contended; nothing was reserved.
     Contended,
     /// A symlink target the kernel could not read back in one page.
     TargetTooLong,
 }
-/// The published result a reply is computed from. `changed` is false for a
-/// successful operation that had nothing to publish.
+/// The published result a reply is computed from, read from the deciding
+/// job's own outcome. `changed` is false for a successful operation that had
+/// nothing to publish.
 #[derive(Debug)]
-pub struct Published {
+pub struct Published<'a> {
     pub stat: Option<ViewStat>,
     pub file: Option<OpenFile>,
     pub changed: bool,
-    pub wcc: [(Option<ViewStat>, Option<ViewStat>); 2],
-    pub detached: Option<ViewStat>,
+    pub wcc: &'a [(Option<ViewStat>, Option<ViewStat>); 2],
+    pub detached: Option<&'a ViewStat>,
     /// The inode a RENAME moved.
-    pub moved: Option<ViewStat>,
+    pub moved: Option<&'a ViewStat>,
 }
 pub(super) struct Custody {
     services: Arc<dyn RequestServices>,
@@ -63,7 +69,9 @@ pub(super) struct Custody {
 /// A decided mutation. It still owns its publication ticket until the single
 /// reply attempt has returned.
 pub struct KernelMutation {
-    value: Result<Published, Declined>,
+    /// The definite answer without a publication; otherwise the outcome in
+    /// `custody` is the answer.
+    declined: Option<Declined>,
     custody: Custody,
 }
 /// Exact failed step with the original request and every still-owned engine
@@ -128,10 +136,7 @@ impl MutationFailure {
         self.custody.publication
     }
     pub fn outcome(&self) -> Option<&KernelMutationOutcome> {
-        self.custody
-            .receipt
-            .as_ref()
-            .map(|receipt| receipt.get().as_ref())
+        self.custody.outcome()
     }
     /// The mount's stopped fence refused the failed step before its attempt.
     pub fn fenced(&self) -> bool {
@@ -145,13 +150,13 @@ impl MutationFailure {
     /// kinds of step precede the publishing visit, so it holds nothing and
     /// no job is issued; a failure that owes a ticket anyway, or that is of
     /// neither kind, is returned unchanged.
-    pub async fn relinquish(self) -> Result<(), MutationFailure> {
+    pub fn relinquish(self) -> Result<(), MutationFailure> {
         if (!self.fenced() && self.base_demand().is_none()) || self.custody.publication.is_some() {
             return Err(self);
         }
         let Self { mut custody, .. } = self;
         custody.receipt = None;
-        match custody.release().await {
+        match custody.release() {
             Ok(()) => Ok(()),
             Err(reason) => Err(MutationFailure::new(reason, custody)),
         }
@@ -160,7 +165,7 @@ impl MutationFailure {
 impl KernelMutation {
     /// Drives one mutation to its deciding owner job. Need rounds publish
     /// nothing; the publishing job is the only attempt and is never replayed.
-    pub async fn perform(
+    pub fn perform(
         services: Arc<dyn RequestServices>,
         request: MutationRequest,
     ) -> Result<Self, MutationFailure> {
@@ -170,42 +175,59 @@ impl KernelMutation {
             receipt: None,
             publication: None,
         };
-        match custody.decide().await {
-            Ok(value) => Ok(Self { value, custody }),
+        match custody.decide() {
+            Ok(declined) => Ok(Self { declined, custody }),
             Err(reason) => Err(MutationFailure::new(reason, custody)),
         }
     }
-    pub fn value(&self) -> Result<&Published, Declined> {
-        self.value.as_ref().map_err(|declined| *declined)
+    pub fn value(&self) -> Result<Published<'_>, Declined> {
+        if let Some(declined) = self.declined {
+            return Err(declined);
+        }
+        let outcome = self.custody.outcome().expect("a decided mutation");
+        let (inode, changed) = match &outcome.result {
+            Ok(JobOutcome::Applied { inode, .. }) => (inode.clone(), true),
+            Ok(JobOutcome::Unchanged { inode }) => (inode.clone(), false),
+            _ => (None, false),
+        };
+        Ok(Published {
+            stat: inode.map(Into::into),
+            file: outcome.file.filter(|_| changed),
+            changed,
+            wcc: &outcome.wcc,
+            detached: outcome.detached.as_ref(),
+            moved: outcome.moved.as_ref(),
+        })
     }
     /// Keeps a decided mutation whose reply could not be composed. Its ticket
     /// stays owned; the publication is not undone.
     pub fn retain(self, reason: ServiceError) -> MutationFailure {
-        let Self { value, custody } = self;
-        drop(value);
-        MutationFailure::new(reason, custody)
+        MutationFailure::new(reason, self.custody)
     }
     /// Called only after the single reply attempt returned. The publication
     /// ticket is released in one owner job, exactly once; a mutation that
     /// published nothing has nothing to release and issues no job. Kernel
     /// lookup and open owners persist independently.
-    pub async fn replied(self) -> Result<(), MutationFailure> {
-        let Self { value, mut custody } = self;
-        drop(value);
+    pub fn replied(self) -> Result<(), MutationFailure> {
+        let Self { mut custody, .. } = self;
         custody.receipt = None;
-        match custody.release().await {
+        match custody.release() {
             Ok(()) => Ok(()),
             Err(reason) => Err(MutationFailure::new(reason, custody)),
         }
     }
 }
 impl Custody {
+    fn outcome(&self) -> Option<&KernelMutationOutcome> {
+        self.receipt.as_ref().map(|receipt| receipt.get().as_ref())
+    }
     /// A mutation is served by owner visits that record no request source.
     /// A visit that publishes also takes the kernel custody of its reply; an
     /// undecided visit changed nothing, and the base facts it asked for are
     /// read here, outside the owner, before the next visit. The only thing
-    /// left to release is the reply ticket of a publication.
-    async fn decide(&mut self) -> Result<Result<Published, Declined>, ServiceError> {
+    /// left to release is the reply ticket of a publication. An answer that
+    /// is not declined is the outcome kept in `receipt`.
+    fn decide(&mut self) -> Result<Option<Declined>, ServiceError> {
         let MutationRequest {
             mount,
             request,
@@ -230,27 +252,13 @@ impl Custody {
         let fresh = match &self.request.input {
             MutationInput::Named(operation) if operation.creates() => {
                 match self.services.reserve_serial()? {
-                    Some(serial) => Some(serial),
-                    None => return Ok(Err(Declined::Contended)),
+                    Ok(serial) => Some(serial),
+                    Err(declined) => return Ok(Some(declined)),
                 }
             }
             _ => None,
         };
-        // What a write's own bytes say about committed content is settled
-        // once, before the first owner visit, and is part of every visit. An
-        // appending write's offset is decided in the job, and the job keeps
-        // no claims for it, so it is not examined.
-        if let MutationInput::Write {
-            position: Position::At(offset),
-            data,
-            cached: false,
-        } = &mut self.request.input
-        {
-            *data = self
-                .services
-                .recognize(protected, *offset, data.clone())
-                .await?;
-        }
+        self.recognize()?;
         let mut facts = Arc::new(VisitFacts::default());
         loop {
             let visit = KernelVisitRequest {
@@ -265,33 +273,17 @@ impl Custody {
                 facts: facts.clone(),
             };
             let started = std::time::Instant::now();
-            let receipt = self.services.mutate_visit(visit).await;
+            let receipt = wait(self.services.mutate_visit(visit));
             crate::requests::phase::charge(crate::requests::phase::Phase::MutateVisit, started);
             self.receipt = Some(receipt?);
             let original = self.receipt.as_ref().unwrap().get().clone();
             let needs = match &original.result {
-                Ok(JobOutcome::Applied { publication, inode }) => {
+                Ok(JobOutcome::Applied { publication, .. }) => {
                     self.publication = Some(*publication);
-                    return Ok(Ok(Published {
-                        stat: inode.clone().map(Into::into),
-                        file: original.file,
-                        changed: true,
-                        wcc: original.wcc.clone(),
-                        detached: original.detached.clone(),
-                        moved: original.moved.clone(),
-                    }));
+                    return Ok(None);
                 }
-                Ok(JobOutcome::Unchanged { inode }) => {
-                    return Ok(Ok(Published {
-                        stat: inode.clone().map(Into::into),
-                        file: None,
-                        changed: false,
-                        wcc: original.wcc.clone(),
-                        detached: original.detached.clone(),
-                        moved: original.moved.clone(),
-                    }))
-                }
-                Ok(JobOutcome::Refused(refusal)) => return Ok(Err(Declined::Refused(*refusal))),
+                Ok(JobOutcome::Unchanged { .. }) => return Ok(None),
+                Ok(JobOutcome::Refused(refusal)) => return Ok(Some(Declined::Refused(*refusal))),
                 Ok(JobOutcome::Needs(needs)) if !needs.is_empty() => needs,
                 // Only the atomic visit's direct, known rollback qualifies.
                 // Keep its original completion until the one ENOSPC reply and
@@ -305,14 +297,14 @@ impl Custody {
                             .provider_failure()
                             .is_ok_and(|failure| failure.is_none()) =>
                 {
-                    return Ok(Err(Declined::NoSpace))
+                    return Ok(Some(Declined::NoSpace))
                 }
                 _ => return Err(Box::new(Attempted(original))),
             };
             self.receipt = None;
             // One Store reader, admitted outside the owner job.
             let started = std::time::Instant::now();
-            let base = self.services.base().await?;
+            let base = wait(self.services.base())?;
             let path = match &self.request.input {
                 MutationInput::Named(operation) => operation.destination_path(),
                 _ => None,
@@ -325,10 +317,26 @@ impl Custody {
             }
         }
     }
-    async fn release(&mut self) -> Result<(), ServiceError> {
+    /// What a write's own bytes say about committed content is settled once,
+    /// before the first owner visit that sees them, and is part of every such
+    /// visit. An appending write's offset is decided in the job, and the job
+    /// keeps no claims for it, so it is not examined.
+    fn recognize(&mut self) -> Result<(), ServiceError> {
+        if let MutationInput::Write {
+            position: Position::At(offset),
+            data,
+            cached: false,
+        } = &mut self.request.input
+        {
+            let protected = self.request.protected;
+            *data = wait(self.services.recognize(protected, *offset, data.clone()))?;
+        }
+        Ok(())
+    }
+    fn release(&mut self) -> Result<(), ServiceError> {
         if let Some(publication) = self.publication {
             let started = std::time::Instant::now();
-            let released = self.services.reply_attempted(publication).await;
+            let released = wait(self.services.reply_attempted(publication));
             crate::requests::phase::charge(crate::requests::phase::Phase::MutateRelease, started);
             drop(released?);
             self.publication = None;

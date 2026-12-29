@@ -2,15 +2,26 @@
 
 use crate::support;
 
+use layerfs_content::file::mapping::{emit_file_state, ExtentBuilder};
 use layerfs_content::filesystem::name::symlink::SymlinkTarget;
 use layerfs_content::filesystem::root::{
     profile_id, scope_for_seed, FilesystemRoot, FilesystemRootId,
 };
 use layerfs_content::filesystem::tree::directory::codec::{encode_directory_page, DirectoryPage};
+use layerfs_content::filesystem::tree::directory::read::{
+    lookup_directories, lookup_many, DirectoryReadWork,
+};
 use layerfs_content::filesystem::tree::inode::codec::{encode_inode_page, InodePage};
-use layerfs_content::filesystem::{DirectoryUpdate, InodeUpdate, LogicalPath, PathName};
+use layerfs_content::filesystem::tree::pages::decoded::DecodedPages;
+use layerfs_content::filesystem::{
+    DirectoryRoot, DirectoryUpdate, FilesystemRead, InodeUpdate, LogicalPath, PathName,
+};
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
-use layerfs_content::{ContentError, ObjectId, ObjectRole};
+use layerfs_content::{
+    read_range, AuthenticatedObjects, ConstructionPolicy, ContentError, ContentResult, ObjectId,
+    ObjectRole,
+};
+use std::cell::Cell;
 use support::filesystem::{synthetic, value, Session, TreeStore};
 
 fn name(value: &str) -> PathName {
@@ -354,6 +365,122 @@ fn repeated_and_shared_demands_keep_order_and_cardinality() {
     assert_eq!(values[3], None, "an absent serial is absent, not missing");
 }
 
+/// Counts demands, and refuses one that names a page twice.
+struct Once<'a> {
+    inner: &'a TreeStore,
+    pages: Cell<usize>,
+    demands: Cell<usize>,
+}
+impl AuthenticatedObjects for Once<'_> {
+    fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+        let distinct: std::collections::BTreeSet<_> = ids.iter().collect();
+        assert_eq!(distinct.len(), ids.len(), "a page asked for twice at once");
+        self.pages.set(self.pages.get() + ids.len());
+        self.demands.set(self.demands.get() + 1);
+        self.inner.read_canonical_batch(ids)
+    }
+}
+
+#[test]
+fn names_of_several_directories_descend_together_and_share_pages() {
+    const COUNT: usize = 3_000;
+    let (mut session, d, serials) = wide(COUNT);
+    // A second directory with the same names and one more: other pages at
+    // its end and root, the same ones before.
+    let twin = session.allocate();
+    let mut changes: Vec<_> = serials
+        .iter()
+        .enumerate()
+        .map(|(index, serial)| (name(&format!("e{index:04}")), Some(*serial)))
+        .collect();
+    changes.push((name("f"), Some(serials[7])));
+    session
+        .apply(
+            &[
+                DirectoryUpdate {
+                    parent: 1,
+                    changes: vec![(name("twin"), Some(twin))],
+                },
+                DirectoryUpdate {
+                    parent: twin,
+                    changes,
+                },
+            ],
+            &[InodeUpdate {
+                serial: twin,
+                value: directory(),
+            }],
+            &[twin],
+        )
+        .expect("twin");
+    let roots: Vec<DirectoryRoot> = {
+        let mut read = session.read().expect("reader");
+        let found = read.lookup_inodes(&[d, twin]).expect("directories");
+        let root = |value: Option<InodeValue>| DirectoryRoot(value.expect("value").content_root);
+        found.into_iter().map(root).collect()
+    };
+    assert_ne!(roots[0], roots[1]);
+    let once = |inner| Once {
+        inner,
+        pages: Cell::new(0),
+        demands: Cell::new(0),
+    };
+    let work = &mut DirectoryReadWork::default();
+    // Unsorted, repeated, absent and past the last name, in both.
+    let demands: Vec<(DirectoryRoot, PathName)> = vec![
+        (roots[1], name("f")),
+        (roots[0], name("e0001")),
+        (roots[1], name("e0001")),
+        (roots[0], name("f")),
+        (roots[1], name("e0001")),
+        (roots[0], name("absent")),
+        (roots[1], name("zzz")),
+        (roots[0], name("e2999")),
+    ];
+    let reader = once(&session.store);
+    let found = lookup_directories(&reader, &demands, work).expect("lookup");
+    let expected = [
+        Some(serials[7]),
+        Some(serials[1]),
+        Some(serials[1]),
+        None,
+        Some(serials[1]),
+        None,
+        None,
+        Some(serials[2_999]),
+    ];
+    assert_eq!(found, expected);
+    assert_eq!(work.names_resolved, demands.len() as u64);
+    // The same answers as one directory at a time, for fewer demands; the
+    // first leaf, which both hold, is read once.
+    let apart = once(&session.store);
+    for ((root, name), found) in demands.iter().zip(&found) {
+        let names = std::slice::from_ref(name);
+        let work = &mut DirectoryReadWork::default();
+        let single = lookup_many(&apart, *root, names, work).expect("lookup");
+        assert_eq!(single, [*found]);
+    }
+    assert_eq!(reader.demands.get() as u64, work.read_waves);
+    assert!(reader.demands.get() < 4, "one demand a level");
+    let first = [(roots[0], name("e0001")), (roots[1], name("e0001"))];
+    let reader = once(&session.store);
+    lookup_directories(&reader, &first, &mut DirectoryReadWork::default()).expect("lookup");
+    assert_eq!((reader.demands.get(), reader.pages.get()), (2, 3));
+    // The wave cap counts distinct pages, not names. Both edges into the
+    // shared leaf still count as visits, even with more than a wave of names.
+    let repeated: Vec<_> = first.iter().cycle().take(4097).cloned().collect();
+    let shared = once(&session.store);
+    let mut work = DirectoryReadWork::default();
+    let found = lookup_directories(&shared, &repeated, &mut work).expect("shared leaf");
+    assert_eq!(found, vec![Some(serials[1]); repeated.len()]);
+    assert_eq!((shared.demands.get(), shared.pages.get()), (2, 3));
+    assert_eq!((work.pages_read, work.names_resolved), (4, 4097));
+    assert_eq!(
+        lookup_directories(&reader, &[], &mut DirectoryReadWork::default()).expect("none"),
+        []
+    );
+}
+
 #[test]
 fn a_symlink_reads_back_its_exact_stored_target() {
     let mut session = Session::new(1).expect("empty");
@@ -394,4 +521,57 @@ fn a_symlink_reads_back_its_exact_stored_target() {
     assert!(SymlinkTarget::new(vec![0]).is_err());
     assert!(SymlinkTarget::new(vec![b'x'; 4097]).is_err());
     let _ = ObjectId::for_bytes(b"unused");
+}
+
+/// Decoded folder and inode pages fill what the pages of file mappings leave
+/// of one budget, and release their own oldest, never a mapping page (#412).
+#[test]
+fn tree_pages_leave_the_mapping_pages_their_share() {
+    struct Keeping<'a>(&'a TreeStore, DecodedPages);
+    impl AuthenticatedObjects for Keeping<'_> {
+        fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+            self.0.read_canonical_batch(ids)
+        }
+        fn decoded_pages(&self) -> Option<&DecodedPages> {
+            Some(&self.1)
+        }
+    }
+    let (mut session, _, serials) = wide(3_000);
+    let policy = ConstructionPolicy::frozen_default();
+    let mut builder = ExtentBuilder::new(&policy.capacities());
+    let bytes: Vec<u8> = (0..200_u32).flat_map(u32::to_be_bytes).collect();
+    for chunk in bytes.chunks(4) {
+        builder.push_chunk(chunk, None, &mut session.store).unwrap();
+    }
+    let mapping = builder.finish(&mut session.store).unwrap().root.unwrap();
+    let file = emit_file_state(&mut session.store, mapping).unwrap();
+
+    const BUDGET: usize = 192_000;
+    let reader = Keeping(&session.store, DecodedPages::new(BUDGET));
+    // The mapping pages one read of the whole file asks the store for.
+    let read_file = || {
+        let mut out = Vec::new();
+        let read = support::disabled_scope(|scope| {
+            read_range(&reader, file, 0..800, &mut out, scope.child("file"))
+        });
+        assert_eq!(out, bytes);
+        read.unwrap().nodes_read
+    };
+    let mut tree = FilesystemRead::new(&reader, FilesystemRootId(session.root)).unwrap();
+    let mut stat_all = || {
+        for (index, serial) in serials.iter().enumerate() {
+            let path = LogicalPath::new(&format!("d/e{index:04}")).unwrap();
+            assert_eq!(tree.resolve(&path).unwrap().serial, *serial);
+            let work = reader.1.work();
+            assert!(work.charged <= BUDGET && work.mapping_bytes <= BUDGET / 8);
+        }
+        reader.1.work()
+    };
+    // The trees' pages alone fill the budget, then make room for the file's.
+    let alone = stat_all();
+    assert!(alone.evictions > 0 && alone.mapping_bytes == 0, "{alone:?}");
+    assert_eq!((read_file(), read_file()), (3, 0));
+    let both = stat_all();
+    assert!(both.evictions > alone.evictions && both.mapping_bytes > 0);
+    assert_eq!(read_file(), 0);
 }

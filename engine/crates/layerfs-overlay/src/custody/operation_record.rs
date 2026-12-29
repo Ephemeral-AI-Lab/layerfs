@@ -9,32 +9,21 @@ use crate::{
 /// Key-ordered (key, value) rows and whether the kind ends after them.
 type Window = (Vec<([u8; 32], Vec<u8>)>, bool);
 
-impl Overlay {
-    /// Membership projects no value BLOB. Existing owner custody stays readable
-    /// after logical close; a released or foreign owner is refused.
-    pub fn indexed_operation_record_contains(
-        &self,
-        scope: IndexedOperationRecordScope,
-        key: IndexedOperationRecordKey,
-    ) -> OverlayResult<bool> {
-        self.fence_operation(scope.owner, false)?;
-        let file = scope.file_scope.to_be_bytes();
-        Ok(!self
-            .query(
-                StatementKind::OperationRecord,
-                sql::INDEXED_OPERATION_RECORD_CONTAINS,
-                &[
-                    &integer(scope.owner.owner)?,
-                    &file.as_slice(),
-                    &i64::from(key.kind),
-                    &key.key.as_slice(),
-                ],
-                64,
-                |_| Ok(()),
-            )?
-            .is_empty())
+/// The value a change expects its record to have.
+fn expected(change: &IndexedOperationRecordChange) -> Option<&[u8]> {
+    match &change.expected {
+        OperationRecordExpectedValue::Missing => None,
+        OperationRecordExpectedValue::ExactBytes(bytes) => Some(bytes),
     }
+}
+/// Whether two keys in order are so near each other that reading what lies
+/// between them costs less than a second search.
+fn near(a: &IndexedOperationRecordKey, b: &IndexedOperationRecordKey) -> bool {
+    let ([a_head @ .., a_last], [b_head @ .., b_last]) = (&a.key, &b.key);
+    a.kind == b.kind && a_head == b_head && b_last - a_last <= 4
+}
 
+impl Overlay {
     /// Reads at most one bounded raw value without Content interpretation.
     pub fn indexed_operation_record_get(
         &self,
@@ -56,17 +45,69 @@ impl Overlay {
             return Err(OverlayError::Invalid("indexed operation_record key list"));
         }
         self.fence_operation(scope.owner, false)?;
-        let mut values = Vec::with_capacity(keys.len());
+        let mut wanted: Vec<_> = keys.iter().copied().zip(0_usize..).collect();
+        wanted.sort_unstable();
+        let mut values = vec![None; keys.len()];
         let mut bytes = 0_usize;
-        for key in keys {
-            let value = self.indexed_value(scope, *key)?;
-            bytes = bytes.saturating_add(value.as_ref().map_or(0, Vec::len));
-            if bytes > OPERATION_RECORD_BYTES {
-                return Err(OverlayError::Invalid("indexed operation_record values"));
-            }
-            values.push(value);
+        self.indexed_values(
+            scope,
+            &wanted,
+            |(key, _)| *key,
+            |(_, index), value| {
+                bytes = bytes.saturating_add(value.map_or(0, <[u8]>::len));
+                if bytes <= OPERATION_RECORD_BYTES {
+                    values[*index] = value.map(<[u8]>::to_vec);
+                }
+            },
+        )?;
+        if bytes > OPERATION_RECORD_BYTES {
+            return Err(OverlayError::Invalid("indexed operation_record values"));
         }
         Ok(values)
+    }
+
+    /// Gives every item its raw value, in the order of the items, which are
+    /// sorted by key. A construction works on neighbours: keys near each other
+    /// are read as one range, any other key by itself.
+    fn indexed_values<T>(
+        &self,
+        scope: IndexedOperationRecordScope,
+        items: &[T],
+        key: impl Fn(&T) -> IndexedOperationRecordKey,
+        mut give: impl FnMut(&T, Option<&[u8]>),
+    ) -> OverlayResult<()> {
+        let operation = integer(scope.owner.owner)?;
+        let file = scope.file_scope.to_be_bytes();
+        for run in items.chunk_by(|a, b| near(&key(a), &key(b))) {
+            let (first, last) = (key(&run[0]), key(&run[run.len() - 1]));
+            let single = run.len() == 1;
+            let params: [&dyn rusqlite::ToSql; 5] = [
+                &operation,
+                &file.as_slice(),
+                &i64::from(first.kind),
+                &first.key.as_slice(),
+                &last.key.as_slice(),
+            ];
+            let (sql, params, bytes) = if single {
+                (sql::INDEXED_OPERATION_RECORD_GET, &params[..4], 64)
+            } else {
+                (sql::INDEXED_OPERATION_RECORD_RANGE, &params[..], 96)
+            };
+            let mut left = run.iter().peekable();
+            self.query(StatementKind::OperationRecord, sql, params, bytes, |r| {
+                let value = r.get_ref(0)?.as_blob()?;
+                let found = match single {
+                    true => first.key.as_slice(),
+                    false => r.get_ref(1)?.as_blob()?,
+                };
+                while let Some(item) = left.next_if(|item| key(item).key[..] <= *found) {
+                    give(item, (key(item).key[..] == *found).then_some(value));
+                }
+                Ok(())
+            })?;
+            left.for_each(|item| give(item, None));
+        }
+        Ok(())
     }
 
     fn indexed_value(
@@ -101,97 +142,74 @@ impl Overlay {
         indexed_operation_record_changes_bytes(changes)?;
         self.atomic(|| {
             self.fence_operation(scope.owner, true)?;
-            for (index, change) in changes.iter().enumerate() {
-                let actual = self.indexed_value(scope, change.key)?;
-                let matches = match (&change.expected, &actual) {
-                    (OperationRecordExpectedValue::Missing, None) => true,
-                    (OperationRecordExpectedValue::ExactBytes(expected), Some(actual)) => {
-                        expected == actual
+            let mut index = 0;
+            let mut refused = None;
+            self.indexed_values(
+                scope,
+                changes,
+                |change| change.key,
+                |change, actual| {
+                    if refused.is_none() && actual != expected(change) {
+                        refused = Some(IndexedOperationRecordApply::NotApplied {
+                            index,
+                            key: change.key,
+                            actual: actual.map(<[u8]>::to_vec),
+                        });
                     }
-                    _ => false,
-                };
-                if !matches {
-                    return Ok(IndexedOperationRecordApply::NotApplied {
-                        index,
-                        key: change.key,
-                        actual,
-                    });
-                }
+                    index += 1;
+                },
+            )?;
+            if let Some(refused) = refused {
+                return Ok(refused);
             }
-            let file = scope.file_scope.to_be_bytes();
-            let operation = integer(scope.owner.owner)?;
-            for change in changes {
-                let params: [&dyn rusqlite::ToSql; 4] = [
-                    &operation,
-                    &file.as_slice(),
-                    &i64::from(change.key.kind),
-                    &change.key.key.as_slice(),
-                ];
-                if let Some(value) = &change.value {
-                    self.execute(
-                        StatementKind::OperationRecord,
-                        sql::INDEXED_OPERATION_RECORD_PUT,
-                        &[params[0], params[1], params[2], params[3], value],
-                        64 + value.len() as u64,
-                    )?;
-                } else {
-                    self.execute(
-                        StatementKind::OperationRecord,
-                        sql::INDEXED_OPERATION_RECORD_DELETE,
-                        &params,
-                        64,
-                    )?;
-                }
-            }
+            self.indexed_writes(scope, changes)?;
             Ok(IndexedOperationRecordApply::Applied)
         })
     }
 
-    /// First eligible keys only, excluding exactly one retained root. Deleting
-    /// a candidate may insert lower keys; the next window starts from the first
-    /// eligible key again. No continuation cursor skips such children.
-    pub fn indexed_operation_record_first_keys(
+    /// Writes changes whose preconditions hold.
+    fn indexed_writes(
         &self,
         scope: IndexedOperationRecordScope,
-        kind: u32,
-        excluded_root: [u8; 32],
-    ) -> OverlayResult<Vec<[u8; 32]>> {
-        self.indexed_operation_record_keys(scope, kind, Some(excluded_root))
-    }
-
-    /// First keys with an optional exact exclusion. None excludes nothing;
-    /// every 32-byte identity, including all-zero bytes, is representable.
-    pub fn indexed_operation_record_keys(
-        &self,
-        scope: IndexedOperationRecordScope,
-        kind: u32,
-        excluded_root: Option<[u8; 32]>,
-    ) -> OverlayResult<Vec<[u8; 32]>> {
-        self.fence_operation(scope.owner, false)?;
-        let file = scope.file_scope.to_be_bytes();
+        changes: &[IndexedOperationRecordChange],
+    ) -> OverlayResult<()> {
         let operation = integer(scope.owner.owner)?;
-        let kind = i64::from(kind);
-        let prefix: [&dyn rusqlite::ToSql; 3] = [&operation, &file.as_slice(), &kind];
-        let decode = |r: &rusqlite::Row<'_>| {
-            let key: Vec<u8> = r.get(0)?;
-            key.try_into().map_err(|_| rusqlite::Error::InvalidQuery)
-        };
-        match excluded_root {
-            Some(root) => self.query(
-                StatementKind::OperationRecord,
-                sql::INDEXED_OPERATION_RECORD_KEYS,
-                &[prefix[0], prefix[1], prefix[2], &root.as_slice()],
-                64,
-                decode,
-            ),
-            None => self.query(
-                StatementKind::OperationRecord,
-                sql::INDEXED_OPERATION_RECORD_ALL_KEYS,
-                &prefix,
-                32,
-                decode,
-            ),
+        let file = scope.file_scope.to_be_bytes();
+        let file = file.as_slice();
+        let mut puts = Vec::with_capacity(changes.len());
+        for change in changes {
+            let (kind, key) = (i64::from(change.key.kind), change.key.key.as_slice());
+            match change.value.as_deref() {
+                // The record is so already: the change was only a guard.
+                value if value == expected(change) => {}
+                Some(value) => puts.push((kind, key, value)),
+                None => {
+                    self.execute(
+                        StatementKind::OperationRecord,
+                        sql::INDEXED_OPERATION_RECORD_DELETE,
+                        &[&operation, &file, &kind, &key],
+                        64,
+                    )?;
+                }
+            }
         }
+        for group in puts.chunks(sql::INDEXED_OPERATION_RECORD_PUTS) {
+            let (sql, rows) = if group.len() == sql::INDEXED_OPERATION_RECORD_PUTS {
+                (sql::INDEXED_OPERATION_RECORD_PUT_MANY, group.len())
+            } else {
+                (sql::INDEXED_OPERATION_RECORD_PUT, 1)
+            };
+            for rows in group.chunks(rows) {
+                let mut params: Vec<&dyn rusqlite::ToSql> = vec![&operation, &file];
+                let mut bytes = 16;
+                for (kind, key, value) in rows {
+                    params.extend([kind as &dyn rusqlite::ToSql, key, value]);
+                    bytes += 48 + value.len() as u64;
+                }
+                self.execute(StatementKind::OperationRecord, sql, &params, bytes)?;
+            }
+        }
+        Ok(())
     }
 
     /// Non-destructive complete-key enumeration within one retained operation
@@ -203,26 +221,31 @@ impl Overlay {
         kind: u32,
         after: Option<[u8; 32]>,
     ) -> OverlayResult<Vec<[u8; 32]>> {
-        let Some(after) = after else {
-            return self.indexed_operation_record_keys(scope, kind, None);
-        };
         self.fence_operation(scope.owner, false)?;
         let file = scope.file_scope.to_be_bytes();
-        self.query(
-            StatementKind::OperationRecord,
-            sql::INDEXED_OPERATION_RECORD_KEYS_AFTER,
-            &[
-                &integer(scope.owner.owner)?,
-                &file.as_slice(),
-                &i64::from(kind),
-                &after.as_slice(),
-            ],
-            64,
-            |r| {
-                let key: Vec<u8> = r.get(0)?;
-                key.try_into().map_err(|_| rusqlite::Error::InvalidQuery)
-            },
-        )
+        let operation = integer(scope.owner.owner)?;
+        let kind = i64::from(kind);
+        let prefix: [&dyn rusqlite::ToSql; 3] = [&operation, &file.as_slice(), &kind];
+        let decode = |r: &rusqlite::Row<'_>| {
+            let key: Vec<u8> = r.get(0)?;
+            key.try_into().map_err(|_| rusqlite::Error::InvalidQuery)
+        };
+        match after {
+            Some(after) => self.query(
+                StatementKind::OperationRecord,
+                sql::INDEXED_OPERATION_RECORD_KEYS_AFTER,
+                &[prefix[0], prefix[1], prefix[2], &after.as_slice()],
+                64,
+                decode,
+            ),
+            None => self.query(
+                StatementKind::OperationRecord,
+                sql::INDEXED_OPERATION_RECORD_ALL_KEYS,
+                &prefix,
+                32,
+                decode,
+            ),
+        }
     }
 
     /// Keys after `after` (None: from the first) with their values, in key

@@ -271,6 +271,14 @@ pub struct ObjectParts {
 pub trait FinalizedConsumer {
     /// Accepts one finalized object.
     fn accept(&mut self, object: FinalizedObject) -> ContentResult<()>;
+
+    /// Accepts one mapping page that starts at logical `start` of the file or
+    /// replacement under construction. Only an edit, which places the pages of
+    /// a replacement later, needs the start.
+    fn accept_page(&mut self, object: FinalizedObject, start: u64) -> ContentResult<()> {
+        let _ = start;
+        self.accept(object)
+    }
 }
 
 /// Non-persisting consumer that charges and counts what construction emitted.

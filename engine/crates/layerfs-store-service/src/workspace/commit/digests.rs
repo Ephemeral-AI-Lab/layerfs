@@ -2,6 +2,10 @@
 use layerfs_history::{FileDigest, HistoryCatalog};
 use layerfs_vfs::{FileDigestRow, FileDigests, WorkspaceError, WorkspaceResult};
 
+// The overlay keeps no digest of a content no Store would look up.
+const _: () =
+    assert!(layerfs_overlay::DIGEST_FLOOR <= layerfs_content::MINIMUM_SMALL_FILE_THRESHOLD_BYTES);
+
 /// Records and reads `file_digest` rows through the History catalog: each
 /// call is one bounded statement window outside the publication lane.
 pub struct StoreDigests<'a>(pub &'a dyn HistoryCatalog);

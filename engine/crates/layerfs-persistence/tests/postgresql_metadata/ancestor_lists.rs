@@ -7,6 +7,9 @@
 //! entry is a counted stale hint, refused when strict; and a pre-2.0 Store is
 //! refused at open. Every reader here is strict unless a test says otherwise.
 //! Needs `LAYERFS_TEST_POSTGRES_URL`; NOT_RUN without it.
+//!
+//! A Save sends no base and its delta in one batch, so no test here does.
+//! `postgresql/stale_lists.rs` does, by hand: `a_base_and_its_delta_in_one_batch_get_the_lists_of_their_chains`.
 use crate::chains;
 
 use chains::*;
@@ -218,7 +221,7 @@ fn lists_are_the_record_header_chains_for_bases_in_and_out_of_the_batch() {
             y_location.record_number,
             y_location.canonical_length
         ),
-        "entry 0 is the in-batch base's own row"
+        "entry 0 is the base's own row"
     );
     // A child's list is entry(base) || base's list, verbatim.
     let mut expected = Vec::new();
@@ -517,10 +520,13 @@ fn a_pre_2_0_store_is_refused_at_open() {
              ALTER TABLE store_policy DROP CONSTRAINT store_policy_schema_version_check",
         )
         .unwrap();
-    // Version 3 (2.0 before each Commit recorded its attempt, #776 R1) and
-    // version 4 (before each Commit could record its author, #1104) are
-    // refused by their own names too, naming `store upgrade`.
-    for version in [2, 3, 4] {
+    // Version 3 (2.0 before each Commit recorded its attempt, #776 R1),
+    // version 4 (before each Commit could record its author, #1104), 5
+    // (before the caller rename), 6 (before the unique object id key, #389)
+    // and 7 (before the prefix index was dropped, #1417) are refused by their
+    // own names too: 6 and 7 naming `store upgrade`, 3 to 5 (written before
+    // LayerFS 2.0.0) the release that upgrades them. Nothing is changed.
+    for version in [2, 3, 4, 5, 6, 7] {
         store
             .admin()
             .batch_execute(&format!(
@@ -539,9 +545,28 @@ fn a_pre_2_0_store_is_refused_at_open() {
                     matches!(&opened, Some(PersistenceError::Refused { status })
                         if status.starts_with(&name)
                             && layerfs_persistence::outdated_store(status).is_some()
-                            && layerfs_persistence::upgradable_store(status) == (version > 2)),
+                            && layerfs_persistence::upgradable_store(status) == (version > 5)
+                            && layerfs_persistence::store_before_2_0(status)
+                                == (3..=5).contains(&version)
+                            && status.contains(layerfs_persistence::OLD_STORE_UPGRADER)
+                                == (3..=5).contains(&version)
+                            && status.contains("layerfs store upgrade <store>")
+                                == (version > 2)),
                     "{version} {check:?}: {opened:?}"
                 );
+                let kept: i64 = store
+                    .admin()
+                    .query_one("SELECT schema_version FROM history_meta", &[])
+                    .unwrap()
+                    .get(0);
+                assert_eq!(kept, version);
+                if version == 7 {
+                    assert!(
+                        matches!(&opened, Some(PersistenceError::Refused { status })
+                            if status.contains("object_location prefix index")),
+                        "{opened:?}"
+                    );
+                }
             }
         }
     }

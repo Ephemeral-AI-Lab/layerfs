@@ -16,6 +16,15 @@ pub(crate) fn statement(key: &str) -> Result<&'static str, BackendError> {
         "statistics_totals" => Ok(include_str!(
             "../../../../sql/postgresql/history/index/statistics_totals.sql"
         )),
+        "position_next_serial" => Ok(include_str!(
+            "../../../../sql/postgresql/history/position/next_serial.sql"
+        )),
+        "position_high_water" => Ok(include_str!(
+            "../../../../sql/postgresql/history/position/high_water.sql"
+        )),
+        "gc_tuple_read" => Ok(include_str!(
+            "../../../../sql/postgresql/gc/mark/tuple_read.sql"
+        )),
         // The shared closure joins each round's new nodes to every history
         // edge, so a chain of n unpublished Commits costs n scans of the edge
         // set. This text follows each new node's own row by primary key.
@@ -94,11 +103,21 @@ pub(crate) fn qualified(key: &str) -> Option<&'static str> {
         "commit_commit_by_id" => Some(include_str!(
             "../../../../sql/postgresql/history/node/commit_by_id.sql"
         )),
+        "commit_identity_range" => Some(include_str!(
+            "../../../../sql/postgresql/history/node/commit_identity_range.sql"
+        )),
+        "layerstack_identity_range" => Some(include_str!(
+            "../../../../sql/postgresql/history/layerstack/layer_identity_range.sql"
+        )),
         "layerstack_layer_by_id" => Some(include_str!(
             "../../../../sql/postgresql/history/layerstack/layer_by_id.sql"
         )),
         "layerstack_layer_by_source" => Some(include_str!(
             "../../../../sql/postgresql/history/layerstack/layer_by_source.sql"
+        )),
+        // A list of main's publications in windows; PostgreSQL only.
+        "layerstack_publications" => Some(include_str!(
+            "../../../../sql/postgresql/history/layerstack/publications.sql"
         )),
         "layerstack_stack_by_id" => Some(include_str!(
             "../../../../sql/postgresql/history/layerstack/stack_by_id.sql"
@@ -201,6 +220,9 @@ pub(crate) fn arrays(key: &str) -> Option<&'static str> {
         )),
         "hint_blocks_of_groups" => Some(include_str!(
             "../../../../sql/postgresql/history/index/hint_blocks_of_groups.sql"
+        )),
+        "hint_blocks_recent" => Some(include_str!(
+            "../../../../sql/postgresql/history/index/hint_blocks_recent.sql"
         )),
         _ => None,
     }

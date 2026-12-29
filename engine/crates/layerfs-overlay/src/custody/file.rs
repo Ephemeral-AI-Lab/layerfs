@@ -1,7 +1,7 @@
-//! Exact open and read-processing owners; no descriptor pins a generation chain.
+//! Exact open-file owners; no descriptor pins a generation chain.
 use crate::{
-    db::integer, inode, BaseSource, FileRead, Inode, InodeKind, OpenFile, Overlay, OverlayError,
-    OverlayResult, ReferenceKind, WorkspaceState,
+    db::integer, reclaim::PAGE, OpenFile, Overlay, OverlayError, OverlayResult, ReferenceKind,
+    WorkspaceState,
 };
 
 // Kernel cookies are opaque u64 values on the wire. Process-wide allocation
@@ -24,22 +24,24 @@ impl Overlay {
             })
             .map_err(|_| OverlayError::Invalid("owner identity exhausted"))
     }
+    /// Takes or ends one reference that is no lookup row of the mount.
     pub(crate) fn file_ref(
         &self,
         serial: i64,
         kind: ReferenceKind,
         add: bool,
     ) -> OverlayResult<()> {
-        let mut refs = self
-            .open
-            .borrow()
-            .custody
-            .rows
-            .get(&serial)
-            .copied()
-            .unwrap_or_default();
-        refs.change(kind, add)?;
-        self.open.borrow_mut().custody.put(serial, refs);
+        let refs = {
+            let mut open = self.open.borrow_mut();
+            let mut refs = open.custody.rows.get(&serial).copied().unwrap_or_default();
+            refs.change(kind, add)?;
+            if refs.total() == 0 {
+                open.custody.remove(serial);
+            } else {
+                open.custody.put(serial, refs);
+            }
+            refs
+        };
         if !add && matches!(kind, ReferenceKind::File) && refs.opens == 0 {
             self.digest_closed(serial)?;
         }
@@ -48,61 +50,40 @@ impl Overlay {
                 self.materialize_orphan(serial)?;
                 self.enqueue(crate::reclaim::ORPHAN, serial, -1)?;
             }
-        } else if refs.total() == 0 {
-            match self.orphan(serial)? {
-                None => self.drop_custody(serial)?,
-                Some(orphan) if self.release_step.replace(false) => {
-                    self.finish_release(serial, orphan)?
+            return Ok(());
+        }
+        self.reference_ended(serial, kind)
+    }
+    /// A reference on the file ended: the last one releases what is left of
+    /// it.
+    fn reference_ended(&self, serial: i64, kind: ReferenceKind) -> OverlayResult<()> {
+        if self.open.borrow().references(serial).total() != 0 {
+            return Ok(());
+        }
+        self.unreferenced(serial, kind)
+    }
+    /// Nothing references the file any more; `kind` is what ended last.
+    pub(crate) fn unreferenced(&self, serial: i64, kind: ReferenceKind) -> OverlayResult<()> {
+        match self.orphan(serial)? {
+            None => self.open.borrow_mut().parents.remove(serial as u64),
+            Some(orphan) if self.release_step.replace(false) => {
+                let forgotten = matches!(kind, ReferenceKind::Lookup);
+                if !(forgotten && self.collect_release(serial)?) {
+                    let mut page = PAGE;
+                    self.finish_release(serial, orphan, &mut page)?
                 }
-                Some(_) => {
-                    self.mark_orphan_queued(serial);
-                    self.enqueue(crate::reclaim::ORPHAN, serial, -1)?;
-                    self.wake_orphan(serial)?;
-                }
+            }
+            Some(_) => {
+                self.mark_orphan_queued(serial);
+                self.enqueue(crate::reclaim::ORPHAN, serial, -1)?;
+                self.wake_orphan(serial)?;
             }
         }
         Ok(())
     }
     pub(crate) fn file_refs(&self, serial: i64) -> OverlayResult<u64> {
         self.available()?;
-        Ok(self
-            .open
-            .borrow()
-            .custody
-            .rows
-            .get(&serial)
-            .copied()
-            .unwrap_or_default()
-            .total())
-    }
-    /// Opens a current regular inode. `base` is an authenticated immutable fact
-    /// supplied outside SQL under the still-owned source; local rows decide.
-    /// Request IDs permit observation after lost replies, never automatic replay.
-    pub fn open_file(
-        &self,
-        source: BaseSource,
-        request: u64,
-        base: &Inode,
-        writable: bool,
-    ) -> OverlayResult<OpenFile> {
-        inode::check(base)?;
-        let request = integer(request)?;
-        if request == 0 {
-            return Err(OverlayError::Invalid("zero open request"));
-        }
-        self.atomic(|| {
-            let state = self.source_state(source)?;
-            if state.closed {
-                return Err(OverlayError::Closed);
-            }
-            let current = self
-                .inode_at(base.serial, state.active, state.installed)?
-                .unwrap_or_else(|| base.clone());
-            if current.kind != InodeKind::File || current.nlink == 0 {
-                return Err(OverlayError::Missing);
-            }
-            self.retain_file(None, request, current.serial, writable)
-        })
+        Ok(self.open.borrow().references(serial).total())
     }
     /// The enclosing owner transaction has already validated current metadata.
     /// `mount` is the kernel connection whose kernel request `request`
@@ -114,22 +95,8 @@ impl Overlay {
         serial: u64,
         writable: bool,
     ) -> OverlayResult<OpenFile> {
-        let file = self.retain_file_row(mount, request, serial, writable)?;
-        self.file_ref(integer(serial)?, ReferenceKind::File, true)?;
-        Ok(file)
-    }
-    /// The descriptor's row without its file reference, which the caller
-    /// takes in the same transaction. The row is the descriptor's whole
-    /// custody: no `lease` row stands for it.
-    pub(crate) fn retain_file_row(
-        &self,
-        mount: Option<u64>,
-        request: i64,
-        serial: u64,
-        writable: bool,
-    ) -> OverlayResult<OpenFile> {
         let owner = self.mint_owner()?;
-        integer(serial)?;
+        let key = integer(serial)?;
         let mount = mount.unwrap_or(0);
         integer(mount)?;
         let file = OpenFile {
@@ -138,19 +105,16 @@ impl Overlay {
             serial,
             writable,
         };
-        let mut open = self.open.borrow_mut();
-        open.files
-            .insert(owner, (mount, request), file, "duplicate open request")?;
-        open.kernel_writer(mount, file, true)?;
+        {
+            let mut open = self.open.borrow_mut();
+            open.files
+                .insert(owner, (mount, request), file, "duplicate open request")?;
+            open.kernel_writer(mount, file, true)?;
+        }
+        self.file_ref(key, ReferenceKind::File, true)?;
         Ok(file)
     }
 
-    /// Original open custody, queried by its caller-known request identity.
-    pub fn retained_file(&self, request: u64) -> OverlayResult<Option<OpenFile>> {
-        self.state()?;
-        let request = integer(request)?;
-        Ok(self.open.borrow().files.retained((0, request)))
-    }
     /// Validates actual descriptor custody; read-only descriptors cannot write.
     pub fn check_file(&self, file: OpenFile, write: bool) -> OverlayResult<()> {
         self.checked_file(file, write).map(|_| ())
@@ -177,15 +141,6 @@ impl Overlay {
         }
         Ok(state)
     }
-    /// Exact close after this descriptor's kernel/request continuations finish.
-    /// Read-processing windows keep their own independent references.
-    pub fn close_file(&self, file: OpenFile) -> OverlayResult<()> {
-        self.atomic_cleanup(|| self.close_file_inner(file))
-    }
-    pub(crate) fn close_file_inner(&self, file: OpenFile) -> OverlayResult<()> {
-        self.checked_file(file, false)?;
-        self.close_held_file(file)
-    }
     /// Closes a descriptor whose row and Workspace row this job has read.
     pub(crate) fn close_held_file(&self, file: OpenFile) -> OverlayResult<()> {
         {
@@ -195,87 +150,5 @@ impl Overlay {
         }
         self.file_ref(integer(file.serial)?, ReferenceKind::File, false)?;
         Ok(())
-    }
-
-    /// Acquires an independently owned read window under a current source.
-    /// Its engine-owned source domain cannot collide with caller source IDs.
-    pub fn acquire_file_read(
-        &self,
-        source: BaseSource,
-        file: OpenFile,
-        request: u64,
-    ) -> OverlayResult<FileRead> {
-        let request = integer(request)?;
-        if request == 0 {
-            return Err(OverlayError::Invalid("zero read request"));
-        }
-        self.atomic(|| {
-            let state = self.source_state(source)?;
-            if state.closed {
-                return Err(OverlayError::Closed);
-            }
-            if file.engine != source.engine {
-                return Err(OverlayError::Stale);
-            }
-            self.check_file(file, false)?;
-            self.retain_serial_read(source, file.serial, request)
-        })
-    }
-    pub(crate) fn retain_serial_read(
-        &self,
-        source: BaseSource,
-        serial: u64,
-        request: i64,
-    ) -> OverlayResult<FileRead> {
-        let owner = self.mint_owner()?;
-        let serial = integer(serial)?;
-        let read = FileRead {
-            source: BaseSource {
-                owner,
-                class: 1,
-                ..source
-            },
-            serial: serial as u64,
-        };
-        self.open
-            .borrow_mut()
-            .reads
-            .insert(owner, request, read, "duplicate read request")?;
-        self.insert_source(read.source)?;
-        self.source_count(true)?;
-        self.file_ref(serial, ReferenceKind::Reader, true)?;
-        Ok(read)
-    }
-    pub fn retained_file_read(&self, request: u64) -> OverlayResult<Option<FileRead>> {
-        self.state()?;
-        let request = integer(request)?;
-        Ok(self.open.borrow().reads.retained(request))
-    }
-    pub(crate) fn check_file_read(&self, read: FileRead) -> OverlayResult<()> {
-        self.source_state(read.source)?;
-        if self
-            .open
-            .borrow()
-            .reads
-            .get(read.source.owner)
-            .map(|(held, _)| held)
-            != Some(read)
-        {
-            return Err(OverlayError::Stale);
-        }
-        Ok(())
-    }
-    /// Releases only this read window after the last consumer/base demand is fenced.
-    pub fn release_file_read(&self, read: FileRead) -> OverlayResult<()> {
-        self.atomic_cleanup(|| {
-            self.check_file_read(read)?;
-            let serial = integer(read.serial)?;
-            self.open
-                .borrow_mut()
-                .reads
-                .remove(read.source.owner, |held| *held == read)?;
-            self.file_ref(serial, ReferenceKind::Reader, false)?;
-            self.release_source_inner(read.source)
-        })
     }
 }

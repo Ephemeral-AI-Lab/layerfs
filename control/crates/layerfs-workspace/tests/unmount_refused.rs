@@ -1,16 +1,9 @@
-//! A normal unmount the daemon refused before any effect, through the
-//! machine's own `workspace.unmount` and `workspace.commit` with their
-//! unmount record: the Workspace still serves, so the next Commit and the
-//! next unmount must reach the daemon instead of being answered from that
-//! record.
-//!
-//! Nothing runs: a stand-in daemon answers Hello and Status, refuses a
-//! normal Unmount and every Commit `Failed`, ends a discarding Unmount, and
-//! records what it was sent.
+//! A pre-revocation refusal must not prevent a subsequent Commit or
+//! an explicit fresh destructive unmount from reaching the daemon.
 use layerfs_content::ObjectId;
 use layerfs_history::{
-    BranchId, BranchRecord, BranchSnapshot, CommitId, HistoryName, LayerId, LayerStackId,
-    WorkspaceId,
+    BranchId, BranchRecord, BranchSnapshot, CommitId, CommitOutcome, HistoryName, LayerId,
+    LayerStackId, WorkspaceId,
 };
 use layerfs_home::{disk::paths, secret::keys};
 use layerfs_protocol::daemon::{
@@ -90,6 +83,7 @@ fn status() -> WorkspaceStatus {
         local: None,
         // a Status record carries an engine observation or its refusal
         local_failure: Some(refusal("observe")),
+        broken: None,
         kernel: Some(MountStatus {
             phase: MountPhase::Ready,
             ready: Some(ReadyMount {
@@ -146,22 +140,46 @@ fn serve(stream: TcpStream, code: ControlCode, phase: &'static str, seen: &Sent)
                 },
             }),
             Request::Status(_) => Reply::Status(Box::new(status())),
-            Request::Unmount(control) if control.discard => {
-                note("discard");
-                Reply::Unmounted(control.token)
+            Request::RevokeForUnmount(token) => {
+                let first = seen.lock().unwrap().is_empty();
+                note("revoke");
+                if first {
+                    Reply::Refused(refused_with(code, phase))
+                } else {
+                    Reply::Revoked(token, 17)
+                }
             }
-            Request::Unmount(_) => {
-                note("unmount");
-                Reply::Refused(refused_with(code, phase))
+            Request::DetachRevoked(token, 17) => {
+                note("destroy");
+                Reply::Unmounted(token)
             }
-            Request::ForceUnmount { .. } => {
-                note("force");
-                Reply::Refused(refused_with(code, phase))
-            }
-            Request::Commit(_) => {
+            Request::CommitAttempt(_, attempt) => {
+                assert_eq!(attempt.as_slice(), &[0xab; 16]);
                 note("commit");
                 Reply::Refused(refusal("commit:writeback"))
             }
+            Request::Observed {
+                traced: true,
+                request,
+                ..
+            } => match *request {
+                // `--detail`: the Commit's own reply beside its telemetry
+                Request::CommitAttempt(_, attempt) => {
+                    assert_eq!(attempt.as_slice(), &[0xab; 16]);
+                    note("detail");
+                    Reply::Observed {
+                        reply: Box::new(Reply::Committed(CommitOutcome::UpToDate {
+                            head: None,
+                            root: ObjectId::for_bytes(b"unmount refused root"),
+                        })),
+                        telemetry: SdkValue::map([(
+                            "timing",
+                            SdkValue::map([("nodes", SdkValue::List(vec![commit_node()]))]),
+                        )]),
+                    }
+                }
+                _ => break,
+            },
             Request::EndSession => Reply::SessionEnded,
             _ => break,
         };
@@ -188,7 +206,6 @@ fn host(home: &Path) -> Host {
         deploy: None,
         postgresql: None,
         message: Message::Absent,
-        started: None,
         reach_hint: None,
         others: Vec::new(),
     }
@@ -239,7 +256,7 @@ fn mounted(code: ControlCode, phase: &'static str) -> (PathBuf, Sent) {
     layerfs_home::record::file::write_record(
         &directory.join("record.json"),
         &SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("name", text("s1")),
             (
                 "daemons",
@@ -293,24 +310,34 @@ fn mounted(code: ControlCode, phase: &'static str) -> (PathBuf, Sent) {
     (home, sent)
 }
 
-fn unmount(home: &Path, discard: bool) -> Result<SdkValue, SdkRefusal> {
+/// The daemon's timing node of a Commit that took 123 microseconds.
+fn commit_node() -> SdkValue {
+    SdkValue::List(vec![
+        SdkValue::text("commit"),
+        SdkValue::Int(-1),
+        SdkValue::Int(123),
+        SdkValue::text("ok"),
+        SdkValue::Bool(false),
+    ])
+}
+fn unmount(home: &Path) -> Result<SdkValue, SdkRefusal> {
     dispatch::call(
         host(home),
         Call::Unmount {
             path: Some(MOUNT.to_owned()),
-            discard: Some(discard),
-            force: None,
         },
     )
 }
-fn commit(home: &Path) -> Result<SdkValue, SdkRefusal> {
+fn commit(home: &Path, detail: bool) -> Result<SdkValue, SdkRefusal> {
     dispatch::call(
         host(home),
         Call::Commit {
+            attempt: Some(layerfs_history::CommitAttempt::from_bytes([0xab; 16])),
             path: Some(MOUNT.to_owned()),
             force: None,
             expected: None,
             caller: None,
+            detail,
         },
     )
 }
@@ -322,33 +349,24 @@ fn phase_of(answer: &Result<SdkValue, SdkRefusal>) -> (String, Option<String>) {
     )
 }
 
-/// After each refusal before any effect, the Commit and the discarding
-/// unmount that follow are sent to the daemon.
+/// Rejection before revocation leaves the Workspace active. A fresh
+/// invocation can destroy it after Commit has reached the daemon.
 #[test]
 fn a_refusal_before_any_effect_leaves_the_workspace_usable() {
-    for phase in ["unmount:drain", "unmount:writeback"] {
+    for phase in ["force:admission", "force:capability"] {
         let (home, sent) = mounted(ControlCode::Failed, phase);
-        let refused = unmount(&home, false);
         assert_eq!(
-            phase_of(&refused),
+            phase_of(&unmount(&home)),
             ("Failed".to_owned(), Some(phase.to_owned())),
-            "{refused:?}"
         );
-        let committed = commit(&home);
         assert_eq!(
-            phase_of(&committed),
+            phase_of(&commit(&home, false)),
             ("Failed".to_owned(), Some("commit:writeback".to_owned())),
-            "{phase}: the Commit reaches the daemon: {committed:?}"
         );
-        let discarded = unmount(&home, true);
-        assert!(
-            discarded.is_ok(),
-            "{phase}: the discarding unmount reaches the daemon: {discarded:?}"
-        );
+        unmount(&home).unwrap();
         assert_eq!(
             *sent.lock().unwrap(),
-            ["unmount", "commit", "discard"],
-            "{phase}"
+            ["revoke", "commit", "revoke", "destroy"]
         );
         SANDBOXES
             .lock()
@@ -358,52 +376,23 @@ fn a_refusal_before_any_effect_leaves_the_workspace_usable() {
     }
 }
 
-/// A refusal for retained Commit custody comes before any effect too: a
-/// normal unmount whose one resolution did not settle it (`Unknown` at
-/// `admission`, both mount kinds) and a forced one without the relinquishment
-/// (`force:custody`). The daemon still serves the Workspace, so the Commit that
-/// resolves the custody and a later discarding unmount must reach it.
+/// `--detail`: the Commit travels as one traced observation, and the
+/// timing the daemon answers beside it becomes the answer's `timings`, which
+/// the call's row keeps beside the Commit's own answer.
 #[test]
-fn a_custody_refusal_leaves_the_next_call_reaching_the_daemon() {
-    for (phase, force, first) in [
-        ("admission", false, "unmount"),
-        ("force:custody", true, "force"),
-    ] {
-        let (home, sent) = mounted(ControlCode::Unknown, phase);
-        let refused = dispatch::call(
-            host(&home),
-            Call::Unmount {
-                path: Some(MOUNT.to_owned()),
-                discard: Some(false),
-                force: Some(force),
-            },
-        );
-        // the daemon's own answer, as it came
-        assert_eq!(
-            phase_of(&refused),
-            ("Unknown".to_owned(), Some(phase.to_owned())),
-            "{refused:?}"
-        );
-        let committed = commit(&home);
-        assert_eq!(
-            phase_of(&committed),
-            ("Failed".to_owned(), Some("commit:writeback".to_owned())),
-            "{phase}: the Commit reaches the daemon: {committed:?}"
-        );
-        let discarded = unmount(&home, true);
-        assert!(
-            discarded.is_ok(),
-            "{phase}: the discarding unmount reaches the daemon: {discarded:?}"
-        );
-        assert_eq!(
-            *sent.lock().unwrap(),
-            [first, "commit", "discard"],
-            "{phase}"
-        );
-        SANDBOXES
-            .lock()
-            .unwrap()
-            .retain(|(directory, _), _| !directory.starts_with(&home));
-        std::fs::remove_dir_all(home).unwrap();
-    }
+fn a_detailed_commit_is_answered_with_its_timings() {
+    let (home, sent) = mounted(ControlCode::Failed, "unmount:kernel");
+    let answered = commit(&home, true).unwrap();
+    assert_eq!(*sent.lock().unwrap(), ["detail"]);
+    assert_eq!(answered.get_text("kind"), Some("UpToDate"), "{answered:?}");
+    let timings = answered.get("timings").expect("timings");
+    assert_eq!(timings.get_int("total_us"), Some(123), "{answered:?}");
+    let row = layerfs_workspace::answers::committed(&answered);
+    assert_eq!(row.get("timings"), Some(timings), "{row:?}");
+    assert_eq!(row.get("unchanged"), Some(&SdkValue::Bool(true)), "{row:?}");
+    SANDBOXES
+        .lock()
+        .unwrap()
+        .retain(|(directory, _), _| !directory.starts_with(&home));
+    std::fs::remove_dir_all(home).unwrap();
 }

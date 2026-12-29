@@ -9,6 +9,6 @@ pub mod merge;
 pub mod outcome;
 pub(crate) mod pipeline;
 pub mod producer;
-pub mod resolve;
 pub mod run;
 pub mod settle;
+mod validate;

@@ -3,7 +3,7 @@
 //! (`in_worker`); the typed host request both sides build ([`Host`],
 //! layerfs-project#108), and spooled output streamed back as events.
 use crate::deploy::{self, Side};
-use crate::record::SandboxRecord;
+use crate::record::{SandboxRecord, WorkspaceScope};
 use crate::route::machine::{Call, Deploy, Host, Message, Op, Sent, StoreUrl};
 use layerfs_home::disk;
 use layerfs_home::disk::paths;
@@ -88,7 +88,6 @@ fn host_args(
         // a PostgreSQL Store's URL with its password, never written (H §7.4)
         postgresql,
         message,
-        started: None,
         reach_hint: None,
         others: Vec::new(),
     })
@@ -142,56 +141,54 @@ pub fn reached(
     )?
 }
 
-/// The reach check of a PostgreSQL Sandbox's create (#535 §7.4 step 4), on
-/// the side that launches it: one session to the server it will dial (this
-/// process's held host session for the Store at `key`, #65) reads the
-/// LayerFS schema's binding, which must be the Store record's, and finds
-/// `project` there. It proves the server is reached and is the same Store;
-/// a failure names the machine and the hosts it tried, never the URL, and
-/// adds `hint` when no connection was made (not when the server answered,
-/// a refused login say). A build without the PostgreSQL engine says so,
-/// not that it cannot reach. A project the schema does not hold is
-/// `NoSuchProject`.
-fn reach_check(
-    who: &str,
-    (store, key, project): (&StoreRecord, &Path, &str),
-    postgresql: &PgSelection,
-    hint: Option<&str>,
-) -> Result<()> {
+/// Whether the server Sandbox call `host` carries is reached from the side
+/// that runs its Sandbox, and is the Store's: one session of its own reads
+/// the LayerFS schema's binding, which must be the Store record's, and finds
+/// the project there. A mount asks it before it ends a running daemon for
+/// one that dials that server, to say why a daemon did not start on its
+/// Store (`route::place`, both under the Sandbox folder's guard), and when
+/// it waits for that guard longer than a start takes; its own wait is
+/// bounded (`reader::reach_in_time`). A failure names the machine and the
+/// hosts it tried, never the URL, and adds the caller's hint when no
+/// connection was made (not when the server answered, a refused login say).
+/// A build without the PostgreSQL engine says so, not that it cannot reach.
+/// A project the schema does not hold is `NoSuchProject`. A call that
+/// carries no server has nothing to reach.
+pub fn reaches(host: &Host) -> Result<()> {
+    use layerfs_store::backend::postgresql::{open, reader};
+    let (Some(record), Some(postgresql)) = (&host.store_record, &host.postgresql) else {
+        return Ok(());
+    };
+    let who = match host.sandbox()? {
+        layerfs_home::names::HOST_ENVIRONMENT => "this host".to_owned(),
+        sandbox => format!("the machine of Sandbox {sandbox}"),
+    };
+    let (store, project) = (record.name(), host.project.as_str());
     let url = postgresql.url.as_deref().unwrap_or("");
-    let host = layerfs_machine::table::postgresql_url::url_hosts(url)
+    let at = layerfs_machine::table::postgresql_url::url_hosts(url)
         .map(|hosts| hosts.join(","))
         .unwrap_or_default();
-    let reached =
-        layerfs_store::backend::postgresql::reader::reach(key, store, postgresql, project)
-            .map_err(|refusal| {
-                let name = store.name();
-                let message = match (refusal.code.as_str(), hint) {
-                    ("Unsupported", _) => {
-                        return refused(
-                            "Unsupported",
-                            format!(
-                                "{who} cannot check PostgreSQL Store {name}'s server: {}",
-                                refusal.message
-                            ),
-                        )
-                    }
-                    (_, Some(hint))
-                        if layerfs_store::backend::postgresql::open::not_connected(
-                            &refusal.message,
-                        ) =>
-                    {
-                        format!("{}; {hint}", refusal.message)
-                    }
-                    _ => refusal.message,
-                };
-                refused(
-                    "Unavailable",
+    let reached = reader::reach_in_time(record, postgresql, project).map_err(|refusal| {
+        let message = match (refusal.code.as_str(), &host.reach_hint) {
+            ("Unsupported", _) => {
+                return refused(
+                    "Unsupported",
                     format!(
-                        "{who} cannot reach PostgreSQL Store {name}'s server at {host}: {message}"
+                        "{who} cannot check PostgreSQL Store {store}'s server: {}",
+                        refusal.message
                     ),
                 )
-            })?;
+            }
+            (_, Some(hint)) if open::not_connected(&refusal.message) => {
+                format!("{}; {hint}", refusal.message)
+            }
+            _ => refusal.message,
+        };
+        refused(
+            "Unavailable",
+            format!("{who} cannot reach PostgreSQL Store {store}'s server at {at}: {message}"),
+        )
+    })?;
     match reached {
         Ok(true) => Ok(()),
         Ok(false) => Err(refused(
@@ -201,12 +198,9 @@ fn reach_check(
                 postgresql.schema.as_deref().unwrap_or("")
             ),
         )),
-        Err(layerfs_store::backend::postgresql::reader::OtherStore) => Err(refused(
+        Err(reader::OtherStore) => Err(refused(
             "Unavailable",
-            format!(
-                "the PostgreSQL server {who} reaches at {host} holds another Store than {}",
-                store.name()
-            ),
+            format!("the PostgreSQL server {who} reaches at {at} holds another Store than {store}"),
         )),
     }
 }
@@ -224,6 +218,11 @@ fn store_path(home: &Path, store: &str, record: &StoreRecord, kind: StoreKind) -
 /// `sandbox::dispatch::call` for the Sandbox calls, `workspace::dispatch::call`
 /// for the Workspace calls and a worker's requests (layerfs-project#106).
 pub type Local = fn(Host, Call) -> Outcome;
+
+/// A native host-operation runner reusing its caller's Sandbox discovery
+/// turn instead of deadlocking on the same non-reentrant guard.
+pub type LocalHeld =
+    fn(Host, Call, &layerfs_store::data::project::record::discovery::Guard) -> Outcome;
 
 /// One host operation as its caller asks it: the operation with its
 /// fields, its Commit message, and the image a `sandbox.create` names.
@@ -243,10 +242,10 @@ pub struct Asked {
     /// the Store it runs on. Every other call runs on its Sandbox's
     /// daemons' Stores.
     pub project: Option<String>,
-    /// The project a folder-scoped Workspace call's Workspace must be of,
-    /// `<store>/<project>` (records layout 4, D4): a worker, which keeps
-    /// that Workspace's record, checks it before any effect ([`in_worker`]).
-    pub scope: Option<String>,
+    /// The scope a folder-scoped Workspace call's Workspace must be of
+    /// (records layout 4, D4): a worker, which keeps that Workspace's
+    /// record, checks it before any effect ([`in_worker`]).
+    pub scope: Option<WorkspaceScope>,
 }
 
 impl From<Call> for Asked {
@@ -283,6 +282,42 @@ pub fn reach(
     asked: impl Into<Asked>,
     local: Local,
 ) -> std::result::Result<Outcome, Unreached> {
+    reach_held(home, events, record, asked, local, None)
+}
+
+/// [`on_machine`], reusing `turn` when `record`'s machine runs the call in
+/// this process. A remote worker takes its own sibling lock as usual.
+pub fn on_machine_guarded(
+    home: &Path,
+    events: &mut Events<'_>,
+    record: &SandboxRecord,
+    asked: impl Into<Asked>,
+    local: Local,
+    local_held: Option<LocalHeld>,
+    turn: &layerfs_store::data::project::record::discovery::Guard,
+) -> Outcome {
+    reach_held(
+        home,
+        events,
+        record,
+        asked,
+        local,
+        local_held.map(|local_held| (local_held, turn)),
+    )
+    .unwrap_or_else(|Unreached(refusal)| Err(refusal))
+}
+
+fn reach_held(
+    home: &Path,
+    events: &mut Events<'_>,
+    record: &SandboxRecord,
+    asked: impl Into<Asked>,
+    local: Local,
+    held: Option<(
+        LocalHeld,
+        &layerfs_store::data::project::record::discovery::Guard,
+    )>,
+) -> std::result::Result<Outcome, Unreached> {
     let mut unreached = None;
     let asked = asked.into();
     let op = asked.call.op();
@@ -297,12 +332,23 @@ pub fn reach(
         _ => None,
     };
     let create = started_store.is_some();
-    let outcome = host_op(home, events, record, asked, local, &mut unreached);
-    // the mount intents a close's side could not end for want of a
-    // PostgreSQL Store URL it can dial are ended here, where PostgreSQL
-    // Store calls run, with this process's own URL
+    let outcome = host_op(home, events, record, asked, local, held, &mut unreached);
+    // the mount intents a close or unmount's side could not end for want
+    // of a PostgreSQL Store URL are ended here, where PostgreSQL Store calls
+    // run, with this process's own URL
     let outcome = match (op, outcome) {
         (Op::SandboxClose, Ok(answer)) => Ok(crate::lifecycle::mount_intents::end_handed(
+            home, record, answer,
+        )),
+        (Op::SandboxClose, Err(mut refusal)) if refusal.detail.get_bool("containerGone") => {
+            refusal.detail = crate::lifecycle::mount_intents::end_handed(
+                home,
+                record,
+                std::mem::take(&mut refusal.detail),
+            );
+            Err(refusal)
+        }
+        (Op::Unmount, Ok(answer)) => Ok(crate::lifecycle::mount_intents::end_reclaimed_handed(
             home, record, answer,
         )),
         (_, outcome) => outcome,
@@ -333,6 +379,10 @@ fn host_op(
     record: &SandboxRecord,
     asked: Asked,
     local: Local,
+    held: Option<(
+        LocalHeld,
+        &layerfs_store::data::project::record::discovery::Guard,
+    )>,
     unreached: &mut Option<Unreached>,
 ) -> Outcome {
     let home = home.to_path_buf();
@@ -425,14 +475,6 @@ fn host_op(
         let (postgresql, _) = resolved(&other)?;
         others.push((other.store, other.record, postgresql));
     }
-    // a mount whose Store's daemon has not started yet starts it: a
-    // PostgreSQL Store's is checked to reach its server first
-    let starts = matches!(call, Call::Mount { .. })
-        && target.as_ref().is_some_and(|target| {
-            record
-                .daemon_of(&target.store)
-                .is_none_or(|entry| entry.is_starting())
-        });
     // a Sandbox's host operations run where its machine runs them, for
     // either Store kind (#535 §7.4)
     let mut executor = executor::on_machine(&home, machine)?;
@@ -485,29 +527,12 @@ fn host_op(
             if op == Op::SandboxCreate {
                 crate::record::sweep::run_root(&home);
             }
-            if let (Some(target), Some(postgresql), true) = (&target, &postgresql, starts) {
-                let key = store_path(
-                    &home,
-                    &target.store,
-                    &target.record,
-                    target.store_ref.kind(),
-                );
-                reach_check(
-                    &format!("machine {machine}"),
-                    (&target.record, &key, &target.project),
-                    postgresql,
-                    hint.as_deref(),
-                )?;
-            }
             let how = deploy::resolve(&Side::Home(&home), &choice)?;
             let named = |target: &Option<resolve::Target>| match target {
                 Some(target) => (target.store.clone(), target.project.clone()),
                 None => (String::new(), String::new()),
             };
             let (store, project) = named(&target);
-            let others = (others.into_iter())
-                .filter_map(|(store, _, postgresql)| Some((store, postgresql?)))
-                .collect();
             // `sandbox.get`'s reads ask only the Sandbox's daemon
             // (layerfs-project#181): no run root is made, no Store lease
             // taken and no Store opened, so a polled get never holds the
@@ -538,13 +563,16 @@ fn host_op(
             // the host code reads the project's Branches through its open
             // Store, which this process leases. A PostgreSQL Store opens no
             // Store service (#65): the lease covers this call, and a read
-            // (a mount's reach check, a status's head) runs on the
+            // (a status's head) runs on the
             // process's one held read session, opened when one is needed;
-            // exec, Commit, unmount and close open nothing. A create runs
+            // a mount, exec, Commit, unmount and close open nothing. A create runs
             // on no Store. A sqlite Store of an older format, which this
             // build does not open, does not stop an unmount ([`opened_for`]):
             // the lease alone covers it then. A close here keeps the
-            // refusal, with its forced fix (a worker's close goes on).
+            // refusal, with its forced fix (a worker's close goes on). A
+            // mount keeps a use of the lease until its daemon is recorded:
+            // the open Store counts no running call for it, so a machine
+            // stop in this process may close that and its lease meanwhile.
             let (_lease, opened) = match &target {
                 None => (None, None),
                 Some(target) => {
@@ -552,6 +580,7 @@ fn host_op(
                     match target.store_ref.kind() == StoreKind::Postgresql {
                         true => (Some(lease), None),
                         false => {
+                            let kept = (op == Op::Mount).then(|| lease.share());
                             let held = layerfs_store::admin::open::cache::hold(
                                 &host.open_args(),
                                 Some(lease),
@@ -561,7 +590,7 @@ fn host_op(
                                 _ => Some(held?),
                             };
                             match opened {
-                                Some(path) => (None, Some(path)),
+                                Some(path) => (kept, Some(path)),
                                 None => (
                                     Some(layerfs_store::admin::open::lease::hold(
                                         &home,
@@ -574,13 +603,17 @@ fn host_op(
                     }
                 }
             };
+            let run = |host, call| match held {
+                Some((local_held, turn)) => local_held(host, call, turn),
+                None => local(host, call),
+            };
             if op == Op::Status {
-                return local(host, call);
+                return run(host, call);
             }
             let out = match op {
-                Op::SandboxCreate => events.run_alive("start", || local(host, call))??,
-                Op::SandboxClose => events.run_alive("stop", || local(host, call))??,
-                _ => local(host, call)?,
+                Op::SandboxCreate => events.run_alive("start", || run(host, call))??,
+                Op::SandboxClose => events.run_alive("stop", || run(host, call))??,
+                _ => run(host, call)?,
             };
             let out: Outcome = Ok(out);
             closed(op, opened.as_deref(), &out);
@@ -618,7 +651,6 @@ fn host_op(
                 store_record,
                 project_record,
                 choice,
-                machine: postgresql.as_ref().map(|_| machine.to_owned()),
                 reach_hint: postgresql.as_ref().and(hint),
                 postgresql,
                 others,
@@ -655,18 +687,21 @@ fn host_op(
 }
 
 /// Whether the Workspace `call` names in Sandbox `sandbox` under `root` is
-/// of project `scope` (`<store>/<project>`), as its record says: refused
-/// `out of scope: workspace` otherwise, a Workspace with no record here
-/// included.
-fn in_scope(root: &Path, sandbox: Option<&str>, call: &Call, scope: &str) -> Result<()> {
+/// one `scope` holds, as its record says: refused `out of scope: workspace`
+/// otherwise, a Workspace with no record here included.
+fn in_scope(root: &Path, sandbox: Option<&str>, call: &Call, scope: &WorkspaceScope) -> Result<()> {
     let out = || refused("InvalidInput", "out of scope: workspace");
     let (Some(sandbox), Some(path)) = (sandbox, call.path()) else {
         return Err(out());
     };
     let name = layerfs_home::names::SandboxName::parse(sandbox)?;
     let directory = paths::sandbox_dir(root, &name);
-    match crate::record::discovery::workspace_at(&directory, path)? {
-        Some(found) if found.qualified().as_deref() == Some(scope) => Ok(()),
+    let record = match call {
+        Call::Unmount { .. } => crate::record::unmount_guard::subject(&directory, path)?,
+        _ => crate::record::discovery::workspace_at(&directory, path)?,
+    };
+    match record {
+        Some(found) if scope.holds(&found) => Ok(()),
         _ => Err(out()),
     }
 }
@@ -680,7 +715,7 @@ fn in_scope(root: &Path, sandbox: Option<&str>, call: &Call, scope: &str) -> Res
 pub fn in_worker(
     root: &Path,
     sent: Sent,
-    events: &mut dyn FnMut(SdkValue),
+    _events: &mut dyn FnMut(SdkValue),
     runner: Local,
 ) -> Outcome {
     let Sent {
@@ -693,14 +728,13 @@ pub fn in_worker(
         project_record,
         choice,
         postgresql,
-        machine,
         reach_hint,
         others,
         scope,
     } = sent;
     // a folder-scoped call's Workspace is checked here, where its record
     // is, before anything is written or asked (D4)
-    if let Some(scope) = scope.as_deref() {
+    if let Some(scope) = &scope {
         in_scope(root, sandbox.as_deref(), &call, scope)?;
     }
     let op = call.op();
@@ -720,7 +754,9 @@ pub fn in_worker(
     let record = named.then(|| on_host(store_record));
     let kind = record.as_ref().map(StoreRecord::kind).transpose()?;
     let selections = (others.iter())
-        .filter_map(|(store, _, postgresql)| Some((store.clone(), postgresql.clone()?)))
+        .map(|(store, record, postgresql)| {
+            (store.clone(), on_host(record.clone()), postgresql.clone())
+        })
         .collect::<Vec<_>>();
     // `sandbox.get`'s reads ask only the Sandbox's daemon
     // (layerfs-project#181): this side writes neither record, makes no run
@@ -800,24 +836,6 @@ pub fn in_worker(
         ));
     }
     let postgresql = postgresql.filter(|_| pg);
-    // a mount that starts its Store's daemon here checks it reaches its
-    // server first
-    if let (Some(record), Some(postgresql), Op::Mount) = (&record, &postgresql, op) {
-        let folder = paths::sandbox_dir(root, sandbox.as_deref().unwrap_or_default());
-        if crate::record::discovery::daemon_record(&folder, store)?.is_none() {
-            let who = match &machine {
-                Some(machine) => format!("machine {machine}"),
-                None => "the worker's machine".to_owned(),
-            };
-            let key = store_path(root, store, record, StoreKind::Postgresql);
-            reach_check(
-                &who,
-                (record, &key, project),
-                postgresql,
-                reach_hint.as_deref(),
-            )?;
-        }
-    }
     let held = pg || !named;
     let host = Host {
         reach_hint,
@@ -845,14 +863,7 @@ pub fn in_worker(
     if op == Op::Status {
         return runner(host, call);
     }
-    let out = match &call {
-        // a command whose record its caller keeps: its start goes back to
-        // that caller as an event while it runs
-        Call::Exec {
-            workspace: Some(_), ..
-        } => reporting(host, call, runner, events),
-        _ => runner(host, call),
-    };
+    let out = runner(host, call);
     closed(op, opened.as_deref(), &out);
     let out = out?;
     if op == Op::SandboxCreate {
@@ -866,58 +877,6 @@ pub fn in_worker(
 fn touched(side: &Side<'_>, choice: &deploy::Choice, out: &SdkValue) {
     if let Some(image) = out.get_text("image") {
         let _ = crate::image::cache::touch(side, choice.archive.as_deref(), image);
-    }
-}
-
-/// Runs `call` (an exec whose record its caller keeps) with `runner` on a
-/// thread of its own, passing each event its exec sends through `started`
-/// to `events` as it comes, until it returns. The wait for events ends when
-/// the runner does: nothing here times it.
-fn reporting(
-    mut host: Host,
-    call: Call,
-    runner: Local,
-    events: &mut dyn FnMut(SdkValue),
-) -> Outcome {
-    let (sender, received) = std::sync::mpsc::channel();
-    host.started = Some(sender.clone());
-    // the runner serves the same request: it keeps the home id the request
-    // carried (`disk::guest`), which is this thread's
-    let home_id = layerfs_home::disk::guest::current_id();
-    std::thread::scope(|scope| {
-        let ran = std::thread::Builder::new()
-            .name("layerfs-exec-report".into())
-            .spawn_scoped(scope, move || {
-                let _home = layerfs_home::disk::guest::sent(home_id.as_deref());
-                // its end is told even when the runner panics
-                let _ended = Ended(sender);
-                runner(host, call)
-            })
-            // both senders went with the closure, so nothing is received
-            // and the runner never ran
-            .map_err(|error| {
-                refused(
-                    "Unavailable",
-                    format!("the exec could not start: its thread did not start ({error})"),
-                )
-            })?;
-        while let Ok(event) = received.recv() {
-            if event == SdkValue::Null {
-                break;
-            }
-            events(event);
-        }
-        ran.join()
-            .unwrap_or_else(|_| Err(refused("Failed", "the exec stopped before it answered")))
-    })
-}
-
-/// Tells [`reporting`] that its runner ended, when dropped.
-struct Ended(std::sync::mpsc::Sender<SdkValue>);
-
-impl Drop for Ended {
-    fn drop(&mut self) {
-        let _ = self.0.send(SdkValue::Null);
     }
 }
 

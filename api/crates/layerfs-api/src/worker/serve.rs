@@ -90,6 +90,9 @@ pub(crate) struct Server {
     /// the mounts it places carry and the host's start reconcile records.
     pub(crate) incarnation: String,
     pub(crate) waits: Waits,
+    /// Called when an operation ended, however it did, and what it held was
+    /// freed.
+    pub(crate) ended: Box<dyn Fn() + Send + Sync>,
     #[cfg(feature = "worker-fault")]
     pub(crate) faults: Arc<super::fault::Faults>,
 }
@@ -106,7 +109,7 @@ fn incarnation() -> String {
 /// there is no idle stop, #535 D11). `root` is the worker's own state root.
 /// It returns only when the listener itself is unusable.
 pub fn serve(listener: TcpListener, secret: String, root: PathBuf) -> std::io::Result<Served> {
-    serve_with_incarnation(listener, secret, root, None)
+    serve_with_incarnation(listener, secret, root, None, || {})
 }
 
 /// Serves with the ordered incarnation the host's machine start persisted
@@ -115,14 +118,18 @@ pub fn serve(listener: TcpListener, secret: String, root: PathBuf) -> std::io::R
 /// before the first request is served: every mount intent this worker places
 /// carries it, and the host's reconcile writes the same value into each Store
 /// and settles what the previous one left. A write that fails ends the start;
-/// it never serves with an incarnation it cannot record.
+/// it never serves with an incarnation it cannot record. `ended` is called
+/// on the connection's thread when an operation ended, however it did, and
+/// what it held was freed.
 pub fn serve_with_incarnation(
     listener: TcpListener,
     secret: String,
     root: PathBuf,
     supplied: Option<String>,
+    ended: impl Fn() + Send + Sync + 'static,
 ) -> std::io::Result<Served> {
-    let server = Server::new(secret, root, supplied);
+    let mut server = Server::new(secret, root, supplied);
+    server.ended = Box::new(ended);
     server.run(&listener)
 }
 
@@ -175,6 +182,7 @@ impl Server {
                 .filter(|value| !value.is_empty())
                 .unwrap_or_else(incarnation),
             waits: Waits::SHIPPED,
+            ended: Box::new(|| {}),
             #[cfg(feature = "worker-fault")]
             faults: Arc::default(),
         }

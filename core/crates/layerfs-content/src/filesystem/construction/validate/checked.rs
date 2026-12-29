@@ -29,7 +29,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{ContentError, ContentResult};
-use crate::filesystem::construction::input::view::{OperationInput, ResidentInput};
+use crate::filesystem::construction::input::view::OperationInput;
 use crate::filesystem::construction::input::{check_operation_input, PreparedRows};
 use crate::filesystem::construction::serial_state::SerialState;
 use crate::filesystem::name::identity::InodeScope;
@@ -72,7 +72,7 @@ pub struct ValidationWork {
     pub inode_pages_by_site: ValidationReadSites,
     /// Directory placements classification recorded.
     pub placements: u64,
-    /// Upward steps the rooted proof took, over both of its walks.
+    /// Upward steps the walks of the rooted proof took.
     pub ancestry_steps: u64,
     /// Directories a territory walk listed, each moved directory included.
     pub territory_directories: u64,
@@ -136,13 +136,13 @@ pub(crate) fn charge_site(
 /// in validation first. Resident containers - the base-record memo and each
 /// topology map - keep the conservative per-entry rate, because those hold real
 /// decoded records. Neither bounds the work a walk examines.
-fn resident_limit(input: &dyn OperationInput) -> usize {
+fn resident_limit(input: &OperationInput<'_>) -> usize {
     usize::try_from(input.resources().ordering_bytes / 1024).unwrap_or(usize::MAX)
 }
 
 /// The declared-total allowance: one ordering slot per serial, the same figure
 /// as `FilesystemResources::maximum_touched_serials`.
-fn declared_limit(input: &dyn OperationInput) -> usize {
+fn declared_limit(input: &OperationInput<'_>) -> usize {
     input.resources().maximum_touched_serials()
 }
 /// Serial demands one allocator-precondition wave may make.
@@ -178,7 +178,7 @@ impl FilesystemTopology {
                 table: None,
             });
         };
-        let canonical = reader.read_canonical(base.0)?;
+        let canonical = reader.read_canonical_shared(base.0)?;
         let root = FilesystemRoot::decode(&canonical)?;
         if root.scope() != scope {
             return Err(ContentError::ScopeMismatch {
@@ -223,7 +223,7 @@ pub fn check<'a>(
     input: &'a dyn PreparedRows,
     work: &mut ValidationWork,
 ) -> ContentResult<CheckedInput<'a>> {
-    let view = ResidentInput::new(input);
+    let view = OperationInput::Resident(input);
     let topology = check_operation(reader, &view, &SerialState::new(None), work)?;
     Ok(CheckedInput { input, topology })
 }
@@ -231,14 +231,17 @@ pub fn check<'a>(
 /// Checks one operation and returns the base state it was checked against.
 pub(crate) fn check_operation(
     reader: &dyn AuthenticatedObjects,
-    input: &dyn OperationInput,
+    input: &OperationInput<'_>,
     serial: &SerialState<'_>,
     work: &mut ValidationWork,
 ) -> ContentResult<FilesystemTopology> {
-    check_operation_input(input)?;
-    // A backed operation holds no container sized by these totals, so it
-    // declares no ceiling on them.
+    // A backed operation checked its sealed input before it wrote any state. It
+    // holds no container sized by these totals, so it declares no ceiling on
+    // them.
     let resident = !serial.backed();
+    if resident {
+        check_operation_input(input)?;
+    }
     let declared = declared_limit(input);
     let rows = input
         .directory_rows()
@@ -396,6 +399,11 @@ impl ValidationState {
             .is_some_and(|(first, last)| first <= serial && serial <= last)
     }
 
+    /// Whether the base's record of this serial is at hand.
+    pub(crate) fn holds(&self, serial: u64) -> bool {
+        self.records.contains_key(&serial)
+    }
+
     fn make_room(&mut self) {
         if self.records.len() + self.absent.len() >= self.limit {
             self.records.clear();
@@ -529,7 +537,7 @@ pub(crate) fn charge_directory(work: &mut ValidationWork, directory: DirectoryRe
 
 fn check_new_identities(
     reader: &dyn AuthenticatedObjects,
-    input: &dyn OperationInput,
+    input: &OperationInput<'_>,
     topology: FilesystemTopology,
     work: &mut ValidationWork,
 ) -> ContentResult<Option<(u64, u64)>> {
@@ -573,7 +581,8 @@ fn check_new_identities(
     Ok(verified_fresh)
 }
 
-fn check_root_invariants(input: &dyn OperationInput) -> ContentResult<()> {
+/// The root's kind and identity. Classification refused every name that binds it.
+fn check_root_invariants(input: &OperationInput<'_>) -> ContentResult<()> {
     let root_serial = input.root_serial();
     if input.base().is_none() {
         let value = input
@@ -583,16 +592,6 @@ fn check_root_invariants(input: &dyn OperationInput) -> ContentResult<()> {
             return Err(ContentError::InvalidRecord("root inode kind"));
         }
     }
-    let mut rows = input.directories()?;
-    while let Some(update) = rows.next_row()? {
-        for change in update.changes()? {
-            let (_, binding) = change?;
-            if binding == Some(root_serial) {
-                return Err(ContentError::InvalidRecord("root directory binding"));
-            }
-        }
-    }
-    drop(rows);
     if input.base().is_some() && input.is_new(root_serial)? {
         return Err(ContentError::InvalidRecord("root inode allocation"));
     }

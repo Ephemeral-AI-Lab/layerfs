@@ -1,5 +1,6 @@
 //! Parent-local names, name points and symlink targets of one retained reader.
 //! Every job reads its sealed generation or sealed range, never active rows.
+use super::reader::window;
 use crate::{
     db::{integer, unsigned},
     inode::optional_serial,
@@ -8,15 +9,16 @@ use crate::{
 };
 
 impl Overlay {
-    /// At most PAGE_ROWS sealed rows of exactly this parent, strictly after
-    /// `after` in binary name order, whiteouts included; an empty reply ends
-    /// the parent. The seek prefix is (namespace, sealed generation, parent),
+    /// At most `limit` sealed rows of exactly this parent, no more than
+    /// PAGE_ROWS, strictly after `after` in binary name order, whiteouts
+    /// included; an empty reply ends the parent. The seek prefix is (namespace, sealed generation, parent),
     /// so no row of another parent or generation is visited.
     pub fn reader_parent_directory_entries(
         &self,
         reader: CapturedReader,
         parent: u64,
         after: Option<&[u8]>,
+        limit: usize,
     ) -> OverlayResult<Vec<DirectoryEntry>> {
         self.check_captured_reader(reader)?;
         let after = after.unwrap_or(&[]);
@@ -25,9 +27,14 @@ impl Overlay {
         }
         self.query(
             StatementKind::Capture,
-            sql::SOURCE_NAMES,
-            &[&reader.capture.generation.0, &integer(parent)?, &after],
-            24 + after.len() as u64,
+            sql::SEALED_NAMES_OF,
+            &[
+                &reader.capture.generation.0,
+                &integer(parent)?,
+                &after,
+                &window(limit)?,
+            ],
+            32 + after.len() as u64,
             |row| {
                 Ok(DirectoryEntry {
                     inherited: row.get(3)?,

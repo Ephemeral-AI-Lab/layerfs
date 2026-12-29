@@ -39,8 +39,9 @@ pub const NOT_OBSERVED: &str = "not_observed";
 /// Why a Sandbox's `live` is null: its daemon record names no process.
 pub const NO_PID: &str = "no_pid";
 /// Why a Workspace's `usage` is null while its Sandbox has a group: no
-/// command runs in it, so it has no `ws-<workspace>` group (the backend
-/// makes it for a command and removes it once none runs).
+/// command runs in it, so its `ws-<workspace>` group is empty or not there
+/// (the backend makes it for the Workspace's first command and removes it
+/// with the Workspace).
 pub const NO_COMMAND: &str = "no_command";
 
 /// The names of the fields [`observed`] answers.
@@ -292,8 +293,10 @@ pub fn shown_usage(read: &SdkValue) -> SdkValue {
 /// group of a namespaces Sandbox's group (the group its Workspace's
 /// commands run in, `backend/namespaces/instance/cgroup.rs`
 /// `exec_path`), at most [`MOST_GROUPS`], read as [`usage_in`] reads a
-/// Sandbox's. A Workspace with no group is not listed: no command runs in
-/// it ([`NO_COMMAND`]). The Sandbox's group holds no process (its own are
+/// Sandbox's. A Workspace with no group, or with nothing in it, is not
+/// listed: no command runs in it ([`NO_COMMAND`]). A listed group's values
+/// count the Workspace's commands since its first one. The Sandbox's group
+/// holds no process (its own are
 /// in its leaf `init`, which is no Workspace's), so it gives its Workspace
 /// groups the memory and pids controllers it has; a Sandbox an earlier
 /// build started holds processes in its group, which then gives them none,
@@ -324,18 +327,22 @@ pub fn workspaces(daemon: &DaemonRecord, root: &Path) -> Vec<(String, SdkValue)>
 /// The `ws-<workspace>` groups below Sandbox group `group`, each as
 /// `{ workspace, usage, usage_reason? }`; none when it cannot be listed
 /// (it ended while this read ran). A folder without `cgroup.procs` is not
-/// a group (it was removed while this read ran) and is skipped.
+/// a group (it was removed while this read ran) and is skipped, and so is
+/// one whose `cgroup.events` says that nothing runs in it or below it.
 fn workspace_groups(group: &Path) -> Vec<SdkValue> {
     let Ok(entries) = std::fs::read_dir(group) else {
         return Vec::new();
+    };
+    let empty = |group: &Path| {
+        std::fs::read_to_string(group.join("cgroup.events"))
+            .is_ok_and(|events| events.lines().any(|line| line == "populated 0"))
     };
     let mut groups: Vec<(String, PathBuf)> = (entries.flatten())
         .filter_map(|entry| {
             let name = entry.file_name().into_string().ok()?;
             let workspace = name.strip_prefix("ws-").filter(|w| plain(w))?;
             let path = entry.path();
-            path.join("cgroup.procs")
-                .is_file()
+            (path.join("cgroup.procs").is_file() && !empty(&path))
                 .then(|| (workspace.to_owned(), path))
         })
         .take(MOST_GROUPS)

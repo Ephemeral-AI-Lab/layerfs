@@ -106,6 +106,10 @@ impl Workspace {
             operation_client: Some(client),
         })
     }
+    /// Whether a panic left this binding unreadable: `base` then refuses.
+    pub fn poisoned(&self) -> bool {
+        self.base.is_poisoned()
+    }
     /// Retains the selected immutable binding with no lock across content IO.
     pub fn base(&self) -> WorkspaceResult<BaseView> {
         let base = self

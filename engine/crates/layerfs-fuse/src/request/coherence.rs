@@ -30,7 +30,10 @@ impl Error for Incoherent {}
 /// aliases share one serial, so a change through any name updates the single
 /// kernel inode that every alias reads. `expected` is the serial the kernel
 /// addressed (SETATTR, LINK); a new entry names its own fresh serial.
-pub fn published(value: &Published, expected: Option<u64>) -> Result<&ViewStat, Incoherent> {
+pub fn published<'a>(
+    value: &'a Published<'_>,
+    expected: Option<u64>,
+) -> Result<&'a ViewStat, Incoherent> {
     let stat = value.stat.as_ref().ok_or(Incoherent::Unpublished)?;
     match expected {
         Some(expected) if stat.serial != expected => Err(Incoherent::Foreign {
@@ -80,8 +83,8 @@ pub fn written(requested: usize) -> Result<u32, Refusal> {
 /// Called once the reply method returned. The pinned library reports no send
 /// result, so this is a reply *attempt*: the ticket is released whether or not
 /// the kernel received it, and a published mutation is never undone.
-pub async fn attempted(mutation: KernelMutation) -> RequestDisposition {
-    match mutation.replied().await {
+pub fn attempted(mutation: KernelMutation) -> RequestDisposition {
+    match mutation.replied() {
         Ok(()) => RequestDisposition::Complete,
         Err(failure) => retained(failure),
     }

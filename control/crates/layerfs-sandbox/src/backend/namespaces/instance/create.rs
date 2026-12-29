@@ -27,10 +27,7 @@ use nix::fcntl::OFlag;
 use std::{
     fs::{self, File, OpenOptions, Permissions},
     io::{self, Write},
-    os::unix::{
-        fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
-        process::CommandExt,
-    },
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -134,7 +131,8 @@ pub(crate) fn create(
         return Err(fail(LocalPhase::Create, Some(sandbox), cause));
     }
     let spawned = log.try_clone().and_then(|output| {
-        Command::new(helper)
+        let mut command = Command::new(helper);
+        command
             .arg("init")
             .arg("--spec")
             .arg(&paths.spec)
@@ -144,9 +142,13 @@ pub(crate) fn create(
             .current_dir(&paths.local.directory)
             .stdin(Stdio::null())
             .stdout(output)
-            .stderr(log)
-            .process_group(0)
-            .spawn()
+            .stderr(log);
+        // The commands of a Sandbox are forks of its init stage: a descriptor
+        // its creator held open without close-on-exec would be every command's
+        // to read or write (F5). The stage starts with descriptors 0-2 only,
+        // as the worker starts (`route::host::client`).
+        layerfs_os::process::close_inherited(&mut command)?;
+        command.spawn()
     });
     let mut child = match spawned {
         Ok(child) => child,

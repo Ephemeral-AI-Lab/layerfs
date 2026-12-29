@@ -29,9 +29,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// The devices a daemon and ordinary commands need, bound from this host's
-/// `/dev`; nothing else of `/dev` is visible.
-const DEVICES: [&str; 7] = ["fuse", "null", "zero", "full", "random", "urandom", "tty"];
+/// The devices ordinary commands need, bound from this host's `/dev`; beside
+/// them only the daemon's FUSE device ([`fuse`]) is visible.
+const DEVICES: [&str; 6] = ["null", "zero", "full", "random", "urandom", "tty"];
 
 /// Builds the Sandbox's root at `spec.root`: the image as the overlay's lower
 /// layer, the Sandbox's own `upper` and `work` above it, and the private mounts
@@ -284,10 +284,28 @@ pub(super) fn pivot(root: &Path) -> Result<(), String> {
     chdir("/").map_err(|error| format!("entering the Sandbox's root: {error}"))
 }
 
-/// A private `/dev`: the basic devices, a `devpts` of its own for pseudo
+/// The FUSE device, for root alone. A node of the Sandbox's own, not a bind
+/// of this host's: the daemon narrows the mode of the one it has, and through
+/// a bind that would shut the host's other users out of FUSE.
+fn fuse(dev: &Path) -> Result<(), String> {
+    use nix::sys::stat::{mknod, Mode, SFlag};
+    use std::os::unix::fs::MetadataExt;
+    let host = fs::metadata("/dev/fuse").map_err(|error| format!("/dev/fuse: {error}"))?;
+    let own = dev.join("fuse");
+    mknod(
+        &own,
+        SFlag::S_IFCHR,
+        Mode::S_IRUSR | Mode::S_IWUSR,
+        host.rdev(),
+    )
+    .map_err(|error| format!("making {}: {error}", own.display()))
+}
+
+/// A private `/dev`: the FUSE device, the basic ones, a `devpts` of its own for pseudo
 /// terminals, and a `shm` directory for what expects one.
 fn devices(dev: &Path) -> Result<(), String> {
     tmpfs(dev, MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC, "mode=0755")?;
+    fuse(dev)?;
     let host = Path::new("/dev");
     for name in DEVICES {
         let source = host.join(name);

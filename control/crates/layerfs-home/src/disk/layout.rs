@@ -19,7 +19,7 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
 /// The layout this build writes.
-pub const LAYOUT_VERSION: i64 = 4;
+pub const LAYOUT_VERSION: i64 = 5;
 
 /// What `layerfs.json` holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,38 +86,62 @@ enum Unmarked {
 /// only when the system refused the read of `layerfs.json` or the home
 /// folder's listing: `Failed` with `unreadable` in its detail
 /// ([`unreadable`]), which may be a real 2.0 home.
+///
+/// Another caller's first call or `home init` may make the home while this
+/// one looks. It writes `layerfs.json` before any data, so what the listing
+/// found is judged only if there is still no `layerfs.json` after it.
+/// `home move` brings `layerfs.json` after the data: a folder it is still
+/// filling is judged by what it holds.
 pub fn detect(home: &Path) -> Result<Layout, SdkRefusal> {
+    if let Some(layout) = marked(home)? {
+        return Ok(layout);
+    }
+    match unmarked(home)? {
+        Layout::Empty => Ok(Layout::Empty),
+        found => Ok(marked(home)?.unwrap_or(found)),
+    }
+}
+
+/// The layout `layerfs.json` names, or `None` when there is none.
+fn marked(home: &Path) -> Result<Option<Layout>, SdkRefusal> {
     let read = match read_record(&home.join("layerfs.json")) {
         Ok(read) => read,
         Err(refusal) if refusal.detail.get_bool("unreadable") => return Err(refusal),
         // [`record_of`]'s parse failure, which never sets `unreadable`
-        Err(_) => return Ok(Layout::Foreign),
+        Err(_) => return Ok(Some(Layout::Foreign)),
     };
-    match read {
-        Some(value) => Ok(match value.get_int("layout") {
-            Some(version @ (3 | LAYOUT_VERSION)) => match parse(&value, version) {
-                Some(file) => {
-                    if version == 3 {
-                        super::native_names::check(home)?;
-                    }
-                    Layout::Current(file)
+    let Some(value) = read else {
+        return Ok(None);
+    };
+    Ok(Some(match value.get_int("layout") {
+        Some(version @ (3 | 4 | LAYOUT_VERSION)) => match parse(&value, version) {
+            Some(file) => {
+                if version == 3 {
+                    super::native_names::check(home)?;
                 }
-                None => Layout::Foreign,
-            },
-            _ => Layout::Foreign,
-        }),
-        // a worker's root has no `layerfs.json` either: tell it from a
-        // folder of another home by what a worker keeps, before deciding
-        // it is empty, a home's data or foreign (layerfs-project#752, c5)
-        None if worker_root_shape(home) => Ok(Layout::WorkerRoot),
-        None => match classify(home).and_then(|unmarked| Ok((unmarked, is_container(home)?))) {
-            Ok((Unmarked::Empty, _)) => Ok(Layout::Empty),
-            Ok((Unmarked::Data, _)) => Ok(Layout::DataWithoutMarker),
-            Ok((Unmarked::Foreign, true)) => Ok(Layout::Container),
-            Ok((Unmarked::Foreign, false)) => Ok(Layout::Foreign),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Layout::Empty),
-            Err(error) => Err(unreadable(home, &error)),
+                Layout::Current(file)
+            }
+            None => Layout::Foreign,
         },
+        _ => Layout::Foreign,
+    }))
+}
+
+/// What a folder with no `layerfs.json` is, by what it holds.
+fn unmarked(home: &Path) -> Result<Layout, SdkRefusal> {
+    // a worker's root has no `layerfs.json` either: tell it from a
+    // folder of another home by what a worker keeps, before deciding
+    // it is empty, a home's data or foreign (layerfs-project#752, c5)
+    if worker_root_shape(home) {
+        return Ok(Layout::WorkerRoot);
+    }
+    match classify(home).and_then(|unmarked| Ok((unmarked, is_container(home)?))) {
+        Ok((Unmarked::Empty, _)) => Ok(Layout::Empty),
+        Ok((Unmarked::Data, _)) => Ok(Layout::DataWithoutMarker),
+        Ok((Unmarked::Foreign, true)) => Ok(Layout::Container),
+        Ok((Unmarked::Foreign, false)) => Ok(Layout::Foreign),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Layout::Empty),
+        Err(error) => Err(unreadable(home, &error)),
     }
 }
 
@@ -256,10 +280,11 @@ fn has_init_copy(dir: &Path) -> bool {
     })
 }
 
-/// The fix for a machine's worker root mistaken for a home: name the real
-/// home instead. It never moves or initializes the root.
+/// The fix for a machine's worker root mistaken for a home: drop the
+/// [`ROOT_ENV`](super::root::ROOT_ENV) that names it, so the call opens the
+/// default root's home. It never moves or initializes the root.
 pub fn worker_root_fix() -> &'static str {
-    "unset LAYERFS_HOME"
+    "unset LAYERFS_ROOT"
 }
 
 /// The refusal of a machine's worker root mistaken for a home:
@@ -268,7 +293,7 @@ pub fn worker_root(root: &Path) -> SdkRefusal {
     let refusal = refused(
         "Unsupported",
         format!(
-            "{} is a machine's worker root, not a LayerFS home; this build writes nothing in it: point LAYERFS_HOME at your home",
+            "{} is a machine's worker root, not a LayerFS home; this build writes nothing in it: point LAYERFS_ROOT at your LayerFS root",
             root.display()
         ),
     );

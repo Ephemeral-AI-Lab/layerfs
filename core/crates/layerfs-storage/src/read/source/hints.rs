@@ -10,6 +10,7 @@ use super::{
     fetch::{bad_position, check_info},
     units::GroupPlan,
 };
+use crate::save::select::counters::PortWait;
 use crate::{
     encoding::{delta::read::cached_base, PackAcquisition, PackCache, PackUnit},
     error::{StorageError, StorageResult},
@@ -25,12 +26,13 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Positions one chain contributes at most: its root and every member.
 const CHAIN_ENTRIES: usize = layerfs_content::MAXIMUM_DELTA_MAX_DEPTH as usize + 1;
 
-/// Chains of located roots, the walk's position in each, and pack directories.
-/// Bounded: cleared whole when a bound is reached.
+/// Chains of located roots, the walk's position in each, and pack directories,
+/// each bounded.
 #[derive(Default)]
 pub(super) struct Hints {
-    chains: BTreeMap<ObjectId, (u64, Vec<ChainMember>)>,
-    /// A child's base is member `depth` of `root`'s chain of that generation.
+    pub(super) chains: BTreeMap<ObjectId, (u64, Vec<ChainMember>)>,
+    /// A child the demand bound: its base is member `depth` of `root`'s chain
+    /// of that generation. A root's own is member 0.
     next: BTreeMap<ObjectId, (ObjectId, u64, usize)>,
     directories: BTreeMap<i64, (PackInfo, Vec<u8>)>,
     directory_bytes: usize,
@@ -38,8 +40,15 @@ pub(super) struct Hints {
     /// Packs whose descriptor only a bound member gave: forgotten with the
     /// hints and at the next demand, unless confirmed first.
     packs: BTreeSet<i64>,
+    /// The page of a Save's group reads fetched with the one before it
+    /// (`pages.rs` `page_ahead`): at most one page's bytes.
+    pub(super) page_ahead: Vec<(GroupRead, super::pages::Answer)>,
 }
 impl Hints {
+    /// Whether no located root's chain is known.
+    pub(super) fn is_empty(&self) -> bool {
+        self.chains.is_empty()
+    }
     /// Keeps one checked pack directory within the bound.
     fn directory(&mut self, pack: PackInfo, prefix: Vec<u8>) {
         if self.directory_bytes + prefix.len() > DEPENDENCY_PACK_CACHE_BYTES {
@@ -48,26 +57,22 @@ impl Hints {
         self.directory_bytes += prefix.len();
         self.directories.insert(pack.pack_id, (pack, prefix));
     }
+    /// The pack `id`, when its directory is kept.
+    pub(super) fn pack_of_directory(&self, id: i64) -> Option<PackInfo> {
+        self.directories.get(&id).map(|(pack, _)| *pack)
+    }
+    /// The directory kept of `pack`.
+    pub(super) fn prefix(&self, pack: PackInfo) -> Option<&[u8]> {
+        let kept = self.directories.get(&pack.pack_id);
+        kept.filter(|kept| kept.0 == pack).map(|kept| &kept.1[..])
+    }
     /// `child`'s chain position: root, generation, depth and the remaining members.
     fn rest(&self, child: ObjectId) -> Option<(ObjectId, u64, usize, &[ChainMember])> {
-        let &(root, generation, depth) = self.next.get(&child)?;
-        let (current, members) = self.chains.get(&root)?;
-        (*current == generation).then(|| (root, generation, depth, &members[depth..]))
-    }
-}
-
-/// One pack a page plans: its uncached wanted groups, sorted, whether an
-/// authoritative row names it, and its request with its returned-byte cost.
-#[derive(Clone)]
-struct Planned {
-    info: PackInfo,
-    groups: Vec<usize>,
-    own: bool,
-    read: Option<(GroupRead, usize)>,
-}
-impl Planned {
-    fn cost(&self) -> usize {
-        self.read.as_ref().map_or(0, |read| read.1)
+        let own = || Some((child, self.chains.get(&child)?.0, 0));
+        let bound = self.next.get(&child).copied();
+        let kept = bound.filter(|at| self.chains.get(&at.0).is_some_and(|c| c.0 == at.1));
+        let (root, generation, depth) = kept.or_else(own)?;
+        Some((root, generation, depth, &self.chains[&root].1[depth..]))
     }
 }
 
@@ -117,17 +122,15 @@ fn missing_pack(error: &StorageError) -> bool {
 }
 
 impl Fetch {
-    /// Validates one chain locate's answer and keeps its chains. A malformed
-    /// answer is a provider defect and fails hard.
-    pub(super) fn install_chains(
+    /// Validates one chain locate's answer. A malformed one is a provider
+    /// defect and fails hard.
+    pub(super) fn check_chains(
         &self,
         located: &BTreeMap<ObjectId, ObjectRole>,
-        rows: &[LocatedObject],
-        answer: LocatedChains,
+        answer: &LocatedChains,
     ) -> StorageResult<()> {
         const BAD: StorageError = StorageError::Integrity("port chain locator");
         let mut roots = std::collections::BTreeSet::new();
-        let mut members = 0;
         for chain in &answer.chains {
             let depth = located.get(&chain.root).map(|role| self.depth_for(*role));
             if !roots.insert(chain.root)
@@ -140,36 +143,33 @@ impl Fetch {
             {
                 return Err(BAD);
             }
-            members += chain.members.len() as u64;
         }
         for directory in &answer.directories {
             check_directory(directory.pack, &directory.prefix).map_err(|_| BAD)?;
         }
+        Ok(())
+    }
+    /// Keeps the chains of a checked answer ([`Self::check_chains`]).
+    pub(super) fn install_chains(&self, rows: &[LocatedObject], answer: LocatedChains) {
         self.remember_captured_locators(rows, &answer);
-        let rows = answer.chains.len() as u64;
+        let members: usize = answer.chains.iter().map(|chain| chain.members.len()).sum();
         self.note(|c| {
-            c.chain_rows += rows;
-            c.chain_members += members;
+            c.chain_rows += answer.chains.len() as u64;
+            c.chain_members += members as u64;
         });
         if !self.trust_hints.get() {
-            return Ok(());
+            return;
         }
         let mut hints = self.hints.borrow_mut();
+        hints.make_room(answer.chains.len(), &self.locators.borrow());
         for chain in answer.chains {
-            if hints.chains.len() >= READ_OBJECT_LIMIT
-                || hints.next.len() >= READ_OBJECT_LIMIT * CHAIN_ENTRIES
-            {
-                (hints.chains, hints.next) = Default::default();
-            }
             hints.generation += 1;
             let generation = hints.generation;
             hints.chains.insert(chain.root, (generation, chain.members));
-            hints.next.insert(chain.root, (chain.root, generation, 0));
         }
         for directory in answer.directories {
             hints.directory(directory.pack, directory.prefix);
         }
-        Ok(())
     }
     /// Keeps the directories of the packs this handle published, so a group
     /// read plans their ranges (#758), when the provider batches chains.
@@ -202,10 +202,9 @@ impl Fetch {
     /// hinted locator, so the walk's own locate sends nothing. A member whose
     /// id or end disagrees with the record is stale: its chain is dropped.
     /// Pooled leaves and program pages are rebuilt by the pool reader, which
-    /// has no rebuild of its own, so a read locates their bases as before;
-    /// only a Save's check of its program-page bases binds theirs
-    /// ([`Self::binding_pages`]), and it walks them again from authoritative
-    /// locates when the check fails.
+    /// has no rebuild of its own, so a read locates their bases as before.
+    /// A Save binds none: the place a list names can be that of a record that
+    /// lost to another writer's, whose chain is not the stored one (#1439).
     pub(super) fn bind(&self, child: &ObjectLocation, base: Option<ObjectId>) -> StorageResult<()> {
         if !self.binds(child.role) {
             return Ok(());
@@ -220,6 +219,7 @@ impl Fetch {
             _ => {
                 hints.chains.remove(&root);
                 drop(hints);
+                self.untell([&root]);
                 return self.stale();
             }
         };
@@ -252,12 +252,11 @@ impl Fetch {
         self.bind_hints.get()
             && self.trust_hints.get()
             && role != ObjectRole::InodeLeaf
-            && (!crate::encoding::pool::program_page::is_program_role(role)
-                || self.bind_pages.get())
+            && !crate::encoding::pool::program_page::is_program_role(role)
     }
     /// A walk that binds no member under `child` (a pooled leaf; a program
-    /// page outside a Save's check of its bases; any walk of a Save's own
-    /// demand) is about to locate `base`, which `child`'s record names (#768):
+    /// page; any walk of a Save) is about to locate `base`, which `child`'s
+    /// record names (#768):
     /// the deeper base ids its chain lets cached bytes name
     /// ([`Self::chain_ahead`]) join that locate, so the walk's later levels
     /// find their bases located. Nothing happens when `base` is already
@@ -316,8 +315,10 @@ impl Fetch {
     pub(super) fn forget_member_marks(&self) {
         self.hints.borrow_mut().packs.clear();
     }
-    /// Forgets every descriptor that only a bound member gave.
+    /// Forgets which bases were bound, and every descriptor that only a bound
+    /// member gave.
     pub(super) fn forget_member_packs(&self) {
+        self.hints.borrow_mut().next.clear();
         let packs = std::mem::take(&mut self.hints.borrow_mut().packs);
         let mut cache = self.descriptors.borrow_mut();
         for pack in packs {
@@ -340,41 +341,28 @@ impl Fetch {
             let cache = self.locators.borrow();
             chain.is_empty() || chain.iter().any(|id| cache.is_hinted(id))
         };
-        if !involved || self.forget_hints() == 0 {
+        if !involved || self.forget_hints(&[]) == 0 {
             return Ok(false);
         }
         self.stale().map(|()| true)
     }
-    /// A failure a stale hint may have caused, at an element a hint located
-    /// or reached through one, in a walk that has no rebuild of its own (a
-    /// Save's check of a program-page base, `save/wave.rs`): uses no hint
-    /// until the next demand and counts the stale hint (strict refuses),
-    /// unless `counted`: the walk already counted that stale hint (a member
-    /// that disagreed with its record, or a descriptor that contradicted a
-    /// member's), which is counted once.
-    pub(crate) fn hint_stale(&self, counted: bool) -> StorageResult<()> {
-        self.forget_hints();
-        match counted {
-            true => Ok(()),
-            false => self.stale(),
-        }
-    }
     /// Uses no hint until the next demand; returns how many hinted locators
-    /// were evicted. The descriptors only their members gave go with them.
-    pub(super) fn forget_hints(&self) -> usize {
+    /// were evicted. The descriptors only their members gave go with them, and
+    /// so does what the readers told each other of the files whose chains were
+    /// used ([`Self::untell`]): those this demand bound a member of, and those
+    /// with a member in one of `packs`, which did not answer as named.
+    pub(super) fn forget_hints(&self, packs: &[i64]) -> usize {
         self.trust_hints.set(false);
+        {
+            let hints = self.hints.borrow();
+            let bound = hints.next.values().map(|(root, ..)| root);
+            let failed = |member: &ChainMember| packs.contains(&member.pack.pack_id);
+            let named = (hints.chains.iter()).filter(|(_, (_, chain))| chain.iter().any(failed));
+            self.untell(bound.chain(named.map(|(root, _)| root)));
+        }
         self.forget_member_packs();
         *self.hints.borrow_mut() = Hints::default();
         self.locators.borrow_mut().remove_hinted()
-    }
-    /// Keeps every hinted locator, and the descriptor of its pack, as
-    /// authoritative. Called only after a reconstruction hashed every element
-    /// of the chain that bound them (a Save's check of its bases,
-    /// `save/wave.rs`).
-    pub(crate) fn promote_hints(&self) {
-        self.forget_member_marks();
-        let promoted = self.locators.borrow_mut().promote_hinted() as u64;
-        self.note(|c| c.chain_verified_bases += promoted);
     }
     /// The ids further down the chains of `edges` (each a walked child and
     /// the base its record names) that a locate of this level can carry
@@ -418,8 +406,11 @@ impl Fetch {
         if !self.trust_hints.get() {
             return Vec::new();
         }
-        let cached =
-            |id: &ObjectId| self.locators.borrow().holds(id) || self.absent.borrow().contains(id);
+        let cached = |id: &ObjectId| {
+            self.locators.borrow().holds(id)
+                || self.window_holds(id)
+                || self.absent.borrow().contains(id)
+        };
         let missing: BTreeSet<_> = level.iter().filter(|id| !cached(id)).collect();
         if missing.is_empty() {
             return Vec::new();
@@ -472,43 +463,28 @@ impl Fetch {
         }
         ahead.into_iter().collect()
     }
-    /// Fetches the uncached groups `locations` and their chains need in one
-    /// `read_groups` call, as the first page of [`Self::page`] does. Nothing
-    /// happens unless a member or a local chain is involved, so rows with no
-    /// chain keep today's acquisition.
-    pub(crate) fn prefetch_groups(
+    /// The ids below `roots` in their chains that the cache does not hold, as
+    /// far as the lists and the bytes already read name them: guesses for one
+    /// locate, as [`Self::chain_ahead`]'s are.
+    pub(crate) fn chain_ids(
         &self,
-        locations: &[ObjectLocation],
-        packs: &mut PackCache,
-    ) -> StorageResult<()> {
-        let compact = self.compact_inodes(locations);
-        self.fetch_page([locations], packs, true, compact, false)
-            .map(drop)
-    }
-    /// [`Self::page`] for a Save's read of `rows`, one consumer each (#272
-    /// P1b), each pack planned as its acquisition would be (whole where the
-    /// provider takes it whole, else the groups' ranges where a directory is
-    /// known), so later demands still find it cached. It pages what
-    /// [`Self::page`] pages: nothing unless hints are trusted and the
-    /// provider batches group reads or chains are known. Rows that all read
-    /// compact inode packs page nothing: they take the one prefetch of
-    /// [`Self::prefetch_groups`], which decides compact packs over the rows
-    /// it is given, so a demand's compact tail is decided over that tail.
-    pub(crate) fn page_rows(
-        &self,
-        rows: &[ObjectLocation],
-        packs: &mut PackCache,
-    ) -> StorageResult<usize> {
-        if self.compact_inodes(rows) {
-            return Ok(0);
+        roots: &[ObjectLocation],
+        packs: &PackCache,
+        groups: &crate::encoding::GroupCache,
+        workspace: &mut crate::encoding::codec::DecompressionWorkspace,
+    ) -> Vec<ObjectId> {
+        let (mut decoded, mut decodes) = (crate::encoding::GroupCache::new(), 0_u64);
+        let mut edges = Vec::new();
+        for root in roots.iter().filter(|root| self.has_hint(root.object_id)) {
+            let (own, count) = (&mut decoded, &mut decodes);
+            if let Some(base) = cached_base(packs, groups, own, workspace, count, root) {
+                edges.push((*root, base));
+            }
         }
-        self.fetch_page(rows.chunks(1), packs, false, false, true)
-    }
-    fn compact_inodes(&self, rows: &[ObjectLocation]) -> bool {
-        self.compact_inode_packs.get()
-            && rows
-                .iter()
-                .all(|row| matches!(row.role, ObjectRole::InodeLeaf | ObjectRole::InodeBranch))
+        self.note(|c| c.prefetch_group_decodes += decodes);
+        let mut ids: Vec<ObjectId> = edges.iter().map(|(_, base)| *base).collect();
+        ids.extend(self.chain_ahead(&ids, &edges, packs, groups, workspace));
+        ids
     }
     /// [`Fetch::whole_packs`] for a per-object demand (#818 H5): the same
     /// packs in one classified call of whole reads; a refused one is kept
@@ -551,6 +527,7 @@ impl Fetch {
                 None => reads.push(GroupRead {
                     pack: info,
                     ranges: Vec::new(),
+                    short: false,
                 }),
             }
         }
@@ -562,7 +539,9 @@ impl Fetch {
             c.pack_misses += reads.len() as u64;
         });
         let mut answers = Vec::new();
-        self.metadata.read_groups_classified(&reads, &mut answers)?;
+        self.waited(PortWait::Group, || {
+            self.metadata.read_groups_classified(&reads, &mut answers)
+        })?;
         if answers.len() != reads.len() {
             return Err(StorageError::Integrity("metadata pack cardinality/bytes"));
         }
@@ -588,217 +567,11 @@ impl Fetch {
         }
         Ok(())
     }
-    /// Pages a demand (#758): fetches the uncached groups of the longest
-    /// leading run of `consumers` (each the rows one consumer reads next) and
-    /// of their chains in one `read_groups` call of at most
-    /// [`DEPENDENCY_PACK_CACHE_BYTES`] of returned bytes, into `packs`, and
-    /// returns that run's length. The caller consumes the run before it asks
-    /// for the next page, so the pack cache still holds every group of it. A
-    /// first consumer that does not fit alone has the packs that fit read and
-    /// counts as covered. Returns 0, reading nothing, when the provider has no
-    /// chains to batch: the caller acquires as before.
-    pub(crate) fn page<'a>(
-        &self,
-        consumers: impl IntoIterator<Item = &'a [ObjectLocation]>,
-        packs: &mut PackCache,
-    ) -> StorageResult<usize> {
-        self.fetch_page(consumers, packs, false, false, false)
-    }
-    /// [`Self::page`]; with `chained`, nothing is read unless a member or a
-    /// local chain is involved; with `acquired`, packs are planned as
-    /// [`GroupPlan::new`] plans an acquisition.
-    ///
-    /// A pack only members name is a hint: a member whose descriptor
-    /// contradicts a known one is left out, and a failure of a read planned
-    /// for members alone makes the hints stale (counted, not used again this
-    /// demand) while the read goes on as before. A failure of a pack that
-    /// the rows themselves name stays hard.
-    fn fetch_page<'a>(
-        &self,
-        consumers: impl IntoIterator<Item = &'a [ObjectLocation]>,
-        packs: &mut PackCache,
-        chained: bool,
-        compact_inode_packs: bool,
-        acquired: bool,
-    ) -> StorageResult<usize> {
-        let batched = self.metadata.batched_chain_reads();
-        let per_object = self.refused.borrow().is_some();
-        if !self.trust_hints.get() || !batched && self.hints.borrow().chains.is_empty() {
-            return Ok(0);
-        }
-        let (mut page, mut bytes, mut covered, mut members) = (Vec::<Planned>::new(), 0, 0, false);
-        // Cached entries the page keeps resident, counted in its bytes.
-        let mut kept = BTreeSet::new();
-        for rows in consumers {
-            let mut needs = Vec::new();
-            members |= self.needs(rows, batched, &mut needs);
-            // A retained unit can serve an authoritative group while another
-            // group needs the whole pack. Its read still has pack authority.
-            let authoritative: BTreeSet<_> = if compact_inode_packs {
-                needs
-                    .iter()
-                    .filter_map(|(info, _, own)| own.then_some(info.pack_id))
-                    .collect()
-            } else {
-                BTreeSet::new()
-            };
-            // This consumer's packs, each with the page's groups and its own,
-            // and the cached entries it adds to the page.
-            let mut trial: Vec<Planned> = Vec::new();
-            let mut keep = BTreeMap::new();
-            for (info, group, own) in needs {
-                // A held body is served to every read; a published one
-                // only while serving published bodies (`published_has`).
-                if self.published_has(info.pack_id) {
-                    continue;
-                }
-                // A pack this per-object demand saw refused is not asked again.
-                if self.is_refused(info.pack_id) {
-                    continue;
-                }
-                if packs.group(self, info.pack_id, group)?.is_some() {
-                    keep.extend(
-                        packs
-                            .held(info.pack_id, group)
-                            .filter(|e| !kept.contains(&e.0)),
-                    );
-                    continue;
-                }
-                let at = match trial.iter().position(|p| p.info.pack_id == info.pack_id) {
-                    Some(at) => at,
-                    None => {
-                        let known = page.iter().find(|p| p.info.pack_id == info.pack_id);
-                        trial.push(known.cloned().unwrap_or(Planned {
-                            info,
-                            groups: Vec::new(),
-                            own: false,
-                            read: None,
-                        }));
-                        trial.len() - 1
-                    }
-                };
-                trial[at].own |= own || authoritative.contains(&info.pack_id);
-                if let Err(slot) = trial[at].groups.binary_search(&group) {
-                    trial[at].groups.insert(slot, group);
-                }
-            }
-            let cost = |page: &[Planned], id: i64| {
-                page.iter()
-                    .find(|p| p.info.pack_id == id)
-                    .map_or(0, Planned::cost)
-            };
-            let mut next = bytes + keep.values().sum::<usize>();
-            for planned in &mut trial {
-                next -= cost(&page, planned.info.pack_id);
-                planned.read =
-                    self.plan_read(planned.info, &planned.groups, compact_inode_packs, acquired);
-                next += planned.cost();
-            }
-            if next > DEPENDENCY_PACK_CACHE_BYTES && covered > 0 {
-                break;
-            }
-            bytes += keep.values().sum::<usize>();
-            kept.extend(keep.into_keys());
-            for planned in trial {
-                // A first consumer over the bound keeps the packs that fit.
-                let after = bytes - cost(&page, planned.info.pack_id) + planned.cost();
-                if after > DEPENDENCY_PACK_CACHE_BYTES {
-                    continue;
-                }
-                bytes = after;
-                match page
-                    .iter()
-                    .position(|p| p.info.pack_id == planned.info.pack_id)
-                {
-                    Some(at) => page[at] = planned,
-                    None => page.push(planned),
-                }
-            }
-            covered += 1;
-            if next > DEPENDENCY_PACK_CACHE_BYTES {
-                break;
-            }
-        }
-        if chained && !members {
-            return Ok(covered);
-        }
-        let (reads, planned): (Vec<GroupRead>, Vec<(Vec<usize>, bool)>) = page
-            .into_iter()
-            .filter_map(|p| p.read.map(|(read, _)| (read, (p.groups, p.own))))
-            .unzip();
-        if reads.is_empty() {
-            return Ok(covered);
-        }
-        let mut answers = Vec::new();
-        if compact_inode_packs || per_object {
-            self.metadata.read_groups_classified(&reads, &mut answers)?;
-        } else {
-            let hinted_only = planned.iter().any(|(_, own)| !own);
-            let mut ordinary = Vec::new();
-            match self.metadata.read_groups(&reads, &mut ordinary) {
-                Err(PersistenceError::Missing | PersistenceError::Malformed) if hinted_only => {
-                    self.forget_hints();
-                    return self.stale().map(|()| covered);
-                }
-                other => other?,
-            }
-            answers.extend(ordinary.into_iter().map(Ok));
-        }
-        if answers.len() != reads.len() {
-            return Err(StorageError::Integrity("group read reply"));
-        }
-        let ranges: usize = reads.iter().map(|read| read.ranges.len()).sum();
-        self.note(|c| {
-            c.group_reads += 1;
-            c.group_read_packs += reads.len() as u64;
-            c.group_read_ranges += ranges as u64;
-        });
-        let mut stale = false;
-        for ((read, answer), (groups, own)) in reads.iter().zip(answers).zip(&planned) {
-            let id = read.pack.pack_id;
-            let answer = match answer {
-                Err(error @ (PersistenceError::Missing | PersistenceError::Malformed)) if !own => {
-                    // An absent pack is absent whoever names it; a malformed
-                    // reply to a member's ranges may be the hint's.
-                    if error == PersistenceError::Missing {
-                        self.refuse(id, error.into());
-                    }
-                    stale = true;
-                    continue;
-                }
-                Err(error @ (PersistenceError::Missing | PersistenceError::Malformed))
-                    if per_object =>
-                {
-                    self.refuse(id, error.into());
-                    continue;
-                }
-                answer => answer?,
-            };
-            let wanted = groups.iter().copied().collect();
-            let admitted = self
-                .admit(read, answer, groups)
-                .and_then(|acquisition| packs.admit_groups(self, id, &wanted, groups, acquisition));
-            match admitted {
-                Err(_) if !own => stale = true,
-                Err(error) if per_object && !super::super::objects::call_failure(&error) => {
-                    self.refuse(id, error);
-                }
-                other => {
-                    other?;
-                }
-            }
-        }
-        if stale {
-            self.forget_hints();
-            return self.stale().map(|()| covered);
-        }
-        Ok(covered)
-    }
     /// The groups `rows` need, each with its pack and whether an
     /// authoritative row names it: their own, their chains' members and,
     /// when the provider batches them, their local chains. True when a member
     /// or a local chain is involved.
-    fn needs(
+    pub(super) fn needs(
         &self,
         rows: &[ObjectLocation],
         batched: bool,
@@ -854,7 +627,7 @@ impl Fetch {
     /// One pack's request and its returned-byte cost: the planned ranges where
     /// a directory is known, else the whole pack; `None` when the request
     /// would not fit one call.
-    fn plan_read(
+    pub(super) fn plan_read(
         &self,
         info: PackInfo,
         groups: &[usize],
@@ -866,12 +639,13 @@ impl Fetch {
             GroupRead {
                 pack: info,
                 ranges: Vec::new(),
+                short: false,
             },
             info.length,
         ))
         .filter(|_| info.length <= DEPENDENCY_PACK_CACHE_BYTES);
         let bound = self.metadata.whole_pack_bytes();
-        let Some((_, prefix)) = hints.directories.get(&info.pack_id).filter(|d| d.0 == info) else {
+        let Some(prefix) = hints.prefix(info) else {
             // An acquisition takes a pack whole only within the provider's bound.
             let bound = bound.max(crate::port::PACK_READ_PREFIX_BYTES);
             return whole.filter(|_| !acquired || info.length <= bound);
@@ -892,7 +666,12 @@ impl Fetch {
                     return whole;
                 }
                 let cost = ranges.iter().map(|range| range.length).sum();
-                Some((GroupRead { pack: info, ranges }, cost))
+                let read = GroupRead {
+                    pack: info,
+                    ranges,
+                    short: false,
+                };
+                Some((read, cost))
             }
             Ok(_) => whole,
             // A member naming a group the directory lacks is a stale position:
@@ -901,7 +680,7 @@ impl Fetch {
         }
     }
     /// Checks one answer and turns it into the acquisition the pack cache admits.
-    fn admit(
+    pub(super) fn admit(
         &self,
         read: &GroupRead,
         answer: GroupReadAnswer,
@@ -921,13 +700,15 @@ impl Fetch {
             }
             GroupReadAnswer::Ranges(bodies) => {
                 let hints = self.hints.borrow();
-                let directory = hints.directories.get(&read.pack.pack_id);
-                let prefix = directory.filter(|d| d.0 == read.pack).map(|d| &d.1);
-                let lengths = bodies.iter().map(Vec::len);
+                let prefix = hints.prefix(read.pack);
                 let (Some(prefix), false) = (prefix, read.ranges.is_empty()) else {
                     return Err(bad);
                 };
-                if !lengths.eq(read.ranges.iter().map(|range| range.length)) {
+                let mut asked = read.ranges.iter().zip(&bodies);
+                let as_asked = asked.all(|(range, body)| {
+                    body.len() == range.length || read.short && body.len() < range.length
+                });
+                if bodies.len() != read.ranges.len() || !as_asked {
                     return Err(bad);
                 }
                 let mut plan = GroupPlan::ranged(read.pack.pack_id, groups);
@@ -943,7 +724,8 @@ impl Fetch {
                         .zip(&bodies)
                         .find(|(range, _)| range.offset <= at && end <= range.offset + range.length)
                         .ok_or(PersistenceError::Malformed)?;
-                    out.copy_from_slice(&body[at - range.offset..end - range.offset]);
+                    let bytes = body.get(at - range.offset..end - range.offset);
+                    out.copy_from_slice(bytes.ok_or(PersistenceError::Malformed)?);
                     Ok(())
                 });
                 if let Some(error) = plan.error {
@@ -963,7 +745,10 @@ impl Fetch {
 }
 
 /// A directory must be exactly `body[0..body_offset)` of a valid pack of its lane.
-fn check_directory(info: PackInfo, prefix: &[u8]) -> StorageResult<()> {
+pub(super) fn check_directory(
+    info: PackInfo,
+    prefix: &[u8],
+) -> StorageResult<(layout::PackHeader, Vec<layout::GroupView>)> {
     check_info(info)?;
     let header = layout::parse_directory_header(prefix, info.length)?;
     if prefix.len() != header.body_offset
@@ -971,5 +756,5 @@ fn check_directory(info: PackInfo, prefix: &[u8]) -> StorageResult<()> {
     {
         return Err(StorageError::Integrity("pack directory width"));
     }
-    layout::directory_group_views(prefix, header).map(|_| ())
+    Ok((header, layout::directory_group_views(prefix, header)?))
 }

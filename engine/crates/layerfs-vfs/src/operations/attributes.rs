@@ -12,14 +12,16 @@ pub(crate) fn set(
     size: Option<u64>,
     now: Time,
 ) -> WorkspaceResult<Option<(Option<Changes>, Inode)>> {
-    // A removed inode with a retained row still accepts descriptor-based
-    // attribute changes; only a serial with no inode anywhere is missing.
+    // A removed inode with a retained row still accepts attribute changes
+    // through its descriptor, or from the kernel: a chmod or utimens of an
+    // open file names no descriptor, and the visit has checked the kernel's
+    // reference. Only a serial with no inode anywhere is missing.
     let old = match eval.inode(serial)? {
         None => return Ok(None),
         Some(None) => return refuse(Refusal::Missing),
         Some(Some(inode)) => inode,
     };
-    if !eval.alive(&old) && eval.open_serial != Some(serial) {
+    if !eval.alive(&old) && eval.open_serial != Some(serial) && eval.kernel.is_none() {
         return refuse(Refusal::Missing);
     }
     let mut new = old.clone();

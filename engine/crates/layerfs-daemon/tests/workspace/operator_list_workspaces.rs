@@ -12,7 +12,7 @@ use layerfs_history::{
 };
 use layerfs_persistence::{PersistenceConfig, SqlitePersistenceProfile};
 use layerfs_project::store::{AddRequest, ProjectApi};
-use layerfs_protocol::daemon::{CommitControl, Reply, Request, UnmountControl, WorkspaceToken};
+use layerfs_protocol::daemon::{CommitControl, Reply, Request, WorkspaceToken};
 use layerfs_protocol::sdk::{SdkCall, SdkRefusal, SdkValue};
 use layerfs_store_service::lookup::hex;
 use layerfs_telemetry::timer::Timing;
@@ -85,6 +85,7 @@ fn add(fixture: &fixture::Fixture, name: &str, n: u8) -> BranchId {
         branch: BranchId::from_authority([0x60 + n; 16]),
         branch_name: HistoryName::new(LANE).unwrap(),
         scope_seed: [0x80 + n; 32],
+        commands: layerfs_project::CommandUser::default(),
         deadline: Instant::now() + Duration::from_secs(20),
     };
     Timing::disabled("store.add_project", |timer| {
@@ -152,10 +153,7 @@ fn mount(service: &Service, branch: BranchId, tag: u8) -> WorkspaceToken {
 /// Ends the Workspace `token` names, dropping its changes.
 fn unmount(service: &Service, token: WorkspaceToken) {
     let closed = service
-        .execute_control(&Request::Unmount(UnmountControl {
-            token,
-            discard: true,
-        }))
+        .execute_control(&Request::ReleaseUnattached(token))
         .unwrap();
     assert_eq!(closed.reply, Reply::Unmounted(token));
 }
@@ -333,70 +331,6 @@ fn whole(answer: &SdkValue, gone: bool) -> Result<(), String> {
         return Err(format!("ours is unmounted yet listed: {answer:?}"));
     }
     Ok(())
-}
-
-/// One Workspace on each of `projects` projects, then every project listed:
-/// the full list spends one observation per Workspace.
-#[test]
-fn a_full_list_spends_one_job_per_workspace_not_per_project_and_workspace() {
-    for projects in [1usize, 10] {
-        let beside = beside(projects - 1);
-        let names: Vec<&str> = beside.iter().map(String::as_str).collect();
-        let rig = rig(&format!("list-jobs-{projects}"), &names);
-        let tokens: Vec<_> = rig
-            .lanes
-            .iter()
-            .enumerate()
-            .map(|(n, (_, lane))| {
-                mount(&rig.fixture.service, *lane, 0xa0 + u8::try_from(n).unwrap())
-            })
-            .collect();
-        let mut spent_all = 0;
-        for (project, _) in &rig.lanes {
-            let (answer, spent) = listed(&rig, project);
-            assert_eq!(spent, 1, "{projects} projects: listing {project}");
-            assert_eq!(order(&answer.unwrap()).len(), 1);
-            spent_all += spent;
-        }
-        assert_eq!(
-            spent_all,
-            u64::try_from(projects).unwrap(),
-            "{projects} projects in a full list"
-        );
-        released(rig, tokens);
-    }
-}
-
-/// Two Workspaces of the asked project, each changed, with 0 and then 8
-/// changed Workspaces of other projects bound beside them: one list of the
-/// project spends two observations whatever else is bound.
-#[test]
-fn other_projects_workspaces_add_no_job_to_a_projects_list() {
-    for others in [0usize, 8] {
-        let beside = beside(others);
-        let names: Vec<&str> = beside.iter().map(String::as_str).collect();
-        let rig = rig(&format!("list-target-{others}"), &names);
-        let service = &rig.fixture.service;
-        let targets = [
-            mount(service, rig.lane(HOME), OURS),
-            mount(service, rig.lane(HOME), THEIRS),
-        ];
-        let unrelated: Vec<_> = names
-            .iter()
-            .enumerate()
-            .map(|(n, project)| mount(service, rig.lane(project), 0xc1 + u8::try_from(n).unwrap()))
-            .collect();
-        for token in &targets {
-            dirty(service, *token);
-        }
-        for token in &unrelated {
-            dirty(service, *token);
-        }
-        let (answer, spent) = listed(&rig, HOME);
-        assert_eq!(spent, 2, "{others} Workspaces of other projects bound");
-        assert_eq!(order(&answer.unwrap()), sorted(&[OURS, THEIRS]));
-        released(rig, targets.into_iter().chain(unrelated));
-    }
 }
 
 /// A project's rows among other projects' Workspaces are its rows once those

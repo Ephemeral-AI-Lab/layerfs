@@ -35,6 +35,10 @@ pub enum ConflictKind {
     /// compares line by line, and whose first 8,000 bytes are text; ours
     /// is kept unmarked (#1265).
     TooLarge,
+    /// Both changed one attribute key of a file other than its mode and
+    /// mtime, to different values; the decided entry's value is kept
+    /// (#1395).
+    Attribute,
 }
 
 impl ConflictKind {
@@ -50,6 +54,7 @@ impl ConflictKind {
             Self::Markers => "markers",
             Self::Mode => "mode",
             Self::TooLarge => "too_large",
+            Self::Attribute => "attribute",
         }
     }
 }
@@ -173,8 +178,10 @@ pub struct MergeInput<'a> {
     pub decide_from: WalkSide,
     /// When set, a merge with more paths to decide is refused
     /// `BoundedCapacityExceeded { what: "merge.bound" }` before any decision;
-    /// set, the merge runs in the publication lane and merges text line by
-    /// line only within `MAXIMUM_TEXT_BYTES` (#1265).
+    /// files whose inline mode or time alone the walked side changed are held
+    /// to eight times the bound instead. When set, the merge runs in the
+    /// publication lane and merges text line by line only within
+    /// `MAXIMUM_TEXT_BYTES` (#1265).
     pub bound: Option<usize>,
 }
 
@@ -183,14 +190,14 @@ pub struct MergeInput<'a> {
 pub struct MergeOutcome {
     /// The merged root, with marker files where conflicts are.
     pub root: FilesystemRootId,
-    /// Conflicting paths, in path order; at one path by kind with a mode
-    /// conflict last, then hunks.
+    /// Conflicting paths, in path order; at one path by kind with the
+    /// metadata conflicts (`mode`, then `attribute`) last, then hunks.
     pub conflicts: Vec<Conflict>,
     /// `.lww` decisions, in path order; at one path by rule.
     pub lww: Vec<LwwDecision>,
     /// The rules the merge loaded and the paths the load resolved;
-    /// `None` when it loaded none: its roots were equal, or it reused a
-    /// caller's verified rules (which the caller still holds).
+    /// `None` when it loaded none: its roots were equal, or it verified a
+    /// caller's rules (which the caller still holds) for this result.
     pub rules: Option<LoadedRules>,
     /// Each conflicted file the merge wrote, by content root (sorted), and
     /// whether its bytes hold a complete marker block (#272): a retry

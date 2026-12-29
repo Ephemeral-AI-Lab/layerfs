@@ -15,16 +15,18 @@ use layerfs_sandbox::{
     CommandIdentity, ExecRequest,
 };
 use nix::sys::signal::Signal;
+use std::io::Read;
 #[cfg(target_os = "macos")]
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 /// `script` in a process group of its own, and its stop handle.
 fn group(script: &str) -> (Child, Stop) {
     let child = Command::new("/bin/sh")
         .args(["-c", script])
+        .stdout(Stdio::piped())
         .process_group(0)
         .spawn()
         .unwrap();
@@ -62,9 +64,12 @@ fn a_group_and_its_background_children_end_with_sigterm() {
 
 #[test]
 fn a_group_that_ignores_sigterm_ends_with_sigkill_after_the_grace() {
-    let (child, stop) = group("trap '' TERM; sleep 600 & wait; sleep 600");
+    let (mut child, stop) = group("trap '' TERM; echo set; sleep 600 & wait; sleep 600");
+    // the shell says when it ignores SIGTERM: one sent before would end it
+    let mut said = [0; 4];
+    child.stdout.take().unwrap().read_exact(&mut said).unwrap();
+    assert_eq!(&said, b"set\n");
     let waiter = reaped(child);
-    std::thread::sleep(Duration::from_millis(200));
     let outcome = cancel(&stop, Duration::from_millis(300)).unwrap();
     assert_eq!(outcome, Cancelled::Signalled(Signal::SIGKILL));
     waiter.join().unwrap();
@@ -137,12 +142,11 @@ fn a_command_cancelled_before_its_handle_was_told_ends_as_it_starts() {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let daemon = base.join("daemon.sh");
-    std::fs::write(
+    crate::script::write(
         &daemon,
         "#!/bin/sh\n[ \"$1\" = --config ] && [ -f \"$2\" ] || exit 3\necho \"LAYERFS_DAEMON_LISTEN 127.0.0.1:40404\"\nexec /bin/sleep 60\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
     let wait = Duration::from_secs(10);
     let mut sandbox = Local::process(base.join("root"))
         .unwrap()
@@ -216,12 +220,11 @@ fn stub_sandbox(tag: &str) -> (std::path::PathBuf, layerfs_sandbox::process::San
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let daemon = base.join("daemon.sh");
-    std::fs::write(
+    crate::script::write(
         &daemon,
         "#!/bin/sh\n[ \"$1\" = --config ] && [ -f \"$2\" ] || exit 3\necho \"LAYERFS_DAEMON_LISTEN 127.0.0.1:40404\"\nexec /bin/sleep 60\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
     let sandbox = Local::process(base.join("root"))
         .unwrap()
         .naming(tag)

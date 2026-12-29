@@ -38,6 +38,36 @@ impl<'a> Memo<'a> {
         }
     }
 
+    /// Reads those of `ids` the memo does not hold in one demand and holds
+    /// them, but nothing of more than [`MEMO_PAGES`]: for a caller that reads
+    /// ahead, without a copy to answer with.
+    pub fn hold(&self, ids: &[ObjectId]) -> ContentResult<()> {
+        let mut misses = ids.to_vec();
+        misses.retain(|id| self.pages.borrow().peek(id).is_none());
+        misses.sort_unstable();
+        misses.dedup();
+        if misses.is_empty() {
+            return Ok(());
+        }
+        let values = self.inner.read_canonical_batch(&misses)?;
+        if values.len() != misses.len() {
+            return Err(ContentError::BatchCardinality {
+                requested: misses.len(),
+                returned: values.len(),
+            });
+        }
+        let mut pages = self.pages.borrow_mut();
+        pages.begin();
+        // The held ones stay, as this demand uses them.
+        for id in ids {
+            pages.touch(id);
+        }
+        if misses.len() <= MEMO_PAGES {
+            pages.admit(misses.into_iter().zip(values).collect());
+        }
+        Ok(())
+    }
+
     /// Serves `ids` within `bytes` canonical bytes: hits from memory, the
     /// misses from `read` in one call, given what the hits left of `bytes`.
     /// A demand of more than [`MEMO_PAGES`] distinct misses is served but not
@@ -106,6 +136,23 @@ impl<'a> Memo<'a> {
             pages.admit(fetched);
         }
         Ok(out)
+    }
+}
+
+/// A [`Memo`] for a caller that reads ahead of its need: what the memo does
+/// not hold is read with one result per object
+/// ([`AuthenticatedObjects::read_canonical_each`]), so a provider that
+/// records an object's failure answers it where the object is needed. A
+/// demand with a failed object fails, and none of its reads is held.
+pub struct Ahead<'m, 'a>(pub &'m Memo<'a>);
+
+impl AuthenticatedObjects for Ahead<'_, '_> {
+    fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+        let Self(memo) = self;
+        memo.serve(ids, usize::MAX, |misses, _| {
+            let each = memo.inner.read_canonical_each(misses)?;
+            each.into_iter().collect()
+        })
     }
 }
 

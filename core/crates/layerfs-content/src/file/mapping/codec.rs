@@ -57,19 +57,29 @@ pub fn profile_id() -> ObjectId {
 /// The envelope and value header are written into the final allocation once; the
 /// payload is copied exactly once, from the scanner buffer into its final home.
 pub fn encode_chunk_object(bytes: &[u8]) -> ContentResult<Vec<u8>> {
-    if bytes.len() > cdc::MAXIMUM_CHUNK_BYTES {
+    let mut canonical = begin_chunk_object(bytes.len())?;
+    canonical.extend_from_slice(bytes);
+    debug_assert_eq!(canonical.len(), chunk_canonical_len(bytes.len()));
+    Ok(canonical)
+}
+
+/// Starts the canonical chunk object of a payload of `length` bytes: its
+/// framing is written and its payload area is reserved exactly, for a caller
+/// that appends exactly `length` bytes.
+pub fn begin_chunk_object(length: usize) -> ContentResult<Vec<u8>> {
+    if length > cdc::MAXIMUM_CHUNK_BYTES {
         return Err(ContentError::ObjectLimitExceeded {
             limit: cdc::MAXIMUM_CHUNK_BYTES,
-            actual: bytes.len(),
+            actual: length,
         });
     }
     let value_len = CHUNK_MAGIC
         .len()
-        .checked_add(bytes.len())
+        .checked_add(length)
         .ok_or(ContentError::LengthOverflow)?;
     // One declaration of the chunk's canonical width, shared with the read path.
     // The payload bound checked above keeps it inside the object field ceiling.
-    let canonical_length = chunk_canonical_len(bytes.len());
+    let canonical_length = chunk_canonical_len(length);
     let payload_len = u32::try_from(value_len + 4).map_err(|_| ContentError::LengthOverflow)?;
     let mut canonical = Vec::with_capacity(canonical_length);
     canonical.extend_from_slice(&OBJECT_MAGIC);
@@ -81,8 +91,6 @@ pub fn encode_chunk_object(bytes: &[u8]) -> ContentResult<Vec<u8>> {
             .to_be_bytes(),
     );
     canonical.extend_from_slice(CHUNK_MAGIC);
-    canonical.extend_from_slice(bytes);
-    debug_assert_eq!(canonical.len(), canonical_length);
     Ok(canonical)
 }
 

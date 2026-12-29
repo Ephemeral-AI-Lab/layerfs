@@ -1,15 +1,15 @@
-//! A Workspace whose reader opening had an unknown outcome kept its read
-//! slot for the daemon's life (#1250): the mount was refused and nothing
-//! gave the slot back, so each such failure took one mount away until the
-//! daemon restarted. The failed mount now frees its slot; the identity
-//! still never opens again. Mounts go through the daemon's control path,
-//! as a mount call does. The Store has one Workspace read slot and opens
-//! real readers for its control session; every Workspace reader's opening
-//! fails with an unknown outcome.
+//! Pool reader rule (#394, moving #1250's custody from Workspace to pool): an
+//! unknown-outcome pool opening is never retried and permanently keeps one of
+//! the `POOL_CAP` pool slots until daemon exit. Once all 8 pool slots are held
+//! by unknown-outcome openings with no usable reader left, further mounts are
+//! refused `ReadAdmission(NoReaders)` without calling the reader factory.
+//! Mounts go through the daemon's control path, as a mount call does. The
+//! Store opens a real control session; every pool reader opening fails with
+//! an unknown outcome.
 use crate::sdk::{installed, support};
 
 use layerfs_daemon::{
-    store::{ReaderFactory, Store, StoreReader},
+    store::{ReaderFactory, Store, StoreReader, POOL_CAP},
     workspace::Service,
 };
 use layerfs_history::{BranchId, HistoryName, LayerStackId, WorkspaceId};
@@ -24,7 +24,7 @@ use std::sync::{
 const LANE: &str = "lane";
 
 #[test]
-fn unknown_reader_opening_frees_its_slot_and_never_reopens() {
+fn pool_unknown_openings_take_all_pool_slots_and_refuse_without_opening() {
     let sdk = support::Fixture::new("reader-slot", |source| {
         std::fs::write(source.join("seed.txt"), b"seed\n").unwrap();
         1
@@ -35,10 +35,10 @@ fn unknown_reader_opening_frees_its_slot_and_never_reopens() {
         SqliteHandles::open_writable(config.clone(), installed::BINDING, installed::CURSOR)
             .unwrap();
     let opened = Arc::new(AtomicUsize::new(0));
-    let workspace_openings = opened.clone();
+    let pool_openings = opened.clone();
     let factory: ReaderFactory = Arc::new(move |index| {
         if index != 0 {
-            workspace_openings.fetch_add(1, Ordering::SeqCst);
+            pool_openings.fetch_add(1, Ordering::SeqCst);
             return Err(StorageError::UnknownOutcome {
                 original: Box::new(StorageError::Aborted),
             });
@@ -51,7 +51,6 @@ fn unknown_reader_opening_frees_its_slot_and_never_reopens() {
         ))
     });
     let control = factory(0).unwrap();
-    // One Workspace reader slot.
     let store = Arc::new(
         Store::new(
             handles.storage,
@@ -60,7 +59,7 @@ fn unknown_reader_opening_frees_its_slot_and_never_reopens() {
             factory,
             2 * 1024 * 1024,
             ReservationBlocks::default(),
-            1,
+            POOL_CAP + 8,
         )
         .unwrap(),
     );
@@ -74,7 +73,6 @@ fn unknown_reader_opening_frees_its_slot_and_never_reopens() {
             ),
         })
     };
-    // A refusal's kind, read from its report.
     let refused = |answer: &Result<_, _>, kind: &str| {
         let report = format!("{answer:?}");
         assert!(
@@ -82,24 +80,23 @@ fn unknown_reader_opening_frees_its_slot_and_never_reopens() {
             "{report}"
         );
     };
-    let first = mount(1);
-    refused(&first, "UnknownOutcome");
-    assert_eq!(opened.load(Ordering::SeqCst), 1);
-    // The one slot is free again: the next Workspace's reader opens.
-    let next = mount(2);
-    refused(&next, "UnknownOutcome");
-    assert_eq!(
-        opened.load(Ordering::SeqCst),
-        2,
-        "slot kept after the failed mount: {next:?}"
-    );
-    // The first identity is refused before any opening.
-    let again = mount(1);
-    refused(&again, "ReadAdmission(Stopped)");
-    assert_eq!(opened.load(Ordering::SeqCst), 2, "reopened: {again:?}");
+
+    for slot in 1..=POOL_CAP {
+        let answer = mount(slot as u8);
+        refused(&answer, "UnknownOutcome");
+        assert_eq!(opened.load(Ordering::SeqCst), slot);
+    }
+    // All `POOL_CAP` pool slots belong to unknown-outcome openings: the 9th
+    // mount is refused `NoReaders` before the factory is called.
+    let ninth = mount((POOL_CAP + 1) as u8);
+    refused(&ninth, "NoReaders");
+    assert_eq!(opened.load(Ordering::SeqCst), POOL_CAP);
     let work = store.read_work();
-    assert_eq!(work.opening_failures, 2);
-    // The control reader alone holds a session.
+    assert_eq!(work.opening_failures, POOL_CAP);
+    assert_eq!(work.lent, 0);
+    assert_eq!(work.quarantined, 0);
+    assert_eq!(store.reader_failures().len(), POOL_CAP);
+    // The control reader alone holds a live session.
     assert_eq!(work.readers, 1);
     drop(service);
     drop(store);

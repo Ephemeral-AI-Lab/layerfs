@@ -9,6 +9,8 @@ use rusqlite::blob::Blob;
 
 const CELL: i64 = CELL_BYTES as i64;
 const RUN: i64 = RUN_BYTES as i64;
+/// Asks `covering` for the bytes of every row of one cell.
+pub(crate) const WHOLE: usize = CELL_BYTES + 1;
 
 /// One stored row without its bytes. A row of at most one cell may carry a
 /// validity mask and end inside its cell. A wider row is dense, a whole
@@ -56,19 +58,22 @@ pub(crate) fn slot(cell: i64) -> i64 {
 impl Overlay {
     /// The row that occupies `cell` in one layer: the last row at or before
     /// it in its slot, when it reaches the cell. A row of one cell comes
-    /// with its bytes; a wider row is never loaded.
+    /// with its bytes when it is masked or ends before byte `short` of the
+    /// cell: a caller that keeps a longer dense row, or none of its bytes,
+    /// does not load them. A wider row is never loaded.
     pub(crate) fn covering(
         &self,
         serial: i64,
         gen: i64,
         cell: i64,
+        short: usize,
     ) -> OverlayResult<Option<(Shape, Option<Stored>)>> {
         let found = self
             .query(
                 StatementKind::Payload,
                 sql::CELL_COVER,
-                &[&serial, &gen, &slot(cell), &cell],
-                40,
+                &[&serial, &gen, &slot(cell), &cell, &(short as i64)],
+                48,
                 |row| {
                     let validity: Option<Vec<u8>> = row.get(5)?;
                     let shape = Shape::decode(row, validity.is_some())?;
@@ -154,6 +159,7 @@ impl Overlay {
         bytes: &[u8],
     ) -> OverlayResult<()> {
         self.available()?;
+        self.settle_last()?;
         if !self.writing() {
             return Err(OverlayError::Invalid("in-place write before admission"));
         }
@@ -212,7 +218,7 @@ impl Overlay {
         upper: &Layer,
         cell: i64,
     ) -> OverlayResult<u64> {
-        let Some((old, bytes)) = self.covering(serial, lower.gen, cell)? else {
+        let Some((old, bytes)) = self.covering(serial, lower.gen, cell, WHOLE)? else {
             return Ok(0);
         };
         if self.stale(serial, lower, old.offset, old.epoch)? {
@@ -276,7 +282,7 @@ impl Overlay {
         from: usize,
         end: usize,
     ) -> OverlayResult<u64> {
-        let mut window = match self.covering(serial, upper.gen, cell)? {
+        let mut window = match self.covering(serial, upper.gen, cell, WHOLE)? {
             None => Window::empty(&self.payload_work),
             Some((shape, current)) => {
                 if self.stale(serial, upper, shape.offset, shape.epoch)? {

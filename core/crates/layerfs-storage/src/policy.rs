@@ -75,8 +75,77 @@ pub const GROUP_CANONICAL_BYTES_LIMIT: u64 = 512 * 1024;
 /// demands a page's children at once. This is the declared ceiling for that
 /// demand, and the C1 provider inherits it.
 pub const READ_OBJECT_LIMIT: usize = 4_096;
+/// Locators a Save keeps of the rows its own acknowledged publications won
+/// (#414), newest first. They answer the Save's later demands for its own
+/// published objects with no locate and without flooding the shared
+/// locator cache. 14,336 rows is the most a hash table of 32,768 buckets
+/// holds without growing (a full table with removed rows is rehashed in
+/// place while at most half full), about 200 bytes a bucket with the
+/// queue: at most about 7 MiB a Save (`IndexProfile::window_peak_bytes`
+/// reports it), freed when it ends.
+pub const SAVE_PUBLISHED_LOCATORS: usize = 14_336;
+/// Locators a Save keeps of the similarity ring's FULL files, the bases its
+/// proposals name (#414): one per ring slot, so no proposal locates its
+/// base. About 1.4 MiB of rows and 1.3 MiB of index a Save, freed when it
+/// ends (`IndexProfile::ring_peak_bytes`).
+pub const SAVE_RING_LOCATORS: usize = 8_192;
+/// Packs a Save published that it keeps in memory for its own later reads
+/// (#414): its WholeFile-lane and metadata packs, the bases of its ring
+/// proposals and of its own later metadata, oldest dropped first past this
+/// many bytes and read from the Store again. The bodies are the
+/// publication's own, so nothing is copied; freed when the Save ends.
+pub const SAVE_OWN_PACK_BYTES: usize = 16 * 1024 * 1024;
+/// Bytes of the packs a Save dropped past [`SAVE_OWN_PACK_BYTES`] that it
+/// keeps in its local spill (#414, `port::PackSpill`): the bodies are on the
+/// disk of the process doing the Save, not in memory (its page cache is
+/// 2 MiB), so a pack proposed again long after it left memory is read
+/// there instead of from the Store. 2 GiB reaches about 26,000 packs of
+/// 80 KB back, past the oldest ring base a 19 GB Commit read (16,384 packs).
+/// It is a bound, not an error: past it the Save spills no more packs,
+/// serves those it spilled, and reads a later dropped pack from the Store.
+/// The spill goes when the Save ends.
+pub const SAVE_SPILL_BYTES: usize = 2 * 1024 * 1024 * 1024;
+/// Packs one Save's spill holds, a bound as [`SAVE_SPILL_BYTES`] is: it
+/// keeps the Save's table of spilled packs (about 80 bytes each) at most
+/// about 5 MiB however small the packs are.
+pub const SAVE_SPILL_PACKS: usize = 65_536;
+/// Bytes of every Save's spill in one process together, a bound as
+/// [`SAVE_SPILL_BYTES`] is: concurrent Saves of one daemon share the folder
+/// with its Workspaces' overlays and merge spills. Counted in file bytes:
+/// each pack's bytes plus what its pages add (8 KiB and about 0.1%: about
+/// 10% on an 80 KiB pack, under 1% on a 1 MiB one).
+pub const SPILL_PROCESS_BYTES: usize = 4 * 1024 * 1024 * 1024;
+/// Free bytes a spill's disk must keep: a Save decides to spill only when
+/// the disk has what every spill in the process may still write
+/// ([`SPILL_PROCESS_BYTES`] less what they hold) and this much more free.
+/// Pack spills then write into it at most one pack (about 16 MiB) per
+/// spilling Save, charged but not yet written when another decides; other
+/// users of the folder (overlays, merge spills) are not counted.
+pub const SPILL_FREE_FLOOR_BYTES: u64 = 1024 * 1024 * 1024;
+/// Absent marks a Save keeps within one wave (#414): the wave's membership
+/// answers, cleared at each wave's start ([`crate::Storage`] demands), so a
+/// wave of more objects than one locate page keeps the marks of its first
+/// pages. Past it the marks are dropped whole, as a reader's are past
+/// [`READ_OBJECT_LIMIT`]. About 3 MiB at most.
+pub const SAVE_ABSENT_MARKS: usize = 16 * READ_OBJECT_LIMIT;
 /// Total returned canonical bytes in one read wave, counting repeated demands.
 pub const READ_CANONICAL_BYTES_LIMIT: usize = 32 * 1024 * 1024;
+/// Encoded bytes of chunk groups a read's locate reply may carry at most
+/// ([`crate::port::LocatedGroups`]): what one group read returns.
+pub const LOCATED_GROUP_BYTES: usize = DEPENDENCY_PACK_CACHE_BYTES;
+/// The most objects a locate names whose reply carries groups: those of a
+/// random read, or of a sequential read's steps up to about 1 MiB.
+pub const LOCATED_GROUP_OBJECTS: usize = 32;
+/// Encoded bytes of chunk groups that the reply to a locate of `objects` may
+/// carry. A longer step of a sequential read brings none: its statement would
+/// be open for longer than any before, and in a daemon's heap the buffers of
+/// its reply would lie among the chunks, which stay for long.
+pub const fn located_group_bytes(objects: usize) -> usize {
+    match objects <= LOCATED_GROUP_OBJECTS {
+        true => LOCATED_GROUP_BYTES,
+        false => 0,
+    }
+}
 /// Canonical bytes a whole-file object adds over its raw payload: the 13-byte
 /// bytes-role envelope and the 10-byte whole-file value header. The chunk lane's
 /// equivalent is 21 bytes, because a chunk value carries only its eight-byte
@@ -106,6 +175,10 @@ pub const CHAIN_ENCODED_CUTOFFS: u64 = 2;
 /// bounded by READ_OBJECT_LIMIT. Released bytes are acquired again when needed;
 /// the bound costs work and never correctness.
 pub const DEPENDENCY_PACK_CACHE_BYTES: usize = 2 * 1024 * 1024;
+/// Most bytes one classified group read requests: a Save's page of base groups
+/// and the page after it (#433), each at most
+/// [`DEPENDENCY_PACK_CACHE_BYTES`].
+pub const GROUP_READ_BYTES: usize = 2 * DEPENDENCY_PACK_CACHE_BYTES;
 /// Unused pooled ordinals a keeping Storage handle keeps after a finished
 /// Save, for its next Save (#768, `Storage::keeping_ordinals`).
 ///
@@ -123,11 +196,28 @@ pub const DEPENDENCY_PACK_CACHE_BYTES: usize = 2 * 1024 * 1024;
 /// a tail whose rewind did not apply). Saves on separate handles leave gaps
 /// of at most this many ordinals between their values.
 pub const KEPT_ORDINALS: usize = 128;
+/// Rebuilt pooled chain elements one Save keeps (#1409).
+///
+/// Owner: the Save's pooled reader. Bound: this many bytes of physical leaf
+/// bodies and program pages, plus a small charge per element, in what it
+/// holds; that is taken off [`SAVE_RESOLVED_CACHE_BYTES`] after each demand,
+/// so both together pass it by what one demand adds at most. Lifetime: that
+/// of the resolved objects. Release: the older half when the newer one fills,
+/// and everything with the Save, or the Commit that carries it. It holds only
+/// representations the Store has: a copy this Save has yet to publish may
+/// lose to another writer's, whose depth and ordinals differ. A merge reads
+/// several versions of one inode page (base, head, result), whose chains
+/// share most elements; a released element is rebuilt again, so the bound
+/// costs work and never correctness.
+pub const SAVE_CHAIN_MEMO_BYTES: usize = 1024 * 1024;
 /// Canonical bytes one Save keeps of the objects it resolved (#364).
 ///
 /// Owner: one Save. Bound: this many canonical bytes plus a small charge per
-/// value. Live multiplicity: one per open Save. Lifetime: the Save. Release:
-/// least recently read first, and everything with the Save. A released value is
+/// value, less what the Save's chain memo holds ([`SAVE_CHAIN_MEMO_BYTES`]).
+/// Live multiplicity: one per open Save. Lifetime: the Save, or the
+/// Commit that carries it from Save to Save
+/// ([`crate::Storage::carrying_pages`]). Release: least recently read first,
+/// and everything with its owner. A released value is
 /// resolved again from the Store, so the bound costs work and never correctness.
 pub const SAVE_RESOLVED_CACHE_BYTES: usize = 4 * 1024 * 1024;
 /// Canonical bytes one Save keeps of the whole-file objects it stored FULL
@@ -175,6 +265,18 @@ pub const POOLED_VALUE_CACHE_BYTES: usize = 512 * 1024;
 /// cannot go stale within a wave. Visibility is checked before the cache is
 /// consulted, never after (see `encoding::delta::read::Resolver::decode_at`).
 pub const DECODED_GROUP_CACHE_BYTES: usize = 512 * 1024;
+/// Bytes a finished Save leaves of the packs it read, and as many of the
+/// groups it decoded, to the next Save of its handle.
+///
+/// Owner: the Storage handle. Bound: this many bytes of each, the least
+/// recently used released first. Live multiplicity: one per handle whose
+/// owner does not drop them ([`crate::Storage::forget_reads`]): of the Store
+/// service only its one idle handle keeps them, between file calls.
+/// Lifetime: until the next Save, or the reader that continues this one,
+/// takes them; a Save that does not finish drops its own. Small Commits write
+/// against the same few packs again and again. A released body is read again,
+/// so the bound costs work and never correctness.
+pub const KEPT_READ_BYTES: usize = 256 * 1024;
 /// Default pooled-metadata dependency depth.
 pub const DEFAULT_METADATA_DELTA_MAX_DEPTH: u8 = 8;
 /// Canonical bytes one pooled-metadata chain may reconstruct.

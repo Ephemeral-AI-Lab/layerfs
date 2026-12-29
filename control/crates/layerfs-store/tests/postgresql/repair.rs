@@ -276,9 +276,9 @@ fn operator_repair_round_trips_on_postgresql() {
 
 /// #776 G1: a merge's project-scope intent left by an owner this process
 /// cannot judge (another PID namespace or host; a shared Store never proves
-/// it gone) holds every mount of the project. The repair lists it with its
-/// kind, settles it only when forced, and releases it, and the project can
-/// be mounted again.
+/// it gone) holds removals and compactions of the project; a mount no longer
+/// conflicts with it (#776 G3). The repair lists it with its kind, settles
+/// it only when forced, and releases it, and the project can be mounted.
 #[test]
 fn an_orphaned_operation_row_is_repaired_on_postgresql() {
     let Some(source) = url() else {
@@ -299,19 +299,6 @@ fn an_orphaned_operation_row_is_repaired_on_postgresql() {
         Ok(())
     })
     .unwrap();
-    let refused = with_service(&open, |service| {
-        Ok(service
-            .store
-            .history()
-            .gc_register(&mount(branch.as_slice(), stack.as_slice(), 0x42)))
-    })
-    .unwrap()
-    .unwrap_err();
-    assert!(
-        matches!(refused, layerfs_history::HistoryError::BusyOp(_)),
-        "the orphaned merge holds the project: {refused:?}"
-    );
-
     let repair = |action: &str, op: Option<u8>, force: bool| {
         repair_at(
             &open,

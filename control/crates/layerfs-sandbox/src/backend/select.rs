@@ -281,19 +281,19 @@ pub fn run(
     };
     let exit = runtime
         .run_in(&request, slot, &mut stdout, &mut stderr)
-        .map_err(|failure| no_helper(sandbox, failure))?;
+        .map_err(|failure| not_run(sandbox, failure))?;
     Ok((exit, stdout, stderr))
 }
 
 /// A command's failure `failure` in Sandbox `sandbox`; one refused because
-/// its namespaces Sandbox has no helper copy (an earlier build made it)
-/// names the records-only `sandbox remove` as its fix (RV3 NOTE 14).
-fn no_helper(sandbox: &str, failure: Box<crate::WireFailure>) -> SdkRefusal {
+/// its namespaces Sandbox's init stage takes no commands (an earlier build
+/// made it) names the records-only `sandbox remove` as its fix (RV3 NOTE 14).
+fn not_run(sandbox: &str, failure: Box<crate::WireFailure>) -> SdkRefusal {
     #[cfg(target_os = "linux")]
     if matches!(
         failure.cause,
         crate::RuntimeError::Unsupported(why)
-            if why == crate::namespaces::NO_HELPER_COPY
+            if why == crate::namespaces::NO_COMMANDS
     ) {
         let refusal = refused(
             "Unsupported",

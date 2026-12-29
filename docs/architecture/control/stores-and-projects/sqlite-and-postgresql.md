@@ -32,6 +32,41 @@ two other machines the caller moves the Store to it, then on; each half is
 its own operation; on a host with no such machine every move is
 `Unsupported`
 ([`move_phases.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/move_phases.rs)).
+Host SQLite calls and lease claims read the Store record once under its lock
+on ordinary admission. Only a dead operation needs a separate settlement
+and a fresh locked read, preserving home-before-Store lock order.
+
+Worker calls, repair, reconciliation, project operations and compact share a per-Store users lock
+through the last local lease. Upgrade and live file replacement, deletion
+or raw reads try it exclusively after closing an idle cache. The lock file
+survives Store removal. PID leases remain for older readers and host handoff.
+
+Move uses the existing `store.file` envelope. Stat must report `guarded_copy`
+before transfer. The move supplies its operation ID in `store_record.placement`.
+The destructive wire steps `install-copy` and `remove-copy` have distinct names
+so legacy workers reject them. Use matching builds for maintenance. Old local
+clients sharing the home cannot enforce the new checks.
+
+The existing step lock holds a fingerprint of the operation, copy state,
+directory identity, file identity, size and change time, including the WAL
+and sidecars of an installed copy. Each append checks ownership against the
+open descriptor. A stable birth time permits reuse across appends. Otherwise
+the writer updates the proof from that descriptor after each write. The sender
+stops at the snapshot size even on a full final chunk. Verification
+checks length, digest and heads before authorizing installation. The atomic
+authority write records the source ID in `leftovers[].by`. Retirement after
+restart checks that original ID against the saved fingerprint. Only explicit
+removal of the active worker copy uses `prepare-remove`, which checks its
+catalog and binding. Ambiguous or missing ownership evidence preserves files.
+Move adds no explicit sync. Process recovery does not guarantee persistence
+through power or VM loss.
+
+Live progress and cooperative stops name the exact phase. After process death
+the record reports the last recovery boundary. Snapshot keeps check, verify
+keeps send (partial target), and record keeps install (possible target copy)
+until the authority write also records retire. Older phase names remain readable.
+Advancing to a new recovery boundary requires the same operation ID under
+the Store lock. A delayed cleanup cannot clear a newer owner's operation.
 
 ```text
  check     record unblocked; sides (unchanged when already on machine: on a
@@ -75,16 +110,48 @@ its own operation; on a host with no such machine every move is
 
 Steps run in the caller's process for the host machine and in the machine's worker
 (`store.file`, decoded once into `StepFrame`) for every other machine.
-Paths come from the root and the Store's name only. `Create`, `Snapshot`,
-`Stage`, `Unstage`, `Write`, `Verify`, `Install`, `Retire`, `Remove` and
+Paths come from the root and the Store's name only. Guest `store.upgrade`
+takes the Store's step lock once before closing its cached handle and holds it
+until the engine returns, even if the caller disappears. After checking format
+support, the engine compares the record's binding with the live Store inside
+the upgrade transaction. A delayed request for a replaced Store gets `Busy`
+before settlement, conversion or a current-format success. An unstaged `Read`
+takes the same lock while it opens and closes the live SQLite file. Both
+refuse contention with `Busy`. Reads of a staged backup use a separate file.
+Worker format, heads, schema and verify probes share the users lock for
+an existing file. A worker still converting it refuses these probes with
+`InUse`, leaving a lost upgrade reply unresolved until a later explicit
+check can read the committed format. Recovery also tries the step lock before
+reading the header, covering the interval before engine entry. A peer that
+does not acknowledge this guard leaves the outcome unresolved. Before
+conversion the worker writes the operation fingerprint in the existing
+users lock. An old format is conclusive only after that exact request
+entered and released the lock. A missing receipt keeps the operation
+pending because delivery may still be in flight. Ordinary
+format responses keep their existing shape. No diagnostic takes a PID lease.
+Before publication, the worker confirms the installed copy on the existing
+entries request. Local publication holds the target step lock and compares
+the fingerprint inside the record lock. Lost confirmation retains the source.
+The step lock keeps the original 32-byte proof while a second slot records
+the expected result of rename or a sidecar unlink. After an interrupted
+rename, cleanup checks the verified digest, inode, parent, size and times
+under exclusive admission. After an unlink, every remaining file must match
+the predicted fingerprint. Only a complete second slot permits recovery.
+A successful transition restores the single proof. This covers process
+interruption and makes no guarantee about a machine losing power.
+The lock protects one worker operation at a time. It does not span the gaps
+between move requests. Existing leases and operation records remain in force.
+
+`Create` and `Snapshot` try the step lock once and return `Busy` on contention.
+An active exclusive users lock also refuses competing steps with `InUse`.
+For a step-only handoff, `Stage`, `Unstage`, `Write`, `Verify`, `Install`, `Retire`, `Remove` and
 `Entries` serialize per Store on `store/.<s>.steps.lock` (`120 s` wait, `Unavailable`),
 removed by `Remove` and `store.remove`; a local `Retire` (a source copy in
 this home retired after a move, or a leftover cleaned) keeps it, as it keeps
 the Store's folder and records. `store.remove` takes the step lock with no
 home or Store lock held, before the ones it holds for its `op`, and holds it
-until the Store's folder is gone, so no call waits for the home lock while a
-remove waits for a step; past the wait the remove answers `Busy` with nothing
-changed (the settle of a dead `op`, the init-staged and export-staging
+until the Store's folder is gone. A contended step immediately refuses
+removal with `Busy` (the settle of a dead `op`, the init-staged and export-staging
 cleanup and the restore sweep below run before it, each releasing its locks).
 When the record names a `restore_staging` leftover it sweeps the home's ended
 restore folders first, under the home lock as every sweeper (a restore makes
@@ -167,17 +234,20 @@ both; no machine has an address or a login of its own.
    sqlite record              Exists
    PostgreSQL record          update: user/password given or saved; the
                               server must hold the same binding; record
-                              and password written     outcome updated
+                              and password written; then projects in the
+                              schema with no record here --> project
+                              records (record re-read under the home
+                              lock; none if it changed)  outcome updated
 ```
 
 | Call | Does | Refusals | Source |
 | --- | --- | --- | --- |
-| `store.connect` | records the database as a Store in the fixed `layerfs` schema: the URL exactly as given (an address alone: no user or password), `user`, schema, `synchronous_commit`, binding, a cursor key of this home's own, no machine; the password goes to the home's secrets as kind `login` under the Store's name. Before it writes a new Store's password and record, under the home lock, a `store/<s>/` with no record is swept and refused as `store.create` does (a killed new-Store restore's leftovers removed, other project records `Exists`), so a connected Store never takes project records over that its schema does not list. A new Store's schema that does not open is not connected, except one of an older format `store upgrade` brings forward (PostgreSQL 3, #804): it is recorded with its login and no project records, and the open's `OldStore` refusal answered (`Unsupported`, fix `layerfs store upgrade <s>`), so that fix finds the Store; the upgrade then records its projects. On a connected Store it changes the address, user, password or `synchronous_commit`, an omitted user or password keeping the saved one; the result is checked from this process against the same binding, and a new address, user or password then from each attached machine (`check_from`; one that fails refuses `Conflict` with `machines` and a detach `fix`), before the record and password are written, and the Store's open connections in this process are closed. `dry_run` makes the checks only and answers `tested` (`here`, `machines`); every refused check names its `step` | `InvalidInput`, `Exists`, `Unavailable`, `Denied`, `Conflict`; `Unsupported` (`OldStore`) for an older schema, recorded when `store upgrade` brings it forward | [`connect.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/connect.rs), [`src/admin/with_users.rs`](../../../../control/crates/layerfs-store/src/admin/with_users.rs) `connect` |
+| `store.connect` | records the database as a Store in the fixed `layerfs` schema: the URL exactly as given (an address alone: no user or password), `user`, schema, `synchronous_commit`, binding, a cursor key of this home's own, no machine; the password goes to the home's secrets as kind `login` under the Store's name. Before it writes a new Store's password and record, under the home lock, a `store/<s>/` with no record is swept and refused as `store.create` does (a killed new-Store restore's leftovers removed, other project records `Exists`), so a connected Store never takes project records over that its schema does not list. A new Store's schema that does not open is not connected, except one of an older format `store upgrade` brings forward (PostgreSQL 6 and 7, #804): it is recorded with its login and no project records, and the open's `OldStore` refusal answered (`Unsupported`, fix `layerfs store upgrade <s>`), so that fix finds the Store; the upgrade then records its projects. On a connected Store it changes the address, user, password or `synchronous_commit`, an omitted user or password keeping the saved one; the result is checked from this process against the same binding, and a new address, user or password then from each attached machine (`check_from`; one that fails refuses `Conflict` with `machines` and a detach `fix`), before the record and password are written, and the Store's open connections in this process are closed; then the projects its schema holds that this home has no record of (made by another home since, #1372) are recorded and answered as `projects`, as a first connect records them, over one read session and with the Store's record re-read under the home lock; a schema of an older format `store upgrade` brings forward records none, and any other failure there refuses the connect with the update saved. `dry_run` makes the checks only and answers `tested` (`here`, `machines`); every refused check names its `step` | `InvalidInput`, `Exists`, `Unavailable`, `Denied`, `Conflict`; `Unsupported` (`OldStore`) for an older schema, recorded when `store upgrade` brings it forward | [`connect.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/connect.rs), [`src/admin/with_users.rs`](../../../../control/crates/layerfs-store/src/admin/with_users.rs) `connect` |
 | `store.disconnect` | forgets the Store, its saved password and its attachments; its data stays | `InvalidInput` for sqlite (`store remove`); `InUse` while leased or a Sandbox uses it | same |
 | `store.attach <s> --machine <m>` | checks the Store from the machine with the saved URL and login (in this process on a locally executing machine, else through the worker's `store.reach`): the server answers, its schema holds this Store, and the role has what a Sandbox's reads and writes need (the schema's `USAGE` and `CREATE`, the database's `TEMP`, each table's and sequence's privileges; never what only a compaction needs, which `store compact` checks itself); the machine's platform must run PostgreSQL Sandboxes. Only then is `<m>` added to the record's `attached` list and its reach recorded; an attached machine is checked again (`checked`). `dry_run` checks, takes no lock and records nothing (`tested`); a refused check names its `step` and `machine` | `InvalidInput` (sqlite), `NotFound`, `Unsupported`, `Unavailable`, `Denied`, `Conflict` | [`check.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/check.rs) `attach`, [`src/admin/with_users.rs`](../../../../control/crates/layerfs-store/src/admin/with_users.rs) `attach` |
 | `store.detach <s> --machine <m>` | removes `<m>` from `attached` and forgets its reach, under the home lock and the Store's, once no Sandbox of the Store's projects is on it | `InUse` (counted and named, with the removals as `fix`), `NotFound` (not attached), `InvalidInput` | [`check.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/check.rs) `detach`, [`inventory.rs`](../../../../control/crates/layerfs-sandbox/src/status/inventory.rs) `store_idle_on` |
 | Store calls | open the schema in this process with the URL resolved now | — | [`open.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/open.rs) |
-| Host read session | one read-only session per process for Sandbox host operations: a create's reach check and a status's head read, on every route; opened with the light check on first read, checked with one empty query before each use (a dead one is replaced, not retried), closed after 60 s unused | — | [`reader.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/reader.rs) |
+| Host read session | one read-only session per process for Sandbox host operations: a status's head read, on every route; opened with the light check on first read, checked with one empty query before each use (a dead one is replaced, not retried), closed after 60 s unused | — | [`reader.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/reader.rs) |
 
 A PostgreSQL Store is on no machine. Its Sandboxes run on every attached
 machine whose platform runs PostgreSQL Sandboxes (#536 C4). This computer
@@ -295,11 +365,50 @@ is refused `InvalidInput` with `layerfs store connect <store> <url>
 | Put in again on each call; the full URL is never written to a record, log, trace or `Debug` output | same; [`machine/frame.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/frame.rs) `decode` |
 | The daemon runs `--config <setup file>`; the setup is in neither its arguments nor its environment; `DaemonStore` prints `url` as `[redacted]` | [`spawn/daemon.rs`](../../../../control/crates/layerfs-sandbox/src/spawn/daemon.rs), [`store.rs`](../../../../engine/crates/layerfs-protocol/src/provision/store.rs) |
 
+#### A running daemon and a changed address or login
+
+A daemon dials what its setup file held when it started. When `store connect`
+changes the Store's address, user or password, a running daemon keeps the
+earlier one, and `store connect` itself ends none. The Store's next mount in
+that Sandbox settles it, under the guard every mount of the Sandbox holds
+(Ephemeral-AI-Lab/layerfs#1277):
+
+```text
+ mount -> the daemon answers -> its daemon.setup (0600) names this mount's URL?
+   yes                                   used
+   no, it holds no Workspace             to be replaced
+   no, it holds some                     Unavailable, naming them; --force: to be replaced
+   only synchronous_commit differs       to be replaced when it holds none, else used
+   its setup cannot be read              used
+
+ to be replaced -> this side reaches the server this mount names?
+   yes                                   ended with what it holds; a new one starts
+   no                                    Unavailable; nothing is ended, --force or not
+                                         (a host daemon of another build is not judged here)
+```
+
+| Rule | Source |
+| --- | --- |
+| The two URLs are compared in memory on the side that runs the Sandbox, then overwritten; the refusal of a daemon in use names neither address nor login | [`place.rs`](../../../../control/crates/layerfs-sandbox/src/route/place.rs) `dials` |
+| A daemon holds none when no Workspace of its Store is recorded and it says so itself: a mount that could not be released is recorded nowhere, and one that does not say is not idle | `dials_this`, `holds_none` |
+| The server is checked before the daemon is ended: it answers with this login, is the same Store and holds the project. Only a mount that is to replace a daemon for its address, login or setting makes it: a daemon that gave no answer in time is ended by `--force` with no such check, whatever it dials, and so is a host daemon of [another build](../sandboxes/README.md), idle or with `--force`: its build is judged before what it dials | `reaches` in [`place.rs`](../../../../control/crates/layerfs-sandbox/src/route/place.rs) and [`send.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/send.rs) |
+| The check holds the Sandbox folder's guard, so other mounts, unmounts and removals in that Sandbox wait for it: at most 5 s, or the URL's `connect_timeout`, for a server that takes no login, and 5 s more for one that takes it and then says nothing. Each such mount waits anew. The check has a connection of its own, which closes with its answer or at that limit (`closes_after`), so a refused mount leaves no thread and no session behind and no other call waits on it | `reach_in_time` in [`reader.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/reader.rs) |
+| `store connect` writes `dial_revision`, 16 random bytes in hex and no secret, when the address, user or password changes (`login_revision` changes on every connect) | [`connect.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/connect.rs) `Update::save` |
+| The Sandbox's entry of the daemon keeps the revision of the last mount placed on it (`dials`), told by the mount's answer or by `placed` in its refusal; the doctor compares the two (`daemon.login`) and asks nothing. It says nothing of a mount placed by a worker of a build before `dials` that kept the earlier daemon, of a daemon whose setup file could not be read, or after a `store connect` that ended between saving the login and the revision; the next mount still compares the two URLs | [`entry.rs`](../../../../control/crates/layerfs-sandbox/src/record/entry.rs), [`probe/daemon.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/daemon.rs) `login` |
+| A remaining limit: two logins have no order, so a mount that read the login before a `store connect` saved the new one takes a daemon of the new login for another. While the earlier login still works, it ends that daemon when idle, and with `--force` one in use too, whose Workspaces' changes not committed are lost; without `--force` it is refused. The next mount settles it | |
+| A daemon that can make no session at all (the server is down, or the password was changed there only) refuses the mount `Unavailable` in plain words, with `layerfs store get <store> --with live` as its fix | [`open.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/open.rs) `daemon_session_refused` |
+
+Where the earlier address or login no longer works, the Workspaces the daemon
+holds cannot Commit, and their unmount fails too. Only `--force`, or removing
+the Sandbox with it, ends them, and changes not committed are lost.
+
 #### Held sessions in the host worker (#819 P-B)
 
 A Store record written by `store connect` (new or updated) carries
 `login_revision`: 16 random bytes in hex, not a secret, new on every such
-write and never reused. The CLI's bounded reads (the host worker's read
+write and never reused. The CLI plans bounded reads for SQLite and
+PostgreSQL in the same [host read route](../../../../control/crates/layerfs-store/src/admin/host_worker/read.rs).
+Each worker still validates its own envelope. The CLI's bounded reads (the host worker's read
 list, [Host worker bootstrap](../README.md#host-worker-bootstrap)) send the
 saved password with that revision to the host worker
 (`store.postgresql_read`). Under the Store's lock the worker re-reads the
@@ -316,7 +425,7 @@ session, or for its probe, holds no lease, so `store disconnect` and
 | --- | --- |
 | Session identity | Store key, login revision and the address dialled with the sent password. Revisions have no order; the record does: a call naming another revision than the sessions' is compared, under the Store's lock, with the record's current revision. The current one replaces the old identity (idle sessions close, lent ones close when they come back); any other is refused `Conflict` with nothing run and the sessions untouched, so a late call admitted before a rotation never displaces the newer login |
 | Retire | `store connect` (update) and `store disconnect` send `store.postgresql_retire { store, revision }` naming the revision they replaced or removed, past their own locks, to a running worker only. The worker never retires the record's current revision; a lost retire changes nothing, since the record comparison refuses the old revision anyway |
-| Before reuse | one Light check within 5 s on one held session ([engine](../../engine/store/postgresql.md)). If it fails, every idle session of the Store closes and the call opens exactly one new session. This is a route decision taken before any byte of the call's operation is sent, as a mount reader's `usable()` is: nothing is retried |
+| Before reuse | one Light check within 5 s on one held session ([engine](../../engine/store/postgresql.md)). What a read asks for first (`first_read`: a file read's history context, else the project by its name) goes in the same message once the session has prepared its statement, so a repeated read pays one round trip for both; the call finds it answered. If the check fails, every idle session of the Store closes, that reply with them, and the call opens exactly one new session. This is a route decision, as a mount reader's `usable()` is, taken before the call's lease and with at most that one read sent: nothing is retried |
 | After the call | `Unknown` or `StaleStore` drops the session; any other outcome keeps it. A guard gives the session's slot back on every path, a panic included |
 | Bounds | 4 sessions per Store and 8 per worker process, idle, lent and reserved (owner, 2026-11-27); an idle session of another Store closes to make room; idle ones close after the open-Store reaper's idle time, and on drain. A read starts only once it holds one of its Store's slots (a reservation, taken without waiting); nothing waits inside the pool. The slot is taken before the read's record is checked, so a read refused there may have closed another Store's idle session, which that Store's next read replaces with one login |
 | Threads | an ordinary thread reads the request, checks it and hands a PostgreSQL read to the worker's own PostgreSQL lane (8 threads, up to 64 reads handed over and unanswered), so PostgreSQL reads never hold an ordinary thread or slot. A read its request alone refuses (another worker generation, an invalid request ID, a method the route does not serve, arguments `serve` would refuse) is answered on the ordinary thread with the refusal the lane would give, and takes no lane place or slot; a handed-over request keeps only the fields a host request is read by, so each is small ([per-lane memory](../machines/workers-and-reach.md#host-worker-exchange-20-implementation-plan)). A lane thread starts the oldest queued read whose Store has a free slot. A read of a busy Store waits in the queue, on no thread, and a Store whose sessions are stuck never holds the threads another Store's reads need. Lane threads sleep until a read is queued or one ends; nothing wakes them on a timer. Queued reads whose caller has closed its socket (end of file, hang-up or error; bytes the caller sends are not a close) are dropped unrun before any queued read starts and whenever a read is handed over |
@@ -350,16 +459,17 @@ session is in hand) and runs it once on a held write session
 | Session | a writable Store service (`StoreService::open_postgres`): its writer (reopen enabled, #817), its lane connection, its control reader and the Workspace readers its calls' private Workspaces open and hand back, with its own private overlay directory. A session is of one kind: a read session never serves a write, nor a write session a read. It is lent to one call at a time; closing it stops its overlay owner and removes its directory |
 | Bounds | the same 4 sessions per Store and 8 per process, both kinds counted, idle, lent and reserved. Write slots lent at once are at most 2 per Store and 4 per process (half of each bound), so reads always keep the other half; an idle session of the other kind, of this Store or another, closes to make room |
 | Before reuse | the same one Light check, on the write session's writer (`postgres_session_current`). A failure closes every idle session of the Store, both kinds, and the call opens one new write session: a route decision before any byte of the write is sent |
-| After the call | `Unknown` or `StaleStore` drops the write session; any other outcome keeps it. An uncertain outcome is recorded before its answer, as on the SQLite route ([host worker exchange](../machines/workers-and-reach.md#host-worker-exchange-20-implementation-plan)) |
+| After the call | `Unknown` or `StaleStore` drops the write session; any other outcome keeps it, also a refusal whose overlay broke, which ended with its call. An uncertain outcome is recorded before its answer, as on the SQLite route ([host worker exchange](../machines/workers-and-reach.md#host-worker-exchange-20-implementation-plan)) |
 | Single-change writes | read by an ordinary thread, their header checked there (`host_write::header`), and handed to the PostgreSQL lane, as a read is: they never run on an ordinary thread, so one waiting on a held Store writer (the publication lane, up to its `lock_timeout`, 30 s) holds no ordinary thread. The lane starts one only when its Store and the process have a free write slot, so at most 4 lane threads wait on writers and the other 4 keep serving reads |
 | Streamed writes | `write` and an unscoped `apply` come in on the write socket and wait for a write thread as on the SQLite route; a write thread starts the oldest waiting write that can start: a SQLite write, or a PostgreSQL write whose Store has a free write slot, taken then. One that has none waits with nothing sent but its request, and later writes start meanwhile |
-| Outcome boundary | unchanged from the SQLite route: a worker lost before the input's end is sent leaves the write `Unavailable`, nothing committed; after the end, `Unknown`. A session lost in flight (a server restart, a terminated backend) is `Unknown` for that write alone; waiting writes run once on new sessions, or are refused before anything is sent when no session can be opened. A new session (read or write) the server refused is said plainly, its code still `Failed` (`postgresql::open::new_session_refused`): "the PostgreSQL server refused a new session (it may be restarting, or the database, user or password changed); nothing was sent and nothing was committed" for the engine's `Refused { status: "Rejected" }`, "no new session to the PostgreSQL server could be made (it may be restarting or unreachable); …" for `"Closed"`, with the fix `layerfs store get <store> --with live`; the message names no address or login. Nothing is resent |
+| Outcome boundary | unchanged from the SQLite route: a worker lost before the input's end is sent leaves the write `Unavailable`, nothing committed; after the end, `Unknown`. A session lost in flight (a server restart, a terminated backend) ends that write alone: `Failed`, with nothing changed on the Branch, before its Commit, and `Unknown` once the Commit may have happened; waiting writes run once on new sessions, or are refused before anything is sent when no session can be opened. A new session (read or write) the server refused is said plainly, its code still `Failed` (`postgresql::open::new_session_refused`): "the PostgreSQL server refused a new session (it may be restarting, or the database, user or password changed); nothing was sent and nothing was committed" for the engine's `Refused { status: "Rejected" }`, "no new session to the PostgreSQL server could be made (it may be restarting or unreachable); …" for `"Closed"`, with the fix `layerfs store get <store> --with live`; the message names no address or login. Nothing is resent |
 | Password copies | the CLI's request value and trial frame as for a read; the encoded request frame once sent on the write socket; the worker's decoded request and each held write's arguments once answered or dropped. A write session's reader factory keeps one copy of the dialled address for the readers it opens, while the session lives |
 | Connections | one write session holds its writer and, while used, its lane connection and control reader, plus the readers its calls open and keep idle; up to 4 write sessions per process (8 with idle ones) on top of the read sessions. All of them count against the server's `max_connections` |
 
 Memory: a held session keeps its Store service's caches (up to 16 MiB of
 immutable objects, filled only as its calls read: at most 128 MiB for a
-worker's 8 sessions) and, while a call runs, that call's private overlay
+worker's 8 sessions), at most 1 MiB of storage caches that its last file read
+left for the next, and, while a call runs, that call's private overlay
 (4 MiB page cache); a write's streamed input is read in bounded frames as
 on the SQLite route. No buffer grows with the file, the list of changes or
 the number of writes.

@@ -4,8 +4,7 @@ use crate::{
     inode,
     layers::Layer,
     reclaim::{ORPHAN, SERIAL_RETIRE},
-    sql, FileRead, Inode, LocalRead, Overlay, OverlayError, OverlayResult, StatementKind,
-    WorkspaceState,
+    sql, Inode, LocalRead, Overlay, OverlayError, OverlayResult, StatementKind, WorkspaceState,
 };
 pub(crate) const DOMAIN: i64 = -1;
 /// Hard per-Workspace cap on deferred inode payloads, including payloads
@@ -16,6 +15,35 @@ pub(crate) struct Orphan {
     pub root: [u8; 32],
     pub top: i64,
     pub floor: i64,
+}
+/// What a file has in the overlay beside its tombstone when its last name
+/// goes. Nothing writes to a deferred orphan, so its release need not look.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Left {
+    Nothing,
+    /// Payload rows of the active generation, all within its size.
+    Cells,
+    /// Not established: the release reads what there is, a page at a time.
+    Unknown,
+}
+impl Left {
+    /// `layer` is the file's row as the unlinking job wrote it, and `written`
+    /// whether that job also wrote payload to it.
+    pub(crate) fn of(layer: &Layer, state: &WorkspaceState, written: bool) -> Self {
+        // One generation is in view, and no shrink step is live in it: what a
+        // step hides is deleted before the step ends. Without pieces, its
+        // rows are cells below the size; a file that was cut to nothing may
+        // keep its first.
+        let alone = layer.gen == state.active.0 && state.active.0 == state.installed + 1;
+        if !alone || written || layer.height != 0 || layer.referenced {
+            Self::Unknown
+        } else if layer.sequence < 0 || (layer.size == 0 && layer.epoch == 0) {
+            // A row the unlinking job inserted, or no byte since the first.
+            Self::Nothing
+        } else {
+            Self::Cells
+        }
+    }
 }
 impl Orphan {
     /// Whether the orphan still reads generation `gen` of its serial.
@@ -55,6 +83,7 @@ impl Overlay {
         inode: &Inode,
         state: &WorkspaceState,
     ) -> OverlayResult<()> {
+        self.touched.borrow_mut().mark_inode(serial);
         self.execute(
             StatementKind::Inode,
             sql::INODE_INSERT,
@@ -69,7 +98,6 @@ impl Overlay {
                 &integer(inode.size)?,
                 &integer(inode.size)?,
                 &integer(inode.born)?,
-                &0_i64,
                 &0_i64,
                 &0_i64,
                 &0_i64,
@@ -100,7 +128,7 @@ impl Overlay {
             return Ok(Some(inode.clone()));
         }
         drop(open);
-        self.query(StatementKind::Inode,"SELECT inode,kind,mode,mtime_seconds,mtime_nanoseconds,nlink,size,inherited_cutoff,born,entries,subdirs
+        self.query(StatementKind::Inode,"SELECT inode,kind,mode,mtime_seconds,mtime_nanoseconds,nlink,size,inherited_cutoff,born,entries
             FROM fs_inode WHERE inode=?1 AND generation=-1",&[&serial],16,inode::decode).map(|mut rows|rows.pop())
     }
     /// After a transaction deleted orphan rows: the engine's exact count of
@@ -121,7 +149,7 @@ impl Overlay {
         &self,
         state: &WorkspaceState,
         inode: &Inode,
-        clean_active_only: bool,
+        left: Left,
     ) -> OverlayResult<()> {
         if inode.nlink != 0 {
             return Ok(());
@@ -132,15 +160,8 @@ impl Overlay {
             return Ok(());
         }
         // Every reference, and the ones that can read or write the file.
-        let refs = self
-            .open
-            .borrow()
-            .custody
-            .rows
-            .get(&serial)
-            .copied()
-            .unwrap_or_default();
-        let (holders, users) = (refs.total(), refs.opens + refs.readers);
+        let refs = self.open.borrow().references(serial);
+        let (holders, users) = (refs.total(), refs.opens);
         if holders == 0 {
             // Nothing holds the file: its active layer retires directly.
             return self.enqueue(SERIAL_RETIRE, serial, state.active.0);
@@ -155,8 +176,7 @@ impl Overlay {
             if open.orphans.owners.rows.contains_key(&serial) {
                 return Err(OverlayError::Stale);
             }
-            let deferred =
-                users == 0 && open.orphans.defer(serial, inode.clone(), clean_active_only);
+            let deferred = users == 0 && open.orphans.defer(serial, inode.clone(), left);
             open.orphans.owners.put(
                 serial,
                 Orphan {
@@ -171,10 +191,9 @@ impl Overlay {
             return Ok(());
         }
         self.insert_orphan_inode(serial, inode, state)?;
-        // Migration serves a descriptor or a reader. Under kernel lookups
-        // alone (including cap overflow) nothing is queued: the last lookup's
-        // release queues the orphan's item and an earlier open or read queues
-        // it then.
+        // Migration serves a descriptor. Under kernel lookups alone (including
+        // cap overflow) nothing is queued: the last lookup's release queues
+        // the orphan's item, or an earlier open does.
         if users != 0 {
             self.enqueue(ORPHAN, serial, DOMAIN)?;
         }
@@ -219,21 +238,6 @@ impl Overlay {
         orphan.top = next;
         state.orphans.owners.put(serial, orphan);
         Ok(())
-    }
-    /// One current descriptor-read window. Its independent reader/source
-    /// reference survives descriptor close and protects base demand outside SQL.
-    pub fn read_file(
-        &self,
-        read: FileRead,
-        offset: u64,
-        length: u32,
-    ) -> OverlayResult<Option<LocalRead>> {
-        self.check_file_read(read)?;
-        let serial = integer(read.serial)?;
-        let Some(orphan) = self.orphan(serial)? else {
-            return self.source_read(read.source, read.serial, offset, length);
-        };
-        self.orphan_read(serial, &orphan, offset, length, false)
     }
     pub(crate) fn orphan_read(
         &self,

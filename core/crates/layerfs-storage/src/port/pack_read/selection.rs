@@ -38,6 +38,13 @@ pub trait PackReadPlan {
     /// Choose complete encoded units under C2 grammar and demand bounds.
     fn select(&mut self, info: PackInfo, prefix: &[u8])
         -> Result<PackReadChoice, PersistenceError>;
+    /// Memory that a chosen whole pack of `length` bytes may be read into: the
+    /// body of another pack, which leaves the planner's owner for this one. The
+    /// read overwrites what it holds, and the pack's digest covers every byte.
+    /// Default: none.
+    fn memory(&mut self, _length: usize) -> Option<Vec<u8>> {
+        None
+    }
 }
 /// Immutable selected ranges from a complete length/SHA256-authenticated scan.
 /// This is not a PersistedPack: its returned bytes do not contain the entire pack.

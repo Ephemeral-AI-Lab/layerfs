@@ -307,11 +307,16 @@ impl Rig {
         client.kernel_revoke(bound.route(), mount).unwrap();
         bound.close().unwrap();
         drop(bound);
-        // A closed Workspace keeps no Store reader and none was quarantined;
-        // the Store's own control reader stays open.
+        // Pooled readers belong to the daemon pool: none are lent or quarantined
+        // here, and idle retention keeps at most `POOL_MIN` besides control.
         let work = store.read_work();
         assert!(!work.poisoned && work.opening_failures == 0, "{work:?}");
-        let outstanding = work.readers.saturating_sub(1) + work.quarantined;
+        assert_eq!((work.lent, work.quarantined), (0, 0), "{work:?}");
+        assert!(
+            work.readers <= 1 + layerfs_store_service::store::POOL_MIN,
+            "{work:?}"
+        );
+        let outstanding = work.lent + work.quarantined;
         owner.stop().unwrap();
         drop(store);
         std::fs::remove_dir_all(directory).unwrap();

@@ -26,6 +26,12 @@
 //! - `daemon.store_session` (error): its Store session is `Quarantined`,
 //!   `Uncertain` or `Stale`. `Unknown` (an older daemon), `NotOpen` and
 //!   `Open` are not findings by themselves.
+//! - `daemon.login` (warning, [`login`]): it is fine by itself, but it was
+//!   started before `store connect` last changed its PostgreSQL Store's
+//!   address or login, so it may still dial the earlier one
+//!   (Ephemeral-AI-Lab/layerfs#1277). Told from two records of the home,
+//!   the Store's `dial_revision` and the Sandbox's entry of the daemon:
+//!   nothing is asked, and neither address nor login is read.
 //!
 //! `daemon.ended` needs no remedy (the doctor neither starts a daemon nor
 //! closes a Workspace). No remedy is proven for any of the others (§2.4):
@@ -45,9 +51,9 @@ use layerfs_protocol::duplex::{initiate_observed, ChannelError};
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_sandbox::record::SandboxRecord;
 use layerfs_sandbox::route::daemon::channel::exchange::Control;
-use std::net::{Shutdown, SocketAddr, TcpStream};
+use layerfs_sandbox::route::daemon::channel::fence::Fence;
+use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
-use std::sync::mpsc;
 use std::time::Instant;
 
 /// `daemon.ended`.
@@ -58,6 +64,9 @@ pub const ANSWER: &str = "daemon.answer";
 pub const PHASE: &str = "daemon.phase";
 /// `daemon.store_session`.
 pub const SESSION: &str = "daemon.store_session";
+
+/// `daemon.login`.
+pub const LOGIN: &str = "daemon.login";
 
 /// Why no remedy is given for a daemon that does not answer or whose
 /// startup failed.
@@ -159,7 +168,7 @@ pub fn judge(store: &str, status: &DaemonStatus) -> Verdict {
         ])
     };
     match status.phase {
-        DaemonPhase::ControlReady => {}
+        DaemonPhase::ControlReady | DaemonPhase::Recovery => {}
         DaemonPhase::Retained => {
             return Verdict::found(
                 Status::Error,
@@ -196,13 +205,44 @@ pub fn judge(store: &str, status: &DaemonStatus) -> Verdict {
         .no_fix(NO_FIX_SESSION)
 }
 
+/// `verdict` of `daemon:<sandbox>/<store>`, or `daemon.login` when it is `ok`
+/// and the home's records say that the daemon was started before `store
+/// connect` last changed its Store's address or login. A Store never changed
+/// so, and one this side does not record (a worker's root), says nothing.
+pub fn login(home: &Path, id: &crate::node::kind::Id, verdict: Verdict) -> Verdict {
+    if verdict.status != Status::Ok {
+        return verdict;
+    }
+    match started_before(home, id) {
+        Some(found) => found,
+        None => verdict,
+    }
+}
+
+fn started_before(home: &Path, id: &crate::node::kind::Id) -> Option<Verdict> {
+    let (sandbox, store) = id.parts()?;
+    let record = layerfs_store::admin::record::store::StoreRecord::read(home, store).ok()??;
+    let now = record.dial_revision()?;
+    let entry = SandboxRecord::read(home, sandbox).ok()??.daemon_of(store)?;
+    if entry.dials() == Some(now) {
+        return None;
+    }
+    let message = format!(
+        "its daemon was started before `store connect` last changed the address or login of Store {store}, so it may still dial the earlier one: Commits and unmounts of its Workspaces fail once that no longer works, and the Store's next mount there replaces it only once it holds none"
+    );
+    let verdict = Verdict::found(Status::Warning, LOGIN, message)
+        .evidence(SdkValue::map([("store", SdkValue::text(store))]))
+        .no_fix("the next mount of the Store in this Sandbox settles it: a daemon that dials the present address and login is kept, any other is replaced once it holds no Workspace; the doctor neither ends a daemon nor closes a Workspace");
+    Some(verdict)
+}
+
 /// The word of a daemon phase.
 pub fn phase_word(phase: DaemonPhase) -> &'static str {
     match phase {
         DaemonPhase::InstallPending => "not_installed",
         DaemonPhase::Installing => "installing",
         DaemonPhase::Retained => "retained",
-        DaemonPhase::ControlReady => "ready",
+        DaemonPhase::ControlReady | DaemonPhase::Recovery => "ready",
     }
 }
 
@@ -241,44 +281,6 @@ fn silent(message: &str, evidence: SdkValue) -> Verdict {
 /// Evidence naming only the cause word of a finding.
 fn cause(word: &str) -> SdkValue {
     SdkValue::map([("cause", SdkValue::text(word))])
-}
-
-/// A socket clone shuts the shared socket at an absolute deadline, a
-/// trickling handshake or reply included. Drop cancels and joins it.
-struct Fence {
-    stop: mpsc::Sender<()>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Fence {
-    fn new(socket: &TcpStream, deadline: Instant) -> std::io::Result<Self> {
-        let socket = socket.try_clone()?;
-        let (stop, wait) = mpsc::channel();
-        // one the OS refuses is the error: nothing was sent to the daemon
-        let thread = std::thread::Builder::new()
-            .name("layerfs-doctor-fence".into())
-            .spawn(move || {
-                if matches!(
-                    wait.recv_timeout(deadline.saturating_duration_since(Instant::now())),
-                    Err(mpsc::RecvTimeoutError::Timeout)
-                ) {
-                    let _ = socket.shutdown(Shutdown::Both);
-                }
-            })?;
-        Ok(Self {
-            stop,
-            thread: Some(thread),
-        })
-    }
-}
-
-impl Drop for Fence {
-    fn drop(&mut self) {
-        let _ = self.stop.send(());
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
 }
 
 /// One authenticated control session with a daemon that answered Hello,
@@ -336,28 +338,6 @@ fn keys_of(home: &Path, sandbox: &str, store: &str) -> Result<Keys, Box<Verdict>
         )));
     };
     let saved_endpoint = (saved.get_text("endpoint")).and_then(|s| s.parse::<SocketAddr>().ok());
-    // behind a forward, its own entry's forward (records layout 4), else the
-    // record's
-    let forward = (record.daemon_of(store))
-        .and_then(|entry| entry.forward().and_then(|f| f.address()))
-        .or_else(|| (record.daemon()?.forward()?).address());
-    let forwarded = record.daemon().and_then(|d| d.forward()).is_some();
-    if forwarded && forward != saved_endpoint {
-        return Err(Box::new(silent(
-            "its saved endpoint is not its forward's",
-            SdkValue::map([
-                ("cause", SdkValue::text("endpoint_not_forwards")),
-                (
-                    "forward_address",
-                    SdkValue::opt_text(forward.map(|a| a.to_string())),
-                ),
-                (
-                    "saved_address",
-                    SdkValue::opt_text(saved_endpoint.map(|a| a.to_string())),
-                ),
-            ]),
-        )));
-    }
     let endpoint = saved_endpoint.filter(|a| a.ip().is_loopback() && a.port() != 0);
     match (
         endpoint,
@@ -418,7 +398,10 @@ pub(crate) fn open(
         }
         Err(_) => return Err(Box::new(late("while its daemon was dialled"))),
     };
-    let Ok(fence) = Fence::new(&socket, deadline) else {
+    let Ok(fence) = socket
+        .try_clone()
+        .and_then(|copy| Fence::on(copy, deadline))
+    else {
         return Err(Box::new(lost(
             "the doctor's own socket deadline could not be set",
         )));

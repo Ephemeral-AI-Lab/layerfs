@@ -23,7 +23,7 @@ use layerfs_storage::port::ObjectKey;
 use layerfs_storage::Storage;
 use layerfs_store_service::store::{checked_base, StorePorts};
 use layerfs_store_service::StoreService;
-use layerfs_vfs::{BaseView, Need, VisitFacts};
+use layerfs_vfs::{BaseView, Need, SiblingReads, VisitFacts};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
@@ -622,6 +622,35 @@ fn every_record_form_reads_cold_through_the_ports_to_its_own_identity() {
     fixture.cleanup();
 }
 
+/// An object that what an operation reads ahead cannot have fails apart from
+/// it; its own first failure stays its answer, and so does a guess's that was
+/// the whole demand's.
+#[test]
+fn a_failed_guess_is_not_its_operations_failure() {
+    let (fixture, snapshot) = committed("verified-guess");
+    let service = open(&fixture, "overlay-guess.sqlite");
+    let ports = service.store.ports(snapshot.scope);
+    let absent = [ObjectId::for_bytes(b"no object of this Store")];
+    let guessing = ports.guessing().unwrap();
+    let refused = guessing.read_canonical_batch(&absent);
+    assert_eq!(refused, Err(ContentError::MissingObject));
+    let own = ports.client();
+    let present = [snapshot.effective_root];
+    assert_eq!(own.read_canonical_batch(&present).unwrap().len(), 1);
+    assert_eq!(own.read_canonical_batch(&absent), refused);
+    let after = own.read_canonical_batch(&[ObjectId::for_bytes(b"another one")]);
+    assert_eq!(after, refused);
+    let ports = service.store.ports(snapshot.scope);
+    let guessing = ports.guessing().unwrap();
+    // A whole-demand failure: no reader may begin a demand from here on.
+    service.store.stop_reads();
+    assert!(ports.failure().unwrap().is_none());
+    guessing.read_canonical_batch(&absent).unwrap_err();
+    assert!(!ports.failure().unwrap().unwrap().object_owned());
+    service.close().unwrap();
+    fixture.cleanup();
+}
+
 #[test]
 fn a_pack_byte_changed_under_an_object_is_refused_and_never_cached() {
     let (fixture, snapshot) = committed("verified-damaged");
@@ -683,9 +712,11 @@ fn a_pack_byte_changed_under_an_object_is_refused_and_never_cached() {
     assert_eq!(held(&service), before);
     assert!(!cached(&ports, changed_file));
 
-    // The large file: the read-ahead whose batch holds the changed chunk is
-    // refused, so the read that asked for it fails, and none of that batch
-    // is kept.
+    // The large file: the read-ahead whose batch holds the changed chunk
+    // (the first step behind the reads, past the 2 MiB the read that
+    // continues the stream fetched itself) runs under custody of its own
+    // (#413). It is refused and counted, none of its batch is kept, and the
+    // reads are served from their own demand.
     let (base, ports) = view(&service, &snapshot);
     let large_serial = base.child(root, &name("large.bin")).unwrap().serial;
     assert_eq!(
@@ -693,12 +724,31 @@ fn a_pack_byte_changed_under_an_object_is_refused_and_never_cached() {
         bytes[..READ as usize]
     );
     let kept = held_chunks(&ports, &ids);
-    let refused = window(&base, large_serial, READ as usize).unwrap_err();
-    println!("VERIFIED_READS read-ahead refused: {refused}");
-    assert_eq!(refused, INTEGRITY);
+    let failures = service.store.cache_work().unwrap().read_ahead_failures;
+    assert_eq!(
+        window(&base, large_serial, READ as usize).unwrap(),
+        bytes[READ as usize..2 * READ as usize]
+    );
+    // The read-ahead keeps no chunk, so this count holds however far it got.
+    let served = held_chunks(&ports, &ids);
+    assert!(served > kept, "the read kept its own chunks");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let work = loop {
+        let work = service.store.cache_work().unwrap();
+        if work.read_ahead_failures > failures {
+            break work;
+        }
+        assert!(std::time::Instant::now() < deadline, "{work:?}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    println!(
+        "VERIFIED_READS read-ahead refused under its own custody: {}",
+        work.read_ahead_failures - failures
+    );
+    assert_eq!(work.read_ahead_failures, failures + 1);
     assert_eq!(
         held_chunks(&ports, &ids),
-        kept,
+        served,
         "none of the refused batch is kept"
     );
 
@@ -747,4 +797,34 @@ fn a_pack_byte_changed_under_an_object_is_refused_and_never_cached() {
     assert!(!cached(&ports, changed), "the changed chunk was never kept");
     service.close().unwrap();
     fixture.cleanup();
+}
+
+#[test]
+fn speculative_errors_become_store_failures_only_when_demanded() {
+    use layerfs_vfs::FileLengths;
+    let (fixture, snapshot) = committed("deferred-directory-errors");
+    let service = open(&fixture, "overlay-deferred.sqlite");
+    let (base, ports) = view(&service, &snapshot);
+    let (_, files) = small_files(&base, base.root().root_inode().serial());
+    let good = files[0].1;
+    let missing = ObjectId::for_bytes(b"absent sibling");
+    let lengths = ports.sibling_lengths(&[missing, good], good).unwrap();
+    assert_eq!(lengths, vec![None, Some(small(0).len() as u64)]);
+    assert!(ports.failure().unwrap().is_none());
+    let mut batch = ports.read_ahead_verified(&[good, missing]).unwrap();
+    assert!(batch[0].is_ok());
+    let raise = batch.pop().unwrap().err().unwrap();
+    assert!(ports.failure().unwrap().is_none());
+    assert_eq!(raise(), ContentError::MissingObject);
+    let failure = ports.failure().unwrap().unwrap();
+    assert_eq!(failure.object_demand(), ContentError::MissingObject);
+    assert!(ports.read_siblings_verified(&[good]).is_err());
+    assert!(Arc::ptr_eq(&failure, &ports.failure().unwrap().unwrap()));
+    let demanded = service.store.ports(snapshot.scope);
+    assert!(demanded.sibling_lengths(&[good, missing], missing).is_err());
+    assert_eq!(
+        demanded.failure().unwrap().unwrap().object_demand(),
+        ContentError::MissingObject
+    );
+    service.close().unwrap();
 }

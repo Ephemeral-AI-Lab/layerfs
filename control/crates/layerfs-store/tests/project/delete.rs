@@ -87,6 +87,7 @@ struct Fake {
     pending_retries: Vec<bool>,
     /// The Stacks whose worker-side entry a `marked` sidecar asked to remove.
     settled: Vec<LayerStackId>,
+    replacement: Option<LayerStackId>,
 }
 
 impl Fake {
@@ -106,6 +107,7 @@ impl Fake {
             released: Vec::new(),
             pending_retries: Vec::new(),
             settled: Vec::new(),
+            replacement: None,
         }
     }
 
@@ -185,6 +187,9 @@ impl Effects for Fake {
 
     fn settle(&mut self, stack: LayerStackId) -> Result<(), SdkRefusal> {
         self.settled.push(stack);
+        if let Some(new) = self.replacement {
+            project_record(&self.home, &self.store, &self.project, new);
+        }
         Ok(())
     }
 
@@ -525,12 +530,87 @@ fn a_done_intent_settles_the_entry_without_a_second_marker() {
     let mut done = intent(&home, store, project, stack, 44);
     done.state = IntentState::Done;
     Intent::write(&home, &done).unwrap();
+    let mut failed = Fake::new(&home, store, project, Vec::new());
+    failed.fail_removal = true;
+    let outcome = delete_with(&home, store, project, Some(stack), &mut failed).unwrap();
+    assert!(!outcome.get_bool("home_entry_removed"));
+    assert_eq!(Intent::read(&home, store, project).unwrap(), Some(done));
     let mut fake = Fake::new(&home, store, project, Vec::new());
     let outcome = delete_with(&home, store, project, Some(stack), &mut fake).unwrap();
     assert!(fake.seen.is_empty(), "a done intent marks nothing");
     assert!(fake.settled.is_empty(), "a done intent makes no Store call");
     assert_eq!(outcome.get_int("deleted_ms"), Some(44));
     assert!(outcome.get_bool("home_entry_removed"));
+    assert_eq!(Intent::read(&home, store, project).unwrap(), None);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_replacement_during_worker_cleanup_keeps_its_home_entry() {
+    let home = home("replaced-during-settle");
+    let (store, project, old, new) = ("shop", "app", stack(8), stack(9));
+    project_record(&home, store, project, old);
+    let mut saved = intent(&home, store, project, old, 44);
+    saved.state = IntentState::Marked;
+    Intent::write(&home, &saved).unwrap();
+    let mut fake = Fake::new(&home, store, project, Vec::new());
+    fake.replacement = Some(new);
+    let answer = delete_with(&home, store, project, None, &mut fake).unwrap();
+    assert!(!answer.get_bool("home_entry_removed"));
+    assert!(paths::project_record(&home, store, project).exists());
+    assert_eq!(Intent::read(&home, store, project).unwrap(), Some(saved));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_misplaced_receipt_cannot_drive_a_delete() {
+    let home = home("misplaced");
+    let (store, project, stack) = ("shop", "app", stack(8));
+    project_record(&home, store, project, stack);
+    let old = intent(&home, store, "old", stack, 44);
+    Intent::write(&home, &old).unwrap();
+    std::fs::rename(
+        Intent::path(&home, store, "old"),
+        Intent::path(&home, store, project),
+    )
+    .unwrap();
+    let mut fake = Fake::new(&home, store, project, Vec::new());
+    let error = delete_with(&home, store, project, Some(stack), &mut fake).unwrap_err();
+    assert_eq!(error.code, "InvalidInput");
+    assert!(fake.admitted.is_empty());
+    assert!(paths::project_record(&home, store, project).exists());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn an_unclaimed_retry_cannot_admit_a_new_stack_after_receipt_cleanup() {
+    use layerfs_store::data::project::delete::run::delete_pinned;
+    let home = home("displaced-retry");
+    let (store, project, old, new) = ("shop", "app", stack(8), stack(9));
+    let mut saved = intent(&home, store, project, old, 44);
+    saved.state = IntentState::Marked;
+    Intent::write(&home, &saved).unwrap();
+    Intent::unlink(&home, store, project).unwrap();
+    project_record(&home, store, project, new);
+    let mut fake = Fake::new(&home, store, project, Vec::new());
+    let result = delete_pinned(&home, store, project, Some(new), Some(&saved), &mut fake);
+    assert_eq!(result.unwrap_err().code, "Unresolved");
+    assert!(fake.admitted.is_empty());
+    assert!(paths::project_record(&home, store, project).exists());
+    assert_eq!(Intent::read(&home, store, project).unwrap(), None);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_stale_listing_cannot_remove_a_recreated_home_entry() {
+    let home = home("stale-listing");
+    let (store, project, old, new) = ("shop", "app", stack(8), stack(9));
+    project_record(&home, store, project, new);
+    let mut fake = Fake::new(&home, store, project, Vec::new());
+    let error = delete_with(&home, store, project, Some(old), &mut fake).unwrap_err();
+    assert_eq!(error.code, "Unresolved");
+    assert!(fake.admitted.is_empty());
+    assert!(paths::project_record(&home, store, project).exists());
     assert_eq!(Intent::read(&home, store, project).unwrap(), None);
     let _ = std::fs::remove_dir_all(&home);
 }
@@ -685,33 +765,81 @@ fn the_worker_removes_only_its_entry_for_the_recorded_stack() {
 }
 
 #[test]
-fn a_worker_reply_names_the_stack_and_deleted_ms() {
-    use layerfs_store::data::project::frame::DeleteReply;
-    let first = stack(13);
-    let reply = DeleteReply {
-        project: "app".to_owned(),
-        stack: first,
-        deleted_ms: 42,
-        retired: Some(true),
-    };
-    let encoded = reply.encode();
-    assert_eq!(encoded.get_text("kind"), Some("Removed"));
-    assert!(encoded.get_bool("retired"));
-    assert_eq!(
-        encoded.get_text("stack_id"),
-        Some(hex(&first.to_bytes()).as_str())
+fn a_hintless_worker_delete_keeps_a_same_named_project_of_another_stack() {
+    let root = home("worker-entry-hintless");
+    let store = "shop";
+    project_record(&root, store, "shop", stack(21));
+    project_record(&root, store, "zapp", stack(22));
+    let removed = remove_worker_entry(&root, store, stack(22), None).unwrap();
+    assert_eq!(removed.as_deref(), Some("zapp"));
+    assert!(
+        paths::project_dir(&root, store, "shop").is_dir(),
+        "the Store-named project of another Stack stays"
     );
-    assert_eq!(
-        DeleteReply::decode(&encoded).unwrap(),
-        reply,
-        "the worker reply round-trips"
+    assert!(!paths::project_dir(&root, store, "zapp").exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_hintless_worker_delete_falls_back_to_the_store_name_without_a_stack() {
+    let root = home("worker-entry-nostack");
+    let store = "shop";
+    write_record(
+        &paths::project_record(&root, store, store),
+        &SdkValue::map([
+            ("v", SdkValue::Int(1)),
+            ("name", t(store)),
+            ("created", SdkValue::Int(1)),
+        ]),
+    )
+    .unwrap();
+    std::fs::create_dir_all(paths::project_dir(&root, store, store)).unwrap();
+    project_record(&root, store, "zapp", stack(22));
+    let removed = remove_worker_entry(&root, store, stack(22), None).unwrap();
+    assert_eq!(removed.as_deref(), Some("zapp"));
+    assert!(
+        paths::project_dir(&root, store, store).is_dir(),
+        "a Store-named record with no Stack id stays when another entry names the Stack"
     );
-    // a reply for a different Stack is detectable
-    let other = DeleteReply {
-        stack: stack(14),
-        ..reply.clone()
-    };
-    assert_ne!(DeleteReply::decode(&other.encode()).unwrap().stack, first);
+    assert!(!paths::project_dir(&root, store, "zapp").exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_hintless_worker_delete_keeps_a_store_named_project_of_another_stack_when_nothing_matches() {
+    let root = home("worker-entry-other-stack-only");
+    let store = "shop";
+    project_record(&root, store, "shop", stack(21));
+    let removed = remove_worker_entry(&root, store, stack(22), None).unwrap();
+    assert_eq!(removed, None);
+    assert!(
+        paths::project_dir(&root, store, "shop").is_dir(),
+        "a Store-named project of another Stack stays when no entry names the requested Stack"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_hintless_worker_delete_falls_back_only_when_no_entry_names_the_stack() {
+    let root = home("worker-entry-nostack-only");
+    let store = "shop";
+    write_record(
+        &paths::project_record(&root, store, store),
+        &SdkValue::map([
+            ("v", SdkValue::Int(1)),
+            ("name", t(store)),
+            ("created", SdkValue::Int(1)),
+        ]),
+    )
+    .unwrap();
+    std::fs::create_dir_all(paths::project_dir(&root, store, store)).unwrap();
+    let removed = remove_worker_entry(&root, store, stack(22), None).unwrap();
+    assert_eq!(removed.as_deref(), Some("shop"));
+    assert!(
+        !paths::project_dir(&root, store, store).exists(),
+        "a record with no Stack id still matches the Store name"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// F43R5-2: `project.delete` resolves a missing Stack id from the Store's

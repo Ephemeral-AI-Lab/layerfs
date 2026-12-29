@@ -241,10 +241,20 @@ esac"#,
         );
         assert!(!run.contains("--network host"), "{run}");
     }
+    // a Linux Engine's worker shares the host's /etc/resolv.conf: where
+    // that is systemd-resolved's stub, it also reads the upstream servers
+    // the Sandboxes' resolver file takes, from the host's folder (#1357)
+    let resolved =
+        cfg!(target_os = "linux") && std::path::Path::new("/run/systemd/resolve").is_dir();
+    assert_eq!(
+        run.contains(" -v /run/systemd/resolve:/run/systemd/resolve:ro "),
+        resolved,
+        "{run}"
+    );
     assert_eq!(
         run.matches(" -v ").count(),
-        2,
-        "data volume and bundle only, never Docker's socket: {run}"
+        2 + usize::from(resolved),
+        "data volume and bundle (and systemd-resolved's folder) only, never Docker's socket: {run}"
     );
     assert!(!run.contains("docker.sock:"), "{run}");
     // the data volume is made before the container and carries the labels

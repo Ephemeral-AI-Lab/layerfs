@@ -22,6 +22,9 @@ mod mounted;
 #[path = "../support/mutating.rs"]
 mod mutating;
 #[allow(dead_code)]
+#[path = "../support/gate/reply.rs"]
+mod reply_gate;
+#[allow(dead_code)]
 #[path = "../support/mounted_commit.rs"]
 mod rig;
 #[allow(dead_code)]
@@ -31,11 +34,14 @@ mod support;
 mod capture;
 mod drain;
 mod failures;
+mod in_flight;
+mod killed;
 mod lifecycle;
 mod merge;
 mod negotiation;
 mod replaced;
 mod semantics;
+mod writer;
 
 use layerfs_daemon::workspace::Success;
 use layerfs_protocol::daemon::{Reply, WorkspaceToken};

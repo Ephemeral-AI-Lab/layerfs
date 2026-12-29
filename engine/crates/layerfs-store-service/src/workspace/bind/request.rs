@@ -69,6 +69,10 @@ pub struct BindRefusal {
 #[derive(Debug)]
 pub enum CloseError {
     Owner(OwnerError),
+    /// Pool readers belong to the daemon, so a quarantined pooled reader is
+    /// retained on the pool and reported by `Store::reader_failures` instead of
+    /// failing one Workspace's close; this variant is returned only when the
+    /// pool's own state is poisoned (`PortError::Poisoned`).
     Reader(Arc<PortError>),
     /// The mount admission intent could not be released.
     Intent(HistoryError),

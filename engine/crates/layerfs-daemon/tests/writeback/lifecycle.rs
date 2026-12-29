@@ -1,10 +1,9 @@
-//! Status and unmount: a Drain (sent before a status) writes the kernel's dirty
-//! pages out, so the Workspace lists the file; a normal unmount drains
-//! before its dirty check, and the Commit before it holds the bytes; a
-//! discarding unmount drops the Workspace's changes without error.
+//! Drain writes dirty pages out. Only a Commit preserves them across teardown.
 #![cfg(target_os = "linux")]
+use crate::hold_dirty::hold_dirty_pages;
 use crate::mounted::until;
 use crate::rig::{pattern, root, Rig};
+use crate::writer::Writer;
 use crate::{file, published, revision, same_bytes, PAGE};
 use layerfs_protocol::daemon::{ReadyMount, Reply};
 use std::{
@@ -26,17 +25,18 @@ fn quiet(rig: &Rig, ready: &ReadyMount) {
 }
 
 #[test]
-fn a_drain_and_a_normal_unmount_write_unsynced_pages_out() {
+fn drains_write_unsynced_pages_out() {
     let rig = rig("wb-drain-status");
     let ready = rig.mount_writeback(1);
-    let mount = root(&ready);
-    let data = OpenOptions::new()
-        .write(true)
-        .open(mount.join("data"))
-        .unwrap();
+    // The kernel may write a dirty page of a mount whenever it weighs it
+    // (`support/hold_dirty.rs`).
+    let hold = hold_dirty_pages(root(&ready)).expect("dirty-page setup");
+    let mut writer = Writer::open(root(&ready), &["data", "other"]);
     let before = revision(&rig, ready.token);
-    data.write_all_at(b"unsynced", 10).unwrap();
-    assert_eq!(revision(&rig, ready.token), before, "held in the kernel");
+    writer.write(0, 10, "unsynced");
+    if hold.is_some() {
+        assert_eq!(revision(&rig, ready.token), before, "held in the kernel");
+    }
     let drained = rig.harness.try_drain(ready.token).unwrap();
     assert_eq!(drained.reply, Reply::Drained(ready.token));
     assert!(
@@ -46,31 +46,29 @@ fn a_drain_and_a_normal_unmount_write_unsynced_pages_out() {
     let local = rig.harness.status(ready.token).local.unwrap();
     assert!(local.dirty_inodes >= 1, "{local:?}");
 
-    // A normal unmount drains before its dirty check: `other` is listed.
-    let other = OpenOptions::new()
-        .write(true)
-        .open(mount.join("other"))
-        .unwrap();
+    // Drain a second file while the first remains dirty.
     let held = revision(&rig, ready.token);
-    other.write_all_at(b"also-unsynced", 1).unwrap();
-    assert_eq!(revision(&rig, ready.token), held, "held in the kernel");
-    match rig.harness.try_unmount_kept(ready.token).unwrap().reply {
-        Reply::Dirty(report) => {
-            assert!(
-                report.paths.iter().any(|path| path == "/other")
-                    && report.paths.iter().any(|path| path == "/data"),
-                "{report:?}"
-            );
-        }
-        other => panic!("{other:?}"),
+    writer.write(1, 1, "also-unsynced");
+    if hold.is_some() {
+        assert_eq!(revision(&rig, ready.token), held, "held in the kernel");
     }
-    drop((data, other));
+    rig.harness.try_drain(ready.token).unwrap();
+    assert!(revision(&rig, ready.token) > held);
+    let local = rig.harness.status(ready.token).local.unwrap();
+    assert!(local.dirty_inodes >= 2, "{local:?}");
+    // A kernel without dirty-page reservations may write early. Either way
+    // Commit must capture both edits before either writer closes.
+    let tree = published(&rig, ready.token, "both drains");
+    assert_eq!(&file(&tree, "data")[10..18], b"unsynced");
+    assert_eq!(&file(&tree, "other")[1..14], b"also-unsynced");
+    drop(writer);
+    drop(hold);
     rig.unmount(&ready);
     rig.finish();
 }
 
 #[test]
-fn the_commit_before_a_normal_unmount_holds_the_unsynced_bytes() {
+fn the_commit_before_unmount_holds_the_unsynced_bytes() {
     let rig = rig("wb-commit-unmount");
     let ready = rig.mount_writeback(1);
     let data = OpenOptions::new()
@@ -84,8 +82,7 @@ fn the_commit_before_a_normal_unmount_holds_the_unsynced_bytes() {
     same_bytes(file(&tree, "data"), &expected, "published");
     drop(data);
     quiet(&rig, &ready);
-    let done = rig.harness.try_unmount_kept(ready.token).unwrap();
-    assert_eq!(done.reply, Reply::Unmounted(ready.token), "nothing left");
+    rig.harness.unmount(&ready);
     rig.finish();
 }
 
@@ -99,12 +96,9 @@ fn a_discarding_unmount_drops_the_changes_without_error() {
         .open(root(&ready).join("data"))
         .unwrap();
     data.write_all_at(b"dropped", 0).unwrap();
-    // Dirty pages live only while a file is open: its release writes them
-    // out, and a normal unmount needs a quiet mount.
     drop(data);
     quiet(&rig, &ready);
-    let done = rig.harness.try_unmount(ready.token).unwrap();
-    assert_eq!(done.reply, Reply::Unmounted(ready.token));
+    rig.harness.unmount(&ready);
     assert_eq!(rig.history().records.len(), records, "nothing published");
     rig.finish();
 }

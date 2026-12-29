@@ -4,6 +4,7 @@ use crate::{
     error::{StorageError, StorageResult},
     policy::READ_CANONICAL_BYTES_LIMIT,
     read::{CapturedLocators, LocatorMode},
+    save::select::counters::LocateSite,
 };
 use layerfs_content::{AuthenticatedObjects, ContentResult, ObjectId};
 use layerfs_telemetry::timer::TimingScope;
@@ -42,6 +43,7 @@ impl Save<'_> {
             let state = self.state.borrow();
             let storage = state.storage;
             let _published = storage.source.serving_published();
+            let _site = storage.source.locate_site(LocateSite::Read);
             crate::read::canonical_lengths(storage, ids, false, |id| known_length(&state, id))
         };
         if result.is_err() {
@@ -58,6 +60,7 @@ impl Save<'_> {
         let mut state = self.state.borrow_mut();
         let storage = state.storage;
         let _published = storage.source.serving_published();
+        let _site = storage.source.locate_site(LocateSite::Read);
         let remote_capture = self.captured.get()
             && self.join_metadata_reads
             && storage.source.metadata.batched_chain_reads();
@@ -77,6 +80,7 @@ impl Save<'_> {
             });
         }
         state.storage.source.begin_demand(false);
+        state.check_noted(ids)?;
         // This Save's own pending and sealed objects are read from it; only
         // the rest are located in the Store.
         let (places, stored): (Vec<usize>, Vec<ObjectId>) = ids
@@ -228,6 +232,7 @@ impl Save<'_> {
                 return Ok(());
             }
             let _published = storage.source.serving_published();
+            let _site = storage.source.locate_site(LocateSite::Read);
             storage.source.begin_demand(false);
             let stored: Vec<ObjectId> = ids
                 .iter()
@@ -267,10 +272,9 @@ impl Save<'_> {
 /// Whether `id` is one of this Save's own pending, deferred, sealed or
 /// resolved objects, read from it and never located in the Store.
 fn held_here(state: &State<'_>, id: ObjectId) -> bool {
-    state.packer.pending(id)
+    state.packer.holds(id)
         || state.pending.pending_canonical(id).is_some()
         || state.deferred.holds(id)
-        || state.packer.location(id).is_some()
         || state.resolved.holds(id)
 }
 /// The canonical length of one of this Save's own objects, from memory.

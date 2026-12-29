@@ -11,23 +11,22 @@ and the record kept. Add `--caller <caller>` to every call.
 2. **Prune what the next build will not reuse**, before any commit: after
    the commit, the deletion is what gets recorded.
 3. **Commit or discard.** `workspace status <ws>` shows what is left. Commit
-   what a later step starts from; unmount the rest with `--discard`.
+   what a later step starts from; unmount the rest.
 4. **Remove your files in the Sandbox's shared `$HOME`**
    (`$HOME/<task>.log`, `$HOME/<task>/`) with an `exec` in your last mount,
    **then unmount your own Workspaces.** An overlay keeps its peak size on
    disk until unmount.
 5. **Remove only Sandboxes you made** and nobody else uses; say which you
    left running and why.
-6. **Remove your plumbing Branches** (`<task>-pub`, `push-…`, `sync-…`,
-   `check-…`) once their step is done; a pull request's `<task>-pub` once
-   it is merged and `main` is synced.
+6. **Keep your plumbing Branches** (`<task>-pub`, `push-…`, `sync-…`,
+   `check-…`): never remove a Branch. Name the ones you made in the report.
 7. **Report:** the task Branch and its head Commit, the checks and their
    results, anything still running, anything you could not resolve.
 
 ## Keep the record
 
-- **Task Branches stay**, after delivery too. Only the user removes one.
-  Never remove another agent's Branch.
+- **Every Branch stays**, task and plumbing, after delivery too. Only the
+  user removes one.
 - **No compaction, verify or upgrade.** `store compact`, `store verify` and
   `store upgrade` are the user's. Compaction and verify read the whole
   Store and can take hours on a large one; propose them with the Store's

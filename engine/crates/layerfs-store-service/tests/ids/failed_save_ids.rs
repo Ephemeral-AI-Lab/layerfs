@@ -217,7 +217,7 @@ fn a_busy_commit_keeps_its_handle_for_the_next_commit() {
             Kind::Postgres => {
                 let mut blocker = store.admin();
                 blocker
-                    .batch_execute("BEGIN; SELECT 1 FROM store_lane FOR UPDATE")
+                    .batch_execute("BEGIN; SELECT 1 FROM store_totals FOR UPDATE")
                     .unwrap();
                 let answer = verdict(&commit(&workspace));
                 blocker.batch_execute("ROLLBACK").unwrap();

@@ -20,17 +20,20 @@
 //! tree binds that name to that inode. When an inode has fewer checked bindings
 //! than its reference count, or more than [`MAXIMUM_CHANGED`] inodes changed,
 //! [`Plan::make`] answers `None` and the caller uses [`ChangeWalk::full`].
-use std::collections::{btree_set, BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{btree_map, BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::iter::Peekable;
 use std::ops::Bound::{Included, Unbounded};
 
+use super::ahead::{self, Bounds, Folder};
+use super::climb::{self, Dirty, Frontiers};
 use super::pages::{Difference, DifferenceWork, ReadAhead, READ_AHEAD_PAGES};
-use super::tree::{inode_differences, join, EntryFacts, TreeTable};
+use super::tree::inode_differences;
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::name::path::PathName;
 use crate::filesystem::tree::directory::read::{
     list_after, lookup, lookup_many, DirectoryReadWork,
 };
+use crate::filesystem::tree::entries::{join, EntryFacts, TreeTable};
 use crate::filesystem::tree::pages::format::CompactDirectory;
 use crate::filesystem::tree::pages::DirectoryRoot;
 use crate::object::inode_leaf::{InodeKind, InodeValue};
@@ -83,10 +86,12 @@ struct Listing {
     page: VecDeque<(PathName, u64)>,
 }
 
-type DirtyNames<'a> = Peekable<btree_set::Range<'a, PathName>>;
+/// Marked names of one folder on one side, each with the inode it names.
+pub(super) type DirtyNames<'a> = Peekable<btree_map::Range<'a, PathName, u64>>;
 
 /// Candidate names from the plan and the ordered difference of the listings.
 struct Planned<'a> {
+    serial: u64,
     roots: [ObjectId; 2],
     dirty: [Option<DirtyNames<'a>>; 2],
     delta: Option<Difference<CompactDirectory>>,
@@ -114,14 +119,10 @@ impl Planned<'_> {
                     }
                 }
             }
-            let Some(name) = self
-                .dirty
-                .iter_mut()
-                .flatten()
-                .filter_map(|dirty| dirty.peek().copied())
+            let Some(name) = ahead::next_name(&mut self.dirty)
+                .into_iter()
                 .chain(self.next_changed.as_ref())
                 .min()
-                .cloned()
             else {
                 break;
             };
@@ -133,14 +134,17 @@ impl Planned<'_> {
                 }
             }
             for dirty in self.dirty.iter_mut().flatten() {
-                if dirty.peek().copied() == Some(&name) {
+                if dirty.peek().is_some_and(|(next, _)| *next == name) {
                     dirty.next();
                 }
             }
-            if self.next_changed.as_ref() == Some(&name) {
-                self.next_changed = None;
-            }
-            names.push(name);
+            // Only the plan lends its names. Move the delta's owned name
+            // once it fits, including when both sources marked it.
+            names.push(if self.next_changed.as_ref() == Some(name) {
+                self.next_changed.take().expect("matched delta")
+            } else {
+                name.clone()
+            });
         }
         Ok(names)
     }
@@ -184,13 +188,13 @@ struct Frame<'a> {
 }
 
 /// The changed entries of two roots: per side, each directory serial on a
-/// path to a changed inode and the names on those paths. A plan depends only
-/// on the two immutable roots, so one plan serves every page of their
-/// difference. Its size follows the changed inodes and their ancestors, at
+/// path to a changed inode and the names on those paths, each with the inode
+/// it names. A plan depends only on the two immutable roots, so one plan
+/// serves every page of their difference. Its size follows the changed inodes and their ancestors, at
 /// most [`MAXIMUM_CHANGED`] inodes.
 #[derive(Debug, Default)]
 pub struct Plan {
-    dirty: [HashMap<u64, BTreeSet<PathName>>; 2],
+    dirty: [Dirty; 2],
 }
 
 /// A path-ordered walk over two roots.
@@ -203,21 +207,60 @@ pub struct ChangeWalk<'a> {
     /// SDK page walks batch incrementally; full consumers batch one directory.
     window: Option<usize>,
     ahead: ReadAhead,
+    /// Where the walk is read ahead of, and the windows of names read ahead:
+    /// each folder and first name.
+    bounds: Option<Bounds<'a>>,
+    foreseen: HashSet<(u64, PathName)>,
     /// Prelocates each full-listing window's folder listings (#355).
     prelocate: bool,
 }
 
+impl<'a> Frame<'a> {
+    /// The folder as the walk goes on in it, when the plan leads the walk
+    /// there.
+    fn folder(&self) -> Option<Folder<'a>> {
+        let Children::Planned(planned) = &self.children else {
+            return None;
+        };
+        let children = (self.ready.iter())
+            .filter_map(|(name, [left, right])| {
+                let (left, right) = (left.as_ref()?, right.as_ref()?);
+                (left.serial == right.serial).then(|| (name.clone(), left.serial))
+            })
+            .collect();
+        Some(Folder {
+            path: self.path.clone(),
+            serial: planned.serial,
+            dirty: planned.dirty.clone(),
+            children,
+        })
+    }
+}
+
 impl Plan {
-    /// The changed entries of `left` to `right`, or `None` when an inode's
-    /// bindings are not all recorded or more than [`MAXIMUM_CHANGED`] inodes
-    /// changed.
-    pub fn make(
+    /// The marked names of a folder at or after `from`, each side's own.
+    pub(super) fn names(
+        &self,
+        folder: u64,
+        from: Option<&PathName>,
+    ) -> [Option<DirtyNames<'_>>; 2] {
+        self.dirty.each_ref().map(|folders| {
+            let start = from.map_or(Unbounded, Included);
+            let names = folders.get(&folder)?;
+            Some(names.range::<PathName, _>((start, Unbounded)).peekable())
+        })
+    }
+
+    /// Per tree, the inodes that differ, in serial order, and the names each
+    /// must have there; `None` past [`MAXIMUM_CHANGED`] of them.
+    fn frontiers(
         reader: &dyn AuthenticatedObjects,
-        hints: &dyn BindingHints,
         left: &TreeTable,
         right: &TreeTable,
-    ) -> ContentResult<Option<Self>> {
-        let mut changed: BTreeMap<u64, [Option<InodeValue>; 2]> = BTreeMap::new();
+    ) -> ContentResult<Option<Frontiers>> {
+        // Only the required binding counts survive this comparison. Zero
+        // denotes absence because a present inode always needs at least one.
+        let mut changed = BTreeMap::new();
         let mut large = false;
         let differed = inode_differences(
             reader,
@@ -229,7 +272,8 @@ impl Plan {
                     large = true;
                     return Err(ContentError::OutputRejected);
                 }
-                changed.insert(serial, [before.copied(), after.copied()]);
+                let counts = [before, after].map(|v| v.map_or(0, |v| v.namespace_ref_count.max(1)));
+                changed.insert(serial, counts);
                 Ok(())
             },
         );
@@ -237,6 +281,46 @@ impl Plan {
             return Ok(None);
         }
         differed?;
+        // Each side's changed inodes and the names each must have there.
+        let frontiers = [0, 1].map(|side| {
+            (changed.iter())
+                .filter_map(|(serial, counts)| {
+                    (counts[side] != 0).then_some((*serial, counts[side]))
+                })
+                .collect()
+        });
+        Ok(Some(frontiers))
+    }
+
+    /// The changed entries of `left` to `right`, or `None` when an inode's
+    /// bindings are not all recorded or more than [`MAXIMUM_CHANGED`] inodes
+    /// changed. The recorded names are checked together ([`climb`]).
+    pub fn together(
+        reader: &dyn AuthenticatedObjects,
+        hints: &dyn BindingHints,
+        left: &TreeTable,
+        right: &TreeTable,
+    ) -> ContentResult<Option<Self>> {
+        let Some(frontiers) = Self::frontiers(reader, left, right)? else {
+            return Ok(None);
+        };
+        let dirty = climb::together(reader, hints, [left, right], frontiers)?;
+        Ok(dirty.map(|dirty| Self { dirty }))
+    }
+
+    /// [`Self::together`], each recorded name checked by itself: what a merge
+    /// uses.
+    pub fn make(
+        reader: &dyn AuthenticatedObjects,
+        hints: &dyn BindingHints,
+        left: &TreeTable,
+        right: &TreeTable,
+    ) -> ContentResult<Option<Self>> {
+        let Some(frontiers) = Self::frontiers(reader, left, right)? else {
+            return Ok(None);
+        };
+        let changed = frontiers.iter().flatten().map(|(serial, _)| *serial);
+        let initial = changed.collect::<BTreeSet<_>>();
         let mut plan = Self::default();
         let mut locator = Locator {
             reader,
@@ -245,16 +329,9 @@ impl Plan {
         };
         // #274 WS3C: prefetch recorded bindings for all changed serials at once
         // and climb parent frontiers level-by-level in batched hint queries.
-        let initial: Vec<u64> = changed.keys().copied().collect();
-        locator.prefetch(&initial)?;
-        for (side, tree) in [left, right].into_iter().enumerate() {
+        locator.prefetch(initial.into_iter())?;
+        for ((side, tree), frontier) in [left, right].into_iter().enumerate().zip(frontiers) {
             let mut marked = HashSet::new();
-            let frontier: Vec<(u64, u64)> = changed
-                .iter()
-                .filter_map(|(serial, values)| {
-                    values[side].map(|v| (*serial, v.namespace_ref_count.max(1)))
-                })
-                .collect();
             let dirty = &mut plan.dirty[side];
             if !locator.locate_batch(tree, dirty, &mut marked, frontier)? {
                 return Ok(None);
@@ -273,20 +350,18 @@ struct Locator<'r> {
 }
 
 impl Locator<'_> {
-    fn prefetch(&mut self, children: &[u64]) -> ContentResult<()> {
+    fn prefetch(&mut self, children: impl Iterator<Item = u64>) -> ContentResult<()> {
         let missing: Vec<u64> = children
-            .iter()
-            .copied()
             .filter(|c| !self.recorded.contains_key(c))
             .collect();
         if missing.is_empty() {
             return Ok(());
         }
-        let fetched = self.hints.bindings_of_many(&missing)?;
+        let mut fetched = self.hints.bindings_of_many(&missing)?;
         for child in missing {
             self.recorded
                 .entry(child)
-                .or_insert_with(|| fetched.get(&child).cloned().unwrap_or_default());
+                .or_insert_with(|| fetched.remove(&child).unwrap_or_default());
         }
         Ok(())
     }
@@ -297,31 +372,28 @@ impl Locator<'_> {
     fn locate_batch(
         &mut self,
         tree: &TreeTable,
-        dirty: &mut HashMap<u64, BTreeSet<PathName>>,
+        dirty: &mut Dirty,
         marked: &mut HashSet<u64>,
         mut frontier: Vec<(u64, u64)>,
     ) -> ContentResult<bool> {
         let root = tree.root_serial();
         while !frontier.is_empty() {
-            let mut current = Vec::with_capacity(frontier.len());
-            for (child, need) in frontier.drain(..) {
-                if child != root && marked.insert(child) {
-                    current.push((child, need));
-                }
-            }
-            if current.is_empty() {
+            frontier.retain(|(child, _)| *child != root && marked.insert(*child));
+            if frontier.is_empty() {
                 break;
             }
-            let ids: Vec<u64> = current.iter().map(|(c, _)| *c).collect();
-            self.prefetch(&ids)?;
+            self.prefetch(frontier.iter().map(|(c, _)| *c))?;
             let mut next_frontier = Vec::new();
-            for (child, need) in current {
+            for (child, need) in frontier {
                 let bindings = self.recorded.get(&child).map(Vec::as_slice).unwrap_or(&[]);
                 let mut found = 0;
                 for (parent, name) in bindings {
                     if tree.lookup(self.reader, *parent, name)? == Some(child) {
                         found += 1;
-                        dirty.entry(*parent).or_default().insert(name.clone());
+                        dirty
+                            .entry(*parent)
+                            .or_default()
+                            .insert(name.clone(), child);
                         if *parent != root && !marked.contains(parent) {
                             next_frontier.push((*parent, 1));
                         }
@@ -401,8 +473,47 @@ impl<'a> ChangeWalk<'a> {
                     .filter(|&limit| limit < WINDOW)
                     .unwrap_or(READ_AHEAD_PAGES),
             ),
+            bounds: None,
+            foreseen: HashSet::new(),
             prelocate: false,
         }
+    }
+
+    /// This walk, a planned page's, with the pages of its next windows of
+    /// names read together ([`super::ahead`]), as many names as the page's
+    /// window. `resume` is the path the page starts after; the caller enters
+    /// nothing but what lies in `scope` or on the way to it. A page that
+    /// cannot be read ahead ends the walk, though the caller may have stopped
+    /// before it.
+    pub fn reading_ahead(mut self, resume: Option<&'a str>, scope: Option<&'a str>) -> Self {
+        self.bounds = Some(Bounds { resume, scope });
+        self
+    }
+
+    /// Before `frame` reads its next window of names: reads it and the
+    /// windows after it, unless an earlier window's read took it along.
+    fn read_ahead(&mut self, frame: &Frame<'a>) -> ContentResult<()> {
+        let (Some(bounds), Some(plan), Some(names)) = (self.bounds, self.plan, self.window) else {
+            return Ok(());
+        };
+        let Children::Planned(planned) = &frame.children else {
+            return Ok(());
+        };
+        let Some(next) = ahead::next_name(&mut planned.dirty.clone()) else {
+            return Ok(());
+        };
+        if self.foreseen.remove(&(planned.serial, next.clone())) {
+            return Ok(());
+        }
+        let folders = self.stack.iter().chain([frame]);
+        let folders = folders.filter_map(Frame::folder).collect();
+        let windows = ahead::windows(plan, folders, bounds, names, WINDOW_BYTES);
+        self.foreseen = windows
+            .iter()
+            .skip(1)
+            .filter_map(ahead::Window::key)
+            .collect();
+        ahead::read(self.reader, self.sides, &windows)
     }
 
     /// This walk, for a caller that enters every folder it is handed: each
@@ -526,6 +637,7 @@ impl<'a> ChangeWalk<'a> {
             };
             if frame.ready.is_empty() {
                 let full = matches!(frame.children, Children::Full(_));
+                self.read_ahead(&frame)?;
                 let names = match &mut frame.children {
                     Children::Full(listings) => self.refill(listings)?,
                     Children::Planned(plan) => {
@@ -567,11 +679,7 @@ impl<'a> ChangeWalk<'a> {
             (None, None) => return Ok(()),
             (Some(l), Some(r)) if l.serial == r.serial && self.plan.is_some() => {
                 let plan = self.plan.expect("planned walk");
-                let dirty = plan.dirty.each_ref().map(|dirs| {
-                    let start = from.map_or(Unbounded, Included);
-                    dirs.get(&l.serial)
-                        .map(|names| names.range::<PathName, _>((start, Unbounded)).peekable())
-                });
+                let dirty = plan.names(l.serial, from);
                 let roots = [l.value.content_root, r.value.content_root];
                 let delta = (roots[0] != roots[1])
                     .then(|| Difference::new(Some(roots[0]), Some(roots[1]), from.cloned()));
@@ -579,6 +687,7 @@ impl<'a> ChangeWalk<'a> {
                     path: path.clone(),
                     ready: VecDeque::new(),
                     children: Children::Planned(Planned {
+                        serial: l.serial,
                         roots,
                         dirty,
                         delta,

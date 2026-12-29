@@ -26,7 +26,7 @@ impl Overlay {
                 Ok(())
             })?;
             self.enqueue(crate::reclaim::RETIRE, 0, capture.generation.0)?;
-            self.wake_orphan_sources(capture.generation.0)?;
+            self.wake_generation(capture.generation.0)?;
             Ok(())
         })
     }

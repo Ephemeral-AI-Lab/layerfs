@@ -59,19 +59,22 @@ fn base_url() -> String {
     std::env::var("LAYERFS_TEST_POSTGRES_URL").expect("LAYERFS_TEST_POSTGRES_URL")
 }
 
-/// The base URL with its `dbname=` replaced.
+/// The base URL naming database `db`, in the form the base takes (a
+/// `postgresql://` URL or libpq keywords): the driver applies the last
+/// `dbname`, so a URL gains it as a query parameter and a keyword string as a
+/// final keyword, the rule of `tests/support/pg/fixture.rs`.
 fn url_for(db: &str) -> String {
-    base_url()
-        .split_whitespace()
-        .map(|part| {
-            if part.starts_with("dbname=") {
-                format!("dbname={db}")
-            } else {
-                part.to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    let base = base_url();
+    let separator = if base.starts_with("postgresql://") || base.starts_with("postgres://") {
+        match base.split_once('?') {
+            None => "?",
+            Some((_, query)) if query.is_empty() || query.ends_with('&') => "",
+            Some(_) => "&",
+        }
+    } else {
+        " "
+    };
+    format!("{base}{separator}dbname={db}")
 }
 
 fn admin() -> postgres::Client {

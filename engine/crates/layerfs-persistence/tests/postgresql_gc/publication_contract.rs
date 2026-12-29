@@ -95,6 +95,8 @@ fn dummy_publication(pack_id: i64, object_tag: u8) -> (Publication, ObjectId) {
         base: None,
     };
     let publication = Publication {
+        bases: Vec::new(),
+        depths: Vec::new(),
         packs: vec![pack],
         objects: vec![location],
         inode_values: Vec::new(),

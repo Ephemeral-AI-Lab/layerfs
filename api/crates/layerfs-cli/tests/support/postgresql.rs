@@ -432,8 +432,10 @@ pub fn waiting_on_lock(db: &Db, count: usize) -> usize {
     }
 }
 
-/// The Store's publication lane (`store_lane`) held by another session:
-/// every write waits on it at its publication, while reads go on.
+/// The Store's writer barrier held by another session: a fused Commit waits
+/// on the Store-wide advisory key before its Branch, while reads go on. The
+/// `store_lane` row is the older publication lane, which a fused Commit no
+/// longer takes (#389 stage F).
 pub struct Lane {
     _session: Postgres,
 }
@@ -443,9 +445,19 @@ impl Lane {
         let mut config = db.admin.clone();
         config.dbname(&db.name);
         let mut client = config.connect(NoTls).unwrap();
+        let (class, key) = store_lane_key("layerfs");
         client
-            .batch_execute("BEGIN; SELECT 1 FROM layerfs.store_lane WHERE id = 1 FOR UPDATE")
+            .batch_execute(&format!(
+                "BEGIN; SELECT pg_advisory_xact_lock({class}, {key})"
+            ))
             .unwrap();
         Self { _session: client }
     }
+}
+
+fn store_lane_key(schema: &str) -> (i32, i32) {
+    let hash = schema.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    });
+    (0x4c46_534c, hash as i32)
 }

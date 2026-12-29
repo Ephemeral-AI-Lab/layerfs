@@ -22,6 +22,7 @@
 
 use std::io::Write;
 use std::ops::Range;
+use std::sync::Arc;
 
 use layerfs_telemetry::timer::{Active, TimingScope};
 
@@ -30,8 +31,9 @@ use crate::file::cdc;
 use crate::file::mapping::codec::decode_chunk_payload;
 use crate::file::mapping::node::{ExtentSlice, FileState};
 use crate::file::mapping::walk::{MappingWalk, PageSource};
+use crate::filesystem::tree::pages::decoded::DecodedPages;
 use crate::object::batch::{BatchCounters, ObjectBatcher, ReadBudget, Served};
-use crate::object::{AuthenticatedObjects, ObjectId, ObjectLru};
+use crate::object::{AuthenticatedObjects, ObjectId, ObjectLru, SharedSlice};
 
 /// Distinct payloads a single wave may hold when no lengths are known.
 pub const READ_WAVE_OBJECTS: usize = crate::object::batch::WAVE_OBJECTS;
@@ -107,8 +109,10 @@ struct Demand {
 /// is served from here, so the provider demand (and the `nodes_read` charge that
 /// goes with it) happens once. The cache holds at most
 /// [`READ_NAVIGATION_CACHE_PAGES`] and evicts the pages used least recently,
-/// never one the current navigation call uses (#272).
-pub struct PageCache(ObjectLru<ObjectId, Vec<u8>>);
+/// never one the current navigation call uses (#272). A page is held as the
+/// body its provider answered, shared with the provider's own cache of it
+/// (#393): a hit lends that body and copies nothing.
+pub struct PageCache(ObjectLru<ObjectId, Arc<Vec<u8>>>);
 
 impl Default for PageCache {
     fn default() -> Self {
@@ -124,18 +128,32 @@ impl PageCache {
 
     /// The page `id`, if this cache holds it, now its most recently used.
     pub fn get(&mut self, id: ObjectId) -> Option<&[u8]> {
-        self.0.touch(&id).map(Vec::as_slice)
+        self.0.touch(&id).map(|body| body.as_slice())
     }
 
     /// The page `id`, if this cache holds it, its recency unchanged.
     pub fn peek(&self, id: ObjectId) -> Option<&[u8]> {
-        self.0.peek(&id).map(Vec::as_slice)
+        self.0.peek(&id).map(|body| body.as_slice())
+    }
+
+    /// The body of the page `id` this cache holds, shared with it, its
+    /// recency unchanged.
+    pub(crate) fn shared(&self, id: ObjectId) -> Option<Arc<Vec<u8>>> {
+        self.0.peek(&id).cloned()
+    }
+
+    /// The body of the page `id` this cache holds, shared with it, now its
+    /// most recently used, as [`Self::get`] makes it: a page one operation
+    /// reaches again and again (the root a positional hint descends from)
+    /// stays while later pages come and go (#393).
+    pub fn shared_touch(&mut self, id: ObjectId) -> Option<Arc<Vec<u8>>> {
+        self.0.touch(&id).cloned()
     }
 
     /// Holds one page, evicting the least recently used one when full.
-    pub fn insert(&mut self, id: ObjectId, canonical: Vec<u8>) {
+    pub fn insert(&mut self, id: ObjectId, canonical: impl Into<Arc<Vec<u8>>>) {
         self.0.begin();
-        self.0.admit(vec![(id, canonical)]);
+        self.0.admit(vec![(id, canonical.into())]);
     }
 }
 
@@ -146,11 +164,14 @@ pub const READ_NAVIGATION_CACHE_PAGES: usize = 2 * READ_NAVIGATION_WAVE;
 const _: () = assert!(READ_NAVIGATION_WAVE <= READ_NAVIGATION_CACHE_PAGES);
 
 /// Mapping pages through a [`PageCache`]: hits are served from it, the misses
-/// of one call are read in one provider call and kept in it.
+/// of one call are read in one provider call and kept in it. A read of its own
+/// also takes the pages its provider keeps decoded, and leaves it those it
+/// decodes (layerfs-project#412).
 struct CachedPages<'a, 'r, 's> {
     reader: &'a dyn AuthenticatedObjects,
     scope: &'s TimingScope<'r, Active>,
     cache: &'a mut PageCache,
+    decoded: Option<&'a DecodedPages>,
     counters: ReadCounters,
 }
 
@@ -164,7 +185,21 @@ impl<'a, 'r, 's> CachedPages<'a, 'r, 's> {
             reader,
             scope,
             cache,
+            decoded: None,
             counters: ReadCounters::default(),
+        }
+    }
+
+    /// [`Self::new`] for a read whose `cache` no other pass reads from: a page
+    /// the provider keeps decoded does not have to enter it.
+    fn of_one_read(
+        reader: &'a dyn AuthenticatedObjects,
+        scope: &'s TimingScope<'r, Active>,
+        cache: &'a mut PageCache,
+    ) -> Self {
+        Self {
+            decoded: reader.decoded_pages(),
+            ..Self::new(reader, scope, cache)
         }
     }
 
@@ -183,7 +218,7 @@ impl PageSource for CachedPages<'_, '_, '_> {
 
     /// Only the pages read are charged. A call's hits are not evicted to make
     /// room for its misses.
-    fn pages(&mut self, wanted: &[(ObjectId, bool)]) -> ContentResult<Vec<Vec<u8>>> {
+    fn pages(&mut self, wanted: &[(ObjectId, bool)]) -> ContentResult<Vec<Arc<Vec<u8>>>> {
         self.cache.0.begin();
         let missing: Vec<ObjectId> = wanted
             .iter()
@@ -191,9 +226,10 @@ impl PageSource for CachedPages<'_, '_, '_> {
             .filter(|id| self.cache.get(*id).is_none())
             .collect();
         if !missing.is_empty() {
-            let values = self
-                .reader
-                .read_canonical_batch_scoped(&missing, self.scope.child("mapping.navigate"))?;
+            let values = self.reader.read_canonical_shared_batch_scoped(
+                &missing,
+                self.scope.child("mapping.navigate"),
+            )?;
             if values.len() != missing.len() {
                 return Err(ContentError::BatchCardinality {
                     requested: missing.len(),
@@ -210,14 +246,18 @@ impl PageSource for CachedPages<'_, '_, '_> {
         }
         wanted
             .iter()
-            .map(|(id, _)| {
-                self.cache
-                    .peek(*id)
-                    .map(<[u8]>::to_vec)
-                    .ok_or(ContentError::MissingObject)
-            })
+            .map(|(id, _)| self.cache.shared(*id).ok_or(ContentError::MissingObject))
             .collect()
     }
+
+    fn decoded(&self) -> Option<&DecodedPages> {
+        self.decoded
+    }
+}
+
+enum Sink<'a> {
+    Legacy(&'a mut dyn Write),
+    Shared(&'a mut Vec<SharedSlice>),
 }
 
 /// The payload side of a read: its demands, batched, and the sink.
@@ -230,7 +270,7 @@ struct Wave<'a, 'r, 's> {
 impl<'a, 'r, 's> Wave<'a, 'r, 's> {
     fn new(
         reader: &'a dyn AuthenticatedObjects,
-        sink: &'a mut dyn Write,
+        sink: Sink<'a>,
         scope: &'s TimingScope<'r, Active>,
         budget: ReadBudget,
     ) -> Self {
@@ -265,12 +305,16 @@ impl<'a, 'r, 's> Wave<'a, 'r, 's> {
 /// The sink side of a read: decodes each call's payloads and emits its
 /// demands' slices in order.
 struct Emit<'a> {
-    sink: &'a mut dyn Write,
+    sink: Sink<'a>,
     payload_bytes_read: u64,
 }
 
 impl Served<Demand> for Emit<'_> {
-    fn serve(&mut self, objects: &[Vec<u8>], demands: &[(usize, Demand)]) -> ContentResult<()> {
+    fn serve(
+        &mut self,
+        objects: &[Arc<Vec<u8>>],
+        demands: &[(usize, Demand)],
+    ) -> ContentResult<()> {
         // Every demanded object is a CHUNK; its role decoder owns the role
         // check, and the call owns the size check: an oversized payload is
         // refused here rather than sliced, so `READ_WAVE_BYTES` is a bound on
@@ -306,7 +350,19 @@ impl Served<Demand> for Emit<'_> {
             let slice = payload
                 .get(start..end)
                 .ok_or(ContentError::InvalidRecord("extent outside payload"))?;
-            self.sink.write_all(slice).map_err(|_| ContentError::Io)?;
+            match &mut self.sink {
+                Sink::Legacy(sink) => sink.write_all(slice).map_err(|_| ContentError::Io)?,
+                Sink::Shared(output) => {
+                    let body = objects
+                        .get(*index)
+                        .ok_or(ContentError::InvalidRecord("demand index"))?;
+                    let at = body.len() - payload.len();
+                    output.push(
+                        SharedSlice::new(Arc::clone(body), at + start..at + end)
+                            .ok_or(ContentError::InvalidRecord("extent outside payload"))?,
+                    );
+                }
+            }
             self.payload_bytes_read = self.payload_bytes_read.saturating_add(slice.len() as u64);
         }
         Ok(())
@@ -352,8 +408,46 @@ pub fn read_range_within(
     }
     let requested = range.end - range.start;
     let mut cache = PageCache::new();
-    let mut pages = CachedPages::new(reader, scope, &mut cache);
-    let mut wave = Wave::new(reader, sink, scope, budget);
+    let mut pages = CachedPages::of_one_read(reader, scope, &mut cache);
+    let mut wave = Wave::new(reader, Sink::Legacy(sink), scope, budget);
+    push_range(
+        &mut MappingWalk::new(state),
+        &mut None,
+        &range,
+        range.end,
+        &mut pages,
+        &mut wave,
+    )?;
+    let mut counters = wave.finish()?;
+    pages.charge(&mut counters);
+    if counters.payload_bytes_read != requested {
+        return Err(ContentError::InvalidRecord("mapping coverage"));
+    }
+    Ok(counters)
+}
+
+/// The same bounded read, retaining one shared slice per demanded range.
+pub(crate) fn read_shared_range(
+    reader: &dyn AuthenticatedObjects,
+    state: FileState,
+    range: Range<u64>,
+    output: &mut Vec<SharedSlice>,
+    scope: &TimingScope<'_, Active>,
+) -> ContentResult<ReadCounters> {
+    if range.start > range.end || range.end > state.logical_len {
+        return Err(ContentError::InvalidRange {
+            start: range.start,
+            end: range.end,
+            length: state.logical_len,
+        });
+    }
+    if range.start == range.end {
+        return Ok(ReadCounters::default());
+    }
+    let requested = range.end - range.start;
+    let mut cache = PageCache::new();
+    let mut pages = CachedPages::of_one_read(reader, scope, &mut cache);
+    let mut wave = Wave::new(reader, Sink::Shared(output), scope, ReadBudget::STREAM);
     push_range(
         &mut MappingWalk::new(state),
         &mut None,
@@ -451,7 +545,12 @@ impl<'a, 'r, 's> RangeCursor<'a, 'r, 's> {
         }
         let requested = range.end - range.start;
         let mut source = CachedPages::new(self.reader, self.scope, pages);
-        let mut wave = Wave::new(self.reader, sink, self.scope, ReadBudget::STREAM);
+        let mut wave = Wave::new(
+            self.reader,
+            Sink::Legacy(sink),
+            self.scope,
+            ReadBudget::STREAM,
+        );
         let ahead = range.end.max(self.ahead);
         push_range(
             &mut self.walk,
@@ -468,6 +567,116 @@ impl<'a, 'r, 's> RangeCursor<'a, 'r, 's> {
         }
         merge(&mut self.counters, segment);
         Ok(self.counters)
+    }
+}
+
+/// One forward reader of a chunked file, kept between reads (#413).
+///
+/// [`read_range`] descends from the root for each range. A caller that serves
+/// one sequential stream in many reads (a kernel's windows of one file) keeps
+/// a `ReadStream` between them instead: each read resumes the walk where the
+/// previous one stopped, so the stream acquires and decodes each mapping page
+/// on its way once, not once per read. Payloads are demanded per read, exactly
+/// as [`read_range`] demands them, and each range is served exactly or
+/// refused. Between reads the stream holds only the walk: its pending subtrees
+/// (at most the tree's depth times a page's entries) and the extents left of
+/// one decoded leaf. Pages fetched ahead that the walk has not reached, and
+/// the read's page cache ([`READ_NAVIGATION_CACHE_PAGES`]), are dropped at the
+/// end of each read, so it keeps no page bytes. A stream that
+/// refused a range is done; its caller drops it.
+pub struct ReadStream {
+    state: FileState,
+    walk: MappingWalk,
+    /// The extent the previous read ended inside, or before.
+    held: Option<(u64, u64, ExtentSlice)>,
+    /// Where the previous read ended.
+    next: u64,
+}
+
+impl ReadStream {
+    /// A stream from the first extent of `state`. Reads nothing.
+    pub fn new(state: FileState) -> Self {
+        Self {
+            state,
+            walk: MappingWalk::new(state),
+            held: None,
+            next: 0,
+        }
+    }
+
+    /// The file this stream reads.
+    pub const fn state(&self) -> FileState {
+        self.state
+    }
+
+    /// Where the previous read ended; the next read starts here or later.
+    pub const fn next(&self) -> u64 {
+        self.next
+    }
+
+    /// Reads `range`, appending it to `sink`, as [`read_range`] reads it. The
+    /// range must lie inside the file and start at or after [`Self::next`].
+    pub fn read(
+        &mut self,
+        reader: &dyn AuthenticatedObjects,
+        range: Range<u64>,
+        sink: &mut dyn Write,
+        scope: &TimingScope<'_, Active>,
+    ) -> ContentResult<ReadCounters> {
+        self.advance(reader, range, Sink::Legacy(sink), scope)
+    }
+
+    /// [`Self::read`] as shared bodies (#393): one slice per demanded chunk
+    /// range, appended to `output` in order.
+    pub fn read_shared(
+        &mut self,
+        reader: &dyn AuthenticatedObjects,
+        range: Range<u64>,
+        output: &mut Vec<SharedSlice>,
+        scope: &TimingScope<'_, Active>,
+    ) -> ContentResult<ReadCounters> {
+        self.advance(reader, range, Sink::Shared(output), scope)
+    }
+
+    fn advance<'a>(
+        &mut self,
+        reader: &'a dyn AuthenticatedObjects,
+        range: Range<u64>,
+        sink: Sink<'a>,
+        scope: &TimingScope<'_, Active>,
+    ) -> ContentResult<ReadCounters> {
+        if range.start > range.end || range.end > self.state.logical_len || range.start < self.next
+        {
+            return Err(ContentError::InvalidRange {
+                start: range.start,
+                end: range.end,
+                length: self.state.logical_len,
+            });
+        }
+        self.next = range.end;
+        if range.start == range.end {
+            return Ok(ReadCounters::default());
+        }
+        let requested = range.end - range.start;
+        let mut cache = PageCache::new();
+        let mut pages = CachedPages::of_one_read(reader, scope, &mut cache);
+        let mut wave = Wave::new(reader, sink, scope, ReadBudget::STREAM);
+        let pushed = push_range(
+            &mut self.walk,
+            &mut self.held,
+            &range,
+            range.end,
+            &mut pages,
+            &mut wave,
+        );
+        self.walk.shed();
+        pushed?;
+        let mut counters = wave.finish()?;
+        pages.charge(&mut counters);
+        if counters.payload_bytes_read != requested {
+            return Err(ContentError::InvalidRecord("mapping coverage"));
+        }
+        Ok(counters)
     }
 }
 
@@ -505,7 +714,7 @@ fn push_range(
     loop {
         let next = match held.take() {
             Some(extent) => Some(extent),
-            None => walk.next(range.start, ahead, pages)?,
+            None => walk.next_past(range.start, ahead, pages)?,
         };
         let Some((from, to, extent)) = next else {
             return Ok(());

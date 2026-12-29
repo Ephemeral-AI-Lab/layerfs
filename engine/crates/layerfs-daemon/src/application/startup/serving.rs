@@ -8,10 +8,10 @@ use layerfs_protocol::provision::daemon_setup::DaemonSetup;
 use layerfs_protocol::KernelRoute;
 use std::{path::Path, sync::Arc};
 
-/// Optional helper command lines (`{port}`, `{dir}` replaced) overriding the
-/// host client's defaults for the NFS route.
+/// Optional helper command lines (`{port}`, `{export}`, `{dir}` replaced)
+/// overriding the host client's defaults for the NFS route. A mount line must
+/// mount `127.0.0.1:{export}`: the export refuses every other path.
 pub const NFS_MOUNT: &str = "LAYERFS_NFS_MOUNT";
-pub const NFS_UNMOUNT: &str = "LAYERFS_NFS_UNMOUNT";
 pub const NFS_FORCE: &str = "LAYERFS_NFS_FORCE";
 pub const NFS_FLUSH: &str = "LAYERFS_NFS_FLUSH";
 /// The NFS companions' scratch folder in the daemon's own directory.
@@ -43,6 +43,21 @@ pub(super) fn check_route(route: KernelRoute) -> std::io::Result<()> {
 pub(super) fn user_route(setup: &DaemonSetup) -> bool {
     setup.route == KernelRoute::FuseUser
 }
+/// This program as the helper that flushes one volume (`cli::FLUSH_VOLUME`):
+/// a child can be ended at the helpers' deadline, a call of this process
+/// cannot. `sync(2)`, the flush elsewhere, runs in this process.
+fn write_back() -> Option<Helper> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let program = std::env::current_exe().ok()?.into_os_string();
+    let words = [
+        program.into_string().ok()?,
+        super::cli::FLUSH_VOLUME.into(),
+        "{dir}".into(),
+    ];
+    Some(Helper(words.into()))
+}
 /// NFS serving for the native route, from the protected setup and the
 /// declared helper overrides. Nothing is mounted until an explicit Attach.
 pub(super) fn assemble_export(setup: &DaemonSetup) -> std::io::Result<Option<Arc<ExportServing>>> {
@@ -68,9 +83,6 @@ pub(super) fn assemble_export(setup: &DaemonSetup) -> std::io::Result<Option<Arc
     if let Some(mount) = helper(NFS_MOUNT) {
         mounter.mount = mount;
     }
-    if let Some(unmount) = helper(NFS_UNMOUNT) {
-        mounter.unmount = unmount;
-    }
     if let Some(force) = helper(NFS_FORCE) {
         mounter.force = force;
     }
@@ -81,6 +93,7 @@ pub(super) fn assemble_export(setup: &DaemonSetup) -> std::io::Result<Option<Arc
         setup.command_gid,
         mounter,
     );
+    config.write_back = write_back();
     // The companions' scratch lives in the daemon's own directory, which
     // holds the Overlay's, beside `fusectl` on the FUSE route (D5): the
     // mount home may be shared with other daemons.
@@ -105,7 +118,8 @@ pub(super) fn assemble_export(setup: &DaemonSetup) -> std::io::Result<Option<Arc
 /// outlives the daemon, so the names a killed daemon's spills left there are
 /// swept here, before any merge. Every daemon path (a Store opened at
 /// startup, installed, or kept after a late install failure) builds its
-/// Service here, so none merges without the folder.
+/// Service here, so none merges without the folder. A pause of the Store's
+/// read-aheads is noted in `quiet` as a Commit is, so the heap is trimmed.
 pub fn service(
     store: Arc<Store>,
     owner: &Owner,
@@ -113,7 +127,10 @@ pub fn service(
     export: Option<&Arc<ExportServing>>,
     serial_low_water: u64,
     overlay: &str,
+    quiet: &Arc<layerfs_os::process::heap::Quiet>,
 ) -> Arc<Service> {
+    let quiet = quiet.clone();
+    store.on_read_pause(move || quiet.note());
     store.set_serial_low_water(serial_low_water);
     if let Some(folder) = std::path::Path::new(overlay).parent() {
         let scratch = layerfs_persistence::MergeScratch::local(folder.to_path_buf());
@@ -177,10 +194,8 @@ mod linux {
         // In the daemon's own directory, which holds the Overlay's (in a
         // Sandbox `/layerfs/daemon`, root's 0700), so no command identity
         // can reach another connection.
-        // Best effort: where the mount is refused (a user namespace refuses
-        // it, though not FUSE mounts) the shared tree, unmounted there, binds
-        // nothing and forced unmount is refused before any effect, as it was
-        // before this mount existed. The refusal is written once to stderr.
+        // If a private fusectl mount is unavailable, try the shared tree.
+        // Attach must bind its own abort descriptor before reporting Ready.
         let own = Path::new(&setup.overlay).parent().and_then(Path::parent);
         let private = own.ok_or_else(|| invalid("Overlay parent"))?;
         let control = match layerfs_fuse::mount::control_root(&private.join("fusectl")) {
@@ -209,8 +224,9 @@ mod linux {
         .map_err(|failure| io::Error::other(failure.to_string()))
     }
     /// The command identity must never open the FUSE device. The deployment
-    /// supplies the daemon's own device node; one attempt narrows it to its
-    /// owner before control readiness. A node the daemon does not own, or one
+    /// supplies the daemon's own device node (a namespaces Sandbox makes one,
+    /// already 0600); one attempt narrows it to its owner before control
+    /// readiness. A node the daemon does not own, or one
     /// that stays reachable, refuses startup rather than serving unprotected.
     fn device() -> io::Result<()> {
         let path = Path::new("/dev/fuse");

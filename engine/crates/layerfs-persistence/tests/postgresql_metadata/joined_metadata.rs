@@ -1,15 +1,21 @@
 //! Captured Commit's bounded PostgreSQL locate-and-pack read.
 use crate::chains;
 
-use chains::{noise, save, storage, url, whole, Store};
+use chains::{noise, save, storage, url, whole, Store, BINDING, CURSOR};
 use layerfs_content::{
     filesystem::{
         name::path::PathName,
         tree::directory::{encode_directory_page, DirectoryPage},
     },
-    FinalizedObject, ObjectRole,
+    FinalizedObject, ObjectId, ObjectRole,
 };
-use layerfs_storage::policy::PACK_LIMIT;
+use layerfs_history::{ContextTarget, HistoryName};
+use layerfs_persistence::{FirstRead, PostgresHandles};
+use layerfs_storage::{
+    location::LocatedChains,
+    policy::{LOCATED_GROUP_OBJECTS, PACK_LIMIT},
+    port::{GroupTaker, PackPersistence},
+};
 
 fn directory(name: &str, serial: u64) -> FinalizedObject {
     let page = DirectoryPage::Leaf {
@@ -79,4 +85,54 @@ fn ineligible_pack_formats_keep_the_original_body_read() {
     let work = probe.diagnostics();
     assert_eq!((work.joined_pack_locates, work.joined_packs), (1, 0));
     assert_eq!(work.joined_pack_bytes, 0);
+}
+
+/// Only a locate that may bring groups sends the longer statement: neither a
+/// read that takes none nor one of more objects than groups come for. A
+/// mount's reader has both statements from its opening, a call's own session
+/// the shorter one.
+#[test]
+fn only_a_locate_that_may_bring_groups_sends_the_statement_that_lends_them() {
+    let Some(url) = url() else { return };
+    let store = Store::new(&url, "join_groups");
+    let file = whole(&noise(73, 6_000));
+    save(&storage(&store.handles), vec![file.clone()]);
+    let project = HistoryName::new("project").unwrap();
+    let call = FirstRead::Context(project, ContextTarget::Main);
+    let reader = |first: Option<&FirstRead>| {
+        PostgresHandles::open_reader(&store.selection, BINDING, CURSOR, first).unwrap()
+    };
+    let absent = (0..LOCATED_GROUP_OBJECTS).map(|at| ObjectId::for_bytes(&at.to_le_bytes()));
+    let ids: Vec<_> = absent.chain([file.id()]).collect();
+    let (one, many) = (&ids[LOCATED_GROUP_OBJECTS..], &ids[..]);
+    // One text each: the locate alone and with packs, ranges, values and
+    // directories; a mount's locate with groups, and a call's first read.
+    for (session, handles, opened, expected) in [
+        ("a writer", store.open(), 0, [1, 0, 1, 0, 0]),
+        ("a mount's reader", reader(None), 6, [0; 5]),
+        ("a call's session", reader(Some(&call)), 6, [0, 0, 1, 0, 0]),
+    ] {
+        let count = || handles.diagnostics().unwrap().prepares;
+        assert_eq!(count(), opened, "{session}");
+        let mut prepared = Vec::new();
+        for (takes, ids) in [
+            (false, one),
+            (true, many),
+            (true, one),
+            (false, many),
+            (true, many),
+        ] {
+            let (mut rows, mut chains, mut packs) = <(Vec<_>, LocatedChains, Vec<_>)>::default();
+            let groups = &mut Vec::new();
+            let groups = takes.then_some(GroupTaker { held: &[], groups });
+            let before = count();
+            handles
+                .storage
+                .locate_chains_with_all_packs(ids, &[], &mut rows, &mut chains, &mut packs, groups)
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            prepared.push(count() - before);
+        }
+        assert_eq!(prepared, expected, "{session}");
+    }
 }

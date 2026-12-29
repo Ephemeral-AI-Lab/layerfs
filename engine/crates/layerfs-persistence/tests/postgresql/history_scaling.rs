@@ -9,7 +9,7 @@
 //! roots, and the Save of version V on a fresh session (cold caches, all
 //! 72 files' objects). Counted costs must be equal at every probe; at 800
 //! the locate, both chain statements and the publish statement must plan
-//! through `object_location_prefix` and `pack_pkey`, with no `Seq Scan`.
+//! through `object_location_object_id` and `pack_pkey`, with no `Seq Scan`.
 //! Needs `LAYERFS_TEST_POSTGRES_URL`; NOT_RUN without it.
 //!
 //! **Stages.** 800 versions do not fit one bounded test command, so the
@@ -109,10 +109,6 @@ fn version(
         *root = Some(built.0.unwrap().root);
     }
     emitted.0
-}
-
-fn key(id: &ObjectId) -> i64 {
-    i64::from_be_bytes(id.as_bytes()[..8].try_into().unwrap())
 }
 
 /// Insert and update counts of `object_location` and `pack` once every
@@ -324,14 +320,6 @@ fn explain(store: &Store, heads: &[ObjectId]) {
             .collect::<Vec<_>>()
             .join(",")
     );
-    let keys = format!(
-        "(ARRAY[{}]::bigint[])",
-        heads
-            .iter()
-            .map(|id| key(id).to_string())
-            .collect::<Vec<_>>()
-            .join(",")
-    );
     let explain = |admin: &mut postgres::Client, sql: &str, params: &[&str]| {
         let mut sql = sql.to_owned();
         for (at, value) in params.iter().enumerate().rev() {
@@ -350,21 +338,21 @@ fn explain(store: &Store, heads: &[ObjectId]) {
             })
             .collect::<String>()
     };
-    let locate = explain(&mut admin, &sql("metadata/locate.sql"), &[&ids, &keys]);
+    let locate = explain(&mut admin, &sql("metadata/locate.sql"), &[&ids]);
     assert_indexed(
         "locate",
         &locate,
         &[
-            ("object_location", "object_location_prefix"),
+            ("object_location", "object_location_object_id"),
             ("pack", "pack_pkey"),
         ],
     );
-    let roots = explain(&mut admin, &sql("metadata/chain/roots.sql"), &[&ids, &keys]);
+    let roots = explain(&mut admin, &sql("metadata/chain/roots.sql"), &[&ids]);
     assert_indexed(
         "chain statement 1",
         &roots,
         &[
-            ("object_location", "object_location_prefix"),
+            ("object_location", "object_location_object_id"),
             ("pack", "pack_pkey"),
         ],
     );
@@ -399,7 +387,7 @@ fn explain(store: &Store, heads: &[ObjectId]) {
     let packs = explain(&mut admin, &sql("metadata/chain/packs.sql"), &[&members]);
     assert_indexed("chain statement 2", &packs, &[("pack", "pack_pkey")]);
     // The publish statement names no schema (it runs on the session's
-    // search_path) and binds 22 arrays; its generic plan is the plan any
+    // search_path) and binds 19 arrays; its generic plan is the plan any
     // batch gets. It reads `object_location` only; packs arrive by COPY.
     let generic = explain(
         &mut admin,
@@ -409,7 +397,7 @@ fn explain(store: &Store, heads: &[ObjectId]) {
     assert_indexed(
         "publish",
         &generic,
-        &[("object_location", "object_location_prefix")],
+        &[("object_location", "object_location_object_id")],
     );
 }
 

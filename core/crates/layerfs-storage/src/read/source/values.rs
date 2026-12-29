@@ -6,31 +6,28 @@ use crate::{
     policy::READ_OBJECT_LIMIT,
 };
 use layerfs_content::inode_leaf::INODE_VALUE_BYTES;
-use std::collections::{BTreeMap, BTreeSet};
 
 impl Fetch {
     /// The stored values of `ordinals` found (held, published, then looked
-    /// up); one with no stored value is absent ([`Source::inode_values`]).
+    /// up), by ascending ordinal; one with no stored value is absent
+    /// ([`Source::inode_values`]).
     pub(crate) fn inode_values_found(
         &self,
         ordinals: &[u32],
-    ) -> StorageResult<BTreeMap<u32, [u8; INODE_VALUE_BYTES]>> {
+    ) -> StorageResult<Vec<(u32, [u8; INODE_VALUE_BYTES])>> {
         if ordinals.contains(&0) {
             return Err(StorageError::Integrity("metadata ordinal"));
         }
-        let wanted: Vec<u32> = ordinals
-            .iter()
-            .copied()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let mut found = BTreeMap::new();
+        let mut wanted = ordinals.to_vec();
+        wanted.sort_unstable();
+        wanted.dedup();
+        let mut found = Vec::with_capacity(wanted.len());
         // Held values first: the Store does not have them yet.
         let wanted: Vec<u32> = wanted
             .into_iter()
             .filter(|ordinal| match self.held_value(*ordinal) {
                 Some(value) => {
-                    found.insert(*ordinal, value);
+                    found.push((*ordinal, value));
                     false
                 }
                 None => true,
@@ -42,7 +39,7 @@ impl Fetch {
                 .into_iter()
                 .filter(|ordinal| match published.values.get(ordinal) {
                     Some(value) => {
-                        found.insert(*ordinal, *value);
+                        found.push((*ordinal, *value));
                         false
                     }
                     None => true,
@@ -82,7 +79,7 @@ impl Fetch {
                 if !asked.any(|ordinal| *ordinal == row.ordinal) {
                     return Err(StorageError::Integrity("unrequested inode value"));
                 }
-                found.insert(row.ordinal, row.value);
+                found.push((row.ordinal, row.value));
             }
             // A stored ordinal's value never changes: values a Save (or a
             // reader continuing one) read are kept beside the ones it
@@ -96,6 +93,7 @@ impl Fetch {
                 }
             }
         }
+        found.sort_unstable_by_key(|(ordinal, _)| *ordinal);
         Ok(found)
     }
 }

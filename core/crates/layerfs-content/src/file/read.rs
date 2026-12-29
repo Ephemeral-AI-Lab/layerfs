@@ -26,7 +26,7 @@ pub fn read_all_bounded(
     scope.run(|read| {
         let canonical = read
             .child("content.acquire")
-            .run(|_| reader.read_canonical(root))?;
+            .run(|_| reader.read_canonical_shared(root))?;
         let content = content::classify(&canonical)?;
         if content.logical_len() > maximum {
             return Err(ContentError::BoundedCapacityExceeded {
@@ -99,7 +99,7 @@ pub fn read_range(
     scope.run(|read| {
         let canonical = read
             .child("content.acquire")
-            .run(|_| reader.read_canonical(root))?;
+            .run(|_| reader.read_canonical_shared(root))?;
         let content = content::classify(&canonical)?;
         emit_classified(reader, &canonical, content, range, sink, read)
     })

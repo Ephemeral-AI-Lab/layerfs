@@ -137,8 +137,7 @@ impl NamespaceProvider {
             .map_err(WireFailure::local)?;
         let image = self.image(record).map_err(WireFailure::local)?;
         // the copy its create put in its own `bin` directory, so a later
-        // process runs the helper it was started with; a Sandbox without
-        // one (an earlier build's) is refused when a command needs it
+        // process runs the helper it was started with
         let helper = paths.helper.clone();
         let recorded = recorded(record, image);
         Sandbox::reopen(paths, cgroup::path(&id), id, helper, recorded)
@@ -160,8 +159,7 @@ impl NamespaceProvider {
             .map_err(WireFailure::local)?;
         let image = self.image(record).map_err(WireFailure::local)?;
         // the copy its create put in its own `bin` directory, so a later
-        // process runs the helper it was started with; a Sandbox without
-        // one (an earlier build's) is refused when a command needs it
+        // process runs the helper it was started with
         let helper = paths.helper.clone();
         let recorded = recorded(record, image);
         Ok(Sandbox::stopped(

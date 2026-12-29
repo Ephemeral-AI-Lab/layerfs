@@ -112,6 +112,15 @@ fn catalog() -> HistoryCatalogConfig {
     }
 }
 
+/// The project's id, of this process alone like the Store's schema: admission
+/// keys name the project and not the schema, so a removal in one process
+/// would refuse the calls of another on the same database.
+pub fn stack() -> LayerStackId {
+    let mut id = [81; 16];
+    id[..4].copy_from_slice(&std::process::id().to_be_bytes());
+    LayerStackId::from_authority(id)
+}
+
 pub fn t(text: &str) -> SdkValue {
     SdkValue::text(text)
 }
@@ -359,7 +368,7 @@ impl Store {
         let request = |acquisition| InitRequest {
             source,
             acquisition,
-            stack: LayerStackId::from_authority([81; 16]),
+            stack: stack(),
             name: HistoryName::new(PROJECT).unwrap(),
             scope_seed: [81; 32],
             deadline: Instant::now() + Duration::from_secs(115),

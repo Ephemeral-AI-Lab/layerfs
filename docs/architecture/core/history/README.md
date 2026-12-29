@@ -78,7 +78,7 @@ or any process, memory, socket or stdout/stderr state.
 | Commit | `commit_branch(CommitRequest)` against the expected head and base | [`commit.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/commit.rs) |
 | Publish | `add_layer` uses the Commit's root. `add_layer_with_root` accepts a root whose file and folder times were prepared for the expected stack head. Both preserve the source Commit and use the Layer's effective root for identity. The SDK checks the stale-Branch policy. Layers the source does not contain are counted in `overwrote_count` and paged by `overwritten`. | [`layerstack.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/layerstack.rs) |
 | Merge | `merge_branch`: a new Branch whose first state is a node (fast-forward) or a two-parent Commit | [`merge.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/merge.rs) |
-| Remove | `remove_layerstack`: the one removal; packs, objects, file digests and the allocation scope stay | [`removal.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/removal.rs) |
+| Remove | `mark_stack_deleted` and `mark_branch_removed`: markers that hide a project or Branch; a compaction collects the rows, and the allocation scope stays | [`layerstack.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/layerstack.rs), [`removal.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/removal.rs) |
 
 ```text
  Store calls (store/commit.rs)             HistoryProvider
@@ -116,9 +116,10 @@ database. `HistoryCatalogConfig` holds `binding_key` (1–128 bytes, hashed into
 | Kind | Methods |
 | --- | --- |
 | Point reads | `layer_stack[_named]`, `branch[_named]`, `branch_snapshot`, `commit`, `layer`, `published_layer` (the Layer a Branch's Commit was published as) |
-| Paged reads | `layer_stacks`, `branches`, `commit_history`, `layer_history`, `overwritten` |
-| Ancestry | `merge_base`, `is_ancestor` |
-| Writes | `initialize_layerstack`, `fork`, `commit_branch`, `add_layer`, `add_layer_with_root`, `merge_branch`, `remove_layerstack`, `reserve_inodes` |
+| Paged reads | `layer_stacks`, `branches`, `commit_history`, `overwritten` |
+| Ancestry | `merge_base`, `is_ancestor`; `relation`: which of two nodes holds the other, or their merge base, in one read |
+| Main's publications | `publications`: a window of Layers from one along parents, each with its Branch's name and its Commit's message; a provider without one statement for them answers none, and the caller reads the Layers one by one |
+| Writes | `initialize_layerstack`, `fork`, `commit_branch`, `add_layer`, `add_layer_with_root`, `merge_branch`, `reserve_inodes` |
 | Lane | `publish_lane`: a `PublishLane` hold released on drop |
 | Facts and hints | `statistics`, `record_init`, `record_bindings`, `bindings_of`, `record_file_digests`, `file_roots` (≤ `FILE_DIGEST_WINDOW` 1,024 pairs) |
 | Saved queries | `query_authenticator`: keyed BLAKE3 in `layerfs/saved-query/v1`, binding `CatalogId` and incarnation, payload ≤ 16 KiB ([`query.rs`](../../../../core/crates/layerfs-history/src/catalog/query.rs)) |
@@ -147,7 +148,11 @@ fits 16,208 bytes: at most 90 stacks, 81 Branches, 92 Layers or 3 Commits
 follow Commit parents and second parents, base Layers, Layer parents and
 source Commits, exactly and with no history-size bound; among several best
 common ancestors, the newest Layer ancestry wins, then the deepest first
-parent, then the smallest identity. The provider answers from lineage records
+parent, then the smallest identity. A merge asks both questions at once
+(`relation`): the provider answers them from one snapshot and reads what both
+need once. It asks first whether one side holds the other, which costs the
+same however many Branches were merged before, and looks for a merge base only
+when neither does. The provider answers from lineage records
 ([`records.rs`](../../../../engine/crates/layerfs-persistence/src/history/lineage/records.rs)).
 
 ### Identities
@@ -197,7 +202,7 @@ the client refuses in the same order (`Integrity` for the authority, then
 | SDK file calls | at least 4,096, the rest kept in a per-Store, per-scope pool | [`store/ports.rs`](../../../../engine/crates/layerfs-store-service/src/store/ports.rs) |
 
 A range is spent when handed out, used or not; serials are never recycled,
-and `remove_layerstack` keeps the scope row
+and deleting a project keeps the scope row
 ([`allocation.rs`](../../../../engine/crates/layerfs-persistence/src/history/counters/allocation.rs)).
 
 ## Invariants
@@ -234,6 +239,6 @@ most 120 s.
 | Test or example | Command | Platform | Shows |
 | --- | --- | --- | --- |
 | [`heads.rs`](../../../../engine/crates/layerfs-persistence/tests/history/heads.rs) | `cargo +1.85.1 test --locked -p layerfs-persistence --test history heads` | Linux, macOS (no-sidecar check Linux only) | Init, fork and Commit move the recorded heads exactly; a snapshot copy has equal heads |
-| [`layerstack_removal.rs`](../../../../engine/crates/layerfs-persistence/tests/history/layerstack_removal.rs) | `cargo +1.85.1 test --locked -p layerfs-persistence --test history layerstack_removal` | any; the PostgreSQL case needs `LAYERFS_TEST_POSTGRES_URL`, else prints `NOT_RUN` | Removing one project leaves the other whole and frees the name |
+| [`compact.rs`](../../../../engine/crates/layerfs-persistence/tests/sqlite_compact/compact.rs) | `cargo +1.85.1 test --locked -p layerfs-persistence --test sqlite_compact a_rebuild_collects_a_deleted_project` | any | A rebuild takes a deleted project out whole, with its logical bytes, and leaves the other project as it was |
 | [`allocation.rs`](../../../../engine/crates/layerfs-persistence/tests/history/allocation.rs) | `cargo +1.85.1 test --locked -p layerfs-persistence --test history allocation` | any | Reservations are half-open, per scope, consumed on failure and refused at the end |
 | [`query_authenticator.rs`](../../../../core/crates/layerfs-history/tests/history/query_authenticator.rs) | `cargo +1.85.1 test --locked -p layerfs-history --test history query_authenticator` | any | Every bound identity (catalog, incarnation) and payload byte changes the authenticator |

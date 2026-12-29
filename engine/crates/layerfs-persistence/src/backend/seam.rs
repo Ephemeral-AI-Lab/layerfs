@@ -31,6 +31,19 @@ pub(crate) trait HistoryStatements {
     fn history(&self, key: &str, params: Vec<Param>) -> Result<Vec<Record>, BackendError>;
     /// The same open transaction's physical object and metadata access.
     fn mechanics(&self) -> &dyn Mechanics;
+    /// Whether [`Self::history_ahead`] saves this engine anything: it pays
+    /// a round trip per statement (PostgreSQL).
+    fn sends_ahead(&self) -> bool {
+        false
+    }
+    /// Statements the caller asks next through [`Self::history`]: these, in
+    /// this order, whatever each answers unless one is refused. An engine
+    /// that sends them together answers each as if it had been sent alone.
+    /// A write may be among them only if the caller cannot fail to ask it
+    /// once those before it succeeded.
+    fn history_ahead(&self, _: Vec<(&'static str, Vec<Param>)>) -> Result<(), BackendError> {
+        Ok(())
+    }
     /// One statement over parallel column arrays, where the engine binds
     /// arrays (PostgreSQL: one round trip for many rows). `None`: the
     /// engine has no such statement and the caller runs its per-row one.
@@ -81,7 +94,7 @@ pub(crate) trait Mechanics {
     /// Up to `limit` stored locators that follow `after` in this engine's
     /// locator order, or the first `limit` when `after` is `None`, in that
     /// order. The order is fixed for one transaction: identities by their
-    /// bytes, or as [`Self::locators_by_signed_prefix`] says. A mark reads
+    /// bytes. A mark reads
     /// the locators through this in bounded pieces and never holds them all.
     fn locations_after(
         &self,
@@ -110,12 +123,6 @@ pub(crate) trait Mechanics {
     /// Whether [`Self::expect_locations`] saves this engine anything. A
     /// caller that must read ahead to learn the ids does so only then.
     fn batches_locations(&self) -> bool {
-        false
-    }
-    /// Whether [`Self::locations_after`] orders identities by their first
-    /// eight bytes read as a signed big-endian number, then by their bytes,
-    /// instead of by their bytes alone.
-    fn locators_by_signed_prefix(&self) -> bool {
         false
     }
     /// A local directory for the sort files of one mark: files without a
@@ -281,7 +288,7 @@ pub(crate) fn ranges_by_acquisition<M: Mechanics + ?Sized>(
     Ok(())
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum Param {
     I64(i64),
     Text(String),
@@ -296,6 +303,7 @@ pub(crate) enum Value {
     Text(String),
     Bytes(Vec<u8>),
 }
+#[derive(Clone)]
 pub(crate) struct Record {
     pub(crate) cells: Vec<Value>,
 }

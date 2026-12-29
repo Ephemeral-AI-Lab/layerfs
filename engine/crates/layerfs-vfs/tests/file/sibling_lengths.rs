@@ -25,6 +25,14 @@ struct Counting {
     demands: Mutex<Vec<usize>>,
 }
 impl FileLengths for Counting {
+    fn sibling_lengths(
+        &self,
+        ids: &[ObjectId],
+        requested: ObjectId,
+    ) -> WorkspaceResult<Vec<Option<u64>>> {
+        self.demands.lock().unwrap().push(ids.len());
+        self.store.sibling_lengths(ids, requested)
+    }
     fn file_length(&self, id: ObjectId) -> WorkspaceResult<u64> {
         self.demands.lock().unwrap().push(1);
         self.store.file_length(id)
@@ -141,6 +149,87 @@ fn a_lookup_supplies_its_siblings_lengths_in_one_demand() {
         *lengths.demands.lock().unwrap(),
         vec![129, 129, (FILES - 258) as usize]
     );
+}
+
+fn stat(base: &BaseView, serial: u64) -> WorkspaceResult<()> {
+    VisitFacts::default().supply(base, &[Need::Inode(serial)], None)
+}
+
+/// A walk repeated by inode number looks nothing up: the lengths that gave
+/// way to file bodies since come many at a time as well.
+#[test]
+fn a_stat_supplies_the_lengths_of_the_files_after_it_in_one_demand() {
+    let (store, base, cache, lengths) = base();
+    let resident = base.with_client(Arc::new(CanonicalClient::resident(cache.clone())));
+    // f000 and those after it, as far as its page of the inode table goes.
+    stat(&base, 3).unwrap();
+    let first = lengths.demands.lock().unwrap()[0] as u64;
+    assert!(first > 1 && first <= WINDOW, "{first}");
+    for n in 0..first {
+        let expected = format!("file {n} of the sibling window").len() as u64;
+        assert_eq!(resident.stat(3 + n).unwrap().logical_len, expected);
+    }
+    assert!(resident.stat(3 + first).is_err());
+    // A walk over all of them asks each length once.
+    for n in 0..FILES {
+        stat(&base, 3 + n).unwrap();
+    }
+    let demands = std::mem::take(&mut *lengths.demands.lock().unwrap());
+    assert_eq!(demands.iter().sum::<usize>(), FILES as usize);
+    assert!(demands.len() < 10, "{demands:?}");
+    assert!(cache.diagnostics().unwrap().charged_cache_bytes <= 8 * 1024 * 1024);
+    // A cache without room for lengths nobody asked for asks for the one.
+    let small = base.with_client(Arc::new(CanonicalClient::with_cache(
+        Arc::new(store.clone()),
+        Some(lengths.clone()),
+        Arc::new(CanonicalCache::new(1024 * 1024)),
+    )));
+    stat(&small, 3).unwrap();
+    assert_eq!(*lengths.demands.lock().unwrap(), vec![1]);
+}
+
+#[test]
+fn a_length_that_fails_fails_its_own_stat_and_no_other() {
+    let (store, base, _, lengths) = base();
+    let root = base.inode(4).unwrap().value.content_root;
+    store.lengths.lock().unwrap().remove(&root);
+    stat(&base, 3).unwrap();
+    // The grouped demand returns the healthy file without a second point read.
+    let demands = lengths.demands.lock().unwrap().clone();
+    assert_eq!(demands.len(), 1, "{demands:?}");
+    assert!(demands[0] > 1);
+
+    assert!(stat(&base, 4).is_err());
+    assert_eq!(lengths.demands.lock().unwrap().len(), 2);
+    stat(&base, 5).unwrap();
+    assert_eq!(lengths.demands.lock().unwrap().len(), 2);
+}
+
+/// The memo of inode values keeps a file's length apart from the cache.
+#[test]
+fn a_lookup_asks_no_length_that_the_inode_memo_still_knows() {
+    let (store, base, cache, lengths) = base();
+    let last = format!("f{:03}", FILES - 1);
+    let look_up = || {
+        VisitFacts::default()
+            .supply(&base, &[Need::Name(2, name(&last))], None)
+            .unwrap();
+    };
+    look_up();
+    assert_eq!(*lengths.demands.lock().unwrap(), vec![1]);
+    // Bodies of more than the allowance take the place of the length.
+    let reader = CanonicalClient::with_cache(Arc::new(store.clone()), None, cache.clone());
+    for body in 1..=3 {
+        let object =
+            layerfs_content::object::encode_bytes_object(&vec![body; 3 * 1024 * 1024]).unwrap();
+        let id = ObjectId::for_bytes(&object);
+        store.objects.lock().unwrap().insert(id, object);
+        reader.read_canonical(id).unwrap();
+    }
+    let resident = base.with_client(Arc::new(CanonicalClient::resident(cache.clone())));
+    assert!(resident.stat(2 + FILES).is_err());
+    look_up();
+    assert_eq!(*lengths.demands.lock().unwrap(), vec![1]);
 }
 
 #[test]
@@ -536,22 +625,25 @@ fn sibling_group_budget_is_bounded_to_one_sixteenth_and_store_service_16mib_work
             work.charged_cache_bytes
         );
         // On a 4 MiB cache, 6,000 entries exceed the sibling-byte cap, so the
-        // oldest directory (d00) was evicted from sibling tracking and falls
-        // back to single-file reads, while the newest directory (d59) ramps.
+        // oldest directories (d00, d01) were evicted from sibling tracking and
+        // fall back to their inode numbers (#412), while the newest directory
+        // (d59) ramps. A remembered directory's batch ends with its last file;
+        // f98 of d00, the fourth file read, comes with the next seven numbers:
+        // f99, the directory d01 and its first five files.
         if allowance == 4 * 1024 * 1024 {
-            let d00_first = dir_serials[0] + 1;
+            let (d00, d01) = (dir_serials[0] + 1, dir_serials[1] + 1);
             let b0 = cache.diagnostics().unwrap().payload_batches;
-            for f in 0..3_u64 {
+            for serial in (d00 + 95..d00 + 100).chain(d01..d01 + 5) {
                 let mut buf = Vec::new();
-                view.plan_read(d00_first + f, 0, 4096)
+                view.plan_read(serial, 0, 4096)
                     .unwrap()
                     .emit(&mut buf)
                     .unwrap();
             }
             assert_eq!(
                 cache.diagnostics().unwrap().payload_batches - b0,
-                3,
-                "evicted oldest directory group must fall back to single-file reads"
+                4,
+                "evicted oldest directory groups must fall back to inode numbers"
             );
         }
         // Newest directory (d59) is retained at both 4 MiB and 16 MiB and ramps.
@@ -625,16 +717,22 @@ fn object_too_large_for_the_unreserved_cache_bypasses_retention() {
     );
 }
 
-#[test]
-fn probation_caps_speculative_payloads_to_one_quarter_and_promotes_on_second_hit() {
-    // Build a directory with 500 distinct 4 KiB files (~2 MiB total) and run
-    // against a 4 MiB cache (probation cap = 1 MiB, so ~240 4 KiB files fit in
-    // probation while >= 3 MiB stays protected for normal LRU entries).
+/// A directory of `total_files` distinct files of 4 KiB, a cache of
+/// `allowance` bytes over it, and the files' content roots.
+fn small_files(
+    total_files: u64,
+    allowance: usize,
+) -> (
+    Store,
+    Arc<CanonicalCache>,
+    Arc<CanonicalClient>,
+    BaseView,
+    Vec<ObjectId>,
+) {
     let store = Store::default();
     let scope = scope_for_seed([41; 32]);
     let dir_meta = metadata(&store, InodeKind::Directory);
     let file_meta = metadata(&store, InodeKind::RegularFile);
-    let total_files = 500_u64;
     let mut inodes = vec![
         InodeUpdate {
             serial: 1,
@@ -703,7 +801,6 @@ fn probation_caps_speculative_payloads_to_one_quarter_and_promotes_on_second_hit
     .unwrap()
     .root;
 
-    let allowance = 4 * 1024 * 1024;
     let cache = Arc::new(CanonicalCache::new(allowance));
     let client = Arc::new(CanonicalClient::with_cache(
         Arc::new(store.clone()),
@@ -711,34 +808,56 @@ fn probation_caps_speculative_payloads_to_one_quarter_and_promotes_on_second_hit
         cache.clone(),
     ));
     let view = BaseView::open(client.clone(), fs_root, scope).unwrap();
-    // Seed ~2.5 MiB of normal-segment objects (well below 3/4 = 3 MiB) so
-    // probation hitting its 1/4 = 1 MiB ceiling must evict ONLY probation
-    // entries and preserve normal objects (metadata_redemands == 0).
-    let mut protected_ids = vec![];
-    for i in 0..100_u32 {
-        let mut blob = vec![0x5a_u8; 20 * 1024];
-        blob[..4].copy_from_slice(&i.to_le_bytes());
-        let id = file(&store, &blob);
-        protected_ids.push(id);
-        let _ = client.read_canonical(id).unwrap();
-    }
+    (store, cache, client, view, file_roots)
+}
 
-    // List all 500 files into dir 2's sibling group.
+/// Lists the first 500 files into the directory's sibling group.
+fn list_small_files(view: &BaseView) {
     for start in [0, 129, 258, 387] {
         let mut facts = VisitFacts::default();
         facts
-            .supply(&view, &[Need::Name(2, name(&format!("p{start:04}")))], None)
+            .supply(view, &[Need::Name(2, name(&format!("p{start:04}")))], None)
             .unwrap();
     }
+}
 
-    let read_file = |n: u64| {
-        let mut buf = Vec::new();
-        view.plan_read(3 + n, 0, 8192)
-            .unwrap()
-            .emit(&mut buf)
-            .unwrap();
-        assert_eq!(buf.len(), 4096);
-    };
+fn read_small_file(view: &BaseView, n: u64) {
+    let mut buf = Vec::new();
+    view.plan_read(3 + n, 0, 8192)
+        .unwrap()
+        .emit(&mut buf)
+        .unwrap();
+    assert_eq!(buf.len(), 4096);
+}
+
+/// Reads `count` files of 20 KiB, which stay as normal-segment objects.
+fn seed_protected(store: &Store, client: &CanonicalClient, count: u32) -> Vec<ObjectId> {
+    (0..count)
+        .map(|i| {
+            let mut blob = vec![0x5a_u8; 20 * 1024];
+            blob[..4].copy_from_slice(&i.to_le_bytes());
+            let id = file(store, &blob);
+            let _ = client.read_canonical(id).unwrap();
+            id
+        })
+        .collect()
+}
+
+#[test]
+fn probation_caps_speculative_payloads_to_one_quarter_and_promotes_on_second_hit() {
+    // A directory with 500 distinct 4 KiB files (~2 MiB total) against a
+    // 4 MiB cache (probation limit = 1 MiB, so ~240 4 KiB files stay in
+    // probation once the cache is full, while >= 3 MiB stays protected for
+    // normal LRU entries).
+    let allowance = 4 * 1024 * 1024;
+    let (store, cache, client, view, file_roots) = small_files(500, allowance);
+    // Seed ~2.8 MiB of normal-segment objects (below 3/4 = 3 MiB, and enough
+    // to fill the cache with the walk below) so probation at its 1/4 = 1 MiB
+    // limit must evict ONLY probation entries and preserve normal objects
+    // (metadata_redemands == 0).
+    let protected_ids = seed_protected(&store, &client, 135);
+    list_small_files(&view);
+    let read_file = |n: u64| read_small_file(&view, n);
 
     // Read p0000 -> p0001 (triggers 8-file probation batch: p0001..=p0008).
     read_file(0);
@@ -793,6 +912,11 @@ fn probation_caps_speculative_payloads_to_one_quarter_and_promotes_on_second_hit
 
     read_file(450);
     read_file(451); // Leave the new eight-file batch's siblings unread.
+    let batches = cache.diagnostics().unwrap().payload_batches;
+    let first = client.read_canonical_shared(file_roots[452]).unwrap();
+    let second = client.read_canonical_shared(file_roots[452]).unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(cache.diagnostics().unwrap().payload_batches, batches);
     let before_pressure = cache.diagnostics().unwrap().speculative_unused_evictions;
     let object =
         layerfs_content::object::encode_bytes_object(&vec![0; allowance - 100 * 1024]).unwrap();
@@ -802,4 +926,579 @@ fn probation_caps_speculative_payloads_to_one_quarter_and_promotes_on_second_hit
     let after_pressure = cache.diagnostics().unwrap();
     assert!(after_pressure.charged_cache_bytes <= allowance);
     assert!(after_pressure.speculative_unused_evictions > before_pressure);
+}
+
+/// #412: with nothing else in the cache, the files a walk prefetched all stay,
+/// also those past probation's quarter, so a second walk asks for none.
+#[test]
+fn small_files_use_the_free_room_of_the_cache() {
+    let allowance = 4 * 1024 * 1024;
+    let (_store, cache, _client, view, _) = small_files(500, allowance);
+    list_small_files(&view);
+    (0..500).for_each(|n| read_small_file(&view, n));
+    let first = cache.diagnostics().unwrap();
+    // More than twice what a quarter holds, in what was free.
+    assert!(first.charged_cache_bytes > 2 * 1024 * 1024, "{first:?}");
+    assert!(first.charged_cache_bytes <= allowance);
+    assert_eq!(
+        (first.evictions, first.speculative_unused_evictions),
+        (0, 0)
+    );
+    (0..500).for_each(|n| read_small_file(&view, n));
+    let second = cache.diagnostics().unwrap();
+    assert_eq!(second.payload_batches, first.payload_batches);
+    assert_eq!(second.cache_misses, first.cache_misses);
+}
+
+/// #412: what small files hold past their quarter is the first to go when
+/// anything else needs the room; nothing used gives way to it.
+#[test]
+fn small_files_past_their_quarter_leave_first() {
+    let allowance = 4 * 1024 * 1024;
+    let (store, cache, client, view, file_roots) = small_files(500, allowance);
+    list_small_files(&view);
+    (0..500).for_each(|n| read_small_file(&view, n));
+    let walked = cache.diagnostics().unwrap();
+    assert_eq!(walked.evictions, 0);
+    // ~2.8 MiB of other objects: less than the three quarters that are theirs.
+    let others = seed_protected(&store, &client, 135);
+    let full = cache.diagnostics().unwrap();
+    assert!(full.charged_cache_bytes <= allowance);
+    assert!(full.evictions > 0, "{full:?}");
+    let resident = CanonicalClient::resident(cache.clone());
+    let kept = |ids: &[ObjectId]| {
+        let there = ids
+            .iter()
+            .filter(|id| resident.read_canonical(**id).is_ok());
+        there.count()
+    };
+    // Every other object stayed, and so did the lengths the walk's lookups
+    // brought: only small files went.
+    assert_eq!(kept(&others), others.len());
+    assert_eq!(full.file_lengths, walked.file_lengths);
+    // More small files displace small files only, the oldest first.
+    (0..150).for_each(|n| read_small_file(&view, n));
+    assert_eq!(kept(&others), others.len());
+    assert!(cache.diagnostics().unwrap().charged_cache_bytes <= allowance);
+    assert_eq!(kept(&file_roots[..150]), 150);
+    let left = kept(&file_roots[1..]);
+    assert!((200..=260).contains(&left), "{left}");
+}
+
+/// #412: a batch passes over the files the cache still holds, and holds them:
+/// what it fetches pushes out others, not the ones the next reads come to. So a
+/// tree a little larger than the cache takes one demand for each batch of a
+/// pass, not a second for what the first one pushed out.
+#[test]
+fn a_batch_holds_the_files_it_passes_over() {
+    let allowance = 4 * 1024 * 1024;
+    let mut larger = 0;
+    for total in (800..=1000).step_by(20) {
+        let (_store, cache, _client, view, _) = small_files(total, allowance);
+        let names: Vec<Need> = (0..total)
+            .step_by(129)
+            .map(|first| Need::Name(2, name(&format!("p{first:04}"))))
+            .collect();
+        for need in names {
+            VisitFacts::default().supply(&view, &[need], None).unwrap();
+        }
+        let demands = || {
+            let before = cache.diagnostics().unwrap().payload_batches;
+            (0..total).for_each(|n| read_small_file(&view, n));
+            cache.diagnostics().unwrap().payload_batches - before
+        };
+        let first = demands();
+        for pass in 2..=4 {
+            let again = demands();
+            println!("{total} files, pass {pass}: {again} demands, the first pass {first}");
+            assert!(
+                again <= first,
+                "{total} files, pass {pass}: {again} > {first}"
+            );
+            larger += u64::from(again > 0);
+        }
+    }
+    // Some of these trees are larger than the cache.
+    assert!(larger > 6, "{larger}");
+}
+
+/// Builds a multi-leaf directory `flat` holding `total` regular files
+/// (`f00000.txt`..) and returns the Store, length counter, and root metadata.
+fn multi_leaf_flat(
+    total: u64,
+    allowance: usize,
+) -> (
+    Store,
+    Arc<Counting>,
+    Arc<CanonicalCache>,
+    BaseView,
+    layerfs_content::filesystem::FilesystemRootId,
+    layerfs_content::filesystem::InodeScope,
+) {
+    let store = Store::default();
+    let scope = scope_for_seed([53; 32]);
+    let dir_meta = metadata(&store, InodeKind::Directory);
+    let file_meta = metadata(&store, InodeKind::RegularFile);
+    let mut inodes = vec![
+        InodeUpdate {
+            serial: 1,
+            value: InodeValue {
+                kind: InodeKind::Directory,
+                content_root: ObjectId::for_bytes(b"flat-root"),
+                metadata_root: InodeMetadata::Root(dir_meta),
+                namespace_ref_count: 0,
+            },
+        },
+        InodeUpdate {
+            serial: 2,
+            value: InodeValue {
+                kind: InodeKind::Directory,
+                content_root: ObjectId::for_bytes(b"flat-dir"),
+                metadata_root: InodeMetadata::Root(dir_meta),
+                namespace_ref_count: 0,
+            },
+        },
+    ];
+    let mut changes = Vec::with_capacity(total as usize);
+    for n in 0..total {
+        let content = file(&store, format!("v{n}\n").as_bytes());
+        inodes.push(InodeUpdate {
+            serial: 3 + n,
+            value: InodeValue {
+                kind: InodeKind::RegularFile,
+                content_root: content,
+                metadata_root: InodeMetadata::Root(file_meta),
+                namespace_ref_count: 0,
+            },
+        });
+        changes.push((
+            name(&format!("flat-entry-name-padding-{n:05}.txt")),
+            Some(3 + n),
+        ));
+    }
+    let directories = vec![
+        DirectoryUpdate {
+            parent: 1,
+            changes: vec![(name("flat"), Some(2))],
+        },
+        DirectoryUpdate { parent: 2, changes },
+    ];
+    let new: Vec<u64> = (1..=2 + total).collect();
+    let mut sink = store.clone();
+    let mut objects = FilesystemObjects::new(&store, &mut sink);
+    let root = build_filesystem(
+        &mut objects,
+        &FilesystemInput {
+            base: None,
+            scope,
+            root_serial: 1,
+            directories: &directories,
+            inodes: &inodes,
+            new_inodes: &new,
+            resources: FilesystemResources::default(),
+        },
+        None,
+    )
+    .unwrap()
+    .root;
+    let lengths = Arc::new(Counting {
+        store: store.clone(),
+        demands: Mutex::new(Vec::new()),
+    });
+    let cache = Arc::new(CanonicalCache::new(allowance));
+    let client = Arc::new(CanonicalClient::with_cache(
+        Arc::new(store.clone()),
+        Some(lengths.clone()),
+        cache.clone(),
+    ));
+    let view = BaseView::open(client, root, scope).unwrap();
+    (store, lengths, cache, view, root, scope)
+}
+
+#[test]
+fn multi_leaf_directory_stat_and_random_lookups_do_not_bulk_prefetch() {
+    let total = 2_500_u64;
+    let (_store, lengths, cache, view, _, _) = multi_leaf_flat(total, 16 * 1024 * 1024);
+    let resident = view.with_client(Arc::new(CanonicalClient::resident(cache.clone())));
+
+    // Single stat("flat") reads only the root and flat's root page (no leaf/child scan).
+    VisitFacts::default()
+        .supply(&view, &[Need::Name(1, name("flat"))], None)
+        .unwrap();
+    assert!(
+        resident.list(2, None, 1, usize::MAX).is_err(),
+        "stat(flat) must not read any directory leaf of flat"
+    );
+    assert!(
+        resident.inode(200).is_err(),
+        "stat(flat) must not read child inode leaves of flat"
+    );
+    assert!(lengths.demands.lock().unwrap().is_empty());
+
+    // Single random lookup and forward random jumps stay at 129 lengths and do not bulk prefetch.
+    let mut cached_before = cache.diagnostics().unwrap().cached_objects;
+    for index in [10_u64, 900, 1_800] {
+        let file_name = format!("flat-entry-name-padding-{index:05}.txt");
+        VisitFacts::default()
+            .supply(&view, &[Need::Name(2, name(&file_name))], None)
+            .unwrap();
+        let cached_after = cache.diagnostics().unwrap().cached_objects;
+        assert!(
+            cached_after - cached_before <= 10,
+            "random lookup {index} must not bulk-prefetch leaves: +{} cached objects",
+            cached_after - cached_before
+        );
+        cached_before = cached_after;
+    }
+    assert_eq!(*lengths.demands.lock().unwrap(), vec![129, 129, 129]);
+}
+
+#[test]
+fn multi_leaf_sequential_stat_and_list_batch_leaves_within_cache_budget() {
+    let allowance = 16 * 1024 * 1024;
+    let total = 2_500_u64;
+    let (store, lengths, cache, view, root, scope) = multi_leaf_flat(total, allowance);
+
+    // 1. Sequential stat of all 2,500 files batches directory leaves, inode leaves, and lengths.
+    let batches_before = store.batches.load(Ordering::Relaxed);
+    for index in 0..total {
+        let file_name = format!("flat-entry-name-padding-{index:05}.txt");
+        let mut facts = VisitFacts::default();
+        facts
+            .supply(&view, &[Need::Name(2, name(&file_name))], None)
+            .unwrap();
+        let expected_len = format!("v{index}\n").len() as u64;
+        assert_eq!(view.stat(3 + index).unwrap().logical_len, expected_len);
+    }
+    let object_batches = store.batches.load(Ordering::Relaxed) - batches_before;
+    let length_demands = lengths.demands.lock().unwrap().clone();
+    assert!(
+        object_batches <= 18,
+        "sequential stat over 2,500 files (~30 dir + ~50 inode leaves) must batch leaves: {object_batches} batches"
+    );
+    assert_eq!(
+        length_demands,
+        vec![129, 516, 1032, (total - 129 - 516 - 1032) as usize],
+        "confirmed sequential multi-leaf scan ramps 129 -> 516 -> 1032"
+    );
+    assert!(cache.diagnostics().unwrap().charged_cache_bytes <= allowance);
+
+    // 2. Fresh cache: sequential list_after_bytes keeps first page minimal and batches continuations.
+    let cache2 = Arc::new(CanonicalCache::new(allowance));
+    let client2 = Arc::new(CanonicalClient::with_cache(
+        Arc::new(store.clone()),
+        Some(Arc::new(store.clone())),
+        cache2.clone(),
+    ));
+    let view2 = BaseView::open(client2, root, scope).unwrap();
+    let b0 = store.batches.load(Ordering::Relaxed);
+    let first = view2.list_after_bytes(2, None, 50, 64 * 1024).unwrap();
+    let first_batches = store.batches.load(Ordering::Relaxed) - b0;
+    assert_eq!(first.entries.len(), 50);
+    assert!(
+        cache2.diagnostics().unwrap().cached_objects <= 8,
+        "first page (after=None) must not bulk-prefetch directory leaves"
+    );
+    let mut after = first.continuation.map(|n| n.as_bytes().to_vec());
+    let mut listed = first.entries.len();
+    while let Some(cursor) = after {
+        let page = view2
+            .list_after_bytes(2, Some(&cursor), 200, 128 * 1024)
+            .unwrap();
+        listed += page.entries.len();
+        after = page.continuation.map(|n| n.as_bytes().to_vec());
+    }
+    let total_list_batches = store.batches.load(Ordering::Relaxed) - b0;
+    assert_eq!(listed, total as usize);
+    assert!(
+        total_list_batches - first_batches <= 2,
+        "continuation pages must batch remaining ~30 directory leaves in <=2 demands: total={total_list_batches}, first={first_batches}"
+    );
+    assert!(cache2.diagnostics().unwrap().charged_cache_bytes <= allowance);
+}
+
+#[test]
+fn sibling_gap_check_completes_without_reentrant_cache_lock() {
+    let allowance = 16 * 1024 * 1024;
+    let total = 3_000_u64;
+    let (store, _lengths, _cache, _view, root, scope) = multi_leaf_flat(total, allowance);
+    for start in [53_u64, 54, 55, 56, 120] {
+        for gap in [300_u64, 1_000] {
+            let jump = start + gap;
+            let cache = Arc::new(CanonicalCache::new(allowance));
+            let lengths = Arc::new(Counting {
+                store: store.clone(),
+                demands: Mutex::new(Vec::new()),
+            });
+            let client = Arc::new(CanonicalClient::with_cache(
+                Arc::new(store.clone()),
+                Some(lengths),
+                cache,
+            ));
+            let view = BaseView::open(client, root, scope).unwrap();
+            let first = format!("flat-entry-name-padding-{start:05}.txt");
+            let second = format!("flat-entry-name-padding-{jump:05}.txt");
+            VisitFacts::default()
+                .supply(&view, &[Need::Name(2, name(&first))], None)
+                .unwrap();
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let worker = std::thread::spawn(move || {
+                let outcome = VisitFacts::default()
+                    .supply(&view, &[Need::Name(2, name(&second))], None)
+                    .map_err(|e| format!("{e:?}"));
+                let _ = tx.send(outcome);
+            });
+            let outcome = rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("CheckAfter must not deadlock on uncached next leaf");
+            worker.join().unwrap();
+            outcome.unwrap();
+        }
+    }
+}
+
+#[test]
+fn short_list_after_bytes_avoids_multi_leaf_amplification() {
+    let allowance = 16 * 1024 * 1024;
+    let (store, _lengths, _cache, _view, root, scope) = multi_leaf_flat(4_000, allowance);
+    let cases: [(&str, Option<&[u8]>, usize, usize); 5] = [
+        ("after=None max_entries=1", None, 1, 65_536),
+        ("after=Some(empty) max_entries=1", Some(b""), 1, 65_536),
+        (
+            "after=Some(key) max_entries=1",
+            Some(b"flat-entry-name-padding-01000.txt"),
+            1,
+            65_536,
+        ),
+        (
+            "after=Some(non-utf8) max_entries=1",
+            Some(b"flat-entry-name-padding-01000.txt\xfe\x80"),
+            1,
+            65_536,
+        ),
+        (
+            "after=Some(key) tiny_bytes=512",
+            Some(b"flat-entry-name-padding-01000.txt"),
+            64,
+            512,
+        ),
+    ];
+    for (label, after, max_entries, max_bytes) in cases {
+        let cache = Arc::new(CanonicalCache::new(allowance));
+        let client = Arc::new(CanonicalClient::with_cache(
+            Arc::new(store.clone()),
+            Some(Arc::new(store.clone())),
+            cache.clone(),
+        ));
+        let view = BaseView::open(client, root, scope).unwrap();
+        let page = view
+            .list_after_bytes(2, after, max_entries, max_bytes)
+            .expect(label);
+        assert!(!page.entries.is_empty(), "{label}: returns entries");
+        let misses = cache.diagnostics().unwrap().decoded.misses;
+        assert!(
+            misses <= 8,
+            "{label}: short read loaded {misses} decoded pages"
+        );
+        let resident = view.with_client(Arc::new(CanonicalClient::resident(cache)));
+        let rpage = resident
+            .list_after_bytes(2, after, max_entries, max_bytes)
+            .expect("resident short read");
+        assert_eq!(rpage, page, "{label}: resident matches");
+    }
+}
+
+#[test]
+fn list_after_bytes_isolates_speculative_leaf_fault_and_preserves_port_custody() {
+    use layerfs_content::ContentResult;
+    use layerfs_vfs::SiblingReads;
+
+    let allowance = 16 * 1024 * 1024;
+    let (store, _lengths, _cache, _view, root, scope) = multi_leaf_flat(4_000, allowance);
+    let cursor = b"flat-entry-name-padding-00500.txt";
+
+    // Discover the exact objects plain list needs for 10 entries after cursor.
+    struct BatchOnly {
+        inner: Store,
+        seen: Mutex<Vec<ObjectId>>,
+        allowed: Mutex<Option<Vec<ObjectId>>>,
+    }
+    impl AuthenticatedObjects for BatchOnly {
+        fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+            self.seen.lock().unwrap().extend_from_slice(ids);
+            if let Some(allowed) = &*self.allowed.lock().unwrap() {
+                if ids.iter().any(|id| !allowed.contains(id)) {
+                    return Err(ContentError::MissingObject);
+                }
+            }
+            self.inner.read_canonical_batch(ids)
+        }
+    }
+
+    let probe = Arc::new(BatchOnly {
+        inner: store.clone(),
+        seen: Mutex::new(Vec::new()),
+        allowed: Mutex::new(None),
+    });
+    let view0 = BaseView::open(
+        Arc::new(CanonicalClient::with_cache(
+            probe.clone(),
+            Some(Arc::new(store.clone())),
+            Arc::new(CanonicalCache::new(allowance)),
+        )),
+        root,
+        scope,
+    )
+    .unwrap();
+    probe.seen.lock().unwrap().clear();
+    let expected = view0
+        .list(
+            2,
+            Some(&name("flat-entry-name-padding-00500.txt")),
+            10,
+            65_536,
+        )
+        .unwrap();
+    let needed = probe.seen.lock().unwrap().clone();
+
+    // 1. All-or-nothing provider without per-object support sends zero extra ids.
+    let restricted = Arc::new(BatchOnly {
+        inner: store.clone(),
+        seen: Mutex::new(Vec::new()),
+        allowed: Mutex::new(None),
+    });
+    let view_batch = BaseView::open(
+        Arc::new(CanonicalClient::with_cache(
+            restricted.clone(),
+            Some(Arc::new(store.clone())),
+            Arc::new(CanonicalCache::new(allowance)),
+        )),
+        root,
+        scope,
+    )
+    .unwrap();
+    *restricted.allowed.lock().unwrap() = Some(needed.clone());
+    restricted.seen.lock().unwrap().clear();
+    let page = view_batch
+        .list_after_bytes(2, Some(cursor), 10, 65_536)
+        .expect("all-or-nothing provider must not fail on unread sibling leaves");
+    assert_eq!(page.entries, expected.entries);
+    assert!(
+        restricted
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|id| needed.contains(id)),
+        "all-or-nothing provider must not request non-needed leaves"
+    );
+
+    // 2. SiblingReads provider (same custody semantics as StorePorts):
+    //    speculative tail failure stays per-object and never latches failure,
+    //    while demanded-leaf failure fails and latches.
+    struct LatchedPort {
+        inner: Store,
+        allowed: Mutex<Option<Vec<ObjectId>>>,
+        latched: Mutex<Option<ContentError>>,
+        sibling_calls: Mutex<Vec<usize>>,
+    }
+    impl AuthenticatedObjects for LatchedPort {
+        fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+            if let Some(err) = self.latched.lock().unwrap().as_ref() {
+                return Err(err.clone());
+            }
+            if let Some(allowed) = &*self.allowed.lock().unwrap() {
+                if ids.iter().any(|id| !allowed.contains(id)) {
+                    *self.latched.lock().unwrap() = Some(ContentError::MissingObject);
+                    return Err(ContentError::MissingObject);
+                }
+            }
+            self.inner.read_canonical_batch(ids)
+        }
+    }
+    impl SiblingReads for LatchedPort {
+        fn read_siblings(&self, ids: &[ObjectId]) -> ContentResult<Vec<ContentResult<Vec<u8>>>> {
+            if let Some(err) = self.latched.lock().unwrap().as_ref() {
+                return Err(err.clone());
+            }
+            self.sibling_calls.lock().unwrap().push(ids.len());
+            let allowed = self.allowed.lock().unwrap().clone();
+            let results: Vec<ContentResult<Vec<u8>>> = ids
+                .iter()
+                .map(|id| {
+                    if let Some(ref allow) = allowed {
+                        if !allow.contains(id) {
+                            return Err(ContentError::MissingObject);
+                        }
+                    }
+                    self.inner.read_canonical(*id)
+                })
+                .collect();
+            if let Some(Err(cause)) = results.first() {
+                *self.latched.lock().unwrap() = Some(cause.clone());
+                return Err(cause.clone());
+            }
+            Ok(results)
+        }
+    }
+
+    let port = Arc::new(LatchedPort {
+        inner: store.clone(),
+        allowed: Mutex::new(None),
+        latched: Mutex::new(None),
+        sibling_calls: Mutex::new(Vec::new()),
+    });
+    let cache = Arc::new(CanonicalCache::new(allowance));
+    let client = Arc::new(
+        CanonicalClient::with_cache(port.clone(), Some(Arc::new(store.clone())), cache)
+            .with_sibling_reads(port.clone()),
+    );
+    let view_port = BaseView::open(client, root, scope).unwrap();
+    *port.allowed.lock().unwrap() = Some(needed.clone());
+    let page = view_port
+        .list_after_bytes(2, Some(cursor), 10, 65_536)
+        .expect("missing speculative leaves must not fail readable page");
+    assert_eq!(page.entries, expected.entries);
+    assert!(
+        port.latched.lock().unwrap().is_none(),
+        "speculative tail failure must never latch operation failure"
+    );
+    assert!(
+        port.sibling_calls.lock().unwrap().iter().any(|&n| n > 1),
+        "per-object SiblingReads port batches speculative leaves in one call"
+    );
+    // Subsequent read on the same port still succeeds.
+    let again = view_port
+        .list_after_bytes(2, Some(cursor), 10, 65_536)
+        .expect("subsequent read after isolated speculative failure succeeds");
+    assert_eq!(again.entries, expected.entries);
+
+    // Demanded leaf missing fails and latches operation failure.
+    let port_fail = Arc::new(LatchedPort {
+        inner: store.clone(),
+        allowed: Mutex::new(None),
+        latched: Mutex::new(None),
+        sibling_calls: Mutex::new(Vec::new()),
+    });
+    let client_fail = Arc::new(
+        CanonicalClient::with_cache(
+            port_fail.clone(),
+            Some(Arc::new(store)),
+            Arc::new(CanonicalCache::new(allowance)),
+        )
+        .with_sibling_reads(port_fail.clone()),
+    );
+    let view_fail = BaseView::open(client_fail, root, scope).unwrap();
+    // Allow root and branch pages, disallow the leaf itself.
+    let leaf_removed: Vec<ObjectId> = needed[..needed.len() - 1].to_vec();
+    *port_fail.allowed.lock().unwrap() = Some(leaf_removed);
+    let err = view_fail.list_after_bytes(2, Some(cursor), 10, 65_536);
+    assert!(matches!(err, Err(ContentError::MissingObject)));
+    assert!(
+        matches!(
+            *port_fail.latched.lock().unwrap(),
+            Some(ContentError::MissingObject)
+        ),
+        "demanded leaf failure must latch on port"
+    );
 }

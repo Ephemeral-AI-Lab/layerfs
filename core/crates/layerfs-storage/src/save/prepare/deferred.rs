@@ -2,13 +2,13 @@
 //!
 //! The similarity ring proposes, as the base of a whole-file object, the last
 //! similar object this Save stored FULL; that one is often still pending. A
-//! base is used only once its first-wins representation is acknowledged, so
-//! the object used to wait for a publication of its own: one per similar
-//! file. When a trial against the base's kept bytes shows the PREFIX wins, the
-//! object is held here instead, and selected after the wave's own publication
-//! has published every held object's base. Admission drains this cohort before
-//! placing a dependent or using a held object as a declared predecessor.
-//! Same-Save reads and exact reuse see held objects here.
+//! base is used only once a publication carries it, so the object used to
+//! wait for a publication of its own: one per similar file. When a trial
+//! against the base's kept bytes shows the PREFIX wins, the object is held here
+//! instead, and selected after the wave's own publication carried every held
+//! object's base. Admission drains this cohort before placing a dependent or
+//! using a held object as a declared predecessor. Same-Save reads and exact
+//! reuse see held objects here.
 use crate::policy::SAVE_DEFERRED_BYTES;
 use layerfs_content::{FinalizedObject, ObjectId};
 
@@ -29,8 +29,8 @@ impl Deferred {
         self.held.is_empty()
     }
 
-    /// Holds `object` until `base` is published; false when the bound has no
-    /// room, and the caller publishes the base first, as before.
+    /// Holds `object` until a publication carried `base`; false when the bound
+    /// has no room, and the caller sends the base first, as before.
     pub(crate) fn hold(&mut self, object: &FinalizedObject, base: ObjectId) -> bool {
         let charge = object.canonical_len() + ENTRY_CHARGE;
         if self.charged + charge > SAVE_DEFERRED_BYTES {

@@ -1,10 +1,15 @@
 //! Per-generation payload layers and the shrink staircase of one inode.
 use crate::{
-    db::unsigned, sql, InodeKind, Overlay, OverlayError, OverlayResult, StatementKind, CELL_BYTES,
-    RUN_BYTES,
+    db::unsigned,
+    namespace::recent::LocalRow,
+    payload::cells::runs::Shape,
+    reclaim::{CELLS, PAGE},
+    sql, InodeKind, Overlay, OverlayError, OverlayResult, StatementKind, CELL_BYTES, RUN_BYTES,
 };
 
 const CELL: u64 = CELL_BYTES as u64;
+// `sql::ROWS_ABOVE` reads one row more than a page of cells.
+const _: () = assert!(CELLS == 14);
 
 /// One live inode row as a payload layer: its EOF, its fall-through cutoff to
 /// the lower view, and the live prefix of its shrink staircase.
@@ -24,17 +29,41 @@ pub(crate) struct Layer {
     /// wrote it. Negative for a row the running job inserts.
     pub sequence: i64,
 }
+impl Layer {
+    /// The layer a local row describes.
+    fn of(row: LocalRow) -> Self {
+        Self {
+            gen: row.gen,
+            nlink: row.inode.nlink,
+            kind: row.inode.kind,
+            size: row.inode.size,
+            cutoff: row.inode.inherited_cutoff,
+            epoch: row.epoch,
+            height: row.height,
+            referenced: row.referenced,
+            sequence: row.sequence,
+        }
+    }
+}
 impl Overlay {
-    /// Rows of one inode, newest first, within `(installed, top]`.
+    /// Rows of one inode, newest first, within `(installed, top]`. While no
+    /// capture is open that is one generation, and its row is mostly the one
+    /// the file's last request left among the kept ones.
     pub(crate) fn layers(
         &self,
         serial: i64,
         top: i64,
         installed: i64,
     ) -> OverlayResult<Vec<Layer>> {
-        if !self.overlay_write_seen() {
+        if !self.touched.borrow().inode(serial) {
             self.available()?;
             return Ok(Vec::new());
+        }
+        if top == installed + 1 {
+            if let Some(row) = self.held_row(serial, (top, installed)) {
+                self.available()?;
+                return Ok(row.map(Layer::of).into_iter().collect());
+            }
         }
         self.query(
             StatementKind::Inode,
@@ -61,7 +90,7 @@ impl Overlay {
             },
         )
     }
-    fn step(&self, serial: i64, gen: i64, depth: i64) -> OverlayResult<(i64, i64)> {
+    pub(crate) fn step(&self, serial: i64, gen: i64, depth: i64) -> OverlayResult<(i64, i64)> {
         self.query(
             StatementKind::Payload,
             sql::STEP_GET,
@@ -99,6 +128,30 @@ impl Overlay {
         }
         Ok(stamp < newest)
     }
+    /// The rows of one window and whether each is live. A layer with one step,
+    /// which is what cutting a file to nothing leaves, is asked for it once.
+    pub(crate) fn live_rows(
+        &self,
+        serial: i64,
+        layer: &Layer,
+        rows: Vec<Shape>,
+    ) -> OverlayResult<Vec<(Shape, bool)>> {
+        let mut only = None;
+        rows.into_iter()
+            .map(|row| {
+                let hidden = if row.epoch == layer.epoch || layer.height != 1 {
+                    self.stale(serial, layer, row.offset, row.epoch)?
+                } else {
+                    let (boundary, epoch) = match only {
+                        Some(step) => step,
+                        None => *only.insert(self.step(serial, layer.gen, 1)?),
+                    };
+                    boundary <= row.offset && row.epoch < epoch
+                };
+                Ok((row, !hidden))
+            })
+            .collect()
+    }
     pub(crate) fn store(
         &self,
         serial: i64,
@@ -128,19 +181,77 @@ impl Overlay {
         }
         Ok(())
     }
+    /// Deletes the rows of one layer at or above `boundary` if one page
+    /// holds them all. False when there are more, and then none is deleted.
+    fn drop_above(&self, serial: i64, layer: &Layer, boundary: i64) -> OverlayResult<bool> {
+        let above: [&dyn rusqlite::ToSql; 3] = [&serial, &layer.gen, &boundary];
+        let kind = StatementKind::Payload;
+        // The most cells there can be: a layer no shrink left a row behind in
+        // holds none past its length. One page of them needs no look.
+        let most = match layer.height {
+            0 => layer
+                .size
+                .div_ceil(CELL)
+                .saturating_sub(boundary as u64 / CELL),
+            _ => u64::MAX,
+        };
+        if most > CELLS as u64 {
+            let rows = self.query(kind, sql::ROWS_ABOVE, &above, 32, |row| unsigned(row, 0))?;
+            if PAGE.fit(rows.iter().copied()).0 < rows.len() {
+                return Ok(false);
+            }
+            if rows.is_empty() {
+                return Ok(true);
+            }
+        }
+        if most != 0 {
+            self.execute(kind, sql::ROWS_ABOVE_DROP, &above, 32)?;
+        }
+        Ok(true)
+    }
+    /// Cuts a layer whose rows are one page of cells at most to nothing. The
+    /// row of its first cell stays, as one zero byte past the end: what is
+    /// written next replaces it in place, and neither index of the rows
+    /// changes for a file that is emptied and written again.
+    fn empty(&self, serial: i64, layer: &Layer) -> OverlayResult<()> {
+        self.drop_above(serial, layer, CELL as i64)?;
+        self.execute(
+            StatementKind::Payload,
+            sql::CELL_EMPTY,
+            &[&serial, &layer.gen],
+            24,
+        )?;
+        Ok(())
+    }
     /// Shrinks one layer to `to` inside the caller's transaction: the row
-    /// that holds the boundary loses its bytes at or above `to`, later rows
-    /// become stale through one new staircase step, and the lower view is
-    /// cut off. Work is one row of at most `RUN_BYTES`, one step row and a
-    /// binary search; no discarded row is visited. A row is afterwards wholly
-    /// below the boundary or wholly stale.
+    /// that holds the boundary loses its bytes at or above `to`, and the
+    /// lower view is cut off. Later rows that one page holds are deleted here,
+    /// and nothing is left to clean. More of them, or a layer with pieces,
+    /// become stale through one new staircase step and are queued. Work is one
+    /// row of at most `RUN_BYTES`, one page or one step row, and a binary
+    /// search; it does not grow with what is discarded. A row is afterwards
+    /// wholly below the boundary, wholly stale or gone; only a small file cut
+    /// to nothing keeps one (`empty`).
     pub(crate) fn shrink(&self, serial: i64, layer: &mut Layer, to: u64) -> OverlayResult<()> {
+        // The running job inserts the layer's inode row: it holds no row yet.
+        let bare = layer.sequence < 0;
+        let small =
+            layer.height == 0 && !layer.referenced && layer.size <= (CELLS * CELL_BYTES) as u64;
+        if bare || (to == 0 && small) {
+            if !bare {
+                self.empty(serial, layer)?;
+            }
+            layer.cutoff = layer.cutoff.min(to);
+            // Epoch zero says that a layer never lost a byte.
+            layer.epoch = layer.epoch.max(1);
+            return Ok(());
+        }
         let inside = to % CELL;
         // No row crosses a slot boundary: nothing straddles one.
         if to % RUN_BYTES as u64 != 0 {
             let cell = (to - inside) as i64;
             let found = self
-                .covering(serial, layer.gen, cell)?
+                .covering(serial, layer.gen, cell, 0)?
                 .filter(|(shape, _)| inside != 0 || shape.offset < cell);
             if let Some((shape, stored)) = found {
                 let stale = self.stale(serial, layer, shape.offset, shape.epoch)?;
@@ -189,6 +300,26 @@ impl Overlay {
                 low = middle + 1;
             }
         }
+        layer.cutoff = layer.cutoff.min(to);
+        let dominated = layer.height + 1 - first;
+        if !layer.referenced
+            && dominated <= PAGE.rows as i64
+            && self.drop_above(serial, layer, boundary)?
+        {
+            // No row is left for this shrink or a dominated step to hide.
+            if dominated != 0 {
+                self.execute(
+                    StatementKind::Payload,
+                    sql::STEPS_DROP,
+                    &[&serial, &layer.gen, &(first - 1), &layer.height],
+                    32,
+                )?;
+            }
+            layer.height = first - 1;
+            // Epoch zero says that a layer never lost a byte.
+            layer.epoch = layer.epoch.max(1);
+            return Ok(());
+        }
         layer.epoch = layer
             .epoch
             .checked_add(1)
@@ -200,9 +331,9 @@ impl Overlay {
             &[&serial, &layer.gen, &first, &boundary, &layer.epoch],
             48,
         )?;
-        layer.cutoff = layer.cutoff.min(to);
         let cleaned = (layer.gen, layer.referenced);
-        self.schedule_shrink(serial, cleaned, boundary, layer.height)?;
+        let steps = (dominated > 1).then_some(layer.height);
+        self.schedule_shrink(serial, cleaned, boundary, steps)?;
         Ok(())
     }
 }

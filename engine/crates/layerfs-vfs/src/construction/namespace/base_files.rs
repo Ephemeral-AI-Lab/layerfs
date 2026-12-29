@@ -8,7 +8,7 @@ use layerfs_content::{
     object::inode_leaf::{InodeKind as CanonicalKind, InodeValue},
     ContentError, ContentResult,
 };
-use layerfs_overlay::{IndexedOperationRecordScope, Inode, InodeKind, OverlayError};
+use layerfs_overlay::{IndexedOperationRecordScope, Inode, InodeKind, OverlayError, RECORD_ROWS};
 
 /// What one page's live base regular files need. `kept` are the serials
 /// whose bytes the capture left as the base holds them, sorted: their base
@@ -27,7 +27,8 @@ impl Window {
 
 /// Decides and reads one page's base files. `bases` pairs each demanded
 /// serial with its base record, in serial order. A file is kept only when
-/// the overlay shows its every byte inherited (`kept::inherited`) and its
+/// the overlay shows its every byte inherited (asked for the files of
+/// `RECORD_ROWS` page rows at a time, or else by `kept::inherited`) and its
 /// size is the base file's length: remembered for that immutable root, or
 /// else asked of the provider with the files to open, in one demand.
 /// The files to open are then fetched ahead in bounded batches.
@@ -38,8 +39,13 @@ pub(crate) fn window<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Si
 ) -> ContentResult<Window> {
     let (provider, shared, facts) = (builder.provider, builder.shared, builder.facts);
     let mut candidates = Vec::new();
+    // Where the candidates of each `RECORD_ROWS` page rows end.
+    let mut ends = Vec::new();
     let mut demanded = bases.iter().peekable();
-    for inode in rows {
+    for (at, inode) in rows.iter().enumerate() {
+        if at % RECORD_ROWS == 0 && ends.last() != Some(&candidates.len()) {
+            ends.push(candidates.len());
+        }
         let Some((_, record)) = demanded.next_if(|(serial, _)| *serial == inode.serial) else {
             continue;
         };
@@ -63,15 +69,36 @@ pub(crate) fn window<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Si
     {
         return Err(shared.borrow_mut().original(OverlayError::Stale.into()));
     }
+    let mut written = Vec::with_capacity(candidates.len());
+    ends.push(candidates.len());
+    for group in ends.windows(2).map(|ends| &candidates[ends[0]..ends[1]]) {
+        let serials: Vec<u64> = group.iter().map(|(serial, _, _)| *serial).collect();
+        shared.borrow().ready()?;
+        let answer = provider
+            .captured_written_files(facts.reader, &serials)
+            .map_err(|original| shared.borrow_mut().original(original))?
+            .map_or_else(
+                || vec![None; serials.len()],
+                |answer| answer.into_iter().map(Some).collect(),
+            );
+        if answer.len() != serials.len() {
+            return Err(ContentError::InvalidRecord("captured written files"));
+        }
+        written.extend(answer);
+    }
     let client = builder.base.client();
     let mut kept = Vec::new();
     let mut unknown = Vec::new();
     let mut open = Vec::new();
-    for (serial, size, root) in candidates {
+    for ((serial, size, root), written) in candidates.into_iter().zip(written) {
         shared.borrow().ready()?;
-        // A failed question is that file's own failure, kept as its custody
-        // as a failed preparation of the file keeps it.
-        let inherited = match kept::inherited(provider, facts.reader, serial, size) {
+        // A failed question for one file is that file's own failure, kept as its
+        // custody as a failed preparation of the file keeps it.
+        let answer = match written {
+            Some(written) => Ok(!written),
+            None => kept::inherited(provider, facts.reader, serial, size),
+        };
+        let inherited = match answer {
             Ok(inherited) => inherited,
             Err(original) => {
                 let scope = IndexedOperationRecordScope {

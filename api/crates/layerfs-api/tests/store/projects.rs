@@ -62,6 +62,7 @@ fn add(
         branch: BranchId::from_authority([seed + 1; 16]),
         branch_name: HistoryName::new("main").unwrap(),
         scope_seed: [seed + 2; 32],
+        commands: layerfs_project::CommandUser::default(),
         deadline: Instant::now() + Duration::from_secs(20),
     };
     Timing::disabled("store.add_project", |timer| {

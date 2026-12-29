@@ -2,14 +2,44 @@
 
 > **Status:** Current general guide.
 
-This guide installs LayerFS 2.0 from source on macOS, Linux or Windows (inside WSL2).
-It is written for people and for coding agents: follow the steps in order, run each
-command as shown, and stop at the first refusal.
+Install the latest release or [build from source](#1-prerequisites) on macOS,
+Linux or Windows inside WSL2.
 
-LayerFS 2.0 is out as
-[`v2.0.0`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0),
-source only: no prebuilt 2.0 `layerfs` command is published yet, so every install
-builds it.
+## Install a release
+
+Run this in a terminal (inside the Linux home on WSL2, with `LAYERFS_ROOT` and
+the install folder outside `/mnt`). The Linux tools need glibc 2.35 or newer
+(Ubuntu 22.04, Debian 12).
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Ephemeral-AI-Lab/layerfs/main/install.sh | sh
+```
+
+The [installer](../../install.sh) downloads the host tools and matching Linux
+bundle for x86_64 or arm64, checks both against the release's `SHA256SUMS`,
+and runs `layerfs --version` before switching builds. It links
+`~/.local/bin/layerfs` to `~/.local/share/layerfs/current/bin/layerfs`. Apply
+the printed shell settings, then [check the install](#5-check-the-install).
+Both [agent skills](#6-add-the-agent-skills) are in `current/skills/`.
+
+To pass options, replace `| sh` with `| sh -s -- --no-bundle`, for example.
+
+- `--bundle auto` matches the host CPU. `--bundle none` or `--no-bundle` skips
+  the large image. Linux host mounts and Docker Sandboxes need the bundle.
+  A release installed with its bundle keeps it.
+- `--nightly` installs the newest nightly prerelease instead. The
+  [release workflow](../../.github/workflows/nightly.yml) builds one from
+  `main` at 23:00 UTC+8 on a day `main` changed, and no test suite runs on it.
+- `--version TAG` picks one release, stable (`v2.0.1` or later: `v2.0.0` is
+  source-only) or nightly. Use `--repo OWNER/REPO` only for a fork you trust to supply code.
+- `--prefix DIR` puts `releases/<tag>/` and `current` under DIR.
+- Rerun to upgrade. The older release stays (about 1.4 GB with its bundle),
+  because a running machine still uses it. `layerfs machine start docker`
+  moves the `docker` machine to the new build and closes its Sandboxes; then
+  `--prune` removes every release but the current one.
+- `--uninstall` removes managed builds and the command link, and keeps your
+  LayerFS home and Stores. Stop your machines first (`layerfs machine stop
+  docker`). Pass `--prune` and `--uninstall` the same `--prefix`.
 
 ## For coding agents
 
@@ -85,8 +115,12 @@ Ubuntu:
 systemd=true
 ```
 
-For Docker, use Docker Engine inside the distribution or Docker Desktop's WSL2
-integration. [Run LayerFS on Windows with WSL2](windows-wsl2.md) has the
+For Docker, use Docker Engine inside the distribution: the `docker` machine's
+worker shares the host's network there, as on any Linux host. Docker Desktop's
+WSL2 integration runs the Engine in a VM of its own, which the `docker` machine
+on Linux is not designed for
+([platforms](../architecture/control/machines/platforms.md#docker-platformdocker)).
+[Run LayerFS on Windows with WSL2](windows-wsl2.md) has the
 kernel checks, what was tested and the WSL2 troubleshooting table.
 
 ## 2. Clone and build
@@ -113,6 +147,13 @@ cargo +1.85.1 build --locked -p layerfs-cli -p layerfs-daemon -p layerfs-sandbox
 (Cloudflare R2, MinIO behind TLS); without it they are refused `Unsupported`.
 It adds no prerequisite: PostgreSQL Stores already build the same TLS library
 (Security.framework on macOS, `libssl-dev` on Linux).
+
+On Linux the build links the system OpenSSL (`libssl-dev`) as before. The sealed
+bundle's binaries (step 3) link OpenSSL statically instead; a host build that
+wants that too sets `OPENSSL_STATIC=1` (and, where `libssl.a` is not in
+`/usr/lib/x86_64-linux-gnu` or `/usr/lib/aarch64-linux-gnu`, the folder in
+`X86_64_UNKNOWN_LINUX_GNU_OPENSSL_LIB_DIR` or `AARCH64_…`), and cleans
+`openssl-sys` once in a target folder built before.
 
 The build puts `layerfs` (and on macOS `layerfs-daemon` beside it) in
 `target/debug/`. Add `--release` for optimized binaries in `target/release/`; the
@@ -151,6 +192,23 @@ python3 tools/linux_bundle.py seal --dest "$PWD/target"
 
 `--dest` must be an absolute path. On an Apple silicon Mac, the steps took
 14 s to 45 s each and the bundle is about 1.4 GB.
+
+The three binaries the bundle carries (`layerfs` worker, `layerfs-daemon` and
+`layerfs-sandbox-helper`) link the build image's OpenSSL (`libssl.a`,
+`libcrypto.a`) statically, so a start of any of them loads none of it; a
+security fix of OpenSSL reaches the bundle only when it is built again. Its
+licence and source are in the bundle's `licenses/` and `SOURCES`, and
+`bundle.json` names its version under `linked`. The Sandbox runtime layer's own
+libraries stay shared and are listed the same way.
+
+The bundle and the programs built for it record the commit they were built
+from and whether the tree differed from it: git's `HEAD` and `git status`.
+To build a tree whose git is not its source, such as a LayerFS export or a
+`git archive` of a commit, set `LAYERFS_BUILD_COMMIT` (the full commit) and
+`LAYERFS_BUILD_DIRTY` (`true` or `false`); git is then not asked. Set the
+same pair for every step above, `seal` included (it refuses steps built as
+another commit), and for the host build of `layerfs-cli` and `layerfs-daemon`
+in step 2, so the command and the bundle name the same commit.
 
 Each build step stops at its time limit (120 s by default, `--timeout` up to 300).
 If a step stops there, run the same command again: Cargo keeps what it already
@@ -229,12 +287,13 @@ or from a unit that runs after Docker starts.
 
 ## 6. Add the agent skills
 
-Two skills teach a coding agent to use LayerFS. Each is a folder in the clone:
+Three skills teach a coding agent to use LayerFS. Each is a folder in the clone:
 
 | Skill | For |
 | --- | --- |
 | [`develop-in-layerfs`](../../skills/develop-in-layerfs/SKILL.md) | working on any project inside LayerFS: import it once, then per task a Branch, edits, builds and tests in a Sandbox, and delivery to `main` |
-| [`contribute-to-layerfs`](../../skills/contribute-to-layerfs/SKILL.md) | filing an issue or opening a pull request on a LayerFS repository, with evidence from the call log; it needs `develop-in-layerfs` |
+| [`contribute-to-layerfs`](../../skills/contribute-to-layerfs/SKILL.md) | filing an issue or opening a pull request on a LayerFS repository, with evidence from the call log; it needs the other two |
+| [`maintain-layerfs`](../../skills/maintain-layerfs/SKILL.md) | reviewing or landing a pull request on a LayerFS repository; it needs the other two |
 
 ### Add them
 
@@ -243,25 +302,26 @@ Copy each folder where your agent looks for skills. From your project's folder:
 ```bash
 # Claude Code, this project only
 mkdir -p .claude/skills
-cp -R ~/layerfs/skills/develop-in-layerfs ~/layerfs/skills/contribute-to-layerfs .claude/skills/
+cp -R ~/layerfs/skills/develop-in-layerfs ~/layerfs/skills/contribute-to-layerfs ~/layerfs/skills/maintain-layerfs .claude/skills/
 ```
 
 ```bash
 # Claude Code, every project
 mkdir -p ~/.claude/skills
-cp -R ~/layerfs/skills/develop-in-layerfs ~/layerfs/skills/contribute-to-layerfs ~/.claude/skills/
+cp -R ~/layerfs/skills/develop-in-layerfs ~/layerfs/skills/contribute-to-layerfs ~/layerfs/skills/maintain-layerfs ~/.claude/skills/
 ```
 
 ```bash
 # Codex and other agents that read .agents/skills
 mkdir -p .agents/skills
-cp -R ~/layerfs/skills/develop-in-layerfs ~/layerfs/skills/contribute-to-layerfs .agents/skills/
+cp -R ~/layerfs/skills/develop-in-layerfs ~/layerfs/skills/contribute-to-layerfs ~/layerfs/skills/maintain-layerfs .agents/skills/
 ```
 
-Add `contribute-to-layerfs` only if you will contribute to LayerFS. After a `git pull`
-in the clone, copy again to update.
+Add `contribute-to-layerfs` and `maintain-layerfs`, together, only if you will contribute to LayerFS. After a `git pull`
+in the clone, copy again to update. `maintain-layerfs` was called
+`review-layerfs` until 2026-12-27: if you copied that one, delete its folder.
 
-With Node 22 or newer, the clone's installer can add both skills instead, to
+With Node 22 or newer, the clone's installer can add all three instead, to
 `.claude/skills/` and `.agents/skills/`, and later tell you when a copy is out of
 date (`list`) or bring it up to date (`update`). It needs nothing from npm:
 
@@ -287,7 +347,10 @@ On macOS their default machine is `docker`, which needs the sealed Linux bundle
 (step 3).
 
 Next: the [quickstart](../versioned/2.0.0/quickstart.md) walks through a Store, a
-project, Branches, a Workspace and a Commit.
+project, Branches, a Workspace and a Commit. It is the 2.0.0 manual: `workspace exec
+--stream`, which it mentions, is gone since (#1276). The command's output is in the
+answer only, and the text form still writes its stdout and stderr and exits with its
+code ([`workspace.exec` output](../architecture/api/calls/errors-and-events.md#workspaceexec-output)).
 
 ## Troubleshooting
 

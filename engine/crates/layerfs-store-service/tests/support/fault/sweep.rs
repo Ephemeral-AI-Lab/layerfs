@@ -1,7 +1,8 @@
 //! The fault sweep the `commit_fault_*` binaries run: one Workspace Commit
 //! on PostgreSQL through [`FaultProxy`], first clean (to count the `K`
-//! server messages of its flight), then once per message `N` in `0..K`
-//! with one fault injected at `N`. Each run has its own Branch, forked from
+//! server messages of its flight), then once per step `N` of the flight
+//! (`fault_proxy::steps`: each reply's distinct messages) with one fault
+//! injected at `N`. Each run has its own Branch, forked from
 //! the project's initial Layer, and its own Store service dialing through
 //! the proxy, so every run sends the same flight. The [`Flight`] selects
 //! the Commit: a warm or first one (fused since #768 stage 2), a forced one
@@ -26,9 +27,7 @@
 //!   one fallback; only a raced Commit falls back, at most once, and never
 //!   when the fault came at or before the fused attempt's race refusal
 //!   (the client then never saw a definite race: an unknown outcome);
-//! * the Workspace is never locked out: its follow-up Commit is refused
-//!   `InFlight` only while a retained Commit waits for its resolution
-//!   (`BoundWorkspace::has_retained`), never with nothing to resolve;
+//! * an unsettled Workspace is broken and refuses a follow-up Commit;
 //! * a connection dropped after the race refusal reached the client but
 //!   before the rest of the fused message's replies did (the session is
 //!   quarantined with the race in hand) does not fall back on that session:
@@ -40,7 +39,7 @@
 use super::adversary::{
     self, commit, verdict, wait_until, write, Node, Service, TestStore, Tree, Verdict,
 };
-use super::fault_proxy::{Fault, FaultProxy, Window};
+use super::fault_proxy::{steps, this_turn, Fault, FaultProxy, Window};
 use layerfs_content::filesystem::{
     name::path::LogicalPath, read::FilesystemRead, root::FilesystemRootId,
 };
@@ -164,8 +163,8 @@ struct Run {
     old: Option<CommitId>,
     /// `fused_counts` growth over the armed Commit: (fused, fallbacks).
     counts: (u64, u64),
-    /// Whether the Workspace kept a retained Commit after the armed one.
-    retained: bool,
+    /// Whether the armed Commit broke the Workspace.
+    broken: bool,
     /// Whether the follow-up Commit was refused `InFlight`.
     follow_in_flight: bool,
     /// The writer's reopens by the end of the run.
@@ -371,7 +370,7 @@ fn run(
     let window = proxy.disarm();
     let after = service.service.store.fused_counts();
     let counts = (after.0 - before.0, after.1 - before.1);
-    let retained = workspace.has_retained();
+    let broken = workspace.broken().is_some();
     let followed = commit(&workspace);
     let follow_in_flight = matches!(
         &followed,
@@ -398,7 +397,7 @@ fn run(
         rebound,
         old,
         counts,
-        retained,
+        broken,
         follow_in_flight,
         reopens,
     }
@@ -432,9 +431,9 @@ fn check(
         "{name}: fired {:?}, fused counts {:?}, first {:?}",
         run.window.fired, run.counts, run.first
     );
-    assert!(
-        !run.follow_in_flight || run.retained,
-        "{label}: the follow-up was refused InFlight with no retained Commit to resolve"
+    assert_eq!(
+        run.follow_in_flight, run.broken,
+        "{label}: broken admission"
     );
     let (fused, fallbacks) = run.counts;
     assert!(
@@ -511,26 +510,19 @@ fn check(
 /// Which server messages of the flight a sweep faults.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Positions {
-    /// Every one.
-    All,
-    /// Every one whose index is `part` modulo `parts`: the shares of one
-    /// flight, swept by separate tests in parallel, together cover all.
-    Share(u64, u64),
-    /// The writer's messages while the lane is held: after the lane
+    /// The steps of the flight ([`steps`]) that are due in this run
+    /// ([`turn`](super::fault_proxy::turn)).
+    Turn,
+    /// Every step of the flight: the sweep each change runs.
+    Every,
+    /// The writer's messages while the lane is held that are due: after the lane
     /// connection's first replies (its `BEGIN` batch with the lane row) and
     /// before its last (the lane's release).
     InLaneWriter,
-    /// A raced flight: the fused message's replies after its race refusal.
-    RaceReplies,
-    /// A raced flight: the writer's messages after the fused message, up
-    /// to the first message of a connection opened after it: the fallback's
-    /// publication of the held tail, its hint rows, its head read and what
-    /// follows on the writer before anything else connects.
-    Fallback,
 }
 
-/// The sweep: `fault` at every server message of the `flight` Commit that
-/// `positions` selects.
+/// The sweep: `fault` at every step of the `flight` Commit that `positions`
+/// selects.
 pub fn sweep(tag: &str, fault: Fault, flight: Flight, positions: Positions) {
     let seeded = seed(flight);
     let seeded: Vec<(&str, &[u8])> = seeded
@@ -620,8 +612,8 @@ pub fn sweep(tag: &str, fault: Fault, flight: Flight, positions: Positions) {
     let mut states = std::collections::BTreeMap::<String, u64>::new();
     let mut unfired = Vec::new();
     let selected: Vec<u64> = match positions {
-        Positions::All => (0..k).collect(),
-        Positions::Share(part, parts) => (0..k).filter(|n| n % parts == part).collect(),
+        Positions::Turn => this_turn(tag, steps(&clean.window.log, fault)),
+        Positions::Every => steps(&clean.window.log, fault),
         Positions::InLaneWriter => {
             let log = &clean.window.log;
             let writer = log[0].0;
@@ -632,29 +624,7 @@ pub fn sweep(tag: &str, fault: Fault, flight: Flight, positions: Positions) {
                     .position(|(c, _)| *c == writer)
                     .expect("the writer inside the lane");
             let released = log.iter().rposition(|(c, _)| *c == writer).unwrap();
-            (lane_held as u64..=released as u64).collect()
-        }
-        Positions::RaceReplies => {
-            let raced = raced.expect("a raced flight");
-            (raced.refusal + 1..=raced.fused_end).collect()
-        }
-        Positions::Fallback => {
-            let raced = raced.expect("a raced flight");
-            let log = &clean.window.log;
-            let writer = log[raced.refusal as usize].0;
-            let before: std::collections::BTreeSet<usize> = log[..=raced.fused_end as usize]
-                .iter()
-                .map(|(c, _)| *c)
-                .collect();
-            let end = log
-                .iter()
-                .enumerate()
-                .skip(raced.fused_end as usize + 1)
-                .find(|(_, (c, _))| !before.contains(c))
-                .map_or(log.len(), |(at, _)| at);
-            (raced.fused_end + 1..end as u64)
-                .filter(|n| log[*n as usize].0 == writer)
-                .collect()
+            this_turn(tag, lane_held as u64..=released as u64)
         }
     };
     println!(

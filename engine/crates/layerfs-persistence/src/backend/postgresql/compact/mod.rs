@@ -19,6 +19,7 @@ mod build;
 mod cleanup;
 mod op;
 mod receipt;
+pub(crate) mod repack;
 mod run;
 mod swap;
 mod sync;

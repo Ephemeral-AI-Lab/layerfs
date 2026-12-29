@@ -15,7 +15,7 @@
 //! are forwarded, so a reply always finds its request queued.
 //!
 //! While armed it keeps, per connection, every server message with its
-//! request's SQL. A connection's message sequence is the one the fault proxy
+//! request's SQL, except the steps of a password login. A connection's message sequence is the one the fault proxy
 //! behind it counts, so [`annotate`] lines a proxy [`Window`] up with the
 //! tap's messages connection by connection. Nothing here is product code;
 //! it listens on 127.0.0.1 only.
@@ -31,7 +31,7 @@
 //! proxy numbers it: a connect that fails keeps its index here, numbered by
 //! no proxy, and so does a dial the proxy closes while `refuse(true)` holds
 //! (no user of the tap calls `refuse`).
-use super::fault_proxy::Window;
+use super::fault_proxy::{login_step, Window};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -299,7 +299,9 @@ fn replies(mut server: TcpStream, mut client: TcpStream, state: Arc<Mutex<Shared
             if pending.len() - offset < 1 + length {
                 break;
             }
-            label(&state, index, kind);
+            if !login_step(&pending[offset..offset + 1 + length]) {
+                label(&state, index, kind);
+            }
             offset += 1 + length;
         }
         pending.drain(..offset);

@@ -2,9 +2,27 @@
 use crate::{
     location::{PackDomain, PackInfo},
     pack::layout::{self, PackLane},
-    port::{PackRange, PackReadChoice, PackReadPlan, PersistenceError},
+    port::{GroupRead, PackRange, PackReadChoice, PackReadPlan, PersistenceError},
     StorageError, StorageResult,
 };
+
+/// One pack a page plans: its uncached wanted groups, sorted, whether an
+/// authoritative row names it, its request with its returned-byte cost, and
+/// those of its groups that no consumer wants
+/// ([`Fetch::read_on`](super::super::Fetch::read_on)).
+#[derive(Clone)]
+pub(super) struct Planned {
+    pub(super) info: PackInfo,
+    pub(super) groups: Vec<usize>,
+    pub(super) own: bool,
+    pub(super) read: Option<(GroupRead, usize)>,
+    pub(super) extra: Vec<usize>,
+}
+impl Planned {
+    pub(super) fn cost(&self) -> usize {
+        self.read.as_ref().map_or(0, |read| read.1)
+    }
+}
 
 pub(crate) struct GroupPlan<'a> {
     id: i64,
@@ -17,6 +35,8 @@ pub(crate) struct GroupPlan<'a> {
     pub(crate) selected_info: Option<PackInfo>,
     pub(crate) selected_choice: Option<PackReadChoice>,
     pub(crate) whole_reason: Option<&'static str>,
+    /// Makes room for a whole pack of this length and may lend memory for it.
+    pub(crate) lend: Option<&'a mut dyn FnMut(usize) -> Option<Vec<u8>>>,
 }
 impl<'a> GroupPlan<'a> {
     /// `whole_bytes` is the provider's [`whole_pack_bytes`](crate::port::PackPersistence::whole_pack_bytes).
@@ -36,6 +56,7 @@ impl<'a> GroupPlan<'a> {
             selected_info: None,
             selected_choice: None,
             whole_reason: None,
+            lend: None,
         }
     }
     /// A group read's plan: whole only for a singleton or a pack within the
@@ -121,5 +142,8 @@ impl PackReadPlan for GroupPlan<'_> {
                 self.error = Some(error);
                 PersistenceError::Malformed
             })
+    }
+    fn memory(&mut self, length: usize) -> Option<Vec<u8>> {
+        self.lend.as_mut().and_then(|lend| lend(length))
     }
 }

@@ -1,13 +1,9 @@
-//! External stable run providers and guarded records; no product fault hooks.
+//! External stable run providers; no product fault hooks.
 use super::MemoryStore;
 use layerfs_content::{
-    AuthenticatedObjects, ContentError, ContentResult, EditRecordApply, EditRecordChange,
-    EditRecordExpected, EditRecordKey, EditSource, FileRun, IndexedEditBacking, ObjectId,
+    AuthenticatedObjects, ContentError, ContentResult, EditSource, FileRun, ObjectId,
 };
-use std::{
-    cell::{Cell, RefCell},
-    collections::BTreeMap,
-};
+use std::cell::{Cell, RefCell};
 
 pub enum Piece {
     Data(Vec<u8>),
@@ -118,93 +114,5 @@ impl AuthenticatedObjects for Counted<'_> {
             return Err(original);
         }
         self.store.read_canonical_batch(ids)
-    }
-}
-
-#[derive(Default)]
-pub struct Backing {
-    pub values: BTreeMap<EditRecordKey, Vec<u8>>,
-    pub calls: usize,
-    pub max_bytes: usize,
-    pub forbidden: bool,
-}
-impl Backing {
-    fn enter(&mut self) {
-        assert!(
-            !self.forbidden,
-            "an immutable/no-op path mutated or read edit backing"
-        );
-        self.calls += 1;
-    }
-}
-impl IndexedEditBacking for Backing {
-    fn contains(&mut self, key: EditRecordKey) -> ContentResult<bool> {
-        self.enter();
-        Ok(self.values.contains_key(&key))
-    }
-    fn get(&mut self, key: EditRecordKey) -> ContentResult<Option<Vec<u8>>> {
-        self.enter();
-        Ok(self.values.get(&key).cloned())
-    }
-    fn apply(&mut self, changes: Vec<EditRecordChange>) -> ContentResult<EditRecordApply> {
-        self.enter();
-        assert!(changes.windows(2).all(|pair| pair[0].key < pair[1].key));
-        let bytes = changes.capacity() * std::mem::size_of::<EditRecordChange>()
-            + changes
-                .iter()
-                .map(|change| {
-                    let old = match &change.expected {
-                        EditRecordExpected::Missing => 0,
-                        EditRecordExpected::ExactBytes(value) => value.capacity(),
-                    };
-                    old + change.value.as_ref().map_or(0, Vec::capacity)
-                })
-                .sum::<usize>();
-        assert!(bytes <= 65_536);
-        self.max_bytes = self.max_bytes.max(bytes);
-        for (index, change) in changes.iter().enumerate() {
-            let actual = self.values.get(&change.key);
-            let equal = match (&change.expected, actual) {
-                (EditRecordExpected::Missing, None) => true,
-                (EditRecordExpected::ExactBytes(expected), Some(value)) => expected == value,
-                _ => false,
-            };
-            if !equal {
-                return Ok(EditRecordApply::NotApplied {
-                    index,
-                    key: change.key,
-                    actual: actual.cloned(),
-                });
-            }
-        }
-        for change in changes {
-            match change.value {
-                Some(value) => {
-                    self.values.insert(change.key, value);
-                }
-                None => {
-                    self.values.remove(&change.key);
-                }
-            }
-        }
-        Ok(EditRecordApply::Applied)
-    }
-    fn first_keys(
-        &mut self,
-        kind: u32,
-        excluded: Option<[u8; 32]>,
-    ) -> ContentResult<Vec<[u8; 32]>> {
-        self.enter();
-        Ok(self
-            .values
-            .range(
-                EditRecordKey { kind, key: [0; 32] }..=EditRecordKey {
-                    kind,
-                    key: [255; 32],
-                },
-            )
-            .filter_map(|(key, _)| (Some(key.key) != excluded).then_some(key.key))
-            .take(64)
-            .collect())
     }
 }

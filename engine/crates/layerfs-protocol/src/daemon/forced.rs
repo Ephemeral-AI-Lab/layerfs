@@ -88,7 +88,11 @@ pub struct ForceUnmounted {
 }
 pub(crate) fn put_facts(out: &mut Writer, value: &ForcedFacts) -> Result<(), ControlError> {
     out.put(&[value.abort as u8, value.detach as u8])?;
-    match &value.commit {
+    put_knowledge(out, &value.commit)?;
+    out.put(&value.fenced.to_be_bytes())
+}
+pub(crate) fn put_knowledge(out: &mut Writer, value: &CommitKnowledge) -> Result<(), ControlError> {
+    match value {
         CommitKnowledge::Absent => out.byte(1)?,
         CommitKnowledge::Published(outcome) => {
             out.byte(2)?;
@@ -96,7 +100,15 @@ pub(crate) fn put_facts(out: &mut Writer, value: &ForcedFacts) -> Result<(), Con
         }
         CommitKnowledge::Unknown => out.byte(3)?,
     }
-    out.put(&value.fenced.to_be_bytes())
+    Ok(())
+}
+pub(crate) fn knowledge(input: &mut Reader<'_>) -> Result<CommitKnowledge, ControlError> {
+    match input.byte()? {
+        1 => Ok(CommitKnowledge::Absent),
+        2 => Ok(CommitKnowledge::Published(Box::new(outcome(input)?))),
+        3 => Ok(CommitKnowledge::Unknown),
+        _ => Err(ControlError("Commit knowledge")),
+    }
 }
 pub(crate) fn facts(input: &mut Reader<'_>) -> Result<ForcedFacts, ControlError> {
     let abort = match input.byte()? {
@@ -112,12 +124,7 @@ pub(crate) fn facts(input: &mut Reader<'_>) -> Result<ForcedFacts, ControlError>
         4 => DetachDisposition::Failed,
         _ => return Err(ControlError("detach disposition")),
     };
-    let commit = match input.byte()? {
-        1 => CommitKnowledge::Absent,
-        2 => CommitKnowledge::Published(Box::new(outcome(input)?)),
-        3 => CommitKnowledge::Unknown,
-        _ => return Err(ControlError("Commit knowledge")),
-    };
+    let commit = knowledge(input)?;
     Ok(ForcedFacts {
         abort,
         detach,

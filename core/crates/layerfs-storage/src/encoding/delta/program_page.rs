@@ -20,10 +20,12 @@
 
 use layerfs_content::{ObjectId, ObjectRole};
 
+use crate::encoding::delta::chain_root::chain_root;
 use crate::encoding::delta::full::EncodedRecord;
 use crate::encoding::delta::select::{self, note_depth, SelectInput};
+use crate::encoding::limits;
 use crate::encoding::pool::{delta, program_page::BranchChain};
-use crate::error::StorageResult;
+use crate::error::{StorageError, StorageResult};
 use crate::location::ObjectLocation;
 use crate::pack::layout::PackLane;
 use crate::policy::StorageCapacities;
@@ -89,6 +91,7 @@ fn counters(counters: &mut super::select::DeltaCounters, role: ObjectRole) -> &m
 /// `full`.
 pub(super) fn select(
     input: &mut SelectInput<'_>,
+    id: ObjectId,
     role: ObjectRole,
     canonical: &[u8],
     advisory: &[ObjectId],
@@ -96,7 +99,7 @@ pub(super) fn select(
 ) -> StorageResult<EncodedRecord> {
     let class = counters(input.counters, role);
     class.branches = class.branches.saturating_add(1);
-    if let Some(record) = trial(input, role, canonical, advisory, &full)? {
+    if let Some(record) = trial(input, id, role, canonical, advisory, &full)? {
         return Ok(record);
     }
     let branch = counters(input.counters, role);
@@ -107,6 +110,7 @@ pub(super) fn select(
 
 fn trial(
     input: &mut SelectInput<'_>,
+    id: ObjectId,
     role: ObjectRole,
     canonical: &[u8],
     advisory: &[ObjectId],
@@ -124,7 +128,17 @@ fn trial(
     let capacities = input.capacities;
     let mut base_id = base_id;
     let mut rebased = false;
-    let (mut base, mut chain) = acquire(input, location)?;
+    let (mut base, mut chain) = match acquire(input, location) {
+        // An earlier build can have left a chain past a limit (#1439). Nobody
+        // can read such a page, but the root of its chain can be a base.
+        Err(StorageError::Integrity(limits::PAGE_DEPTH)) => (Vec::new(), past(u8::MAX)),
+        Err(StorageError::Integrity(limits::PAGE_WORK)) => (Vec::new(), past(1)),
+        read => read?,
+    };
+    // Another writer built the base on this very page (`select.rs`, #1439).
+    if chain.depth > 0 && input.connection.located(id) {
+        return Ok(None);
+    }
     let capped = chain.depth >= capacities.metadata_delta_max_depth;
     if capped {
         let branch = counters(input.counters, role);
@@ -134,12 +148,17 @@ fn trial(
         // The predecessor's chain is at its limits: the one trial runs against the
         // whole branch at its root instead (#89).
         let started = Instant::now();
-        let root = select::chain_root(input.connection, input.packs, input.decode, base_id);
+        let root = chain_root(input.connection, input.packs, input.decode, base_id);
         SaveProfile::charge(&mut input.profile.resolve.cost_ns, started);
-        let root = root?;
-        (base, chain) = acquire(input, root)?;
+        let Some(root) = limits::within(root)?.flatten() else {
+            return Ok(None);
+        };
+        let Some(whole) = limits::within(acquire(input, root))? else {
+            return Ok(None);
+        };
+        (base, chain) = whole;
         if chain.depth != 0 {
-            return Err(crate::error::StorageError::Integrity("branch chain root"));
+            return Err(StorageError::Integrity("branch chain root"));
         }
         base_id = root.object_id;
         rebased = true;
@@ -171,14 +190,25 @@ fn trial(
     }
     let branch = counters(input.counters, role);
     branch.delta_branches = branch.delta_branches.saturating_add(1);
-    note_depth(&mut branch.depths, chain.depth.saturating_add(1));
+    let depth = chain.depth.saturating_add(1);
+    note_depth(&mut branch.depths, depth);
     Ok(Some(EncodedRecord {
         lane: PackLane::Ordinary,
         record: program,
         canonical_length: canonical.len(),
         raw_length: canonical.len(),
         base: Some(base_id),
+        depth,
     }))
+}
+
+/// The work of a chain no reader takes: it fits no page.
+fn past(depth: u8) -> BranchChain {
+    BranchChain {
+        depth,
+        canonical: u64::MAX,
+        encoded: u64::MAX,
+    }
 }
 
 /// The authenticated page of one stored program page and the chain work it

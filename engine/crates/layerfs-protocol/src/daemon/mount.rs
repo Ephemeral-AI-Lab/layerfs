@@ -17,8 +17,6 @@ pub enum MountPhase {
     Attaching = 2,
     /// Mounted, handshake complete and every receive loop serving.
     Ready = 3,
-    /// The reversible normal-unmount probe is in progress; requests are served.
-    Probing = 4,
     /// Detach is known; loop joins and daemon-work drain are in progress.
     Draining = 5,
     /// A detach, join, drain, revocation or Close outcome was not established.
@@ -70,6 +68,12 @@ impl MountReceipt {
     /// The mount negotiated the kernel writeback cache.
     pub const fn writeback(&self) -> bool {
         self.selected & WRITEBACK_CACHE != 0
+    }
+    /// The kernel side of this mount can hold a write a program has finished:
+    /// the writeback cache, or an NFS client (whose receipt has no FUSE ABI).
+    /// [`Request::Drain`](super::Request::Drain) brings such writes in.
+    pub const fn holds_writes(&self) -> bool {
+        self.writeback() || self.abi_major == 0
     }
 }
 /// Original Ready acknowledgement: where the Workspace is mounted and how.
@@ -159,13 +163,9 @@ pub struct TeardownCustody {
     pub work: Option<MountWork>,
     /// Bounded original cause description; never parsed to decide custody.
     pub detail: String,
-    /// Abort effects, including a normal unmount's stalled connection; absent
-    /// when no abort was attempted.
+    /// Abort effects, absent when no abort was attempted.
     pub forced: Option<crate::daemon::forced::ForcedFacts>,
-    /// Whether the daemon admits a later forced unmount of this custody: one
-    /// that may still finish it, or ask once more for the one detach that did
-    /// not happen. When false every later unmount or force answers this same
-    /// custody, so a caller is told not to resend (#1242).
+    /// A later revocation may retry the refused detach without repeating abort.
     pub force_admitted: bool,
 }
 fn put_receipt(out: &mut Writer, value: &MountReceipt) -> Result<(), ControlError> {
@@ -301,7 +301,6 @@ pub(crate) fn mount(input: &mut Reader<'_>) -> Result<MountStatus, ControlError>
         1 => MountPhase::Unattached,
         2 => MountPhase::Attaching,
         3 => MountPhase::Ready,
-        4 => MountPhase::Probing,
         5 => MountPhase::Draining,
         6 => MountPhase::Retained,
         7 => MountPhase::Stopping,

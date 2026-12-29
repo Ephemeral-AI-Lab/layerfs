@@ -58,6 +58,13 @@ pub enum StorageError {
     },
     /// A physical framing, locator or cardinality invariant failed.
     Integrity(&'static str),
+    /// A delta this Save made does not read back on the chain the Store has,
+    /// so it was not sent. Another writer's race is one reason, damage below
+    /// it another: `cause` is what the reader said.
+    Unreadable {
+        /// The reader's failure.
+        cause: Box<StorageError>,
+    },
     /// A declared bound would be exceeded.
     CapacityExceeded {
         /// The bounded resource.
@@ -150,6 +157,12 @@ impl fmt::Display for StorageError {
                 write!(formatter, "unsupported storage policy: {field}")
             }
             Self::Integrity(what) => write!(formatter, "storage integrity: {what}"),
+            Self::Unreadable { cause } => {
+                write!(
+                    formatter,
+                    "delta does not read back on its stored chain: {cause}"
+                )
+            }
             Self::CapacityExceeded {
                 what,
                 limit,
@@ -218,6 +231,7 @@ pub(crate) fn provider_error_ref(error: &StorageError) -> ContentError {
         StorageError::ObjectMissing(_) => ContentError::MissingObject,
         StorageError::Content(content) => content.clone(),
         StorageError::Integrity(what) => ContentError::ProviderFailure { what },
+        StorageError::Unreadable { cause } => provider_error_ref(cause),
         StorageError::CapacityExceeded { what, .. } => ContentError::ProviderFailure { what },
         StorageError::UnsupportedPolicy { field } => ContentError::ProviderFailure { what: field },
         StorageError::VisibilityCeiling { .. } | StorageError::Unpublished(_) => {

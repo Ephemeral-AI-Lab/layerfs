@@ -208,6 +208,44 @@ impl Table {
             }
         }
     }
+    /// Remembers an EXCLUSIVE CREATE verifier under `named`, evicting the
+    /// least recently used entry when inserting a new key at capacity.
+    /// Companion serials are monotonic, so a late companion record never
+    /// overwrites a newer companion's entry.
+    pub(crate) fn remember_verifier(&mut self, named: Named, verifier: [u8; 8], serial: u64) {
+        if crate::apple_double::companions::companion(serial)
+            && self.verifiers.get(&named).is_some_and(|entry| {
+                crate::apple_double::companions::companion(entry.1) && entry.1 > serial
+            })
+        {
+            return;
+        }
+        if !self.verifiers.contains_key(&named) && self.verifiers.len() >= VERIFIERS_HELD {
+            let oldest = self
+                .verifiers
+                .iter()
+                .min_by_key(|(_, entry)| entry.2)
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                self.verifiers.remove(&oldest);
+            }
+        }
+        let tick = self.tick();
+        self.verifiers.insert(named, (verifier, serial, tick));
+    }
+    /// Drops any remembered EXCLUSIVE CREATE verifier bound to `serial`.
+    pub(crate) fn forget_verifier_serial(&mut self, serial: u64) {
+        if !self.verifiers.is_empty() {
+            self.verifiers.retain(|_, entry| entry.1 != serial);
+        }
+    }
+    /// Drops any remembered EXCLUSIVE CREATE verifiers bound to `serials`.
+    pub(crate) fn forget_verifier_serials(&mut self, serials: &HashSet<u64>) {
+        if !self.verifiers.is_empty() && !serials.is_empty() {
+            self.verifiers
+                .retain(|_, entry| !serials.contains(&entry.1));
+        }
+    }
 }
 /// One kernel mount served over NFS: its ports and its synthetic kernel state.
 pub struct Kernel {

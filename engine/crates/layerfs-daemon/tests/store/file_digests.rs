@@ -227,8 +227,9 @@ fn a_commit_records_digests_of_followed_fresh_files_only() {
     write(&s.workspace, rewritten, 0, b"O");
     other[0] = b'O';
     let (done, work) = commit(&s.workspace);
-    // Both followed files are offered; the Store keeps the chunked one.
-    assert_eq!(work.digests_recorded, 2);
+    // Of the two followed files only the chunked one is offered: a small
+    // file gets no digest row, because the Store keeps none for it.
+    assert_eq!(work.digests_recorded, 1);
     let appended = committed(&s.store, &s.workspace, "appended").1.content_root;
     let digest = |bytes: &[u8]| *blake3::hash(bytes).as_bytes();
     let roots = s
@@ -266,7 +267,7 @@ fn a_relinked_file_with_saved_bytes_reuses_the_object() {
         put(w, path, *mode, data);
     }
     let (first, work) = commit(w);
-    assert_eq!(work.digests_recorded, 5);
+    assert_eq!(work.digests_recorded, 2, "nm/same, nm/mode");
     assert_eq!(work.files_reused, 0);
     let before: Vec<(u64, InodeValue)> = cases
         .iter()

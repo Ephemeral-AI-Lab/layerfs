@@ -95,7 +95,6 @@ mod counted {
             commit(id: CommitId) -> HistoryResult<Option<CommitRecord>>;
             layer(id: LayerId) -> HistoryResult<Option<LayerRecord>>;
             commit_history(request: &CommitHistoryRequest) -> HistoryResult<PageResult<CommitRecord>>;
-            layer_history(request: &LayerHistoryRequest) -> HistoryResult<PageResult<LayerRecord>>;
             initialize_layerstack(request: &StackInitialization) -> HistoryResult<LayerStackRecord>;
             fork(request: &ForkRequest) -> HistoryResult<BranchSnapshot>;
             merge_base(left: NodeId, right: NodeId) -> HistoryResult<Option<NodeId>>;
@@ -302,12 +301,12 @@ impl Fx {
     fn attempts(&self) -> Vec<Attempt> {
         self.history.attempts.lock().unwrap().clone()
     }
-    /// One normal Unmount of a connection the test left quiet. True when it
+    /// One Unmount of a connection the test left quiet. True when it
     /// answered `Unmounted`; its answer is printed either way.
     fn unmount(&self, token: WorkspaceToken, what: &str) -> bool {
         let quiet = quiet(&self.harness, token);
         let closed = self.harness.try_unmount(token);
-        let clean = matches!(&closed, Ok(done) if done.reply == Reply::Unmounted(token));
+        let clean = matches!(&closed, Ok(done) if matches!(&done.reply, Reply::ForceUnmounted(closed) if closed.token == token));
         println!(
             "P2_UNMOUNT {what}: quiet_before={quiet} unmounted={clean} answer={}",
             match &closed {
@@ -419,7 +418,7 @@ fn seen(answer: Option<Answer>, expected: &[u8]) -> Seen {
 }
 
 #[test]
-fn a_quarantined_workspace_reader_keeps_its_failure_while_a_sibling_still_reads() {
+fn a_quarantined_pool_reader_keeps_its_failure_while_workspaces_still_read() {
     let fx = Fx::new("p2-owned-reader");
     let ready = fx.harness.mount(1);
     let mounted = Mounted(ready.directory.clone());
@@ -447,11 +446,29 @@ fn a_quarantined_workspace_reader_keeps_its_failure_while_a_sibling_still_reads(
             ..
         }
     ));
-    let first = fx.store.reader_failures()[0].1.clone();
+    let failures = fx.store.reader_failures();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].0, QUARANTINED);
+    let first = failures[0].1.clone();
+    assert_eq!(
+        fx.harness.service.store_session(),
+        layerfs_protocol::daemon::StoreSession::Quarantined,
+    );
     let stopped_at = fx.readers.lock().unwrap()[QUARANTINED]
         .diagnostics()
         .unwrap()
         .statements;
+    // Later reads on the same Workspace and on its sibling borrow healthy
+    // pooled readers and succeed without touching reader #1.
+    assert_eq!(
+        seen(
+            reading(root(&ready).join(COLD[0].0))
+                .recv_timeout(WAIT)
+                .ok(),
+            &expected(0)
+        ),
+        Seen::Exact
+    );
     for (index, (name, _, _)) in COLD.iter().enumerate() {
         assert_eq!(
             seen(
@@ -469,15 +486,14 @@ fn a_quarantined_workspace_reader_keeps_its_failure_while_a_sibling_still_reads(
         stopped_at
     );
     assert!(Arc::ptr_eq(&fx.store.reader_failures()[0].1, &first));
+    assert!(fx.unmount(ready.token, "ready after pool quarantine"));
+    drop(mounted);
+    assert!(mount_entry(&ready.directory).is_none());
     assert!(fx.unmount(sibling.token, "healthy sibling"));
     drop(sibling_mounted);
-    assert!(matches!(
-        fx.harness.try_unmount(ready.token),
-        Err(layerfs_daemon::workspace::Failure::Retained(_))
-    ));
-    assert!(mounted::mount_entry(&ready.directory).is_none());
-    drop((first, mounted));
-    fx.finish(false);
+    assert!(Arc::ptr_eq(&fx.store.reader_failures()[0].1, &first));
+    drop(first);
+    fx.finish(true);
 }
 
 // ---------------------------------------------------------------- P-1

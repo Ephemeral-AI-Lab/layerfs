@@ -38,9 +38,10 @@ fn version_identifies_source_and_features_without_a_home() {
     // the Store formats this build writes (#804 §2)
     assert_eq!(
         json::print(value.get("formats").unwrap()),
-        r#"{"sqlite":5,"postgresql":6}"#
+        r#"{"sqlite":5,"postgresql":8}"#
     );
     assert!(!home.exists());
+    std::fs::remove_dir(home.parent().unwrap()).unwrap();
 }
 
 #[test]
@@ -70,13 +71,27 @@ fn capabilities_include_the_table_and_cli_only_commands() {
     assert!(!switches
         .iter()
         .any(|c| c.get_text("name") == Some("--stream")));
-    for flag in ["-h", "--help", "--", "--message-from"] {
+    for flag in ["--caller", "-h", "--help", "--", "--message-from"] {
         assert!(
             switches.iter().any(|s| s.get_text("name") == Some(flag)),
             "missing {flag}"
         );
     }
+    // every call needs a caller, so `--caller` applies to all of them (#1638)
+    let caller = switches
+        .iter()
+        .find(|s| s.get_text("name") == Some("--caller"))
+        .unwrap();
+    let Some(SdkValue::List(applies)) = caller.get("calls") else {
+        panic!("--caller calls");
+    };
+    let every: Vec<SdkValue> = layerfs_api::calls()
+        .iter()
+        .map(|c| SdkValue::text(c.name()))
+        .collect();
+    assert_eq!(applies, &every);
     assert!(!home.exists());
+    std::fs::remove_dir(home.parent().unwrap()).unwrap();
 }
 
 #[test]
@@ -89,6 +104,7 @@ fn invalid_discovery_options_are_usage_errors() {
         assert!(text(&out.stderr).starts_with("layerfs: "));
     }
     assert!(!home.exists());
+    std::fs::remove_dir(home.parent().unwrap()).unwrap();
 }
 
 #[test]
@@ -122,6 +138,7 @@ fn explicit_force_options_are_discoverable_alongside_existing_integration_calls(
         .any(|call| call.get_text("family") == Some("project")
             && call.get_text("call") == Some("export")));
     assert!(!home.exists());
+    std::fs::remove_dir(home.parent().unwrap()).unwrap();
 }
 
 /// `help --json` never says an option is both optional and required: one
@@ -164,4 +181,5 @@ fn help_json_never_calls_a_required_option_optional() {
     assert_eq!(old.get("required"), Some(&SdkValue::Bool(true)));
     assert!(required > 0);
     assert!(!home.exists());
+    std::fs::remove_dir(home.parent().unwrap()).unwrap();
 }

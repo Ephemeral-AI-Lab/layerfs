@@ -23,30 +23,25 @@ impl Overlay {
         let directory = page.directory;
         self.available()?;
         let after = page.cursor.after_name().unwrap_or(&[]).to_vec();
-        let existing = {
+        let published = {
             let state = self.open.borrow();
             let store = state
                 .cookies
                 .get(&directory.owner)
                 .ok_or(OverlayError::Stale)?;
-            store
+            let existing = store
                 .after
                 .range((after.clone(), page.floor)..=(after.clone(), u64::MAX))
                 .next_back()
-                .and_then(|((_, first), _)| {
-                    store
-                        .offsets
-                        .get(first)
-                        .map(|page| (*first, page.names.clone()))
-                })
-        };
-        let published = match existing {
-            None => Published::None,
-            Some(_) if page.cursor == KernelDirectoryCursor::Start => Published::Rewind,
-            Some((first, names)) => Published::Latest(
-                first,
-                decode_names(&names).ok_or(OverlayError::Invalid("cookie names"))?,
-            ),
+                .and_then(|((_, first), _)| store.offsets.get(first).map(|page| (*first, page)));
+            match existing {
+                None => Published::None,
+                Some(_) if page.cursor == KernelDirectoryCursor::Start => Published::Rewind,
+                Some((first, page)) => Published::Latest(
+                    first,
+                    decode_names(&page.names).ok_or(OverlayError::Invalid("cookie names"))?,
+                ),
+            }
         };
         let first = self.mint_owners(PAGE_ROWS as u64)?;
         if first < 3 {
@@ -75,21 +70,23 @@ impl Overlay {
     /// publication deletes at most `INLINE_PAGES` replies below it; what is
     /// left goes with a later publication or with the handle. An offer made
     /// before the floor passed its range is Stale and writes nothing.
-    pub fn publish_kernel_cookies(
+    pub fn publish_kernel_cookies<N: AsRef<[u8]>>(
         &self,
         offer: &KernelCookieOffer,
-        names: &[Vec<u8>],
+        names: &[N],
     ) -> OverlayResult<()> {
-        let mut blob = Vec::with_capacity(names.iter().map(|name| 1 + name.len()).sum());
+        let names = names.iter().map(N::as_ref);
+        let mut blob = Vec::with_capacity(names.clone().map(|name| 1 + name.len()).sum());
         let mut last = offer.after.as_slice();
-        for name in names {
+        for name in names.clone() {
+            // Every byte is looked at: a name is short.
+            let refused = |bad, byte: &u8| bad | (*byte == 0) | (*byte == b'/');
             if name.is_empty()
                 || name.len() > 255
-                || name.as_slice() == b"."
-                || name.as_slice() == b".."
-                || name.contains(&0)
-                || name.contains(&b'/')
-                || name.as_slice() <= last
+                || name == b"."
+                || name == b".."
+                || name.iter().fold(false, refused)
+                || name <= last
             {
                 return Err(OverlayError::Invalid("kernel cookie names"));
             }
@@ -97,7 +94,7 @@ impl Overlay {
             blob.extend_from_slice(name);
             last = name;
         }
-        if names.len() > PAGE_ROWS || (names.is_empty() && !offer.rewinds()) {
+        if names.len() > PAGE_ROWS || (blob.is_empty() && !offer.rewinds()) {
             return Err(OverlayError::Invalid("kernel cookie names"));
         }
         let directory = offer.directory;
@@ -122,7 +119,7 @@ impl Overlay {
                     .borrow_mut()
                     .retire_cookies(directory.owner, floor, INLINE_PAGES)?;
             }
-            if names.is_empty() {
+            if blob.is_empty() {
                 return Ok(());
             }
             self.open.borrow_mut().put_cookie(

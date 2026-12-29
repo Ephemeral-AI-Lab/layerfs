@@ -1,13 +1,15 @@
 # LayerFS documentation
 
-> **Status:** Current documentation entry point; LayerFS 2.0 is out as `v2.0.0`.
+> **Status:** Current documentation entry point; LayerFS 2.0 is out as `v2.0.1`.
 
-## LayerFS 2.0 (`v2.0.0`)
+## LayerFS 2.0 (`v2.0.1`)
 
+- [2.0.1 release record](release-notes/2.0.1/README.md): what changed since
+  2.0.0, the PostgreSQL Store upgrade, checks and known problems
 - [2.0.0 release record](release-notes/2.0.0/README.md): what changed since
   1.1.0, compatibility, checks and what is still open; the
   [GitHub release](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0)
-- [Install](install/README.md): build and check LayerFS on macOS, Linux and Windows (WSL2)
+- [Install](install/README.md): install and check LayerFS on macOS, Linux and Windows (WSL2)
 - [Prior art](prior-art.md): what LayerFS shares with overlayfs, Btrfs, Git worktrees and others, and where it differs
 - [2.0.0 manual](versioned/2.0.0/README.md): one home, machines and Stores, one call table
 - [The API packages](../api/README.md): the `layerfs` command, `@layerfs/node` and the MCP server

@@ -11,7 +11,8 @@ use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_store::backend::postgresql::connect::StoreConnect;
 
-/// Its answer: the projects a first connect found, else `ok`; never the
+/// Its answer: the projects a first connect found, or an update newly
+/// recorded (#1372), else `ok`; never the
 /// password. A dry run's (`outcome: tested`) shows the checks in the
 /// short form too: `here`, this computer's, and `machines`, one row each.
 const FORM: Form = Form::of(

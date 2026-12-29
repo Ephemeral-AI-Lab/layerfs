@@ -384,6 +384,7 @@ fn readdirplus_reports_inode_edits_under_inherited_names() {
                 offset: 2,
                 after: None,
                 attributes: true,
+                names: layerfs_overlay::PAGE_ROWS,
             },
         )
         .unwrap();
@@ -443,7 +444,7 @@ fn an_inherited_directorys_listing_never_answers_a_stale_observation() {
     // it, so no listing visit reads the directory's own row.
     let (many, _) = client.lookup(&root, b"many").unwrap();
     let before = client.getattr(&many).unwrap();
-    assert_eq!(before.nlink, 2, "the directory has no child directory");
+    assert_eq!(before.nlink, 1, "live directories report st_nlink == 1");
 
     // The first reply lists the two dots only, so the descriptor stays open
     // across the change below and the next reply continues this enumeration.
@@ -459,15 +460,28 @@ fn an_inherited_directorys_listing_never_answers_a_stale_observation() {
     );
     let cookie = dots.last().expect("the dots").cookie;
 
-    // A second export of the same Workspace adds a child directory to
-    // `many`, which this export does not observe: its last observation of the
-    // directory is now older than the directory's own row, and nothing ages
-    // it.
+    // A second export of the same Workspace adds a child directory and updates
+    // `many`'s mode, which this export does not observe: its last observation
+    // of the directory is now older than the directory's own row, and nothing
+    // ages it.
     let second = rig.export(TcpListener::bind("127.0.0.1:0").unwrap(), UID, GID, false);
     let mut other = Client::connect(second.local_addr(), UID, GID);
     let other_root = other.mnt("/");
     let (target, _) = other.lookup(&other_root, b"many").unwrap();
     other.mkdir(&target, b"child", 0o755).unwrap();
+    other
+        .setattr(
+            &target,
+            client::Set {
+                mode: Some(0o750),
+                uid: None,
+                gid: None,
+                size: None,
+                mtime: None,
+            },
+            None,
+        )
+        .unwrap();
 
     // The continued reply says the directory's current facts or nothing at
     // all; it never repeats the pre-change observation.
@@ -475,7 +489,7 @@ fn an_inherited_directorys_listing_never_answers_a_stale_observation() {
         .readdir_with_directory(&many, cookie, verifier, 4096, true)
         .unwrap();
     let fresh = client.getattr(&many).unwrap();
-    assert_eq!(fresh.nlink, 3, "the directory gained a child directory");
+    assert_eq!((fresh.mode, fresh.nlink), (0o750, 1));
     assert_ne!(
         directory,
         Some(before),
@@ -890,14 +904,27 @@ fn a_companion_lookup_never_answers_a_stale_directory_observation() {
     client.touch(&made.handle, b"file", 0o644).unwrap();
     let companion = client.touch(&made.handle, b"._file", 0o644).unwrap();
     let before = client.getattr(&made.handle).unwrap();
-    assert_eq!(before.nlink, 2, "an empty directory");
+    assert_eq!((before.mode, before.nlink), (0o755, 1));
 
-    // Another writer adds a child directory; this export observes nothing.
+    // Another writer adds a child directory and updates mode; this export observes nothing.
     let second = rig.export(TcpListener::bind("127.0.0.1:0").unwrap(), UID, GID, false);
     let mut other = Client::connect(second.local_addr(), UID, GID);
     let other_root = other.mnt("/");
     let (target, _) = other.lookup(&other_root, b"watched").unwrap();
     other.mkdir(&target, b"child", 0o755).unwrap();
+    other
+        .setattr(
+            &target,
+            client::Set {
+                mode: Some(0o750),
+                uid: None,
+                gid: None,
+                size: None,
+                mtime: None,
+            },
+            None,
+        )
+        .unwrap();
 
     // The export answers a companion alone: no job read the directory, so the
     // reply carries no directory attributes rather than the last observation.
@@ -911,7 +938,7 @@ fn a_companion_lookup_never_answers_a_stale_directory_observation() {
     let (status, _, directory) = client.lookup_with_directory(&made.handle, b"absent");
     assert_eq!(status, NOENT);
     let fresh = directory.expect("the failed LOOKUP's directory row");
-    assert_eq!(fresh.nlink, 3, "the directory gained a child directory");
+    assert_eq!((fresh.mode, fresh.nlink), (0o750, 1));
     let removed = client.remove(&made.handle, b"._file").unwrap();
     assert_eq!(
         removed.after,
@@ -939,17 +966,30 @@ fn a_failed_lookup_answers_fresh_directory_facts_never_a_stale_observation() {
     let root = client.mnt("/");
     let made = client.mkdir(&root, b"watched", 0o755).unwrap();
     let before = client.getattr(&made.handle).unwrap();
-    assert_eq!(before.nlink, 2, "an empty directory");
+    assert_eq!((before.mode, before.nlink), (0o755, 1));
 
-    // A second engine mount of the same Workspace adds a name to the
-    // directory this export watches. This export observes no publication for
-    // it, which is the install and other-writer case: its last observation of
-    // the directory is now older than the directory's own row.
+    // A second engine mount of the same Workspace adds a name and updates the
+    // mode of the directory this export watches. This export observes no
+    // publication for it, which is the install and other-writer case: its last
+    // observation of the directory is now older than the directory's own row.
     let second = rig.export(TcpListener::bind("127.0.0.1:0").unwrap(), UID, GID, false);
     let mut other = Client::connect(second.local_addr(), UID, GID);
     let other_root = other.mnt("/");
     let (target, _) = other.lookup(&other_root, b"watched").unwrap();
     other.mkdir(&target, b"child", 0o755).unwrap();
+    other
+        .setattr(
+            &target,
+            client::Set {
+                mode: Some(0o750),
+                uid: None,
+                gid: None,
+                size: None,
+                mtime: None,
+            },
+            None,
+        )
+        .unwrap();
 
     // The failed LOOKUP answers the directory's current facts: the job that
     // found no name read the directory's row in the same visit. Nothing may
@@ -957,7 +997,7 @@ fn a_failed_lookup_answers_fresh_directory_facts_never_a_stale_observation() {
     let (status, found, directory) = client.lookup_with_directory(&made.handle, b"absent");
     assert_eq!((status, found), (NOENT, None));
     let fresh = client.getattr(&made.handle).unwrap();
-    assert_eq!(fresh.nlink, 3, "the directory gained a child directory");
+    assert_eq!((fresh.mode, fresh.nlink), (0o750, 1));
     assert_eq!(directory, Some(fresh.clone()), "the current facts");
     assert_ne!(directory, Some(before), "never the last observation");
 

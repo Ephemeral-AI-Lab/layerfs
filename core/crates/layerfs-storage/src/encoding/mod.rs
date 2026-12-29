@@ -12,6 +12,7 @@
 #[allow(unsafe_code)]
 pub mod codec;
 pub mod delta;
+pub(crate) mod limits;
 pub mod pool;
 pub mod regions;
 

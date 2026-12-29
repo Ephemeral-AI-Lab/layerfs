@@ -4,8 +4,9 @@ use crate::{
     encoding::{
         delta::{
             candidates::Candidates,
+            losing::LosingBases,
             read::ChainCounters,
-            select::{DeltaCounters, DepthCache, LosingBases},
+            select::{DeltaCounters, DepthCache},
         },
         pool::PoolReader,
         regions::RegionPool,
@@ -13,9 +14,9 @@ use crate::{
     },
     error::StorageResult,
     location::SignatureRow,
-    policy::{SAVE_PENDING_BASE_BYTES, SAVE_RESOLVED_CACHE_BYTES},
+    policy::SAVE_PENDING_BASE_BYTES,
     save::{prepare::resolved::Resolved, PendingBatch, SaveProfile},
-    storage::Storage,
+    storage::{Carried, Storage},
 };
 use layerfs_content::inode_leaf::INODE_VALUE_BYTES;
 use std::{
@@ -140,6 +141,8 @@ pub(super) struct State<'a> {
     pub(super) stored_full: Resolved,
     /// Whole-file objects waiting for this Save to publish their delta base.
     pub(super) deferred: super::prepare::deferred::Deferred,
+    /// Unsent records whose delta base is in a wave in flight.
+    pub(super) unsettled: super::publish::unsettled::Unsettled,
     /// Values this Save assigned and has not published yet, by ordinal.
     pub(super) values: BTreeMap<u32, [u8; INODE_VALUE_BYTES]>,
     /// Fingerprint of each value this Save assigned and the ordinal it got.
@@ -162,6 +165,10 @@ pub(super) struct State<'a> {
     pub(super) chain_total: ChainCounters,
     pub(super) delta: DeltaCounters,
     pub(super) profile: SaveProfile,
+    /// The handle's locates by site when this Save began (#414).
+    pub(super) locates_start: crate::save::LocateSites,
+    /// The handle's Store waits when this Save began (#414).
+    pub(super) waits_start: crate::save::PortWaits,
     pub(super) outcome: WriteOutcome,
     pub(super) next_pack: i64,
     pub(super) pack_end: i64,
@@ -183,16 +190,28 @@ pub(super) struct State<'a> {
     /// The current membership slice's FULL records, encoded by workers
     /// while it is admitted (`prepare/ahead.rs`, #342).
     pub(super) ahead: Option<std::sync::Arc<super::prepare::ahead::Shared>>,
+    /// The current page's chunk trials prepared ahead (`prepare/trials.rs`).
+    pub(super) trials: super::prepare::trials::Trials,
 }
 impl<'a> State<'a> {
     pub(super) fn new(storage: &'a Storage) -> StorageResult<Self> {
         // The candidate ring loads at its first use, not here (#352 record
         // 034, S1-b; `Candidates::ensure_loaded`).
-        let mut candidates = storage
+        let mut held = storage
             .candidates
             .try_borrow_mut()
             .map_err(|_| crate::StorageError::Integrity("one save per storage handle"))?;
+        let ring = match held.take() {
+            Some(ring) => ring,
+            None => Candidates::new()?,
+        };
+        let mut candidates = RefMut::map(held, |held| held.insert(ring));
         candidates.begin_save();
+        let Carried {
+            pages: resolved,
+            pool,
+        } = storage.take_carried();
+        let (packs, groups) = storage.reads.take();
         let mut state = Self {
             storage,
             pending: PendingBatch::new(storage.capacities()),
@@ -201,12 +220,13 @@ impl<'a> State<'a> {
             packer: Packer::new(),
             compression: Kept::new(&IDLE_ENCODE)?,
             decode: Kept::new(&IDLE_DECODE)?,
-            groups: GroupCache::new(),
-            packs: crate::encoding::PackCache::new(),
-            pool: PoolReader::new(),
-            resolved: Resolved::new(SAVE_RESOLVED_CACHE_BYTES),
+            groups,
+            packs,
+            pool,
+            resolved,
             stored_full: Resolved::new(SAVE_PENDING_BASE_BYTES),
             deferred: Default::default(),
+            unsettled: Default::default(),
             values: BTreeMap::new(),
             value_memo: BTreeMap::new(),
             pool_stats: crate::save::PoolCounters::default(),
@@ -221,6 +241,8 @@ impl<'a> State<'a> {
             chain_total: ChainCounters::default(),
             delta: DeltaCounters::default(),
             profile: SaveProfile::default(),
+            locates_start: storage.source.locate_sites(),
+            waits_start: storage.source.port_waits(),
             outcome: WriteOutcome::default(),
             unapplied_release: None,
             write_uncertain: false,
@@ -228,6 +250,7 @@ impl<'a> State<'a> {
             wave_chain: None,
             peers: vec![None; super::publish::register::IN_FLIGHT],
             ahead: None,
+            trials: Default::default(),
             next_pack: 0,
             pack_end: 0,
         };

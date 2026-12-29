@@ -1,6 +1,6 @@
 //! Direct connection operations, each one counted short job on the calling thread.
 use crate::{OwnerClient, OwnerError, ServiceClass};
-use layerfs_overlay::{BaseSource, CapturedReader, FileRead};
+use layerfs_overlay::{BaseSource, CapturedReader};
 use layerfs_vfs::Route;
 impl OwnerClient {
     pub fn acquire_diagnostic_source(
@@ -17,9 +17,10 @@ impl OwnerClient {
         route: Route,
         reader: CapturedReader,
         after: u64,
+        limit: usize,
     ) -> Result<Vec<layerfs_overlay::Inode>, OwnerError> {
         self.call(route, ServiceClass::General, None, move |db| {
-            db.reader_inodes(reader, after)
+            db.reader_inodes(reader, after, limit)
         })
     }
     pub fn reader_directory_entries(
@@ -27,9 +28,11 @@ impl OwnerClient {
         route: Route,
         reader: CapturedReader,
         after: Option<(u64, Vec<u8>)>,
+        limit: usize,
     ) -> Result<Vec<layerfs_overlay::DirectoryEntry>, OwnerError> {
         self.call(route, ServiceClass::General, None, move |db| {
-            db.reader_directory_entries(reader, after.as_ref().map(|(p, n)| (*p, n.as_slice())))
+            let after = after.as_ref().map(|(p, n)| (*p, n.as_slice()));
+            db.reader_directory_entries(reader, after, limit)
         })
     }
     pub fn reader_parent_directory_entries(
@@ -38,9 +41,10 @@ impl OwnerClient {
         reader: CapturedReader,
         parent: u64,
         after: Option<Vec<u8>>,
+        limit: usize,
     ) -> Result<Vec<layerfs_overlay::DirectoryEntry>, OwnerError> {
         self.call(route, ServiceClass::General, None, move |db| {
-            db.reader_parent_directory_entries(reader, parent, after.as_deref())
+            db.reader_parent_directory_entries(reader, parent, after.as_deref(), limit)
         })
     }
     pub fn reader_directory_entry(
@@ -64,17 +68,6 @@ impl OwnerClient {
             db.reader_symlink(reader, serial)
         })
     }
-    pub fn file_read(
-        &self,
-        route: Route,
-        read: FileRead,
-        offset: u64,
-        length: u32,
-    ) -> Result<Option<layerfs_overlay::LocalRead>, OwnerError> {
-        self.call(route, ServiceClass::General, None, move |db| {
-            db.read_file(read, offset, length)
-        })
-    }
     pub fn captured_read(
         &self,
         route: Route,
@@ -87,13 +80,13 @@ impl OwnerClient {
             db.read_captured(reader, serial, offset, length)
         })
     }
-    pub fn captured_run(
+    pub fn captured_runs(
         &self,
         route: Route,
         cursor: Box<layerfs_overlay::CapturedRunCursor>,
-    ) -> Result<layerfs_overlay::CapturedRunReply, OwnerError> {
+    ) -> Result<Vec<layerfs_overlay::CapturedRunReply>, OwnerError> {
         self.call(route, ServiceClass::General, None, move |db| {
-            db.captured_run_step(*cursor)
+            db.captured_runs(*cursor)
         })
     }
     pub fn reader_inode(

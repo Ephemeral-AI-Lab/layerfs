@@ -49,8 +49,8 @@ same bytes ([`model.rs`](../../../../core/crates/layerfs-content/tests/edit/mode
 
 ### Plans
 
-`apply_edits`, `apply_edits_backed` and `apply_indexed_edits_view_backed` all
-run one driver, `apply_view`; the result length picks the route.
+`apply_edits` and `apply_indexed_edits_view` run one driver, `apply_view`; the
+result length picks the route.
 
 ```text
  open base view (one root read)
@@ -84,76 +84,62 @@ replaced base range is never read.
 | Step | Source |
 | --- | --- |
 | Split cuts one stored extent; the payload ID stays, offset and length move | [`tree.rs`](../../../../core/crates/layerfs-content/src/file/edit/tree.rs) |
-| The removed middle is discarded before it is encoded | `tree::discard` in [`apply.rs`](../../../../core/crates/layerfs-content/src/file/edit/apply.rs) |
+| The removed middle is freed before it is encoded | [`apply.rs`](../../../../core/crates/layerfs-content/src/file/edit/apply.rs) |
 | The replacement goes through the construction scanner and builder; each new chunk takes an `Aligner` hint | [`chunk_runs.rs`](../../../../core/crates/layerfs-content/src/file/construction/chunk_runs.rs) |
 | Concatenation rebuilds pages on the join boundaries only; contiguous slices of one payload coalesce | [`tree.rs`](../../../../core/crates/layerfs-content/src/file/edit/tree.rs), [`coalesce.rs`](../../../../core/crates/layerfs-content/src/file/edit/coalesce.rs) |
-| Drafts no longer reachable are released after each edit; only pages the final root reaches are emitted, children first | [`objects.rs`](../../../../core/crates/layerfs-content/src/file/edit/objects.rs), [`finish.rs`](../../../../core/crates/layerfs-content/src/file/edit/finish.rs) |
+| A page an edit drops is freed at once; only pages the final root reaches are emitted, children first | [`pages.rs`](../../../../core/crates/layerfs-content/src/file/edit/pages.rs), [`finish.rs`](../../../../core/crates/layerfs-content/src/file/edit/finish.rs) |
 
-### Runs and state profiles
+### Runs
 
 A zero run in a replacement goes through the repeated-chunk path, and the
 compare pass checks it against stored ranges without reading payloads where it
 can ([`zero.rs`](../../../../core/crates/layerfs-content/src/file/edit/zero.rs)).
-One request applies any number of edits in one pass; the unfinished frontier
-lives in one of two profiles
-([`state.rs`](../../../../core/crates/layerfs-content/src/file/draft/state.rs)):
+One request applies any number of edits in one pass, in order: the partition of
+the result follows from the base tree and the order of the edits, so a file
+edited in one Commit and in two may have two roots for the same bytes, as above.
 
-| Profile | Entry point | Drafts live | Bound |
-| --- | --- | --- | --- |
-| Memory | `apply_edits` | decoded in process memory | `EDIT_DEFERRED_LIMIT` (8 MiB − 1), else `BoundedCapacityExceeded { what: "edit.deferred_nodes" }` ([`objects.rs`](../../../../core/crates/layerfs-content/src/file/edit/objects.rs)) |
-| Backed | `apply_edits_backed`, `apply_indexed_edits_view_backed` | raw records in a caller `IndexedEditBacking` | each record ≤ 64 KiB; `get_many` asks ≤ 64 keys in one 64 KiB envelope; no total ceiling ([`backing.rs`](../../../../core/crates/layerfs-content/src/file/edit/backing.rs)) |
+### Held pages
 
-The backing is plain keyed records with guarded batches
-(`EditRecordChange` with an expected pre-state; `Applied` or `NotApplied`);
-Content defines no database type. Commit supplies the backing
-([`file/owner.rs`](../../../../engine/crates/layerfs-vfs/src/construction/file/owner.rs)).
-A failure is returned once and the editor becomes terminal.
-
-### Record cache
-
-Each edit rewrites the path to the root, and every rebuilt branch checks the
-reference count, detached marker and presence of each draft child: thousands
-of record calls per edit on a large file. Commit therefore wraps its backing
-in `CachedEditBacking`, a write-back cache that keeps records in memory up to
-a byte budget and writes only what does not fit
-([`cache.rs`](../../../../core/crates/layerfs-content/src/file/edit/cache.rs)).
+A page an edit builds is **held**: decoded, in process memory, and owned by the
+page above it. A split or a join opens a held page by taking its entries, and
+one the edit drops is freed with its owner, so an edit costs the pages on its
+own paths however many edits came before it. A held page is encoded, named and
+handed to the consumer once
+([`pages.rs`](../../../../core/crates/layerfs-content/src/file/edit/pages.rs)).
 
 ```text
- engine -> CachedEditBacking -> IndexedEditBacking (Workspace record scope)
-             |  records  counts, markers, witnesses, stubs  (<= 96 B values)
-             |  bodies   node and page draft values
-             `- over budget: sweep to 7/8, write dirty records as batches
+ mapping, held   B0 --+-- L0  stored      an ID: read only when opened
+                      +-- L1  held        final: published by the next pass
+                      +-- L2  held   \
+                      +-- L3  held    > a later split or join may open these
+                      +-- L4  held   /
+                      `-- L5  stored      ^ the next edit starts here or later
 ```
 
 | Rule | Detail |
 | --- | --- |
-| Same answers | Values, `NotApplied` deciding records and first-key windows are the provider's own, so the emitted objects and their order do not depend on the budget |
-| Budget | `EDIT_RECORD_CACHE_BYTES` = 8 MiB per file edit; the charge counts keys, slots, ordered-map slack and value capacities. A call may stand above it by its own records until it returns |
-| Two classes | Small records and bodies each keep up to half the budget, so a large body set does not push out the counts and markers |
-| Eviction | Second-chance sweep; a written body leaves a presence stub. Dirty records go out as sorted guarded batches of at most 64 changes and 64 KiB |
-| Provider calls | Only for records that left the cache. A key above the highest key ever written of its kind is known absent, so new draft numbers cost no call |
-| Scope | Must hold nothing in the editor's kinds at the start, and only the cache writes those kinds. Other kinds may share the scope, as Commit's edit plan does. The scope marker is written straight through, so a used scope is still refused |
-| First keys | Answered from the cache until the kind has been written; then the cache writes that kind's dirty records and asks the provider |
-| Failure | The first provider error or refused precondition ends the cache. Unwritten records are dropped with it; the scope keeps only what was written and is released as before |
-| Not offered | `keys_after` and `entries_after`: known-file editing calls neither |
+| Final pages | Edits come in order, so nothing before the last replacement's end is removed. A split or a join opens a page there only when the tree after it is no taller. The page is final once more than twice as many extents start between its end and that position as a tree of its level can hold (`2 * MAX_ENTRIES`^(level + 1)): the margin covers a later `append` that merges two contiguous slices of one chunk and shortens the tree that follows (#439 F4). A replacement's own inner pages are published from both ends with one capacity (`replacement.rs`): a long replacement must publish while it is scanned (pinned by `edit/partition.rs`) |
+| Bound | Whenever another MiB of pages is held (`SEAL_BYTES`), `Pages::seal` publishes the final ones. What stays is a few pages per level, whatever the number of edits or the length of the file |
+| One replacement | Its own builder's pages follow the same rule from both ends, so a replacement of any length holds a few pages per level too ([`replacement.rs`](../../../../core/crates/layerfs-content/src/file/edit/replacement.rs)) |
+| Repeated pages | A run of zeroes names one page many times: these references share one held page, which is published once |
+| Failure | The first error ends the edit. Accepted pages stay accepted; no file state follows |
 
-[`cached.rs`](../../../../core/crates/layerfs-content/tests/edit/cached.rs)
-compares objects and port answers at budgets from zero upwards;
-[`record_spill.rs`](../../../../engine/crates/layerfs-vfs/tests/captured_file/record_spill.rs)
-spills over a Workspace's operation records, including a refused spill;
-[`record_jobs.rs`](../../../../engine/crates/layerfs-vfs/tests/captured_file/record_jobs.rs)
-holds a Commit's record jobs to a few per edit.
+[`partition.rs`](../../../../core/crates/layerfs-content/tests/edit/partition.rs)
+compares every page of random edits with the partition rule on plain vectors,
+and the peak of held bytes at two sizes.
 
 ### Cost
 
 | Work | Grows with | Source |
 | --- | --- | --- |
-| Mapping pages read | paths from the root to each edit boundary | [`tree.rs`](../../../../core/crates/layerfs-content/src/file/edit/tree.rs) |
+| Mapping pages read | paths from the root to each edit boundary, and the page before and after on each level | [`tree.rs`](../../../../core/crates/layerfs-content/src/file/edit/tree.rs) |
+| Demands for them | the leaf pages of the edits to come are read together: up to 32 pages or 4,096 edits (`EDITS_AHEAD`) in one call, into the operation's `PageCache` | [`ahead.rs`](../../../../core/crates/layerfs-content/src/file/edit/ahead.rs) |
+| Pages the alignment reads | every leaf page of a replaced range, once and in order: one, then twice as many with each call, up to 32 | [`pages.rs`](../../../../core/crates/layerfs-content/src/file/edit/pages.rs), [`align.rs`](../../../../core/crates/layerfs-content/src/file/mapping/align.rs) |
 | Payloads read | same-length replaced ranges, read by the compare pass up to the first difference; a split reads none | [`noop.rs`](../../../../core/crates/layerfs-content/src/file/edit/noop.rs) |
 | Payloads written | replacement bytes | [`chunk_runs.rs`](../../../../core/crates/layerfs-content/src/file/construction/chunk_runs.rs) |
 | Pages emitted | changed pages on the join paths | [`finish.rs`](../../../../core/crates/layerfs-content/src/file/edit/finish.rs) |
 | A page two passes need | one read (shared `PageCache`) | [`apply.rs`](../../../../core/crates/layerfs-content/src/file/edit/apply.rs) |
-| Backed record calls behind the cache | three scope-marker writes while the records fit the budget; beyond it, records that left the cache | [`cache.rs`](../../../../core/crates/layerfs-content/src/file/edit/cache.rs) |
+| Memory | one MiB of held pages and a few pages per level; neither the edits nor the length | [`pages.rs`](../../../../core/crates/layerfs-content/src/file/edit/pages.rs) |
 
 [`localized.rs`](../../../../core/crates/layerfs-content/tests/edit/localized.rs)
 records one overwrite of three extents: 3 pages read on an 8 MB file, 4 on a

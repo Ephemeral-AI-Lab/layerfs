@@ -394,7 +394,10 @@ An export is a read and records no `op`.
   regular files and bytes) against the caller's walk before the worker
   adds it; a short copy is refused `Failed` and removed whole, with
   nothing added to the Store or the home. A missing folder, or one with a
-  socket, FIFO or device file, is refused before anything is sent. The
+  socket, FIFO or device file or with a name LayerFS cannot store (over
+  255 bytes in UTF-8, with a backslash, or not UTF-8), is refused before
+  anything is sent, naming the entry. A file or folder that cannot be
+  read is `Failed`, naming it, and leaves no project. The
   project's entry is claimed first (a name the home already holds is
   `Exists`), so the project is listed `busy` while Init runs; a refusal
   removes the entry, and an outcome that is not known (a lost reply) keeps
@@ -987,13 +990,13 @@ alias: `sandbox.close` (now `remove`) and `logs.sandbox` (now `log`); the
   `broken` `unresolved` once one lost its answer and its process ended;
   `broken` `missing` with no runtime id; `blocked` with
   `blocked_by { machine, reason }` while its machine is not ready;
-  `broken` `unsupported` for the retired docker backend; `broken` `lost` or
-  `not_answering` when a `get` recorded it; else `ready`. Every broken
+  `broken` `unsupported` for the retired docker backend; else `ready`.
+  Every broken
   Sandbox's `fix` is `layerfs sandbox remove <sandbox>`; the long form's
   `message` says why. `list` reads records only and asks no machine or
   daemon; `list` and `get` start no machine (#535 P4).
-- **`get`** starts from the records and, for a Sandbox they say is ready
-  (or `lost`, or `not_answering`), asks each of its daemons once, on the
+- **`get`** starts from the records and, for a Sandbox they say is ready,
+  asks each of its daemons once, on the
   route its other calls take: for its Workspaces once per project its
   Workspace records name, and a daemon with no Workspace records here for
   its capacity model, so every daemon is asked; a host daemon that does
@@ -1007,10 +1010,9 @@ alias: `sandbox.close` (now `remove`) and `logs.sandbox` (now `log`); the
   (`(Capacity on daemon_control_slot: 0 pool and 1 reserved slots vacant,
   3 failures retained)`); a daemon that does not admit the read in the
   bound, and a machine or forward that does not answer, is `unknown`, with
-  `observed_at` (when its state was last known) and why in `message`. The record is written only when that
-  changes its `reason` (which moves the home's `generation`); when it was
-  observed is kept in `observed.json` beside the record, which does not.
-  Reading never clears an `op`.
+  `observed_at` (when its state was last known) and why in `message`. When
+  it was observed is kept in `observed.json` beside the record. Reading
+  never clears an `op`.
 - **`get`'s Workspaces**: each by its handle `workspace`
   (`<sandbox>:<name>` when named, else `<sandbox>:<path>`), `branch`, the
   exec ids `running` in it now (whichever client started them; one whose
@@ -1025,9 +1027,8 @@ alias: `sandbox.close` (now `remove`) and `logs.sandbox` (now `log`); the
   what its next daemon starts with), `daemons` and `network` (a namespaces
   Sandbox's host end and its commands' address, `lfs<id12> <address>/31`;
   null for a `process` one). `daemons` is one row per daemon its record
-  names: `store`, its K as recorded when it started (`workspaces`),
-  `started` (false while a mount starts it), how many Workspaces it
-  `mounted` when it answered, `ended` for a gone host daemon (it ended
+  names: `store`, its K as recorded when it started (`workspaces`), how
+  many Workspaces it `mounted` when it answered, `ended` for a gone host daemon (it ended
   itself idle, crashed or was killed; one-root §3.4a, [the
   rule](machines-and-stores.md)), and the `message` of one that did not
   answer.
@@ -1226,7 +1227,7 @@ $ layerfs workspace mount docs/web agent --sandbox tests --name web
 $ layerfs sandbox list
 {"items":[{"sandbox":"tests","stores":["shop","docs"],"workspaces":[{"workspace":"tests:agent","branch":"agent"},{"workspace":"tests:web","branch":"agent"}]}]}
 $ layerfs sandbox get tests --detail
-{"state":"ready","workspaces":[…],"op":null,"blocked_by":null,"reason":null,"fix":null,"observed_at":null,"message":null,"sandbox":"tests","stores":["shop","docs"],"machine":"macos-host","platform":"mac","image":"local","backend":"process","route":"nfs","created_at":"2026-11-30T02:06:05Z","workspace_capacity":4,"daemons":[{"store":"shop","workspaces":4,"started":true,"mounted":1,"ended":false,"message":null},{"store":"docs","workspaces":4,"started":true,"mounted":1,"ended":false,"message":null}],"network":null}
+{"state":"ready","workspaces":[…],"op":null,"blocked_by":null,"reason":null,"fix":null,"observed_at":null,"message":null,"sandbox":"tests","stores":["shop","docs"],"machine":"macos-host","platform":"mac","image":"local","backend":"process","route":"nfs","created_at":"2026-11-30T02:06:05Z","workspace_capacity":4,"daemons":[{"store":"shop","workspaces":4,"mounted":1,"ended":false,"message":null},{"store":"docs","workspaces":4,"mounted":1,"ended":false,"message":null}],"network":null}
 $ layerfs sandbox log tests --limit 1
 {"error":"InvalidInput","message":"Sandbox tests runs a daemon of each of the Stores docs, shop: name one with --store","fix":"layerfs sandbox log tests --store docs"}
 $ layerfs sandbox log tests --store docs --limit 1
@@ -1283,7 +1284,9 @@ path form of the handle is gone: `<sandbox>:/path` is refused
   caller: on macOS a loopback NFS mount (`--writeback` is `Unsupported`);
   on Linux FUSE as this user through the setuid `fusermount3`
   (`--writeback` allowed), the daemon in a session of its own. It is
-  refused `Unsupported` on Windows and as root, before any effect. It
+  refused `Unsupported` on Windows and as root, before any effect, and
+  `Unavailable` (`fix`: `layerfs machine start <host machine>`) while the
+  host machine is stopped, whatever its Store. It
   mounts at `<home>/sandbox/host/workspaces/<name>`, or at `--path P`,
   which must be an existing empty directory the caller owns (checked and
   resolved to its real path before any effect; `--path` without `--host`
@@ -1361,10 +1364,14 @@ path form of the handle is gone: `<sandbox>:/path` is refused
   plus the signal.
 - `commit` answers `{commit}` (the Branch's new head) with `unchanged`,
   `merged`, `overwritten` (paths a newer-write-wins rule decided, the
-  first 20) and `overwritten_count` past those; long: `outcome`, `branch`,
+  first 20), `overwritten_count` past those and `displaced` (the head a
+  `--force` replaced, which is then not in this Branch's history); long: `outcome`, `branch`,
   `parent` (the Commit before it, or for a Branch's first Commit the
   Layer it was forked at; null when unchanged), `root`, `message`,
-  `created_at`, `merged_from`, `displaced`. A change to a modification
+  `created_at`, `merged_from` and `timings`: where the
+  Commit's time went, in microseconds (`total_us`; `phases`, one after
+  another; `producer`, `save` and `background`, at the same time).
+  A change to a modification
   time alone (`touch`) is saved like any other change
   (layerfs-project#387).
   `--expected C` refuses `Conflict` unless the Branch's head is `C`, a
@@ -1391,14 +1398,16 @@ path form of the handle is gone: `<sandbox>:/path` is refused
 - `status` answers `changes`: the first 20 entries of one bounded read of
   256 overlay rows, each `{path, change}` (`added`, `modified`,
   `removed`) with `type: "dir"` for a folder; `changes_count` past the 20
-  shown, `partial: true` at the bound, `branch_moved: true` when the
-  Branch gained Commits since the mount, and `state` with its companion
+  shown or beside a `partial` list that holds any, `partial: true` at the
+  bound or while a Commit holds changes it cannot list, `branch_moved: true`
+  when the Branch gained Commits since the mount, and `state` with its companion
   when not ready (from the daemon's `activity`); a busy Workspace's `op`
   is `{name, phase, started_at}`: `mount` in `attach`, `commit` in `flush`,
   `publish` (capture, construction, Save, publication and install) or
   `invalidate`, `unmount` in `close`, and when the daemon admitted it. `--path` filters within
   the same read. The long form's `writeback` says whether the Workspace was
-  mounted with `--writeback`; such a Workspace's status writes out the
+  mounted with `--writeback`; such a Workspace's status, and that of one
+  served over NFS (a mount on a Mac host), writes out the
   kernel's cached writes first, so `changes` is what a Commit would take.
   A refused write-out (`Busy`, an open file renamed or removed; `Failed`, a
   write the Workspace refused) does not fail the status: its message is the
@@ -1414,10 +1423,17 @@ path form of the handle is gone: `<sandbox>:/path` is refused
   default 100), changed names first and then changed inodes, in the
   overlay's order rather than path order, so a page can hold fewer
   entries than rows, or none under `--path`, while `next_cursor` leads
-  on. `partial: true` when a row's path was not found. A name whose
-  folder was made or renamed on another page still has its path; a base
-  file changed and then removed can be listed twice (`removed`, then
-  `modified` on a later page), and the first listed is the change. The
+  on. `partial: true` when a row's path was not found, a Commit was saved
+  during the read, which then lists nothing, or a Commit's merge conflicted:
+  no page lists that merge until a Commit saves it. A path is that of the
+  Workspace's tree now, also for a name whose folder was made or renamed on
+  another page, and no path is listed twice; a base file changed and then
+  removed is one entry, `removed`, and a path that exists is never
+  `removed`: a folder that was removed and made again lists what is there
+  as `added` and only what is missing as `removed`. A name that was taken
+  away and given back is no change: `unmount` then passes, and a Commit
+  would keep only the new times of the folders. While a Commit
+  runs, `status` and `changes` list its changes until they are saved. The
   cursor carries the Workspace and `--path`. It is routed as `status` is,
   and starts no machine.
 - On `lima`, `mount`, `commit`, `unmount`, `status` and `changes` go from the caller
@@ -1474,7 +1490,7 @@ $ layerfs store remove shop
 $ layerfs sandbox remove host
 {"error":"InvalidInput","message":"host is the built-in host environment and is never removed: unmount its Workspaces (`layerfs workspace list --sandbox host`), and its daemons end by themselves once idle"}
 $ layerfs sandbox get host --detail
-{"state":"ready","workspaces":[],…,"sandbox":"host","stores":["shop"],"machine":"macos-host","platform":"mac","image":"local","backend":"process","route":"nfs","created_at":"2026-11-30T02:04:57Z","workspace_capacity":16,"daemons":[{"store":"shop","workspaces":16,"started":true,"mounted":null,"ended":true,"message":null}],"network":null}
+{"state":"ready","workspaces":[],…,"sandbox":"host","stores":["shop"],"machine":"macos-host","platform":"mac","image":"local","backend":"process","route":"nfs","created_at":"2026-11-30T02:04:57Z","workspace_capacity":16,"daemons":[{"store":"shop","workspaces":16,"mounted":null,"ended":true,"message":null}],"network":null}
 $ layerfs store remove shop
 {"ok":true}
 $ layerfs sandbox get host
@@ -1608,7 +1624,9 @@ positional `machine`, except `create`, which takes `name` and `platform`.
   that answers and is this CLI's build, then by their records), and answers
   `closed` and `left`; it is never refused for Sandboxes. `--force`, for a
   worker that does not answer, stops the machine without asking it and
-  answers `closed`, `unknown_workspaces` and its count. It runs under the
+  answers `closed`, `unknown_workspaces` and its count. On the host machine
+  what still uses it, a host mount that is starting too, makes it `InUse`,
+  the machine `stopped` all the same. It runs under the
   machine's `start.lock` and removes `worker.json`: a later call that needs
   the machine is `Unavailable` until `machine start`, the only call that
   starts one.
@@ -1899,7 +1917,9 @@ attached to the Store and dial with both.
   PostgreSQL 3, 4; null when unrecognized), the format this build writes,
   and `current`, `outdated` (an upgrade path exists; `fix: layerfs store
   upgrade <store>`), `unsupported` (none; `fix: layerfs store remove
-  <store>` for sqlite, `layerfs store disconnect <store>` for PostgreSQL)
+  <store>` for sqlite, but none in builds after 2.0.1, as that deletes the
+  file; `layerfs store disconnect <store>` for PostgreSQL, but in builds after
+  2.0.1 none for formats 3 to 5)
   or `newer` (written by a newer build; no fix). It reads only the version,
   a sqlite Store's header on a raw read-only connection (through its
   machine's worker on another machine) or one `SELECT` on PostgreSQL, so it
@@ -1955,8 +1975,12 @@ attached to the Store and dial with both.
 - **`upgrade`** (#804) brings a Store written in an earlier format in
   place, in one transaction, to the latest format this build writes,
   keeping everything it holds; nothing else converts a Store, open never
-  does. Today's steps: SQLite 2 → 3 and PostgreSQL 3 → 4. One argument and
-  nothing to choose; it runs where the Store's record says (a sqlite Store
+  does. Today's steps: SQLite 2 → 3 and PostgreSQL 3 → 4. Builds after 2.0.1
+  have no step for a Store written before LayerFS 2.0.0 (SQLite 2 to 4,
+  PostgreSQL 3 to 5): they refuse it `Unsupported`, with no `fix`, and the
+  message says to keep it and [which release upgrades
+  it](../../architecture/engine/store/README.md#a-store-written-before-layerfs-200).
+  One argument and nothing to choose; it runs where the Store's record says (a sqlite Store
   on another machine in that machine's worker). Short `{ outcome }`
   (`upgraded`, or `current` for a Store already at the latest format, which
   is not changed); long `outcome, store, engine, format_before,
@@ -1975,8 +1999,10 @@ attached to the Store and dial with both.
   upgrade <store>`, which adopts and settles it), `Unavailable` (the
   machine stopped or its worker of another build, fixes as for `compact`),
   `Unsupported` (an unrecognized source, a version with no step, a pre-2.0
-  Store, or one newer than this build; `fix: layerfs store remove <store>`
-  or `layerfs store disconnect <store>`, none for a newer Store), `Failed`
+  Store, or one newer than this build; `fix: layerfs store remove <store>`,
+  but none in builds after 2.0.1, or `layerfs store disconnect <store>`, but
+  in builds after 2.0.1 none for PostgreSQL 3 to 5; none for a newer Store),
+  `Failed`
   (a check before COMMIT, named). `Unknown` (a lost reply, a killed
   process) does not say whether the Store changed; its fix `layerfs store
   upgrade <store>` then answers `current` or does the work.
@@ -2384,7 +2410,7 @@ $ layerfs sandbox remove tests
 | `InUse` | held: running Sandboxes, mounted Workspaces, processes with the Store open, Stores on a machine |
 | `Busy` | an operation runs on the entity: a Store being moved, compacted, backed up, restored or removed, a machine being made, started, stopped or removed, a Sandbox being created or removed, a command running where a call needs none; the message names it (`op` id and phase) and its process (#536 §7.1), and the refusal carries `op` (`{name, phase, started_at}`) where the row says so; the long form's `detail` is `{entity: {kind, name}, phase, op}`. Also: another project is being added to the same Store; a Store's writable open met SQLite's busy lock before any effect (the open wrote nothing) |
 | `Unresolved` | an earlier operation on the entity ended with its outcome not known; its process is gone and its `op` stays. The message names the call that shows it (`store get`, `machine get`, `sandbox get`) and the one that clears it (`store remove`, `machine remove`, `sandbox remove`; a compaction's is `store compact`, with that `fix`); `detail` as for `Busy` |
-| `Conflict` | a merge or Commit conflict, or a head that moved; for `backup.restore`, the Store changed since its last backup or restore |
+| `Conflict` | a merge or Commit conflict, or a head that moved; for `backup.restore`, the Store changed since its last backup or restore, or (builds after 2.0.1) the file lacks what the Store holds |
 | `Dirty` | uncommitted changes stand in the way |
 | `Capacity` | a Sandbox's Workspace limit (a seventeenth Workspace); a `store move` target without room for the Store (the long form's `detail.needed`, `detail.free`); copying an image to a machine without room for it (`needed_bytes`, `free_bytes`, `path`, with `fix: layerfs machine prune <m> --unused`); no space left |
 | `InvalidInput` | the request is wrong for this name or kind (a file where a folder is needed, a reserved name, a write to `main`, a Commit prefix several Commits start with (`matches`), an edit text found more than once (`matches`), a cursor of another call or of other filters); nothing happened |

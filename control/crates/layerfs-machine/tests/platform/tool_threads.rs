@@ -57,10 +57,9 @@ fn thread_limit_a_host_command_whose_stream_threads_did_not_start_runs_nothing()
         let _ = std::fs::remove_dir_all(&token);
         return;
     };
-    // one task more than the user holds: on the parent commit the command
-    // takes it and its first reader thread then panics; here a reader takes
-    // it, the other is refused, and nothing is started
-    parent.deny_all_but(1);
+    // one thread: a reader takes it, the other is refused, and nothing is
+    // started
+    parent.admit_only(1);
     let line = parent.limited();
     let (refused, left) = line.split_once(" | ").unwrap_or_else(|| panic!("{line}"));
     assert_eq!(

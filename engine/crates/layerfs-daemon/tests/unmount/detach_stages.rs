@@ -1,56 +1,15 @@
-//! FP-21, stages a real mount can present that no test staged before (R8b
-//! track T-H; also R2-STEP-5). Specification section 11.2: detach and joined
-//! loops alone permit no revocation or Close, and "Any unestablished item
-//! returns Retained with the remaining owner/phase".
-//!
-//! 1. **Close retained.** The Workspace's owner lane has two Lifecycle slots
-//!    (`OwnerConfig::lifecycle_jobs_per_namespace`). The test keeps the
-//!    completion of exactly ONE of its own `State` observations. Normal
-//!    Unmount then detaches, drains and submits `Revoke`, which takes the
-//!    other slot; the product keeps that receipt while it submits Close
-//!    (`control/detach.rs`), so Close finds no slot and is refused
-//!    unattempted. The entry must be `Retained` at `Close` with the Revoke
-//!    receipt and the drain receipt kept.
-//! 2. **OPEN** and 3. **READDIR inside a provider read.** The Store is
-//!    composed from the public pieces `open_store` composes, with each read
-//!    session's pack persistence port behind `support/store_gate.rs` and no
-//!    shared canonical cache. Bounded reads of distinct stored inode values
-//!    displace the mounted reader's prepared values before the gate is armed;
-//!    pack and locator caches remain enabled. An external python3 process of
-//!    the command identity looks the file up (or opens the directory) while
-//!    the gate is open, and makes
-//!    its `open` (or its listing) after the test armed the gate: the request
-//!    is held inside its reader's provider call. Both are synchronous kernel
-//!    requests whose caller is blocked in its system call, so the product's
-//!    one plain detach attempt is answered busy by the kernel; what is
-//!    asserted is that each attempt has no effect, that nothing is revoked,
-//!    closed or retired while the consumer is inside the read, and that the
-//!    request then ends with its original outcome.
-//! 4. **FORGET units behind held Lifecycle credits at the detach.** Both
-//!    Lifecycle credits are held, so each FORGET unit the kernel sends (asked
-//!    for by reclaim of the test container's own memory cgroup, never a
-//!    system-wide cache drop) is parked before its decrement job. Normal
-//!    Unmount detaches and joins the loop with the units still parked. None
-//!    may be lost and nothing may be retired until they have run.
-//!
-//! NOT in scope here (plan section 6, each needs an owner ruling or has no
-//! producer): the `Join`, `Owner`, `Lane` and `Registry` stages. `Abort`
-//! belongs to forced teardown.
-//!
+//! An OPEN or READDIR parked in a Store read keeps its kernel and overlay ownership.
 //! Every hold is a real resource taken through a public API and returned by
 //! a guard on every path. Counts only; nothing is timed.
 #![cfg(target_os = "linux")]
 use crate::holds;
 use crate::installed;
 use crate::mounted;
+use crate::store_gate::{Gate, Gated};
 #[path = "../support/kernel/read_pressure.rs"]
 mod read_pressure;
-#[allow(dead_code)]
-#[path = "../support/gate/store.rs"]
-mod store_gate;
 use layerfs_daemon::{
     store::{Store, StoreReader},
-    workspace::Failure,
     OwnerClient,
 };
 use layerfs_fuse::request::Opcode;
@@ -58,12 +17,11 @@ use layerfs_history::HistoryCatalog;
 use layerfs_overlay::{CleanupState, KernelMount, KernelMountState, StoredCounts};
 use layerfs_persistence::SqliteHandles;
 use layerfs_protocol::daemon::{
-    Activity, ControlCode, MountPhase, MountWork, ReadyMount, Reply, WorkspaceToken,
+    Activity, MountPhase, MountWork, ReadyMount, Reply, WorkspaceToken,
 };
 use layerfs_storage::{port::PackPersistence, ReservationBlocks, Storage};
 use mounted::{mount_entry, Harness, COMMAND};
 use std::{
-    fmt::Debug,
     fs::{self},
     io::{BufRead, BufReader, Write},
     os::unix::{fs::PermissionsExt, process::CommandExt},
@@ -76,7 +34,6 @@ use std::{
     thread::{self},
     time::{Duration, Instant},
 };
-use store_gate::{Gate, Gated};
 
 /// Every bounded readiness or completion observation of the tests.
 const WAIT: Duration = Duration::from_secs(5);
@@ -95,16 +52,6 @@ fn before(what: &str, wait: Duration, mut condition: impl FnMut() -> bool) {
 }
 fn within(what: &str, condition: impl FnMut() -> bool) {
     before(what, WAIT, condition)
-}
-/// A bounded description of an original value for an evidence line.
-fn brief(value: &impl Debug) -> String {
-    let mut text = format!("{value:?}");
-    let mut end = text.len().min(900);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text.truncate(end);
-    text
 }
 /// Never leaves a kernel mount behind: if the test unwinds, one lazy
 /// umount(8) launched and reaped by the test detaches what is still there.
@@ -549,7 +496,7 @@ impl Staged {
             ..
         } = self;
         drop((open, caller, guard));
-        let closed = harness.try_unmount(helper).unwrap();
+        let closed = harness.release(helper).unwrap();
         assert_eq!(closed.reply, Reply::Unmounted(helper));
         drop(closed);
         harness.stop();
@@ -558,7 +505,7 @@ impl Staged {
     }
 }
 
-/// Normal Unmount beside one request held inside its Store read, and the
+/// Observe one request held inside its Store read, then check the
 /// request's own end afterwards.
 fn unmount_beside(held: Held) {
     let name = format!("FP-21 {held:?} in provider");
@@ -624,17 +571,8 @@ fn unmount_beside(held: Held) {
         )
     });
 
-    // Ten Unmounts beside the held request. Each makes its one plain detach
-    // attempt, which the kernel answers busy while the caller is in its
-    // system call: no effect, nothing revoked, closed or retired.
+    // Inspect the held request while its Store read is parked.
     for round in 0..10 {
-        match staged.harness.try_unmount(token) {
-            Err(Failure::Kernel(failure)) => checks.that(
-                (failure.code, failure.phase) == (ControlCode::Busy, "unmount:kernel"),
-                || format!("{name}: Unmount beside the held request: {failure:?}"),
-            ),
-            other => panic!("{name}: Unmount beside the held request: {}", brief(&other)),
-        }
         let status = staged.harness.status(token);
         let now = staged.work();
         let untouched = status.activity == Activity::Idle
@@ -645,7 +583,7 @@ fn unmount_beside(held: Held) {
             && mount_entry(&staged.ready.directory).is_some()
             && staged.caller().silent();
         checks.that(untouched, || {
-            format!("{name}: busy Unmount {round} had an effect: {status:?} {now:?}")
+            format!("{name}: status observation {round} had an effect: {status:?} {now:?}")
         });
     }
     checks.that(staged.live(), || {
@@ -654,13 +592,10 @@ fn unmount_beside(held: Held) {
     let counts = engine_rows(&staged.harness, staged.ready.token);
     checks.that(counts == staged.idle, || {
         format!(
-            "{name}: engine rows changed across the detach attempts: {:?} -> {counts:?}",
+            "{name}: engine rows changed during observation: {:?} -> {counts:?}",
             staged.idle
         )
     });
-    println!(
-        "{name}: 10 x Unmount=Busy@unmount:kernel phase=Ready admitted=1 gate_holding=1 engine_mount=Live cleanup=Live engine_rows=idle caller_blocked=true"
-    );
 
     // The read returns: the request ends with its original outcome.
     staged.gate.release();

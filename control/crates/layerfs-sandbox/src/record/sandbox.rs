@@ -1,4 +1,4 @@
-//! A Sandbox's record, `sandbox/<name>/record.json` (records layout 4,
+//! A Sandbox's record, `sandbox/<name>/record.json` (records layout 5,
 //! host mode and Sandbox environments): facts and at most one `op` intent
 //! (#536 §7.1). A Sandbox is an environment bound to no project: a create
 //! claims the name with its machine, the Workspaces each of its daemons
@@ -6,17 +6,16 @@
 //! (`sandbox.create`); its success records the backend, kernel route,
 //! runtime id, platform, runtime and image and drops the `op` in one write.
 //! Each Store's daemon in it is one entry of `daemons`
-//! ([`super::DaemonEntry`]), written `starting` before the mount that starts
-//! it is sent. A remove records its `op` (`sandbox.remove`) before it stops
+//! ([`super::DaemonEntry`]), written before the mount that starts it is
+//! sent. A remove records its `op` (`sandbox.remove`) before it stops
 //! the runtime. On `native` the side that runs the Sandbox adds what
 //! reopens its environment (`environment`) to the same file, and each
 //! daemon's record and keys in `daemon/<store>/`. The name is the folder's:
 //! one read finds it. A record of layout 3 (one project and one daemon) is
 //! refused with a recreate message ([`SandboxRecord::current`]); nothing
 //! migrates it.
-//! Its state is derived (`crate::status::state`, call surface 2.0); the one part a
-//! live read writes is why it is broken (`reason`, with the sentence in
-//! `error`) when `sandbox get` found it lost or not answering.
+//! Its state is derived (`crate::status::state`, call surface 2.0); a live
+//! read notes only when it observed the record, beside it.
 //!
 //! The record is typed (layerfs-project#108): each known field has its
 //! type, and the codec here ([`SandboxRecord::from_record`],
@@ -49,8 +48,12 @@ pub fn lock(home: &Path, name: &str) -> Result<EntityLock> {
 /// [`lock`] of the Sandbox folder `dir` (on `native` the home's, on a
 /// machine the worker's own), named `name` in its refusal.
 pub fn lock_in(dir: &Path, name: &str) -> Result<EntityLock> {
+    lock_within(dir, name, entity::WAIT)
+}
+
+pub(crate) fn lock_within(dir: &Path, name: &str, wait: std::time::Duration) -> Result<EntityLock> {
     let held = format!("Sandbox {name}'s record was being changed by another process");
-    entity::take(&dir.join("lock"), entity::WAIT, &held)
+    entity::take(&dir.join("lock"), wait, &held)
 }
 
 /// One fresh, ordered Sandbox generation of `home`'s Sandbox `name` on
@@ -84,7 +87,7 @@ fn generation(home: &Path, name: &str, machine: &str) -> Result<String> {
 
 /// The records layout a Sandbox record of this build carries (`layout`):
 /// environments bound to no project, one daemon per Store.
-pub const LAYOUT: i64 = 4;
+pub const LAYOUT: i64 = 5;
 
 /// The fields a Sandbox record knows.
 #[derive(Clone, Debug, PartialEq)]
@@ -109,8 +112,6 @@ enum Field {
     /// A namespaces Sandbox's own network: `lfs<id12> <address>/31`.
     Network(String),
     Environment(DaemonRecord),
-    Reason(String),
-    Error(String),
 }
 
 impl fields::Field for Field {
@@ -142,8 +143,6 @@ impl fields::Field for Field {
             "runtime_id" => Self::RuntimeId(text()?),
             "network" => Self::Network(text()?),
             "environment" => Self::Environment(DaemonRecord::decode(value)?),
-            "reason" => Self::Reason(text()?),
-            "error" => Self::Error(text()?),
             _ => return None,
         })
     }
@@ -169,8 +168,6 @@ impl fields::Field for Field {
             Self::RuntimeId(_) => "runtime_id",
             Self::Network(_) => "network",
             Self::Environment(_) => "environment",
-            Self::Reason(_) => "reason",
-            Self::Error(_) => "error",
         }
     }
 
@@ -195,9 +192,7 @@ impl fields::Field for Field {
             | Self::Backend(text)
             | Self::Route(text)
             | Self::RuntimeId(text)
-            | Self::Network(text)
-            | Self::Reason(text)
-            | Self::Error(text) => SdkValue::text(text),
+            | Self::Network(text) => SdkValue::text(text),
         }
     }
 }
@@ -260,6 +255,11 @@ impl SandboxRecord {
     /// The record of a started Sandbox: what its create answered
     /// (`started`), with its intent dropped.
     pub fn started(mut self, started: &Started) -> Self {
+        // A remote worker does not update the home's interrupted claim.
+        // Only a claim without runtime evidence can adopt the new layout.
+        if !self.current() && !self.outdated() {
+            self.fields.put("layout", SdkValue::Int(LAYOUT));
+        }
         self.fields.remove(intent::FIELD);
         for (field, value) in [
             ("id", &started.sandbox),
@@ -417,26 +417,35 @@ impl SandboxRecord {
     /// the Sandbox (the mount succeeded, or was refused after placement),
     /// `Some(false)` that the mount was refused before any daemon started,
     /// `None` that its outcome is unknown; `added` that this mount wrote
-    /// the entry `starting`. A daemon that runs is recorded `started`, and
-    /// recorded anew (holding at most `workspaces`) when its entry is gone:
-    /// another mount that wrote it may have been refused and dropped it
-    /// meanwhile, and the Store must still read as in use. Only the mount
-    /// that added a `starting` entry drops it on a refusal.
+    /// the entry. A daemon that runs is recorded anew (holding at most
+    /// `workspaces`) when its entry is gone: another mount that wrote it may
+    /// have been refused and dropped it meanwhile, and the Store must still
+    /// read as in use. A successful mount records the entry's `workspaces`
+    /// limit; only the mount that added an entry drops it on a pre-placement
+    /// refusal, and only while that limit is still absent, so it cannot drop
+    /// an entry whose daemon another mount has already recorded running.
+    /// `dials` is the
+    /// Store's `dial_revision` this mount carried, when its daemon is known
+    /// to dial that one (the mount succeeded), which the entry then keeps.
     pub fn after_mount(
         self,
         store: &str,
         workspaces: u32,
         (runs, added): (Option<bool>, bool),
+        dials: Option<&str>,
     ) -> Option<Self> {
         match (runs, self.daemon_of(store)) {
-            (Some(true), Some(entry)) if entry.is_starting() => {
-                Some(self.with_daemon_entry(entry.started()))
+            (Some(true), Some(entry))
+                if entry.workspaces() != Some(workspaces)
+                    || dials.is_some_and(|now| entry.dials() != Some(now)) =>
+            {
+                Some(self.with_daemon_entry(entry.with_workspaces(workspaces).dialling(dials)))
             }
             (Some(true), None) => {
-                let entry = DaemonEntry::starting(store, workspaces).started();
-                Some(self.with_daemon_entry(entry))
+                let entry = DaemonEntry::new(store, workspaces);
+                Some(self.with_daemon_entry(entry.dialling(dials)))
             }
-            (Some(false), Some(entry)) if added && entry.is_starting() => {
+            (Some(false), Some(entry)) if added && entry.workspaces().is_none() => {
                 Some(self.without_daemon(store))
             }
             _ => None,
@@ -623,38 +632,6 @@ impl SandboxRecord {
         })
     }
 
-    /// Why a live read found it broken (`lost`, `not_answering`), as recorded.
-    pub fn reason_word(&self) -> Option<&str> {
-        self.text(|f| match f {
-            Field::Reason(text) => Some(text),
-            _ => None,
-        })
-    }
-
-    /// The sentence behind its recorded `reason`.
-    pub fn error(&self) -> Option<&str> {
-        self.text(|f| match f {
-            Field::Error(text) => Some(text),
-            _ => None,
-        })
-    }
-
-    /// The record as a live read found it: broken for `reason` (a word)
-    /// with the sentence behind it, or, with none, not broken.
-    pub fn observed_as(mut self, broken: Option<(&str, &str)>) -> Self {
-        match broken {
-            Some((reason, error)) => {
-                self.fields.set(Field::Reason(reason.to_owned()));
-                self.fields.set(Field::Error(error.to_owned()));
-            }
-            None => {
-                self.fields.remove("reason");
-                self.fields.remove("error");
-            }
-        }
-        self
-    }
-
     /// What reopens its environment, when its record keeps that
     /// (`environment`, written by the side that runs it).
     pub fn environment(&self) -> Option<&DaemonRecord> {
@@ -665,7 +642,7 @@ impl SandboxRecord {
     }
 
     /// [`Self::environment`]: what reopens the Sandbox's runtime (records
-    /// layout 4: its environment; each daemon has its own record).
+    /// layout 5: its environment; each daemon has its own record).
     pub fn daemon(&self) -> Option<&DaemonRecord> {
         self.environment()
     }
@@ -676,10 +653,27 @@ impl SandboxRecord {
         (self.fields.kept("daemon")).and_then(DaemonRecord::decode)
     }
 
-    /// Whether it is a started record of an earlier layout (3): neither
-    /// this layout nor a create's claim, but a runtime id or a daemon.
+    /// Only a real layout-3 daemon can imply Docker by omitting its runtime.
+    /// An absent daemon is normal for a layout-4 worker environment.
+    pub(crate) fn obsolete_worker(&self) -> (bool, DaemonRecord) {
+        let daemon = self.layout_3_daemon();
+        let docker = self.retired() || daemon.as_ref().is_some_and(DaemonRecord::retired);
+        let record = daemon
+            .or_else(|| self.environment().cloned())
+            .unwrap_or_else(|| DaemonRecord::from_record(&SdkValue::Null));
+        (docker, record)
+    }
+
+    /// Whether it is a started record of an earlier layout: neither this
+    /// layout nor a create's claim, but an id, a runtime id, an environment
+    /// (a layout-4 worker or a create interrupted before its id write), or
+    /// a layout-3 daemon.
     pub fn outdated(&self) -> bool {
-        !self.current() && (self.id().is_some() || self.layout_3_daemon().is_some())
+        !self.current()
+            && (self.id().is_some()
+                || self.layout_3_daemon().is_some()
+                || self.runtime_id().is_some()
+                || self.environment().is_some())
     }
 
     /// The container of a Sandbox recorded under the retired docker

@@ -22,10 +22,10 @@
 //! * an idle writer terminated: the next mount sees the closed connection
 //!   before it sends anything and reopens the writer once
 //!   (`session/reopen.rs`); both mounts and their reads work and no key
-//!   stays (before the reopen existed both were refused);
-//! * an idle reader aged past the threshold whose peer went silent: the
-//!   mount's check gives up after its 5 s cap and opens a fresh reader, so
-//!   the first read does not stall.
+//!   stays (before the reopen existed both were refused).
+//!
+//! An idle reader aged past the threshold whose peer went silent is
+//! `reader_idle.rs`'s: the client sees the same whether its backend lives.
 //!
 //! `container_restart` restarts the private test container
 //! (`LFS768_RESTART_CONTAINER` names it, `lfs-768c-pg` for the tester's
@@ -123,23 +123,9 @@ struct Proxied {
 }
 
 fn open_proxied(store: &TestStore) -> Proxied {
-    open_proxied_with(store, layerfs_persistence::READER_IDLE_CHECK_MS)
-}
-
-/// [`open_proxied`] with readers checked by query once idle `idle_check_ms`.
-fn open_proxied_with(store: &TestStore, idle_check_ms: u32) -> Proxied {
     let (url, _) = store.postgres.clone().unwrap();
     let (proxy, proxied) = FaultProxy::start(&url);
-    let layerfs_persistence::StoreSelection::Postgres(mut selection) =
-        store.selection_via(&proxied)
-    else {
-        unreachable!("a PostgreSQL Store");
-    };
-    selection.reader_idle_check_ms = idle_check_ms;
-    let service = Service::open(
-        store,
-        layerfs_persistence::StoreSelection::Postgres(selection),
-    );
+    let service = Service::open(store, store.selection_via(&proxied));
     let writer = proxy.pids()[0].expect("the writer's pid");
     let before_prepare = proxy.pids().len();
     service.service.opened.prepare_mounts().unwrap();
@@ -198,10 +184,15 @@ fn an_idle_reader_terminated_between_mounts() {
     let started = Instant::now();
     let bound = p.service.try_bind(branch);
     let mount_ms = started.elapsed().as_millis();
+    let first = bound
+        .as_ref()
+        .map(|workspace| read(workspace, 1))
+        .unwrap_or(Err("-".into()));
+    // The pool reader is borrowed and checked at bind or at the first cold read.
     let opened = reader_connects(&p.service) - connects;
-    let (first, second, third) = match &bound {
-        Ok(workspace) => (read(workspace, 1), read(workspace, 2), read(workspace, 3)),
-        Err(_) => (Err("-".into()), Err("-".into()), Err("-".into())),
+    let (second, third) = match &bound {
+        Ok(workspace) => (read(workspace, 2), read(workspace, 3)),
+        Err(_) => (Err("-".into()), Err("-".into())),
     };
     println!(
         "T768_STALE_IDLE {{\"terminated\":{idle:?},\"mount\":\"{}\",\"mount_ms\":{mount_ms},\"reader_connects_at_mount\":{opened},\"read1\":\"{}\",\"read2\":\"{}\",\"read3\":\"{}\"}}",
@@ -259,9 +250,11 @@ fn a_mounted_workspace_reader_terminated() {
     }
     std::thread::sleep(Duration::from_millis(200));
     let reopens = reader_work(&p.service).reopens;
+    let reader_connects_before = reader_connects(&p.service);
     let first = read(&workspace, 1);
     let second = read(&workspace, 2);
     let reopened = reader_work(&p.service).reopens - reopens;
+    let new_pool_connects = reader_connects(&p.service) - reader_connects_before;
     let connects = reader_connects(&p.service);
     let unmounted = p.service.try_unmount(workspace);
     let keys = mount_keys(&store, branch);
@@ -293,9 +286,16 @@ fn a_mounted_workspace_reader_terminated() {
     fresh_mounts_and_reads(&store, branch, 4);
     assert!(
         first.is_ok() && second.is_ok(),
-        "the reads after the reader reopened: {first:?} {second:?}"
+        "the reads after the pooled reader replacement: {first:?} {second:?}"
     );
-    assert_eq!(reopened, 1, "the reader reopened once");
+    // #394: checkout's `usable()` check replaces a dead pooled reader with a
+    // fresh pool connection before lending (0 reopens), or the reader reopens
+    // once in a call if termination arrived after checkout: one replacement.
+    assert_eq!(
+        new_pool_connects + reopened,
+        1,
+        "one reader replacement (new pool connects {new_pool_connects}, reopens {reopened})"
+    );
     assert!(unmounted.is_ok(), "the unmount: {unmounted:?}");
     // The writer released the mount intent.
     assert_eq!(
@@ -422,102 +422,4 @@ fn container_restart() {
     );
     service.abandon();
     fresh_mounts_and_reads(&store, branch, 4);
-}
-
-/// An idle reader whose peer goes silent (no FIN, no reply: a half-open
-/// connection, as a NAT timeout or a lost server host leaves it), emulated
-/// by the proxy holding that connection's replies for `HOLD` before it
-/// delivers them. Readers are checked by query once idle `IDLE_MS`, and the
-/// reader is aged past it before each mount: the clean run finds where the
-/// check's reply falls, the faulted run holds it there. The mount's check
-/// gives up after its 5 s cap and opens a fresh reader, so the first read
-/// answers at once instead of waiting for the held reply.
-#[test]
-fn an_idle_reader_whose_peer_went_silent() {
-    use fault_proxy::Fault;
-    use layerfs_persistence::READER_CHECK_TIMEOUT;
-    const HOLD: Duration = Duration::from_secs(8);
-    const IDLE_MS: u32 = 200;
-    let age = || std::thread::sleep(Duration::from_millis(u64::from(IDLE_MS) + 100));
-    let Some(store) = store("t768-stale-silent") else {
-        return;
-    };
-    let branch = store.fork("work");
-    let mut admin = store.admin();
-    let p = open_proxied_with(&store, IDLE_MS);
-    let warm = p.service.bind(branch);
-    p.service.unmount(warm);
-    let readers = p.readers(&mut admin);
-    assert_eq!(readers.len(), 1, "one idle reader: {readers:?}");
-    let pids = p.proxy.pids();
-    let reader = pids
-        .iter()
-        .position(|pid| *pid == Some(readers[0]))
-        .unwrap();
-    // A clean aged mount: where the idle reader's first reply (the check's)
-    // falls.
-    age();
-    p.proxy.arm(None);
-    let clean = p.service.bind(branch);
-    let window = p.proxy.disarm();
-    read(&clean, 0).unwrap();
-    p.service.unmount(clean);
-    let target = window
-        .log
-        .iter()
-        .position(|(c, _)| *c == reader)
-        .expect("the aged reader is checked at the mount") as u64;
-    age();
-    let connects = reader_connects(&p.service);
-    p.proxy.arm(Some((target, Fault::Pause)));
-    let (bound, mount_ms, first, read_ms) = std::thread::scope(|scope| {
-        // The peer speaks again after HOLD (the proxy delivers what it held).
-        scope.spawn(|| {
-            std::thread::sleep(HOLD);
-            p.proxy.release();
-        });
-        let started = Instant::now();
-        let bound = p.service.try_bind(branch);
-        let mount_ms = started.elapsed().as_millis();
-        let started = Instant::now();
-        let first = bound
-            .as_ref()
-            .map(|w| read(w, 1))
-            .unwrap_or(Err("-".into()));
-        let read_ms = started.elapsed().as_millis();
-        (bound, mount_ms, first, read_ms)
-    });
-    let fired = p.proxy.disarm().fired;
-    let opened = reader_connects(&p.service) - connects;
-    let second = bound
-        .as_ref()
-        .map(|w| read(w, 2))
-        .unwrap_or(Err("-".into()));
-    println!(
-        "T768_STALE_SILENT {{\"target\":{target},\"fired\":{:?},\"mount\":\"{}\",\"mount_ms\":{mount_ms},\"read1\":\"{}\",\"read1_ms\":{read_ms},\"read2\":\"{}\",\"reader_connects_at_mount\":{opened}}}",
-        fired.as_ref().map(|f| (f.at, f.connection)),
-        short(&bound.as_ref().map(|_| ())),
-        short(&first),
-        short(&second)
-    );
-    if let Ok(workspace) = bound {
-        let _ = p.service.try_unmount(workspace);
-    }
-    p.service.abandon();
-    assert_eq!(
-        fired.map(|f| f.connection),
-        Some(reader),
-        "the check's reply was held"
-    );
-    let cap = READER_CHECK_TIMEOUT.as_millis();
-    assert!(
-        mount_ms >= cap && mount_ms < HOLD.as_millis(),
-        "the mount waited the check's cap, not the silent peer: {mount_ms} ms"
-    );
-    assert_eq!(opened, 1, "a fresh reader serves the mount");
-    assert!(first.is_ok() && second.is_ok(), "{first:?} {second:?}");
-    assert!(
-        read_ms < 2_000,
-        "the first read does not stall: {read_ms} ms"
-    );
 }

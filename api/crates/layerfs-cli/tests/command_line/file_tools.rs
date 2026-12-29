@@ -1,5 +1,5 @@
 //! One Agent-style Branch session through the real CLI.
-use crate::common::{bare_layerfs, run, run_with_stdin, tempdir, text};
+use crate::common::{bare_layerfs, remove_home, run, run_with_stdin, tempdir, text};
 use layerfs_home::json;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -462,7 +462,7 @@ fn an_agent_reads_searches_and_changes_a_branch_without_a_mount() {
     );
 
     std::fs::remove_dir_all(source).unwrap();
-    std::fs::remove_dir_all(home).unwrap();
+    remove_home(&home);
 }
 
 fn head_of(home: &Path) -> String {
@@ -610,7 +610,7 @@ fn two_writers_of_one_path_are_refused_by_the_path_guards() {
     assert_eq!(json::parse(&race).unwrap().get_text("text"), Some(won[0]));
 
     std::fs::remove_dir_all(source).unwrap();
-    std::fs::remove_dir_all(home).unwrap();
+    remove_home(&home);
 }
 
 /// A refused change of `file apply`, or a refused pair of `file edit`, is
@@ -676,6 +676,39 @@ fn a_refused_change_is_named_and_the_echo_is_cut() {
         Some("the old text is not in /app.js")
     );
 
+    // The second pair sees the first pair's new lines. Neither is committed.
+    let edits = [
+        "/app.js",
+        "--old-string",
+        "one",
+        "--new-string",
+        "one\nvalue=5000;\nvalue=5000;",
+        "--old-string",
+        "value=5000;",
+        "--new-string",
+        "none",
+        "--json",
+        "--detail",
+    ];
+    let ambiguous = refused_json(file(&home, "edit", &edits, b""));
+    assert_eq!(ambiguous.get_text("error"), Some("InvalidInput"));
+    assert_eq!(ambiguous.get_int("matches"), Some(2));
+    assert_eq!(
+        ambiguous.get_text("message"),
+        Some("--old-string 2 of 2: the old text occurs 2 times in /app.js\nat lines 2, 3; replace all of them or give more context")
+    );
+    let change = br#"[{"op":"edit","path":"/app.js","old_string":"one","new_string":"one\nvalue=5000;"},{"op":"edit","path":"/app.js","old_string":"value=3000;","new_string":"none"}]"#;
+    let near = refused_json(file(&home, "apply", &["--json"], change));
+    assert_eq!(
+        near.get_text("message"),
+        Some("changes[1] (edit /app.js): the old text is not in /app.js\nclosest match\n1| one\n2| value=5000;\n3| two")
+    );
+    let original = ok(file(&home, "read", &["/app.js", "--json"], b""));
+    assert_eq!(
+        json::parse(&original).unwrap().get_text("text"),
+        Some("one\ntwo\n")
+    );
+
     // 30 lines replaced: 60 changed lines, 20 echoed, the rest counted
     let before = (1..=30).fold(String::new(), |mut out, n| {
         let _ = writeln!(out, "{n}");
@@ -697,7 +730,7 @@ fn a_refused_change_is_named_and_the_echo_is_cut() {
     );
 
     std::fs::remove_dir_all(source).unwrap();
-    std::fs::remove_dir_all(home).unwrap();
+    remove_home(&home);
 }
 
 /// The whole text of `path` on Branch dev at its head, page by page as the
@@ -833,5 +866,5 @@ fn cp_from_main_takes_a_whole_file_that_one_read_would_cut() {
         "{message}"
     );
     std::fs::remove_dir_all(source).unwrap();
-    std::fs::remove_dir_all(home).unwrap();
+    remove_home(&home);
 }

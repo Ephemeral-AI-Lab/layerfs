@@ -5,7 +5,11 @@ use crate::proof;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-fn check_readers(callers: usize, accepted: i64) {
+#[test]
+#[ignore = "load: tools/run_tests.py load"]
+fn twenty_cli_reads_clear_the_backlog_and_leave_management_available() {
+    // the worker accepts 16 callers and runs 8; the rest wait to be accepted
+    let (callers, accepted) = (20, 16);
     let home = proof::create();
     let before = proof::commits(&home);
     let mut worker = home.start();
@@ -48,22 +52,14 @@ fn check_readers(callers: usize, accepted: i64) {
 }
 
 #[test]
-fn ten_cli_reads_share_the_real_warm_store() {
-    check_readers(10, 10);
-}
-
-#[test]
-fn twenty_cli_reads_clear_the_backlog_and_leave_management_available() {
-    check_readers(20, 16);
-}
-
-#[test]
 fn callers_queued_behind_slow_calls_wait_past_the_hello_deadline() {
     // §16.1 C7: 8 calls hold every ordinary thread for longer than the
     // 10 s hello deadline; 8 more wait accepted and 4 in the listen queue.
     let home = proof::create();
     let before = proof::commits(&home);
     let mut worker = home.start();
+    // read only once this worker is up, or the CLI would start its own
+    home.ping();
     proof::assert_reads(proof::spawn_reads(&home, 1, false));
     let gate = proof::lock_store(&home);
     let reads = proof::spawn_reads(&home, 20, false);
@@ -85,10 +81,13 @@ fn callers_queued_behind_slow_calls_wait_past_the_hello_deadline() {
 
 #[test]
 fn a_caller_behind_a_wedged_worker_is_refused_before_sending() {
-    // §11: a caller that gets no hello within its 30 s bound is refused
-    // `Unavailable` naming the load, and nothing was sent. Runs about 31 s.
+    // §11: a caller that gets no hello within its bound is refused
+    // `Unavailable` naming the load, and nothing was sent. The bound is
+    // three times the ready wait, shortened here to 2 s.
     let home = proof::create();
     let mut worker = home.start();
+    // read only once this worker is up, or the CLI would start its own
+    home.ping();
     proof::assert_reads(proof::spawn_reads(&home, 1, false));
     let signal = |name: &str| {
         let status = std::process::Command::new("kill")
@@ -103,6 +102,7 @@ fn a_caller_behind_a_wedged_worker_is_refused_before_sending() {
         .args(["file", "read", "shop/api", "main", "/hello", "--json"])
         .env("LAYERFS_ROOT", crate::root::root_of(&home.paths.home))
         .env("LAYERFS_CALLER", crate::fixture::CALLER)
+        .env("LAYERFS_TEST_HOST_READY_MS", "2000")
         .env_remove("LAYERFS_TRACE")
         .env_remove("LAYERFS_TRACE_STEP")
         .stdin(Stdio::null())
@@ -111,7 +111,7 @@ fn a_caller_behind_a_wedged_worker_is_refused_before_sending() {
         .spawn()
         .unwrap();
     while read.try_wait().unwrap().is_none() {
-        if began.elapsed() > Duration::from_secs(45) {
+        if began.elapsed() > Duration::from_secs(15) {
             let _ = read.kill();
             signal("-CONT");
             panic!("the queued read was not bounded");
@@ -131,9 +131,12 @@ fn a_caller_behind_a_wedged_worker_is_refused_before_sending() {
     let refusal = layerfs_home::json::parse(text.trim()).unwrap();
     assert_eq!(refusal.get_text("error"), Some("Unavailable"), "{text}");
     let message = refusal.get_text("message").unwrap_or_default();
-    assert!(message.contains("no call thread was free"), "{text}");
+    assert!(
+        message.contains("no call thread was free within 6 s"),
+        "{text}"
+    );
     assert!(message.contains("no operation was sent"), "{text}");
-    assert!(waited >= Duration::from_secs(29), "{waited:?}");
+    assert!(waited >= Duration::from_secs(6), "{waited:?}");
     // The resumed worker serves the next call.
     proof::assert_reads(proof::spawn_reads(&home, 1, false));
     home.drain();

@@ -29,10 +29,13 @@ pub use construction::operation::{
 };
 pub use construction::operation::{
     build_filesystem_streamed_backed, build_filesystem_streamed_backed_timed,
-    update_filesystem_streamed_backed, update_filesystem_streamed_backed_timed,
+    update_filesystem_backed, update_filesystem_streamed_backed,
+    update_filesystem_streamed_backed_timed,
 };
 pub use construction::validate::checked::{check, CheckedInput, FilesystemTopology};
+pub use name::bytes::NameBytes;
 pub use name::identity::{InodeIdentity, InodeScope};
+pub use name::number::{inode_number, inode_serial, InodeNumberRefusal, ROOT_INODE};
 pub use name::path::{LogicalPath, PathName};
 pub use name::symlink::SymlinkTarget;
 pub use objects::{FilesystemObjects, FilesystemPhases, ObjectWork};

@@ -257,7 +257,9 @@ impl Default for Companions {
 }
 /// How a CREATE that found the companion already held is traced: an UNCHECKED
 /// create with an explicit size truncates the body every name of the inode
-/// shares, and a GUARDED or EXCLUSIVE one is answered `NFS3ERR_EXIST`.
+/// shares, a GUARDED one is answered `NFS3ERR_EXIST`, and an EXCLUSIVE one
+/// with a matching verifier returns the companion unchanged (otherwise
+/// `NFS3ERR_EXIST`).
 fn opening(how: &How) -> &'static str {
     match how {
         How::Unchecked(sattr) if sattr.size.is_some() => "existing-truncate",
@@ -371,10 +373,13 @@ impl Kernel {
         }
     }
     /// CREATE of an already-held companion name: UNCHECKED applies its size,
-    /// as an open with truncation would; GUARDED and EXCLUSIVE find it taken.
+    /// as an open with truncation would; GUARDED finds it taken, and EXCLUSIVE
+    /// returns it unchanged when its verifier matches the one remembered for
+    /// this name, else `NFS3ERR_EXIST`.
     fn companion_open(
         &self,
         serial: u64,
+        named: &(u64, Vec<u8>),
         how: How,
         directory: Wcc,
         mut companions: std::sync::MutexGuard<'_, Companions>,
@@ -383,19 +388,33 @@ impl Kernel {
         let stat = Companions::stat(serial, &companions.files[&serial]);
         companions.use_serial(serial);
         drop(companions);
-        let How::Unchecked(sattr) = how else {
-            return Err(Status::Exist);
-        };
-        match sattr.size {
-            Some(size) => {
-                let sized = Sattr {
-                    size: Some(size),
-                    ..Sattr::default()
-                };
-                let (stat, _) = self.companion_setattr(stat.serial, sized, None, tickets)?;
-                Ok((stat, directory))
+        match how {
+            How::Exclusive(verifier) => {
+                // RFC 1813: a retransmission with the same verifier returns the
+                // existing companion unchanged; another verifier finds it taken.
+                if self
+                    .table()
+                    .verifiers
+                    .get(named)
+                    .is_some_and(|(stored, recorded, _)| *stored == verifier && *recorded == serial)
+                {
+                    Ok((stat, directory))
+                } else {
+                    Err(Status::Exist)
+                }
             }
-            None => Ok((stat, directory)),
+            How::Unchecked(sattr) => match sattr.size {
+                Some(size) => {
+                    let sized = Sattr {
+                        size: Some(size),
+                        ..Sattr::default()
+                    };
+                    let (stat, _) = self.companion_setattr(stat.serial, sized, None, tickets)?;
+                    Ok((stat, directory))
+                }
+                None => Ok((stat, directory)),
+            },
+            How::Guarded(_) => Err(Status::Exist),
         }
     }
     /// CREATE of an AppleDouble name.
@@ -416,7 +435,7 @@ impl Kernel {
         let (held, route) = companions.resolve_route(&named, main);
         if let Some(serial) = held {
             trace::companion("CREATE", parent, name, main, route, held, opening(&how));
-            return self.companion_open(serial, how, directory, companions, tickets);
+            return self.companion_open(serial, &named, how, directory, companions, tickets);
         }
         // At the index bound, reclaim the companions no name reaches any more
         // first, outside this lock.
@@ -432,7 +451,7 @@ impl Kernel {
             let (held, route) = companions.resolve_route(&named, main);
             if let Some(serial) = held {
                 trace::companion("CREATE", parent, name, main, route, held, opening(&how));
-                return self.companion_open(serial, how, directory, companions, tickets);
+                return self.companion_open(serial, &named, how, directory, companions, tickets);
             }
         }
         if !companions.admits(None, true) {
@@ -490,6 +509,10 @@ impl Kernel {
         companions.attach(serial, file);
         drop(companions);
         self.names_detached.fetch_add(1, Ordering::Relaxed);
+        if let How::Exclusive(verifier) = how {
+            self.table()
+                .remember_verifier((parent, name.to_vec()), verifier, serial);
+        }
         Ok((stat, directory))
     }
     /// REMOVE of a companion name, with the directory's `wcc_data`; `None`
@@ -538,15 +561,20 @@ impl Kernel {
                 false => "companion-dropped",
             },
         );
-        let spilled = {
+        let (spilled, dropped) = {
             let mut companions = self.companions();
             if kept {
                 companions.drop_name(serial, &named);
-                Vec::new()
+                (Vec::new(), None)
             } else {
-                companions.take_serial(serial).into_iter().collect()
+                let dropped = companions.files.contains_key(&serial).then_some(serial);
+                let spilled = companions.take_serial(serial).into_iter().collect();
+                (spilled, dropped)
             }
         };
+        if let Some(serial) = dropped {
+            self.table().forget_verifier_serial(serial);
+        }
         unlink_paths(spilled);
         Some(self.directory_wcc(parent))
     }
@@ -585,7 +613,7 @@ impl Kernel {
         paired.extend_from_slice(b"._");
         paired.extend_from_slice(name);
         let named = (parent, paired);
-        let spilled = {
+        let (spilled, dropped) = {
             let mut companions = self.companions();
             let Some(&serial) = companions.names.get(&named) else {
                 return;
@@ -607,21 +635,31 @@ impl Kernel {
                 },
             );
             match of_inode {
-                true => None,
-                false => companions.take_serial(serial),
+                true => (None, None),
+                false => {
+                    let dropped = companions.files.contains_key(&serial).then_some(serial);
+                    (companions.take_serial(serial), dropped)
+                }
             }
         };
+        if let Some(serial) = dropped {
+            self.table().forget_verifier_serial(serial);
+        }
         unlink_paths(spilled);
     }
     /// Drops the companion of inode `main`, whose last name is gone.
     pub(crate) fn companion_drop_inode(&self, main: u64) {
-        let spilled = {
+        let (spilled, dropped) = {
             let mut companions = self.companions();
             let Some(serial) = companions.inodes.get(&main).copied() else {
                 return;
             };
-            companions.take_serial(serial)
+            let dropped = companions.files.contains_key(&serial).then_some(serial);
+            (companions.take_serial(serial), dropped)
         };
+        if let Some(serial) = dropped {
+            self.table().forget_verifier_serial(serial);
+        }
         unlink_paths(spilled);
     }
     /// LINK of a companion name: the same companion under another AppleDouble
@@ -761,6 +799,7 @@ impl Kernel {
             }
         }
         let mut replaced_path = None;
+        let mut replaced_serial = None;
         {
             let mut companions = self.companions();
             let Some(mut file) = companions.detach(serial) else {
@@ -770,6 +809,9 @@ impl Kernel {
             companions.unindex(serial, &file);
             if let Some(replaced) = companions.resolve(&target, to_main) {
                 if replaced != serial {
+                    if companions.files.contains_key(&replaced) {
+                        replaced_serial = Some(replaced);
+                    }
                     replaced_path = companions.take_serial(replaced);
                 }
             }
@@ -793,6 +835,9 @@ impl Kernel {
             companions.index(serial, &file);
             companions.attach(serial, file);
             companions.unreserve(serial);
+        }
+        if let Some(replaced) = replaced_serial {
+            self.table().forget_verifier_serial(replaced);
         }
         unlink_paths(replaced_path);
         Ok(())

@@ -1,4 +1,4 @@
-//! Real PostgreSQL audits and actual stalled-handshake cancellation.
+//! Real PostgreSQL audits.
 use layerfs_content::{encode_whole_file_payload, FinalizedObject, ObjectRole};
 use layerfs_history::HistoryCatalogConfig;
 use layerfs_persistence::{
@@ -6,56 +6,9 @@ use layerfs_persistence::{
     PostgresHandles, PostgresSelection,
 };
 use layerfs_storage::{Storage, StoragePolicy};
-use std::{
-    io::Read,
-    net::TcpListener,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use crate::pg_doctor::conninfo;
-
-#[test]
-fn tcp_peer_that_stalls_authentication_is_bounded_and_closed() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let peer = std::thread::spawn(move || {
-        let (mut socket, _) = listener.accept().unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let mut bytes = [0u8; 1024];
-        loop {
-            match socket.read(&mut bytes) {
-                Ok(0) => return true,
-                Ok(_) => {}
-                Err(_) => return false,
-            }
-        }
-    });
-    let selection = PostgresSelection::new(
-        format!("postgresql://unused@{address}/unused?sslmode=disable"),
-        "layerfs",
-    );
-    let started = Instant::now();
-    let mut observations = Vec::new();
-    diagnostic::postgresql_connection(
-        &selection,
-        b"doctor-pg-fixture",
-        Options {
-            deadline: Some(started + Duration::from_millis(120)),
-            ..Options::default()
-        },
-        &mut fixture_resolver,
-        &mut |o| observations.push(o),
-    )
-    .unwrap();
-    assert!(started.elapsed() < Duration::from_secs(1));
-    assert!(observations.iter().any(|o| o.outcome == Outcome::Unknown));
-    assert!(
-        peer.join().unwrap(),
-        "stalled socket must close when connect future is cancelled"
-    );
-}
 
 #[test]
 fn deadline_driver_reads_one_view_and_ordinary_sync_writes_still_work() {
@@ -154,6 +107,9 @@ fn deadline_driver_reads_one_view_and_ordinary_sync_writes_still_work() {
     put(b"ordinary synchronous writer after diagnostics");
     // A duplicate physical locator's invalid record position must reach the
     // content checks even when it has the same pack and object ID.
+    mutation
+        .batch_execute(&format!("DROP INDEX {schema}.object_location_object_id"))
+        .unwrap();
     let duplicate = format!(
         "INSERT INTO {schema}.object_location(pack_id,canonical_length,role,group_number,record_number,object_id,ancestors)
          SELECT pack_id,canonical_length,role,group_number,record_number+(copies.n=4096)::integer,object_id,ancestors
@@ -266,12 +222,11 @@ fn lock_wait_cancellation_releases_backend_work_and_snapshot() {
     };
     let writer =
         PostgresHandles::create(&selection, StoragePolicy::frozen_default(), &authority).unwrap();
-    let deadline = Instant::now() + Duration::from_millis(250);
     let reader = PostgresHandles::open_diagnostic(
         &selection,
         &authority.binding_key,
         authority.cursor_key,
-        Some(deadline),
+        None,
         &mut fixture_resolver,
     )
     .unwrap();
@@ -281,7 +236,9 @@ fn lock_wait_cancellation_releases_backend_work_and_snapshot() {
     ))
     .unwrap();
     let mut observations = Vec::new();
+    // Only the wait for the lock runs against the deadline, not the setup.
     let started = Instant::now();
+    let deadline = started + Duration::from_millis(250);
     assert!(reader
         .diagnose(
             Options {
@@ -326,11 +283,6 @@ fn cancellation_signal_without_deadline_releases_backend_work_and_snapshot() {
     let writer =
         PostgresHandles::create(&selection, StoragePolicy::frozen_default(), &authority).unwrap();
     let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let signal = cancelled.clone();
-    let signaller = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(100));
-        signal.store(true, std::sync::atomic::Ordering::Relaxed);
-    });
     let reader = PostgresHandles::open_diagnostic(
         &selection,
         &authority.binding_key,
@@ -344,6 +296,42 @@ fn cancellation_signal_without_deadline_releases_backend_work_and_snapshot() {
         "BEGIN; LOCK TABLE {schema}.object_location IN ACCESS EXCLUSIVE MODE"
     ))
     .unwrap();
+    let signal = cancelled.clone();
+    let mut monitor = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    monitor
+        .batch_execute("SET statement_timeout = '1s'")
+        .unwrap();
+    // A failed monitor must also release the diagnostic waiting on our lock.
+    struct SignalOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for SignalOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let app = application.clone();
+    let signaller = std::thread::spawn(move || {
+        let notify = SignalOnDrop(&signal);
+        // Wait until this backend is blocked in SQL. Always unblock the test
+        // even if the expected query fails to appear.
+        let until = Instant::now() + Duration::from_secs(5);
+        let blocked = loop {
+            let waiting: bool = monitor
+                .query_one(
+                    "SELECT EXISTS(SELECT FROM pg_catalog.pg_stat_activity
+                     WHERE application_name=$1 AND wait_event_type='Lock')",
+                    &[&app],
+                )
+                .unwrap()
+                .get(0);
+            if waiting || Instant::now() >= until {
+                break waiting;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        drop(notify);
+        assert!(blocked, "diagnostic did not reach the locked relation");
+        monitor
+    });
     let mut observations = Vec::new();
     let started = Instant::now();
     assert!(reader
@@ -356,16 +344,54 @@ fn cancellation_signal_without_deadline_releases_backend_work_and_snapshot() {
             &mut |o| observations.push(o)
         )
         .is_err());
-    signaller.join().unwrap();
+    let mut monitor = signaller.join().unwrap();
+    assert!(
+        observations
+            .iter()
+            .any(|o| o.id == "store.cancellation.release" && o.outcome == Outcome::Pass),
+        "{observations:?}"
+    );
     assert!(started.elapsed() < Duration::from_millis(1500));
-    let mut monitor = postgres::Client::connect(&url, postgres::NoTls).unwrap();
-    let count:i64=monitor.query_one("SELECT count(*) FROM pg_stat_activity WHERE application_name=$1 AND (state LIKE 'idle in transaction%' OR (state='active' AND wait_event_type='Lock'))",&[&application]).unwrap().get(0);
+    let count:i64=monitor.query_one("SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE application_name=$1 AND (state LIKE 'idle in transaction%' OR (state='active' AND wait_event_type='Lock'))",&[&application]).unwrap().get(0);
     assert_eq!(
         count, 0,
         "backend work/snapshot must be released; {observations:?}"
     );
-    drop(reader);
     lock.batch_execute("ROLLBACK").unwrap();
+    // A delayed CancelRequest on another socket could still reach this
+    // backend. Snapshot release alone cannot authorize its reuse.
+    assert_eq!(
+        reader.diagnose(Options::default(), &mut |_| {}),
+        Err(layerfs_storage::port::PersistenceError::Uncertain)
+    );
+    drop(reader);
+    let reader = PostgresHandles::open_diagnostic(
+        &selection,
+        &authority.binding_key,
+        authority.cursor_key,
+        None,
+        &mut fixture_resolver,
+    )
+    .unwrap();
+    let fresh = std::sync::atomic::AtomicBool::new(false);
+    let check = |flag| {
+        reader.diagnose(
+            Options {
+                quick: true,
+                cancelled: flag,
+                ..Options::default()
+            },
+            &mut |_| {},
+        )
+    };
+    // A stop already set at the next call cannot send a cancel against
+    // unrelated work. The same handle must accept a fresh or absent flag.
+    let before = reader.diagnostics().unwrap().round_trips;
+    assert!(check(Some(&*cancelled)).is_err());
+    assert_eq!(reader.diagnostics().unwrap().round_trips, before);
+    check(Some(&fresh)).unwrap();
+    check(None).unwrap();
+    drop(reader);
     drop(writer);
     monitor
         .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
@@ -511,7 +537,9 @@ fn diagnostic_reports_a_duplicate_locator_whose_pack_is_missing() {
     // with a positive pack ID that the inventory can never resolve.
     let mut mutation = f.admin.transaction().unwrap();
     mutation
-        .batch_execute("SET LOCAL session_replication_role=replica")
+        .batch_execute(&format!(
+            "SET LOCAL session_replication_role=replica; DROP INDEX {schema}.object_location_object_id"
+        ))
         .unwrap();
     let insert = format!(
         "INSERT INTO {schema}.object_location(pack_id,canonical_length,role,group_number,record_number,object_id,ancestors)

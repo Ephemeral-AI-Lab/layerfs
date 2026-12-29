@@ -1,11 +1,15 @@
 //! One PostgreSQL connection per session, with TLS and counted work.
-use super::{profile::Settings, rows};
-use crate::backend::postgresql::server::status::PostgresStatusError;
+use super::{
+    first::Ahead,
+    profile::Settings,
+    rows,
+    tls::{self, Tls},
+};
+use crate::backend::postgresql::{history::mount, server::status::PostgresStatusError};
 use crate::backend::{admission::Admission, error::BackendError};
 use crate::{PostgresSelection, SqlWork};
 use layerfs_storage::StoragePolicy;
-use postgres::{Client, NoTls, SimpleQueryMessage, SimpleQueryRow, Statement};
-use postgres_native_tls::MakeTlsConnector;
+use postgres::{Client, SimpleQueryMessage, SimpleQueryRow, Statement};
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -17,7 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio_postgres::{
-    config::{Host, LoadBalanceHosts, SslMode},
+    config::{Host, LoadBalanceHosts},
     Config,
 };
 
@@ -26,7 +30,7 @@ const STATEMENT_CACHE: usize = 256;
 
 pub(crate) struct State {
     pub(crate) client: super::driver::Driver,
-    statements: HashMap<String, Statement>,
+    pub(super) statements: HashMap<String, Statement>,
     pub(crate) quarantined: bool,
     pub(crate) work: SqlWork,
     /// The backend of the current connection as the open's check (or a
@@ -204,32 +208,17 @@ impl Drop for State {
     }
 }
 
-/// The process's one TLS connector (#63): building one loads the system's
-/// trust roots, so every connection shares it. `None` when it could not be
-/// built; every connection that may negotiate TLS is then refused as before.
-/// A connection string with `sslmode=disable` never builds it (#96): the
-/// driver never negotiates TLS for one, and on Linux the build costs a
-/// process about 40-70 ms (`postgresql_first_open`).
-fn tls() -> Result<MakeTlsConnector, BackendError> {
-    static TLS: OnceLock<Option<MakeTlsConnector>> = OnceLock::new();
-    TLS.get_or_init(|| {
-        native_tls::TlsConnector::new()
-            .ok()
-            .map(MakeTlsConnector::new)
-    })
-    .clone()
-    .ok_or(BackendError::Integrity)
-}
-
 /// Connects new clients for this session's selection; TLS follows the
 /// connection string's `sslmode` exactly as given (the driver's default is
 /// `prefer`, which costs one SSLRequest round trip on a server without TLS);
-/// nothing here changes it.
+/// nothing here changes it ([`Tls`]).
 #[derive(Clone)]
 pub(crate) struct Connector {
-    config: Config,
-    /// `None` for `sslmode=disable`, which never uses TLS.
-    tls: Option<MakeTlsConnector>,
+    pub(super) config: Config,
+    /// The selection's `closes_after`.
+    pub(super) closes_after: Option<Duration>,
+    /// Ends every connection of this connector's session, for good.
+    pub(crate) stop: super::driver::Stop,
 }
 
 /// Whether `config` names more than one server or enables host load balancing:
@@ -258,11 +247,11 @@ impl Connector {
                 }
             }
         }
-        let tls = match config.get_ssl_mode() {
-            SslMode::Disable => None,
-            _ => Some(tls()?),
-        };
-        Ok(Self { config, tls })
+        Ok(Self {
+            config,
+            closes_after: selection.closes_after,
+            stop: Default::default(),
+        })
     }
     /// One new client, made within [`HANDSHAKE`] (the URL's
     /// `connect_timeout` when it sets one): the driver bounds only the
@@ -274,13 +263,9 @@ impl Connector {
     pub(crate) fn connect_raw(&self) -> Result<Client, Dial> {
         let limit = self.limit();
         let config = postgres::Config::from(self.config.clone());
-        let tls = self.tls.clone();
         let (answer, answered) = std::sync::mpsc::sync_channel(1);
         let dial = move || {
-            let _ = answer.send(match tls {
-                Some(tls) => config.connect(tls),
-                None => config.connect(NoTls),
-            });
+            let _ = answer.send(config.connect(Tls));
         };
         let thread = std::thread::Builder::new().name("layerfs-pg-dial".to_owned());
         thread
@@ -292,7 +277,7 @@ impl Connector {
         }
     }
     /// The dial limit: the URL's `connect_timeout`, else [`HANDSHAKE`].
-    fn limit(&self) -> Duration {
+    pub(super) fn limit(&self) -> Duration {
         self.config
             .get_connect_timeout()
             .copied()
@@ -301,42 +286,43 @@ impl Connector {
     /// Sends `token`'s cancel request with this connector's TLS: a new
     /// connection, no login, no reply awaited beyond its close.
     pub(crate) fn cancel(&self, token: &postgres::CancelToken) -> Result<(), postgres::Error> {
-        match &self.tls {
-            Some(tls) => token.cancel_query(tls.clone()),
-            None => token.cancel_query(NoTls),
-        }
+        token.cancel_query(Tls)
     }
-    /// One new client that runs `sql` and answers its one row, all of it
-    /// (dial, login and statement) within [`Self::limit`]: a proxy that
-    /// accepts the login and then queues the statement (a paused PgBouncer,
-    /// or a session pool with no free server) is `Closed` at the limit
-    /// instead of holding the call. It runs on its own thread as
+    /// One new client that runs `sql` and answers its one row ([`Self::ask`]).
+    fn one_row(&self, sql: &'static str, work: &LaneWork) -> Result<postgres::Row, BackendError> {
+        self.ask(work, move |client| {
+            client
+                .query_one(sql, &[])
+                .map_err(|error| rows::error(&error))
+        })
+    }
+    /// What `question` reads on one new client, all of it (dial, login and
+    /// statement) within [`Self::limit`]: a proxy that accepts the login and
+    /// then queues the statement (a paused PgBouncer, or a session pool with
+    /// no free server), or a server that falls silent, is `Closed` at the
+    /// limit instead of holding the call. It runs on its own thread as
     /// [`Self::connect_raw`] does, and the client closes before it answers.
     /// Records a successful dial before waiting for the query's reply.
     /// One attempt, no retry.
-    fn one_row(&self, sql: &'static str, work: &LaneWork) -> Result<postgres::Row, BackendError> {
+    pub(super) fn ask<T: Send + 'static>(
+        &self,
+        work: &LaneWork,
+        question: impl FnOnce(&mut Client) -> Result<T, BackendError> + Send + 'static,
+    ) -> Result<T, BackendError> {
         let limit = self.limit();
         let config = postgres::Config::from(self.config.clone());
-        let tls = self.tls.clone();
         let (answer, answered) = std::sync::mpsc::sync_channel(1);
         let (connected, dial_report) = std::sync::mpsc::sync_channel(1);
         let run = move || {
             let started = Instant::now();
-            let dialled = match tls {
-                Some(tls) => config.connect(tls),
-                None => config.connect(NoTls),
-            };
+            let dialled = config.connect(Tls);
             if dialled.is_ok() {
                 let _ = connected.send(started.elapsed().as_nanos() as u64);
             }
-            let row = dialled
+            let read = dialled
                 .map_err(|error| Dial::Driver(error).refused())
-                .and_then(|mut client| {
-                    client
-                        .query_one(sql, &[])
-                        .map_err(|error| rows::error(&error))
-                });
-            let _ = answer.send(row);
+                .and_then(|mut client| question(&mut client));
+            let _ = answer.send(read);
         };
         let thread = std::thread::Builder::new().name("layerfs-pg-probe".to_owned());
         thread.spawn(run).map_err(|_| BackendError::Closed)?;
@@ -349,12 +335,6 @@ impl Connector {
     /// One new synchronous client (the lane, recovery and status reads).
     pub(crate) fn connect(&self) -> Result<Client, BackendError> {
         self.connect_raw().map_err(Dial::refused)
-    }
-    /// One new ordinary session connection, within the same limit, dialed
-    /// on its own runtime instead of a thread.
-    pub(crate) fn connect_ordinary(&self) -> Result<super::driver::Ordinary, BackendError> {
-        super::driver::Ordinary::connect(&self.config, self.tls.as_ref(), self.limit())
-            .map_err(Dial::refused)
     }
     /// One new client for a status read: a refused login or a database that
     /// does not exist is `Denied`, anything else `Unreachable`, each with
@@ -390,6 +370,14 @@ impl Connector {
 /// too).
 pub const HANDSHAKE: Duration = Duration::from_secs(5);
 
+/// How long a new connection to `url` may take to be made and logged in:
+/// its `connect_timeout`, else [`HANDSHAKE`].
+pub fn dial_limit(url: &str) -> Duration {
+    (Config::from_str(url).ok())
+        .and_then(|config| config.get_connect_timeout().copied())
+        .unwrap_or(HANDSHAKE)
+}
+
 /// Why [`Connector::connect_raw`] made no client.
 pub(crate) enum Dial {
     /// The driver's own error: the socket refused, or the server answered
@@ -402,9 +390,11 @@ pub(crate) enum Dial {
 impl Dial {
     /// The refusal of a dial: no session exists, so no work can have
     /// started: the server refused it with an error, or no connection was
-    /// made.
-    fn refused(self) -> BackendError {
+    /// made. A server that speaks TLS where this process cannot is
+    /// `Integrity`, as a URL that does not parse is.
+    pub(super) fn refused(self) -> BackendError {
         match self {
+            Self::Driver(e) if tls::unstarted(&e) => BackendError::Integrity,
             Self::Driver(e) => match e.code().map(|c| rows::sqlstate(c.code())) {
                 Some(BackendError::Unknown) => BackendError::Rejected,
                 Some(other) => other,
@@ -475,15 +465,17 @@ pub(crate) struct Session {
     /// top-level call (`Session::reopen`); the Store service enables it on
     /// its writer and readers.
     pub(crate) reopens: AtomicBool,
-    /// Whether the mount admission peer's mount statements were prepared
-    /// (`prepare_mount_writes`), so a reopen prepares them again.
+    /// Set on the mount admission peer: the check of its open prepared what a
+    /// mount and an owner release send (`mount::writer_texts`), and a reopen
+    /// prepares it again.
     pub(crate) mount_writes: AtomicBool,
-    /// Whether the writer's Commit head read was prepared
+    /// Set on a daemon's writer once it prepared what its Commits send
     /// (`prepare_mount_writes`, `mount::commit_texts`), so a reopen prepares
     /// it again.
     pub(crate) commit_reads: AtomicBool,
-    /// Whether the writer's create statements were prepared
-    /// (`prepare_sdk_writes`, #818 W4), so a reopen prepares them again.
+    /// Set on a writer once its first file-changing call prepared what such a
+    /// call sends (`prepare_sdk_writes`, `mount::change_texts`, #818 W4), so a
+    /// reopen prepares it again.
     pub(crate) sdk_writes: AtomicBool,
     /// Mount intents whose admission ended with an unknown outcome: the
     /// next reopen deletes each one's row once, by its op id.
@@ -500,6 +492,7 @@ pub(crate) struct Session {
     /// its own through a [`super::publication::PublicationLease`]. Kept so that `close` closes
     /// them and `diagnostics` counts their work.
     pub(crate) publication_peers: Arc<Mutex<Vec<std::sync::Weak<Session>>>>,
+    pub(crate) branch_turns: super::publication::BranchTurns,
     /// Publication peers open now, against
     /// [`super::publication::PUBLICATION_PEERS`].
     pub(crate) publication_open: Arc<AtomicUsize>,
@@ -509,8 +502,10 @@ pub(crate) struct Session {
     /// Deferred #813 transaction-pooler probe `(opened_pid, nonce)` checked
     /// by `open_mount_peer` in its initial `read_backend` query (#274 WS5C).
     pub(crate) pending_pooler_probe: Mutex<Option<(i64, String)>>,
+    pub(crate) publication_idle: super::publication::IdlePeers,
+    pub(crate) publication_reaper: AtomicBool,
     /// Whether `Session::close` has been called, refusing lazy peer creation.
-    pub(crate) closed: AtomicBool,
+    pub(crate) closed: Arc<AtomicBool>,
 }
 
 /// One session advisory key a registered intent holds: the key, and whether
@@ -544,6 +539,28 @@ impl LaneWork {
 }
 
 impl Session {
+    /// Whether parallel peer execution (via #1346 publication peers) is allowed.
+    pub(crate) fn upload_pool_enabled(&self) -> bool {
+        self.writable && !self.closed.load(Ordering::SeqCst)
+    }
+
+    /// True when the main writer connection is currently occupied by another
+    /// in-flight transaction.
+    pub(crate) fn is_writer_busy(&self) -> bool {
+        self.admission.is_busy() || self.state.try_lock().is_err()
+    }
+
+    /// True if this peer session has been quarantined or closed and must not be reused.
+    pub(crate) fn is_quarantined_or_closed(&self) -> bool {
+        if self.closed.load(Ordering::SeqCst) {
+            return true;
+        }
+        self.state
+            .try_lock()
+            .map(|st| st.quarantined || st.client.is_closed())
+            .unwrap_or(true)
+    }
+
     pub(crate) fn connect_diagnostic_admitted(
         selection: &PostgresSelection,
         deadline: Option<Instant>,
@@ -583,10 +600,13 @@ impl Session {
             identity: super::reopen::identity(),
             admission_peer: Mutex::new(None),
             publication_peers: Arc::default(),
+            branch_turns: Default::default(),
             publication_open: Arc::default(),
             publication_closed: Arc::default(),
             pending_pooler_probe: Mutex::new(None),
-            closed: AtomicBool::new(false),
+            publication_idle: Arc::default(),
+            publication_reaper: AtomicBool::new(false),
+            closed: Arc::new(AtomicBool::new(false)),
         })
     }
     pub(crate) fn connect(
@@ -634,10 +654,13 @@ impl Session {
             identity: super::reopen::identity(),
             admission_peer: Mutex::new(None),
             publication_peers: Arc::default(),
+            branch_turns: Default::default(),
             publication_open: Arc::default(),
             publication_closed: Arc::default(),
             pending_pooler_probe: Mutex::new(None),
-            closed: AtomicBool::new(false),
+            publication_idle: Arc::default(),
+            publication_reaper: AtomicBool::new(false),
+            closed: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -646,15 +669,16 @@ impl Session {
     /// the session serves anything; a failure leaves the session unusable
     /// (it is dropped), so nothing here rolls back. Counted as one statement,
     /// as a script is (`Transaction::batch`); `transaction` says whether it
-    /// was one.
+    /// was one. `ahead` goes in the same message.
     pub(crate) fn simple(
         &self,
         sql: &str,
         transaction: bool,
+        ahead: Ahead,
     ) -> Result<Vec<Vec<SimpleQueryRow>>, BackendError> {
         let start = Instant::now();
         let mut state = self.state.lock().map_err(|_| BackendError::Unknown)?;
-        let result = state.client.simple_query(sql);
+        let result = state.opening(sql, ahead, &self.settings.read_begin());
         let elapsed = start.elapsed().as_nanos() as u64;
         let work = &mut state.work;
         work.statements += 1;
@@ -732,7 +756,7 @@ impl Session {
         let sql = format!(
             "SELECT pg_backend_pid()::bigint, set_config('layerfs.session_probe','{nonce}',false)"
         );
-        let groups = self.simple(&sql, false)?;
+        let groups = self.simple(&sql, false, Ahead::default())?;
         let opened_pid: i64 = groups
             .first()
             .and_then(|rows| rows.first())
@@ -783,6 +807,7 @@ impl Session {
     /// Closes this session's admission queue and any lazy mount admission peer.
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        self.drain_idle_peers();
         self.admission.close();
         if let Some(peer) = self.mount_session_if_open() {
             peer.close();
@@ -820,6 +845,8 @@ impl Session {
             return Ok(peer);
         }
         let opened = self.open_peer(true)?;
+        // A reopened admission session prepares its texts again.
+        opened.mount_writes.store(true, Ordering::SeqCst);
         let mut guard = self
             .admission_peer
             .lock()
@@ -841,8 +868,9 @@ impl Session {
     }
 
     /// One new writable peer: its connection and its backend read. Only the
-    /// mount peer takes a pending pooler probe (`pooler_probe`).
-    pub(super) fn open_peer(&self, pooler_probe: bool) -> Result<Arc<Session>, BackendError> {
+    /// one that `mounts` takes a pending pooler probe, and prepares what a
+    /// mount and its release send, both in the message of that read.
+    pub(super) fn open_peer(&self, mounts: bool) -> Result<Arc<Session>, BackendError> {
         let started = Instant::now();
         let client = self.connector.connect_ordinary()?;
         let connect_ns = started.elapsed().as_nanos() as u64;
@@ -881,12 +909,19 @@ impl Session {
             identity: super::reopen::identity(),
             admission_peer: Mutex::new(None),
             publication_peers: Arc::default(),
+            branch_turns: Default::default(),
             publication_open: Arc::default(),
             publication_closed: Arc::default(),
             pending_pooler_probe: Mutex::new(None),
-            closed: AtomicBool::new(false),
+            publication_idle: Arc::default(),
+            publication_reaper: AtomicBool::new(false),
+            closed: Arc::new(AtomicBool::new(false)),
         });
-        let probe = match pooler_probe {
+        let ahead = match mounts {
+            true => Ahead::prepares(mount::writer_texts(&self.settings.schema)?),
+            false => Ahead::default(),
+        };
+        let probe = match mounts {
             true => self
                 .pending_pooler_probe
                 .lock()
@@ -902,6 +937,7 @@ impl Session {
             let checked = peer.read_backend_checked(
                 &mut state,
                 probe.as_ref().map(|(pid, nonce)| (*pid, nonce.as_str())),
+                ahead,
             );
             if let Err(err) = checked {
                 if let Some(p) = probe {

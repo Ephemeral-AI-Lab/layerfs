@@ -61,7 +61,7 @@ impl Overlay {
         let (pins, sources, details) = {
             let open = self.open.borrow();
             let details = open.captured.len() + open.operations.len();
-            (open.reads.len() + details, open.sources.rows.len(), details)
+            (details, open.sources.rows.len(), details)
         };
         let counts = self
             .query(

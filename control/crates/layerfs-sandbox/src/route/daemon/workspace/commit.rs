@@ -1,16 +1,22 @@
 //! Explicit Commit over the existing daemon constructor/publication owner.
 use super::WorkspaceApi;
+use crate::route::daemon::failure::exchange_traced;
 use crate::OperationFailure;
 use layerfs_history::CommitOutcome;
 use layerfs_protocol::daemon::{
     CommitControl, ConflictReport, MergedCommit, Reply, Request, WorkspaceToken,
 };
+use layerfs_protocol::sdk::SdkValue;
 
 /// The daemon's answer to one Workspace Commit.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CommitReply {
     /// Published against the head the Workspace was bound to, or forced.
     Committed(Box<CommitOutcome>),
+    /// Publication confirmed but the local base was not advanced.
+    Folded(Box<CommitOutcome>),
+    /// A folded publication with merge diagnostics.
+    MergeFolded(Box<MergedCommit>),
     /// Merged with a moved head, then published.
     Merged(Box<MergedCommit>),
     /// Refused for conflicts; nothing was published.
@@ -34,8 +40,8 @@ impl WorkspaceApi<'_> {
             expected: None,
         });
         match self.exchange(request.clone())? {
-            Reply::Committed(outcome) => Ok(outcome),
-            Reply::MergeCommitted(merged) => Ok(merged.outcome),
+            Reply::Committed(outcome) | Reply::Folded(outcome) => Ok(outcome),
+            Reply::MergeCommitted(merged) | Reply::MergeFolded(merged) => Ok(merged.outcome),
             reply => Err(OperationFailure::unexpected(request, reply)),
         }
     }
@@ -47,12 +53,47 @@ impl WorkspaceApi<'_> {
         &mut self,
         control: CommitControl,
     ) -> Result<CommitReply, Box<OperationFailure>> {
-        let request = Request::Commit(control);
-        match self.exchange(request.clone())? {
-            Reply::Committed(outcome) => Ok(CommitReply::Committed(Box::new(outcome))),
-            Reply::MergeCommitted(merged) => Ok(CommitReply::Merged(merged)),
-            Reply::Conflict(report) => Ok(CommitReply::Conflict(report)),
-            reply => Err(OperationFailure::unexpected(request, reply)),
-        }
+        self.commit_attempt(control, None, None)
+            .map(|(reply, _)| reply)
+    }
+
+    /// [`Self::commit_with`] traced under the nonzero `scope`: the same one
+    /// Commit, and the daemon's telemetry of it when it sent any. The daemon
+    /// also writes the observation's records to its log.
+    pub fn commit_traced(
+        &mut self,
+        control: CommitControl,
+        scope: [u8; 32],
+    ) -> Result<(CommitReply, Option<SdkValue>), Box<OperationFailure>> {
+        self.commit_attempt(control, None, Some(scope))
+    }
+
+    /// Carry an optional caller identity unchanged through traced and plain calls.
+    pub fn commit_attempt(
+        &mut self,
+        control: CommitControl,
+        attempt: Option<layerfs_history::CommitAttempt>,
+        scope: Option<[u8; 32]>,
+    ) -> Result<(CommitReply, Option<SdkValue>), Box<OperationFailure>> {
+        let request = match attempt {
+            Some(id) => Request::CommitAttempt(control, id),
+            None => Request::Commit(control),
+        };
+        let (reply, telemetry) = match scope {
+            Some(scope) => exchange_traced(self.control, request.clone(), scope)?,
+            None => (self.exchange(request.clone())?, None),
+        };
+        Ok((answered(request, reply)?, telemetry))
+    }
+}
+
+fn answered(request: Request, reply: Reply) -> Result<CommitReply, Box<OperationFailure>> {
+    match reply {
+        Reply::Folded(outcome) => Ok(CommitReply::Folded(Box::new(outcome))),
+        Reply::MergeFolded(merged) => Ok(CommitReply::MergeFolded(merged)),
+        Reply::Committed(outcome) => Ok(CommitReply::Committed(Box::new(outcome))),
+        Reply::MergeCommitted(merged) => Ok(CommitReply::Merged(merged)),
+        Reply::Conflict(report) => Ok(CommitReply::Conflict(report)),
+        reply => Err(OperationFailure::unexpected(request, reply)),
     }
 }

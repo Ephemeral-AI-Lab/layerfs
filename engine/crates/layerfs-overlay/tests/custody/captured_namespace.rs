@@ -3,7 +3,7 @@
 //! No private source, fault hook, timing sample or cold-cache claim.
 use crate::support::fixture as payload_support;
 use layerfs_overlay::*;
-use payload_support::Temp;
+use payload_support::{kernel_close_open_file, kernel_open_file, Temp};
 use std::{collections::BTreeMap, ops::Bound};
 
 /// The one fact a consistent caller supplies for a name: whether the immutable
@@ -27,7 +27,6 @@ fn node(serial: u64, kind: InodeKind, size: u64, born: u64) -> Inode {
         inherited_cutoff: 0,
         born,
         entries: 0,
-        subdirs: 0,
     }
 }
 /// The one payload cell Workspace writes for a fresh symlink or a small file.
@@ -126,7 +125,7 @@ fn parent_rows(db: &Overlay, reader: CapturedReader, parent: u64) -> (Vec<Direct
     let (mut rows, mut windows) = (Vec::new(), 0);
     for _ in 0..1024 {
         let page = db
-            .reader_parent_directory_entries(reader, parent, after.as_deref())
+            .reader_parent_directory_entries(reader, parent, after.as_deref(), PAGE_ROWS)
             .unwrap();
         assert!(page.len() <= PAGE_ROWS);
         if page.is_empty() {
@@ -152,6 +151,7 @@ fn all_rows(db: &Overlay, reader: CapturedReader) -> Vec<DirectoryEntry> {
                 after
                     .as_ref()
                     .map(|(parent, name)| (*parent, name.as_slice())),
+                layerfs_overlay::PAGE_ROWS,
             )
             .unwrap();
         let Some(last) = page.last() else {
@@ -203,7 +203,7 @@ fn page_and_point(
     let mut after = 0;
     let mut rows = Vec::new();
     for _ in 0..1024 {
-        let page = db.reader_inodes(reader, after).unwrap();
+        let page = db.reader_inodes(reader, after, PAGE_ROWS).unwrap();
         assert!(page.len() <= PAGE_ROWS);
         if page.is_empty() {
             break;
@@ -218,7 +218,11 @@ fn page_and_point(
         }
         rows.extend(page);
     }
-    assert!(db.reader_inodes(reader, after).unwrap().is_empty());
+    assert!(db.reader_inodes(reader, after, 1).unwrap().is_empty());
+    for limit in [1, 7] {
+        let part = db.reader_inodes(reader, 0, limit).unwrap();
+        assert_eq!(part, rows[..limit.min(rows.len())], "the first {limit}");
+    }
     let mut paged = rows.iter().peekable();
     for serial in universe {
         let row = paged.next_if(|row| row.serial == serial);
@@ -364,7 +368,7 @@ fn parent_cursor_and_name_point_answer_exactly_the_sealed_rows_of_each_parent() 
     // A cursor need not be a row: the window starts strictly after it.
     let window = |parent: u64, after: &[u8]| {
         let rows = db
-            .reader_parent_directory_entries(reader, parent, Some(after))
+            .reader_parent_directory_entries(reader, parent, Some(after), PAGE_ROWS)
             .unwrap();
         let want: Vec<DirectoryEntry> = world
             .names
@@ -424,26 +428,39 @@ fn parent_cursor_and_name_point_answer_exactly_the_sealed_rows_of_each_parent() 
     // Over-long input is refused before any name statement, like the page.
     let captured = db.diagnostics().statements[StatementKind::Capture as usize];
     assert!(matches!(
-        db.reader_parent_directory_entries(reader, 10, Some(&[b'x'; 256])),
+        db.reader_parent_directory_entries(reader, 10, Some(&[b'x'; 256]), 1),
         Err(OverlayError::Invalid("captured name cursor"))
     ));
     assert!(matches!(
-        db.reader_directory_entries(reader, Some((10, &[b'x'; 256][..]))),
+        db.reader_directory_entries(reader, Some((10, &[b'x'; 256][..])), 1),
         Err(OverlayError::Invalid("captured name cursor"))
     ));
+    for limit in [0, layerfs_overlay::PAGE_ROWS + 1] {
+        assert!(matches!(
+            db.reader_directory_entries(reader, None, limit),
+            Err(OverlayError::Invalid("captured window"))
+        ));
+        assert!(matches!(
+            db.reader_parent_directory_entries(reader, 10, None, limit),
+            Err(OverlayError::Invalid("captured window"))
+        ));
+        assert!(matches!(
+            db.reader_inodes(reader, 0, limit),
+            Err(OverlayError::Invalid("captured window"))
+        ));
+    }
     assert!(matches!(
         db.reader_directory_entry(reader, 12, &[b'x'; 256]),
         Err(OverlayError::Invalid("captured name"))
     ));
     assert!(matches!(
-        db.reader_parent_directory_entries(reader, u64::MAX, None),
+        db.reader_parent_directory_entries(reader, u64::MAX, None, 1),
         Err(OverlayError::Invalid(_))
     ));
     assert_eq!(
         db.diagnostics().statements[StatementKind::Capture as usize].attempts,
         captured.attempts
     );
-    assert_eq!(db.retained_captured_reader(1).unwrap(), Some(reader));
     db.release_captured_reader(reader).unwrap();
 }
 
@@ -565,7 +582,7 @@ fn later_active_rows_install_and_close_leave_reader_answers_until_exact_release(
     assert_eq!(reader.root(), [204; 32]);
     db.release_captured_reader(reader).unwrap();
     assert!(matches!(
-        db.reader_parent_directory_entries(reader, 10, None),
+        db.reader_parent_directory_entries(reader, 10, None, 1),
         Err(OverlayError::Stale)
     ));
     assert!(matches!(
@@ -617,7 +634,7 @@ fn inode_page_and_point_agree_and_a_folded_failed_capture_is_read_by_the_next_re
     for serial in 300..=303_u64 {
         world.name(201, format!("l{serial}").as_bytes(), Some(serial));
     }
-    let open = db.open_file(source, 7, &world.inodes[&40], true).unwrap();
+    let open = kernel_open_file(&db, 7, &world.inodes[&40], true);
     db.release_base_source(source).unwrap();
     let failed = db.capture().unwrap();
     let reader = db.acquire_captured_reader(failed, 1).unwrap();
@@ -738,7 +755,7 @@ fn inode_page_and_point_agree_and_a_folded_failed_capture_is_read_by_the_next_re
         ));
     }
     db.release_captured_reader(reader).unwrap();
-    db.close_file(open).unwrap();
+    kernel_close_open_file(&db, open).unwrap();
 }
 
 #[test]
@@ -824,7 +841,6 @@ fn symlink_target_is_the_exact_local_bytes_of_a_live_symlink_or_missing() {
         Err(OverlayError::Invalid(_))
     ));
     // A refusal disposes nothing: the reader and its answers remain.
-    assert_eq!(db.retained_captured_reader(1).unwrap(), Some(reader));
     assert_eq!(db.reader_symlink(reader, 52).unwrap(), targets[2].1);
     db.release_captured_reader(reader).unwrap();
 }
@@ -856,7 +872,7 @@ fn reader_name_and_symlink_jobs_seek_their_sealed_domain_while_the_active_genera
     active.inode(changed, None);
 
     // The reader's first job pays its one-time setup outside the cases.
-    db.reader_parent_directory_entries(reader, 10, Some(b"n0063"))
+    db.reader_parent_directory_entries(reader, 10, Some(b"n0063"), PAGE_ROWS)
         .unwrap();
     // Distinct count-driven cases, no latency, cold-cache or resident claim.
     let mut previous = 0_u64;
@@ -882,7 +898,7 @@ fn reader_name_and_symlink_jobs_seek_their_sealed_domain_while_the_active_genera
         previous = population;
         let before = db.diagnostics();
         let window = db
-            .reader_parent_directory_entries(reader, 10, Some(b"n0063"))
+            .reader_parent_directory_entries(reader, 10, Some(b"n0063"), PAGE_ROWS)
             .unwrap();
         let paged = db.diagnostics();
         let point = db.reader_directory_entry(reader, 10, b"n0064").unwrap();
@@ -955,6 +971,19 @@ fn reader_name_and_symlink_jobs_seek_their_sealed_domain_while_the_active_genera
             current.0, PAGE_ROWS, current.1, current.2, current.3, current.4, current.5, current.6
         ));
     }
+    // A window of sealed rows is planned once, whatever its limit.
+    let windows = |limit| {
+        db.reader_inodes(reader, 0, limit).unwrap();
+        db.reader_directory_entries(reader, None, limit).unwrap();
+        db.reader_parent_directory_entries(reader, 10, None, limit)
+            .unwrap();
+    };
+    windows(1);
+    let before = db.diagnostics();
+    [64, PAGE_ROWS, 64, 1].into_iter().for_each(windows);
+    let planned = db.diagnostics().since(&before);
+    let capture = planned.statements[StatementKind::Capture as usize];
+    assert_eq!((capture.executions, capture.reprepares), (12, 0));
     assert_eq!(db.state().unwrap().dirty_inodes, 4097);
     db.release_base_source(source).unwrap();
     db.release_captured_reader(reader).unwrap();

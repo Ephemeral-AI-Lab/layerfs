@@ -75,7 +75,7 @@ impl<'a, 'r, 's> PredecessorCursor<'a, 'r, 's> {
     ) -> ContentResult<Option<Self>> {
         let canonical = base
             .reader
-            .read_canonical_scoped(base.root, scope.child("mapping.predecessor"))?;
+            .read_canonical_shared_scoped(base.root, scope.child("mapping.predecessor"))?;
         let state = match crate::file::classify(&canonical)? {
             crate::file::FileContent::WholeFile { .. } => return Ok(None),
             crate::file::FileContent::Chunked(state) => state,
@@ -136,7 +136,7 @@ impl<'a, 'r, 's> PredecessorCursor<'a, 'r, 's> {
     pub fn page_hints(&self) -> ContentResult<crate::file::mapping::PageHints> {
         let (reader, scope) = (self.reader, self.scope);
         crate::file::mapping::PageHints::collect(&self.state, &mut |id, _| {
-            reader.read_canonical_scoped(id, scope.child("mapping.predecessor"))
+            reader.read_canonical_shared_scoped(id, scope.child("mapping.predecessor"))
         })
     }
 
@@ -147,7 +147,7 @@ impl<'a, 'r, 's> PredecessorCursor<'a, 'r, 's> {
             start,
             u64::MAX,
             &mut SinglePage(|id, _| {
-                reader.read_canonical_scoped(id, scope.child("mapping.predecessor"))
+                reader.read_canonical_shared_scoped(id, scope.child("mapping.predecessor"))
             }),
         )?;
         if found.is_some() {

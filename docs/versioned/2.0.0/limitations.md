@@ -46,7 +46,7 @@ for this manual.
   no power-loss guarantee is claimed. Files written outside SQLite (install,
   move, restore, snapshot) are not synchronized. Durable execution is
   `NOT_RUN — disabled by owner until explicit reauthorization`.
-- Every call is one attempt. There is no retry, busy handler or replay.
+- Every call is one attempt. There is no retry or replay.
 
 ## Not built (refused as `Unsupported`)
 

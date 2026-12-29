@@ -10,20 +10,22 @@ use super::plan::{
     spill::{Spill, SpillStack},
 };
 use super::rule::lww::Rules;
+use super::workspace_time::{File, Files};
 use crate::compare::{
     bytes::same_content,
     changes::{ChangeWalk, Pair},
     pages::{Difference, ReadAhead},
-    tree::{binding_changes, inode_differences, EntryFacts, TreeTable},
+    tree::{binding_changes, inode_differences},
     DifferenceWork,
 };
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::tree::attribute::{portable_root, read_portable, AttributeReadWork};
+use crate::filesystem::tree::entries::{EntryFacts, TreeTable};
 use crate::filesystem::tree::pages::format::CompactInodes;
 use crate::filesystem::{FilesystemObjects, FilesystemRootId};
 use crate::object::inode_leaf::{InodeKind, InodeMetadata, InodeValue};
 use crate::object::{AuthenticatedObjects, DiscardingConsumer, FinalizedConsumer};
-use crate::IndexedConstructionBacking;
+use crate::IndexedEditBacking;
 
 /// The destination-relative result of stamping the merge.
 pub struct BranchMergeTime {
@@ -64,7 +66,7 @@ pub fn stamp_branch_merge(
     after: FilesystemRootId,
     time: (i64, u32),
     context: Option<MergeTimeContext<'_>>,
-    records: &mut dyn IndexedConstructionBacking,
+    records: &mut dyn IndexedEditBacking,
     timing: &TimingScope<'_, Active>,
 ) -> ContentResult<BranchMergeTime> {
     stamp(
@@ -88,7 +90,7 @@ pub fn stamp_publication(
     before: FilesystemRootId,
     after: FilesystemRootId,
     time: (i64, u32),
-    records: &mut dyn IndexedConstructionBacking,
+    records: &mut dyn IndexedEditBacking,
     timing: &TimingScope<'_, Active>,
 ) -> ContentResult<FilesystemRootId> {
     Ok(stamp(
@@ -109,7 +111,7 @@ enum Clock {
     Publication((i64, u32)),
 }
 
-fn collect_derived_serials(
+pub(super) fn collect_derived_serials(
     reader: &dyn AuthenticatedObjects,
     base: &TreeTable,
     result: &TreeTable,
@@ -130,7 +132,8 @@ fn collect_derived_serials(
                 let is_derived = derived.is_some_and(|r| r.matching(path).is_some());
                 if is_derived {
                     matched.insert(entry.serial);
-                } else {
+                } else if entry.value.namespace_ref_count > 1 {
+                    // Only a file with another name can be in `matched`.
                     non_derived.insert(entry.serial);
                 }
             }
@@ -241,7 +244,7 @@ fn stamp(
     after: FilesystemRootId,
     clock: Clock,
     context: Option<MergeTimeContext<'_>>,
-    records: &mut dyn IndexedConstructionBacking,
+    records: &mut dyn IndexedEditBacking,
     timing: &TimingScope<'_, Active>,
 ) -> ContentResult<BranchMergeTime> {
     let (time, keep_replacement_time) = match clock {
@@ -264,17 +267,8 @@ fn stamp(
     }
     let spill = Spill::new(records);
     let mut objects = FilesystemObjects::new_with_accepted(reader, consumer, reader);
-    let mut edit = Edit {
-        reader,
-        objects: &mut objects,
-        timing,
-        plan: build::Plan::new(&spill),
-        spill: &spill,
-        directories: SpillStack::new(&spill),
-        keep_replacement_time,
-        content_changed: false,
-        changed_inodes: HashMap::new(),
-    };
+    let mut edit = Edit::new(reader, &mut objects, timing, &spill);
+    edit.keep_replacement_time = keep_replacement_time;
     inode_differences(
         reader,
         Some(&before_tree),
@@ -325,13 +319,7 @@ fn stamp(
             Ok(())
         },
     )?;
-    while let Some(bytes) = edit.directories.pop(&spill)? {
-        let mut row = Cursor(&bytes);
-        let old = row.entry()?.value;
-        let new = row.entry()?.value;
-        row.end()?;
-        edit.replaced_names(&before_tree, &result, old, new)?;
-    }
+    edit.replaced(&before_tree, &result)?;
 
     let mut derived_serials = HashSet::new();
     if let Some(ctx) = context {
@@ -441,7 +429,7 @@ pub fn verify_publication_times(
     )
 }
 
-fn with_time(
+pub(super) fn with_time(
     reader: &dyn AuthenticatedObjects,
     objects: &mut FilesystemObjects<'_>,
     mut value: InodeValue,
@@ -469,11 +457,11 @@ fn with_time(
     Ok(value)
 }
 
-struct Edit<'a, 'objects, 'records, 'spill> {
-    reader: &'a dyn AuthenticatedObjects,
-    objects: &'objects mut FilesystemObjects<'a>,
-    timing: &'a TimingScope<'a, Active>,
-    plan: build::Plan<'spill, 'records>,
+pub(super) struct Edit<'a, 'objects, 'records, 'spill> {
+    pub(super) reader: &'a dyn AuthenticatedObjects,
+    pub(super) objects: &'objects mut FilesystemObjects<'a>,
+    pub(super) timing: &'a TimingScope<'a, Active>,
+    pub(super) plan: build::Plan<'spill, 'records>,
     spill: &'spill Spill<'records>,
     directories: SpillStack,
     keep_replacement_time: bool,
@@ -482,6 +470,31 @@ struct Edit<'a, 'objects, 'records, 'spill> {
     /// map, like the two sets of `collect_derived_serials`, is sized by the
     /// change.
     changed_inodes: HashMap<u64, InodeValue>,
+    /// Set for a merge a Workspace installs: its files are decided there, a
+    /// window at a time, and not held in `changed_inodes`.
+    pub(super) files: Option<Files<'a>>,
+}
+
+impl<'a, 'objects, 'records, 'spill> Edit<'a, 'objects, 'records, 'spill> {
+    pub(super) fn new(
+        reader: &'a dyn AuthenticatedObjects,
+        objects: &'objects mut FilesystemObjects<'a>,
+        timing: &'a TimingScope<'a, Active>,
+        spill: &'spill Spill<'records>,
+    ) -> Self {
+        Self {
+            reader,
+            objects,
+            timing,
+            plan: build::Plan::new(spill),
+            spill,
+            directories: SpillStack::new(spill),
+            keep_replacement_time: false,
+            content_changed: false,
+            changed_inodes: HashMap::new(),
+            files: None,
+        }
+    }
 }
 
 impl Edit<'_, '_, '_, '_> {
@@ -489,7 +502,7 @@ impl Edit<'_, '_, '_, '_> {
         same_content(self.reader, old, new, u64::MAX, self.timing.child("bytes"))
     }
 
-    fn metadata(
+    pub(super) fn metadata(
         &self,
         value: &InodeValue,
     ) -> ContentResult<crate::filesystem::tree::attribute::PortableMetadata> {
@@ -506,7 +519,12 @@ impl Edit<'_, '_, '_, '_> {
         self.changed_inodes.insert(serial, value);
     }
 
-    fn set_time(&mut self, serial: u64, value: InodeValue, time: (i64, u32)) -> ContentResult<()> {
+    pub(super) fn set_time(
+        &mut self,
+        serial: u64,
+        value: InodeValue,
+        time: (i64, u32),
+    ) -> ContentResult<()> {
         let stamped = with_time(self.reader, self.objects, value, time)?;
         if stamped != value {
             self.plan.value(serial, stamped)?;
@@ -514,7 +532,7 @@ impl Edit<'_, '_, '_, '_> {
         Ok(())
     }
 
-    fn defer_names(
+    pub(super) fn defer_names(
         &mut self,
         old_serial: u64,
         old: InodeValue,
@@ -531,6 +549,19 @@ impl Edit<'_, '_, '_, '_> {
         );
         put_entry(&mut row, &EntryFacts { serial, value: new });
         self.directories.push(self.spill, row)
+    }
+
+    /// Compares the names of every directory deferred, and of those they
+    /// defer in turn.
+    pub(super) fn replaced(&mut self, before: &TreeTable, after: &TreeTable) -> ContentResult<()> {
+        while let Some(bytes) = self.directories.pop(self.spill)? {
+            let mut row = Cursor(&bytes);
+            let old = row.entry()?.value;
+            let new = row.entry()?.value;
+            row.end()?;
+            self.replaced_names(before, after, old, new)?;
+        }
+        Ok(())
     }
 
     // A file can replace another file at a name without its own inode changing
@@ -577,6 +608,9 @@ impl Edit<'_, '_, '_, '_> {
         if left.is_empty() {
             return Ok(());
         }
+        if let Some(files) = &mut self.files {
+            files.count(0, left.len())?;
+        }
         let left_values = before.values(self.reader, left)?;
         let values = after.values(self.reader, right)?;
         for ((old, new), (&old_serial, &serial)) in left_values
@@ -599,6 +633,14 @@ impl Edit<'_, '_, '_, '_> {
                         self.set_time(serial, new, time)?;
                     }
                 }
+            } else if self.files.is_some() {
+                self.note(File {
+                    serial,
+                    was: old_serial,
+                    old: Some(old),
+                    new,
+                    replaced: true,
+                })?;
             } else if !self.same_bytes(&old, &new)? {
                 self.record_changed(serial, new);
             } else if self.keep_replacement_time && new.namespace_ref_count == 1 {

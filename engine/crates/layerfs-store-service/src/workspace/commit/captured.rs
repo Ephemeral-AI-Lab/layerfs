@@ -1,7 +1,7 @@
 //! The product Commit constructor: one captured namespace attempt inside the
 //! unchanged driver. Its reader and operation owner are released only after
 //! the driver's outcome is known; unresolved custody stays with the failure.
-use super::pipeline::Piped;
+use super::pipeline::{Piped, QUEUE_SLOTS_PG, QUEUE_SLOTS_SQLITE};
 use crate::store::{
     BoundWorkspace, CapturedConstruction, CommitError, CommitFailure, CommitOptions, CommitSuccess,
     ReleasedOwner, StoreOperation,
@@ -102,14 +102,29 @@ impl BoundWorkspace {
         options: &CommitOptions,
         via: layerfs_history::CommitVia,
     ) -> Result<CommitSuccess, Box<CommitFailure>> {
-        layerfs_persistence::one_call(|| self.commit_captured_once(options, via))
+        layerfs_persistence::one_call(|| self.commit_captured_once(options, (via, None)))
+    }
+    /// Use the caller's lookup identity for this Workspace publication.
+    pub fn commit_captured_attempt(
+        &self,
+        options: &CommitOptions,
+        attempt: Option<layerfs_history::CommitAttempt>,
+    ) -> Result<CommitSuccess, Box<CommitFailure>> {
+        layerfs_persistence::one_call(|| {
+            self.commit_captured_once(options, (layerfs_history::CommitVia::Workspace, attempt))
+        })
     }
     fn commit_captured_once(
         &self,
         options: &CommitOptions,
-        via: layerfs_history::CommitVia,
+        via: (
+            layerfs_history::CommitVia,
+            Option<layerfs_history::CommitAttempt>,
+        ),
     ) -> Result<CommitSuccess, Box<CommitFailure>> {
         let mut admission = self.admit_commit()?;
+        admission.mounted = via.0 != layerfs_history::CommitVia::Files;
+        admission.attempt = via.1;
         let held = RefCell::new(None);
         // What construction staged for the shared cache. It is placed there
         // only by the publication callback; every other path drops it.
@@ -156,8 +171,8 @@ impl BoundWorkspace {
                 Ok(success)
             }
             Err(mut failure) => {
-                // Only a definite, locally resolved nonpublication ends the
-                // attempt's ownership. Anything else keeps every owner.
+                // A definite fold also settles a published writeback merge.
+                // Unknown publication never permits a fold.
                 if let (true, Some(held)) = (failure.locally_settled, &mut held) {
                     // The resolution is known done; its receipt is not kept
                     // past the releases.
@@ -165,8 +180,8 @@ impl BoundWorkspace {
                 }
                 admission.released =
                     failure.locally_settled && held.as_ref().is_none_or(|held| !held.retained());
-                if !admission.released {
-                    self.retain(&failure, held.as_ref());
+                if let Some(intent) = &failure.intent {
+                    admission.attempt = intent.meta.attempt;
                 }
                 failure.namespace = held;
                 Err(failure)
@@ -231,8 +246,7 @@ impl BoundWorkspace {
                     owner,
                 )
                 .with_digests(&digests)
-                .with_inode_read_ahead(planned_reads)
-                .with_logical_transitions(planned_reads);
+                .with_inode_read_ahead(planned_reads);
                 if !recording {
                     let attempt =
                         namespace.construct_untimed(policy, &capacities, objects, consumer);
@@ -253,10 +267,19 @@ impl BoundWorkspace {
             // A refused PostgreSQL demand or input window can leave objects
             // in the producer's private batch. Keep any acknowledged batches
             // in Save custody and drop that unsent batch.
+            // The hand-over queue holds half a wave of the backend: 8 x
+            // 256 KiB = 2 MiB on SQLite, where the Save writes 4 MiB waves,
+            // and 32 x 256 KiB = 8 MiB on PostgreSQL, whose publications are
+            // up to 16 MiB (#439).
+            let queue_slots = match planned_reads {
+                true => QUEUE_SLOTS_PG,
+                false => QUEUE_SLOTS_SQLITE,
+            };
             let piped = self.store.construct_pool.construct(
                 save,
                 &mut sink,
                 locators.as_ref(),
+                queue_slots,
                 produce,
                 move |(attempt, _, _)| !planned_reads || attempt.result.is_ok(),
             );
@@ -266,14 +289,15 @@ impl BoundWorkspace {
                 ..
             }) = &piped
             {
-                // The producer's tree keeps its place below this root.
-                for node in report.root().map_or(&[][..], TimingNode::children) {
-                    scope.attach(Some(TimingReport::from_root(node.clone())));
-                }
+                // First: the producer's tree can fill the recording.
                 scope.attach(Some(TimingReport::from_root(TimingNode::new(
                     "save.accept",
                     *accept,
                 ))));
+                // The producer's tree keeps its place below this root.
+                for node in report.root().map_or(&[][..], TimingNode::children) {
+                    scope.attach(Some(TimingReport::from_root(node.clone())));
+                }
             }
             Ok::<_, Infallible>(piped)
         })
@@ -282,6 +306,7 @@ impl BoundWorkspace {
         let Piped {
             produced: (attempt, _, operation),
             rejected,
+            handoff,
             ..
         } = piped;
         let CapturedNamespaceAttempt {
@@ -295,6 +320,7 @@ impl BoundWorkspace {
             result = Err(ContentError::OutputRejected);
         }
         held.work = Some(custody.work);
+        held.handoff = handoff;
         // Exactly one slot holds the first original cause: the namespace's or
         // reader's, else the failing file's own or its record scope's, else
         // the namespace record scope's.

@@ -82,8 +82,8 @@ impl ZeroEvidence {
             Self::summary(&node, summary)?;
             node
         } else {
-            let canonical =
-                reader.read_canonical_scoped(summary.id, scope.child("mapping.zero_navigate"))?;
+            let canonical = reader
+                .read_canonical_shared_scoped(summary.id, scope.child("mapping.zero_navigate"))?;
             let node = decode_node_with_context(&canonical, root)?;
             Self::summary(&node, summary)?;
             // Invalid summaries cannot evict or poison the existing memo.
@@ -117,43 +117,24 @@ impl ZeroEvidence {
                     }
                 }
             }
-            ExtentNode::Branch {
-                children, level, ..
-            } => {
-                let mut before = 0u64;
-                let mut previous_extents = 0u64;
-                for child in children {
-                    let end = child.cumulative_logical_end;
+            ExtentNode::Branch { .. } => {
+                for (before, child) in node.children_from(range.start) {
+                    let end = before + child.bytes;
                     let from = range.start.max(before);
                     let to = range.end.min(end);
-                    if from < to {
-                        let child_summary = NodeSummary {
-                            id: child.child_object_id,
-                            bytes: end
-                                .checked_sub(before)
-                                .ok_or(ContentError::NonCanonicalOrdering)?,
-                            extents: child
-                                .cumulative_extent_end
-                                .checked_sub(previous_extents)
-                                .ok_or(ContentError::NonCanonicalOrdering)?,
-                            level: level
-                                .checked_sub(1)
-                                .ok_or(ContentError::MappingDepthExceeded)?,
-                        };
-                        if !self.mapping(
+                    if from < to
+                        && !self.mapping(
                             reader,
                             pages,
-                            child_summary,
+                            child,
                             from - before..to - before,
                             false,
                             scope,
-                        )? {
-                            return Ok(false);
-                        }
+                        )?
+                    {
+                        return Ok(false);
                     }
-                    before = end;
-                    previous_extents = child.cumulative_extent_end;
-                    if before >= range.end {
+                    if end >= range.end {
                         break;
                     }
                 }
@@ -189,7 +170,8 @@ impl ZeroEvidence {
                 _ => Err(ContentError::InvalidRecord("zero chunk witness")),
             };
         }
-        let canonical = reader.read_canonical_scoped(id, scope.child("mapping.zero_payload"))?;
+        let canonical =
+            reader.read_canonical_shared_scoped(id, scope.child("mapping.zero_payload"))?;
         let value = crate::object::decode_bytes_object(&canonical)?;
         let payload = decode_chunk_payload(value)?;
         let selected = payload

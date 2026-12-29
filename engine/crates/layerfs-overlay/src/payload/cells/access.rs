@@ -1,7 +1,7 @@
 //! Raw single-cell access: namespace-qualified rows of an exact generation.
 use crate::{
-    db::integer, layers::Layer, Capture, Cell, Generation, Overlay, OverlayError, OverlayResult,
-    CELL_BYTES,
+    db::integer, layers::Layer, payload::cells::runs::WHOLE, Cell, Generation, Overlay,
+    OverlayError, OverlayResult, CELL_BYTES,
 };
 
 pub(crate) fn check(cell: &Cell) -> OverlayResult<()> {
@@ -25,9 +25,14 @@ impl Overlay {
             mask: cell.validity.clone(),
         };
         let key = integer(cell.offset)?;
+        // A layer whose inode row this job inserted holds no row yet.
+        let covering = match layer.sequence < 0 {
+            true => None,
+            false => self.covering(serial, layer.gen, key, 0)?,
+        };
         // A wide row over this cell gives it up: a stale one is garbage, a
         // live one keeps its other cells as rows of their own.
-        if let Some((shape, _)) = self.covering(serial, layer.gen, key)? {
+        if let Some((shape, _)) = covering {
             if shape.wide() {
                 if self.stale(serial, layer, shape.offset, shape.epoch)? {
                     self.drop_row(shape.row)?;
@@ -60,18 +65,6 @@ impl Overlay {
         }
         self.cell_at(serial, generation, offset)
     }
-    /// The raw stored cell of a retained capture, including while terminal
-    /// close awaits fenced construction/history disposition. Install/release
-    /// invalidates the capability; observing bytes never changes its ownership.
-    pub fn captured_cell(
-        &self,
-        capture: Capture,
-        serial: u64,
-        offset: u64,
-    ) -> OverlayResult<Option<Cell>> {
-        self.checked_capture(capture)?;
-        self.cell_at(serial, capture.generation, offset)
-    }
     /// One cell written at an exact live generation of an owned source, such as
     /// the creation generation of a local symlink target.
     pub fn source_cell(
@@ -98,7 +91,8 @@ impl Overlay {
         if offset % CELL_BYTES as u64 != 0 {
             return Ok(None);
         }
-        let Some((shape, stored)) = self.covering(integer(serial)?, generation.0, cell)? else {
+        let Some((shape, stored)) = self.covering(integer(serial)?, generation.0, cell, WHOLE)?
+        else {
             return Ok(None);
         };
         // A wide row is dense: its cell is whole.

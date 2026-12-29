@@ -41,7 +41,7 @@ struct Home {
 
 impl Drop for Home {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.home);
+        crate::common::remove_home(&self.home);
         let _ = std::fs::remove_dir_all(&self.scratch);
     }
 }
@@ -138,7 +138,15 @@ fn case(way: Way, point: &str, phase: &str, coop: Coop, committed: bool, how: Ki
     let (from, to) = way.sides();
     let at = if committed { to } else { from };
     let parked = park(&h.home, &["store", "move", "s", to], "store.move", point);
-    let mut landed = phase.to_owned();
+    // A killed process leaves the last recovery boundary. A cooperative
+    // stop below reports its precise live progress instead.
+    let mut landed = match phase {
+        "snapshot" => "check",
+        "verify" => "send",
+        "record" => "install",
+        other => other,
+    }
+    .to_owned();
     if let Some(ended) = parked.stop(how) {
         nothing_uncertain(&h.home);
         match coop {

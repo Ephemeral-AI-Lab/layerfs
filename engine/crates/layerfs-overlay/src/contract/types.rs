@@ -89,10 +89,6 @@ pub struct Inode {
     pub born: u64,
     /// Exact visible child bindings of a directory; zero for other kinds.
     pub entries: u64,
-    /// Exact visible child bindings of a directory that are themselves
-    /// directories; zero for other kinds. A directory's POSIX link count is
-    /// two more than this. It is never the `nlink` reference count.
-    pub subdirs: u64,
 }
 /// One final name binding; None is a whiteout, names remain binary in SQL.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -302,6 +298,8 @@ pub struct DirectoryEntryWindow {
     pub source: BaseSource,
     pub parent: u64,
     pub parent_inode: Option<Inode>,
+    /// The most names a window visits and either list holds.
+    pub rows: usize,
     pub active: Vec<DirectoryEntry>,
     pub captured: Vec<DirectoryEntry>,
 }
@@ -324,7 +322,6 @@ impl BaseSource {
 /// Exact file-reference class, independent of generation or processing pins.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ReferenceKind {
-    Reader,
     File,
     Lookup,
 }

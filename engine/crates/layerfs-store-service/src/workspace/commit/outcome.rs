@@ -104,6 +104,25 @@ pub struct CapturedConstruction {
     pub released: Vec<ReleasedOwner>,
     /// The submission failure that ended the release sequence.
     pub release_error: Option<OwnerError>,
+    /// Both threads' hand-over walls of the pipeline, once it ran.
+    pub handoff: CommitHandoff,
+}
+/// Hand-off call walls between the construct producer thread and the Save
+/// thread during one pipelined Commit. The two threads' walls overlap each
+/// other and the Commit's phases; never add them to either.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CommitHandoff {
+    /// Save thread wall accepting finalized objects and serving the
+    /// producer's reads.
+    pub accept_ns: u64,
+    /// Save thread wall waiting for the producer's next message or its
+    /// result, immediate receives included.
+    pub wait_ns: u64,
+    /// Producer wall handing a message to the queue, non-blocking sends
+    /// included.
+    pub blocked_ns: u64,
+    /// Producer wall waiting for the Save thread to answer a same-Save read.
+    pub read_wait_ns: u64,
 }
 /// One owner of a namespace attempt whose release is known done.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -159,9 +178,16 @@ pub struct MergeReport {
     /// True when `written` may omit changed paths: the comparison stopped at
     /// its bound (#355 F-041). False only for a complete list.
     pub written_truncated: bool,
+    /// The files a conflicted merge wrote marker blocks into; the next
+    /// Commit is refused while one of them still holds a block.
+    pub marked: layerfs_content::merge::MarkedFiles,
     /// Paths the in-lane step decided when the head moved again after the
     /// merge; `None` when it did not (#355).
     pub lane_paths: Option<usize>,
+    /// The merged root before its changed files got the merge's time
+    /// (#1409). It has the installed root's sizes and names, so both are
+    /// counted on it, without reading back the inodes that time rewrote.
+    pub untimed: FilesystemRootId,
 }
 /// Known history publication followed by a known paired local base install,
 /// or a conflicted merge installed locally with nothing published.
@@ -173,6 +199,9 @@ pub struct CommitSuccess {
     pub merge: Option<MergeReport>,
     pub saved: WriteOutcome,
     pub storage: Diagnostics,
+    /// The Save's stage walls and selection profile, as its handle
+    /// recorded them (`Storage::save_work`); diagnostics, not a contract.
+    pub save: Option<layerfs_storage::save::SaveWork>,
     /// `None` when an unchanged Workspace answered UpToDate without one.
     pub capture: Option<Capture>,
     /// The product constructor's receipt; None under a caller's constructor.
@@ -197,18 +226,13 @@ pub struct CommitFailure {
     pub storage: Option<Diagnostics>,
     /// Some means publication is known even if local install failed.
     pub published: Option<CommitOutcome>,
+    /// Original merge diagnostics for a confirmed publication folded locally.
+    pub folded_merge: Option<Box<MergeReport>>,
     pub local_error: Option<OwnerError>,
     /// False means capture/unknown custody remains; another Commit is refused.
     pub locally_settled: bool,
     /// The product constructor's receipt, when its closure ran.
     pub namespace: Option<CapturedConstruction>,
-    /// For a merge: the Workspace's own constructed root and the serials
-    /// the merge changed against it (`live.rs`), which an install of the
-    /// merged root checks again.
-    pub merged_over: Option<(FilesystemRootId, Arc<[u64]>)>,
-    /// The Commit ran for a writeback Workspace: that install checks the
-    /// kernel's references too (`live.rs`).
-    pub writeback: bool,
 }
 impl CommitFailure {
     pub(super) fn new(error: CommitError, workspace: WorkspaceId, route: Route) -> Self {
@@ -224,11 +248,10 @@ impl CommitFailure {
             saved: None,
             storage: None,
             published: None,
+            folded_merge: None,
             local_error: None,
             locally_settled: false,
             namespace: None,
-            merged_over: None,
-            writeback: false,
         }
     }
 }
@@ -244,6 +267,11 @@ impl CommitFailure {
             _ => self.error.locally_uncertain(),
         }
     }
+    /// Whether it is known that nothing was published: it failed before the
+    /// Publish phase, or the publication was refused. What is left is local.
+    pub fn unpublished(&self) -> bool {
+        self.published.is_none() && (self.phase != CommitPhase::Publish || !self.error.uncertain())
+    }
 }
 impl fmt::Display for CommitFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -252,7 +280,35 @@ impl fmt::Display for CommitFailure {
 }
 impl std::error::Error for CommitFailure {}
 
+impl PortError {
+    /// A definite refusal for a lane or lock wait: a lock timeout, a busy lane
+    /// or another live operation.
+    pub(crate) fn is_busy(&self) -> bool {
+        match self {
+            Self::History(error) => history_busy(error),
+            Self::Storage(error) => matches!(error, StorageError::Busy),
+            _ => false,
+        }
+    }
+}
+fn history_busy(error: &HistoryError) -> bool {
+    matches!(error.cause(), HistoryError::Busy | HistoryError::BusyOp(_))
+}
 impl CommitError {
+    /// [`PortError::is_busy`], whichever of the Commit's Store calls met it.
+    pub(crate) fn is_busy(&self) -> bool {
+        match self {
+            Self::History(error) => history_busy(error),
+            Self::Content { provider, .. } => provider.as_ref().is_some_and(|port| port.is_busy()),
+            Self::Storage(StorageError::Busy)
+            | Self::Construction {
+                storage: StorageError::Busy,
+                ..
+            } => true,
+            _ => false,
+        }
+    }
+
     pub fn uncertain(&self) -> bool {
         match self {
             Self::Storage(error) => error.is_unknown_outcome(),
@@ -284,7 +340,7 @@ impl CommitError {
             Self::Workspace(WorkspaceError::Service(_)) => true,
             Self::Workspace(WorkspaceError::Overlay(
                 layerfs_overlay::OverlayError::Uncertain { .. }
-                | layerfs_overlay::OverlayError::Quarantined,
+                | layerfs_overlay::OverlayError::Broken,
             )) => true,
             _ => false,
         }
@@ -311,7 +367,7 @@ impl CommitError {
                 | WorkspaceError::Service(_)
                 | WorkspaceError::Overlay(
                     layerfs_overlay::OverlayError::Uncertain { .. }
-                    | layerfs_overlay::OverlayError::Quarantined,
+                    | layerfs_overlay::OverlayError::Broken,
                 ),
             ) => true,
             _ => false,
@@ -365,15 +421,14 @@ pub fn owner_uncertain(error: &OwnerError) -> bool {
         OwnerError::Attempted(failure) => owner_uncertain(&failure.cause),
         OwnerError::Retained(cause) => owner_uncertain(cause),
         OwnerError::Overlay(
-            layerfs_overlay::OverlayError::Uncertain { .. }
-            | layerfs_overlay::OverlayError::Quarantined,
+            layerfs_overlay::OverlayError::Uncertain { .. } | layerfs_overlay::OverlayError::Broken,
         ) => true,
         OwnerError::WorkspacePanicked(_) => true,
         OwnerError::Workspace(error) | OwnerError::Install { cause: error, .. } => matches!(
             error.as_ref(),
             WorkspaceError::Overlay(
                 layerfs_overlay::OverlayError::Uncertain { .. }
-                    | layerfs_overlay::OverlayError::Quarantined
+                    | layerfs_overlay::OverlayError::Broken
             ) | WorkspaceError::BindingPoisoned
                 | WorkspaceError::Service(_)
         ),

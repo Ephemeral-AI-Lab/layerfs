@@ -99,8 +99,8 @@ Read `impact` before you run a `disruptive` or `destructive` fix.
 
 A finding with no proven fix says why in `no_fix_reason`. Three to know:
 
-- A Workspace with an uncertain outcome (`workspace.activity`): no call
-  gives up its custody yet.
+- A Workspace with an uncertain outcome, or whose mount a failed request
+  stopped (`workspace.activity`): no call gives up its custody yet.
 - A project whose manifest is missing (`project.manifest`): no call
   restores it yet.
 - A daemon whose Store session failed (`daemon.store_session`): removing

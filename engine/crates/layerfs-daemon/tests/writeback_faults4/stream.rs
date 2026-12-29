@@ -4,41 +4,33 @@
 //! it again. Against the capture as merge base, X's latest `keep/stay.txt`
 //! wins with no Conflict (against the old base it would conflict).
 use crate::{
-    bounded_commit, check, clean, commit_through, conflict_of, defer_same, head_tree, late_append,
-    ordinary_changes, outcome, rig, rig::root, set, short, Window, MERGED_LATE,
+    bounded_commit, check, clean, commit_through, conflict_of, defer, head_tree, late_append,
+    line1, ordinary_changes, outcome, rig, rig::root, set, short, Deferred, MERGED_LATE,
 };
 use layerfs_protocol::daemon::{CommitControl, Request};
 use std::{
     fs,
+    path::Path,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, Arc,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 #[test]
 fn foldback_against_commit_stream() {
     let rig = rig::Rig::built("wb4-stream", crate::base);
     let b = rig.mount(2);
-    let a = rig.mount_writeback(1);
-    let mount = root(&a).to_path_buf();
-    let before = |k: usize| {
-        fs::write(mount.join("keep/stay.txt"), format!("stay-A{k}\n")).unwrap();
+    let prepare = |root: &Path, n: usize| {
+        fs::write(root.join("keep/stay.txt"), format!("stay-A{n}\n")).unwrap();
     };
-    let mut window = Window::default();
-    let mut next = 0;
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let Some((fd, k)) = defer_same(&rig, &a, &b, &mut window, &mut next, deadline, &before) else {
-        let _ = rig.harness.try_unmount(a.token);
-        rig.harness.unmount(&b);
-        rig.finish();
-        panic!("NOT_REACHED: no published-not-installed attempt");
-    };
-    let name = format!("race/f{k:03}");
+    let Deferred {
+        a, fd, name, round, ..
+    } = defer(&rig, &b, &prepare, &line1);
     let mut problems = Vec::new();
     let mut model = head_tree(&rig);
-    if model["keep/stay.txt"].1 != format!("stay-A{k}\n").as_bytes() {
+    if model["keep/stay.txt"].1 != format!("stay-A{round}\n").as_bytes() {
         problems.push("the publication lacks the capture's stay-A".to_owned());
     }
     ordinary_changes(&a, &mut model);

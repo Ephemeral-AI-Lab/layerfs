@@ -30,21 +30,18 @@
 //! table. They belong to this process, whose exit closes its own connection.
 //! So this test is the only one in its binary.
 #![cfg(target_os = "linux")]
-#[allow(dead_code)]
-#[path = "../support/gate/history.rs"]
-mod history_gate;
+use crate::history_gate::{self, Point};
 use crate::installed;
 use crate::model;
 use crate::mounted;
 use crate::rig;
-use history_gate::Point;
 use layerfs_daemon::{
     store::{ReaderFactory, ReleasedOwner, Store, StoreReader},
     workspace::Service,
 };
 use layerfs_history::CommitOutcome;
 use layerfs_persistence::SqliteHandles;
-use layerfs_protocol::daemon::{CommitControl, Reply, Request, UnmountControl, WorkspaceToken};
+use layerfs_protocol::daemon::{CommitControl, Reply, Request, WorkspaceToken};
 use layerfs_storage::{port::PackPersistence, ReservationBlocks, Storage};
 use model::Model;
 use mounted::{mount_entry, Harness, COMMAND};
@@ -516,18 +513,12 @@ impl Scene {
             )
         })?;
         let (service, token) = (self.service(), self.token);
-        let (unmounted, receipt) = bounded(2 * WAIT, move || {
-            let request = Request::Unmount(UnmountControl {
-                token,
-                discard: true,
-            });
-            match service.execute_control(&request) {
-                Ok(done) => Ok((
-                    done.reply == Reply::Unmounted(token),
-                    format!("{:?}", done.kernel),
-                )),
-                Err(failure) => Err(format!("{failure:?}")),
-            }
+        let (unmounted, receipt) = bounded(2 * WAIT, move || match service.unmount(token) {
+            Ok(done) => Ok((
+                matches!(&done.reply, Reply::ForceUnmounted(closed) if closed.token == token),
+                format!("{:?}", done.kernel),
+            )),
+            Err(failure) => Err(format!("{failure:?}")),
         })??;
         if !unmounted || !receipt.contains("Drained") {
             return Err(format!("the unmount did not drain: {receipt}"));

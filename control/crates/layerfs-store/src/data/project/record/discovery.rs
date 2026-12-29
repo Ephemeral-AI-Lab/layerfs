@@ -127,7 +127,28 @@ impl Drop for Guard {
 /// is waited for until the bounded wait ends; then the call is refused Busy,
 /// which is not retried.
 pub fn guard(directory: &Path) -> Result<Guard> {
-    let deadline = std::time::Instant::now() + IN_PROCESS_WAIT;
+    guard_at(directory, &directory.join(TURN))
+}
+/// [`guard`], with its OS lock at the permanent `lock_path` while its
+/// in-process identity remains `directory`. A caller whose directory may be
+/// removed keeps the lock outside that directory.
+pub fn guard_at(directory: &Path, lock_path: &Path) -> Result<Guard> {
+    guard_within(directory, lock_path, IN_PROCESS_WAIT)
+}
+/// [`guard`] of a directory whose turn comes within `wait`; `None` when it
+/// does not.
+pub fn guard_soon(directory: &Path, wait: Duration) -> Result<Option<Guard>> {
+    guard_soon_at(directory, &directory.join(TURN), wait)
+}
+/// [`guard_soon`], with its OS lock at `lock_path` as [`guard_at`] does.
+pub fn guard_soon_at(directory: &Path, lock_path: &Path, wait: Duration) -> Result<Option<Guard>> {
+    match guard_within(directory, lock_path, wait) {
+        Err(refusal) if refusal.code == "Busy" => Ok(None),
+        taken => taken.map(Some),
+    }
+}
+fn guard_within(directory: &Path, lock_path: &Path, wait: Duration) -> Result<Guard> {
+    let deadline = std::time::Instant::now() + wait;
     // a set changed in one step: taken back from a panicked holder, as
     // the guard's drop takes it (layerfs-project#177)
     let mut held = HELD.lock().unwrap_or_else(|error| error.into_inner());
@@ -146,7 +167,7 @@ pub fn guard(directory: &Path) -> Result<Guard> {
     }
     held.insert(directory.to_owned());
     drop(held);
-    match os_lock(directory, deadline) {
+    match os_lock(lock_path, deadline) {
         Ok(file) => Ok(Guard {
             file,
             directory: directory.to_owned(),
@@ -167,17 +188,16 @@ pub const TURN: &str = "serve.lock";
 
 /// The OS lock, waited for until `deadline`; it is released even if its
 /// process exits.
-fn os_lock(directory: &Path, deadline: std::time::Instant) -> Result<File> {
-    let path = directory.join(TURN);
+fn os_lock(path: &Path, deadline: std::time::Instant) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .mode(0o600)
         .custom_flags(no_follow())
-        .open(&path)
+        .open(path)
         .map_err(failed)?;
-    private(&path, false)?;
+    private(path, false)?;
     while !layerfs_home::lock::flock::try_lock(&file, true).map_err(failed)? {
         if std::time::Instant::now() >= deadline {
             return Err(refused(

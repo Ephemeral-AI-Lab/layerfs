@@ -25,14 +25,27 @@ fn this_process_is_named_by_id_start_and_boot() {
         boot: me.boot.map(|boot| boot ^ 1),
         ..me
     };
-    assert!(!other_boot.alive());
+    // A strong (session-id) mismatch is another boot: not alive. A weak
+    // (fallback) mismatch may be a clock change, so the live pid and start
+    // decide: alive, and signalling it is refused rather than faked.
+    // boots_comparable(x, x) is false exactly when x is a fallback id
+    let weak = me.boot.is_some_and(|b| !process::boots_comparable(b, b));
+    if weak {
+        assert!(other_boot.alive());
+        assert_eq!(
+            other_boot.signal(Signal::SIGTERM).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    } else {
+        assert!(!other_boot.alive());
+        // a process that is gone is not alive, and signalling it does nothing
+        assert!(other_boot.signal(Signal::SIGTERM).is_ok());
+    }
     // a record from before boot ids: matched by id and start, never signalled
     let legacy = LocalProcess { boot: None, ..me };
     assert!(legacy.alive());
     let refused = legacy.signal(Signal::SIGTERM).unwrap_err();
     assert_eq!(refused.kind(), std::io::ErrorKind::InvalidData);
-    // a process that is gone is not alive, and signalling it does nothing
-    assert!(other_boot.signal(Signal::SIGTERM).is_ok());
 }
 
 /// `gone` needs proof: no process under the id, or another start time or
@@ -47,17 +60,47 @@ fn a_process_is_gone_only_on_proof() {
         ..me
     }
     .gone());
-    assert!(LocalProcess {
-        boot: me.boot.map(|boot| boot ^ 1),
-        ..me
-    }
-    .gone());
+    // A strong mismatch proves another boot; a weak (fallback) one may be
+    // a clock change and proves nothing, so it is not gone.
+    let weak = me.boot.is_some_and(|b| !process::boots_comparable(b, b));
+    assert_eq!(
+        LocalProcess {
+            boot: me.boot.map(|boot| boot ^ 1),
+            ..me
+        }
+        .gone(),
+        !weak
+    );
     // no process has this id (above every pid limit of both kernels)
     assert!(LocalProcess {
         pid: 999_999_999,
         ..me
     }
     .gone());
+    // a start of 0 is unknown: a running process under the id proves
+    // nothing, an absent one still proves it gone
+    assert!(!LocalProcess { start: 0, ..me }.gone());
+    assert!(LocalProcess {
+        pid: 999_999_999,
+        start: 0,
+        ..me
+    }
+    .gone());
+}
+
+/// macOS names one boot by `kern.bootsessionuuid`, fixed for the boot, or,
+/// when that cannot be read, by `kern.boottime`, which moves when the clock
+/// is set: only two session ids are compared. Linux has one form, its boot
+/// id.
+#[test]
+fn only_fixed_boot_ids_are_compared() {
+    let (session, other_session) = (u128::MAX, u128::MAX - 1);
+    let boottime = 1_798_000_000_000_000;
+    assert!(process::boots_comparable(session, other_session));
+    let linux = cfg!(target_os = "linux");
+    assert_eq!(process::boots_comparable(session, boottime), linux);
+    assert_eq!(process::boots_comparable(boottime, session), linux);
+    assert_eq!(process::boots_comparable(boottime, boottime + 1), linux);
 }
 
 /// After a reboot the recorded id may belong to another user's process,
@@ -73,7 +116,11 @@ fn another_boot_is_gone_even_when_the_id_cannot_be_read() {
         start: 0,
         boot: me.boot.map(|boot| boot ^ 1),
     };
-    assert!(init.gone());
+    // Only a strong mismatch proves another boot when the id cannot be read.
+    // A recorded start of 0 is unknown, so a readable, running pid 1 proves
+    // nothing on its start time either: gone only on the strong mismatch.
+    let weak = me.boot.is_some_and(|b| !process::boots_comparable(b, b));
+    assert_eq!(init.gone(), !weak);
     let refused =
         process::stat(1).is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied);
     if refused {

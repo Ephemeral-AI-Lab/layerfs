@@ -13,16 +13,9 @@ pub(crate) fn with_cancellation<T>(
     let Some((source, target)) = source.zip(target) else {
         return Ok(body());
     };
+    let target = &*target;
     std::thread::scope(|scope| {
         let (done, ended) = std::sync::mpsc::channel::<()>();
-        struct Stop(Option<std::sync::mpsc::Sender<()>>);
-        impl Drop for Stop {
-            fn drop(&mut self) {
-                if let Some(done) = self.0.take() {
-                    let _ = done.send(());
-                }
-            }
-        }
         // admitted before the body: without the watcher no cancel could
         // reach the audit, so a thread the OS refuses is Capacity
         let watcher = std::thread::Builder::new()
@@ -38,12 +31,13 @@ pub(crate) fn with_cancellation<T>(
                 }
             })
             .map_err(|_| BackendError::Capacity)?;
-        let stop = Stop(Some(done));
         let result = body();
-        drop(stop);
-        if watcher.join().is_err() {
-            return Err(PersistenceError::Uncertain);
-        }
+        // Disconnect wakes the relay, including on unwind before scope joins.
+        drop(done);
+        watcher.join().map_err(|_| PersistenceError::Uncertain)?;
+        // Validation owns the unopened session; audits hold its turn until
+        // every snapshot reader and this relay have joined.
+        target.store(false, std::sync::atomic::Ordering::Relaxed);
         Ok(result)
     })
 }
@@ -59,28 +53,17 @@ impl PostgresHandles {
         observer: &mut dyn FnMut(Observation),
         progress: &mut dyn FnMut(u64, u64),
     ) -> Result<crate::diagnostic::ProjectCoverage, PersistenceError> {
-        let cancellation = self
-            .storage
+        self.storage
             .session
-            .state
-            .lock()
-            .map_err(|_| PersistenceError::Uncertain)?
-            .client
-            .cancellation();
-        with_cancellation(options.cancelled, cancellation, || {
-            self.storage
-                .session
-                .run_observed::<_, BackendError>(false, |tx| {
-                    options.check()?;
-                    crate::backend::postgresql::schema::diagnostic_guard(tx)?;
-                    let rows = tx.query("SELECT COALESCE(MAX(pack_id),0) FROM pack", vec![])?;
-                    let ceiling = rows.first().ok_or(BackendError::Integrity)?.get(0)?;
-                    crate::diagnostic::check::project::run(
-                        tx, ceiling, stack, options, observer, progress,
-                    )
-                })
-                .map_err(PersistenceError::from)
-        })?
+            .run_observed(options.cancelled, &mut None, |tx| {
+                options.check()?;
+                crate::backend::postgresql::schema::diagnostic_guard(tx)?;
+                let rows = tx.query("SELECT COALESCE(MAX(pack_id),0) FROM pack", vec![])?;
+                let ceiling = rows.first().ok_or(BackendError::Integrity)?.get(0)?;
+                crate::diagnostic::check::project::run(
+                    tx, ceiling, stack, options, observer, progress,
+                )
+            })
     }
 
     /// Audits a Store through its read-only diagnostic session.
@@ -100,26 +83,8 @@ impl PostgresHandles {
         options: Options,
         observer: &mut dyn FnMut(Observation),
     ) -> Result<bool, PersistenceError> {
-        let cancellation = self
-            .storage
-            .session
-            .state
-            .lock()
-            .map_err(|_| PersistenceError::Uncertain)?
-            .client
-            .cancellation();
-        with_cancellation(options.cancelled, cancellation, || {
-            self.verify_inner(project, options, observer)
-        })?
-    }
-
-    fn verify_inner(
-        &self,
-        project: Option<&str>,
-        options: Options,
-        observer: &mut dyn FnMut(Observation),
-    ) -> Result<bool, PersistenceError> {
-        let logical=self.storage.session.run_observed::<_,BackendError>(false,|tx|{
+        let mut released = None;
+        let logical=self.storage.session.run_observed(options.cancelled,&mut released,|tx|{
             options.check()?;
             if let Some(deadline)=options.deadline{
                 let millis=deadline.saturating_duration_since(std::time::Instant::now()).as_millis().max(1).min(i32::MAX as u128);
@@ -154,13 +119,6 @@ impl PostgresHandles {
             verify::logical(tx, project, options, observer)
         });
         if logical.is_err() {
-            let released = self
-                .storage
-                .session
-                .state
-                .lock()
-                .ok()
-                .and_then(|state| state.client.released());
             if let Some(released) = released {
                 emit(
                     observer,
@@ -171,14 +129,14 @@ impl PostgresHandles {
                         Outcome::Unknown
                     },
                     if released {
-                        "server cancellation and ROLLBACK acknowledged; source snapshot released"
+                        "ROLLBACK acknowledged; source snapshot released"
                     } else {
                         "source work/snapshot release was not acknowledged before bounded cancellation cleanup ended"
                     },
                 );
             }
         }
-        logical.map_err(Into::into)
+        logical
     }
 
     fn diagnose_relations(

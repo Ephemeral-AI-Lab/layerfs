@@ -269,6 +269,11 @@ const ARGS: &[(&str, &str, &str)] = &[
         "refuse unless the Commit is in this Branch's history",
     ),
     (
+        "commit.get",
+        "attempt",
+        "look up a Commit by its 32-character hex attempt key",
+    ),
+    (
         "commit.diff",
         "from",
         "the side compared from; the fork point or the parent when left out",
@@ -490,7 +495,7 @@ const ARGS: &[(&str, &str, &str)] = &[
     (
         "workspace.mount",
         "force",
-        "end the project's Store daemon there and close its Workspaces (uncommitted changes lost), then start another, when it is busy or, with --host, runs another build and serves Workspaces; without it such a mount is refused Busy naming them",
+        "end the project's Store daemon there and close its Workspaces (uncommitted changes lost), then start another, when it is busy, was started with another address or login of its Store or, with --host, runs another build and serves Workspaces; without it such a mount is refused (Busy, or Unavailable for the address or login), naming them",
     ),
     (
         "workspace.exec",
@@ -514,18 +519,13 @@ const ARGS: &[(&str, &str, &str)] = &[
     ),
     (
         "workspace.commit",
+        "attempt",
+        "use a unique 32-character hex key to look up this Commit if its reply is lost",
+    ),
+    (
+        "workspace.commit",
         "force",
         "commit over a head that moved since the mount instead of merging with it",
-    ),
-    (
-        "workspace.unmount",
-        "discard",
-        "drop its uncommitted changes",
-    ),
-    (
-        "workspace.unmount",
-        "force",
-        "cancel its running commands and abort its connection",
     ),
     (
         "workspace.status",

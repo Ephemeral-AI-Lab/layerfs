@@ -1,5 +1,5 @@
 //! Explicit per-control numeric observations of existing counters only.
-pub(crate) use super::schema::{commit_parts, namespace_values, storage_values};
+pub(crate) use super::schema::{commit_parts, namespace_values, save_values, storage_values};
 
 use super::super::connection::slots::SlotClass;
 use super::super::Application;
@@ -211,7 +211,7 @@ impl Application {
         #[cfg(target_os = "linux")]
         let fuse = observer
             .as_ref()
-            .filter(|_| *traced && matches!(operation, Request::Status(_) | Request::Unmount(_)))
+            .filter(|_| *traced && matches!(operation, Request::Status(_)))
             .map(|observer| crate::telemetry::fuse(&observer.facts().opcodes));
         #[cfg(not(target_os = "linux"))]
         let fuse = None;
@@ -379,20 +379,18 @@ impl Application {
 fn operation_code(operation: &Request) -> u64 {
     match operation {
         Request::Mount { .. } => 1,
-        Request::Commit(_) => 2,
+        Request::Commit(_) | Request::CommitAttempt(_, _) => 2,
         Request::Status(_) => 3,
-        Request::Unmount(_) => 4,
-        Request::Fork(_) => 5,
-        Request::History(_) => 6,
-        Request::Branches { .. } => 14,
         Request::Hello(_) => 7,
         Request::EndSession => 8,
         Request::Attach(_) => 9,
-        Request::AttachNamed { .. } => 18,
+        Request::AttachNamed { .. } => 21,
         Request::Locate(_) => 10,
-        Request::ForceUnmount { .. } => 11,
+        Request::DetachRevoked(_, _) => 29,
+        Request::RevokeForUnmount(_) => 30,
+        Request::ResumeRelease(_) => 32,
+        Request::ReleaseUnattached(_) => 31,
         Request::Observed { .. } => 12,
-        Request::Cleanup(_) => 13,
         Request::Sdk(_) => 15,
         Request::MountNamed { .. } => 16,
         Request::MountPlaced { .. } => 17,

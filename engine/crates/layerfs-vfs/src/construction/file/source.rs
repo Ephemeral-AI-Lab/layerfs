@@ -8,8 +8,7 @@ use super::{
 use crate::construction::outcome::nanos;
 use crate::{BaseContent, BaseView, OverlayCapturedRuns, OverlayOperationRecords};
 use layerfs_content::{
-    ContentError, ContentResult, Edit, EditRecordApply, EditRecordChange, EditRecordKey,
-    EditSequence, FileRun, FileRuns, IndexedEditBacking, IndexedEditSource,
+    ContentError, ContentResult, Edit, EditSequence, FileRun, FileRuns, FileView, IndexedEditSource,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -26,6 +25,8 @@ pub(super) struct Input<'s, 'a, P: OverlayCapturedRuns + OverlayOperationRecords
     position: Cell<u64>,
     restarted: Cell<bool>,
     base: Option<&'s BaseView>,
+    /// The file's committed version, when the source gives the complete file.
+    whole: Option<&'s FileView>,
     /// The committed content last read for a span that could not be retained.
     committed: RefCell<Option<BaseContent>>,
 }
@@ -37,6 +38,7 @@ impl<'s, 'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> Input<'s
         count: usize,
         context: &'s [u8],
         base: Option<&'s BaseView>,
+        whole: Option<&'s FileView>,
     ) -> ContentResult<Self> {
         Ok(Self {
             provider,
@@ -49,10 +51,12 @@ impl<'s, 'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> Input<'s
                 facts.serial,
                 facts.final_size,
                 facts.base_size,
+                whole.is_some(),
             )?),
             position: Cell::new(0),
             restarted: Cell::new(false),
             base,
+            whole,
             committed: RefCell::new(None),
         })
     }
@@ -73,12 +77,28 @@ impl<'s, 'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> Input<'s
         let (Some(root), Some(base), true) = (root, self.base, count != 0) else {
             return Err(ContentError::InvalidRecord("captured committed source"));
         };
-        let mut held = self.committed.borrow_mut();
-        if held.as_ref().is_none_or(|content| content.root() != root) {
-            *held = Some(base.content(root)?);
+        // The version of a whole file is held already, with all of its bytes.
+        let own = self.whole.filter(|file| file.root().to_bytes() == root);
+        if let Some(bytes) = own.map(FileView::whole_file_bytes).transpose()?.flatten() {
+            let end = offset
+                .checked_add(count as u64)
+                .ok_or(ContentError::LengthOverflow)?;
+            let range = offset as usize..end as usize;
+            output[..count].copy_from_slice(bytes.get(range).ok_or(
+                ContentError::InvalidRange {
+                    start: offset,
+                    end,
+                    length: bytes.len() as u64,
+                },
+            )?);
+        } else {
+            let mut held = self.committed.borrow_mut();
+            if held.as_ref().is_none_or(|content| content.root() != root) {
+                *held = Some(base.content(root)?);
+            }
+            let content = held.as_ref().ok_or(ContentError::UnexpectedEof)?;
+            content.read(offset, count as u64, &mut &mut output[..count])?;
         }
-        let content = held.as_ref().ok_or(ContentError::UnexpectedEof)?;
-        content.read(offset, count as u64, &mut &mut output[..count])?;
         let mut owner = self.shared.borrow_mut();
         owner.work.committed_bytes = owner
             .work
@@ -110,6 +130,7 @@ impl<'s, 'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> Input<'s
                 self.facts.serial,
                 self.facts.final_size,
                 self.facts.base_size,
+                self.whole.is_some(),
             )?;
             let mut owner = self.shared.borrow_mut();
             owner.work.source_resets = owner
@@ -194,9 +215,29 @@ pub(super) struct Complete<'s, 'a, P: OverlayCapturedRuns + OverlayOperationReco
     /// Whether the runs follow a sealed context record, checked again before
     /// the stream ends. A base-less file on the direct route has none.
     pub sealed: bool,
+    /// Set as a run or the end is handed out, so the consumer's work after it
+    /// (chunking, hashing and accepting) is charged to `gap_ns` at the next
+    /// call, or by [`Self::finish`] after the last one.
+    pub exited: Option<Instant>,
+    /// Wall the consumer spent outside this source after each run and the end.
+    pub gap_ns: u64,
+}
+impl<P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> Complete<'_, '_, P> {
+    /// `gap_ns` once the construction returned, with the consumer's work since
+    /// its last call: a small file is hashed and accepted, and a chunked one
+    /// finishes its last chunk and mapping, only after the end.
+    pub fn finish(&mut self) -> u64 {
+        if let Some(exited) = self.exited.take() {
+            self.gap_ns = self.gap_ns.saturating_add(nanos(exited));
+        }
+        self.gap_ns
+    }
 }
 impl<P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> FileRuns for Complete<'_, '_, P> {
     fn read_run(&mut self, output: &mut [u8]) -> ContentResult<FileRun> {
+        if let Some(exited) = self.exited.take() {
+            self.gap_ns = self.gap_ns.saturating_add(nanos(exited));
+        }
         // The caller checked the sealed context before the first run; it is
         // checked again before the stream may end, so no file completes over
         // a context that changed underneath it.
@@ -204,6 +245,7 @@ impl<P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> FileRuns for Com
             if self.sealed {
                 context::verify(self.input.shared, self.input.context)?;
             }
+            self.exited = Some(Instant::now());
             return Ok(FileRun::End);
         }
         let run = self.input.run(
@@ -219,40 +261,7 @@ impl<P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> FileRuns for Com
                 FileRun::End => 0,
             })
             .ok_or(ContentError::LengthOverflow)?;
+        self.exited = Some(Instant::now());
         Ok(run)
-    }
-}
-pub(super) struct Backing<'s, 'a, P: OverlayOperationRecords + ?Sized>(pub &'s Shared<'a, P>);
-impl<P: OverlayOperationRecords + ?Sized> IndexedEditBacking for Backing<'_, '_, P> {
-    fn contains(&mut self, key: EditRecordKey) -> ContentResult<bool> {
-        let mut owner = self.0.borrow_mut();
-        owner.ready()?;
-        let result = owner.records.contains(key);
-        result.map_err(|error| owner.content(error))
-    }
-    fn get(&mut self, key: EditRecordKey) -> ContentResult<Option<Vec<u8>>> {
-        self.0.borrow_mut().get(key)
-    }
-    fn apply(&mut self, changes: Vec<EditRecordChange>) -> ContentResult<EditRecordApply> {
-        let mut owner = self.0.borrow_mut();
-        owner.ready()?;
-        let result = owner.records.apply(changes);
-        result.map_err(|error| owner.content(error))
-    }
-    fn first_keys(
-        &mut self,
-        kind: u32,
-        excluded: Option<[u8; 32]>,
-    ) -> ContentResult<Vec<[u8; 32]>> {
-        let mut owner = self.0.borrow_mut();
-        owner.ready()?;
-        let result = owner.records.first_keys(kind, excluded);
-        result.map_err(|error| owner.content(error))
-    }
-    fn keys_after(&mut self, kind: u32, after: Option<[u8; 32]>) -> ContentResult<Vec<[u8; 32]>> {
-        let mut owner = self.0.borrow_mut();
-        owner.ready()?;
-        let result = owner.records.keys_after(kind, after);
-        result.map_err(|error| owner.content(error))
     }
 }

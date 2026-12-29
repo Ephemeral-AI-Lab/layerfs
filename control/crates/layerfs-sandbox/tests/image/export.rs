@@ -903,8 +903,6 @@ fn real_docker_next_copy_sweeps_a_killed_copy_without_touching_active() {
 
 #[test]
 fn cleanup_owned_reports_failed_when_removal_fails() {
-    use std::os::unix::fs::PermissionsExt;
-
     let scratch = Scratch::new("lp176-cleanup-fail");
     let home = scratch.base.join("home");
     fs::create_dir_all(&home).unwrap();
@@ -930,8 +928,7 @@ fn cleanup_owned_reports_failed_when_removal_fails() {
            *) exit 2 ;;\n\
          esac\n"
     );
-    fs::write(&bin_rm_fail, script_rm_fail).unwrap();
-    fs::set_permissions(&bin_rm_fail, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::script::write(&bin_rm_fail, &script_rm_fail, 0o755);
     let res1 = cleanup_owned(&Docker::at(Some(bin_rm_fail), None), &home, None, None).unwrap();
     assert_eq!(
         res1,
@@ -961,8 +958,7 @@ fn cleanup_owned_reports_failed_when_removal_fails() {
          esac\n\
          exit 2\n"
     );
-    fs::write(&bin_vol_fail, script_vol_fail).unwrap();
-    fs::set_permissions(&bin_vol_fail, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::script::write(&bin_vol_fail, &script_vol_fail, 0o755);
     let res2 = cleanup_owned(&Docker::at(Some(bin_vol_fail), None), &home, None, None).unwrap();
     assert_eq!(
         res2,

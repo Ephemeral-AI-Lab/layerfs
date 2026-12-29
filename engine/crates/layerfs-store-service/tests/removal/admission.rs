@@ -563,7 +563,6 @@ pub(crate) mod fault {
             commit(id: CommitId) -> HistoryResult<Option<CommitRecord>>;
             layer(id: LayerId) -> HistoryResult<Option<LayerRecord>>;
             commit_history(request: &CommitHistoryRequest) -> HistoryResult<PageResult<CommitRecord>>;
-            layer_history(request: &LayerHistoryRequest) -> HistoryResult<PageResult<LayerRecord>>;
             initialize_layerstack(request: &StackInitialization) -> HistoryResult<LayerStackRecord>;
             fork(request: &ForkRequest) -> HistoryResult<BranchSnapshot>;
             merge_base(left: NodeId, right: NodeId) -> HistoryResult<Option<NodeId>>;
@@ -614,7 +613,6 @@ pub(crate) mod fault {
             commit(id: CommitId) -> HistoryResult<Option<CommitRecord>>;
             layer(id: LayerId) -> HistoryResult<Option<LayerRecord>>;
             commit_history(request: &CommitHistoryRequest) -> HistoryResult<PageResult<CommitRecord>>;
-            layer_history(request: &LayerHistoryRequest) -> HistoryResult<PageResult<LayerRecord>>;
             initialize_layerstack(request: &StackInitialization) -> HistoryResult<LayerStackRecord>;
             fork(request: &ForkRequest) -> HistoryResult<BranchSnapshot>;
             merge_base(left: NodeId, right: NodeId) -> HistoryResult<Option<NodeId>>;

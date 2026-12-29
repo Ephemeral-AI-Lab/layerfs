@@ -1,8 +1,9 @@
 //! Bounded aggregate observations from actual SQLite executions.
 use crate::{OverlayError, OverlayResult};
-use rusqlite::{Connection, StatementStatus, ToSql};
+use rusqlite::{Connection, Statement, StatementStatus, ToSql};
 use std::{
     cell::RefCell,
+    ops::ControlFlow,
     time::{Duration, Instant},
 };
 
@@ -66,11 +67,25 @@ pub struct DatabaseWork {
     pub statements: [StatementWork; StatementKind::COUNT],
 }
 
+/// SQLite's counters of one statement that only a measured execution reads.
+const COUNTERS: [StatementStatus; 5] = [
+    StatementStatus::VmStep,
+    StatementStatus::FullscanStep,
+    StatementStatus::Sort,
+    StatementStatus::AutoIndex,
+    StatementStatus::RePrepare,
+];
+
 pub(crate) struct Query<'a> {
     pub sql: &'a str,
     pub params: &'a [&'a dyn ToSql],
     pub bound_bytes: u64,
     pub cached: bool,
+    /// The most rows to step; the rest of a longer result is not read.
+    pub rows: usize,
+    /// Whether to take clocks, SQLite's other counters and value sizes beside
+    /// the plain counts of attempts, executions, rows and supplied bytes.
+    pub measured: bool,
     /// Called once after prepare and before execution when the prepared
     /// statement is not read-only. Its failure is this statement's failure.
     pub before_write: Option<&'a dyn Fn() -> OverlayResult<()>>,
@@ -82,14 +97,57 @@ pub(crate) fn query<T>(
     input: Query<'_>,
     mut decode: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
 ) -> OverlayResult<Vec<T>> {
+    query_until(connection, work, kind, input, |row| {
+        decode(row).map(ControlFlow::Continue)
+    })
+}
+/// [`query`] whose `decode` may break with the last row it wants: the rows
+/// after it are not read.
+pub(crate) fn query_until<T>(
+    connection: &Connection,
+    work: &RefCell<DatabaseWork>,
+    kind: StatementKind,
+    input: Query<'_>,
+    mut decode: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<ControlFlow<T, T>>,
+) -> OverlayResult<Vec<T>> {
+    let mut rows = Vec::new();
+    run(
+        connection,
+        work,
+        kind,
+        input,
+        &mut |row| match decode(row)? {
+            ControlFlow::Continue(value) => {
+                rows.push(value);
+                Ok(ControlFlow::Continue(()))
+            }
+            ControlFlow::Break(value) => {
+                rows.push(value);
+                Ok(ControlFlow::Break(()))
+            }
+        },
+    )?;
+    Ok(rows)
+}
+/// Runs and counts one statement. It is one function for all of them: only what
+/// is done with a row belongs to the caller.
+fn run(
+    connection: &Connection,
+    work: &RefCell<DatabaseWork>,
+    kind: StatementKind,
+    input: Query<'_>,
+    row: &mut dyn FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<ControlFlow<()>>,
+) -> OverlayResult<()> {
     let Query {
         sql,
         params,
         bound_bytes,
         cached,
+        rows: most,
+        measured,
         before_write,
     } = input;
-    let start = Instant::now();
+    let start = measured.then(Instant::now);
     let mut observed = StatementWork {
         attempts: 1,
         bound_bytes,
@@ -108,52 +166,97 @@ pub(crate) fn query<T>(
             plain = connection.prepare(sql)?;
             &mut plain
         };
-        if let Some(before_write) = before_write {
-            if !statement.readonly() {
-                let entered = Instant::now();
-                let admitted = before_write();
-                nested = entered.elapsed();
-                admitted?;
+        let writes = !statement.readonly();
+        if let Some(before_write) = before_write.filter(|_| writes) {
+            let entered = measured.then(Instant::now);
+            let admitted = before_write();
+            nested = entered.map_or(nested, |entered| entered.elapsed());
+            admitted?;
+        }
+        if measured {
+            // What this statement counted while nothing was measured.
+            for counter in COUNTERS {
+                statement.reset_status(counter);
             }
         }
-        let before_changes = connection.total_changes();
-        let result: rusqlite::Result<Vec<T>> = (|| {
+        // A statement that only reads leaves SQLite's change counters alone.
+        let before_changes = if writes {
+            connection.total_changes()
+        } else {
+            0
+        };
+        let result: rusqlite::Result<()> = (|| {
             let mut rows = statement.query(params)?;
-            let mut result = Vec::new();
-            while let Some(row) = rows.next()? {
-                observed.rows_returned = observed.rows_returned.saturating_add(1);
-                observe_row(&mut observed, row)?;
-                result.push(decode(row)?);
+            while observed.rows_returned < most as u64 {
+                let Some(next) = rows.next()? else {
+                    break;
+                };
+                observed.rows_returned += 1;
+                if measured {
+                    observe_row(&mut observed, next)?;
+                }
+                if matches!(row(next)?, ControlFlow::Break(())) {
+                    break;
+                }
             }
-            Ok(result)
+            Ok(())
         })();
-        // Reading resets each counter, so a statement returns to the cache
-        // at zero and its next use needs no reset before execution.
-        let count = |counter| statement.reset_status(counter).max(0) as u64;
-        observed.executions = count(StatementStatus::Run);
-        observed.vm_steps = count(StatementStatus::VmStep);
-        observed.fullscan_steps = count(StatementStatus::FullscanStep);
-        observed.sorts = count(StatementStatus::Sort);
-        observed.autoindex_rows = count(StatementStatus::AutoIndex);
-        observed.reprepares = count(StatementStatus::RePrepare);
-        if !cached {
+        // The statement returns to the cache at zero executions.
+        observed.executions = take(statement, StatementStatus::Run);
+        if measured {
+            let [vm_steps, fullscan_steps, sorts, autoindex_rows, reprepares] =
+                COUNTERS.map(|counter| take(statement, counter));
+            observed.vm_steps = vm_steps;
+            observed.fullscan_steps = fullscan_steps;
+            observed.sorts = sorts;
+            observed.autoindex_rows = autoindex_rows;
+            observed.reprepares = reprepares;
+        }
+        if measured && !cached {
             // MemUsed walks the whole prepared program.
             observed.statement_memory_samples = 1;
             observed.statement_memory_sample_bytes =
                 statement.get_status(StatementStatus::MemUsed).max(0) as u64;
         }
-        observed.rows_changed = connection.total_changes().saturating_sub(before_changes);
+        if writes {
+            observed.rows_changed = connection.total_changes().saturating_sub(before_changes);
+        }
         if observed.rows_changed != 0 {
             observed.direct_rows_changed = connection.changes();
         }
         result.map_err(OverlayError::from)
     })();
-    let elapsed = start.elapsed().saturating_sub(nested);
-    observed.elapsed_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
-    work.borrow_mut().statements[kind as usize].accumulate(observed);
+    if let Some(start) = start {
+        let elapsed = start.elapsed().saturating_sub(nested);
+        observed.elapsed_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+    }
+    let family = &mut work.borrow_mut().statements[kind as usize];
+    if measured {
+        family.accumulate(observed);
+    } else {
+        family.count(&observed);
+    }
     result
 }
+/// Reads one of SQLite's counters of a statement and sets it back to zero.
+fn take(statement: &Statement<'_>, counter: StatementStatus) -> u64 {
+    statement.reset_status(counter).max(0) as u64
+}
+
 impl StatementWork {
+    /// Adds a statement that was not measured: its other fields are zero.
+    fn count(&mut self, other: &Self) {
+        self.attempts = self.attempts.saturating_add(other.attempts);
+        self.executions = self.executions.saturating_add(other.executions);
+        self.rows_returned = self.rows_returned.saturating_add(other.rows_returned);
+        self.rows_changed = self.rows_changed.saturating_add(other.rows_changed);
+        self.direct_rows_changed = self
+            .direct_rows_changed
+            .saturating_add(other.direct_rows_changed);
+        self.bound_bytes = self.bound_bytes.saturating_add(other.bound_bytes);
+        self.sql_bytes = self.sql_bytes.saturating_add(other.sql_bytes);
+    }
+
     pub fn accumulate(&mut self, other: Self) {
         self.attempts = self.attempts.saturating_add(other.attempts);
         self.executions = self.executions.saturating_add(other.executions);
@@ -205,6 +308,8 @@ impl DatabaseWork {
             .iter_mut()
             .zip(&self.statements)
             .zip(&before.statements)
+            // Every statement is an attempt of its family.
+            .filter(|((_, a), b)| a.attempts != b.attempts)
         {
             *to = StatementWork {
                 attempts: a.attempts.saturating_sub(b.attempts),
@@ -236,8 +341,18 @@ impl DatabaseWork {
     }
     /// Adds an exclusive owner-job observation to a bounded aggregate.
     pub fn accumulate(&mut self, delta: Self) {
-        for (to, from) in self.statements.iter_mut().zip(delta.statements) {
-            to.accumulate(from);
+        for (to, from) in self.statements.iter_mut().zip(&delta.statements) {
+            if from.attempts != 0 {
+                to.accumulate(*from);
+            }
+        }
+    }
+    /// Adds the families that ran to `to` and counts them from zero again.
+    pub(crate) fn move_to(&mut self, to: &mut Self) {
+        for (from, to) in self.statements.iter_mut().zip(&mut to.statements) {
+            if from.attempts != 0 {
+                to.accumulate(std::mem::take(from));
+            }
         }
     }
 }

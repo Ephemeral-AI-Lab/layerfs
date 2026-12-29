@@ -14,7 +14,7 @@ use crate::{
     Bind, ExecExit, LaunchPhase, LaunchRequest, LocalRecord, ProviderCapabilities,
     SandboxInspection, SandboxRecord,
 };
-use crate::{ContainerId, ExecRequest, ExecSlot, RuntimeError, Stop, WireFailure};
+use crate::{ContainerId, ExecRequest, ExecSlot, RuntimeError, WireFailure};
 use std::{fmt, io::Write, net::SocketAddr, path::PathBuf};
 
 /// One deployment's runtime choice, kept for every Sandbox it starts.
@@ -262,18 +262,17 @@ impl Sandbox {
         }
     }
 
-    /// The stop handle of command `exec` of Workspace `workspace` when it
-    /// follows from the Sandbox and the ids alone (a namespaces Sandbox's
-    /// command group); a host-process group is known only at its spawn.
-    pub fn exec_stop(&self, workspace: &str, exec: &str) -> Option<Stop> {
+    /// Forgets the commands of Workspace `workspace`, which is gone: a
+    /// namespaces Sandbox's group of them. A host-process Sandbox keeps none.
+    pub fn forget_workspace(&self, workspace: &str) -> std::io::Result<()> {
         match self {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Process(_) => {
-                let _ = (workspace, exec);
-                None
+                let _ = workspace;
+                Ok(())
             }
             #[cfg(target_os = "linux")]
-            Self::Namespaces(sandbox) => sandbox.exec_stop(workspace, exec),
+            Self::Namespaces(sandbox) => sandbox.forget_workspace(workspace),
         }
     }
 
@@ -434,10 +433,11 @@ impl Daemon {
     /// one, and the host environment on Linux) stay in this kernel's mount
     /// table until taken off, and the daemon's folder is not the
     /// environment's, so nothing else detaches them: on macOS each is
-    /// forced off (`umount -f`), on Linux detached lazily (`fusermount3
-    /// -uz`), and their folders in `home` are then removed. A namespaces
-    /// Sandbox's (`None`) are in its own mount namespace, which this
-    /// process does not enter: [`Sandbox::clear_mounts`] clears them.
+    /// forced off (`umount -f`), on Linux its FUSE connection is ended and it
+    /// is detached lazily (`fusermount3 -uz`), and their folders in `home`
+    /// are then removed. A namespaces Sandbox's (`None`) are in its own mount
+    /// namespace, which this process does not enter:
+    /// [`Sandbox::clear_mounts`] clears them.
     pub fn clear_mounts(points: &[PathBuf], home: Option<&std::path::Path>) -> std::io::Result<()> {
         let Some(home) = home else {
             return Ok(());

@@ -5,7 +5,9 @@ use crate::{
     pack::layout::PackLane,
     storage::Storage,
 };
-use layerfs_content::{ContentError, ContentResult, FinalizedConsumer, FinalizedObject};
+use layerfs_content::{
+    ContentError, ContentResult, FinalizedConsumer, FinalizedObject, ObjectRole,
+};
 use std::cell::{Cell, RefCell};
 
 /// One bounded producer. Published reference-closed batches survive later failure.
@@ -24,9 +26,15 @@ impl<'a> Save<'a> {
         let _work = storage.work.span(super::Stage::Begin);
         // The bodies and values earlier Saves on this handle published stay
         // (bounded) for this Save's reads (#768).
+        let state = State::new(storage)?;
+        // The rows its publications win are kept for its own demands (#414).
+        storage.source.open_window();
+        // The caches hold no record of an earlier Save that lost: a finished
+        // one looked its losers up again, any other cleared them (#1439).
+        storage.source.own_met.set(false);
         Ok(Self {
             work_start,
-            state: RefCell::new(State::new(storage)?),
+            state: RefCell::new(state),
             terminal: Cell::new(false),
             join_metadata_reads: false,
             captured: Cell::new(false),
@@ -45,7 +53,7 @@ impl<'a> Save<'a> {
     /// one message on PostgreSQL, with the ordinary publication's outcome
     /// and custody), and as an ordinary publication otherwise. Payloads are
     /// not kept, as for any non-captured Save. Used by Namespace Init
-    /// (#818 I3c).
+    /// (#818 I3c), a merge and a publication.
     pub fn publishing_in_flights(self) -> Self {
         self.state.borrow_mut().flights = true;
         self
@@ -67,6 +75,15 @@ impl<'a> Save<'a> {
                     && self.join_metadata_reads
                     && storage.source.metadata.batched_chain_reads(),
             );
+            if matches!(
+                object.role(),
+                ObjectRole::InodeLeaf | ObjectRole::InodeBranch
+            ) && storage.carries_pages()
+            {
+                let lent = state.pool.memo_bytes();
+                let pages = &mut state.resolved;
+                pages.keep(object.id(), object.canonical(), lent, false);
+            }
             if let Some(objects) = state.pending.push(object)? {
                 state.captured_output = captured;
                 if captured && storage.source.metadata.batched_chain_reads() {
@@ -140,7 +157,7 @@ impl<'a> Save<'a> {
                 && self.join_metadata_reads
                 && storage.source.metadata.batched_chain_reads(),
         );
-        let objects = state.pending.drain();
+        let objects = state.pending.drain_finish_tail();
         // The last wave is published below, with the sealed tail. Objects
         // held for a base of this Save (#810) are selected before it, after
         // one publication of those bases.
@@ -182,6 +199,17 @@ impl<'a> Save<'a> {
         // An idle handle holds only its own connection (#342): this Save's
         // peers close; no other Save's are touched.
         state.peers.fill(None);
+        // This Save reads no more: a Commit's next reads may use its pages,
+        // the reader that continues it and the next Save its packs.
+        let State {
+            resolved,
+            pool,
+            packs,
+            groups,
+            ..
+        } = &mut *state;
+        storage.carry(resolved, pool);
+        storage.leave_reads(std::mem::take(packs), std::mem::take(groups));
         Ok(held)
     }
     /// After every batch was acknowledged: the unused pack ids and the kept
@@ -192,6 +220,33 @@ impl<'a> Save<'a> {
         state.outcome.pool = state.pool_stats;
         state.outcome.delta = state.delta;
         state.profile.group_ns += state.packer.group_ns;
+        let locates = state
+            .storage
+            .source
+            .locate_sites()
+            .since(state.locates_start);
+        let waits = state.storage.source.port_waits().since(state.waits_start);
+        let (window_hits, window_peak_bytes) = state.storage.source.close_window(true);
+        let (ring_hits, ring_filled, ring_peak_bytes) = state.storage.source.close_ring();
+        let own = state.storage.source.close_own_packs();
+        let (lookups, steps) = (state.packer.lookups.get(), state.packer.steps.get());
+        let object_bound_waves = state.pending.object_bound_waves;
+        let byte_bound_waves = state.pending.byte_bound_waves;
+        let finish_tail_waves = state.pending.finish_tail_waves;
+        let index = &mut state.profile.index;
+        index.locates = locates;
+        index.waits = waits;
+        index.packer_lookups += lookups;
+        index.packer_steps += steps;
+        index.window_hits += window_hits;
+        index.window_peak_bytes = window_peak_bytes;
+        index.ring_hits += ring_hits;
+        index.ring_filled += ring_filled;
+        index.ring_peak_bytes = ring_peak_bytes;
+        index.own = own;
+        index.object_bound_waves = object_bound_waves;
+        index.byte_bound_waves = byte_bound_waves;
+        index.finish_tail_waves = finish_tail_waves;
         state.storage.work.close(self.work_start, state.profile);
         self.finished.set(true);
         state.outcome
@@ -214,6 +269,10 @@ impl<'a> Save<'a> {
     pub fn chain_counters(&self) -> crate::encoding::delta::read::ChainCounters {
         self.state.borrow().chain_total
     }
+    /// Actual pooled reconstruction work of this producer's reads and bases.
+    pub fn pooled_read_counters(&self) -> crate::encoding::pool::PoolReadCounters {
+        self.state.borrow().pool.counters()
+    }
     /// Bytes charged by this Save's bounded memo of the values it assigned.
     pub fn pooled_index_bytes(&self) -> usize {
         self.state.borrow().value_memo.len() * 12
@@ -230,7 +289,6 @@ impl Drop for Save<'_> {
         if !self.finished.get() {
             let state = self.state.get_mut();
             state.candidates.invalidate();
-            state.storage.source.invalidate_signatures();
             // Waves still in flight end first. Only an unknown outcome makes
             // the writes uncertain: a refused wave (one cancelled after an
             // earlier wave failed, too) wrote nothing.
@@ -248,6 +306,11 @@ impl Drop for Save<'_> {
             // or its owner returns the ordinals before an orderly drop.
             state.storage.kept.set(state.unused_rest());
             state.storage.source.forget_published();
+            drop(state.storage.take_carried());
+            state.storage.forget_reads();
+            state.storage.source.close_window(false);
+            state.storage.source.close_ring();
+            state.storage.source.close_own_packs();
         }
     }
 }
@@ -303,7 +366,7 @@ impl PreparedTail<'_> {
             state.unapplied_release = None;
             state.storage.source.release_held();
             state.storage.source.note(|c| c.publish += 1);
-            state.settle(&held.batch, &held.members, &[])?;
+            state.settle(&held.batch, &held.members, &[], None)?;
         }
         self.held = None;
         let save = self.save.take().ok_or(StorageError::Aborted)?;
@@ -328,13 +391,11 @@ impl PreparedTail<'_> {
             let mut state = save.state.borrow_mut();
             let storage = state.storage;
             let _published = storage.source.serving_published();
-            // A lost location's winner must be read from the Store, not
-            // from the held batch.
-            storage.source.release_held();
             state.acknowledge_with(
                 &mut held.batch,
                 &held.members,
                 overflow && save.captured.get(),
+                Some(held.key),
             )?;
         }
         self.held = None;

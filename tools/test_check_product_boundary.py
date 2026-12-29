@@ -23,12 +23,35 @@ from check_product_boundary import (
     production_files,
     retired_name_findings,
     retired_name_violations,
+    shared_part_violations,
     source_findings,
     test_path_violations,
     unsafe_violations,
     violations,
     worker_fault_violations,
 )
+
+
+class SharedParts(unittest.TestCase):
+    def test_new_file_and_allowed_owner(self):
+        new = Path("control/crates/layerfs-home/src/other.rs")
+        owner = Path("control/crates/layerfs-home/src/lock/flock.rs")
+        self.assertEqual(list(shared_part_violations(owner, "flock(fd, arg)")), [])
+        for example in (
+            "flock(fd, arg)",
+            "impl<T> AuthenticatedObjects for Reader<T> { }",
+            "std::thread::sleep(pause)",
+            "fn now_ms() {}",
+            'read_link("/proc/self/ns/pid")',
+            'File::open("/dev/urandom")',
+            "fn hex(bytes: &[u8]) {}",
+        ):
+            with self.subTest(example=example):
+                comments = f"// {example}\n/* {example} */\n"
+                self.assertEqual(list(shared_part_violations(new, comments)), [])
+                [(line, reason)] = shared_part_violations(new, comments + example)
+                self.assertEqual(line, 3)
+                self.assertIn("use ", reason)
 
 
 class ProductBoundaryTests(unittest.TestCase):
@@ -231,6 +254,18 @@ class ProductBoundaryTests(unittest.TestCase):
         self.assertFalse(fault_feature_violations(daemon + 'daemon-fault=["layerfs-store-service/daemon-fault"]\n'))
         self.assertTrue(fault_feature_violations(daemon + 'daemon-fault=["layerfs-persistence/store-fault"]\n'))
         self.assertTrue(fault_feature_violations(daemon + 'default=["daemon-fault"]\n'))
+
+        # #433: trial-fault belongs to the trials ahead of layerfs-storage.
+        trial_switch = '#[cfg(feature = "trial-fault")]\nmod gate;'
+        for path in ("handle.rs", "save/prepare/trials.rs"):
+            path = Path("core/crates/layerfs-storage/src") / path
+            self.assertFalse(violations(path, trial_switch), path)
+        for path in ("save/prepare/ahead.rs", "lib.rs"):
+            path = Path("core/crates/layerfs-storage/src") / path
+            self.assertTrue(violations(path, trial_switch), path)
+        storage = '[package]\nname="layerfs-storage"\n[features]\n'
+        self.assertFalse(fault_feature_violations(storage + "trial-fault=[]\n"))
+        self.assertTrue(fault_feature_violations(storage + 'default=["trial-fault"]\n'))
 
         persistence = '[package]\nname="layerfs-persistence"\n[features]\n'
         self.assertFalse(fault_feature_violations(persistence + "store-fault=[]\n"))
@@ -475,7 +510,7 @@ class ProductBoundaryTests(unittest.TestCase):
             "backend/namespaces/linux/mounts.rs",
             "backend/namespaces/network/setup.rs",
             "backend/process/groups.rs",
-            "bin/layerfs-sandbox-helper/exec.rs",
+            "bin/layerfs-sandbox-helper/commands.rs",
         ):
             with self.subTest(sibling=sibling):
                 path = Path("control/crates/layerfs-sandbox/src") / sibling

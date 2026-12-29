@@ -66,7 +66,7 @@ fn records_are_private_guarded_and_spill_to_a_nameless_file() {
     );
     assert_eq!(a.get(key(1, 2)).unwrap(), Some(b"two".to_vec()));
     assert_eq!(a.get(key(1, 3)).unwrap(), Some(Vec::new()));
-    assert!(!a.contains(key(2, 1)).unwrap());
+    assert!(a.get(key(2, 1)).unwrap().is_none());
     assert_eq!(b.get(key(1, 1)).unwrap(), None, "records are per merge");
     // A failed guard changes nothing and reports the deciding record.
     let refused = a
@@ -87,13 +87,13 @@ fn records_are_private_guarded_and_spill_to_a_nameless_file() {
             actual: Some(b"two".to_vec()),
         }
     );
-    assert!(a.contains(key(1, 1)).unwrap());
+    assert!(a.get(key(1, 1)).unwrap().is_some());
     assert_eq!(
-        a.first_keys(1, None).unwrap(),
+        a.keys_after(1, None).unwrap(),
         vec![[1; 32], [2; 32], [3; 32]]
     );
     assert_eq!(
-        a.first_keys(1, Some([1; 32])).unwrap(),
+        a.keys_after(1, Some([1; 32])).unwrap(),
         vec![[2; 32], [3; 32]]
     );
     assert_eq!(a.keys_after(1, Some([2; 32])).unwrap(), vec![[3; 32]]);
@@ -268,11 +268,11 @@ fn step(records: &mut MergeRecords, n: u32) -> Answer {
                 .get_many(&[key(1, k), key(1, k / 2), key(1, 255)])
                 .unwrap(),
         ),
-        5 => Answer::Contains(records.contains(key(1, k)).unwrap()),
+        5 => Answer::Contains(records.get(key(1, k)).unwrap().is_some()),
         _ => Answer::Keys(if n % 2 == 0 {
             records.keys_after(1, Some([k; 32])).unwrap()
         } else {
-            records.first_keys(1, Some([k; 32])).unwrap()
+            records.keys_after(1, None).unwrap()
         }),
     }
 }
@@ -321,6 +321,41 @@ fn a_merge_past_the_resident_bound_answers_as_a_resident_one() {
     assert!(names(t.path()).is_empty());
 }
 
+/// Different kinds share the resident budget. A replacement charges only
+/// its growth, and the first byte reaching the limit opens the spill file.
+#[test]
+fn co_resident_kinds_spill_at_the_exact_byte_limit() {
+    let t = Temp::new("merge-records-limit");
+    let scratch = MergeScratch::local(t.path().to_path_buf());
+    let mut records = scratch.begin();
+    // The backing charges 48 bytes per key in addition to the payload.
+    let step = 64 * 1024;
+    let payload = vec![7; step - 48];
+    for n in 1..RESIDENT_BYTES / step {
+        let change = put(u8::try_from(n).unwrap(), &payload);
+        let applied = records.apply(vec![change]).unwrap();
+        assert_eq!(applied, EditRecordApply::Applied);
+    }
+    let other = key(2, 1);
+    let mut expected = EditRecordExpected::Missing;
+    for len in payload.len() - 1..=payload.len() + 1 {
+        let value = vec![8; len];
+        let change = EditRecordChange {
+            key: other,
+            expected,
+            value: Some(value.clone()),
+        };
+        let applied = records.apply(vec![change]).unwrap();
+        assert_eq!(applied, EditRecordApply::Applied);
+        assert_eq!(records.work().spills, u64::from(len >= payload.len()));
+        assert_eq!(records.get(other).unwrap().as_ref(), Some(&value));
+        expected = EditRecordExpected::ExactBytes(value);
+    }
+    assert_eq!(records.get(key(1, 1)).unwrap(), Some(payload));
+    assert_eq!(records.end().spills, 1);
+    assert!(names(t.path()).is_empty());
+}
+
 /// A key of `kind` numbered `n`, in key order.
 fn wide(kind: u32, n: u32) -> EditRecordKey {
     let mut key = [0; 32];
@@ -361,9 +396,8 @@ fn every_spill_statement_reads_the_key_index() {
                 .collect();
             assert_eq!(records.apply(changes).unwrap(), EditRecordApply::Applied);
         }
-        // Both windows over the whole kind (the buffer written first): every
-        // key after a bound, and every key but one. Then point reads, of the
-        // file.
+        // The window over the whole kind (the buffer written first), then point
+        // reads, of the file.
         let (mut after, mut walked) = (None, 0);
         loop {
             let page = records.keys_after(1, after).unwrap();
@@ -372,8 +406,6 @@ fn every_spill_statement_reads_the_key_index() {
             after = Some(*last);
         }
         assert_eq!(walked, (0..size).filter(|n| n % 3 != 0).count());
-        let first = records.first_keys(1, Some(wide(1, 1).key)).unwrap();
-        assert!(!first.is_empty() && !first.contains(&wide(1, 1).key));
         let probes: Vec<_> = (0..size).step_by(97).map(|n| wide(1, n)).collect();
         let values: Vec<_> = probes
             .chunks(64)
@@ -388,8 +420,8 @@ fn every_spill_statement_reads_the_key_index() {
             };
             assert_eq!(value, &wanted, "record {n}");
         }
-        assert!(records.contains(wide(1, 1)).unwrap());
-        assert!(!records.contains(wide(1, size + 1)).unwrap());
+        assert!(records.get(wide(1, 1)).unwrap().is_some());
+        assert!(records.get(wide(1, size + 1)).unwrap().is_none());
         let work = records.end();
         assert!(
             work.spills == 1 && work.flushes > 1 && work.reads > 0,
@@ -540,6 +572,157 @@ fn a_tmpfs_spill_directory_is_refused() {
     );
     assert!(names(&directory).is_empty());
     std::fs::remove_dir_all(&directory).unwrap();
+}
+
+/// #414: a Save's pack spill is a nameless file of the same container in
+/// the same folder: each open is its own empty file, it answers the bytes
+/// put exactly, its bytes count in the process budget until it drops, a
+/// put past that budget is not taken, and it goes when dropped. No folder,
+/// no spill; no room for the process budget and the floor (counting what
+/// the spills hold), or a folder gone since assembly, a Save that does not
+/// spill, and one with room that does; a folder that cannot be used or
+/// examined, a refusal that names the pack spill.
+#[test]
+fn a_pack_spill_is_a_private_nameless_file_of_one_save() {
+    use layerfs_persistence::internals::{
+        pack_spill_bytes as spill_bytes, pack_spill_label, pack_spill_room as room,
+        pack_spills_within as within,
+    };
+    use layerfs_storage::policy::{SPILL_FREE_FLOOR_BYTES, SPILL_PROCESS_BYTES};
+    let t = Temp::new("pack-spill");
+    let spills = MergeScratch::local(t.path().to_path_buf())
+        .pack_spills()
+        .unwrap();
+    assert_eq!(spills.limit(), layerfs_storage::policy::SAVE_SPILL_BYTES);
+    // First what needs no free space. A Save decides against what the whole
+    // process budget may still write: no disk has room for a budget of half
+    // the address space.
+    let huge = within(&MergeScratch::local(t.path().to_path_buf()), usize::MAX / 2).unwrap();
+    assert!(huge.open().unwrap().is_none(), "no room for the budget");
+    assert!(MergeScratch::default().pack_spills().is_none());
+    // A path that is there but is no folder fails the Save, naming the
+    // pack spill. These folders live apart from `t`, which must hold no
+    // name when the spills open.
+    let paths = Temp::new("pack-spill-paths");
+    let file = paths.join("file");
+    std::fs::write(&file, b"").unwrap();
+    let Some(spills_in_file) = MergeScratch::local(file.clone()).pack_spills() else {
+        panic!("a file on a local disk passes assembly");
+    };
+    let Err(PersistenceError::Refused { status }) = spills_in_file.open() else {
+        panic!("a spill folder that is a file refuses");
+    };
+    assert!(
+        status.starts_with("Unavailable: the pack spill in "),
+        "{status}"
+    );
+    // A folder that cannot be examined (a path through what is now a file:
+    // ENOTDIR) fails the Save too; only a folder that is gone is "off".
+    let parent = paths.join("parent");
+    std::fs::create_dir_all(parent.join("sub")).unwrap();
+    let under_file = MergeScratch::local(parent.join("sub"))
+        .pack_spills()
+        .unwrap();
+    std::fs::remove_dir_all(&parent).unwrap();
+    std::fs::write(&parent, b"").unwrap();
+    let Err(PersistenceError::Refused { status }) = under_file.open() else {
+        panic!("a spill folder that cannot be examined refuses");
+    };
+    assert!(
+        status.starts_with("Unavailable: the pack spill in "),
+        "{status}"
+    );
+    // Decided at open: a folder removed since assembly spills nothing.
+    let gone = paths.join("gone");
+    std::fs::create_dir(&gone).unwrap();
+    let removed = MergeScratch::local(gone.clone()).pack_spills().unwrap();
+    std::fs::remove_dir(&gone).unwrap();
+    assert!(removed.open().unwrap().is_none());
+    // The room is the unused budget and the floor; a spill file names
+    // itself the pack spill in its refusals.
+    let floor = u128::from(SPILL_FREE_FLOOR_BYTES);
+    assert_eq!(room(0, 4 << 30) - room(300 << 20, 4 << 30), 300 << 20);
+    assert_eq!(room(4 << 30, 4 << 30), floor);
+    assert_eq!(room(0, 4 << 30), (4u128 << 30) + floor);
+    assert_eq!(pack_spill_label(t.path()).unwrap(), "pack spill");
+    // The decision keeps the floor: a budget the disk has free, less half
+    // a GiB, leaves too little beyond it.
+    let free = || {
+        let disk = nix::sys::statvfs::statvfs(t.path()).unwrap();
+        u128::from(disk.blocks_available()) * u128::from(disk.fragment_size())
+    };
+    if free() > 1 << 30 {
+        let short = (free() - (512 << 20)) as usize;
+        let floored = within(&MergeScratch::local(t.path().to_path_buf()), short).unwrap();
+        assert!(floored.open().unwrap().is_none(), "the floor is kept free");
+    } else {
+        eprintln!("NOT_RUN: the floor check needs 1 GiB free");
+    }
+    // A Save spills only when the disk has the unused process budget and
+    // the floor free; deciding not to with that much free is a failure.
+    let Some(mut a) = spills.open().unwrap() else {
+        let free = free();
+        let room =
+            (SPILL_PROCESS_BYTES - spill_bytes()) as u128 + u128::from(SPILL_FREE_FLOOR_BYTES);
+        assert!(
+            free < room,
+            "decided not to spill with {free} free, room {room}"
+        );
+        eprintln!("NOT_RUN: {free} bytes free, under the {room} a Save needs to spill");
+        return;
+    };
+    let mut b = spills.open().unwrap().unwrap();
+    assert!(names(t.path()).is_empty(), "spill files have no name");
+    let before = spill_bytes();
+    let body: Vec<u8> = (0..200_000u32).map(|n| (n % 251) as u8).collect();
+    assert!(a.put(7, &body).unwrap());
+    assert!(a.put(-1, b"").unwrap());
+    assert!(spill_bytes() >= before + body.len());
+    assert_eq!(a.get(7).unwrap(), Some(body));
+    assert_eq!(a.get(-1).unwrap(), Some(Vec::new()));
+    assert_eq!(a.get(8).unwrap(), None);
+    assert_eq!(b.get(7).unwrap(), None, "one file per Save");
+    drop((a, b));
+    assert!(names(t.path()).is_empty());
+    assert_eq!(
+        spill_bytes(),
+        before,
+        "a dropped spill gives its budget back"
+    );
+    // The process budget, charged in file bytes: two packs of 200,000
+    // bytes fit in 405,000 by their bytes, not by what their pages take, so
+    // the second is not taken, and that is no error.
+    let small = within(
+        &MergeScratch::local(t.path().to_path_buf()),
+        before + 405_000,
+    )
+    .unwrap();
+    let mut c = small.open().unwrap().unwrap();
+    let body = vec![3u8; 200_000];
+    assert!(c.put(1, &body).unwrap());
+    assert!(!c.put(2, &body).unwrap(), "past the process budget");
+    assert_eq!(c.get(1).unwrap(), Some(body));
+    assert_eq!(c.get(2).unwrap(), None);
+    drop(c);
+    assert_eq!(spill_bytes(), before);
+    // The room a Save needs counts what the spills hold: with 64 MiB held, a budget that
+    // leaves 32 MiB too little when nothing is held leaves enough.
+    let mut held = spills.open().unwrap().unwrap();
+    let pack = vec![5u8; 16 << 20];
+    for id in 0..4 {
+        assert!(held.put(id, &pack).unwrap());
+    }
+    let free_then = free();
+    let budget = (free_then - u128::from(SPILL_FREE_FLOOR_BYTES)) as usize + (32 << 20);
+    let counted = within(&MergeScratch::local(t.path().to_path_buf()), budget).unwrap();
+    let decided = counted.open().unwrap();
+    if free().abs_diff(free_then) > 32 << 20 {
+        eprintln!("NOT_RUN: free space moved by more than 32 MiB during the held-bytes check");
+    } else {
+        assert!(decided.is_some(), "held bytes leave room for the rest");
+    }
+    drop((decided, held));
+    assert_eq!(spill_bytes(), before);
 }
 
 /// A writable open of a SQLite Store removes the merge records an older

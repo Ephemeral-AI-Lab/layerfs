@@ -6,7 +6,7 @@
 //! captured parent and reports the head it displaced. There is no stage row.
 
 use super::super::params;
-use super::super::statement::transaction::Transaction;
+use super::super::statement::transaction::{Asked, Transaction};
 use layerfs_content::ObjectId;
 use layerfs_history::error::{HistoryError, HistoryResult, Missing, MovedState};
 use layerfs_history::identity::{
@@ -30,6 +30,11 @@ const ADVANCE_BRANCH: &str = "commit_advance_branch";
 /// Reads one Commit by identity.
 pub(crate) fn commit(tx: &Transaction<'_>, id: CommitId) -> HistoryResult<Option<CommitRecord>> {
     one(tx, COMMIT_BY_ID, [id.as_slice()], commit_row)
+}
+
+/// [`commit`]'s read, for [`Transaction::ahead`].
+pub(crate) fn ask_commit(id: CommitId) -> Asked {
+    (COMMIT_BY_ID, params![id.as_slice()])
 }
 
 /// Reads the Commit one publication attempt made (#776 R1): the attempt is
@@ -208,10 +213,15 @@ fn head_moved(
     request: &CommitRequest,
     branch: &layerfs_history::records::BranchRecord,
 ) -> HistoryError {
+    let (expected_head, expected_base) = match request.required_head {
+        Some(NodeId::Commit(head)) => (Some(head), request.expected_base),
+        Some(NodeId::Layer(base)) => (None, base),
+        None => (request.expected_head, request.expected_base),
+    };
     HistoryError::HeadMoved(Box::new(MovedState {
-        expected_head: request.expected_head,
+        expected_head,
         actual_head: branch.head_commit,
-        expected_base: request.expected_base,
+        expected_base,
         actual_base: branch.base_layer,
     }))
 }
@@ -243,9 +253,13 @@ pub(crate) fn new_commit(
     // Every new Commit takes the next Store serial in this transaction.
     let serial = super::super::counters::position::next_serial(tx)?;
     // The insert names a new identity; an existing one is then verified.
-    let inserted = tx
-        .execute(INSERT_COMMIT, insert_params(&record, serial)?)
-        .map_err(sql)?;
+    let insert = insert_params(&record, serial)?;
+    tx.ahead(|| {
+        let mut asked = vec![(INSERT_COMMIT, insert.clone())];
+        asked.extend(super::super::lineage::records::ask_parents(&record));
+        asked
+    })?;
+    let inserted = tx.execute(INSERT_COMMIT, insert).map_err(sql)?;
     if inserted == 1 {
         super::super::lineage::records::record_commit(tx, &record)?;
         return Ok(record);

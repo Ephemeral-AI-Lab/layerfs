@@ -16,14 +16,15 @@
 //! - a refusal is explicit. Contention is [`HistoryError::Busy`], not a
 //!   semantic conflict and not a silent retry.
 
+use super::batch::{RecentBindings, RecordedBindings};
 use crate::error::HistoryResult;
 use crate::identity::{BranchId, CatalogId, CommitId, HistoryName, LayerId, LayerStackId, NodeId};
 use crate::records::{
     AddLayerOutcome, AddLayerRequest, BranchMergeRequest, BranchRecord, BranchSnapshot,
     CommitHistoryRequest, CommitOutcome, CommitRecord, CommitRequest, ForkRequest, GcAuditAfter,
-    GcAuditPage, GcBranchAuditPage, GcDeletion, GcIntent, GcReconcile, GcScopeKind,
-    LayerHistoryRequest, LayerRecord, LayerStackRecord, Page, PageResult, PathRemovalOutcome,
-    PathRemovalRecord, PathRemovalRequest, Reservation, ReserveRequest, StackInitialization,
+    GcAuditPage, GcBranchAuditPage, GcDeletion, GcIntent, GcReconcile, GcScopeKind, LayerRecord,
+    LayerStackRecord, Page, PageResult, PathRemovalOutcome, PathRemovalRecord, PathRemovalRequest,
+    Publication, Relation, Reservation, ReserveRequest, StackInitialization,
 };
 /// Checked inputs that establish one catalog binding.
 #[derive(Clone, Eq, PartialEq)]
@@ -188,45 +189,6 @@ pub struct ChainRow {
     pub serial: u64,
 }
 
-/// [`HistoryCatalog::first_parent_window`]'s default: from `head`, each
-/// Commit's record and then its serial, then its first parent, until
-/// `count` rows, a Commit without a row, or a Commit whose parent is its
-/// base Layer. A row that fails ends the window with its error, so a caller
-/// meets the failure only on reaching that row (#818 H4).
-pub fn first_parent_window_serial<C: HistoryCatalog + ?Sized>(
-    catalog: &C,
-    head: CommitId,
-    count: usize,
-) -> HistoryResult<Vec<HistoryResult<ChainRow>>> {
-    let mut rows = Vec::new();
-    let mut next = Some(head);
-    while let Some(id) = next.filter(|_| rows.len() < count) {
-        let row = catalog.commit(id).and_then(|record| {
-            let Some(record) = record else {
-                return Ok(None);
-            };
-            let serial = match catalog.node_history_serial(NodeId::Commit(id)) {
-                Ok(serial) => serial.unwrap_or(0),
-                Err(crate::error::HistoryError::Unsupported(_)) => 0,
-                Err(error) => return Err(error),
-            };
-            Ok(Some(ChainRow { record, serial }))
-        });
-        match row {
-            Ok(None) => break,
-            Ok(Some(row)) => {
-                next = row.record.parent;
-                rows.push(Ok(row));
-            }
-            Err(error) => {
-                rows.push(Err(error));
-                break;
-            }
-        }
-    }
-    Ok(rows)
-}
-
 /// What a mount's registration read beside its intent
 /// ([`HistoryCatalog::gc_register_mount`]).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -352,13 +314,27 @@ pub trait HistoryCatalog: Send + Sync {
     /// base Layer or has no row. Each row is its own result: a row that
     /// fails ends the window, and an error is the caller's only where its
     /// walk reaches that row. A provider answers in one statement; this
-    /// default is [`first_parent_window_serial`] (#818 H4).
+    /// default is [`super::first_parent_window_serial`] (#818 H4).
     fn first_parent_window(
         &self,
         head: CommitId,
         count: usize,
     ) -> HistoryResult<Vec<HistoryResult<ChainRow>>> {
-        first_parent_window_serial(self, head, count)
+        super::batch::first_parent_window_serial(self, head, count)
+    }
+
+    /// Up to `count` publications of main, newest first, from the Layer
+    /// `head` along parents, each with what a list shows beside its record.
+    /// Each row is its own result, as in [`Self::first_parent_window`]. A
+    /// provider answers in one statement; this default answers none, and the
+    /// caller reads the Layers one by one.
+    fn publications(
+        &self,
+        head: LayerId,
+        count: usize,
+    ) -> HistoryResult<Vec<HistoryResult<Publication>>> {
+        let _ = (head, count);
+        Ok(Vec::new())
     }
 
     /// [`Self::branch_snapshot`] with the name of the Branch's stack. A
@@ -438,12 +414,6 @@ pub trait HistoryCatalog: Send + Sync {
         request: &CommitHistoryRequest,
     ) -> HistoryResult<PageResult<CommitRecord>>;
 
-    /// Publication chain of one stack, newest first, one bounded page at a time.
-    fn layer_history(
-        &self,
-        request: &LayerHistoryRequest,
-    ) -> HistoryResult<PageResult<LayerRecord>>;
-
     /// The newest common ancestor of two history nodes, through Commit parents
     /// (including second parents), base Layers, Layer parents and the Commit
     /// each Layer was published from. Absent when the two share no ancestor.
@@ -457,6 +427,11 @@ pub trait HistoryCatalog: Send + Sync {
     /// True when `ancestor` equals `descendant` or is reachable from it over
     /// the same edges as [`HistoryCatalog::merge_base`].
     fn is_ancestor(&self, ancestor: NodeId, descendant: NodeId) -> HistoryResult<bool>;
+
+    /// How `left` and `right` stand to each other, as [`Relation::of`] says.
+    fn relation(&self, left: NodeId, right: NodeId) -> HistoryResult<Relation> {
+        Relation::of(self, left, right)
+    }
 
     /// The Layers a publication overwrote, newest first: up to `limit` of
     /// them after skipping `position`. Each page is one bounded read,
@@ -536,18 +511,6 @@ pub trait HistoryCatalog: Send + Sync {
     /// Creates one Branch sharing the selected ancestry.
     fn fork(&self, request: &ForkRequest) -> HistoryResult<BranchSnapshot>;
 
-    /// Removes one LayerStack (a project) in one write transaction: its
-    /// Layers, Branches, Commits and their lineage, and their logical bytes
-    /// from the Store totals. Store-wide packs, objects and file digests stay,
-    /// and so does the stack's allocator scope; reclaiming packs no stack
-    /// reaches is separate (#411). An unknown stack is `Missing(LayerStack)`.
-    /// A provider that cannot remove stacks refuses as `Unsupported`.
-    fn remove_layerstack(&self, _stack: LayerStackId) -> HistoryResult<()> {
-        Err(crate::error::HistoryError::Unsupported(
-            "LayerStack removal",
-        ))
-    }
-
     /// Holds the Store's publication lane for the calling thread until the
     /// returned value is dropped: no other publication, in this process or
     /// another, can interleave with the caller's read of a head and its
@@ -583,6 +546,21 @@ pub trait HistoryCatalog: Send + Sync {
     /// caller gave up (an in-process SQLite file, a test double) has none.
     fn pass_publication_lane(&self) -> HistoryResult<()> {
         Ok(())
+    }
+
+    /// [`Self::gc_release`] of a call that is over, after the provider lost a
+    /// reply (the publication's, or this intent's own registration or
+    /// release): `Ok` only once nothing it lost can still commit and the row
+    /// is gone; it does not say whether one did. It takes no lane and asks the server once, within
+    /// the connect limit; before that it may wait for the statement another
+    /// thread runs on the same session. The default, a SQLite Store's too,
+    /// refuses: nothing is proven.
+    ///
+    /// # Errors
+    ///
+    /// Any error: the intent stays, or its release is unknown.
+    fn gc_release_lost(&self, _op_id: &[u8; 16]) -> HistoryResult<()> {
+        Err(crate::error::HistoryError::Unsupported("lost replies"))
     }
 
     /// Publishes one saved candidate as a Commit against the expected Branch
@@ -665,33 +643,6 @@ pub trait HistoryCatalog: Send + Sync {
         ))
     }
 
-    /// Records a `project.hide_path` marker. The default refuses.
-    ///
-    /// # Errors
-    ///
-    /// The default returns [`crate::error::HistoryError::Unsupported`]
-    /// because it keeps no path removal markers; an implementation returns its own
-    /// [`crate::error::HistoryError`] when the marker cannot be recorded.
-    fn mark_path_removed(
-        &self,
-        _stack: LayerStackId,
-        _path: &[u8],
-        _frontier_serial: u64,
-        _removed_ms: i64,
-    ) -> HistoryResult<()> {
-        Err(crate::error::HistoryError::Unsupported(
-            "path removal marker",
-        ))
-    }
-
-    /// Applies one `project.hide_path` marker in one write transaction:
-    /// reads the Store high-water as the new frontier, returns `UpToDate`
-    /// when the path's marker already covers every project node, otherwise
-    /// advances the marker and the project epoch. The default refuses.
-    fn remove_path(&self, _request: &PathRemovalRequest) -> HistoryResult<PathRemovalOutcome> {
-        Err(crate::error::HistoryError::Unsupported("path removal"))
-    }
-
     /// Every `path_removed` marker of one Stack. The default refuses.
     fn path_removals(&self, _stack: LayerStackId) -> HistoryResult<Vec<PathRemovalRecord>> {
         Err(crate::error::HistoryError::Unsupported(
@@ -721,48 +672,6 @@ pub trait HistoryCatalog: Send + Sync {
             return Ok(None);
         };
         Ok(Some((serial, self.path_removals(stack)?)))
-    }
-
-    /// The retained history roots of one Stack. The default refuses.
-    ///
-    /// # Errors
-    ///
-    /// The default returns [`crate::error::HistoryError::Unsupported`]
-    /// because it retains no roots; an implementation returns its own
-    /// [`crate::error::HistoryError`] when the roots cannot be read.
-    fn retained_roots(&self, _stack: LayerStackId) -> HistoryResult<Vec<NodeId>> {
-        Err(crate::error::HistoryError::Unsupported("retained roots"))
-    }
-
-    /// The retained history roots of one Stack, for a caller that resolves
-    /// them separately. The default refuses.
-    ///
-    /// # Errors
-    ///
-    /// The default returns [`crate::error::HistoryError::Unsupported`]
-    /// because it retains no roots; an implementation returns its own
-    /// [`crate::error::HistoryError`] when the roots cannot be read.
-    fn get_retained_roots(&self, _stack: LayerStackId) -> HistoryResult<Vec<NodeId>> {
-        Err(crate::error::HistoryError::Unsupported("retained roots"))
-    }
-
-    /// Removes the unreachable history rows of one Stack, or reports how many
-    /// a dry run would remove. The mark that decides reachability runs in the
-    /// same write transaction as the removal (a dry run runs it too), so a
-    /// node created after an earlier mark is never collected. The returned
-    /// count covers that Stack's Commit, Layer, Branch and LayerStack rows;
-    /// the orphaned lineage rows the cleanup also drops are not included. The
-    /// default refuses.
-    ///
-    /// # Errors
-    ///
-    /// The default returns [`crate::error::HistoryError::Unsupported`]
-    /// because it removes nothing; an implementation returns its own
-    /// [`crate::error::HistoryError`] when the rows cannot be removed.
-    fn remove_unreachable(&self, _stack: LayerStackId, _dry_run: bool) -> HistoryResult<u64> {
-        Err(crate::error::HistoryError::Unsupported(
-            "unreachable history removal",
-        ))
     }
 
     /// Registers one admission intent (§5) in its own write transaction.
@@ -883,16 +792,15 @@ pub trait HistoryCatalog: Send + Sync {
     /// them ([`crate::error::HistoryError::Conflict`], nothing written), so
     /// no head the marker hides the path at went unchecked. A Branch removed
     /// since, or forked since at a checked head, is accepted. Only the heads
-    /// are checked, not the older nodes below the frontier. The default is
-    /// the unadmitted [`Self::remove_path`], which ignores `checked`: a
-    /// catalog that implements `remove_path` implements this too.
+    /// are checked, not the older nodes below the frontier. The
+    /// default refuses.
     fn gc_remove_path(
         &self,
-        request: &PathRemovalRequest,
+        _request: &PathRemovalRequest,
         _checked: &[NodeId],
         _intent: &GcIntent,
     ) -> HistoryResult<PathRemovalOutcome> {
-        self.remove_path(request)
+        Err(crate::error::HistoryError::Unsupported("path removal"))
     }
 
     /// The live intents recorded at one scope, for `store.status` and tests.
@@ -944,11 +852,18 @@ pub trait HistoryCatalog: Send + Sync {
 
     /// Every recorded binding of each inode serial in `children`, batched into
     /// one group-block lookup when the backend supports array queries (#274 WS3C).
-    fn bindings_of_many(
+    fn bindings_of_many(&self, children: &[u64]) -> HistoryResult<RecordedBindings> {
+        super::batch::bindings_one_by_one(self, children)
+    }
+
+    /// The next part of these bindings, the newest first, for an inode set
+    /// that may only shrink from part to part.
+    fn recent_bindings(
         &self,
         children: &[u64],
-    ) -> HistoryResult<std::collections::BTreeMap<u64, Vec<crate::records::BindingHint>>> {
-        super::batch::bindings_one_by_one(self, children)
+        read: &mut RecentBindings,
+    ) -> HistoryResult<RecordedBindings> {
+        super::batch::bindings_at_once(self, children, read)
     }
 
     /// Tree roots of `nodes` in one batched lookup per node kind when the

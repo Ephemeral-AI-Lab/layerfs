@@ -10,8 +10,8 @@ use crate::fault_proxy;
 use crate::testerwr;
 
 use adversary::{assert_linear, commit, verdict, wait_until, write, Gate, Node, Verdict};
-use fault_proxy::Fault;
-use layerfs_history::CommitOutcome;
+use fault_proxy::{assert_reached, steps, this_turn, Fault};
+use layerfs_store_service::store::CommitError;
 use std::time::Duration;
 use testerwr::*;
 
@@ -63,8 +63,9 @@ fn rows_refuse_while_quarantined_and_key_levels_survive_the_reopen() {
 }
 
 /// The mount admission session's reopen (it holds the mount keys, #862)
-/// paused at every server message of its own settle steps (and the first
-/// messages of the mount snapshot after them): meanwhile a removal
+/// paused at the server messages of its own settle steps (and the first
+/// messages of the mount snapshot after them), a run's turn of them
+/// (`LAYERFS_TEST_TURN`): meanwhile a removal
 /// and a compaction from other sessions are refused, and the keys are
 /// either none or all of them, never a partial set.
 #[test]
@@ -115,9 +116,13 @@ fn a_reopen_paused_at_every_message_never_admits_a_removal_or_compaction() {
     kill_all("calibration");
     rig.proxy.arm(None);
     assert_eq!(admission_call(&rig, b), Ok(true), "calibration");
-    let n = rig.proxy.disarm().seen.min(56);
+    let clean = rig.proxy.disarm().log;
+    let mut selected = steps(&clean, Fault::Drop);
+    selected.retain(|step| *step < 56);
+    let selected = this_turn("pause", selected);
+    let n = selected.len() as u64;
     let mut answers = std::collections::BTreeMap::<String, u64>::new();
-    for step in 0..n {
+    for step in selected {
         let label = format!("pause {step}");
         kill_all(&label);
         rig.proxy.arm(Some((step, Fault::Pause)));
@@ -137,7 +142,8 @@ fn a_reopen_paused_at_every_message_never_admits_a_removal_or_compaction() {
             rig.proxy.release();
             committer.join().unwrap()
         });
-        rig.proxy.disarm();
+        let reached = rig.proxy.disarm().log;
+        assert_reached(&clean, &reached, step, &label);
         assert_eq!(first, Ok(true), "{label}");
     }
     println!("TESTERWR_PAUSE N={n} {answers:?}");
@@ -339,7 +345,7 @@ fn queued_calls_against_a_refusing_server_fail_cleanly() {
 /// `x`'s Commit resolves installed once, `y`'s Commit is on top of it, and
 /// no Commit id appears twice.
 #[test]
-fn a_lost_commit_overtaken_on_the_same_branch_is_installed_once() {
+fn a_lost_commit_overtaken_on_the_same_branch_stays_published_once() {
     let Some(rig) = rig("wr_overtake") else {
         return;
     };
@@ -359,28 +365,15 @@ fn a_lost_commit_overtaken_on_the_same_branch_is_installed_once() {
     write(&y, "/y", b"y\n");
     let yid = committed(&y, "y overtakes on the reopened writer");
     assert_eq!(reopens(&rig.service), 1);
-    let resolution = x
-        .resolve_retained()
-        .unwrap_or_else(|unresolved| panic!("{unresolved:?}"))
-        .expect("retained");
-    let Some(CommitOutcome::Committed { record, .. }) = resolution.outcome else {
-        panic!("x resolved: {:?}", resolution.outcome);
-    };
-    assert_eq!(record.id, head.id, "x's own Commit, found not resent");
-    let follow = verdict(&commit(&x));
+    assert!(x.broken().is_some());
+    assert!(matches!(
+        commit(&x).unwrap_err().error,
+        CommitError::InFlight
+    ));
     let chain = rig.store.chain(branch);
     assert_linear(&chain);
-    println!(
-        "TESTERWR_OVERTAKE follow={follow:?} chain={:?}",
-        chain.iter().map(|c| c.id).collect::<Vec<_>>()
-    );
-    assert_eq!(chain[0].id, yid, "y is the head: {follow:?}");
-    assert_eq!(chain[1].id, record.id);
-    assert_eq!(chain[2].id, warm);
-    assert!(
-        matches!(follow, Verdict::UpToDate),
-        "x publishes nothing again"
-    );
+    let ids: Vec<_> = chain.iter().map(|c| c.id).collect();
+    assert_eq!(ids, [yid, head.id, warm]);
     let rows_total = commit_rows(&rig.store) as usize;
     let twin = rig.store.chain(rig.store.branch("twin")).len();
     assert_eq!(rows_total, chain.len() + twin, "no stray Commit row");
@@ -397,7 +390,7 @@ fn a_lost_commit_overtaken_on_the_same_branch_is_installed_once() {
 /// the reopened writer, whose reopen ends `x`'s old backend. `x` folds back
 /// and its next Commit lands its change once, on top of `y`.
 #[test]
-fn a_cut_commit_overtaken_on_the_same_branch_folds_back_and_lands_once() {
+fn a_cut_commit_overtaken_on_the_same_branch_leaves_the_original_mount_broken() {
     let Some(rig) = rig("wr_overtake_cut") else {
         return;
     };
@@ -451,12 +444,16 @@ fn a_cut_commit_overtaken_on_the_same_branch_folds_back_and_lands_once() {
     });
     assert_eq!(reopens(&rig.service), 1);
     assert_eq!(rig.store.chain(branch)[0].parent, Some(warm), "y on warm");
-    let resolution = x
-        .resolve_retained()
-        .unwrap_or_else(|unresolved| panic!("{unresolved:?}"))
-        .expect("retained");
-    assert!(resolution.outcome.is_none(), "x was not committed");
-    let xid = committed(&x, "x carries its change");
+    assert!(x.broken().is_some());
+    assert!(matches!(
+        commit(&x).unwrap_err().error,
+        CommitError::InFlight
+    ));
+    assert!(!rig.store.tree(branch).contains_key("/x"));
+    rig.service.unmount(x);
+    let x = rig.service.bind(branch);
+    write(&x, "/x", &payload);
+    let xid = committed(&x, "fresh mount publishes the change");
     let chain = rig.store.chain(branch);
     assert_linear(&chain);
     assert_eq!(
@@ -611,7 +608,7 @@ fn an_unmount_whose_reopen_is_refused_leaves_no_live_mount_behind() {
 /// keeps its keys; another Branch can still be removed.
 #[test]
 fn a_lost_unmount_reply_is_exactly_the_documented_limit() {
-    let Some(rig) = rig("wr_unmount_lost") else {
+    let Some(rig) = rig_with("wr_unmount_lost", WAITED_OUT_MS) else {
         return;
     };
     let (a, b, c, d) = (

@@ -1,499 +1,295 @@
-//! Stored-node localized edit: split, concatenate and unchanged-subtree reuse.
+//! Splits and joins of a mapping under edit, with unchanged-subtree reuse.
 //!
-//! One edit is four operations over summaries: split the immutable base at the
-//! replacement start, split the remainder at the end of the deleted range,
-//! concatenate the replacement subtree between them, and emit only the nodes that
-//! actually changed. A summary is either a **stored subtree** (identity plus
-//! checked size, extent and level, read only when a split or join needs its
-//! boundary) or an **owned unfinished node** created by this operation.
+//! One edit is four operations over subtrees: split the mapping at the
+//! replacement start, split the remainder at the end of the deleted range, and
+//! join the replacement's own subtree between the two outer parts. A subtree is
+//! either **stored** (identity plus checked size, extent count and level, read
+//! only when a split or join needs its boundary) or **held**, a page this edit
+//! built and has not published.
 //!
-//! This is the reference algorithm, not a mapping rebuild: an untouched subtree is
-//! referenced by its stored identity and its bytes are never read again, so a
-//! localized edit costs the affected paths and the join boundaries, never the whole
-//! retained mapping.
+//! This is the reference algorithm, not a mapping rebuild: an untouched subtree
+//! is referenced by its stored identity and its bytes are never read again, so a
+//! localized edit costs the affected paths and the join boundaries, never the
+//! whole retained mapping. The partition rules below decide the identity of
+//! every edited file: a change here changes roots.
 
+use super::coalesce::coalesce_adjacent;
+use super::pages::{Entries, Pages, Tree};
 use crate::error::{ContentError, ContentResult};
-use crate::file::draft::node::{
-    Child as ChildDescriptor, Node as ExtentNode, Summary as NodeSummary,
-};
 use crate::file::mapping::{ExtentSlice, MAX_ENTRIES, MAX_LEVEL};
-
-pub(super) use crate::file::draft::engine::{Engine as EditObjects, SharedSink};
-
-/// Summaries of a branch's children, recovering each child's own totals.
-pub fn child_summaries(children: &[ChildDescriptor], level: u8) -> ContentResult<Vec<NodeSummary>> {
-    let mut prior_bytes = 0_u64;
-    let mut prior_extents = 0_u64;
-    let mut summaries = Vec::with_capacity(children.len());
-    for child in children {
-        summaries.push(NodeSummary {
-            id: child.child_object_id,
-            bytes: child
-                .cumulative_logical_end
-                .checked_sub(prior_bytes)
-                .ok_or(ContentError::NonCanonicalOrdering)?,
-            extents: child
-                .cumulative_extent_end
-                .checked_sub(prior_extents)
-                .ok_or(ContentError::NonCanonicalOrdering)?,
-            level,
-        });
-        prior_bytes = child.cumulative_logical_end;
-        prior_extents = child.cumulative_extent_end;
-    }
-    Ok(summaries)
-}
-
-/// Merges adjoining slices of one payload, which the canonical partition forbids
-/// from staying separate.
-///
-/// The pairwise rule lives in [`crate::file::edit::coalesce_adjacent`] and is used
-/// here rather than repeated: a payload's logical length is bounded by the chunk
-/// grammar, so a refused merge is a pair that is not contiguous, never an overflow.
-pub fn coalesce(extents: &mut Vec<ExtentSlice>) -> ContentResult<()> {
-    let mut index = 1;
-    while index < extents.len() {
-        match crate::file::edit::coalesce_adjacent(extents[index - 1], extents[index]) {
-            Some(merged) => {
-                extents[index - 1] = merged;
-                extents.remove(index);
-            }
-            None => index += 1,
-        }
-    }
-    Ok(())
-}
-
-/// Releases the unfinished nodes of a subtree the caller will not use.
-///
-/// A replaced range is not part of the result, so nothing it holds can ever be
-/// published: the draft the split created for it is dropped here instead of being
-/// carried until the operation ends. Only that node is released - the pages it was
-/// split from are shared with the halves that survive.
-pub fn discard(objects: &mut EditObjects<'_>, summary: Option<NodeSummary>) -> ContentResult<()> {
-    if let Some(summary) = summary {
-        objects.release(summary.id)?;
-    }
-    Ok(())
-}
 
 /// Splits one subtree at `offset`, in its own coordinates.
 ///
-/// `root_context` says whether this subtree is the whole tree, which decides the
+/// `root` says whether this subtree is the whole tree, which decides the
 /// page-partition checks; it is not the position of the edit.
-pub fn split(
-    objects: &mut EditObjects<'_>,
-    root: NodeSummary,
+pub(super) fn split(
+    pages: &mut Pages<'_>,
+    tree: Tree,
     offset: u64,
-    root_context: bool,
-) -> ContentResult<(Option<NodeSummary>, Option<NodeSummary>)> {
-    if offset > root.bytes {
+    root: bool,
+) -> ContentResult<(Option<Tree>, Option<Tree>)> {
+    let length = tree.bytes();
+    if offset > length {
         return Err(ContentError::InvalidRange {
             start: offset,
             end: offset,
-            length: root.bytes,
+            length,
         });
     }
     if offset == 0 {
-        return Ok((None, Some(root)));
+        return Ok((None, Some(tree)));
     }
-    if offset == root.bytes {
-        return Ok((Some(root), None));
+    if offset == length {
+        return Ok((Some(tree), None));
     }
-    // An interior split replaces this node with the two halves it returns, so the
-    // draft it may hold is superseded and released. Every child it was built from
-    // stays live: it is re-referenced by one of the halves or by the recursion.
-    let node = objects.load_node(root, root_context)?;
-    match node {
-        ExtentNode::Leaf { extents, .. } => {
-            // Payload slices own no draft mapping children. Release the
-            // superseded leaf before allocating its halves; a parent-referenced
-            // leaf remains retained by the counted release transition.
-            objects.release(root.id)?;
-            let mut left = Vec::new();
-            let mut right = Vec::new();
-            let mut logical = 0_u64;
-            for extent in extents {
-                let end = logical
-                    .checked_add(u64::from(extent.logical_length()))
-                    .ok_or(ContentError::LengthOverflow)?;
-                if end <= offset {
-                    left.push(extent);
-                } else if logical >= offset {
-                    right.push(extent);
-                } else {
-                    let left_len = u32::try_from(offset - logical)
-                        .map_err(|_| ContentError::LengthOverflow)?;
-                    left.push(ExtentSlice::new(
-                        extent.payload_object_id(),
-                        extent.source_offset(),
-                        left_len,
-                    )?);
-                    right.push(ExtentSlice::new(
-                        extent.payload_object_id(),
-                        extent
-                            .source_offset()
-                            .checked_add(left_len)
-                            .ok_or(ContentError::LengthOverflow)?,
-                        extent.logical_length() - left_len,
-                    )?);
-                }
-                logical = end;
-            }
-            Ok((
-                Some(emit_leaf(objects, left)?),
-                Some(emit_leaf(objects, right)?),
-            ))
+    match pages.open(tree, root)? {
+        Entries::Extents(extents) => {
+            let (left, right) = cut(extents, offset)?;
+            Ok((Some(leaf(pages, left)?), Some(leaf(pages, right)?)))
         }
-        ExtentNode::Branch {
-            level, children, ..
-        } => {
-            let index = children.partition_point(|child| child.cumulative_logical_end < offset);
-            let before = if index == 0 {
-                0
-            } else {
-                children[index - 1].cumulative_logical_end
-            };
-            let summaries = child_summaries(&children, level - 1)?;
-            let child = *summaries
-                .get(index)
+        Entries::Children(mut children) => {
+            let mut before = 0;
+            let index = children
+                .iter()
+                .position(|child| {
+                    let end = before + child.bytes();
+                    let holds = end >= offset;
+                    if !holds {
+                        before = end;
+                    }
+                    holds
+                })
                 .ok_or(ContentError::InvalidRecord("split child index"))?;
-            let (child_left, child_right) = split(objects, child, offset - before, false)?;
-            let prefix = root_from_children(objects, summaries[..index].to_vec())?;
-            let suffix = root_from_children(objects, summaries[index + 1..].to_vec())?;
-            // A singleton prefix/suffix is a bare child summary, so it does not
-            // supply a new counted parent. Keep the original parent until both
-            // concatenations have consumed their repeated child references.
-            let halves = (
-                concat_optional(objects, prefix, child_left)?,
-                concat_optional(objects, child_right, suffix)?,
-            );
-            objects.release(root.id)?;
-            Ok(halves)
+            let suffix = children.split_off(index + 1);
+            let child = children
+                .pop()
+                .ok_or(ContentError::InvalidRecord("split child index"))?;
+            let (left, right) = split(pages, child, offset - before, false)?;
+            let prefix = root_from_children(pages, children)?;
+            let suffix = root_from_children(pages, suffix)?;
+            Ok((
+                concat_optional(pages, prefix, left)?,
+                concat_optional(pages, right, suffix)?,
+            ))
         }
     }
 }
 
+/// Cuts a leaf's extents at `offset`, which lies inside them.
+fn cut(
+    mut extents: Vec<ExtentSlice>,
+    offset: u64,
+) -> ContentResult<(Vec<ExtentSlice>, Vec<ExtentSlice>)> {
+    let mut start = 0_u64;
+    let index = extents
+        .iter()
+        .position(|extent| {
+            let end = start + u64::from(extent.logical_length());
+            let across = end > offset;
+            if !across {
+                start = end;
+            }
+            across
+        })
+        .ok_or(ContentError::InvalidRecord("split extent index"))?;
+    let mut right = extents.split_off(index);
+    if start < offset {
+        let across = right[0];
+        let length = u32::try_from(offset - start).map_err(|_| ContentError::LengthOverflow)?;
+        extents.push(ExtentSlice::new(
+            across.payload_object_id(),
+            across.source_offset(),
+            length,
+        )?);
+        right[0] = ExtentSlice::new(
+            across.payload_object_id(),
+            across
+                .source_offset()
+                .checked_add(length)
+                .ok_or(ContentError::LengthOverflow)?,
+            across.logical_length() - length,
+        )?;
+    }
+    Ok((extents, right))
+}
+
 /// Joins two optional subtrees, keeping both sides when either is absent.
-pub fn concat_optional(
-    objects: &mut EditObjects<'_>,
-    left: Option<NodeSummary>,
-    right: Option<NodeSummary>,
-) -> ContentResult<Option<NodeSummary>> {
+pub(super) fn concat_optional(
+    pages: &mut Pages<'_>,
+    left: Option<Tree>,
+    right: Option<Tree>,
+) -> ContentResult<Option<Tree>> {
     match (left, right) {
         (None, value) | (value, None) => Ok(value),
-        (Some(left), Some(right)) => concat(objects, left, right).map(Some),
+        (Some(left), Some(right)) => {
+            join(pages, Side::Closed(left), Side::Closed(right), 0).map(Some)
+        }
+    }
+}
+
+/// One side of a join: a subtree, or the page the join above already opened.
+///
+/// The boundary child of a taller side is opened under its **non-root** context,
+/// the stricter one, and travels into the join instead of being read a second
+/// time under the weaker root context.
+enum Side {
+    Closed(Tree),
+    Open(u8, Entries),
+}
+
+impl Side {
+    fn level(&self) -> u8 {
+        match self {
+            Self::Closed(tree) => tree.level(),
+            Self::Open(level, _) => *level,
+        }
+    }
+
+    fn open(self, pages: &mut Pages<'_>) -> ContentResult<Entries> {
+        match self {
+            Self::Closed(tree) => pages.open(tree, true),
+            Self::Open(_, entries) => Ok(entries),
+        }
+    }
+
+    fn children(self, pages: &mut Pages<'_>) -> ContentResult<Vec<Tree>> {
+        match self.open(pages)? {
+            Entries::Children(children) => Ok(children),
+            Entries::Extents(_) => Err(ContentError::WrongLogicalRole),
+        }
     }
 }
 
 /// Joins two subtrees, which may have different heights.
-pub fn concat(
-    objects: &mut EditObjects<'_>,
-    left: NodeSummary,
-    right: NodeSummary,
-) -> ContentResult<NodeSummary> {
-    concat_inner(
-        objects,
-        JoinSide::summary(left),
-        JoinSide::summary(right),
-        0,
-    )
-}
-
-/// One side of a join: its summary, and the node when the caller already has it.
-///
-/// A caller that has just decoded a node under its **non-root** context can hand
-/// it here instead of letting the join decode it again under the weaker root
-/// context. The stricter check is kept and the duplicate read disappears; a side
-/// without a node is loaded exactly as before.
-struct JoinSide {
-    summary: NodeSummary,
-    node: Option<ExtentNode>,
-}
-
-impl JoinSide {
-    /// A side that has not been decoded yet.
-    const fn summary(summary: NodeSummary) -> Self {
-        Self {
-            summary,
-            node: None,
-        }
-    }
-
-    /// A side the caller already decoded and checked.
-    const fn decoded(summary: NodeSummary, node: ExtentNode) -> Self {
-        Self {
-            summary,
-            node: Some(node),
-        }
-    }
-
-    /// The decoded node, from the caller when it has one.
-    fn take(&mut self, objects: &mut EditObjects<'_>, root: bool) -> ContentResult<ExtentNode> {
-        match self.node.take() {
-            Some(node) => Ok(node),
-            None => objects.load_node(self.summary, root),
-        }
-    }
-}
-
-fn concat_inner(
-    objects: &mut EditObjects<'_>,
-    mut left: JoinSide,
-    mut right: JoinSide,
-    depth: u8,
-) -> ContentResult<NodeSummary> {
+fn join(pages: &mut Pages<'_>, left: Side, right: Side, depth: u8) -> ContentResult<Tree> {
     if depth > MAX_LEVEL {
         return Err(ContentError::MappingDepthExceeded);
     }
-    if left.summary.level == right.summary.level {
-        let left_node = left.take(objects, true)?;
-        let right_node = right.take(objects, true)?;
-        // A join replaces both inputs: a merged page when they are leaves, and a
-        // rebuilt page when they are branches. Their children stay live.
-        objects.release(left.summary.id)?;
-        if right.summary.id != left.summary.id {
-            objects.release(right.summary.id)?;
-        }
-        return match (left_node, right_node) {
-            (ExtentNode::Leaf { mut extents, .. }, ExtentNode::Leaf { extents: other, .. }) => {
-                extents.extend(other);
-                coalesce(&mut extents)?;
-                root_from_extents(objects, extents)
+    if left.level() == right.level() {
+        let left = left.open(pages)?;
+        let right = right.open(pages)?;
+        return match (left, right) {
+            (Entries::Extents(mut extents), Entries::Extents(other)) => {
+                append(&mut extents, other);
+                root_from_extents(pages, extents)
             }
-            (
-                ExtentNode::Branch {
-                    level, children, ..
-                },
-                ExtentNode::Branch {
-                    children: other, ..
-                },
-            ) => {
-                let mut summaries = child_summaries(&children, level - 1)?;
-                summaries.extend(child_summaries(&other, level - 1)?);
-                root_from_children(objects, summaries)?
+            (Entries::Children(mut children), Entries::Children(other)) => {
+                children.extend(other);
+                root_from_children(pages, children)?
                     .ok_or(ContentError::InvalidRecord("empty branch concat"))
             }
             _ => Err(ContentError::WrongLogicalRole),
         };
     }
-    if left.summary.level > right.summary.level {
-        let ExtentNode::Branch {
-            level, children, ..
-        } = left.take(objects, true)?
-        else {
-            return Err(ContentError::WrongLogicalRole);
-        };
-        let summaries = child_summaries(&children, level - 1)?;
-        // The taller side is dismantled into a rebuilt prefix and one descending
-        // boundary; every child it held stays live in one of the two.
-        let (last, prefix) = summaries
-            .split_last()
+    // The taller side is dismantled into the page at the boundary, which the
+    // shorter side joins, and a page of the rest.
+    if left.level() > right.level() {
+        let mut children = left.children(pages)?;
+        let last = children
+            .pop()
             .ok_or(ContentError::InvalidRecord("empty branch"))?;
-        let last = *last;
-        // The boundary child is checked under its **non-root** context, the
-        // stricter one, and the decoded node travels into the join instead of
-        // being read and decoded a second time.
-        let last_node = objects.load_node(last, false)?;
-        let prefix = root_from_children(objects, prefix.to_vec())?;
-        let boundary = concat_inner(
-            objects,
-            JoinSide::decoded(last, last_node),
-            right,
-            depth + 1,
-        )?;
-        objects.release(left.summary.id)?;
+        let last = Side::Open(last.level(), pages.open(last, false)?);
+        let prefix = root_from_children(pages, children)?;
+        let boundary = join(pages, last, right, depth + 1)?;
         return match prefix {
             None => Ok(boundary),
-            Some(prefix) if prefix.level == boundary.level => concat_inner(
-                objects,
-                JoinSide::summary(prefix),
-                JoinSide::summary(boundary),
-                depth + 1,
-            ),
-            Some(prefix) if prefix.level.checked_add(1) == Some(boundary.level) => {
-                let ExtentNode::Branch {
-                    level, children, ..
-                } = objects.load_node(boundary, true)?
-                else {
-                    return Err(ContentError::WrongLogicalRole);
-                };
-                let mut summaries = child_summaries(&children, level - 1)?;
-                // The loaded page is superseded by the branch that re-hosts its
-                // children; the prefix becomes the first of those children and
-                // stays live.
-                objects.release(boundary.id)?;
-                summaries.insert(0, prefix);
-                root_from_children(objects, summaries)?
-                    .ok_or(ContentError::InvalidRecord("empty concat"))
-            }
-            Some(prefix) if boundary.level.checked_add(1) == Some(prefix.level) => {
-                let ExtentNode::Branch {
-                    level, children, ..
-                } = objects.load_node(prefix, true)?
-                else {
-                    return Err(ContentError::WrongLogicalRole);
-                };
-                let mut summaries = child_summaries(&children, level - 1)?;
-                summaries.push(boundary);
-                root_from_children(objects, summaries)?
-                    .ok_or(ContentError::InvalidRecord("empty concat"))
-            }
-            Some(_) => Err(ContentError::InvalidRecord("left concat levels")),
+            Some(prefix) => adjoin(pages, prefix, boundary, depth),
         };
     }
-    let ExtentNode::Branch {
-        level, children, ..
-    } = right.take(objects, true)?
-    else {
-        return Err(ContentError::WrongLogicalRole);
-    };
-    let summaries = child_summaries(&children, level - 1)?;
-    // Mirror of the taller-left case: the taller side is dismantled into a
-    // descending boundary and one rebuilt suffix.
-    let (first, suffix) = summaries
-        .split_first()
-        .ok_or(ContentError::InvalidRecord("empty branch"))?;
-    let first = *first;
-    // As above: the stricter non-root check stays, and the join reuses the node.
-    let first_node = objects.load_node(first, false)?;
-    let boundary = concat_inner(
-        objects,
-        left,
-        JoinSide::decoded(first, first_node),
-        depth + 1,
-    )?;
-    let suffix = root_from_children(objects, suffix.to_vec())?;
-    objects.release(right.summary.id)?;
-    match suffix {
+    let mut children = right.children(pages)?;
+    if children.is_empty() {
+        return Err(ContentError::InvalidRecord("empty branch"));
+    }
+    let first = children.remove(0);
+    let first = Side::Open(first.level(), pages.open(first, false)?);
+    let boundary = join(pages, left, first, depth + 1)?;
+    match root_from_children(pages, children)? {
         None => Ok(boundary),
-        Some(suffix) if suffix.level == boundary.level => concat_inner(
-            objects,
-            JoinSide::summary(boundary),
-            JoinSide::summary(suffix),
-            depth + 1,
-        ),
-        Some(suffix) if suffix.level.checked_add(1) == Some(boundary.level) => {
-            let ExtentNode::Branch {
-                level, children, ..
-            } = objects.load_node(boundary, true)?
-            else {
-                return Err(ContentError::WrongLogicalRole);
-            };
-            let mut summaries = child_summaries(&children, level - 1)?;
-            // The loaded page is superseded by the branch that re-hosts its
-            // children; the suffix becomes the last of those children and stays
-            // live.
-            objects.release(boundary.id)?;
-            summaries.push(suffix);
-            root_from_children(objects, summaries)?
-                .ok_or(ContentError::InvalidRecord("empty concat"))
-        }
-        Some(suffix) if boundary.level.checked_add(1) == Some(suffix.level) => {
-            let ExtentNode::Branch {
-                level, children, ..
-            } = objects.load_node(suffix, true)?
-            else {
-                return Err(ContentError::WrongLogicalRole);
-            };
-            let mut summaries = child_summaries(&children, level - 1)?;
-            // The suffix page is rebuilt around the boundary, which stays live as
-            // its first child.
-            objects.release(suffix.id)?;
-            summaries.insert(0, boundary);
-            root_from_children(objects, summaries)?
-                .ok_or(ContentError::InvalidRecord("empty concat"))
-        }
-        Some(_) => Err(ContentError::InvalidRecord("right concat levels")),
+        Some(suffix) => adjoin(pages, boundary, suffix, depth),
     }
 }
 
-/// Root for a whole list of extents, half-partitioning when the page is full.
-pub fn root_from_extents(
-    objects: &mut EditObjects<'_>,
-    extents: Vec<ExtentSlice>,
-) -> ContentResult<NodeSummary> {
-    if extents.len() <= MAX_ENTRIES {
-        return emit_leaf(objects, extents);
+/// Joins a joined boundary page and the rest of the taller side, whose levels
+/// differ by at most one: the lower one becomes a child of the higher.
+fn adjoin(pages: &mut Pages<'_>, left: Tree, right: Tree, depth: u8) -> ContentResult<Tree> {
+    let (left_level, right_level) = (left.level(), right.level());
+    let children = if left_level == right_level {
+        return join(pages, Side::Closed(left), Side::Closed(right), depth + 1);
+    } else if left_level.checked_add(1) == Some(right_level) {
+        let mut children = Side::Closed(right).children(pages)?;
+        children.insert(0, left);
+        children
+    } else if right_level.checked_add(1) == Some(left_level) {
+        let mut children = Side::Closed(left).children(pages)?;
+        children.push(right);
+        children
+    } else {
+        return Err(ContentError::InvalidRecord("concat levels"));
+    };
+    root_from_children(pages, children)?.ok_or(ContentError::InvalidRecord("empty concat"))
+}
+
+/// Appends a leaf's extents to those before it.
+///
+/// Only the pair at the seam can be contiguous slices of one payload, which the
+/// canonical partition forbids from staying separate: every page is canonical.
+fn append(extents: &mut Vec<ExtentSlice>, mut other: Vec<ExtentSlice>) {
+    if let (Some(last), Some(first)) = (extents.last().copied(), other.first_mut()) {
+        if let Some(merged) = coalesce_adjacent(last, *first) {
+            extents.pop();
+            *first = merged;
+        }
     }
-    let half = extents.len() / 2;
-    let left = emit_leaf(objects, extents[..half].to_vec())?;
-    let right = emit_leaf(objects, extents[half..].to_vec())?;
-    root_from_children(objects, vec![left, right])?
-        .ok_or(ContentError::InvalidRecord("empty extent root"))
+    extents.append(&mut other);
+}
+
+/// Root for a whole list of extents, half-partitioning when the page is full.
+fn root_from_extents(pages: &mut Pages<'_>, mut extents: Vec<ExtentSlice>) -> ContentResult<Tree> {
+    if extents.len() <= MAX_ENTRIES {
+        return leaf(pages, extents);
+    }
+    let right = extents.split_off(extents.len() / 2);
+    let left = leaf(pages, extents)?;
+    let right = leaf(pages, right)?;
+    branch(pages, vec![left, right])
 }
 
 /// Root for a whole list of children, collapsing one child and half-partitioning
 /// when the page is full.
-pub fn root_from_children(
-    objects: &mut EditObjects<'_>,
-    children: Vec<NodeSummary>,
-) -> ContentResult<Option<NodeSummary>> {
-    if children.is_empty() {
-        return Ok(None);
-    }
-    if children.len() == 1 {
-        return Ok(Some(children[0]));
+fn root_from_children(
+    pages: &mut Pages<'_>,
+    mut children: Vec<Tree>,
+) -> ContentResult<Option<Tree>> {
+    if children.len() <= 1 {
+        return Ok(children.pop());
     }
     if children.len() <= MAX_ENTRIES {
-        return emit_branch(objects, children).map(Some);
+        return branch(pages, children).map(Some);
     }
-    let half = children.len() / 2;
-    let left = emit_branch(objects, children[..half].to_vec())?;
-    let right = emit_branch(objects, children[half..].to_vec())?;
-    emit_branch(objects, vec![left, right]).map(Some)
+    let right = children.split_off(children.len() / 2);
+    let left = branch(pages, children)?;
+    let right = branch(pages, right)?;
+    branch(pages, vec![left, right]).map(Some)
 }
 
-/// Emits one leaf page from its extents.
-pub fn emit_leaf(
-    objects: &mut EditObjects<'_>,
-    extents: Vec<ExtentSlice>,
-) -> ContentResult<NodeSummary> {
-    let bytes = extents.iter().try_fold(0_u64, |sum, extent| {
-        sum.checked_add(u64::from(extent.logical_length()))
-            .ok_or(ContentError::LengthOverflow)
-    })?;
-    objects.hold_node(&ExtentNode::Leaf {
-        subtree_logical_bytes: bytes,
-        extents,
-    })
+/// Holds one leaf page.
+pub(super) fn leaf(pages: &mut Pages<'_>, extents: Vec<ExtentSlice>) -> ContentResult<Tree> {
+    pages.hold(0, Entries::Extents(extents)).map(Tree::Held)
 }
 
-/// Emits one branch page from its children.
-pub fn emit_branch(
-    objects: &mut EditObjects<'_>,
-    children: Vec<NodeSummary>,
-) -> ContentResult<NodeSummary> {
-    if children.is_empty() {
-        return Err(ContentError::InvalidRecord("empty branch"));
-    }
-    let level = children[0]
-        .level
-        .checked_add(1)
-        .ok_or(ContentError::MappingDepthExceeded)?;
-    if children.iter().any(|child| child.level + 1 != level) {
+/// Holds one branch page over children of one level.
+fn branch(pages: &mut Pages<'_>, children: Vec<Tree>) -> ContentResult<Tree> {
+    let below = children
+        .first()
+        .ok_or(ContentError::InvalidRecord("empty branch"))?
+        .level();
+    if children.iter().any(|child| child.level() != below) {
         return Err(ContentError::InvalidRecord("mixed branch levels"));
     }
-    let mut bytes = 0_u64;
-    let mut extents = 0_u64;
-    let mut descriptors = Vec::with_capacity(children.len());
-    for child in children {
-        bytes = bytes
-            .checked_add(child.bytes)
-            .ok_or(ContentError::LengthOverflow)?;
-        extents = extents
-            .checked_add(child.extents)
-            .ok_or(ContentError::LengthOverflow)?;
-        descriptors.push(ChildDescriptor {
-            cumulative_logical_end: bytes,
-            cumulative_extent_end: extents,
-            child_object_id: child.id,
-        });
-    }
-    objects.hold_node(&ExtentNode::Branch {
-        level,
-        subtree_logical_bytes: bytes,
-        subtree_extent_count: extents,
-        children: descriptors,
-    })
+    let level = below
+        .checked_add(1)
+        .ok_or(ContentError::MappingDepthExceeded)?;
+    pages
+        .hold(level, Entries::Children(children))
+        .map(Tree::Held)
 }

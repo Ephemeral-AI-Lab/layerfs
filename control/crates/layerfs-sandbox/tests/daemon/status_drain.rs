@@ -77,7 +77,27 @@ fn status() -> WorkspaceStatus {
             published: None,
             detail: "engine row".into(),
         }),
+        broken: None,
         kernel: None,
+    }
+}
+
+/// The status of Workspace `token`, mounted at `directory`.
+pub(crate) fn held(token: WorkspaceToken, directory: String) -> WorkspaceStatus {
+    let ready = mounted(0).ready;
+    WorkspaceStatus {
+        token,
+        kernel: Some(layerfs_protocol::daemon::MountStatus {
+            phase: layerfs_protocol::daemon::MountPhase::Ready,
+            ready: Some(ReadyMount {
+                token,
+                directory,
+                ..ready
+            }),
+            detached: false,
+            work: None,
+        }),
+        ..status()
     }
 }
 
@@ -216,6 +236,19 @@ fn a_workspace_without_the_bit_is_not_drained() {
     assert_eq!(observed.status, status());
     assert_eq!(observed.drain, None);
     assert_eq!(*sent.lock().unwrap(), ["Status"]);
+}
+
+/// An NFS client holds writes too: its receipt has no FUSE ABI and no bit.
+#[test]
+fn a_workspace_served_over_nfs_is_drained_before_its_status() {
+    let (endpoint, sent) = daemon(Drain::Drained);
+    let controls = controls(endpoint);
+    let mut control = controls.lend().unwrap();
+    let mut mount = mounted(0);
+    mount.ready.receipt.abi_major = 0;
+    let observed = workspace(&mut control).observe(&mount).unwrap();
+    assert_eq!(observed.status, status());
+    assert_eq!(*sent.lock().unwrap(), ["Drain", "Status"]);
 }
 
 #[test]

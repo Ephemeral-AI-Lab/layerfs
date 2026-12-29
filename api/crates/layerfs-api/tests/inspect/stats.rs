@@ -18,10 +18,11 @@ use layerfs_os::process::LocalProcess;
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_sandbox::record::{DaemonRecord, Local};
 use std::collections::BTreeMap;
-use std::net::{SocketAddr, TcpListener};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 static HOMES: AtomicUsize = AtomicUsize::new(0);
@@ -183,7 +184,7 @@ fn local_sandbox(root: &Path, name: &str, machine: &str, process: LocalProcess) 
         &paths::sandbox_record(root, name),
         &map(&[
             ("name", t(name)),
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("machine", t(machine)),
             ("id", t(name)),
             ("runtime", t("process")),
@@ -194,20 +195,14 @@ fn local_sandbox(root: &Path, name: &str, machine: &str, process: LocalProcess) 
 }
 
 /// Sandbox `name` on machine `machine` as the home records it: reached
-/// through that machine's worker, or (`forwarded`) with its daemon's port
-/// carried to this host, the home keeping what reaches it.
-fn worker_sandbox(home: &Path, name: &str, machine: &str, forwarded: bool) {
-    let mut fields = vec![
+/// through that machine's worker.
+fn worker_sandbox(home: &Path, name: &str, machine: &str) {
+    let fields = vec![
         ("name", t(name)),
-        ("layout", SdkValue::Int(4)),
+        ("layout", SdkValue::Int(5)),
         ("machine", t(machine)),
         ("id", t(name)),
     ];
-    if forwarded {
-        let forward = map(&[("address", t("127.0.0.1:1")), ("machine", t(machine))]);
-        let daemon = map(&[("name", t("layerfs-0a1b2c3d-s")), ("forward", forward)]);
-        fields.extend([("runtime", t("namespaces")), ("daemon", daemon)]);
-    }
     write_record(&paths::sandbox_record(home, name), &map(&fields)).unwrap();
 }
 
@@ -230,15 +225,52 @@ fn worker(root: &Path) -> SocketAddr {
     panic!("the worker did not answer within 2 s");
 }
 
+/// A relay to the worker at `address` that keeps every answer it passes
+/// back: what the worker said of its disk, which others use and no second
+/// read repeats.
+fn relayed(address: SocketAddr, answers: Arc<Mutex<Vec<SdkValue>>>) -> SocketAddr {
+    use layerfs_api::worker::{read_frame, write_frame};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let (mut client, kept) = (client.unwrap(), Arc::clone(&answers));
+            std::thread::spawn(move || {
+                let mut upstream = TcpStream::connect(address).unwrap();
+                // the secret and its answer, then the request and its answer
+                for _ in 0..2 {
+                    let Ok(Some(asked)) = read_frame(&mut client) else {
+                        return;
+                    };
+                    write_frame(&mut upstream, &asked).unwrap();
+                    let answer = read_frame(&mut upstream).unwrap().unwrap();
+                    kept.lock().unwrap().push(answer.clone());
+                    write_frame(&mut client, &answer).unwrap();
+                }
+            });
+        }
+    });
+    relay
+}
+
 /// A home with machine `box` (a docker machine) whose worker serves the
 /// root beside it, and Store `shop` on it: `(scratch, home, root)`.
 fn boxed(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+    boxed_behind(tag, |worker| worker)
+}
+
+/// [`boxed`], its worker reached at the address `reach` answers for it.
+fn boxed_behind(
+    tag: &str,
+    reach: impl FnOnce(SocketAddr) -> SocketAddr,
+) -> (PathBuf, PathBuf, PathBuf) {
     let scratch = tempdir(tag);
     let (home, root) = (scratch.join("home"), scratch.join("data"));
     std::fs::create_dir_all(&root).unwrap();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     home::open(&home).unwrap();
-    machine_record(&home, "box", "docker", Some((worker(&root), "k")));
+    let address = reach(worker(&root));
+    machine_record(&home, "box", "docker", Some((address, "k")));
     store_record(&home, "box");
     (scratch, home, root)
 }
@@ -418,20 +450,6 @@ fn is_time(value: Option<&str>) -> bool {
     value.is_some_and(|at| at.len() == 20 && at.ends_with('Z') && at.as_bytes()[10] == b'T')
 }
 
-#[test]
-fn the_table_lists_machine_stats_and_no_live_list() {
-    let call = layerfs_api::find("machine.stats").expect("machine.stats");
-    let args: Vec<_> = call.args.iter().map(|a| (a.name, a.optional)).collect();
-    assert_eq!(args, [("machine", false)]);
-    assert!(call.options.is_empty());
-    // `sandbox.list` answers from records alone (call surface 2.0): its
-    // `live` option is gone, and refused before any effect
-    let home = tempdir("table");
-    let (code, message) = call_err(&home, "sandbox.list", &[("live", SdkValue::Bool(true))]);
-    assert_eq!(code, "InvalidInput", "{message}");
-    std::fs::remove_dir_all(home).unwrap();
-}
-
 fn call_err(home: &Path, name: &str, args: &[(&str, SdkValue)]) -> (String, String) {
     call(home, name, args).unwrap_err()
 }
@@ -522,9 +540,9 @@ fn a_worker_answers_its_machine_s_stats_and_who_it_is_and_writes_nothing() {
     let started = home::now_ms();
     let (scratch, home, root) = boxed("worker");
     let (bytes, allocated) = store_files(&root);
-    worker_sandbox(&home, "s1", "box", false);
-    worker_sandbox(&home, "s2", "box", false);
-    worker_sandbox(&home, "s3", "box", false);
+    worker_sandbox(&home, "s1", "box");
+    worker_sandbox(&home, "s2", "box");
+    worker_sandbox(&home, "s3", "box");
     local_sandbox(&root, "s1", layerfs_home::names::HOST_MACHINE, me());
     local_sandbox(&root, "s2", layerfs_home::names::HOST_MACHINE, ended());
     // `s3`: the worker holds no record of it
@@ -604,8 +622,7 @@ fn a_stopped_machine_is_unavailable_and_its_sandboxes_are_not_known() {
     home::open(&home).unwrap();
     machine_record(&home, "box", "docker", None);
     store_record(&home, "box");
-    worker_sandbox(&home, "s1", "box", false);
-    worker_sandbox(&home, "s2", "box", true);
+    worker_sandbox(&home, "s1", "box");
     settle(&home);
     let before = files(&home, false);
     let (code, message) = stats(&home, "box").unwrap_err();
@@ -623,7 +640,7 @@ fn a_stopped_machine_is_unavailable_and_its_sandboxes_are_not_known() {
         .unwrap();
     machine_record(&home, "box", "docker", Some((nowhere, "k")));
     store_record(&home, "box");
-    worker_sandbox(&home, "s1", "box", false);
+    worker_sandbox(&home, "s1", "box");
     settle(&home);
     let before = files(&home, false);
     let at = Instant::now();
@@ -632,25 +649,6 @@ fn a_stopped_machine_is_unavailable_and_its_sandboxes_are_not_known() {
     assert!(at.elapsed() < Duration::from_secs(3), "{:?}", at.elapsed());
     assert_eq!(files(&home, false), before);
     std::fs::remove_dir_all(home).unwrap();
-}
-
-#[test]
-fn a_forwarded_sandbox_s_process_is_checked_in_its_machine() {
-    let _turn = crate::serial();
-    let (scratch, home, root) = boxed("forwarded");
-    // the home reaches the daemon directly: its record holds the forward
-    // and no process; the daemon record with the process is the worker's
-    worker_sandbox(&home, "s1", "box", true);
-    local_sandbox(&root, "s1", layerfs_home::names::HOST_MACHINE, me());
-    settle(&home);
-    let (before, guest) = (files(&home, true), files(&root, false));
-    assert_eq!(counts(&stats(&home, "box").unwrap()), "1 of 1: s1=true");
-    assert_eq!(files(&home, true), before);
-    assert_eq!(files(&root, false), guest);
-    // its daemon ended in the machine
-    local_sandbox(&root, "s1", layerfs_home::names::HOST_MACHINE, ended());
-    assert_eq!(counts(&stats(&home, "box").unwrap()), "0 of 1: s1=false");
-    std::fs::remove_dir_all(scratch).unwrap();
 }
 
 /// `machine stats --with space` (`machine.space` before the call surface
@@ -662,10 +660,12 @@ fn a_forwarded_sandbox_s_process_is_checked_in_its_machine() {
 #[test]
 fn a_worker_answers_its_machine_s_space_and_writes_nothing() {
     let _turn = crate::serial();
-    let (scratch, home, root) = boxed("space");
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let (scratch, home, root) =
+        boxed_behind("space", |worker| relayed(worker, Arc::clone(&answers)));
     store_files(&root);
-    worker_sandbox(&home, "s1", "box", false);
-    worker_sandbox(&home, "s2", "box", false);
+    worker_sandbox(&home, "s1", "box");
+    worker_sandbox(&home, "s2", "box");
     local_sandbox(&root, "s1", layerfs_home::names::HOST_MACHINE, me());
     let run = paths::run_root(&root).join("layerfs-0a1b2c3d-s1");
     std::fs::create_dir_all(run.join("overlay")).unwrap();
@@ -753,10 +753,22 @@ fn a_worker_answers_its_machine_s_space_and_writes_nothing() {
     let layerfs = got.get_int("layerfs_bytes").unwrap();
     let total: i64 = parts.iter().map(|p| p.get_int("bytes").unwrap()).sum();
     assert_eq!(layerfs, total);
-    let used = both.get_int("disk_used_bytes").unwrap();
-    let outside = got.get_int("outside_bytes").unwrap();
-    // the stats' read and the walk's are two reads of a disk in use
-    assert!(outside <= used, "{outside} of {used}");
+    // the walk's own read of the disk, as the worker answered it: the disk is
+    // in use, so any other read may find more or less on it
+    let answers = answers.lock().unwrap().clone();
+    let walks: Vec<_> = (answers.iter())
+        .filter_map(|answer| answer.get("value"))
+        .filter(|answer| answer.get("outside").is_some())
+        .collect();
+    let [walk] = walks[..] else {
+        panic!("one walk: {answers:?}")
+    };
+    let disk = walk.get("disk").unwrap();
+    assert_eq!(disk.get_text("path"), root.to_str());
+    let size = both.get_int("disk_total_bytes").unwrap();
+    assert_eq!(disk.get_int("total"), Some(size), "another filesystem");
+    let used = disk.get_int("used").unwrap();
+    assert_eq!(got.get_int("outside_bytes"), Some(used - layerfs));
     assert_eq!(got.get("incomplete"), Some(&SdkValue::Bool(false)));
 
     assert_eq!(

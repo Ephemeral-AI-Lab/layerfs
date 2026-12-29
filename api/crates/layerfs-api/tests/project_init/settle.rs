@@ -126,6 +126,65 @@ fn setup_local_home(tag: &str) -> (PathBuf, PathBuf, ObjectId) {
 }
 
 #[test]
+fn unidentified_init_cannot_authorize_a_different_stack() {
+    let (home, folder, _) = setup_local_home("unidentified-delete");
+    write_torn_init_record(&home, "shop", "seed", SdkValue::Null);
+    let result = call_pairs(&home, "project.delete", &[("project", t("shop/seed"))]);
+    assert_eq!(result.unwrap_err().0, "Unresolved");
+    assert!(paths::project_record(&home, "shop", "seed").is_file());
+    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn reused_name_never_converges_or_repairs_the_replacement() {
+    let (home, folder, root) = setup_local_home("stale-init");
+    let store = StoreRecord::of(&home, "shop").unwrap();
+    let open = OpenArgs::of_record(&home, "shop", &store).unwrap();
+    let seed = ProjectRecord::read(&home, "shop", "seed").unwrap().unwrap();
+    let record = paths::project_record(&home, "shop", "seed");
+    let stale = ProjectRecord::found(
+        "shop",
+        "seed",
+        t(&layerfs_protocol::sdk::hex(
+            LayerStackId::from_authority([99; 16]).as_slice(),
+        )),
+    )
+    .with("folder", t(&folder.display().to_string()));
+    stale.write(&home).unwrap();
+    let before = std::fs::read(&record).unwrap();
+    let error = call(
+        &home,
+        "project.init",
+        init_args("shop/seed", &folder),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(error.0, "Exists", "{error:?}");
+    assert_eq!(std::fs::read(&record).unwrap(), before);
+
+    // A complete index for another Stack cannot authorize a legacy fork.
+    create_stack_without_main(&open, "other", root, [17; 16]);
+    home::private_dir(&paths::project_dir(&home, "shop", "other")).unwrap();
+    write_record(
+        &paths::project_record(&home, "shop", "other"),
+        &home::with_field(seed.to_record().clone(), "name", t("other")),
+    )
+    .unwrap();
+    let error = call(
+        &home,
+        "project.init",
+        init_args("shop/other", &folder),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(error.0, "Exists", "{error:?}");
+    assert!(!has_main_branch(&open, "other"));
+    let _ = std::fs::remove_dir_all(home);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
 fn local_sqlite_reads_never_settle_while_writes_forward_fork_and_converge() {
     let (home, seed_dir, empty_root) = setup_local_home("local-settle");
     let store_record = StoreRecord::of(&home, "shop").unwrap();
@@ -205,7 +264,11 @@ fn local_sqlite_reads_never_settle_while_writes_forward_fork_and_converge() {
 
     // Delete stack in Store behind home's back -> retired/deleted project still refuses `Exists`.
     with_service(&open, |service| {
-        service.store.history().remove_layerstack(stack_id).unwrap();
+        service
+            .store
+            .history()
+            .mark_stack_deleted(stack_id, 1_000)
+            .unwrap();
         Ok(())
     })
     .unwrap();
@@ -322,6 +385,12 @@ fn worker_sqlite_skips_precreate_on_failure_and_settles_missing_main() {
     assert!(complete(&rec));
     assert!(paths::project_record(&root, "shop", "torn").is_file());
 
+    // Repeating Init must not replace the worker's discovery record.
+    let worker_record = paths::project_record(&root, "shop", "torn");
+    let indexed = ProjectRecord::read(&root, "shop", "torn").unwrap().unwrap();
+    indexed.with("sentinel", t("keep")).write(&root).unwrap();
+    let before = std::fs::read(&worker_record).unwrap();
+
     // R2+R6 convergence over worker route.
     let same = ok(&home, "project.init", init_args("shop/torn", &torn_dir));
     assert_eq!(
@@ -329,6 +398,7 @@ fn worker_sqlite_skips_precreate_on_failure_and_settles_missing_main() {
         Some(&SdkValue::Bool(true)),
         "{same:?}"
     );
+    assert_eq!(std::fs::read(&worker_record).unwrap(), before);
     let other_dir = tempdir("wk-torn-other");
     std::fs::write(other_dir.join("o.txt"), b"o\n").unwrap();
     let diff = call(

@@ -3,9 +3,11 @@
 //! [`TestStore`](super::adversary::TestStore)'s private PostgreSQL schema.
 //!
 //! A trigger installed here fires once (a sequence, which a rollback does
-//! not undo, gates it) and only inside a fused Commit's transaction: that
-//! transaction alone sets the transaction-local `layerfs.attempt` token, so
-//! every other write (the separate path, a fallback, a later Commit) passes.
+//! not undo, gates it) and only inside a fused Commit's transaction. That
+//! transaction sets the transaction-local `layerfs.attempt` token, so every
+//! other write (the separate path, a fallback, a later Commit) passes; a
+//! Save's reservation sets one too and is told apart by the counters of
+//! `store_policy`, which it raises and a fused Commit never does.
 use super::adversary::TestStore;
 
 /// A table a fused Commit writes, the event a trigger watches there, and the
@@ -107,6 +109,9 @@ pub fn arm(store: &TestStore, target: Target, code: &str) {
              CREATE OR REPLACE FUNCTION {s}.v768_fail() RETURNS trigger LANGUAGE plpgsql AS $f$ \
              BEGIN \
                IF coalesce(current_setting('layerfs.attempt', true), '') <> '' \
+                  AND (TG_TABLE_NAME <> 'store_policy' \
+                    OR (to_jsonb(NEW)->>'next_ordinal')::bigint <= (to_jsonb(OLD)->>'next_ordinal')::bigint \
+                     AND (to_jsonb(NEW)->>'next_pack_id')::bigint <= (to_jsonb(OLD)->>'next_pack_id')::bigint) \
                   AND nextval('{s}.v768_fire') = 1 THEN \
                  RAISE EXCEPTION 'v768 injected abort on %', TG_TABLE_NAME USING ERRCODE = TG_ARGV[0]; \
                END IF; \
@@ -146,7 +151,9 @@ pub fn disarm(store: &TestStore, target: Target) {
         .unwrap();
 }
 
-/// Everything a Commit could have written, read with admin SQL.
+/// Everything a Commit could have written, read with admin SQL. The serial
+/// sequence (#389) is left out: `nextval` is not transactional, so a refused
+/// Commit may take a value, and serials may have gaps.
 pub fn written(store: &TestStore) -> String {
     store
         .admin()
@@ -158,9 +165,8 @@ pub fn written(store: &TestStore) -> String {
              (SELECT count(*) FROM inode_value_block)::text || '/' || \
              (SELECT count(*) FROM content_signature)::text || '/' || \
              (SELECT count(*) FROM binding_hint_block)::text || '/' || \
-             (SELECT next_history_serial FROM history_meta WHERE id = 1)::text || '/' || \
-             (SELECT canonical::text || ':' || stored::text || ':' || metadata::text \
-              FROM store_totals WHERE id = 1) || '/' || \
+             (SELECT coalesce(sum(canonical),0)::bigint::text || ':' || coalesce(sum(stored),0)::bigint::text || ':' || coalesce(sum(metadata),0)::bigint::text \
+              FROM store_totals) || '/' || \
              (SELECT string_agg(encode(branch_id, 'hex') || '=' || \
                 coalesce(encode(head_commit_id, 'hex'), '-'), ',' ORDER BY branch_id) FROM branch)",
             &[],

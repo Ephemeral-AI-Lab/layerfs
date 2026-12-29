@@ -1,7 +1,6 @@
 //! Fixed captured membership and publication/reply-attempt ordering primitives.
 use crate::{
-    db::integer, inode, sql, Capture, Inode, Overlay, OverlayError, OverlayResult, Publication,
-    StatementKind,
+    db::integer, sql, Capture, Overlay, OverlayError, OverlayResult, Publication, StatementKind,
 };
 
 impl Overlay {
@@ -85,50 +84,6 @@ impl Overlay {
             })
         })
     }
-    /// Captured inode page with a fixed indexed domain and bounded reply. Later
-    /// active inserts cannot change its membership or extend EOF.
-    pub fn captured_inodes(&self, capture: Capture, after: u64) -> OverlayResult<Vec<Inode>> {
-        self.checked_capture(capture)?;
-        self.query(
-            StatementKind::Capture,
-            sql::INODE_CAPTURE,
-            &[&capture.generation.0, &integer(after)?],
-            24,
-            inode::decode,
-        )
-    }
-    /// Changed inodes of the active generation after `after`, from the same
-    /// indexed window a capture reads. A diagnostic observation: membership
-    /// may change between windows.
-    pub fn active_inodes(&self, after: u64) -> OverlayResult<Vec<Inode>> {
-        let state = self.live()?;
-        self.query(
-            StatementKind::Capture,
-            sql::INODE_CAPTURE,
-            &[&state.active.0, &integer(after)?],
-            24,
-            inode::decode,
-        )
-    }
-    /// Changed name bindings of the active generation after `(parent, name)`,
-    /// as [`Self::active_inodes`] observes inodes.
-    pub fn active_directory_entries(
-        &self,
-        after: Option<(u64, &[u8])>,
-    ) -> OverlayResult<Vec<crate::DirectoryEntry>> {
-        let state = self.live()?;
-        let (parent, name) = after.unwrap_or((0, &[]));
-        if name.len() > 255 {
-            return Err(OverlayError::Invalid("active name cursor"));
-        }
-        self.query(
-            StatementKind::Capture,
-            sql::DIRECTORY_ENTRY_CAPTURE,
-            &[&state.active.0, &integer(parent)?, &name],
-            24 + name.len() as u64,
-            entry,
-        )
-    }
     /// The serials of `changed` that a changed row of the active generation
     /// overlaps: an inode row of the serial, or a name binding under it. Two
     /// index seeks per serial: the work follows the list, not the rows
@@ -154,27 +109,6 @@ impl Overlay {
         }
         Ok(overlap)
     }
-    // Bounded exact custody observations; observing never replays or releases work.
-    /// Observes the retained capture after a lost completion, including during
-    /// logical close. Later active revisions cannot change this frozen identity.
-    /// None means the bound Workspace has no capture; Stale means no Workspace
-    /// is bound. No upstream history outcome is inferred.
-    pub fn retained_capture(&self) -> OverlayResult<Option<Capture>> {
-        let state = self.state()?;
-        Ok(state.captured.map(|generation| Capture {
-            engine: self.identity,
-            generation,
-            revision: state.captured_revision.expect("paired captured revision"),
-            base_root: state.base_root,
-        }))
-    }
-    /// Fixed keyset page of still-owned reply-send-attempt tickets, read from
-    /// the engine's memory. A lost completion never removes these records. The caller must perform/fence the
-    /// actual reply attempt before releasing a ticket; observation is no such fence.
-    pub fn pending_publications(&self, after: u64) -> OverlayResult<Vec<Publication>> {
-        self.state()?;
-        Ok(self.tickets.page(integer(after)?, 64))
-    }
     pub(crate) fn checked_capture(&self, capture: Capture) -> OverlayResult<()> {
         let state = self.state()?;
         if capture.engine != self.identity
@@ -189,7 +123,7 @@ impl Overlay {
 }
 
 /// One captured or active name binding row.
-fn entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<crate::DirectoryEntry> {
+pub(super) fn entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<crate::DirectoryEntry> {
     Ok(crate::DirectoryEntry {
         inherited: row.get(3)?,
         parent: crate::db::unsigned(row, 0)?,

@@ -280,21 +280,20 @@ fn kind(request: &layerfs_protocol::daemon::Request) -> &'static str {
         Request::MountNamed { .. } => "mount",
         Request::MountPlaced { .. } => "mount",
         Request::MountNamedPlaced { .. } => "mount",
-        Request::Commit(_) => "commit",
+        Request::Commit(_) | Request::CommitAttempt(_, _) => "commit",
         Request::Status(_) => "status",
-        Request::Unmount(_) => "unmount",
-        Request::ForceUnmount { .. } => "force-unmount",
+        Request::DetachRevoked(_, _) => "detach-revoked",
+        Request::ResumeRelease(_) => "resume-release",
+        Request::ReleaseUnattached(_) => "release-unattached",
+        Request::RevokeForUnmount(_) => "revoke-for-unmount",
         Request::Attach(_) | Request::AttachNamed { .. } | Request::AttachWith { .. } => "attach",
         Request::Drain(_) => "drain",
         Request::Locate(_) => "locate",
-        Request::Cleanup(_) => "cleanup",
-        Request::Fork(_) => "fork",
-        Request::Branches { .. } => "branches",
-        Request::History(_) => "history",
         Request::Sdk(_) => "sdk",
         Request::Hello(_) => "hello",
         Request::EndSession => "end-session",
-        Request::Observed { .. } => "observed",
+        // the product traces its own calls (`workspace.commit --detail`)
+        Request::Observed { request, .. } => kind(request),
     }
 }
 

@@ -7,11 +7,14 @@ use crate::common;
 use crate::harness;
 use common::name;
 use harness::{create, resize, write, Bench, T1};
-use layerfs_content::filesystem::SymlinkTarget;
+use layerfs_content::object::encode_bytes_object;
+use layerfs_content::{filesystem::SymlinkTarget, FileView};
+use layerfs_content::{AuthenticatedObjects, FinalizedObject, ObjectRole};
 use layerfs_overlay::{
     Inode, InodeKind, KernelDecision, KernelMount, OverlayError, StatementKind, StoredCounts,
     WorkspaceState, READ_WINDOW,
 };
+use layerfs_telemetry::timer::Timing;
 use layerfs_vfs::{
     CanonicalCache, CanonicalClient, KernelWindow, Operation, Refusal, WorkspaceError,
 };
@@ -56,7 +59,6 @@ fn hold(b: &Bench, mount: KernelMount, serial: u64, kind: InodeKind) {
         inherited_cutoff: 0,
         born: 0,
         entries: 0,
-        subdirs: 0,
     };
     b.overlay
         .observe_kernel_visit(mount, 1, None, Some(b"file"), |_, _| {
@@ -120,7 +122,7 @@ fn reply(
 #[test]
 fn every_window_is_the_ordinary_read_and_takes_the_base_only_for_what_it_inherits() {
     let b = Bench::new("kernel-data-windows");
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     let base = b.workspace.base().unwrap();
     let root = base.identity().0.to_bytes();
     for (serial, kind) in [
@@ -211,8 +213,9 @@ fn every_window_is_the_ordinary_read_and_takes_the_base_only_for_what_it_inherit
         (Ok(SMALL.to_vec()), true)
     );
     // Now serial 2's whole-file payload (<= 64 KiB) is cached: a subsequent
-    // visit replies directly from memory in one copy without taking the base
-    // (A4), while chunked serial 8 still leaves the visit undecided.
+    // visit replies directly from memory, as a slice of the cached body,
+    // without taking the base (A4), while chunked serial 8 still leaves the
+    // visit undecided.
     let window = visit(&b, resident(&b), mount, 2, 0, 4096);
     assert_eq!(window.whole(false), Some(SMALL));
     assert_eq!(
@@ -267,14 +270,16 @@ fn every_window_is_the_ordinary_read_and_takes_the_base_only_for_what_it_inherit
     hold(&b, mount, created, InodeKind::File);
     hold(&b, mount, link, InodeKind::Symlink);
     let window = READ_WINDOW as u32;
-    for client in [empty(), resident(&b)] {
+    // The small file's body is resident, so what a cut leaves of it needs
+    // no base once memory is asked; the large one is in chunks.
+    for (client, held) in [(empty(), false), (resident(&b), true)] {
         for (serial, offset, length, inherits) in [
             // Decided by the visit: the local file, the cut file and windows
             // at or beyond a local row's size.
             (created, 0, window, false),
             (created, 9, 5, false),
             (created, 20, 5, false),
-            (2, 0, window, true),
+            (2, 0, window, !held),
             (2, 4, 1, false),
             (8, end, 5, false),
             // The overwritten span alone is local; around it is inherited.
@@ -319,10 +324,183 @@ fn every_window_is_the_ordinary_read_and_takes_the_base_only_for_what_it_inherit
     assert_eq!(b.content(2), SMALL[..4]);
 }
 
+/// A changed small file takes what its rows leave of a window from its
+/// resident body: the visit decides the reply without the base, and every
+/// window is the file's bytes.
+#[test]
+fn a_changed_file_is_finished_from_its_resident_body() {
+    let mut expect: Vec<u8> = (0..30_000_u32).map(|i| (i * 31 % 253) as u8).collect();
+    let fixture = common::fixture_with(expect.clone());
+    let b = Bench::over("kernel-data-changed", fixture, 4 * 1024 * 1024);
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
+    hold(&b, mount, 8, InodeKind::File);
+    let window = READ_WINDOW as u32;
+    b.applied(write(8, 5_003, b"changed"), T1);
+    expect[5_003..5_010].copy_from_slice(b"changed");
+    // Memory holds nothing yet: the base is taken, and its read leaves the
+    // body in the cache.
+    let found = visit(&b, resident(&b), mount, 8, 0, window);
+    assert_eq!(
+        reply(&b, found, 8, 0, window, false),
+        (Ok(expect.clone()), true)
+    );
+    let check = |expect: &[u8]| {
+        for (offset, length) in [
+            (0, window),
+            (1, 7),
+            (4_090, 20),
+            (4_999, 3_000),
+            (8_000, 5_000),
+            (11_999, 70),
+            (29_900, 5_000),
+            (35_000, 10_000),
+            (39_999, 100),
+        ] {
+            let found = visit(&b, resident(&b), mount, 8, offset, length);
+            let end = expect.len().min(offset as usize + length as usize);
+            let bytes = expect[end.min(offset as usize)..end].to_vec();
+            assert_eq!(
+                reply(&b, found, 8, offset, length, false),
+                (Ok(bytes), false),
+                "{offset} {length}"
+            );
+        }
+    };
+    check(&expect);
+    for (offset, length) in [
+        (0_usize, 1_usize),
+        (4_095, 3),
+        (8_192, 4_096),
+        (12_001, 60),
+        (29_990, 40),
+        (40_000, 5),
+    ] {
+        let data: Vec<u8> = (0..length).map(|i| (i * 7 + offset) as u8).collect();
+        b.applied(write(8, offset as u64, &data), T1);
+        expect.resize(expect.len().max(offset + length), 0);
+        expect[offset..offset + length].copy_from_slice(&data);
+        check(&expect);
+    }
+    // A cut and a regrown end: the base bytes above the cut stay gone.
+    for size in [10_001, 20_000] {
+        b.applied(resize(8, size as u64), T1);
+        expect.resize(size, 0);
+        check(&expect);
+    }
+    assert_eq!(b.content(8), expect);
+}
+
+/// The one body a planned read answers carries the bytes `emit` writes: for
+/// a whole-file base a slice of the cached body, for a chunked one the
+/// assembled range (#393).
+#[test]
+fn a_planned_read_answers_one_body_with_the_emitted_bytes() {
+    let b = Bench::new("kernel-data-reply-body");
+    let base = b.workspace.base().unwrap();
+    let end = b.fixture.bytes.len() as u64;
+    let whole = SMALL.len() as u64;
+    for (serial, ranges) in [
+        (2, [0..whole, 2..6, whole - 2..whole, 4..4]),
+        (
+            8,
+            [0..4096, 30_000..70_000, end - 10..end, end + 5..end + 50],
+        ),
+    ] {
+        for range in ranges {
+            let length = (range.end - range.start) as u32;
+            let plan = base.plan_read(serial, range.start, length).unwrap();
+            let mut emitted = Vec::new();
+            plan.emit(&mut emitted).unwrap();
+            assert_eq!(
+                plan.shared().unwrap().as_slice(),
+                emitted,
+                "{serial} {range:?}"
+            );
+        }
+    }
+    let root = base.inode(2).unwrap().value.content_root;
+    let body = resident(&b).read_canonical_shared(root).unwrap();
+    let slice = base.plan_read(2, 2, 4).unwrap().shared().unwrap();
+    assert!(Arc::ptr_eq(slice.body(), &body));
+
+    let memory = resident(&b);
+    let root = base.inode(8).unwrap().value.content_root;
+    let view = Timing::disabled("chunk-view", |scope| {
+        FileView::open(memory.as_ref(), root, scope.child("view"))
+    })
+    .0
+    .unwrap();
+    let mut cursor = view.extents().unwrap();
+    let extent = Timing::disabled("chunk-extent", |scope| cursor.next(memory.as_ref(), scope))
+        .0
+        .unwrap()
+        .unwrap();
+    assert_eq!(extent.chunk_offset, 0);
+    let body = memory.read_canonical_shared(extent.chunk).unwrap();
+    let slice = base
+        .plan_read(8, extent.offset, extent.length)
+        .unwrap()
+        .shared()
+        .unwrap();
+    assert!(Arc::ptr_eq(slice.body(), &body));
+}
+
+/// A reply a resident whole file answered keeps the cache's own body (#393):
+/// two reads lend one body, the body outlives its eviction while the reply
+/// holds it, and the reply's drop is what releases it.
+#[test]
+fn a_resident_window_keeps_the_cached_body_until_it_drops() {
+    let b = Bench::new("kernel-data-shared-body");
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
+    hold(&b, mount, 2, InodeKind::File);
+    let base = b.workspace.base().unwrap();
+    base.stat(2).unwrap();
+    let memory = resident(&b);
+    let root = base.inode(2).unwrap().value.content_root;
+
+    let mut read = Vec::new();
+    base.plan_read(2, 0, 4096).unwrap().emit(&mut read).unwrap();
+    assert_eq!(read, SMALL);
+    let body = memory.read_canonical_shared(root).unwrap();
+    assert!(Arc::ptr_eq(
+        &body,
+        &memory.read_canonical_shared(root).unwrap()
+    ));
+    let (len, weak) = (body.len(), Arc::downgrade(&body));
+    drop(body);
+
+    let window = visit(&b, memory.clone(), mount, 2, 2, 4);
+    assert_eq!(window.whole(false), Some(&SMALL[2..6]));
+    // More than the whole allowance of other objects: everything cached
+    // goes, the file's body, the most recently used, among the last.
+    for round in 0..9_u16 {
+        let mut staged = b.cache.constructed().unwrap();
+        for tag in 0..31_u16 {
+            let mut value = vec![0; 16 * 1024];
+            value[..2].copy_from_slice(&(round * 31 + tag).to_be_bytes());
+            let bytes = encode_bytes_object(&value).unwrap();
+            staged.offer(&FinalizedObject::new(ObjectRole::InodeLeaf, bytes).unwrap());
+        }
+        b.cache.admit_constructed(staged).unwrap();
+    }
+    assert!(
+        memory.read_canonical_shared(root).is_err(),
+        "the cache gave the body up"
+    );
+    assert_eq!(weak.upgrade().map(|body| body.len()), Some(len));
+    drop(window);
+    assert!(weak.upgrade().is_none(), "the reply's drop released it");
+    let window = visit(&b, empty(), mount, 2, 0, 4096);
+    assert_eq!(
+        reply(&b, window, 2, 0, 4096, false),
+        (Ok(SMALL.to_vec()), true)
+    );
+}
+
 #[test]
 fn a_visit_is_fenced_by_the_kernel_reference() {
     let b = Bench::new("kernel-data-fence");
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     // The root is held by the mount itself; nothing else is yet.
     let window = visit(&b, empty(), mount, 1, 0, 4096);
     assert!(window.local.is_none() && window.base.is_none());

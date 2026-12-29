@@ -10,6 +10,8 @@ supersessions govern; a closed handoff or historical receipt is not a new
 assignment. Earlier wording of these guides is in the
 [archived guide history](docs/research/history/agents-guides/README.md).
 
+Before adding a helper, check [shared parts](docs/architecture/shared-parts.md) and explain any second copy.
+
 ## Rules you must not break
 
 | Rule | Where |
@@ -17,15 +19,16 @@ assignment. Earlier wording of these guides is in the
 | Normal / WAL / synchronous=NORMAL is the only SQLite Store profile (Disposable removed 2026-11-23); Durable execution is `NOT_RUN` | [Persistence profile](#active-persistence-profile--owner-direction-2026-11-17) |
 | One attempted operation: no automatic retry, busy handler, refresh or replay | [§4](#4-code-build-and-docs) |
 | Build tests with `--no-run` first; every test command stops at 120 s, and reaching it is a hang | [§4](#4-code-build-and-docs) |
+| A test that fails by chance never holds a merge; a new one gets one fix, then it goes | [§4](#4-code-build-and-docs) |
 | CI is off on every branch, `main` included; it never gates. Verify your own change and report checks and gaps | [§4](#4-code-build-and-docs) |
 | No new dependency an existing crate covers; no third-party patch, fork or vendor except the fuser Git fork | [§4](#4-code-build-and-docs) |
 | Refactors delete tests that are tricky to adapt; never weaken a surviving assertion | [§4](#4-code-build-and-docs) |
 | Architecture docs change in the same commit as the code | [§4](#4-code-build-and-docs) |
 | Every commit records production LOC, split by core, engine, control and api | [Production LOC](#production-loc-comparison-for-every-commit) |
 | No AI tool or bot is credited as a commit author or co-author | [§4](#4-code-build-and-docs) |
-| A warm cache never credits a measured phase; one sample per case | [Measurements](#measurements) |
+| A warm cache never credits a measured phase; one sample per case, except in `perf/` | [Measurements](#measurements) |
 | Retired stays retired: the v0.1.6 reference, `layerfs-server`, standalone UI pages, removed platforms; fs-bench-pro is frozen | [Retired and frozen](#retired-and-frozen) |
-| Developing inside LayerFS: keep every task Branch as the record; no `branch remove`, no `store compact` unless the owner asks | [Read first](#read-first) |
+| Developing inside LayerFS: keep every Branch as the record, plumbing included; no `branch remove`, no `store compact` unless the owner asks | [Read first](#read-first) |
 
 ## Layers
 
@@ -90,6 +93,7 @@ assignment. Earlier wording of these guides is in the
   [layerfs-benchmark](https://github.com/Ephemeral-AI-Lab/layerfs-benchmark)
   (moved out of `benchmark/` on 2026-10-23; routing is its
   [fs-bench-pro/AGENTS.md](https://github.com/Ephemeral-AI-Lab/layerfs-benchmark/blob/main/fs-bench-pro/AGENTS.md)).
+  Only the small scripts of a pull request live here, in `perf/`.
   Older documents' `benchmark/` paths are that repository's paths without the
   prefix; the root harness for the retired reference is at tag
   `reference-v0.1.6-final`.
@@ -276,13 +280,14 @@ workers in [Workers and reach](docs/architecture/control/machines/workers-and-re
 **Keep task Branches as the record** (owner, 2026-12-06). When developing
 inside LayerFS, do not remove finished task, probe, measurement or build
 Branches and do not run `store compact`, unless the owner asks. Clean up
-what is not a record: unmount Workspaces (`--discard` for throwaway build
-output), and remove your own containers, volumes and other scratch
-resources. A removed Branch is only soft-removed until the next
-compaction: fork a new Branch from its head Commit to bring it back (the
-old name stays taken until compaction). The plumbing Branches that the
-skill's sync and publish steps remove (`sync-`, `-pub`, `push-`, `pr-`) are
-not records.
+what is not a record: commit intended changes before unmounting your Workspaces, and remove your own containers, volumes and other scratch
+resources. Keep every Branch, plumbing included (`sync-`, `-pub`, `push-`, `pr-`,
+`check-`, probes): Branches are the record for later audit and analysis, and
+keeping one costs no space (a removed one stays in the Store until
+compaction anyway). A new step takes a fresh name. A removed Branch is only
+soft-removed until the next compaction, but no call brings it back: `branch
+fork --at` takes only a Commit in a live Branch's history, and the old name
+stays taken. Restoring one is the owner's, in the Store's database.
 
 Lessons are short rules learned in merged work or measured findings; the
 [lesson index](docs/lesson/README.md) lists them by category and by symptom.
@@ -335,13 +340,30 @@ them. In short:
    (owner approval, 2026-11-07; [Commit construction](docs/architecture/engine/commit/construction.md)).
    Measure speed and storage; reject about 50% speed loss for about 5% storage.
 
+**Exception for `perf/`** (owner, 2026-12-27). A mini benchmark in `perf/`
+compares two builds, and one run cannot tell a small gain from noise. So a
+script there:
+
+- runs three pairs, `main` and the change taking turns to go first, and
+  reports the median and every pair;
+- is first run with `main` as both builds, to show the noise;
+- may be run once by each reviewer, on a copy: that checks the author's
+  numbers and never replaces them;
+- stops itself after two minutes, in place of the 15 s limit.
+
+The number of pairs is fixed before the run, and nobody runs again to get a
+better number. Rule 1 still holds: both builds start from the same stated cache
+state. Everything outside `perf/` keeps one sample.
+
 The workflow's §5 keeps the cache-credit failure these rules came from.
 
 ## 4. Code, build and docs
 
 - **One attempted operation.** No automatic retry, busy handler,
   refresh/reprepare or failed-operation replay; readiness waits are not
-  retries. Preserve exact failure, uncertainty and custody: no guessed resend,
+  retries. The one exception is a SQLite write's `BEGIN IMMEDIATE`, which
+  waits up to 1 second in all when SQLite is busy, with the writer lane held.
+  Preserve exact failure, uncertainty and custody: no guessed resend,
   deletion or success.
 - **No test command runs longer than 2 minutes.** Build first (`--no-run`) so
   compilation is not mistaken for a slow test, then run each selection under
@@ -354,6 +376,13 @@ The workflow's §5 keeps the cache-credit failure these rules came from.
 - **Scope each loop's tests to the change.** After a fix, run what the diff
   can reach; run the full covering checks once, at final identity. How to
   select and group them: [test speed-ups](docs/develop/test-speed.md).
+- **A test that fails by chance holds nothing** (owner, 2026-12-28). A failure
+  that `main` shows too, or that the change cannot reach, is named in the
+  pull request, and the merge goes on. A flaky test gets one fix; if it still
+  fails, delete it or its flaky check and say what is no longer covered. Never
+  add a retry, a sleep or a longer limit. A small change after the final checks
+  repeats only the checks it reaches:
+  [what holds a merge](docs/develop/test-speed.md#what-holds-a-merge).
 - **There is no CI** (owner: off since 2026-10-23, on every branch since
   2026-12-02; the GitHub Actions workflows were removed on 2026-12-05).
   Nothing builds or tests on a push, a pull request or a schedule, and
@@ -362,11 +391,11 @@ The workflow's §5 keeps the cache-credit failure these rules came from.
   ([intake](docs/policy/code-review.md#issue-intake-and-planning)); it never
   runs contributed code. Verify the changed scope with the
   [product checks](engine/AGENTS.md#checks-and-completion) and report checks
-  and gaps. [tools/ci_tests.py](tools/ci_tests.py) remains a local
-  test-selection helper and
+  and gaps. [tools/run_tests.py](tools/run_tests.py) runs the
+  [three test tiers](docs/develop/test-speed.md#1-three-tiers) locally and
   [tools/ci/test_store_ext4.sh](tools/ci/test_store_ext4.sh) a local Store
-  harness. `tools/preflight.sh` stays retired; restore no equivalent
-  wrapper. An empty guard scan proves no implementation.
+  harness. The retired pre-push gate (removed 2026-12-28) stays retired;
+  restore no equivalent wrapper. An empty guard scan proves no implementation.
 - **Refactors delete tests rather than nurse them** (owner, 2026-10-18). A test
   tricky to adapt (it drives a removed route, internal type or retired model,
   or needs scaffolding the new design lacks) is deleted, not patched; keep or

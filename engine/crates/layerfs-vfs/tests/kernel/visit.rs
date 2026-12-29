@@ -88,7 +88,7 @@ fn observe(
     let demand = b.demand();
     let outcome = visit.perform(&b.overlay);
     assert_eq!(b.demand(), demand, "an owner visit asked the provider");
-    assert!(matches!(outcome.result, Ok(None)), "{:?}", outcome.result);
+    assert!(matches!(outcome.result, Ok(())), "{:?}", outcome.result);
     assert!(outcome.open_candidate.is_none());
     assert!(outcome.directory_candidate.is_none());
     match outcome.decision {
@@ -123,7 +123,7 @@ fn open(
     let demand = b.demand();
     let outcome = visit.perform(&b.overlay);
     assert_eq!(b.demand(), demand, "an owner visit asked the provider");
-    assert!(matches!(outcome.result, Ok(None)), "{:?}", outcome.result);
+    assert!(matches!(outcome.result, Ok(())), "{:?}", outcome.result);
     assert!(outcome.directory_candidate.is_none());
     let seen = match outcome.decision {
         Some(KernelReadDecision::Needs(needs)) => Seen::Needs(needs),
@@ -220,7 +220,7 @@ fn install(b: &Bench, changes: Vec<(PathName, Option<u64>)>) {
 #[test]
 fn a_read_visit_decides_in_one_job_from_resident_objects_or_names_the_facts_it_needs() {
     let b = Bench::new("kernel-visit-read");
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     let base = b.workspace.base().unwrap();
     let wanted = vec![Need::Inode(1), Need::Name(1, name(".git"))];
 
@@ -314,6 +314,7 @@ fn a_read_visit_decides_in_one_job_from_resident_objects_or_names_the_facts_it_n
     // A regular file's length is not a canonical object: the resident client
     // has no length provider, so while no answer is remembered that fact is
     // left to the caller even though every object of the file is resident.
+    // The directory's own facts are: the visit has them and asks nothing.
     assert_eq!(
         observe(
             &b,
@@ -323,7 +324,7 @@ fn a_read_visit_decides_in_one_job_from_resident_objects_or_names_the_facts_it_n
             lookup(1, "file"),
             &VisitFacts::default(),
         ),
-        Seen::Needs(vec![Need::Inode(1), Need::Name(1, name("file"))])
+        Seen::Needs(vec![Need::Name(1, name("file"))])
     );
     assert_eq!(snapshot(&b), before);
     // The Workspace's own client asks its length provider once and remembers
@@ -394,7 +395,7 @@ fn a_read_visit_decides_in_one_job_from_resident_objects_or_names_the_facts_it_n
 #[test]
 fn an_open_visit_decides_a_regular_file_and_records_its_descriptor_alone() {
     let b = Bench::new("kernel-visit-open");
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     let base = b.workspace.base().unwrap();
     let file = reference(&b, mount, "file");
     let directory = reference(&b, mount, ".git");
@@ -595,7 +596,7 @@ fn writeback_rename_watches_the_inode_until_its_last_writable_handle_closes() {
 #[test]
 fn facts_of_another_base_are_ignored_and_read_again_for_the_present_one() {
     let b = Bench::new("kernel-visit-rebase");
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     let first = b.workspace.base().unwrap();
     let root = first.identity().0.to_bytes();
     let wanted = vec![Need::Inode(1), Need::Name(1, name("file"))];
@@ -664,7 +665,7 @@ fn facts_of_another_base_are_ignored_and_read_again_for_the_present_one() {
     // visits are undecided instead of answering from a base that is gone.
     let demand = b.demand();
     let outcome = made_before.perform(&b.overlay);
-    assert!(matches!(outcome.result, Ok(None)));
+    assert!(matches!(outcome.result, Ok(())));
     assert!(matches!(
         outcome.decision,
         Some(KernelReadDecision::Needs(ref needs)) if *needs == wanted
@@ -735,7 +736,7 @@ fn facts_of_another_base_are_ignored_and_read_again_for_the_present_one() {
 fn a_mutation_visit_publishes_once_with_its_reply_custody_and_holds_no_source() {
     let b = Bench::new("kernel-visit-mutation");
     b.route();
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     let directory = b.workspace.next_serial(&b.allocator).unwrap();
     let making = |facts: &VisitFacts| named(mount, 7, mkdir(1, "made"), Some(directory), T1, facts);
 
@@ -775,10 +776,6 @@ fn a_mutation_visit_publishes_once_with_its_reply_custody_and_holds_no_source() 
         (before.0.revision + 1, 0, 0)
     );
     assert_eq!(after.1.reply_tickets, before.1.reply_tickets + 1);
-    assert_eq!(
-        b.overlay.pending_publications(0).unwrap(),
-        vec![publication]
-    );
     b.overlay.reply_attempted(publication).unwrap();
     assert_eq!(b.lookup(1, "made").unwrap().serial, directory);
 
@@ -832,12 +829,7 @@ fn a_mutation_visit_publishes_once_with_its_reply_custody_and_holds_no_source() 
     assert_eq!((inode.serial, inode.kind), (serial, InodeKind::File));
     let file = outcome.file.expect("the created file is open");
     assert_eq!((file.serial(), file.writable()), (serial, true));
-    assert_eq!(
-        b.overlay
-            .kernel_file(mount, serial, file.owner_id())
-            .unwrap(),
-        file
-    );
+    b.overlay.check_file(file, true).unwrap();
     let after = snapshot(&b);
     assert_eq!(after.2, before.2 + 1);
     assert_eq!((after.0.base_readers, after.1.source_rows), (0, 0));
@@ -980,7 +972,7 @@ fn a_mutation_visit_publishes_once_with_its_reply_custody_and_holds_no_source() 
 #[test]
 fn a_visit_through_a_read_only_descriptor_is_refused_and_changes_nothing() {
     let b = Bench::new("kernel-visit-read-only");
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     // The root's objects become resident through the ordinary client.
     VisitFacts::default()
         .supply(
@@ -1194,7 +1186,7 @@ fn a_resident_client_answers_only_from_memory_and_only_small_objects() {
 #[test]
 fn a_refused_lookup_answers_the_directory_its_job_read() {
     let b = Bench::new("kernel-read-refused-directory");
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     let mut facts = VisitFacts::default();
     // The name binds nothing: the job still read the root's own row, and its
     // refusal carries that row, so a reply's directory attributes need no
@@ -1241,4 +1233,62 @@ fn a_refused_lookup_answers_the_directory_its_job_read() {
         }
     }
     panic!("the missing lookup was not decided in four visits");
+}
+
+/// A kernel chmod of an unlinked file names the inode, without the open handle.
+#[test]
+fn seeded_open_unlinked_attributes() {
+    let b = Bench::new("kernel-unlinked-attributes");
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
+    reference(&b, mount, "file");
+    let facts = VisitFacts::default();
+    let serial = b.workspace.next_serial(&b.allocator).unwrap();
+    let created = mutate(
+        &b,
+        resident(&b),
+        KernelVisitRequest {
+            open: Some(true),
+            ..named(mount, 31, create(1, "held"), Some(serial), T1, &facts)
+        },
+    );
+    let Ok(JobOutcome::Applied { publication, .. }) = created.result else {
+        panic!("create: {created:?}");
+    };
+    b.overlay.reply_attempted(publication).unwrap();
+    let file = created.file.unwrap();
+    b.applied(harness::unlink(1, "held"), T1);
+    let mut seed = 1509u32;
+    for request in 32..36 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let mode = 0o600 | (seed & 0o077);
+        let change = Operation::SetAttributes {
+            serial,
+            mode: Some(mode),
+            mtime: Some(T2),
+            size: None,
+        };
+        let reply = mutate(
+            &b,
+            resident(&b),
+            KernelVisitRequest {
+                serial,
+                ..named(mount, request, change, None, T2, &facts)
+            },
+        );
+        let Ok(JobOutcome::Applied {
+            publication,
+            inode: Some(inode),
+        }) = reply.result
+        else {
+            panic!("seed 1509 request {request}: {reply:?}");
+        };
+        b.overlay.reply_attempted(publication).unwrap();
+        assert_eq!(u32::from(inode.mode), mode);
+        assert_eq!(inode.mtime_seconds, T2.seconds);
+        assert!(b.lookup(1, "held").is_none());
+    }
+    b.overlay
+        .kernel_close_file(mount, serial, file.owner_id())
+        .unwrap();
+    b.overlay.revoke_kernel_mount(mount).unwrap();
 }

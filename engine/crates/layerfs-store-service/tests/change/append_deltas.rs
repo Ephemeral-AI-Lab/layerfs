@@ -5,7 +5,8 @@
 use crate::support;
 
 use layerfs_protocol::sdk::SdkValue;
-use layerfs_storage::encoding::delta::select::{DeltaCounters, LOSING_BASE_TRIALS};
+use layerfs_storage::encoding::delta::losing::LOSING_BASE_TRIALS;
+use layerfs_storage::encoding::delta::select::DeltaCounters;
 use std::fs;
 use support::Fixture;
 

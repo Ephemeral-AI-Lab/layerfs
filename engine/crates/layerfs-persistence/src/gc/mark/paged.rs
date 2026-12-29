@@ -12,7 +12,7 @@
 //!
 //! A page that was never written reads as zeros, in the file (a hole) or
 //! past its end.
-use super::super::spill::sort::{io_error, Space};
+use crate::storage::spill::sort::{io_error, Space};
 use layerfs_history::error::{HistoryError, HistoryResult};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};

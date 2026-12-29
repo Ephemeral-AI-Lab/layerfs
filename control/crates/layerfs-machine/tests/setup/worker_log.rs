@@ -95,12 +95,13 @@ fn docker_bounds_the_container_log_and_its_entry_appends_to_the_worker_log() {
         r#"mv -f "$LAYERFS_WORKER_LOG" "${LAYERFS_WORKER_LOG%.log}.1.log""#,
         "echo $$ > /layerfs/state/worker.pid",
         "while [ ! -s /layerfs/state/secret ]",
+        "export GLIBC_TUNABLES=",
         r#"exec /layerfs/bundle/layerfs worker >> "$LAYERFS_WORKER_LOG" 2>&1"#,
     ];
     let places: Vec<usize> = order.iter().map(|part| at(&run, part)).collect();
     assert!(places.windows(2).all(|pair| pair[0] < pair[1]), "{run}");
     assert!(
-        run.trim_end().ends_with(order[5]),
+        run.trim_end().ends_with(order[6]),
         "the worker is the entry's last command: {run}"
     );
     assert!(
@@ -161,6 +162,29 @@ fn a_start_appends_to_a_small_log_and_rotates_one_past_its_size_once() {
     assert_eq!(fs::metadata(&rotated).unwrap().len(), before);
     let names = fs::read_dir(log.parent().unwrap()).unwrap().count();
     assert_eq!(names, 2, "the log and one rotated file");
+}
+
+/// The worker's glibc limits, as every launcher's shell works them out on the
+/// machine: one arena per processor, never under eight.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_start_limits_the_worker_s_heap_by_the_machine_s_processors() {
+    let scratch = Scratch::new("worker-heap-limits");
+    let entry = docker_entry(&scratch);
+    let limits = &entry[at(&entry, "n=$(nproc")..at(&entry, "exec /layerfs/bundle/layerfs")];
+    for (nproc, arenas) in [("echo 30", 30), ("echo 2", 8), ("exit 1", 8)] {
+        let script =
+            format!("set -e; nproc() {{ ( {nproc} ); }}\n{limits}\nprintenv GLIBC_TUNABLES");
+        let out = Command::new("sh").args(["-c", &script]).output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!(
+                "glibc.malloc.arena_max={arenas}:glibc.malloc.mmap_threshold=8388608:\
+                 glibc.malloc.trim_threshold=524288:glibc.malloc.tcache_count=16\n"
+            ),
+            "{script}: {out:?}"
+        );
+    }
 }
 
 /// A docker worker that ends stops its container, which `docker exec`
@@ -245,6 +269,7 @@ exit 0"#,
         r#"mkdir -p "${LAYERFS_WORKER_LOG%/*}""#,
         r#"[ "$(wc -c < "$LAYERFS_WORKER_LOG")" -gt 16777216 ]"#,
         r#"mv -f "$LAYERFS_WORKER_LOG" "${LAYERFS_WORKER_LOG%.log}.1.log""#,
+        "export GLIBC_TUNABLES=",
         r#"setsid nohup "$2/layerfs" worker >> "$LAYERFS_WORKER_LOG" 2>&1 < /dev/null &"#,
         "echo $! > $s/worker.pid",
     ];

@@ -21,7 +21,7 @@ layerfs-telemetry = { path = "../../../core/crates/layerfs-telemetry" }
 # Concrete Store opening stays in application bootstrap, outside store/.
 layerfs-persistence = { path = "../layerfs-persistence" }
 
-nix = { version = "=0.31.3", features = ["fs", "user", "process", "resource"] }
+nix = { version = "=0.31.3", features = ["fs", "user", "process", "resource", "sched"] }
 layerfs-os = { path = "../layerfs-os" }
 # Its build in Hello: the sha256 of its own executable (one-root §3.4).
 sha2 = "=0.11.0"

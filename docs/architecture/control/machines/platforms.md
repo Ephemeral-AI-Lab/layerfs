@@ -71,7 +71,6 @@ other machine.
 | `status` | `running`; `Unsupported` with `missing` (`host:root`, `host:/dev/fuse`, `host:cgroup2`, `host:macos-or-linux`) when the host lacks what its Sandboxes need, as `provider_within` answers, so it never reads `ready` |
 | `guest`, `copy_in`, `copy_out` | `InvalidInput`: "runs in-process; its files are the host's" |
 | `reach` | the URL as given (`Loopback::Shared`) |
-| `forward` | `127.0.0.1:<guest port>`, no pid |
 
 ## docker (`platform/docker/`)
 
@@ -93,6 +92,17 @@ runs `namespaces` Sandboxes inside it, as a VM's worker does.
      macOS: -p 127.0.0.1::7070            LISTEN 0.0.0.0:7070
      Linux: --network host --add-host host.docker.internal:host-gateway
                                           LISTEN 127.0.0.1:<free port>
+            -v /run/systemd/resolve:/run/systemd/resolve:ro
+                                          (only when the host has it: the
+                                          upstream servers of systemd-resolved's
+                                          stub for the Sandboxes' resolver file;
+                                          the client's folder, so a Linux client
+                                          is taken to run the Engine itself, as
+                                          --network host already is: Docker
+                                          Desktop for Linux and Docker
+                                          Desktop's WSL2 integration are not
+                                          designed; Docker Engine inside a
+                                          WSL2 distribution is a Linux host)
      -v <vm>-data:/layerfs/data -v <bundle>:/layerfs/bundle:ro
      --tmpfs /layerfs/state:mode=0700
      -e LAYERFS_WORKER_LOG=/layerfs/data/log/worker.log
@@ -104,7 +114,8 @@ runs `namespaces` Sandboxes inside it, as a VM's worker does.
           cgroup root into /sys/fs/cgroup/layerfs-worker, then
           "+memory +pids" to the root's cgroup.subtree_control);
           echo $$ > /layerfs/state/worker.pid; wait
-          <= 60 s for the secret;
+          <= 60 s for the secret; export GLIBC_TUNABLES (the worker's
+          heap limits);
           exec /layerfs/bundle/layerfs worker >> "$LAYERFS_WORKER_LOG" 2>&1
    macOS: docker port <vm> 7070/tcp -> host port
    docker exec: write /layerfs/state/secret (0600, stdin); ready <= 60 s
@@ -133,7 +144,6 @@ labelled: a documented gap.
 | `guest` | `docker -H unix://<socket> exec` in the worker container |
 | `load_image` | `docker load -i` (up to 300 s), `sha256:<64 hex>` |
 | `reach` | Linux host: `Shared` (host network), every URL as given; Docker Desktop: `Apart`, a loopback host or Unix socket refused naming `host.docker.internal`, which the worker and its Sandboxes resolve (Docker Desktop's DNS); nothing is rewritten and no `docker` command runs ([Reach](workers-and-reach.md#reach-reachrs)) |
-| `forward` | `Unsupported`: Docker publishes a container's ports only at start, so Workspace calls go through the worker |
 
 The secret goes into a private tmpfs after start, so it is in no command
 line or container config. The container is privileged in its own cgroup
@@ -180,7 +190,6 @@ documented gap: `machine.capacity` reads only Docker volumes).
 | `remove` | `container delete --force`, then `container volume delete` |
 | `status` | `container inspect` `status.state`: `running`, `stopped`, `failed`; any other (`stopping`, `unknown`) is `Unavailable`, as lima's and docker's passing states, never recorded `failed` |
 | `reach` | `Apart`: a loopback host or Unix socket refused naming the gateway the last start recorded (else vmnet's default `192.168.64.1`), on which the server must listen; the guest has no name for this host; no `container` command runs |
-| `forward` | `Unsupported`: the CLI publishes a port only at create |
 
 `/proc/sys` is read-only until remounted; preparation remounts it before
 setting `user.max_user_namespaces=0`. A host PostgreSQL server is reached
@@ -217,7 +226,6 @@ One Lima instance (`vmType: vz`, macOS), made from a template written to
 | `status` | `limactl list` `Running`, `Stopped`, `Broken` (failed); any other is `Unavailable` |
 | `remove` | `limactl delete --force`, then `limactl disk delete` |
 | `reach` | `Apart`: a loopback host or Unix socket refused naming `host.lima.internal` (the guest's hosts entry for `192.168.5.2`, which its Sandboxes read through the bound resolver files) |
-| `forward` | a detached `ssh -N -L` over Lima's `ssh.config`, answering its pid ([Workers and reach](workers-and-reach.md#forwards)) |
 
 `disk` sizes the data disk only; Lima's root disk keeps Lima's own size.
 
@@ -274,7 +282,7 @@ Windows column is table data, not a built host (`#![cfg(unix)]`).
 `machine create` and a `workspace mount` that would start a Store's daemon
 in a Sandbox refuse `Unsupported` with the row's reason, before any effect;
 the mount wraps it as "a daemon of <kind> Store <s> cannot run on machine
-<m> (<platform>): <reason>" (records layout 4: a Sandbox is bound to no
+<m> (<platform>): <reason>" (records layout 5: a Sandbox is bound to no
 Store, so `sandbox create` checks no Store kind;
 [`lifecycle/create.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/create.rs) `store_allowed`). `machine.list` and `get` give
 each machine its row's `supports: {sqlite, postgresql_sandbox, reason, log}`;
@@ -343,7 +351,7 @@ kind or kernel route is an engine change, not a platform.
 ## Related
 
 - [Machines](README.md): the profile and adapter contracts.
-- [Workers and reach](workers-and-reach.md): workers, `reach` and forwards per platform.
+- [Workers and reach](workers-and-reach.md): workers and `reach` per platform.
 - [Sandboxes: backends](../sandboxes/backends.md): `process` and `namespaces`.
 - [Kernel routes](../../engine/kernel-routes/README.md): `fuse` and `nfs`.
 - User guide: [machines and Stores](../../../versioned/2.0.0/machines-and-stores.md).

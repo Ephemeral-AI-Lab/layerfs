@@ -368,6 +368,16 @@ fn namespace_mutations_are_visible_at_once_and_refusals_stay_refused() {
         (stat.ctime(), stat.ctime_nsec()),
         (1_600_000_000, 123_456_789)
     );
+    // The earliest signed second reaches SETATTR as utimensat sends it.
+    let earliest = SystemTime::UNIX_EPOCH - Duration::from_secs(i64::MIN.unsigned_abs());
+    File::options()
+        .write(true)
+        .open(root.join("private2"))
+        .unwrap()
+        .set_modified(earliest)
+        .unwrap();
+    let stat = fs::metadata(root.join("private2")).unwrap();
+    assert_eq!((stat.mtime(), stat.mtime_nsec()), (i64::MIN, 0));
     fs::create_dir(root.join("sticky")).unwrap();
     fs::set_permissions(root.join("sticky"), fs::Permissions::from_mode(0o1777)).unwrap();
     assert_eq!(

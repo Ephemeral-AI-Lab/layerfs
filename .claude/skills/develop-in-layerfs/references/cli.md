@@ -69,7 +69,7 @@ is refused.
 | `branch list <project> [--prefix P]` | Branches and heads |
 | `branch merge <project> <into> <from> [--into <new>] [--expected <commit>] -m M` | merges `<from>` into `<into>`, or into a new Branch with `--into`; `main` changes only by publish |
 | `branch publish <project> <branch> [--at <commit>] --expected <main's head>` | moves `main` to that Commit; never `--force` |
-| `branch remove <project> <branch>` | only a plumbing Branch you made |
+| `branch remove <project> <branch>` | only when the user asks: every Branch, plumbing included, is kept |
 | `commit list <project> <branch> [--limit N]` | message, caller, time of the Commits made since the Branch forked; a fresh fork has none, and older history is on the Branch it forked from |
 | `commit get <project> <commit> [--branch B]` | one Commit; `--branch` refuses unless it is in that Branch's history. `--detail` adds stored bytes and `base`: the Branch's fork point, the same on all its Commits, not the head a write started from (that is `parent`) |
 | `commit diff <project> <ref> [--from <ref>] [--path P] [--with patch]` | changed paths, 100 a page (`--limit` up to 1000, `--cursor`); `--with patch` for the text |
@@ -78,16 +78,20 @@ is refused.
 
 `--unchanged-since <commit>` (`file write`, `edit`, `apply`, `rm`, `mv`,
 `cp`) refuses `Conflict` if a path the call changes differs, at the head the
-call starts from, from that Commit; unrelated Commits do not matter. A Commit
-that lands on the same file while the call runs is merged with the change, a
-text file line by line (`merged: true`): only a change to the same lines, or
-to a binary or oversized file, is refused `Conflict`.
+call starts from, from that Commit; unrelated Commits do not matter. A file
+time alone counts as a difference: after a `workspace commit` took in the
+file and gave it a new time, read it again. A Commit that lands on the same
+file while the call runs is merged with the change, a text file line by line
+(`merged: true`): only a change to the same lines, or to a binary or
+oversized file, is refused `Conflict`.
 
 **A write's answer:** `commit`, the new head; `unchanged: true` when nothing
 changed (no Commit; `commit` is the head); `merged: true` when the Branch
 gained Commits during the call (for `workspace commit`, since the mount) and
 the change was merged with them; `overwritten`, the paths a `/.lww` rule
-gave the newer write in that merge (first 20, then `overwritten_count`).
+gave the newer write in that merge (first 20, then `overwritten_count`);
+`displaced`, the head a `workspace commit --force` replaced: work no
+longer in this Branch, so report it.
 An empty `overwritten` does not mean nothing was replaced: a `file write`
 over another agent's file shows nothing there (rule 9).
 
@@ -110,10 +114,10 @@ numbers: there is no fuzz, so a hunk whose lines moved is refused
 | `workspace mount <project> <branch> --host --path <empty folder> --name N [--allow-other]` | a host mount, `host:<name>`; for git and pull requests; `--allow-other` lets Windows programs open it on WSL2 (needs `user_allow_other` in `/etc/fuse.conf`) |
 | `workspace exec <ws> '<command>' [--cwd D] [--env K=V]... [--stdin]` | one `bash -c` in the Workspace's root; prints its output when it ends and exits with its code |
 | `workspace cancel <ws> [--exec E]` | ends every running command of the Workspace, or one |
-| `workspace commit <ws> -m M` | saves the mount's changes; takes in Commits its Branch gained |
+| `workspace commit <ws> -m M` | saves the mount's changes; takes in Commits its Branch gained, and gives each file whose content that changed the time of the merge. With no edits of your own it still makes one Commit of those times; `unchanged: true` when the mount already shows the head's content |
 | `workspace status <ws> [--path P]` | uncommitted changes (first 20), and `branch_moved` when the mount is behind |
 | `workspace changes <ws>` | every uncommitted path, paged |
-| `workspace unmount <ws> [--discard]` | `--discard` drops uncommitted changes |
+| `workspace unmount <ws>` | stops commands and permanently drops uncommitted changes, even during Commit |
 | `workspace list [--sandbox S] [--project P] [--by <caller>]` | mounted Workspaces |
 
 ## Set up and look after
@@ -148,7 +152,7 @@ The user's alone: `store remove`, `compact`, `upgrade`, `verify`;
 | `file grep` takes a regular expression and has no `-r` | `--fixed` for literal text, `-i` (`--ignore-case`), `-A`/`-B`/`-C N` for context; line numbers always print (`-n` is accepted and changes nothing), folders are searched whole; `layerfs help file grep` |
 | `workspace exec` answers its output at the end, up to 1 MiB (past that, its last 1 MiB and the file that holds all of it) | write a log to `$HOME` and read it with another `exec`, or read the named file with `sandbox files` |
 | `workspace exec` exits with the command's code, which may itself be 2 or 125 | add `--json` when a script must tell a refusal from the command's code |
-| A command detached inside `exec` (`nohup … &`) escapes `workspace cancel`; one left running keeps `workspace unmount` `Busy` | run long commands in the foreground of an `exec` started in the background; stop a background server in the same command (`kill`, `wait`) |
+| Unmount stops commands and discards all uncommitted changes | finish any Commit you need before unmounting your Workspace |
 | A mount's path follows the Workspace's name | read it from the mount's answer; keep the name fixed |
 | `--force` discards work: publish over `main`, commit over a moved head, mount ends the Sandbox's daemon, `sandbox remove` drops uncommitted changes | never pass it |
 | `--writeback` on a macOS host mount | refused; use it in a Sandbox |

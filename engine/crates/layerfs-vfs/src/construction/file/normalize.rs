@@ -5,7 +5,7 @@ use super::{
     owner::Facts,
     scan::Scan,
     script::Script,
-    state::{change, encode, key, Shared, CONTEXT, EDITS},
+    state::{change, encode, key, Shared, CONTEXT, EDITS, RECORD_EDITS},
 };
 use crate::{BaseView, OverlayCapturedRuns, OverlayOperationRecords};
 use layerfs_content::{
@@ -13,21 +13,22 @@ use layerfs_content::{
 };
 use std::cell::Cell;
 
-const BATCH: usize = 64;
-/// The edits of the next guarded job. A full job is written at once, so
-/// fewer than a full job's edits remain when the plan ends: they and the
-/// sealing context change are one job.
+/// The edits of the next record. A full record is written at once, by a
+/// guarded job of its own, so fewer than a full record's edits remain when the
+/// plan ends: they and the sealing context change are one job.
 struct Writer {
-    changes: Vec<EditRecordChange>,
+    edits: Vec<Edit>,
     count: usize,
 }
 impl Writer {
-    fn flush<P: OverlayOperationRecords + ?Sized>(
-        &mut self,
-        shared: &Shared<'_, P>,
-    ) -> ContentResult<()> {
-        let changes = std::mem::replace(&mut self.changes, Vec::with_capacity(BATCH));
-        shared.borrow_mut().apply(changes)
+    /// The change that writes the edits gathered as one record, whose key is
+    /// the number of the first of them.
+    fn record(&mut self) -> ContentResult<EditRecordChange> {
+        let first = u64::try_from(self.count - self.edits.len())
+            .map_err(|_| ContentError::LengthOverflow)?;
+        let record = change(EDITS, first, encode(&self.edits));
+        self.edits.clear();
+        Ok(record)
     }
     /// Seals the opened context in the job of the last edits: the context
     /// key sorts before every edit key.
@@ -37,29 +38,29 @@ impl Writer {
         initial: Vec<u8>,
         sealed: Vec<u8>,
     ) -> ContentResult<()> {
-        self.changes.insert(
-            0,
-            EditRecordChange {
-                key: key(CONTEXT, 0),
-                expected: EditRecordExpected::ExactBytes(initial),
-                value: Some(sealed),
-            },
-        );
-        shared.borrow_mut().apply(self.changes)
+        let mut changes = vec![EditRecordChange {
+            key: key(CONTEXT, 0),
+            expected: EditRecordExpected::ExactBytes(initial),
+            value: Some(sealed),
+        }];
+        if !self.edits.is_empty() {
+            changes.push(self.record()?);
+        }
+        shared.borrow_mut().apply(changes)
     }
     fn push<P: OverlayOperationRecords + ?Sized>(
         &mut self,
         shared: &Shared<'_, P>,
         edit: Edit,
     ) -> ContentResult<()> {
-        let number = u64::try_from(self.count).map_err(|_| ContentError::LengthOverflow)?;
-        self.changes.push(change(EDITS, number, encode(edit)));
+        self.edits.push(edit);
         self.count = self
             .count
             .checked_add(1)
             .ok_or(ContentError::LengthOverflow)?;
-        if self.changes.len() == BATCH {
-            self.flush(shared)?;
+        if self.edits.len() == RECORD_EDITS {
+            let record = self.record()?;
+            shared.borrow_mut().apply(vec![record])?;
         }
         Ok(())
     }
@@ -82,7 +83,7 @@ pub(super) fn prepare<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Si
         facts.base_size,
     )?;
     let mut writer = Writer {
-        changes: Vec::with_capacity(BATCH),
+        edits: Vec::with_capacity(RECORD_EDITS),
         count: 0,
     };
     let mut script = Script::new(facts.file_root.map(|root| root.to_bytes()), facts.base_size);

@@ -11,6 +11,28 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+#[test]
+fn an_obsolete_host_record_can_be_forgotten_before_the_next_host_mount() {
+    let home = tempdir("review-upgrade");
+    home::open(&home).unwrap();
+    let dir = paths::sandbox_dir(&home, "host");
+    std::fs::create_dir_all(&dir).unwrap();
+    let data = r#"{"v":1,"layout":4,"name":"host","id":"host","machine":"HOST_MACHINE","runtime_id":"ab","environment":{"runtime":"process","name":"host"}}"#;
+    std::fs::write(
+        dir.join("record.json"),
+        data.replace("HOST_MACHINE", layerfs_home::names::HOST_MACHINE),
+    )
+    .unwrap();
+    let refusal = layerfs_sandbox::family::sandbox_of(&home, "host")
+        .expect_err("an older host cannot be used");
+    assert_eq!(refusal.code, "Unsupported");
+    assert!(refusal.message.contains("sandbox remove host"));
+    assert!(!refusal.message.contains("sandbox create host"));
+    call(&home, "sandbox.remove", &[("sandbox", t("host"))]).unwrap();
+    assert!(!dir.exists());
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 fn tempdir(tag: &str) -> PathBuf {
     // macOS: `/tmp`, short, because a host daemon's NFS mount and sockets live
     // under it. Linux: the test temporary directory, because `/tmp` is often
@@ -283,11 +305,33 @@ fn host_mode_mounts_runs_commits_and_ends_idle() {
         format!("on the host\n{uid}\n"),
         "commands run as the caller"
     );
-    ok(
+    // the long form says where the Commit's time went (layerfs-project#343)
+    let committed = ok(
         &home,
         "workspace.commit",
-        &[("workspace", t("host:work")), ("message", t("on the host"))],
+        &[
+            ("workspace", t("host:work")),
+            ("message", t("on the host")),
+            ("detail", SdkValue::Bool(true)),
+        ],
     );
+    let timings = committed.get("timings").expect("timings");
+    let total = timings.get_int("total_us").expect("total_us");
+    let phases = timings.get("phases").expect("phases");
+    let construct = phases.get_int("construct_us").expect("construct_us");
+    assert!(total >= construct && construct > 0, "{timings:?}");
+    for (lane, key) in [
+        ("producer", "chunk_us"),
+        ("save", "accept_us"),
+        ("background", "publications"),
+    ] {
+        let lane = timings.get(lane).unwrap_or(&SdkValue::Null);
+        assert!(lane.get_int(key).is_some(), "{timings:?}");
+    }
+    println!("COMMIT_TIMINGS {}", layerfs_home::json::print(timings));
+    // the short form does not
+    let same = ok(&home, "workspace.commit", &[("workspace", t("host:work"))]);
+    assert!(same.get("timings").is_none(), "{same:?}");
     // the host environment is built in: never removed
     let (code, message) = refused(&home, "sandbox.remove", &[("sandbox", t("host"))]);
     assert_eq!(code, "InvalidInput", "{message}");
@@ -769,9 +813,6 @@ fn workspace_changes_pages_every_change_once() {
     ok(
         &home,
         "workspace.unmount",
-        &[
-            ("workspace", t("host:pages")),
-            ("discard", SdkValue::Bool(true)),
-        ],
+        &[("workspace", t("host:pages"))],
     );
 }

@@ -116,11 +116,15 @@ layerfs --version --json    # the same .commit, .dirty false, .features lists tl
 - This `-p layerfs-cli --features tls` build is the host install, not a
   check: it is a separate variant on purpose and never goes into a kept
   build Branch, where checks use the one workspace build shape.
-- For up to a minute afterwards, calls that go through this host's worker
-  may be refused `Unavailable` with "host worker hello does not match this
-  home, protocol or executable; wait for its idle exit": the running worker
-  was started by the old command, and it exits after 60 s without calls.
-  Wait and call again; nothing needs restarting.
+- Afterwards, calls that go through this host's worker may be refused
+  `Unavailable` with "host worker hello does not match this home, protocol
+  or executable; wait for its idle exit": the running worker was started by
+  the old command. It exits 60 s after the last call it took and finished,
+  and every program still running the old command (another agent, a web UI,
+  a script) keeps it alive with each call, or starts it again. A refused
+  call, `doctor` and `machine get --with live` do not. So the wait is a
+  minute only once nothing calls the old command: stop or move those
+  programs first, then call again; nothing needs restarting.
 - Programs that run the same `layerfs` (an agent harness, a web UI) use the
   new command at their next call.
 - Only the command on this computer changes. The sealed bundle's worker is

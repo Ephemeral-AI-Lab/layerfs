@@ -10,7 +10,7 @@ The wire contract between a controller and a Workspace daemon: the authenticated
 | Crates | `layerfs-protocol` (the wire), `layerfs-os` (process identity, host-name resolution) |
 | Source | [`engine/crates/layerfs-protocol/src`](../../../../engine/crates/layerfs-protocol/src), [`duplex/`](../../../../engine/crates/layerfs-protocol/src/duplex), [`layerfs-os/src`](../../../../engine/crates/layerfs-os/src), [`process/`](../../../../engine/crates/layerfs-os/src/process) |
 | Uses | [Core: History](../../core/history/README.md) (ids, Branch and Commit records), [Core: Objects](../../core/objects/README.md) (node ids) |
-| Used by | [Daemon](../daemon/README.md) (responder), [Project Init](../project-init/README.md) (installer), [Store calls](../store-calls/README.md) (values, record window), [Control: Sandboxes](../../control/sandboxes/README.md) (initiator, `DaemonSetup`), [Control: Home](../../control/home/README.md) (keys, process identity), [Control: Stores and projects](../../control/stores-and-projects/README.md) (manifest, resolver), [Control: Doctor](../../control/doctor/README.md) (channel probe, capacity model) |
+| Used by | [Daemon](../daemon/README.md) (responder), [Project Init](../project-init/README.md) (installer), [Store calls](../store-calls/README.md) (values, record window), [Control: Sandboxes](../../control/sandboxes/README.md) (initiator, `DaemonSetup`), [Store](../store/README.md) (process identity of GC intent owners), [Control: Home](../../control/home/README.md) (keys, process identity), [Control: Stores and projects](../../control/stores-and-projects/README.md) (manifest, resolver), [Control: Doctor](../../control/doctor/README.md) (channel probe, capacity model) |
 | Flows | [A call, end to end](../../flows/call.md), [A Workspace session](../../flows/workspace.md), [Project Init](../../flows/init.md) |
 
 This is the only page that defines the controller–daemon wire. The machine
@@ -30,7 +30,7 @@ by [Control: Machines](../../control/machines/workers-and-reach.md).
      record = u16 BE length | AEAD(plaintext <= 65 519) | 16-byte tag
 
  first record (InitialRecord::decode, by magic)
-   "LFSC\x01" Call { id, Request }  --> Answer { id, Reply }  "LFSA\x02"
+   "LFSC\x03" Call { id, Request }  --> Answer { id, Reply }  "LFSA\x04"
    "LFSI\x01" StoreManifest         --> InstallReply           "LFSR\x01"
               file bytes ... "LFSF\x01" INSTALL_FINISH
 
@@ -57,26 +57,44 @@ by [Control: Machines](../../control/machines/workers-and-reach.md).
 ### Control records
 
 ```text
-Call   = "LFSC\x01" | id u64 BE (nonzero) | [12|21, scope[32]] | tag | fields
-Answer = "LFSA\x02" | id u64 BE           | reply kind          | fields
+Call   = "LFSC\x03" | id u64 BE (nonzero) | [12|21, scope[32]] | tag | fields
+Answer = "LFSA\x04" | id u64 BE           | reply kind          | fields
 ```
+
+The versions moved from `LFSC\x02` / `LFSA\x03` to reject older peers
+at Hello before sending a caller-identified Commit (#470). There
+is no compatibility period. A first record that is a control call of another
+version (`LFSC` with another version byte) is answered, before the
+connection closes, `Refused { Failed, phase: "hello:version" }` in this
+build's form (`version_refusal`). When reopening a Sandbox, the previous
+client rejects the `LFSA\x04` magic and reports `Failed` with
+`layerfs home doctor` as the fix. It would treat EOF as a busy daemon
+and a `Failed` reply encoded in its own format as a temporary refusal.
+The current client also reports an unreadable Hello or premature EOF
+before sending the requested operation
+([`hello.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/hello.rs),
+[`pool.rs`](../../../../control/crates/layerfs-sandbox/src/route/daemon/channel/pool.rs) `hello_failed`).
 
 | Tag | `Request` | Daemon answer on success |
 | --- | --- | --- |
 | 1 | `Mount { workspace, branch }` | `Bound { token, binding }` |
 | 15 | `MountNamed { workspace, project, branch }` | `Bound`, or `SdkRefused` `NoSuchProject` / `NoSuchBranch` |
 | 9 | `Attach(token)` | `Ready(ReadyMount)` |
-| 2 | `Commit(CommitControl { token, force, message })` | `Committed`, `MergeCommitted` or `Conflict` |
+| 2 | `Commit(CommitControl)` (legacy, service assigns the attempt) | `Committed`, `MergeCommitted` or `Conflict` |
+| 26 | 16-byte caller attempt followed by the tag 2 fields | Same replies. An older daemon rejects this tag before admission. The caller never retries it as tag 2. |
 | 3 | `Status(token)` | `Status(WorkspaceStatus)` |
 | 10 | `Locate(workspace)` | `Located(WorkspaceStatus)` |
-| 13 | `Cleanup(token)` | `Cleanup { token, state }` |
-| 4 | `Unmount(UnmountControl { token, discard })` | `Unmounted` or `Dirty(DirtyReport)` |
-| 11 | `ForceUnmount { token, relinquish_unknown }` | `ForceUnmounted` |
+| 19 | `Drain(token)` | `Drained(token)` |
+| 30 | `RevokeForUnmount(token)` | `Revoked(token, ticket)` |
+| 29 | `DetachRevoked(token, ticket)` | `ForceUnmounted` for a mount, `UnmountPending` for deferred logical cleanup |
+| 31 | `ReleaseUnattached(token)` | `Unmounted(token)` after Close |
+| 32 | `ResumeRelease(token)` | The retained detach receipt for the same generation |
+| 4, 11, 27 | Retired teardown requests | Reject these tags. Reply tag 4 still means `Unmounted`. |
 | 7 | `Hello(HelloRequest)` | `Hello(DaemonStatus)` |
 | 8 | `EndSession` | `SessionEnded` |
 | 20 | `Sdk(SdkCall { method, args })` | `Sdk(value)` or `SdkRefused` |
 | 12 / 21 | `Observed { scope, request, traced }` | the inner reply; traced (21) wraps it in `Observed { reply, telemetry }` |
-| 5, 6, 14 | `Fork`, `History`, `Branches` | records kept; the daemon refuses them (Store calls) |
+| 5, 6, 14 | retired (`Fork`, `History`, `Branches`; removed 2026-12-28) | refused as unknown; their reply kinds 5, 6 and 17 are retired too; never reuse either |
 
 Any operation may also be answered `Refused(ControlRefusal)` or, after an
 effect, `Retained(TeardownCustody)`. Source:
@@ -88,14 +106,12 @@ effect, `Retained(TeardownCustody)`. Source:
 | --- | --- | --- |
 | `WorkspaceToken` | `WorkspaceId` + daemon-local `namespace`; a stale token is refused, never redirected | [`request.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/request.rs) |
 | `ControlRefusal` | `ControlCode` (`Busy`, `HeadMoved`, `Missing`, `Capacity`, `Invalid`, `Failed`, `Unknown`), phase, `moved`, `published`, detail. The code decides; detail is never parsed | [`request.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/request.rs) |
-| `WorkspaceStatus` | token, last acknowledged binding, `Activity` (`Idle`, `Committing`, `Closing`, `Uncertain`, `LocalFailure`, `Attaching`), epoch, `published`, `LocalObservation`, `local_failure`, `MountStatus` | [`request.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/request.rs) |
-| `MountStatus`, `ReadyMount`, `MountReceipt` | `MountPhase` 1–7 (`Unattached`, `Attaching`, `Ready`, `Probing`, `Draining`, `Retained`, `Stopping`); mount directory at most `MOUNT_DIRECTORY_LIMIT` 1 024 bytes; negotiated kernel facts | [`mount.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/mount.rs) |
+| `WorkspaceStatus` | token, last acknowledged binding, `Activity` (`Idle`, `Committing`, `Closing`, `Uncertain`, `LocalFailure`, `Attaching`), epoch, `published`, `LocalObservation`, `local_failure`, `broken` (the cause, when the Workspace is broken), `MountStatus` | [`request.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/request.rs) |
+| `MountStatus`, `ReadyMount`, `MountReceipt` | `MountPhase` 1–3 and 5–7 (`Unattached`, `Attaching`, `Ready`, `Draining`, `Retained`, `Stopping`); mount directory at most `MOUNT_DIRECTORY_LIMIT` 1 024 bytes; negotiated kernel facts | [`mount.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/mount.rs) |
 | `TeardownCustody` | token, first `TeardownStage` not established (1–9), `detached`, `MountWork`, detail, `force_admitted` (the daemon admits a later forced unmount of it), optional `ForcedFacts` | [`mount.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/mount.rs) |
 | `ForceUnmounted` | `ForcedFacts { abort, detach, commit, fenced }`, `MountWork`, `ForcedCleanup` (`Held`, `Queued`, `Gone`, `Unobserved`) | [`forced.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/forced.rs) |
 | `ConflictReport`, `MergedCommit` | Text fields carry up to `TEXT_FIELD_LIMIT` (4,096 bytes). The conflict report always fits one control record: it keeps the leading conflicts whose headers fit, then each one's leading hunks, whole, while they fit beside the headers still to come. It sets `truncated` when conflicts or hunks are omitted or a hunk line is clipped. | [`commit.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/commit.rs) |
-| `DirtyReport` | Carries the token, changed paths while they fit, inode and entry counts, and `pending_merge`. Omitted or clipped paths set `truncated`. | [`unmount.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/unmount.rs) |
-| `HelloRequest`, `DaemonStatus` | `expected_instance` (never zero), `wait_for_store`; status = instance, `DaemonPhase` (`InstallPending` 1, `Installing` 2, `Retained` 3, `ControlReady` 4), overlay and Store SQLite versions (both required at `ControlReady`), then one trailing `StoreSession` byte (`Unknown` 0, `NotOpen` 1, `Open` 2, `Quarantined` 3, `Uncertain` 4, `Stale` 5; an answer that ends before it reads `Unknown`, a larger byte is refused; [Daemon](../daemon/README.md#phases-and-hello)) | [`hello.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/hello.rs), [`hello.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/hello.rs) |
-| History pages | `HISTORY_WINDOW` 32 per page | [`request.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/request.rs) |
+| `HelloRequest`, `DaemonStatus` | `expected_instance` (never zero), `wait_for_store`; status = instance, `DaemonPhase` (`InstallPending` 1, `Installing` 2, `Retained` 3, `ControlReady` 4, `Recovery` 5: ready, on the reserved slot), overlay and Store SQLite versions (both required at `ControlReady` and `Recovery`), then one trailing `StoreSession` byte (`Unknown` 0, `NotOpen` 1, `Open` 2, `Quarantined` 3, `Uncertain` 4, `Stale` 5; an answer that ends before it reads `Unknown`, a larger byte is refused; [Daemon](../daemon/README.md#phases-and-hello)) | [`hello.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/hello.rs), [`hello.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/hello.rs) |
 
 ### SDK values
 
@@ -176,9 +192,9 @@ files are not removed. Source:
 
 | Item | Rule | Source |
 | --- | --- | --- |
-| `LocalProcess` | `observe` reads pid, kernel start time and boot once; `alive` needs all three to match and the process not a zombie; `signal` sends once, only to an observed live process, never to one recorded without a boot | [`process/identity.rs`](../../../../engine/crates/layerfs-os/src/process/identity.rs) |
+| `LocalProcess` | `observe` reads pid, kernel start time and boot once; `alive` needs all three to match and the process not a zombie; `gone` is true only on proof (another boot, no process under the id, or another start or an ended one; a start of 0 is unknown, so only absence or an end proves it); `signal` sends once, only to an observed live process, never to one recorded without a boot | [`process/identity.rs`](../../../../engine/crates/layerfs-os/src/process/identity.rs) |
 | Linux | `/proc/<pid>/stat`, `/proc/sys/kernel/random/boot_id`, the `/proc` table | [`process/linux.rs`](../../../../engine/crates/layerfs-os/src/process/linux.rs) |
-| macOS | `proc_pidinfo` and `proc_listallpids` (not `ps`, which Seatbelt may refuse); `kern.bootsessionuuid`, else `kern.boottime`, read with `sysctlbyname` (no `sysctl` process is started). One of the crate's two `unsafe` files | [`process/darwin.rs`](../../../../engine/crates/layerfs-os/src/process/darwin.rs), [`lib.rs`](../../../../engine/crates/layerfs-os/src/lib.rs) |
+| macOS | `proc_pidinfo` and `proc_listallpids` (not `ps`, which Seatbelt may refuse); `kern.bootsessionuuid`, else `kern.boottime`, read with `sysctlbyname` (no `sysctl` process is started); `kern.boottime` moves when the clock is set, so `boots_comparable` compares only two `kern.bootsessionuuid` ids and a boot time never proves another boot. One of the crate's two `unsafe` files | [`process/darwin.rs`](../../../../engine/crates/layerfs-os/src/process/darwin.rs), [`lib.rs`](../../../../engine/crates/layerfs-os/src/lib.rs) |
 | `close_inherited` | marks every descriptor above stderr close-on-exec in a spawned child between fork and exec (Linux `close_range(3, ~0, CLOSE_RANGE_CLOEXEC)`, else `fcntl` over the descriptors `/proc/self/fd` or `/dev/fd` listed before the fork), so a long-lived host worker keeps no pipe its starter was given (#833). The crate's other `unsafe` file | [`process/inherit.rs`](../../../../engine/crates/layerfs-os/src/process/inherit.rs) |
 
 It lives here so `layerfs-home` and the Sandbox driver share it without

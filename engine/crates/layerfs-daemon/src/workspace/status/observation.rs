@@ -50,7 +50,7 @@ impl Service {
                     .as_ref()
                     .is_some_and(|ready| ready.directory == directory) =>
             {
-                Some((value.activity, value.phase, value.since_ms))
+                Some((value.activity(), value.phase(), value.since_ms))
             }
             _ => None,
         })
@@ -93,29 +93,31 @@ impl Service {
 
 pub(crate) fn request_token(request: &Request) -> Option<WorkspaceToken> {
     match request {
-        Request::Commit(control) => Some(control.token),
-        Request::Unmount(control) => Some(control.token),
+        Request::Commit(control) | Request::CommitAttempt(control, _) => Some(control.token),
         Request::Status(token)
         | Request::Attach(token)
         | Request::AttachNamed { token, .. }
         | Request::AttachWith { token, .. }
         | Request::Drain(token)
-        | Request::Cleanup(token)
-        | Request::ForceUnmount { token, .. } => Some(*token),
+        | Request::DetachRevoked(token, _)
+        | Request::ResumeRelease(token)
+        | Request::ReleaseUnattached(token)
+        | Request::RevokeForUnmount(token) => Some(*token),
         _ => None,
     }
 }
 pub(crate) fn reply_token(reply: &Reply) -> Option<WorkspaceToken> {
     match reply {
-        Reply::Bound { token, .. }
-        | Reply::Unmounted(token)
-        | Reply::Drained(token)
-        | Reply::Cleanup { token, .. } => Some(*token),
+        Reply::Bound { token, .. } | Reply::Unmounted(token) | Reply::Drained(token) => {
+            Some(*token)
+        }
+        Reply::Revoked(token, _)
+        | Reply::UnmountPending(token, _)
+        | Reply::UnmountedWithCommit(token, _) => Some(*token),
         Reply::Status(value) | Reply::Located(value) => Some(value.token),
         Reply::Ready(value) => Some(value.token),
         Reply::Retained(value) => Some(value.token),
         Reply::ForceUnmounted(value) => Some(value.token),
-        Reply::Dirty(value) => Some(value.token),
         _ => None,
     }
 }

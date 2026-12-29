@@ -241,8 +241,9 @@ fn many_conflicting_files_with_hunks_fit_one_record() {
     }
 }
 
-/// Each kind keeps its value on the wire; `too_large` (#1265) is the ninth.
-/// A reader older than #1265 refuses a report holding it (`conflict kind`).
+/// Each kind keeps its value on the wire; `too_large` (#1265) is the ninth
+/// and `attribute` (#1395) the tenth. A reader older than either refuses a
+/// report holding it (`conflict kind`).
 #[test]
 fn every_conflict_kind_round_trips_too_large_included() {
     let kinds = [
@@ -255,6 +256,7 @@ fn every_conflict_kind_round_trips_too_large_included() {
         ConflictKind::Markers,
         ConflictKind::Mode,
         ConflictKind::TooLarge,
+        ConflictKind::Attribute,
     ];
     let conflicts: Vec<_> = kinds
         .iter()

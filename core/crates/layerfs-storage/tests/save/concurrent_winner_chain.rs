@@ -3,7 +3,8 @@
 //! Save's wave located as absent before the other writer published it.
 use crate::metadata;
 use crate::support;
-use layerfs_content::{AdvisoryPredecessors, FinalizedObject, ObjectRole};
+use layerfs_content::object::codec;
+use layerfs_content::{AdvisoryPredecessors, FinalizedConsumer, FinalizedObject, ObjectRole};
 use layerfs_storage::{port::*, Storage};
 use metadata::MemoryMetadata;
 use std::sync::{Arc, Mutex};
@@ -13,6 +14,8 @@ use std::sync::{Arc, Mutex};
 struct Interleaved {
     inner: Arc<MemoryMetadata>,
     before_publish: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+    /// The peer a captured Save's waves are published on, if any.
+    peer: Option<Arc<Interleaved>>,
 }
 impl PackPersistence for Interleaved {
     fn policy(&self) -> Result<layerfs_storage::policy::StoragePolicy, PersistenceError> {
@@ -61,6 +64,10 @@ impl PackPersistence for Interleaved {
     }
     fn reserve(&self, request: Reserve) -> Result<Reserved, PersistenceError> {
         self.inner.reserve(request)
+    }
+    fn publication_peer(&self) -> Result<Option<Arc<dyn PackPersistence>>, PersistenceError> {
+        let peer = self.peer.clone();
+        Ok(peer.map(|peer| peer as Arc<dyn PackPersistence>))
     }
     fn publish(&self, batch: &Publication) -> Result<Published, PersistenceError> {
         let next = {
@@ -135,6 +142,7 @@ fn a_concurrent_winner_chain_resolves_a_base_this_wave_located_absent() {
     let storage = Storage::new(Arc::new(Interleaved {
         inner: shared.clone(),
         before_publish: Mutex::new(steps),
+        peer: None,
     }))
     .unwrap();
 
@@ -161,4 +169,185 @@ fn a_concurrent_winner_chain_resolves_a_base_this_wave_located_absent() {
         .map(|o| o.canonical().to_vec())
         .collect();
     assert_eq!(read, expected);
+}
+
+/// Accepts incompressible files until `save` runs the wave its earlier
+/// objects are in.
+fn run_wave(
+    save: &layerfs_storage::Save<'_>,
+    seed: &mut usize,
+    accept: &mut dyn FnMut(FinalizedObject),
+) {
+    loop {
+        let before = save.pending_canonical_bytes();
+        *seed += 1;
+        let noise = support::noise(32 * 1024 + *seed);
+        accept(whole(&noise[*seed..]));
+        if save.pending_canonical_bytes() < before {
+            return;
+        }
+    }
+}
+
+/// Another writer stores `versions`, one Save each.
+fn store_versions(metadata: Arc<MemoryMetadata>, versions: &[Vec<FinalizedObject>]) {
+    let storage = Storage::new(metadata).unwrap();
+    for version in versions {
+        let save = storage.begin_save().unwrap();
+        for page in version {
+            save.accept(page.clone()).unwrap();
+        }
+        save.finish().unwrap();
+    }
+}
+
+/// #1409: a Save keeps the chain elements it rebuilt. This Save (b) stores
+/// one version of an inode table whole; another writer (a) has meanwhile
+/// stored the same pages at the end of chains `winner` deep, with ordinals of
+/// its own. b loses those pages, having read its own copies, and then writes
+/// two more versions, each against the one before. It must measure and rebuild
+/// a's representations: on its own lost ones it stores pages past the depth
+/// cap (`winner` 8), or programs whose copies name ordinals of no such value
+/// (`winner` 3). With `captured`, b's pages fill packs of their own, which
+/// are published on a peer: b locates its copies while they are in flight,
+/// reads them only to compare them with a's once they landed, and then writes
+/// the next version.
+#[test]
+fn pages_written_against_a_winner_use_the_winners_chain() {
+    for winner in [3, 8] {
+        for (carried, captured) in [(false, false), (true, false), (false, true), (true, true)] {
+            lost_race(winner, carried, captured);
+        }
+    }
+}
+
+fn lost_race(winner: usize, carried: bool, captured: bool) {
+    let mut seed = 0;
+    let (rows, step) = if captured { (2_000, 50) } else { (510, 510) };
+    let versions = crate::carried_pages::versions(winner as i64 + 3, rows, step);
+    let shared = Arc::new(MemoryMetadata::default());
+    store_versions(shared.clone(), &versions[..1]);
+    let (other, winners) = (shared.clone(), versions[1..=winner].to_vec());
+    let mut win: Option<Box<dyn FnOnce() + Send>> =
+        Some(Box::new(move || store_versions(other, &winners)));
+    let peer = Interleaved {
+        inner: shared.clone(),
+        before_publish: Mutex::new(captured.then(|| win.take().unwrap()).into_iter().collect()),
+        peer: None,
+    };
+    let storage = Storage::new(Arc::new(Interleaved {
+        inner: shared.clone(),
+        before_publish: Mutex::new(Vec::new()),
+        peer: captured.then(|| Arc::new(peer)),
+    }))
+    .unwrap();
+    let _guard = carried.then(|| storage.carrying_pages());
+    let save = storage.begin_save().unwrap();
+    let mut sink = save.captured_sink();
+    let mut accept = |object: FinalizedObject| match captured {
+        true => sink.accept(object).unwrap(),
+        false => save.accept(object).unwrap(),
+    };
+    for (at, version) in versions[winner..].iter().enumerate() {
+        for page in version {
+            accept(match at {
+                // Whole: b does not know the version before.
+                0 => page
+                    .clone()
+                    .with_predecessors(AdvisoryPredecessors::default()),
+                _ => page.clone(),
+            });
+        }
+        run_wave(&save, &mut seed, &mut accept);
+        if !captured {
+            let ids: Vec<_> = version.iter().map(FinalizedObject::id).collect();
+            save.read_objects(&ids).unwrap();
+        }
+        if let Some(win) = win.take() {
+            win();
+        }
+        for _ in 0..if captured { 5 } else { 0 } {
+            // Offered again, they are located where b's own copies are.
+            version.iter().for_each(|page| accept(page.clone()));
+            run_wave(&save, &mut seed, &mut accept);
+        }
+    }
+    let outcome = save.finish().unwrap();
+    assert!(
+        outcome.reused >= 2,
+        "fixture: b loses its first version: {outcome:?}"
+    );
+    for (at, version) in versions.iter().enumerate() {
+        for page in version {
+            let reader = Storage::new(shared.clone()).unwrap();
+            let read = reader.reader().unwrap().read_objects(&[page.id()]);
+            let what = format!(
+                "winner {winner}, carried {carried}, captured {captured}, version {at}, {:?}",
+                page.role()
+            );
+            let read = read.unwrap_or_else(|error| panic!("{what}: {error:?}"));
+            assert!(read == [page.canonical().to_vec()], "{what}");
+        }
+    }
+}
+
+/// #1409: what a Commit carries never hides a page that cannot be read. b
+/// writes version 9 against its own version 8 while that is in flight and
+/// about to lose to a's, at the depth cap. Whatever b stores then, the reader
+/// that continues b answers for each page as a reader of the Store does.
+#[test]
+fn a_page_written_against_an_unpublished_one_is_read_back() {
+    let versions = crate::carried_pages::versions(10, 2_000, 50);
+    let shared = Arc::new(MemoryMetadata::default());
+    store_versions(shared.clone(), &versions[..1]);
+    let (other, winners) = (shared.clone(), versions[1..=8].to_vec());
+    let win: Box<dyn FnOnce() + Send> = Box::new(move || store_versions(other, &winners));
+    let peer = Interleaved {
+        inner: shared.clone(),
+        before_publish: Mutex::new(vec![win]),
+        peer: None,
+    };
+    let storage = Storage::new(Arc::new(Interleaved {
+        inner: shared.clone(),
+        before_publish: Mutex::new(Vec::new()),
+        peer: Some(Arc::new(peer)),
+    }))
+    .unwrap();
+    let _guard = storage.carrying_pages();
+    let save = storage.begin_save().unwrap();
+    let mut sink = save.captured_sink();
+    let mut seed = 0;
+    for (at, version) in versions[8..].iter().enumerate() {
+        for page in version {
+            sink.accept(match at {
+                0 => page
+                    .clone()
+                    .with_predecessors(AdvisoryPredecessors::default()),
+                _ => page.clone(),
+            })
+            .unwrap();
+        }
+        // Reading another object of their lane back seals the version's pages,
+        // and the next wave sends them.
+        let bytes = codec::encode_bytes_object(&[at as u8; 9]).unwrap();
+        let other = FinalizedObject::new(ObjectRole::FileState, bytes).unwrap();
+        sink.accept(other.clone()).unwrap();
+        run_wave(&save, &mut seed, &mut |object| sink.accept(object).unwrap());
+        save.read_objects(&[other.id()]).unwrap();
+        run_wave(&save, &mut seed, &mut |object| sink.accept(object).unwrap());
+    }
+    let outcome = save.finish().unwrap();
+    assert!(outcome.reused >= 40, "b loses version 8: {outcome:?}");
+    let plain = Storage::new(shared).unwrap();
+    for page in versions[8..].iter().flatten() {
+        let continued = storage.reader_after_save().unwrap();
+        let continued = continued.read_objects(&[page.id()]);
+        let read = plain.reader().unwrap().read_objects(&[page.id()]);
+        assert_eq!(
+            continued.is_ok(),
+            read.is_ok(),
+            "{:?}: {read:?}",
+            page.role()
+        );
+    }
 }

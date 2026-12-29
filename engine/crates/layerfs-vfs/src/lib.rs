@@ -30,7 +30,7 @@ pub(crate) use ports as port;
 
 pub(crate) use operations::file::write;
 
-pub use base::{BaseContent, BaseRead, BaseStat, BaseView, DIRECTORY_COUNT_CAPACITY};
+pub use base::{BaseContent, BaseRead, BaseStat, BaseView};
 pub use binding::{Workspace, WorkspaceError, WorkspaceResult};
 pub use cache::{CanonicalCache, ConstructedObjects};
 pub use client::{CanonicalClient, ClientWork, SiblingReads};
@@ -49,6 +49,7 @@ pub use facts::{BaseFacts, Need, VisitFacts};
 pub use install::PreparedBase;
 pub use job::plan::{MutationInputFailure, MutationPlan, MutationStage};
 pub use job::run::{JobOutcome, NamespaceJob};
+pub use layerfs_content::filesystem::{inode_number, inode_serial, InodeNumberRefusal, ROOT_INODE};
 pub use list::ViewListing;
 pub use operation::{Operation, Outcome, Position, Refusal, Time, WriteData};
 pub use operations::file::recognize::{
@@ -56,9 +57,8 @@ pub use operations::file::recognize::{
 };
 pub use operations::kernel::directory::{
     KernelDirectoryBatch, KernelDirectoryEntry, KernelDirectoryListing, KernelDirectoryRead,
-    KernelDirectoryVisit, KernelDirectoryWindow,
+    KernelDirectoryVisit, KernelDirectoryWindow, NameBytes,
 };
-pub use operations::kernel::inode::{inode_number, inode_serial, InodeNumberRefusal, ROOT_INODE};
 pub use operations::kernel::lookup::{
     Decided, KernelReadDecision, KernelReadFailure, KernelReadOperation, KernelReadOutcome,
     KernelReadValue,

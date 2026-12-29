@@ -11,16 +11,18 @@
 //! names that reply sends and not for the rest of the window, so those counts
 //! follow the tree's depth and the reply's size and not the number of listed
 //! names. What those batches
-//! do not cover is per entry and unchanged here: a non-inline metadata root,
-//! a listed subdirectory's child-directory count, and a symlink's target are
-//! still read once for each entry that needs them. The request then fills its
+//! do not cover is per entry and unchanged here: a non-inline metadata root
+//! and a symlink's target are still read once for each entry that needs them. The request then fills its
 //! reply and a publishing visit records exactly the accepted names. Nothing
 //! is held between the two visits or after the reply.
+use crate::list::ListedNames;
 use crate::{BaseView, SourceView, ViewStat, Workspace, WorkspaceError, WorkspaceResult};
 use layerfs_content::filesystem::tree::inode::{lookup_many, InodeReadWork};
+pub use layerfs_content::filesystem::NameBytes;
 use layerfs_content::filesystem::Resolved;
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::{ContentError, ObjectId};
+pub use layerfs_overlay::KernelDirectoryRead;
 use layerfs_overlay::{
     KernelCookieOffer, KernelDirectoryAttributeScope, KernelDirectoryCursor, KernelDirectoryPage,
     KernelMount, Overlay, OverlayError, OverlayResult, PAGE_ROWS,
@@ -29,7 +31,7 @@ use std::{collections::BTreeMap, collections::BTreeSet, fmt, sync::Arc};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct KernelDirectoryEntry {
-    pub name: Vec<u8>,
+    pub name: NameBytes,
     pub serial: u64,
     pub kind: InodeKind,
     /// What a reply that shows this entry's facts says about it: a local
@@ -43,28 +45,17 @@ pub struct KernelDirectoryListing {
     pub continuation: Option<Vec<u8>>,
     pub visited: usize,
 }
-/// Where one enumeration request reads and what its reply shows.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct KernelDirectoryRead {
-    /// The kernel offset this request resumes at.
-    pub offset: u64,
-    /// The name it continues after, when it continues an earlier window.
-    pub after: Option<Vec<u8>>,
-    /// The reply shows each entry's facts (READDIRPLUS).
-    pub attributes: bool,
-}
 /// One READDIR reading visit as one read-only owner job.
 #[derive(Clone)]
 pub struct KernelDirectoryVisit {
     mount: KernelMount,
     serial: u64,
     handle: u64,
-    offset: u64,
-    after: Option<Vec<u8>>,
+    /// When the reply shows each entry's facts (READDIRPLUS), this visit
+    /// answers from memory what it holds, and the request reads only what
+    /// it left.
+    read: KernelDirectoryRead,
     resident: BaseView,
-    /// The reply shows each entry's facts (READDIRPLUS): this visit answers
-    /// from memory what it holds, and the request reads only what it left.
-    attributes: bool,
 }
 /// What the reading visit found, as plain values its request owns.
 #[derive(Clone, Debug)]
@@ -110,8 +101,7 @@ impl fmt::Debug for KernelDirectoryVisit {
             .field("mount", &self.mount)
             .field("serial", &self.serial)
             .field("handle", &self.handle)
-            .field("offset", &self.offset)
-            .field("after", &self.after)
+            .field("read", &self.read)
             .finish_non_exhaustive()
     }
 }
@@ -127,11 +117,6 @@ impl Workspace {
         handle: u64,
         read: KernelDirectoryRead,
     ) -> WorkspaceResult<KernelDirectoryVisit> {
-        let KernelDirectoryRead {
-            offset,
-            after,
-            attributes,
-        } = read;
         let base = self.base()?;
         if mount.engine() != self.route().engine()
             || mount.root_serial() != base.root().root_inode().serial()
@@ -142,10 +127,8 @@ impl Workspace {
             mount,
             serial,
             handle,
-            offset,
-            after,
+            read,
             resident: base.with_client(resident),
-            attributes,
         })
     }
 }
@@ -159,14 +142,8 @@ impl KernelDirectoryVisit {
     /// is skipped only when the job itself found that no name is listed.
     /// An offset from before the handle's last rewind lists nothing.
     pub fn perform(&self, db: &Overlay) -> OverlayResult<KernelDirectoryWindow> {
-        let mut page = db.read_kernel_directory_visit(
-            self.mount,
-            self.serial,
-            self.handle,
-            self.offset,
-            self.after.as_deref(),
-            self.attributes,
-        )?;
+        let mut page =
+            db.read_kernel_directory_visit(self.mount, self.serial, self.handle, &self.read)?;
         if *page.cursor() == KernelDirectoryCursor::Rewound {
             return Ok(KernelDirectoryWindow {
                 page,
@@ -184,33 +161,19 @@ impl KernelDirectoryVisit {
             .then(|| merge(&self.resident, &page).ok())
             .flatten();
         let has_merged_names = merged.is_some();
-        if self.attributes && page.attribute_scope().is_some() {
+        if self.read.attributes && page.attribute_scope().is_some() {
             if let Some(merged) = &merged {
                 let missing =
-                    missing_local_inodes(&page, merged.names.iter().map(|(_, serial)| *serial));
+                    missing_local_inodes(&page, merged.entries.iter().map(|(_, serial)| *serial));
                 db.fill_kernel_directory_inodes(&mut page, &missing)?;
             }
         }
-        let listing = merged
-            .and_then(|merged| listing(&self.resident, &page, merged).ok())
-            .map(|Kinds { listing, values }| {
-                let mut listing = listing;
-                // A reply that shows facts takes the local rows this window
-                // already read and whatever else memory answers, from the base
-                // values the kinds came from: no inode is read twice here, so
-                // only the names memory left undecided take the one Store read.
-                if self.attributes {
-                    for entry in &mut listing.entries {
-                        entry.stat = memory_stat(
-                            &self.resident,
-                            &page,
-                            entry.serial,
-                            values.get(&entry.serial),
-                        );
-                    }
-                }
-                listing
-            });
+        // A reply that shows facts takes the local rows this window already
+        // read and whatever else memory answers, from the base values the
+        // kinds come from: no inode is read twice here, so only the names
+        // memory left undecided take the one Store read.
+        let facts = self.read.attributes;
+        let listing = merged.and_then(|merged| listing(&self.resident, &page, merged, facts).ok());
         let offer = match &listing {
             Some(listing) if listing.entries.is_empty() => None,
             _ => Some(db.offer_kernel_cookies(&page)?),
@@ -271,8 +234,8 @@ impl KernelDirectoryWindow {
     /// will not send. Those batches are not the whole
     /// cost of an entry:
     /// [`base_facts`] still reads an inherited inode's non-inline metadata
-    /// root, a listed subdirectory's child-directory count and a symlink's
-    /// target once per entry that needs them, as the base route always did.
+    /// root and a symlink's target once per entry that needs them, as the base
+    /// route always did.
     pub fn finish_with(
         self,
         base: Option<&BaseView>,
@@ -285,6 +248,11 @@ impl KernelDirectoryWindow {
             directory,
             has_merged_names,
         } = self;
+        if attributes && !page.local_kinds.is_empty() {
+            return Err(
+                ContentError::InvalidRecord("kernel directory window without facts").into(),
+            );
+        }
         // The authoritative base is read at the root the visit named, and
         // only when memory did not answer the window's names or its facts.
         let undecided = attributes
@@ -300,7 +268,10 @@ impl KernelDirectoryWindow {
             // Names and kinds only: a re-sent reply that publishes fewer
             // names than this window lists reads no fact of one it will not
             // send. `facts` reads what the truncated reply does send.
-            (_, Some(base)) => listing(base, &page, merge(base, &page)?)?.listing,
+            (_, Some(base)) => {
+                let listed = merge(base, &page)?;
+                listing(base, &page, listed, false)?
+            }
             (_, None) => {
                 return Err(
                     ContentError::InvalidRecord("kernel directory window without its base").into(),
@@ -322,7 +293,7 @@ impl KernelDirectoryWindow {
                         && names
                             .iter()
                             .zip(&entries)
-                            .all(|(name, entry)| *name == entry.name) =>
+                            .all(|(name, entry)| entry.name == *name) =>
                 {
                     truncated = names.len() < entries.len();
                     entries.truncate(names.len());
@@ -334,6 +305,20 @@ impl KernelDirectoryWindow {
         if attributes {
             if let Some(base) = base.as_deref() {
                 facts(base, &page, &mut entries)?;
+            }
+        }
+        // Finish all demanded inode reads first. A failed guess must never
+        // cause the same page to be requested again to complete this reply.
+        if let (Some(base), Some(cursor)) = (base.as_deref(), listing.continuation.as_ref()) {
+            if page.after.as_ref().is_some_and(|after| !after.is_empty())
+                && entries.len() >= 8
+                && page
+                    .local
+                    .parent_inode
+                    .as_ref()
+                    .is_none_or(|row| row.born == 0)
+            {
+                base.warm_directory_inodes(page.local.parent, Some(cursor));
             }
         }
         let attribute_scope = if attributes && !has_merged_names {
@@ -447,6 +432,7 @@ fn inherited_values(
                 )
             })
             .collect();
+        base.look_at_files(page.directory().serial());
         base.client().provide_lengths_in_directory(
             (base.identity().0, page.directory().serial()),
             &roots,
@@ -456,18 +442,13 @@ fn inherited_values(
     Ok(values)
 }
 /// The facts of one inherited name: its base inode, the metadata every
-/// attribute carries, its content length and, for a directory, the count its
-/// POSIX link count is derived from. The metadata root, a directory's child
-/// directory count and a symlink's target are read here one entry at a time:
-/// the base has no batch port for them, and this route adds none.
+/// attribute carries and its content length. The metadata root and a
+/// symlink's target are read here one entry at a time: the base has no batch
+/// port for them, and this route adds none.
 fn base_facts(base: &BaseView, serial: u64, value: InodeValue) -> WorkspaceResult<ViewStat> {
     let stat =
         base.stat_resolved_with_lengths(Resolved { serial, value }, base.client().as_ref())?;
-    let subdirs = match stat.value.kind {
-        InodeKind::Directory => base.subdirs(stat.value)?,
-        _ => 0,
-    };
-    Ok(ViewStat::of_base(stat, subdirs))
+    Ok(ViewStat::of_base(stat))
 }
 /// The local row of one listed serial at this window's view, when it has one.
 fn local_row(page: &KernelDirectoryPage, serial: u64) -> Option<&layerfs_overlay::Inode> {
@@ -475,6 +456,17 @@ fn local_row(page: &KernelDirectoryPage, serial: u64) -> Option<&layerfs_overlay
         .binary_search_by_key(&serial, |row| row.0)
         .ok()
         .map(|index| &page.local_inodes[index].1)
+}
+/// The kind of that row, which a window read without facts has alone.
+fn local_kind(page: &KernelDirectoryPage, serial: u64) -> Option<layerfs_overlay::InodeKind> {
+    match page.local_kinds.binary_search_by_key(&serial, |row| row.0) {
+        Ok(index) => Some(page.local_kinds[index].1),
+        Err(_) => local_row(page, serial).map(|row| row.kind),
+    }
+}
+/// Whether a window's local rows are one of each serial, ascending.
+fn ascending<T>(rows: &[(u64, T)]) -> bool {
+    rows.len() <= 3 * PAGE_ROWS && rows.windows(2).all(|pair| pair[0].0 < pair[1].0)
 }
 /// The content kind of a local row's kind.
 const fn kind_of(kind: layerfs_overlay::InodeKind) -> InodeKind {
@@ -484,41 +476,17 @@ const fn kind_of(kind: layerfs_overlay::InodeKind) -> InodeKind {
         layerfs_overlay::InodeKind::Symlink => InodeKind::Symlink,
     }
 }
-/// The facts of one entry as far as memory alone answers them: a local row,
-/// or an inherited inode whose value this window's listing already read, with
-/// the metadata, length and child-directory count this daemon's caches hold.
-/// Anything else is absent here, and the request's one Store read supplies it.
-fn memory_stat(
-    base: &BaseView,
-    page: &KernelDirectoryPage,
-    serial: u64,
-    value: Option<&InodeValue>,
-) -> Option<ViewStat> {
-    if let Some(row) = local_row(page, serial) {
-        return Some(ViewStat::from(row.clone()));
-    }
-    base_facts(base, serial, *value?).ok()
-}
-/// One window's listed names over `base`, before their kinds and facts.
-struct MergedNames {
-    names: Vec<(Vec<u8>, u64)>,
-    continuation: Option<Vec<u8>>,
-    visited: usize,
-}
 /// One window's merged names over `base`, which must be the page's own base
 /// root. This issues no SQL and acquires no kernel lookup reference. An
 /// empty result with a continuation needs another window of the same request.
-fn merge(base: &BaseView, page: &KernelDirectoryPage) -> WorkspaceResult<MergedNames> {
+fn merge(base: &BaseView, page: &KernelDirectoryPage) -> WorkspaceResult<ListedNames> {
     let view = SourceView {
         base: base.clone(),
         source: page.source(),
     };
     if page.local.parent != page.directory().serial()
-        || page.local_inodes.len() > 3 * PAGE_ROWS
-        || page
-            .local_inodes
-            .windows(2)
-            .any(|pair| pair[0].0 >= pair[1].0)
+        || !ascending(&page.local_inodes)
+        || !ascending(&page.local_kinds)
     {
         return Err(ContentError::InvalidRecord("kernel directory page identity").into());
     }
@@ -530,42 +498,25 @@ fn merge(base: &BaseView, page: &KernelDirectoryPage) -> WorkspaceResult<MergedN
             if inode.kind != layerfs_overlay::InodeKind::Directory || inode.entries != 0 {
                 return Err(ContentError::InvalidRecord("removed kernel directory").into());
             }
-            return Ok(MergedNames {
-                names: Vec::new(),
+            return Ok(ListedNames {
+                entries: Vec::new(),
                 continuation: None,
                 visited: 0,
             });
         }
     }
-    let listing =
-        match view.list_from_window(page.local.parent, page.after.as_deref(), page.local.clone()) {
-            // An open handle on a directory with no local row that the base no
-            // longer has: an install dropped the serial the kernel still holds.
-            Err(WorkspaceError::Content(ContentError::PathNotFound))
-                if page.local.parent_inode.is_none() =>
-            {
-                return Err(OverlayError::Stale.into());
-            }
-            listing => listing?,
-        };
-    Ok(MergedNames {
-        names: listing.entries,
-        continuation: listing.continuation,
-        visited: listing.visited,
-    })
+    match view.list_from_window(page.local.parent, page.after.as_deref(), &page.local) {
+        // An open handle on a directory with no local row that the base no
+        // longer has: an install dropped the serial the kernel still holds.
+        Err(WorkspaceError::Content(ContentError::PathNotFound))
+            if page.local.parent_inode.is_none() =>
+        {
+            Err(OverlayError::Stale.into())
+        }
+        listed => listed,
+    }
 }
-/// One window's merged names over `base` with their kinds, and the base
-/// values those inherited kinds came from: a reply that shows facts takes them
-/// from here, so no inode this listing read is read again.
-struct Kinds {
-    listing: KernelDirectoryListing,
-    /// Base values of the inherited names, by serial.
-    values: BTreeMap<u64, InodeValue>,
-}
-/// One window's merged names over `base` with their kinds: a local row answers
-/// its own kind, and the window's inherited serials come in one batch inode
-/// demand for each level of the inode tree the cache does not already answer.
-/// Kinds alone cost no length demand, which belongs to a reply's facts.
+/// The listed serials without a local row in this window, each once.
 fn missing_local_inodes(
     page: &KernelDirectoryPage,
     serials: impl Iterator<Item = u64>,
@@ -577,35 +528,54 @@ fn missing_local_inodes(
     missing.dedup();
     missing
 }
+/// One window's merged names over `base` with their kinds: a local row answers
+/// its own kind, and the window's inherited serials come in one batch inode
+/// demand for each level of the inode tree the cache does not already answer,
+/// answered in listing order. Kinds alone cost no length demand, which belongs
+/// to a reply's facts. With `facts` each entry also shows what memory answers
+/// about it: its local row, or its base value with the metadata and length
+/// this daemon's caches hold. Anything else is absent
+/// here, and the request's one Store read supplies it.
 fn listing(
     base: &BaseView,
     page: &KernelDirectoryPage,
-    merged: MergedNames,
-) -> WorkspaceResult<Kinds> {
-    let inherited = missing_local_inodes(page, merged.names.iter().map(|(_, serial)| *serial));
-    let values = inode_values(base, &inherited)?;
-    let mut entries = Vec::with_capacity(merged.names.len());
-    for (name, serial) in merged.names {
-        let kind = match local_row(page, serial) {
-            Some(row) => kind_of(row.kind),
-            None => {
-                let value = *values.get(&serial).ok_or(ContentError::PathNotFound)?;
-                value.kind
-            }
-        };
+    merged: ListedNames,
+    facts: bool,
+) -> WorkspaceResult<KernelDirectoryListing> {
+    let mut entries = Vec::with_capacity(merged.entries.len());
+    // The inherited serials, and the entry of each.
+    let mut inherited = Vec::with_capacity(merged.entries.len());
+    let mut positions = Vec::with_capacity(merged.entries.len());
+    for (name, serial) in merged.entries {
+        let kind = local_kind(page, serial);
+        if kind.is_none() {
+            inherited.push(serial);
+            positions.push(entries.len());
+        }
+        let row = local_row(page, serial).filter(|_| facts);
         entries.push(KernelDirectoryEntry {
             name,
             serial,
-            kind,
-            stat: None,
+            // An inherited entry's is its base value's, below.
+            kind: kind.map_or(InodeKind::RegularFile, kind_of),
+            stat: row.map(|row| ViewStat::from(row.clone())),
         });
     }
-    Ok(Kinds {
-        listing: KernelDirectoryListing {
-            entries,
-            continuation: merged.continuation,
-            visited: merged.visited,
-        },
-        values,
+    let mut found = 0;
+    base.visit_values(&inherited, |index, value| {
+        let entry: &mut KernelDirectoryEntry = &mut entries[positions[index]];
+        entry.kind = value.kind;
+        if facts {
+            entry.stat = base_facts(base, entry.serial, *value).ok();
+        }
+        found += 1;
+    })?;
+    if found != inherited.len() {
+        return Err(ContentError::PathNotFound.into());
+    }
+    Ok(KernelDirectoryListing {
+        entries,
+        continuation: merged.continuation,
+        visited: merged.visited,
     })
 }

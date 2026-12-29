@@ -56,7 +56,7 @@ pub fn machine_record(home: &Path, machine: &str) -> PathBuf {
     machine_dir(home, machine).join("record.json")
 }
 
-/// `machine/<name>/worker.json`: endpoint, secret, live forward (0600).
+/// `machine/<name>/worker.json`: endpoint and secret (0600).
 pub fn worker_record(home: &Path, machine: &str) -> PathBuf {
     machine_dir(home, machine).join("worker.json")
 }
@@ -85,6 +85,12 @@ pub fn host_worker_lock(home: &Path) -> PathBuf {
 /// Serializes launch attempts without relinquishing the worker's lifetime lock.
 pub fn host_worker_startup_lock(home: &Path) -> PathBuf {
     machine_dir(home, crate::names::HOST_MACHINE).join("worker-start.lock")
+}
+
+/// Held shared by each host mount until its daemon is recorded, so that a
+/// stop of the host machine sees it.
+pub fn host_mount_lock(home: &Path) -> PathBuf {
+    machine_dir(home, crate::names::HOST_MACHINE).join("mount.lock")
 }
 
 /// The native worker's last failed background start (#833): what failed,

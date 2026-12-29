@@ -573,6 +573,29 @@ fn a_fake_workers_mounts_active_refusal_keeps_a_pending_sidecar_and_writes_no_ma
 }
 
 #[test]
+fn a_lost_worker_admission_releases_the_pinned_op_only_once() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let stack = LayerStackId::from_authority([0x71; 16]);
+    let home = caller_home("fake-admit-lost", &address, stack);
+    let seen = fake_worker_with(listener, move |request| match op_of(request) {
+        "project.delete.admit" => None,
+        "project.delete.release" => Some(released_for(request)),
+        other => panic!("unexpected op {other}"),
+    });
+
+    let error = remove(&home).expect_err("worker lost the admission reply");
+    assert_eq!(error.code, "Unknown", "{error:?}");
+    assert!(paths::project_dir(&home, "shop", "app").is_dir());
+    let requests = seen.lock().unwrap();
+    let ops: Vec<&str> = requests.iter().map(op_of).collect();
+    assert_eq!(ops, ["project.delete.admit", "project.delete.release"]);
+    assert_eq!(sent_op(&requests[0]), sent_op(&requests[1]));
+    drop(requests);
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
 fn a_fake_workers_marker_refusal_releases_the_admission_it_took() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap().to_string();
@@ -759,49 +782,6 @@ fn a_fake_workers_pending_retry_settles_the_marker_and_then_finishes_the_entry()
 }
 
 #[test]
-fn a_fake_workers_marked_sidecar_finishes_with_only_the_entry_frame() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap().to_string();
-    let stack = LayerStackId::from_authority([9; 16]);
-    let home = caller_home("fake-marked", &address, stack);
-    // The sidecar of an attempt whose marker committed but whose entry
-    // removal did not: only the entry removal is left.
-    let marked = layerfs_store::data::project::delete::run::Intent {
-        store: "shop".to_owned(),
-        project: "app".to_owned(),
-        stack,
-        deleted_ms: 55,
-        attempt_ms: 1,
-        state: layerfs_store::data::project::delete::run::IntentState::Marked,
-        op: Some([0x4d; 16]),
-    };
-    layerfs_store::data::project::delete::run::Intent::write(&home, &marked).unwrap();
-
-    let seen = fake_worker(listener, move |request| match op_of(request) {
-        "project.delete.entry" => entry_removed_for(stack),
-        other => panic!("unexpected op {other}"),
-    });
-
-    let outcome = remove(&home).unwrap();
-    assert_eq!(outcome.get_text("outcome"), Some("deleted"));
-    assert_eq!(
-        outcome.get_text("deleted_at"),
-        Some(layerfs_home::reply::time::iso(55).as_str())
-    );
-    assert!(!outcome.get_bool("home_entry_kept"));
-    assert!(!paths::project_dir(&home, "shop", "app").exists());
-    assert_eq!(
-        layerfs_store::data::project::delete::run::Intent::read(&home, "shop", "app").unwrap(),
-        None
-    );
-    let requests = seen.lock().unwrap();
-    let ops: Vec<&str> = requests.iter().map(op_of).collect();
-    assert_eq!(ops, ["project.delete.entry"], "{requests:?}");
-    drop(requests);
-    let _ = std::fs::remove_dir_all(home);
-}
-
-#[test]
 fn a_lost_worker_reply_is_unknown_and_keeps_the_sidecar_for_the_retry() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap().to_string();
@@ -970,11 +950,34 @@ fn listed(projects: &[(&str, LayerStackId)]) -> SdkValue {
     )])
 }
 
-/// An uncertain worker Init that did reach the Store: `project delete` asks
-/// the Store's list once, retires the Stack it names there (admission,
-/// marker, release) and removes the home entry.
 #[test]
-fn an_uncertain_worker_init_the_store_lists_is_deleted_there_then_its_entry_goes() {
+fn a_name_only_record_cannot_admit_a_live_worker_delete() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let stack = LayerStackId::from_authority([0x72; 16]);
+    let home = caller_home("unidentified", &address, stack);
+    let path = paths::project_record(&home, "shop", "app");
+    write_record(
+        &path,
+        &SdkValue::map([("v", SdkValue::Int(1)), ("name", text("app"))]),
+    );
+    let seen = fake_worker(listener, move |request| match op_of(request) {
+        "project.list" => listed(&[("app", stack)]),
+        other => panic!("unexpected op {other}"),
+    });
+
+    let error = remove(&home).expect_err("a name is not an identity");
+    assert_eq!(error.code, "Unresolved", "{error:?}");
+    assert!(path.is_file());
+    let requests = seen.lock().unwrap();
+    let ops: Vec<&str> = requests.iter().map(op_of).collect();
+    assert_eq!(ops, ["project.list"]);
+    drop(requests);
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn a_dead_init_cannot_delete_a_worker_stack_by_name() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let stack = LayerStackId::from_authority([0x2b; 16]);
@@ -990,27 +993,12 @@ fn an_uncertain_worker_init_the_store_lists_is_deleted_there_then_its_entry_goes
         other => panic!("unexpected op {other}"),
     });
 
-    let outcome = remove(&home).unwrap();
-    assert_eq!(outcome.get_text("outcome"), Some("deleted"), "{outcome:?}");
-    assert!(!outcome.get_bool("home_entry_kept"));
-    assert!(!paths::project_dir(&home, "shop", "app").exists());
+    let error = remove(&home).unwrap_err();
+    assert_eq!(error.code, "Unresolved");
+    assert!(paths::project_record(&home, "shop", "app").exists());
     let requests = seen.lock().unwrap();
     let ops: Vec<&str> = requests.iter().map(op_of).collect();
-    assert_eq!(
-        ops,
-        [
-            "project.list",
-            "project.delete.admit",
-            "project.delete",
-            "project.delete.release"
-        ],
-        "{requests:?}"
-    );
-    assert_eq!(
-        args_of(&requests[2]).get_text("stack_id"),
-        Some(hex(&stack.to_bytes()).as_str()),
-        "the marker names the Stack the Store listed"
-    );
+    assert_eq!(ops, ["project.list"]);
     drop(requests);
     let _ = std::fs::remove_dir_all(home);
 }

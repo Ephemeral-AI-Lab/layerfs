@@ -1,5 +1,8 @@
 //! One operation's original failures over batched public Store demands.
-use super::{super::workspace::bind::reader::ReadSession, ReadAdmissionError, Store};
+use super::{
+    super::workspace::bind::{reader::ReadSession, readers::ReaderLease},
+    ReadAdmissionError, Store,
+};
 use layerfs_content::{
     AuthenticatedObjects, ContentError, ContentResult, ObjectId, VerifiedObject,
 };
@@ -11,6 +14,7 @@ use layerfs_vfs::{
 };
 use std::{
     fmt,
+    ops::Deref,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -90,15 +94,44 @@ impl std::error::Error for PortError {
 }
 /// One object's read in a per-object demand: its bytes or its own failure.
 pub type ObjectRead = Result<Vec<u8>, Arc<PortError>>;
+type VerifiedRead = Result<VerifiedObject, Arc<PortError>>;
 /// One regular file's length in a per-object demand, or its own failure.
 pub type LengthRead = Result<u64, Arc<PortError>>;
+/// Where a demand's read session is lent from: the Store's control reader,
+/// or the pool while this mount incarnation's closing token stays unset.
+#[derive(Clone)]
+pub(crate) enum ReaderTarget {
+    Control,
+    Workspace(Result<Arc<AtomicBool>, ReadAdmissionError>),
+}
+/// One demand's borrowed session; dropping it returns a pooled reader to the pool.
+pub(crate) enum SessionRef {
+    Control(Arc<ReadSession>),
+    Pooled(ReaderLease),
+}
+impl Deref for SessionRef {
+    type Target = ReadSession;
+    fn deref(&self) -> &ReadSession {
+        match self {
+            Self::Control(session) => session,
+            Self::Pooled(lease) => lease,
+        }
+    }
+}
 /// Fresh demand custody for one operation, never stored in the immutable cache.
+/// Each demand borrows a reader for that demand only; a closed mount's ports
+/// hold a set closing token and never borrow again.
 pub struct StorePorts {
     store: Arc<Store>,
     scope: ObjectId,
-    reader: Result<Arc<ReadSession>, Arc<PortError>>,
+    target: ReaderTarget,
+    /// The token read-ahead fetches watch; set when the target is closing.
+    closing: Option<Arc<AtomicBool>>,
     captured_reads: Option<Arc<CapturedLocators>>,
-    failure: Mutex<Option<Arc<PortError>>>,
+    failure: Arc<Mutex<Option<Arc<PortError>>>>,
+    /// Whether these read what their operation may turn out not to need: an
+    /// object's own failure is then not the operation's.
+    guesses: bool,
     attempting: AtomicBool,
 }
 impl Store {
@@ -107,6 +140,23 @@ impl Store {
     }
     pub fn ports_for(self: &Arc<Self>, scope: ObjectId, workspace: WorkspaceId) -> Arc<StorePorts> {
         self.ports_in(scope, Some(workspace), None)
+    }
+    /// [`Self::ports_for`] for a Commit that holds the publication lane. A
+    /// SQLite connection opens under that same lane, so a pooled reader the
+    /// Commit had to open, or a pool slot held by one that is opening, would
+    /// wait for the Commit itself, for good. The control reader of such a
+    /// Store has been open since the Store opened, and none of its demands
+    /// waits for the lane. A PostgreSQL connection opens without the lane:
+    /// there the Workspace's readers serve, and no control reader opens (#95).
+    pub(crate) fn ports_in_lane(
+        self: &Arc<Self>,
+        scope: ObjectId,
+        workspace: WorkspaceId,
+    ) -> Arc<StorePorts> {
+        match self.readers.open_without_lane() {
+            true => self.ports_for(scope, workspace),
+            false => self.ports(scope),
+        }
     }
     pub(crate) fn captured_ports_for(
         self: &Arc<Self>,
@@ -122,20 +172,36 @@ impl Store {
         workspace: Option<WorkspaceId>,
         captured_reads: Option<Arc<CapturedLocators>>,
     ) -> Arc<StorePorts> {
+        let (target, closing) = match workspace {
+            None => (ReaderTarget::Control, Some(self.readers.control_closing())),
+            Some(workspace) => match self.workspace_closing(workspace) {
+                Ok(closing) => (ReaderTarget::Workspace(Ok(closing.clone())), Some(closing)),
+                Err(error) => (ReaderTarget::Workspace(Err(error)), None),
+            },
+        };
         Arc::new(StorePorts {
             store: self.clone(),
             scope,
-            // the control reader may open here, at its first use (#64)
-            reader: match workspace {
-                None => self.readers.control(),
-                Some(_) => self
-                    .reader(workspace)
-                    .map_err(|e| Arc::new(PortError::ReadAdmission(e))),
-            },
+            target,
+            closing,
             captured_reads,
-            failure: Mutex::new(None),
+            failure: Arc::default(),
+            guesses: false,
             attempting: AtomicBool::new(false),
         })
+    }
+}
+impl Store {
+    /// One unused serial of `workspace`, refilled from `allocator` when none
+    /// is left and early from `early` below this Store's low-water.
+    pub(crate) fn take_serial(
+        &self,
+        workspace: &Workspace,
+        allocator: &dyn InodeSerials,
+        early: &dyn InodeSerials,
+    ) -> WorkspaceResult<(u64, Option<WorkspaceError>)> {
+        let low_water = self.serial_low_water.load(Ordering::Relaxed);
+        workspace.next_serial_with_low_water(allocator, early, low_water)
     }
 }
 impl StorePorts {
@@ -146,15 +212,24 @@ impl StorePorts {
     pub fn recognizer(&self) -> &super::Recognizer {
         &self.store.recognizer
     }
-    /// Fresh demand custody over the same scope and opened reader. A failure in
-    /// it stays there and never becomes this operation's.
+    /// Fresh demand custody over the same scope and mount liveness target. A
+    /// failure in it stays there and never becomes this operation's.
     pub fn fresh(&self) -> Arc<Self> {
+        self.over_the_same(Arc::default(), false)
+    }
+    fn over_the_same(
+        &self,
+        failure: Arc<Mutex<Option<Arc<PortError>>>>,
+        guesses: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             store: self.store.clone(),
             scope: self.scope,
-            reader: self.reader.clone(),
+            target: self.target.clone(),
+            closing: self.closing.clone(),
             captured_reads: self.captured_reads.clone(),
-            failure: Mutex::new(None),
+            failure,
+            guesses,
             attempting: AtomicBool::new(false),
         })
     }
@@ -162,7 +237,23 @@ impl StorePorts {
         let client =
             CanonicalClient::with_cache(self.clone(), Some(self.clone()), self.store.cache.clone());
         Arc::new(if self.captured_reads.is_none() {
-            client.with_sibling_reads(self.clone())
+            // A stream's later read-aheads run behind the read that plans
+            // them, each under fresh demand custody of its own: a failure
+            // there never becomes this operation's (#413).
+            // They end with the mount's closing token, or with the control
+            // reader's close: once set, none demands anything more.
+            let client = client.with_sibling_reads(self.clone());
+            if let Some(closing) = self.closing.clone() {
+                let ports = self.clone();
+                client.with_fresh_source(
+                    Arc::new(move || -> Arc<dyn AuthenticatedObjects + Send + Sync> {
+                        ports.fresh()
+                    }),
+                    closing,
+                )
+            } else {
+                client
+            }
         } else {
             client
         })
@@ -178,7 +269,7 @@ impl StorePorts {
         &self,
         call: impl FnOnce() -> Result<T, Arc<PortError>>,
     ) -> Result<T, Arc<PortError>> {
-        self.attempt_keeping(call, |_| true)
+        self.attempt_keeping(call, |error| !(self.guesses && error.object_owned()))
     }
     /// [`Self::attempt`], retaining as this operation's failure only the
     /// failures `retain` names.
@@ -214,15 +305,10 @@ impl StorePorts {
         &self,
         workspace: &Workspace,
     ) -> WorkspaceResult<(u64, Option<WorkspaceError>)> {
-        let low_water = self.store.serial_low_water.load(Ordering::Relaxed);
-        workspace.next_serial_with_low_water(self, &EarlyRefill(self), low_water)
+        self.store.take_serial(workspace, self, &EarlyRefill(self))
     }
-    fn reader(&self) -> Result<&Arc<ReadSession>, Arc<PortError>> {
-        self.store
-            .readers
-            .admit()
-            .map_err(|e| Arc::new(PortError::ReadAdmission(e)))?;
-        self.reader.as_ref().map_err(Arc::clone)
+    fn reader(&self) -> Result<SessionRef, Arc<PortError>> {
+        self.store.borrow_reader(&self.target)
     }
     /// Bounded grouped metadata demand, with original cardinality/order.
     pub fn file_lengths(&self, ids: &[ObjectId]) -> Result<Vec<u64>, Arc<PortError>> {
@@ -233,6 +319,26 @@ impl StorePorts {
     }
 }
 impl StorePorts {
+    /// The control reader, if this operation reads through it and it is open.
+    fn control_reader(&self) -> Option<Arc<ReadSession>> {
+        match self.target {
+            ReaderTarget::Control => self.store.readers.open_control(),
+            ReaderTarget::Workspace(_) => None,
+        }
+    }
+    /// The caches the control reader's last call left, else empty ones
+    /// ([`ReadSession::left`]). A pooled reader keeps its own.
+    pub fn left(&self) -> layerfs_storage::KeptReads {
+        let left = self.control_reader().and_then(|reader| reader.left());
+        left.unwrap_or_default()
+    }
+    /// Leaves this call's caches with the control reader
+    /// ([`ReadSession::leave`]).
+    pub fn leave(&self, kept: layerfs_storage::KeptReads) {
+        if let Some(reader) = self.control_reader() {
+            reader.leave(kept);
+        }
+    }
     /// One object demand through caches the caller keeps across its demands,
     /// under this operation's custody (#352 F-035).
     /// The demand's canonical bytes are at most `budget`, refused before
@@ -367,6 +473,35 @@ impl AuthenticatedObjects for StorePorts {
     }
 }
 impl SiblingReads for StorePorts {
+    fn read_ahead_verified(
+        &self,
+        ids: &[ObjectId],
+    ) -> ContentResult<Vec<layerfs_content::object::AheadResult<VerifiedObject>>> {
+        let results = self.sibling_objects(ids)?;
+        Ok(results
+            .into_iter()
+            .map(|result| {
+                result.map_err(|cause| {
+                    let failure = self.failure.clone();
+                    let guesses = self.guesses;
+                    let raise: layerfs_content::object::DeferredError = Box::new(move || {
+                        if !guesses {
+                            failure
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get_or_insert_with(|| cause.clone());
+                        }
+                        cause.object_demand()
+                    });
+                    raise
+                })
+            })
+            .collect())
+    }
+
+    fn guessing(&self) -> Option<Arc<CanonicalClient>> {
+        Some(self.over_the_same(self.failure.clone(), true).client())
+    }
     fn read_siblings(&self, ids: &[ObjectId]) -> ContentResult<Vec<ContentResult<Vec<u8>>>> {
         Ok(self
             .read_siblings_verified(ids)?
@@ -378,22 +513,46 @@ impl SiblingReads for StorePorts {
         &self,
         ids: &[ObjectId],
     ) -> ContentResult<Vec<ContentResult<VerifiedObject>>> {
-        let results = self
-            .attempt(|| {
-                let results = each(ids.len(), self.reader()?.objects_each_verified(ids)?)?;
-                if let Some(Err(cause)) = results.first() {
-                    return Err(cause.clone());
-                }
-                Ok(results)
-            })
-            .map_err(|error| error.object_demand())?;
+        let results = self.sibling_objects(ids)?;
         Ok(results
             .into_iter()
             .map(|result| result.map_err(|error| error.object_demand()))
             .collect())
     }
 }
+impl StorePorts {
+    fn sibling_objects(&self, ids: &[ObjectId]) -> ContentResult<Vec<VerifiedRead>> {
+        self.attempt(|| {
+            let results = each(ids.len(), self.reader()?.objects_each_verified(ids)?)?;
+            if let Some(Err(cause)) = results.first() {
+                return Err(cause.clone());
+            }
+            Ok(results)
+        })
+        .map_err(|error| error.object_demand())
+    }
+}
 impl FileLengths for StorePorts {
+    fn sibling_lengths(
+        &self,
+        ids: &[ObjectId],
+        requested: ObjectId,
+    ) -> WorkspaceResult<Vec<Option<u64>>> {
+        self.attempt(|| {
+            let values = each(ids.len(), self.reader()?.sibling_lengths(ids)?)?;
+            ids.iter()
+                .zip(values)
+                .map(|(&id, value)| {
+                    if id == requested {
+                        value.map(Some)
+                    } else {
+                        Ok(value.ok())
+                    }
+                })
+                .collect()
+        })
+        .map_err(|e| WorkspaceError::Service(Box::new(e)))
+    }
     fn file_length(&self, id: ObjectId) -> WorkspaceResult<u64> {
         let values = self
             .file_lengths(&[id])

@@ -1,23 +1,23 @@
 //! Filesystem meanings are disjoint from the file editor's kind domains.
 use crate::filesystem::construction::input::view::OperationInput;
 use crate::filesystem::root::profile_id;
-use crate::{ConstructionRecordChange, ConstructionRecordExpected, ConstructionRecordKey};
 use crate::{ContentError, ContentResult, ObjectId};
+use crate::{EditRecordChange, EditRecordExpected, EditRecordKey};
 
 pub(super) const CONTEXT: u32 = 0x4653_0000;
 pub(super) const PARENT: u32 = CONTEXT + 1;
-pub(super) const ROOT: u32 = CONTEXT + 2;
+pub(crate) const ROOT: u32 = CONTEXT + 2;
 pub(super) const COUNT: u32 = CONTEXT + 3;
 /// Whole-root qualification pass context, inode rows and directory queue.
 /// Kinds +4..=+9 belong to the indexed reference rows.
 pub(crate) const QUALIFY_CONTEXT: u32 = CONTEXT + 0x10;
 pub(crate) const QUALIFY_INODE: u32 = CONTEXT + 0x11;
 pub(crate) const QUALIFY_QUEUE: u32 = CONTEXT + 0x12;
-/// Validation topology evidence: placements, territory marks, rooted marks, the
+/// Validation topology evidence: placements, territory marks, walk marks, the
 /// territory queue and scanned parents. Kinds +0x20..=+0x2F are reserved for it.
 pub(crate) const TOPOLOGY_PLACED: u32 = CONTEXT + 0x20;
 pub(crate) const TOPOLOGY_TERRITORY: u32 = CONTEXT + 0x21;
-pub(crate) const TOPOLOGY_ROOTED: u32 = CONTEXT + 0x22;
+pub(crate) const TOPOLOGY_WALKED: u32 = CONTEXT + 0x22;
 pub(crate) const TOPOLOGY_QUEUE: u32 = CONTEXT + 0x23;
 pub(crate) const TOPOLOGY_SCANNED: u32 = CONTEXT + 0x24;
 /// Full file-length windows captured from the canonical inode merge.
@@ -28,10 +28,10 @@ pub(crate) const BINDING_PROVISIONAL: u32 = CONTEXT + 0x31;
 pub(crate) const BINDING_CERTIFIED: u32 = CONTEXT + 0x32;
 pub(super) const WINDOW: usize = 65_536;
 
-pub(crate) fn key(kind: u32, serial: u64) -> ConstructionRecordKey {
+pub(crate) fn key(kind: u32, serial: u64) -> EditRecordKey {
     let mut key = [0; 32];
     key[24..].copy_from_slice(&serial.to_be_bytes());
-    ConstructionRecordKey { kind, key }
+    EditRecordKey { kind, key }
 }
 /// The serial a full enumerated key addresses; any other key shape is refused.
 pub(crate) fn serial(key: [u8; 32]) -> ContentResult<u64> {
@@ -48,7 +48,7 @@ pub(crate) fn serial(key: [u8; 32]) -> ContentResult<u64> {
     }
     Ok(serial)
 }
-pub(super) fn context(input: &dyn OperationInput) -> Vec<u8> {
+pub(super) fn context(input: &OperationInput<'_>) -> Vec<u8> {
     // The base-presence flag distinguishes None from a full all-zero identity.
     let mut value = Vec::with_capacity(106);
     value.extend_from_slice(&[1, u8::from(input.base().is_some())]);
@@ -63,13 +63,10 @@ pub(crate) fn change(
     serial: u64,
     old: Option<Vec<u8>>,
     value: Vec<u8>,
-) -> ConstructionRecordChange {
-    ConstructionRecordChange {
+) -> EditRecordChange {
+    EditRecordChange {
         key: key(kind, serial),
-        expected: old.map_or(
-            ConstructionRecordExpected::Missing,
-            ConstructionRecordExpected::ExactBytes,
-        ),
+        expected: old.map_or(EditRecordExpected::Missing, EditRecordExpected::ExactBytes),
         value: Some(value),
     }
 }
@@ -96,7 +93,7 @@ pub(super) fn encode_count(count: u64) -> Vec<u8> {
     bytes.extend_from_slice(&count.to_be_bytes());
     bytes
 }
-pub(super) fn root(bytes: &[u8]) -> ContentResult<ObjectId> {
+pub(crate) fn root(bytes: &[u8]) -> ContentResult<ObjectId> {
     if bytes.len() != 33 || bytes[0] != 1 {
         return Err(ContentError::InvalidRecord("filesystem rebuilt root state"));
     }

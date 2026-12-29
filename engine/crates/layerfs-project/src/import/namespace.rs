@@ -23,6 +23,7 @@
 use crate::backing::Backing;
 use crate::error::ProjectError as Failure;
 use crate::error::{content, malformed, storage};
+use crate::import::git_index::{GitIndexes, Written};
 use crate::import::observe::InitCounters;
 use crate::scan::Scanned;
 use layerfs_content::filesystem::root::{profile_id, FilesystemRoot};
@@ -80,7 +81,9 @@ impl ImportProgress {
 }
 
 /// Builds one logical namespace and returns its root with the tree save still
-/// open, so the caller removes working state before anything is published.
+/// open, so the caller removes working state before anything is published. The
+/// git indexes come first: their serials are known only now.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_namespace<'a>(
     store: &'a Storage,
     provider: &dyn AuthenticatedObjects,
@@ -88,6 +91,7 @@ pub(crate) fn build_namespace<'a>(
     root_serial: u64,
     scanned: &Scanned,
     backing: &Backing<'_>,
+    indexes: GitIndexes,
     progress: &mut ImportProgress,
 ) -> Result<(ObjectId, Save<'a>), Failure> {
     root_serial
@@ -96,11 +100,14 @@ pub(crate) fn build_namespace<'a>(
         .ok_or(Failure::Capacity)?;
     progress.tick()?;
     let save = store.begin_save().map_err(storage)?.publishing_in_flights();
+    let written = indexes.save(root_serial, store, &save, progress)?;
     let built = {
         let mut sink = save.sink();
         let mut objects = FilesystemObjects::new(provider, &mut sink);
-        directories(&mut objects, root_serial, backing, progress)
-            .and_then(|()| table(&mut objects, scope, root_serial, scanned, backing, progress))
+        directories(&mut objects, root_serial, backing, progress).and_then(|()| {
+            let serials = (scope, root_serial);
+            table(&mut objects, serials, scanned, backing, &written, progress)
+        })
     };
     let root = match save.take_failure() {
         Some(error) => Err(storage(error)),
@@ -169,12 +176,13 @@ fn directories(
 }
 
 /// Streams every inode into the table, then emits the filesystem root.
+/// `written` holds the root and time of each git index, in position order.
 fn table(
     objects: &mut FilesystemObjects<'_>,
-    scope: InodeScope,
-    root_serial: u64,
+    (scope, root_serial): (InodeScope, u64),
     scanned: &Scanned,
     backing: &Backing<'_>,
+    written: &[Written],
     progress: &mut ImportProgress,
 ) -> Result<ObjectId, Failure> {
     // A directory that bound nothing has the one canonical empty page.
@@ -186,6 +194,7 @@ fn table(
     progress.tick()?;
     let mut entries = backing.entries();
     let mut files = backing.file_roots();
+    let mut written = written.iter().peekable();
     let mut failure = None;
     // Entries stream by key; acquisition order makes that position order too.
     let mut expected = 0u64;
@@ -204,6 +213,7 @@ fn table(
                     return Err(Failure::Deadline);
                 }
                 let id = entry.position;
+                let mut metadata = entry.metadata;
                 let mut count = u64::from(id != 0);
                 let content_root = match entry.kind {
                     InodeKind::Directory => entry.content_root.or(empty),
@@ -215,7 +225,14 @@ fn table(
                         let file = files.next()?.filter(|file| file.position == id);
                         let file = file.ok_or_else(malformed)?;
                         count += file.aliases;
-                        file.root
+                        match written.next_if(|index| index.position == id) {
+                            Some(index) => {
+                                metadata.mtime_seconds = index.mtime_seconds;
+                                metadata.mtime_nanoseconds = index.mtime_nanoseconds;
+                                Some(index.root)
+                            }
+                            None => file.root,
+                        }
                     }
                 };
                 return Ok(Some((
@@ -224,7 +241,7 @@ fn table(
                         kind: entry.kind,
                         namespace_ref_count: count,
                         content_root: content_root.ok_or_else(malformed)?,
-                        metadata_root: InodeMetadata::Inline(entry.metadata),
+                        metadata_root: InodeMetadata::Inline(metadata),
                     },
                 )));
             }

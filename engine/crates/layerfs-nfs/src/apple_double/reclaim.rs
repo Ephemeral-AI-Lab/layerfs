@@ -3,6 +3,7 @@ use super::companions::Orphan;
 use crate::{apple_double::spill::unlink_paths, kernel::Kernel, protocol::attributes::Status};
 use layerfs_content::filesystem::PathName;
 use layerfs_vfs::KernelReadOperation;
+use std::collections::HashSet;
 
 impl Kernel {
     /// The companion slots no name reaches any more: one whose main inode
@@ -110,9 +111,10 @@ impl Kernel {
                 (bound, dead)
             },
         );
-        let (reclaimed, spilled) = {
+        let (reclaimed, spilled, dropped) = {
             let mut companions = self.companions();
             let mut spilled = Vec::new();
+            let mut dropped = HashSet::new();
             let mut reclaimed = 0;
             for (orphan, main) in bound {
                 // Bound back to the inode the engine found, unless a call used
@@ -132,11 +134,17 @@ impl Kernel {
             for orphan in dead {
                 if companions.unchanged(&orphan) {
                     reclaimed += 1;
+                    if companions.files.contains_key(&orphan.serial) {
+                        dropped.insert(orphan.serial);
+                    }
                     spilled.extend(companions.take_serial(orphan.serial));
                 }
             }
-            (reclaimed, spilled)
+            (reclaimed, spilled, dropped)
         };
+        if !dropped.is_empty() {
+            self.table().forget_verifier_serials(&dropped);
+        }
         unlink_paths(spilled);
         reclaimed
     }

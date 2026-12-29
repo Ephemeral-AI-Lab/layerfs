@@ -6,4 +6,3 @@ mod edits;
 mod new_file_route;
 mod piece_edits;
 mod record_jobs;
-mod record_spill;

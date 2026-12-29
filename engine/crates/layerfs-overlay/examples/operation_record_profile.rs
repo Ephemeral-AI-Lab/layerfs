@@ -69,9 +69,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("PLAN {plan}");
     }
     let before = db.diagnostics();
-    assert!(db.indexed_operation_record_contains(scope, key(1, 7))?);
-    println!("CONTAINS {:?}", db.diagnostics().since(&before));
-    let before = db.diagnostics();
     let value = db
         .indexed_operation_record_get(scope, key(1, 7))?
         .ok_or("missing original value")?;
@@ -84,7 +81,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
     drop(value);
     let before = db.diagnostics();
-    let keys = db.indexed_operation_record_first_keys(scope, 2, key(2, 0).key)?;
+    let keys = db.indexed_operation_record_keys_after(scope, 2, Some(key(2, 0).key))?;
     assert_eq!(keys.len(), 64);
     println!(
         "KEYS rows={} capacity={} work={:?}",

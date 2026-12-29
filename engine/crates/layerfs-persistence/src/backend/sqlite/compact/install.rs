@@ -194,8 +194,9 @@ pub(crate) fn settle(
     stop_at(request, CompactFailpoint::DuringSettle, op, store)?;
     let record_path = op_path(store);
     // §10: this is a write to the installed Store, so it takes the writers'
-    // lane like every other. An admitted writer has no busy handler: if this
-    // transaction ran beside it, that writer would fail `Busy`. The run let
+    // lane like every other. An admitted writer waits at most 1 s when it
+    // begins: if this transaction ran beside it, that writer could fail
+    // `Busy`. The run let
     // go of its own hold after the rename, so this one queues behind whoever
     // took the lane since. A lane that cannot be taken leaves the record for
     // the next run, like a Store that could not be cleared.

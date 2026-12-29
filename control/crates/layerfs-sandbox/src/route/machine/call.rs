@@ -47,7 +47,7 @@ pub const OPS: [(Op, &str); 10] = [
     (Op::Exec, "workspace.exec"),
     (Op::ExecCancel, "workspace.cancel"),
     (Op::Commit, "workspace.commit"),
-    (Op::Unmount, "workspace.unmount"),
+    (Op::Unmount, "workspace.destroy"),
     (Op::Status, "backend.daemon.workspace.status"),
 ];
 
@@ -73,14 +73,15 @@ impl Op {
     }
 
     /// What it does with a PostgreSQL Store's URL on the side that runs it.
-    /// A mount may start a daemon that dials it (after the reach check; a
-    /// create starts none, records layout 4), a Commit reads its Branch's
-    /// head and `expected` there and a status its head: [`StoreUrl::Dialled`]. A close dials it only to end the mount
-    /// intents a forced unmount left; where the machine cannot dial it, it
-    /// hands them back to its caller, which ends them:
-    /// [`StoreUrl::Cleanup`]. Every other operation asks only the
-    /// Sandbox's daemon, which dials the URL its create gave it:
-    /// [`StoreUrl::Unused`].
+    /// A mount may start a daemon that dials it (a create starts none,
+    /// records layout 4), a Commit reads its Branch's
+    /// head and `expected` there and a status its head: [`StoreUrl::Dialled`].
+    /// A close dials it only to end the mount intents a forced unmount left;
+    /// where the machine cannot dial it, it hands them back to its caller,
+    /// which ends them: [`StoreUrl::Cleanup`]. Every other operation asks only
+    /// the Sandbox's daemon, which dials the URL its create gave it (an
+    /// unmount that reclaims a gone PostgreSQL daemon hands its intents back
+    /// to its caller to end there): [`StoreUrl::Unused`].
     pub fn store_url(self) -> StoreUrl {
         match self {
             Self::Mount | Self::Commit | Self::Status => StoreUrl::Dialled,
@@ -147,7 +148,7 @@ pub enum Call {
         place: Option<(String, String)>,
     },
     /// `sandbox.close(force)`; `held` names Workspaces the caller records
-    /// (a Sandbox it reaches directly, #535 G4).
+    /// on its own side.
     Close {
         force: bool,
         held: Option<Vec<String>>,
@@ -164,7 +165,8 @@ pub enum Call {
     /// holds at most (its Sandbox's or its machine's, D9); `target` is a
     /// host mount's `--path`, an existing empty folder the daemon mounts
     /// at (host mode); `force` ends a daemon that gave no answer in time
-    /// (one-root §3.4a) or a host daemon of another build that serves
+    /// (one-root §3.4a), one started with another address or login of its
+    /// Store (#1277) or a host daemon of another build that serves
     /// Workspaces, closing them (§3.4; a frame carries it only when true);
     /// `allow_other` asks a host mount for `allow_other` (#1207; a frame
     /// carries it only when true).
@@ -181,34 +183,27 @@ pub enum Call {
         caller: Option<String>,
     },
     /// `workspace.exec(path, command, { cwd, env, stdin })` with its exec
-    /// id; `directory` and the Workspace's id (`workspace`) from a caller
-    /// that keeps the Workspace's record and the command's (#535 G4); `cwd`
-    /// is a folder of the Workspace as a path from its root, `env` its
+    /// id; `cwd` is a folder of the Workspace as a path from its root, `env` its
     /// `K=V` variables and `stdin` its whole standard input (call surface
     /// 2.0); `tag` is the log tag of the call that asked for it, and
     /// `caller` its caller, both kept in the command's record
     /// (layerfs-project#178).
     Exec {
         path: Option<String>,
-        directory: Option<String>,
         command: Option<String>,
         cwd: Option<String>,
         env: Vec<String>,
         stdin: Option<Vec<u8>>,
         exec_id: Option<String>,
-        workspace: Option<String>,
         tag: Option<String>,
         caller: Option<String>,
     },
     /// `workspace.cancel(path, { exec })`: the command `exec_id` names, or
-    /// with none every command running in the Workspace; the Workspace's
-    /// id (`workspace`) from a caller that keeps the command's record
-    /// (#535 G4), so this side keeps none.
+    /// with none every command running in the Workspace.
     ExecCancel {
         path: Option<String>,
         exec_id: Option<String>,
         grace_ms: Option<i64>,
-        workspace: Option<String>,
     },
     /// `workspace.commit(path, { force, expected })`; a flag a caller did
     /// not send is `None`; `expected` is the Commit id (hex) the Branch's
@@ -217,15 +212,17 @@ pub enum Call {
         path: Option<String>,
         force: Option<bool>,
         expected: Option<String>,
+        /// Lookup identity assigned before dispatch.
+        attempt: Option<layerfs_history::CommitAttempt>,
         /// Who makes the Commit (#1104).
         caller: Option<String>,
+        /// Whether the call asked for its long form: the Commit is traced
+        /// and its answer has `timings` (layerfs-project#343).
+        detail: bool,
     },
-    /// `workspace.unmount(path, { discard, force })`.
-    Unmount {
-        path: Option<String>,
-        discard: Option<bool>,
-        force: Option<bool>,
-    },
+    /// Destructive unmount has its own operation name. Legacy requests
+    /// without explicit consent to destroy must fail at the wire boundary.
+    Unmount { path: Option<String> },
     /// A Workspace's status, its changes listed at or below folder `under`
     /// when it names one (call surface 2.0); given `after` (the `next` of
     /// an earlier status) or `limit`, one page of those changes.
@@ -306,8 +303,8 @@ pub struct Deploy {
 
 /// What every host operation runs on: the home (or a worker's root), the
 /// project and its Store, the Sandbox it names and how it is deployed. A
-/// call on a Sandbox the home reaches directly (#535 G4) has no Store
-/// record, path or deployment. No `Debug`: it carries the PostgreSQL
+/// call whose Sandbox names no Store has no Store record, path or
+/// deployment. No `Debug`: it carries the PostgreSQL
 /// selection, password included.
 #[derive(Clone)]
 pub struct Host {
@@ -330,18 +327,15 @@ pub struct Host {
     pub postgresql: Option<PgSelection>,
     /// The request's Commit message.
     pub message: Message,
-    /// Where a forwarded command's exec tells, while it runs, that the
-    /// command started (`{ exec_started: { stop } }`): the caller that keeps
-    /// its record records the stop handle then (layerfs-project#113).
-    pub started: Option<std::sync::mpsc::Sender<SdkValue>>,
     /// What a create's daemon adds when it cannot connect to its
     /// PostgreSQL Store's server (`layerfs_machine::platform::loopback_hint`,
     /// from the caller), never written.
     pub reach_hint: Option<String>,
-    /// The resolved servers of the Sandbox's other daemons' PostgreSQL
+    /// The full records and resolved servers of the Sandbox's other daemons'
     /// Stores (records layout 4, D3), by Store name, never written: a
-    /// Workspace call runs on its Workspace's Store ([`Host::select`]).
-    pub others: Vec<(String, PgSelection)>,
+    /// Workspace call runs on its Workspace's Store ([`Host::select`]), even
+    /// on a worker whose disk holds only a thin Store record.
+    pub others: Vec<(String, StoreRecord, Option<PgSelection>)>,
 }
 
 impl Host {
@@ -357,23 +351,27 @@ impl Host {
 
     /// The request on Store `store` and its project `project` (records
     /// layout 4: a Workspace call runs on its Workspace's Store): the
-    /// request itself when it names that Store, else that Store's record
-    /// as this side keeps it, its path, and its server when the caller
-    /// sent it among [`Self::others`]. A Store this side has no record of
-    /// is `NoSuchStore`.
+    /// request itself when it names that Store, else the full record and
+    /// server the caller sent among [`Self::others`] (falling back to that
+    /// Store's record as this side keeps it) and its path. A Store neither
+    /// carried nor recorded on this side is `NoSuchStore`.
     pub fn select(&self, store: &str, project: &str) -> Result<Host, SdkRefusal> {
         let mut host = self.clone();
         host.project = project.to_owned();
         if store == self.store {
             return Ok(host);
         }
-        let record = StoreRecord::read(&self.home, store)?.ok_or_else(|| {
-            layerfs_home::reply::outcome::refused(
-                "NoSuchStore",
-                format!("no Store named {store} on this side"),
-            )
-        })?;
-        let postgresql = (self.others.iter()).find(|(name, _)| name == store);
+        let other = (self.others.iter()).find(|(name, _, _)| name == store);
+        let record = match other {
+            Some((_, record, _)) => record.clone(),
+            None => StoreRecord::read(&self.home, store)?.ok_or_else(|| {
+                layerfs_home::reply::outcome::refused(
+                    "NoSuchStore",
+                    format!("no Store named {store} on this side"),
+                )
+            })?,
+        };
+        let postgresql = other.and_then(|(_, _, selection)| selection.clone());
         host.store_path = Some(match record.kind() {
             Ok(layerfs_protocol::StoreKind::Postgresql) => record
                 .postgresql_key(&self.home, store)
@@ -385,7 +383,7 @@ impl Host {
         });
         host.store = store.to_owned();
         host.store_record = Some(record);
-        host.postgresql = postgresql.map(|(_, selection)| selection.clone());
+        host.postgresql = postgresql;
         Ok(host)
     }
 }

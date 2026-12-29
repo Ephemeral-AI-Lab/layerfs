@@ -23,12 +23,14 @@ mod sandbox;
 /// where nothing can own it (spec v20).
 pub mod sweep;
 mod tombstone;
+mod turn;
 #[doc(hidden)]
 pub mod unmount_guard;
 mod workspace;
 
-pub use daemon::{Carrier, DaemonRecord, Forward, Local};
+pub use daemon::{DaemonRecord, Local};
 pub use entry::DaemonEntry;
+pub(crate) use sandbox::lock_within;
 pub use sandbox::{
     incomplete_create_refusal, lock, lock_in, mount_place, sandbox, sandboxes, SandboxRecord,
     LAYOUT,
@@ -36,4 +38,4 @@ pub use sandbox::{
 pub use tombstone::{
     drop_retired, retire, retire_in, retire_reported, unretired, SandboxTombstone,
 };
-pub use workspace::WorkspaceRecord;
+pub use workspace::{WorkspaceRecord, WorkspaceScope};

@@ -7,6 +7,7 @@
 //! untyped request had. What opens its Store is [`Host::open_args`].
 use super::call::{Call, Deploy, Host, Message, Op, Started};
 use crate::deploy::Choice;
+use crate::record::WorkspaceScope;
 use layerfs_home::reply::outcome::refused;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store::admin::open::args::{OpenArgs, PgSelection};
@@ -33,17 +34,15 @@ pub struct Sent {
     pub choice: Choice,
     /// A PostgreSQL Store's server, resolved by the caller (#535 §7.4).
     pub postgresql: Option<PgSelection>,
-    /// The machine a PostgreSQL reach check names.
-    pub machine: Option<String>,
-    /// What a failed reach check suggests.
+    /// What a daemon that cannot reach its PostgreSQL server suggests.
     pub reach_hint: Option<String>,
     /// The Sandbox's other daemons' Stores (records layout 4, D3): each
     /// one's record and, for a PostgreSQL Store an operation dials, its
     /// resolved server.
     pub others: Vec<(String, StoreRecord, Option<PgSelection>)>,
-    /// The project a folder-scoped Workspace call's Workspace must be of
+    /// The scope a folder-scoped Workspace call's Workspace must be of
     /// (D4), checked by the worker before any effect.
-    pub scope: Option<String>,
+    pub scope: Option<WorkspaceScope>,
 }
 
 fn text(value: &str) -> SdkValue {
@@ -131,18 +130,15 @@ fn fields(call: &Call, sent: &Message, sandbox: Option<&str>) -> Vec<(&'static s
         }
         Call::Exec {
             path,
-            directory,
             command,
             cwd,
             env,
             stdin,
             exec_id,
-            workspace,
             tag,
             caller,
         } => {
             fields.push(("path", opt(path)));
-            fields.extend(directory.as_deref().map(|d| ("directory", text(d))));
             fields.push(("command", opt(command)));
             fields.extend(message(sent).map(|m| ("message", m)));
             said = true;
@@ -153,7 +149,6 @@ fn fields(call: &Call, sent: &Message, sandbox: Option<&str>) -> Vec<(&'static s
             }
             fields.extend(stdin.clone().map(|bytes| ("stdin", SdkValue::Bytes(bytes))));
             fields.extend(exec_id.as_deref().map(|id| ("execId", text(id))));
-            fields.extend(workspace.as_deref().map(|w| ("workspace", text(w))));
             fields.extend(tag.as_deref().map(|t| ("tag", text(t))));
             fields.extend(caller.as_deref().map(|c| ("caller", text(c))));
         }
@@ -161,35 +156,33 @@ fn fields(call: &Call, sent: &Message, sandbox: Option<&str>) -> Vec<(&'static s
             path,
             exec_id,
             grace_ms,
-            workspace,
         } => {
             fields.push(("path", opt(path)));
             fields.push(("execId", opt(exec_id)));
             fields.extend(grace_ms.map(|ms| ("graceMs", SdkValue::Int(ms))));
-            fields.extend(workspace.as_deref().map(|w| ("workspace", text(w))));
         }
         Call::Commit {
             path,
             force,
             expected,
+            attempt,
             caller,
+            detail,
         } => {
             fields.push(("path", opt(path)));
             fields.extend(message(sent).map(|m| ("message", m)));
             said = true;
             fields.extend(force.map(|f| ("force", SdkValue::Bool(f))));
             fields.extend(expected.as_deref().map(|e| ("expected", text(e))));
+            fields.extend(
+                attempt
+                    .as_ref()
+                    .map(|id| ("attempt", text(&layerfs_protocol::sdk::hex(id.as_slice())))),
+            );
             fields.extend(caller.as_deref().map(|a| ("caller", text(a))));
+            fields.extend(detail.then_some(("detail", SdkValue::Bool(true))));
         }
-        Call::Unmount {
-            path,
-            discard,
-            force,
-        } => {
-            fields.push(("path", opt(path)));
-            fields.extend(discard.map(|d| ("discard", SdkValue::Bool(d))));
-            fields.extend(force.map(|f| ("force", SdkValue::Bool(f))));
-        }
+        Call::Unmount { path } => fields.push(("path", opt(path))),
     }
     if !said {
         fields.extend(message(sent).map(|m| ("message", m)));
@@ -207,7 +200,16 @@ pub fn encode(sent: &Sent) -> Result<SdkValue, SdkRefusal> {
         crate::route::machine::dispatch::checked(&sent.message)?;
     }
     let mut frame = vec![
-        ("op", text(sent.call.op().name())),
+        // Older workers ignore unknown fields. Refuse there before Commit instead.
+        (
+            "op",
+            text(match &sent.call {
+                Call::Commit {
+                    attempt: Some(_), ..
+                } => "workspace.commit_attempt",
+                other => other.op().name(),
+            }),
+        ),
         ("store", text(&sent.store)),
         ("project", text(&sent.project)),
         ("store_record", sent.store_record.to_record().clone()),
@@ -216,8 +218,7 @@ pub fn encode(sent: &Sent) -> Result<SdkValue, SdkRefusal> {
     ];
     if let Some(postgresql) = &sent.postgresql {
         frame.push(("postgresql", postgresql.encode()));
-        // what the worker's reach check names and suggests
-        frame.extend(sent.machine.as_deref().map(|m| ("machine", text(m))));
+        // what a dial from there that made no connection suggests
         frame.extend(sent.reach_hint.as_deref().map(|h| ("reach_hint", text(h))));
     }
     if !sent.others.is_empty() {
@@ -233,7 +234,7 @@ pub fn encode(sent: &Sent) -> Result<SdkValue, SdkRefusal> {
             .collect();
         frame.push(("others", SdkValue::List(others)));
     }
-    frame.extend(sent.scope.as_deref().map(|scope| ("scope", text(scope))));
+    frame.extend((sent.scope.as_ref()).map(|scope| ("scope", text(&scope.to_string()))));
     let more = fields(&sent.call, &sent.message, sent.sandbox.as_deref());
     frame.push(("more", map(more)));
     Ok(map(frame))
@@ -251,17 +252,24 @@ fn choice(choice: &Choice) -> SdkValue {
 
 /// The host operation a worker is sent (`sandbox.host`'s arguments
 /// `frame`): refused before any effect when it names no operation the
-/// worker runs. Every other field is read as sent and checked where it is
+/// worker runs, or a `scope` that cannot be read, which would otherwise go
+/// unchecked. Every other field is read as sent and checked where it is
 /// used.
 pub fn decode(frame: &SdkValue) -> Result<Sent, SdkRefusal> {
     let op = frame
         .get_text("op")
         .ok_or_else(|| refused("InvalidInput", "operation name"))?;
-    let Some(op) = Op::parse(op) else {
+    let identified = op == "workspace.commit_attempt";
+    let Some(op) = Op::parse(if identified { Op::Commit.name() } else { op }) else {
         return Err(refused(
             "InvalidInput",
             format!("the worker runs no Sandbox operation {op}"),
         ));
+    };
+    let scope = match frame.get("scope") {
+        None => None,
+        Some(SdkValue::Text(scope)) => Some(WorkspaceScope::parse(scope)?),
+        Some(_) => return Err(refused("InvalidInput", "scope must be text")),
     };
     let store = frame.get_text("store").unwrap_or("").to_owned();
     let project = frame.get_text("project").unwrap_or("").to_owned();
@@ -288,9 +296,20 @@ pub fn decode(frame: &SdkValue) -> Result<Sent, SdkRefusal> {
     };
     let sent_project = frame.get("project_record").cloned().unwrap_or_default();
     let more = frame.get("more").cloned().unwrap_or_default();
+    let attempt = if identified {
+        let id = more
+            .get_text("attempt")
+            .and_then(layerfs_protocol::sdk::commit_attempt)
+            .ok_or_else(|| refused("InvalidInput", "invalid Commit attempt"))?;
+        Some(id)
+    } else if op == Op::Commit && more.get("attempt").is_some() {
+        return Err(refused("InvalidInput", "unexpected Commit attempt"));
+    } else {
+        None
+    };
     let deploy = frame.get("deploy").cloned().unwrap_or_default();
     Ok(Sent {
-        call: call(op, &more),
+        call: call(op, &more, attempt),
         message: Message::read(more.get("message")),
         sandbox: more.get_text("sandbox").map(str::to_owned),
         store_record: StoreRecord::from_record(&store, record),
@@ -303,16 +322,15 @@ pub fn decode(frame: &SdkValue) -> Result<Sent, SdkRefusal> {
             archive: deploy.get_text("archive").map(str::to_owned),
         },
         postgresql: frame.get("postgresql").map(PgSelection::read),
-        machine: frame.get_text("machine").map(str::to_owned),
         reach_hint: frame.get_text("reach_hint").map(str::to_owned),
         others,
-        scope: frame.get_text("scope").map(str::to_owned),
+        scope,
     })
 }
 
 /// Operation `op`'s fields from a request's `more`, read as the untyped
 /// request read them.
-fn call(op: Op, more: &SdkValue) -> Call {
+fn call(op: Op, more: &SdkValue, attempt: Option<layerfs_history::CommitAttempt>) -> Call {
     let text = |name: &str| more.get_text(name).map(str::to_owned);
     let flag = |name: &str| more.get(name).map(|_| more.get_bool(name));
     match op {
@@ -350,7 +368,6 @@ fn call(op: Op, more: &SdkValue) -> Call {
         },
         Op::Exec => Call::Exec {
             path: text("path"),
-            directory: text("directory"),
             command: text("command"),
             cwd: text("cwd"),
             env: match more.get("env") {
@@ -368,7 +385,6 @@ fn call(op: Op, more: &SdkValue) -> Call {
                 _ => None,
             },
             exec_id: text("execId"),
-            workspace: text("workspace"),
             tag: text("tag"),
             caller: text("caller"),
         },
@@ -376,19 +392,16 @@ fn call(op: Op, more: &SdkValue) -> Call {
             path: text("path"),
             exec_id: text("execId"),
             grace_ms: more.get_int("graceMs"),
-            workspace: text("workspace"),
         },
         Op::Commit => Call::Commit {
+            attempt,
             path: text("path"),
             expected: text("expected"),
             force: flag("force"),
             caller: text("caller"),
+            detail: more.get_bool("detail"),
         },
-        Op::Unmount => Call::Unmount {
-            path: text("path"),
-            discard: flag("discard"),
-            force: flag("force"),
-        },
+        Op::Unmount => Call::Unmount { path: text("path") },
         Op::Status => Call::Status {
             path: text("path"),
             under: text("under"),

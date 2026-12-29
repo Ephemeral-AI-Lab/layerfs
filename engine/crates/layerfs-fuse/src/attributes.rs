@@ -5,6 +5,16 @@ use layerfs_vfs::requests::Declined;
 use layerfs_vfs::{inode_number, inode_serial, InodeNumberRefusal, Refusal, ViewStat};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// The buffer an empty regular file suggests (`st_blksize`): a program that
+/// opens one is about to write it. Those that follow the suggestion (Python's
+/// files) then write 64 KiB a request instead of one page, and C's stdio fills
+/// its whole 8 KiB. It says nothing about how a file is stored.
+pub const EMPTY_FILE_BUFFER_BYTES: u32 = 64 * 1024;
+/// The same for every other file: one page. A program that seeks in a file
+/// fills its whole buffer each time, and glibc's `opendir` allocates what a
+/// directory suggests, beyond its own 32 KiB.
+pub(crate) const PAGE_BUFFER_BYTES: u32 = 4096;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Identity {
     pub root: u64,
@@ -32,18 +42,12 @@ impl Identity {
             InodeKind::Symlink => FileType::Symlink,
         };
         let nlink = if kind == FileType::Directory {
-            // A directory's count is projected, not stored: 0 once it is
-            // removed; while it has a name (the root always has) its own
-            // name and its `.`, plus the `..` of each child directory. The
-            // namespace reference count is not part of it.
+            // Projected directory link count: 0 once a non-root directory is
+            // removed, else 1 (root included).
             if value.namespace_refs == 0 && value.serial != self.root {
                 0
             } else {
-                value
-                    .subdirs
-                    .checked_add(2)
-                    .and_then(|links| u32::try_from(links).ok())
-                    .ok_or(Errno::EOVERFLOW)?
+                1
             }
         } else {
             u32::try_from(value.namespace_refs).map_err(|_| Errno::EOVERFLOW)?
@@ -63,7 +67,10 @@ impl Identity {
             uid: self.uid,
             gid: self.gid,
             rdev: 0,
-            blksize: 4096,
+            blksize: match (kind, value.logical_len) {
+                (FileType::RegularFile, 0) => EMPTY_FILE_BUFFER_BYTES,
+                _ => PAGE_BUFFER_BYTES,
+            },
             flags: 0,
         })
     }

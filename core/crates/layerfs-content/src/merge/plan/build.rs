@@ -14,9 +14,10 @@ use layerfs_telemetry::timer::{Active, TimingScope};
 
 use super::rows::{PlanCounts, PlanRows};
 use super::spill::{single, Spill, ASSIGNED, FRESH, VALUE};
-use crate::compare::tree::{same_value, EntryFacts};
+use crate::compare::tree::same_value;
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::construction::operation::update_filesystem_streamed_backed;
+use crate::filesystem::tree::entries::EntryFacts;
 use crate::filesystem::{FilesystemObjects, FilesystemRootId};
 use crate::merge::decide::entries::Resolver;
 use crate::object::inode_leaf::{
@@ -91,7 +92,7 @@ impl<'s, 'r> Plan<'s, 'r> {
 pub(crate) fn finish(
     objects: &mut FilesystemObjects<'_>,
     base: FilesystemRootId,
-    tree: crate::compare::TreeTable,
+    tree: crate::filesystem::tree::entries::TreeTable,
     mut plan: Plan<'_, '_>,
     timing: &TimingScope<'_, Active>,
 ) -> ContentResult<FilesystemRootId> {
@@ -231,9 +232,25 @@ impl Plan<'_, '_> {
         Ok(serial)
     }
 
+    /// True when a decision at a name gave `serial` its value.
+    pub(crate) fn given(&self, serial: u64) -> ContentResult<bool> {
+        if !self.assigned.may_hold(serial) {
+            return Ok(false);
+        }
+        let given = self.spill.get(ASSIGNED, single(serial))?;
+        let given = given.as_deref().map(assigned_entries).transpose()?;
+        Ok(given.is_some_and(|given| given.iter().any(|(_, held)| *held == serial)))
+    }
+
     /// True when the plan holds a final value for `serial`.
     pub(crate) fn valued(&self, serial: u64) -> ContentResult<bool> {
         Ok(self.spill.get(VALUE, single(serial))?.is_some())
+    }
+
+    /// The final value the plan holds for `serial`.
+    pub(crate) fn planned(&self, serial: u64) -> ContentResult<Option<InodeValue>> {
+        let bytes = self.spill.get(VALUE, single(serial))?;
+        bytes.map(|bytes| decode_inode_value(&bytes)).transpose()
     }
 
     /// Adds one assignment to a source serial's record.

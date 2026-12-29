@@ -69,7 +69,7 @@ fn huge_kernel_namespace_is_complete_after_install() {
     )));
 }
 #[test]
-fn dense_500000000_kernel_bytes_survive_install() {
+fn dense_kernel_bytes_survive_install() {
     proof(fixture::Shape::Dense)
 }
 #[test]

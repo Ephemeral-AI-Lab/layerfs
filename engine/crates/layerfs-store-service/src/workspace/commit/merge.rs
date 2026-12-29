@@ -2,16 +2,24 @@
 //! a Branch head that moved since the Workspace was bound, and a conflicted
 //! Workspace is refused while its marker blocks remain.
 use crate::store::{BoundWorkspace, CommitError, MergeReport};
-use layerfs_content::object::inode_leaf::InodeKind;
+use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::{
-    compare::{binding_changes, inode_changes, root_changes, DifferenceWork, TreeTable},
+    compare::{
+        inode_changes, listing_changes, root_changes, ChangedDirectory, DifferenceWork,
+        DIRECTORY_WINDOW,
+    },
+    filesystem::tree::entries::TreeTable,
     filesystem::FilesystemRootId,
-    merge::{merge_roots, paths_with_markers, LoadedRules, MergeInput, RulesFrom, WalkSide},
+    merge::{
+        merge_roots, stamp_workspace_merge, Conflict, LoadedRules, MarkedFiles, MergeInput,
+        RulesFrom, WalkSide, WorkspaceMergeTime,
+    },
     ContentError, ContentResult,
 };
-use layerfs_content::{AuthenticatedObjects, ObjectId};
-use layerfs_history::BranchSnapshot;
+use layerfs_content::{AuthenticatedObjects, IndexedEditBacking, ObjectId};
+use layerfs_history::{BranchSnapshot, CommitVia};
 use layerfs_storage::Save;
+use layerfs_telemetry::timer::{Active, TimingScope};
 use layerfs_vfs::{InodeSerials, WorkspaceError};
 
 /// Serials one reservation takes while a merge needs fresh ones.
@@ -23,21 +31,40 @@ const WRITTEN_PATHS: usize = 4096;
 /// stays short and grows with that change, never with the tree.
 pub const LANE_MERGE_PATHS: usize = 1024;
 
+/// What a conflicted merge wrote into the Workspace.
+#[derive(Default)]
+pub(super) struct Written {
+    /// Changed paths, and whether some may be missing.
+    pub(super) paths: Vec<String>,
+    pub(super) truncated: bool,
+    /// The files that got marker blocks.
+    pub(super) marked: MarkedFiles,
+}
+
 /// Compares what the Workspace showed with the root a conflict will install.
+/// `verdicts` are those of the merge that made `installed`.
 pub(super) fn written_paths(
     reader: &dyn AuthenticatedObjects,
     shown: FilesystemRootId,
     installed: FilesystemRootId,
-) -> Result<(Vec<String>, bool), CommitError> {
+    verdicts: &[(ObjectId, bool)],
+    conflicts: &[Conflict],
+) -> Result<Written, CommitError> {
     let changes = root_changes(reader, shown, installed, WRITTEN_PATHS).map_err(content)?;
+    let marked = MarkedFiles::find(reader, shown, installed, verdicts, &changes, conflicts)
+        .map_err(content)?;
     let paths = changes.entries.into_iter().map(|change| change.path);
-    Ok((paths.collect(), changes.truncated))
+    Ok(Written {
+        paths: paths.collect(),
+        truncated: changes.truncated,
+        marked,
+    })
 }
 
 /// A Workspace whose local base or next merge base is not its history
 /// binding's root. A conflicted Workspace: its local base is the merge with
 /// markers, while its history binding is the head it merged with. A
-/// writeback Workspace whose published merge folded back (`resolve.rs`):
+/// writeback Workspace whose published merge folded back (`settle.rs`):
 /// its local base stays, and its next merge is made against the candidate
 /// root of the capture that publication holds, so only what the Workspace
 /// wrote since and what the head gained since are merged.
@@ -52,6 +79,10 @@ pub struct PendingMerge {
     pub local_root: ObjectId,
     /// Paths that conflicted.
     pub conflicted: Vec<String>,
+    /// The files the merge wrote marker blocks into, followed through
+    /// renames and hard links that `conflicted` does not name; each check
+    /// that refuses adds where it found one.
+    pub marked: MarkedFiles,
     /// The next merge's base in place of the history binding's root: a
     /// candidate root, above the frontier, so no marker hides anything in
     /// it.
@@ -96,7 +127,8 @@ impl BoundWorkspace {
     }
 
     /// Refuses a candidate whose previously conflicted files still hold a
-    /// complete marker block.
+    /// complete marker block, wherever they are in it
+    /// ([`MarkedFiles::check`]).
     pub(super) fn refuse_markers(
         &self,
         save: &Save<'_>,
@@ -104,26 +136,29 @@ impl BoundWorkspace {
     ) -> Result<(), CommitError> {
         let poisoned = || CommitError::Workspace(WorkspaceError::BindingPoisoned);
         // Copied under the lock and scanned after it: no Store read holds it.
-        let (conflicted, known) = match self.pending.lock().map_err(|_| poisoned())?.as_ref() {
-            Some(pending) => (pending.conflicted.clone(), pending.verdicts.clone()),
-            None => return Ok(()),
-        };
-        let scanned = crate::telemetry::timed("markers", |timing| {
-            paths_with_markers(save, candidate, &conflicted, &known, timing)
+        let (merged, conflicted, files, known) =
+            match self.pending.lock().map_err(|_| poisoned())?.as_ref() {
+                Some(pending) => (
+                    FilesystemRootId(pending.local_root),
+                    pending.conflicted.clone(),
+                    pending.marked.clone(),
+                    pending.verdicts.clone(),
+                ),
+                None => return Ok(()),
+            };
+        let checked = crate::telemetry::timed("markers", |timing| {
+            files.check(save, merged, candidate, &conflicted, &known, timing)
         });
-        let scanned = scanned.map_err(content)?;
-        let mut verdicts: Vec<_> = scanned.iter().map(|&(_, root, m)| (root, m)).collect();
-        verdicts.sort_unstable();
-        verdicts.dedup();
+        let checked = checked.map_err(content)?;
         let mut pending = self.pending.lock().map_err(|_| poisoned())?;
         if let Some(pending) = pending.as_mut().filter(|p| p.conflicted == conflicted) {
-            pending.verdicts = verdicts;
+            pending.verdicts = checked.verdicts;
+            pending.marked = checked.files;
         }
-        let marked: Vec<_> = scanned.into_iter().filter(|s| s.2).map(|s| s.0).collect();
-        if marked.is_empty() {
+        if checked.marked.is_empty() {
             Ok(())
         } else {
-            Err(CommitError::Markers(marked))
+            Err(CommitError::Markers(checked.marked))
         }
     }
 
@@ -132,13 +167,15 @@ impl BoundWorkspace {
     /// base a fold-back left ([`PendingMerge::merge_base`]). Merged files
     /// and the merged root go into the same Save. Runs before the
     /// publication lane; its build state goes to merge records in the
-    /// Store file.
+    /// Store file. Files whose content the merge changed get the merge's
+    /// time ([`Self::stamp_merged`]).
     pub(super) fn merge_candidate(
         &self,
         save: &Save<'_>,
         bound: &BranchSnapshot,
         current: &BranchSnapshot,
         candidate: FilesystemRootId,
+        via: CommitVia,
     ) -> Result<(FilesystemRootId, MergeReport, Option<LoadedRules>), CommitError> {
         let over = self
             .pending
@@ -147,19 +184,23 @@ impl BoundWorkspace {
             .as_ref()
             .and_then(|pending| pending.merge_base)
             .map(FilesystemRootId);
-        self.merge_stage(save, bound, current, candidate, candidate, None, over, None)
+        self.merge_stage(
+            save, bound, current, candidate, candidate, None, over, None, via,
+        )
     }
 
     /// The in-lane step (#355): the head moved from `merged_with` to
     /// `current` after the merge, so only the changes between those two heads
-    /// are merged into `result`, in memory and without merge records. More
-    /// than [`LANE_MERGE_PATHS`] changed serials to decide is refused `LaneMerge`;
-    /// a text file both sides changed past the lane's text bound but within
-    /// the merge's is refused `LaneText` (#1265): the next Commit decides it
-    /// before the lane.
+    /// are merged into `result`, in memory and without merge records; only
+    /// taking hidden paths out of a head from before their hide uses records
+    /// (`whiteout::derive_root`). More than [`LANE_MERGE_PATHS`] changed
+    /// serials to decide is refused `LaneMerge`; a text file both sides
+    /// changed past the lane's text bound but within the merge's is refused
+    /// `LaneText` (#1265): the next Commit decides it before the lane.
     /// `rules` are what the merge before the lane loaded: the step reuses
     /// them when every rule file still carries the same identity at the
     /// head, and loads again otherwise (#341).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn merge_in_lane(
         &self,
         save: &Save<'_>,
@@ -168,6 +209,7 @@ impl BoundWorkspace {
         result: FilesystemRootId,
         candidate: FilesystemRootId,
         rules: Option<&LoadedRules>,
+        via: CommitVia,
     ) -> Result<(FilesystemRootId, MergeReport), CommitError> {
         let merged = self.merge_stage(
             save,
@@ -178,6 +220,7 @@ impl BoundWorkspace {
             Some(LANE_MERGE_PATHS),
             None,
             rules,
+            via,
         );
         match &merged {
             Ok((_, report, _)) => self.store.note_lane(report.lane_paths),
@@ -209,6 +252,7 @@ impl BoundWorkspace {
         lane: Option<usize>,
         over: Option<FilesystemRootId>,
         reuse_rules: Option<&LoadedRules>,
+        via: CommitVia,
     ) -> Result<(FilesystemRootId, MergeReport, Option<LoadedRules>), CommitError> {
         let ports = self.store.ports(bound.scope);
         let mut range = (0u64, 0u64);
@@ -298,12 +342,16 @@ impl BoundWorkspace {
             }),
         };
         let (merged, scratch) = merged.map_err(|error| CommitError::Storage(error.into()))?;
-        let merged = match (merged, refused) {
+        let mut merged = match (merged, refused) {
             (Ok(merged), _) => {
                 self.store.note_merge(&merged);
                 merged
             }
-            (Err(_), Some(error)) => return Err(CommitError::Workspace(error)),
+            // The refused reservation's own cause, as a construction keeps it:
+            // a definite refusal changed nothing and is not uncertain.
+            (Err(label), Some(error)) => {
+                return Err(super::captured::original_cause(label, Some(error), || None))
+            }
             (Err(_), None) if scratch.is_some() => {
                 let failure = scratch.expect("checked failure");
                 return Err(CommitError::Storage(failure.into()));
@@ -347,10 +395,30 @@ impl BoundWorkspace {
                 })
             }
         };
-        let (written, written_truncated) = if merged.clean() || lane.is_some() {
-            (Vec::new(), false)
+        let stamped = self.stamp_merged(
+            save,
+            &WorkspaceMergeTime {
+                base,
+                shown: ours,
+                merged: merged.root,
+                time: merge_clock()?,
+                // A `file` call's private Workspace is built in by nobody:
+                // what others committed keeps the times they gave it.
+                head: (via == CommitVia::Files).then_some(other),
+                rules: merged.rules.as_ref().or(reuse_rules),
+                hints: Some(&hints),
+                lane,
+            },
+        );
+        if let Some(error) = hints.failure.take() {
+            return Err(CommitError::History(error));
+        }
+        let untimed = std::mem::replace(&mut merged.root, stamped?);
+        let written = if merged.clean() || lane.is_some() {
+            Written::default()
         } else {
-            written_paths(save, shown, merged.root)?
+            let (verdicts, conflicts) = (&merged.verdicts, &merged.conflicts);
+            written_paths(save, shown, merged.root, verdicts, conflicts)?
         };
         Ok((
             merged.root,
@@ -360,13 +428,71 @@ impl BoundWorkspace {
                 conflicts: merged.conflicts,
                 lww: merged.lww,
                 verdicts: merged.verdicts,
-                written,
-                written_truncated,
+                written: written.paths,
+                written_truncated: written.truncated,
+                marked: written.marked,
                 lane_paths: lane.map(|_| merged.decided),
+                untimed,
             },
             merged.rules,
         ))
     }
+
+    /// Gives each file whose content a merge changed from what the Workspace
+    /// showed the merge's time (#1409): a build made before the merge must
+    /// not look newer than a source the merge brought in. Everything else
+    /// keeps its merged time, and a merge that changed no content its root.
+    fn stamp_merged(
+        &self,
+        save: &Save<'_>,
+        input: &WorkspaceMergeTime<'_>,
+    ) -> Result<FilesystemRootId, CommitError> {
+        fn stamp(
+            save: &Save<'_>,
+            input: &WorkspaceMergeTime<'_>,
+            records: Option<&mut dyn IndexedEditBacking>,
+            timing: &TimingScope<'_, Active>,
+        ) -> ContentResult<FilesystemRootId> {
+            stamp_workspace_merge(save, &mut save.sink(), input, records, timing)
+        }
+        let (stamped, scratch) = if input.lane.is_some() {
+            let stamped = crate::telemetry::timed("merge.lane.time", |timing| {
+                stamp(save, input, None, timing)
+            });
+            (stamped, None)
+        } else {
+            crate::telemetry::timed("merge.time", |timing| {
+                self.store
+                    .merge_records(|records| stamp(save, input, Some(records), timing))
+            })
+            .map_err(|error| CommitError::Storage(error.into()))?
+        };
+        stamped.map_err(|error| match (scratch, save.take_failure()) {
+            (Some(failure), _) => CommitError::Storage(failure.into()),
+            (None, Some(failure)) => CommitError::Storage(failure),
+            (None, None) => match error {
+                ContentError::BoundedCapacityExceeded {
+                    what: "merge.bound",
+                    limit,
+                    actual,
+                } => CommitError::LaneMerge {
+                    paths: actual,
+                    limit,
+                },
+                error => content(error),
+            },
+        })
+    }
+}
+
+/// The wall clock a merge gives the files it changed.
+fn merge_clock() -> Result<(i64, u32), CommitError> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| CommitError::Context("merge clock before 1970"))?;
+    let seconds =
+        i64::try_from(now.as_secs()).map_err(|_| CommitError::Context("merge clock range"))?;
+    Ok((seconds, now.subsec_nanos()))
 }
 
 /// One kernel cache entry an install made stale.
@@ -391,7 +517,9 @@ impl BoundWorkspace {
     /// that the installed root changed: every inode whose value changed or
     /// vanished, and every rebound name of a directory present in both. An
     /// inode only the installed root has is not visited; nothing could have
-    /// cached it. The walk streams; it holds no list of the changes.
+    /// cached it. The walk streams: the names come after the inodes of their
+    /// window of [`DIRECTORY_WINDOW`] directories, whose listings are read
+    /// together, and no more of the changes than that window is held.
     pub fn stale_after_install(
         &self,
         shown: ObjectId,
@@ -407,42 +535,50 @@ impl BoundWorkspace {
             open(installed).map_err(StaleError::Content)?,
         );
         let mut visited = None;
+        let mut visit = |stale: Stale<'_>| {
+            visit(stale).map_err(|error| {
+                visited = Some(error);
+                ContentError::OutputRejected
+            })
+        };
+        let mut listings: Vec<ChangedDirectory> = Vec::new();
         let mut work = DifferenceWork::default();
         let walked = inode_changes(reader, &before, &after, &mut work, |serial, was, now| {
             let Some(was) = was else { return Ok(()) };
-            if let Err(error) = visit(Stale::Inode(serial)) {
-                visited = Some(error);
-                return Err(ContentError::OutputRejected);
-            }
-            let Some(now) = now
-                .filter(|now| now.kind == InodeKind::Directory && was.kind == InodeKind::Directory)
-            else {
-                return Ok(());
+            visit(Stale::Inode(serial))?;
+            let listing = |value: &InodeValue| {
+                (value.kind == InodeKind::Directory).then_some(value.content_root)
             };
-            let mut inner = DifferenceWork::default();
-            binding_changes(
-                reader,
-                Some(was.content_root),
-                Some(now.content_root),
-                &mut inner,
-                |name, _, _| {
-                    visit(Stale::Entry {
-                        parent: serial,
-                        name: name.as_str(),
-                    })
-                    .map_err(|error| {
-                        visited = Some(error);
-                        ContentError::OutputRejected
-                    })
-                },
-            )
-        });
+            match (listing(was), now.and_then(listing)) {
+                (Some(was), Some(now)) if was != now => listings.push((serial, Some(was), now)),
+                _ => return Ok(()),
+            }
+            if listings.len() == DIRECTORY_WINDOW {
+                stale_names(reader, &mut listings, &mut visit)?;
+            }
+            Ok(())
+        })
+        .and_then(|()| stale_names(reader, &mut listings, &mut visit));
         match (walked, visited) {
             (_, Some(error)) => Err(StaleError::Visit(error)),
             (Err(error), None) => Err(StaleError::Content(error)),
             (Ok(()), None) => Ok(()),
         }
     }
+}
+
+/// Visits the rebound names of one window of directories and empties it.
+fn stale_names(
+    reader: &dyn AuthenticatedObjects,
+    listings: &mut Vec<ChangedDirectory>,
+    visit: &mut impl FnMut(Stale<'_>) -> Result<(), ContentError>,
+) -> Result<(), ContentError> {
+    listing_changes(reader, listings, |parent, name, _, _| {
+        let name = name.as_str();
+        visit(Stale::Entry { parent, name })
+    })?;
+    listings.clear();
+    Ok(())
 }
 
 fn content(error: ContentError) -> CommitError {

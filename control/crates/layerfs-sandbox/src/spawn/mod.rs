@@ -4,8 +4,8 @@
 //! operating-system facts live in the one backend that runs on each OS;
 //! `os` re-exports them for this module: `backend::process::macos` (the
 //! `mount` table, `umount -f`) or `backend::namespaces::linux` (the
-//! `mountinfo` table, a lazy `MNT_DETACH`). Process identity
-//! (`LocalProcess`) is `layerfs_os::process` (layerfs-project#112).
+//! `mountinfo` table). Process identity (`LocalProcess`) is
+//! `layerfs_os::process` (layerfs-project#112).
 //! `confined` is what an inspection read uses of the filesystem
 //! (layerfs-project#178).
 mod daemon;
@@ -20,7 +20,7 @@ pub(crate) use crate::backend::process::macos as os;
 pub(crate) use daemon::LOG;
 pub(crate) use daemon::TEMPLATE;
 pub use daemon::{Local, LocalPaths, LocalPhase, NEW_SESSION};
-pub use streams::POST_EXIT_DRAIN;
+pub use streams::{Ended, POST_EXIT_DRAIN};
 
 /// The mount points at or under `directory` in this process's mount table,
 /// deepest first (`mountinfo` on Linux, `mount`'s listing on macOS). Nothing

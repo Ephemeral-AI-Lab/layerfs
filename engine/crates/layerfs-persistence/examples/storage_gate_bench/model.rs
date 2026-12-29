@@ -7,7 +7,7 @@
 //!    objects whose role has references (FileState, extent nodes) are read
 //!    and their references decoded (`decode_references`); leaves (chunks,
 //!    WholeFile payloads) are not opened. Locations come from the bench's own
-//!    SQL over `object_location` (by full id, through the prefix index).
+//!    SQL over `object_location` (by full id, through the unique id key).
 //! 2. **Delta chains.** For every needed object, its stored record header is
 //!    decoded with the decoder's own edge reader (`ChainBases::base_of`) over
 //!    whole pack bodies fetched by the bench's own SQL, and each base is
@@ -103,8 +103,7 @@ impl BenchSource {
                     &format!(
                         "/*gate-monitor*/ SELECT x.object_id,x.role::int4,x.canonical_length,x.pack_id,x.group_number::int4,x.record_number::int4 \
                          FROM unnest($1::bytea[]) k(i) CROSS JOIN LATERAL (SELECT * FROM {s}.object_location x \
-                         WHERE ('x'||encode(substring(x.object_id FROM 1 FOR 8),'hex'))::bit(64)::bigint = \
-                         ('x'||encode(substring(k.i FROM 1 FOR 8),'hex'))::bit(64)::bigint AND x.object_id=k.i OFFSET 0) x",
+                         WHERE x.object_id=k.i OFFSET 0) x",
                         s = self.schema
                     ),
                     &[&raw],

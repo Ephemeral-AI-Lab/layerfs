@@ -15,7 +15,7 @@
 //!
 //! The only `unsafe` of this crate on Linux: the two `prctl` calls in the
 //! command's process, between fork and exec, and the helper's `clone3`
-//! ([`OneThread::fork_into`]), which creates the helper inside its
+//! ([`OneThread::fork_into`]), which creates a daemon's start inside its
 //! Sandbox's cgroup and each command inside its own (layerfs-project#113)
 //! without moving a process. No seccomp crate is used.
 use nix::{
@@ -301,4 +301,67 @@ fn install(filter: &[sock_filter]) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Restores the default handling of every signal a Sandbox's creator could
+/// have changed (1 to 31 and 34 to 64; 32 and 33 are the C library's own
+/// `SIGCANCEL` and `SIGSETXID` and stay as they are, and `SIGKILL` and
+/// `SIGSTOP` cannot be changed), empties this thread's signal mask, and keeps
+/// `SIGPIPE` ignored for the stage itself.
+///
+/// The outer init stage calls it before it starts anything, so an ignored
+/// signal of whoever created the Sandbox is not the disposition of the stage,
+/// its inner stage or its commands. An ignored `SIGCHLD` in particular makes
+/// the kernel reap a command without telling the stage, so the command's
+/// Exec would wait forever for an end nobody says (F6). `SIGPIPE` is not
+/// defaulted: the stage says how a command ended by writing a pipe whose
+/// asker is gone, which must answer `EPIPE` rather than end the stage; a
+/// command's process gets the default back from `Command` before its exec.
+#[allow(unsafe_code)]
+pub fn default_signals() -> io::Result<()> {
+    for signal in (1..=31).chain(34..=64) {
+        if matches!(signal, libc::SIGKILL | libc::SIGSTOP) {
+            continue;
+        }
+        // SIGPIPE stays ignored in the stage: it says how a command ended by
+        // writing a pipe whose asker is gone, which must answer EPIPE rather
+        // than end the stage. A command's own process gets the default back
+        // from `Command` before its exec, as on base.
+        let handler = if signal == libc::SIGPIPE {
+            libc::SIG_IGN
+        } else {
+            libc::SIG_DFL
+        };
+        // SAFETY: `signal(2)` with `SIG_DFL` or `SIG_IGN`; no handler is
+        // installed or run.
+        let previous = unsafe { libc::signal(signal, handler) };
+        if previous == libc::SIG_ERR {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    let mut set = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+    // SAFETY: `sigemptyset` initializes `set` before `pthread_sigmask` reads
+    // it, and `pthread_sigmask` only reads it.
+    let masked = unsafe {
+        libc::sigemptyset(set.as_mut_ptr());
+        libc::pthread_sigmask(libc::SIG_SETMASK, set.as_ptr(), std::ptr::null_mut())
+    };
+    match masked {
+        0 => Ok(()),
+        error => Err(io::Error::from_raw_os_error(error)),
+    }
+}
+
+/// Sets this process's nice value (`setpriority(2)`): what the process that
+/// asked for a command had, applied in the command's own process before it
+/// becomes its uid (F6).
+#[allow(unsafe_code)]
+pub fn set_nice(value: i32) -> io::Result<()> {
+    // SAFETY: `setpriority(2)` takes three scalars and changes only this
+    // process's priority.
+    let set = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, value) };
+    match set {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
 }

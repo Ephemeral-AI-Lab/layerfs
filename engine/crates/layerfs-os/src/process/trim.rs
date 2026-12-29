@@ -26,7 +26,7 @@ pub fn trim() -> bool {
     // SAFETY: `malloc_trim` takes no pointer and reads and changes only the
     // allocator's own state, under each arena's lock in turn. glibc marks it
     // MT-Safe, so it may run while other threads allocate and free. It is
-    // not async-signal-safe: only the daemon's `layerfs-trim` thread calls
+    // not async-signal-safe: only the `layerfs-trim` thread (`heap.rs`) calls
     // it, never a signal handler or a child between fork and exec. Its
     // argument (0) asks to keep no padding at the top of the heap.
     unsafe { nix::libc::malloc_trim(0) != 0 }

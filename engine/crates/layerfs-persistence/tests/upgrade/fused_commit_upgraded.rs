@@ -1,10 +1,9 @@
 //! #768 over #807: a fused Workspace Commit on a Store `store upgrade`
 //! brought to the current format. An upgraded Store has `commit.attempt`
 //! where `ADD COLUMN` appended it (PostgreSQL after `history_serial`;
-//! SQLite's d-appended variant at the end), not where a new Store has it,
-//! so every text the fused path sends must name its columns; `caller`
-//! (appended as `author` on the oldest Stores, renamed in place on a fresh
-//! schema-4 or -5 one) sits wherever the chain left it. Two fused Commits
+//! SQLite at the end), not where a new Store has it, so every text the fused
+//! path sends must name its columns; `caller` sits wherever the earlier
+//! release that upgraded the Store left it. Two fused Commits
 //! per Store (the second with a parent line and a caller), each found by
 //! its attempt with its attempt and caller stored, and the Branch's
 //! snapshot read back.
@@ -16,14 +15,14 @@ use crate::support;
 use layerfs_history::records::{CommitMeta, CommitOutcome, CommitRequest, CommitVia};
 use layerfs_history::{BranchSnapshot, CommitAttempt, HistoryName};
 use layerfs_history::{HistoryCatalog, NamedSnapshot};
-use layerfs_persistence::upgrade::{upgrade_postgresql, upgrade_sqlite, UpgradeRequest};
+use layerfs_persistence::upgrade::{upgrade_postgresql, UpgradeRequest};
 use layerfs_persistence::{
     HistoryProvider, PersistenceConfig, PostgresHandles, PostgresSelection, SqliteHandles,
     SqlitePersistenceProfile,
 };
 use std::sync::atomic::AtomicBool;
 use support::pg::fixture::{FixtureDb, SCHEMA};
-use support::upgrade::{sqlite_fixture_copy, SQLITE_V2};
+use support::upgrade::{sqlite_fixture_copy, SQLITE_FIXTURES};
 use support::Temp;
 
 fn lib_dev(history: &HistoryProvider) -> BranchSnapshot {
@@ -93,7 +92,7 @@ fn postgresql_fused_commits_on_an_upgraded_store() {
     let Some(admin) = support::pg::url() else {
         return;
     };
-    for folder in ["postgresql/v3", "postgresql/v5", "postgresql/v5/5-upgraded"] {
+    for folder in ["postgresql/v6", "postgresql/v6/6-upgraded"] {
         let db = FixtureDb::restore_from(&admin, "fused768", folder);
         let request = UpgradeRequest {
             cancel: &AtomicBool::new(false),
@@ -117,17 +116,9 @@ fn postgresql_fused_commits_on_an_upgraded_store() {
 
 #[test]
 fn sqlite_fused_commits_on_upgraded_stores() {
-    let cases = SQLITE_V2
-        .into_iter()
-        .chain([("4", "sqlite/v4"), ("4-upgraded", "sqlite/v4/4-upgraded")]);
-    for (variant, folder) in cases {
+    for folder in SQLITE_FIXTURES {
         let temp = Temp::new("fused-upgraded");
         let path = sqlite_fixture_copy(temp.path(), folder);
-        let request = UpgradeRequest {
-            cancel: &AtomicBool::new(false),
-            failpoint: None,
-        };
-        upgrade_sqlite(&path, &request, &mut |_| {}).unwrap();
         let binding: Vec<u8> = rusqlite::Connection::open(&path)
             .unwrap()
             .query_row("SELECT binding_key FROM history_meta", [], |r| r.get(0))
@@ -135,6 +126,6 @@ fn sqlite_fused_commits_on_upgraded_stores() {
         let config = PersistenceConfig::sqlite(path.clone())
             .with_sqlite_profile(SqlitePersistenceProfile::Normal);
         let handles = SqliteHandles::open_writable(config, &binding, [1; 32]).unwrap();
-        two_fused(&format!("sqlite {variant}"), &handles.history);
+        two_fused(&format!("sqlite {folder}"), &handles.history);
     }
 }

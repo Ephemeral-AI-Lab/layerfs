@@ -175,6 +175,19 @@ pub enum CapturedRunStep {
     },
     End,
 }
+impl CapturedRunStep {
+    /// Where the unit after this one starts; none after the end.
+    pub const fn next(&self) -> Option<CapturedRunCursor> {
+        match self {
+            Self::Continue(next)
+            | Self::Gap { next, .. }
+            | Self::Window { next, .. }
+            | Self::Local { next, .. }
+            | Self::Reference { next, .. } => Some(*next),
+            Self::End => None,
+        }
+    }
+}
 /// Exact metadata row visits for this unit. SQL VM/value/BLOB work and byte
 /// composition remain separately observable through their existing counters.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

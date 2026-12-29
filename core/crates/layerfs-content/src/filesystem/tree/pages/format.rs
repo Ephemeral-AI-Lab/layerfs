@@ -84,7 +84,7 @@ pub(crate) trait Format {
     fn encode(page: &PageView<'_, Self::Key, Self::Value>) -> ContentResult<Vec<u8>>;
     /// Exact encoded width of one row at `level`.
     fn width(key: &Self::Key, level: u8) -> usize;
-    /// Heap bytes one key retains while the page is held decoded.
+    /// The most heap bytes one key retains while the page is held decoded.
     fn heap_bytes(key: &Self::Key) -> usize;
     /// Scratch the decoder needs for a page of `bytes` canonical length.
     fn decode_scratch(bytes: usize) -> usize;

@@ -2,7 +2,7 @@
 //! as an ordinary user, mounts through the setuid `fusermount3` helper
 //! without `allow_other` (with it only when asked and `/etc/fuse.conf`
 //! allows it, #1207), serves commands of its own identity and detaches
-//! with `fusermount3 -u`.
+//! with fusermount3 -u. A missing or denied abort control must unwind Attach.
 //!
 //! Needs `/dev/fuse` and `fusermount3` on `PATH` (package `fuse3`). Run as
 //! an ordinary user, the daemon and every command are that user. Run as root
@@ -19,7 +19,7 @@ use layerfs_history::{BranchId, WorkspaceId};
 use layerfs_protocol::{
     daemon::{
         Answer, Call, CommitControl, ControlCode, DaemonPhase, HelloRequest, ReadyMount, Reply,
-        Request, UnmountControl, WorkspaceToken,
+        Request, WorkspaceToken,
     },
     duplex::{self, Connection},
     provision::daemon_setup::{DaemonLimits, DaemonSetup},
@@ -269,14 +269,30 @@ impl Control {
             allow_other: false,
         })
     }
-    fn ready(
-        &mut self,
-        token: WorkspaceToken,
-        writeback: bool,
-        target: Option<&Path>,
-    ) -> ReadyMount {
-        match self.attach(token, writeback, Some("named"), target) {
-            Reply::Ready(ready) => *ready,
+    /// A user mount requires a writable abort control. Check disposal and
+    /// release the bind if this host does not expose it to the user.
+    fn ready(&mut self, token: WorkspaceToken, reply: Reply, point: &Path) -> Option<ReadyMount> {
+        match reply {
+            Reply::Ready(ready) => {
+                assert!(ready.receipt.abort_bound, "{:?}", ready.receipt);
+                Some(*ready)
+            }
+            Reply::Refused(refusal) => {
+                assert_eq!(refusal.code, ControlCode::Failed, "{refusal:?}");
+                assert_eq!(refusal.phase, "attach:abort", "{refusal:?}");
+                assert!(
+                    refusal.detail.contains("Permission denied")
+                        || refusal.detail.contains("FUSE abort control unavailable"),
+                    "{refusal:?}"
+                );
+                assert!(row(point).is_none(), "failed attach left a mount");
+                assert_eq!(
+                    self.call(Request::ReleaseUnattached(token)),
+                    Reply::Unmounted(token)
+                );
+                eprintln!("NOT_RUN: serving requires a writable abort control: {refusal:?}");
+                None
+            }
             other => panic!("{other:?}"),
         }
     }
@@ -293,13 +309,15 @@ impl Control {
         }
     }
     fn unmount(&mut self, token: WorkspaceToken) {
-        match self.call(Request::Unmount(UnmountControl {
-            token,
-            discard: true,
-        })) {
-            Reply::Unmounted(_) => {}
-            other => panic!("{other:?}"),
-        }
+        let Reply::Revoked(generation, ticket) = self.call(Request::RevokeForUnmount(token)) else {
+            panic!("failed to revoke {token:?}");
+        };
+        assert_eq!(generation, token);
+        let done = self.call(Request::DetachRevoked(token, ticket));
+        assert!(
+            matches!(&done, Reply::ForceUnmounted(closed) if closed.token == token),
+            "{done:?}"
+        );
     }
 }
 /// The mount-table row at exactly `point`: (type, source, super options).
@@ -346,7 +364,11 @@ fn a_user_daemon_mounts_at_an_explicit_target_and_commits() {
     let daemon = start(directory, &setup, true);
     let mut control = Control::new(&daemon);
     let token = control.bind(1);
-    let ready = control.ready(token, false, Some(&target));
+    let reply = control.attach(token, false, Some("named"), Some(&target));
+    let Some(ready) = control.ready(token, reply, &target) else {
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+        return;
+    };
     let point = fs::canonicalize(&target).unwrap();
     assert_eq!(Path::new(&ready.directory), point);
     let (kind, source, options) = row(&point).expect("mounted at the target");
@@ -385,8 +407,12 @@ fn a_user_daemon_mounts_in_its_home_with_writeback() {
     let daemon = start(directory, &setup, true);
     let mut control = Control::new(&daemon);
     let token = control.bind(2);
-    let ready = control.ready(token, true, None);
     let point = daemon.directory.join("mounts/named");
+    let reply = control.attach(token, true, Some("named"), None);
+    let Some(ready) = control.ready(token, reply, &point) else {
+        assert!(!point.exists());
+        return;
+    };
     assert_eq!(Path::new(&ready.directory), point);
     assert!(ready.receipt.writeback(), "{:?}", ready.receipt);
     written(&point, "cached.txt", "through the page cache");
@@ -397,9 +423,7 @@ fn a_user_daemon_mounts_in_its_home_with_writeback() {
     deadline_ok(started);
 }
 
-/// A non-empty target is refused before any mount; forced unmount works
-/// when the abort control is bound (the shared fusectl tree), else it is
-/// refused before any effect and a normal unmount still detaches.
+/// A non-empty target is refused before any mount. A valid target detaches.
 #[test]
 fn a_user_daemon_refuses_a_full_target_and_forces_when_it_can() {
     let started = Instant::now();
@@ -418,23 +442,14 @@ fn a_user_daemon_refuses_a_full_target_and_forces_when_it_can() {
         other => panic!("{other:?}"),
     }
     assert!(row(&full).is_none());
-    let ready = control.ready(token, false, None);
-    let point = PathBuf::from(&ready.directory);
-    // As root the test mounted the shared fusectl tree, whose control files
-    // the kernel gives to each connection's mount owner.
-    if Uid::effective().is_root() {
-        assert!(ready.receipt.abort_bound, "{:?}", ready.receipt);
-    }
-    let forced = control.call(Request::ForceUnmount {
-        token,
-        relinquish_unknown: false,
-    });
-    if ready.receipt.abort_bound {
-        assert!(matches!(forced, Reply::ForceUnmounted(_)), "{forced:?}");
-    } else {
-        assert!(matches!(forced, Reply::Refused(_)), "{forced:?}");
-        control.unmount(token);
-    }
+    let point = daemon.directory.join("mounts/named");
+    let reply = control.attach(token, false, Some("named"), None);
+    let Some(ready) = control.ready(token, reply, &point) else {
+        assert!(!point.exists());
+        return;
+    };
+    assert_eq!(Path::new(&ready.directory), point);
+    control.unmount(token);
     assert!(row(&point).is_none());
     deadline_ok(started);
 }
@@ -515,7 +530,11 @@ fn a_user_daemon_shares_its_mount_only_when_asked_and_allowed() {
         allow_other: true,
     });
     match shared {
-        Reply::Ready(ready) if allowed => {
+        reply if allowed => {
+            let Some(ready) = control.ready(token, reply, &point) else {
+                assert_eq!(fs::read_dir(&point).unwrap().count(), 0);
+                return;
+            };
             assert_eq!(Path::new(&ready.directory), point);
             let (_, _, options) = row(&point).expect("mounted at the target");
             assert!(options.contains("allow_other"), "{options}");
@@ -575,6 +594,39 @@ fn fake_helper(directory: &Path, script: &str) -> PathBuf {
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
     helpers
 }
+/// A helper returns a real FUSE descriptor but mounts a different source.
+/// Attach must keep custody without ever calling the detach helper.
+#[test]
+fn attach_does_not_detach_a_foreign_mount() {
+    let (directory, setup) = prepared("foreign", user());
+    let target = directory.join("places/foreign");
+    owned(&target, 0o755);
+    let helpers = fake_helper(
+        &directory,
+        r#"#!/bin/sh
+if [ "$1" = -u ]; then touch "$(dirname "$0")/detached"; exit 1; fi
+options=$(printf '%s' "$2" | sed 's/fsname=layerfs/fsname=foreign/')
+exec /usr/bin/fusermount3 -o "$options" -- "$4"
+"#,
+    );
+    let daemon = start_with(directory, &setup, true, Some(&helpers));
+    let mut control = Control::new(&daemon);
+    let token = control.bind(6);
+    let reply = control.attach(token, false, None, Some(&target));
+    assert!(
+        matches!(&reply, Reply::Retained(kept) if !kept.detached),
+        "{reply:?}"
+    );
+    assert_eq!(row(&target).unwrap().1, "foreign");
+    assert!(!helpers.join("detached").exists());
+    // Only the fixture owns the mount and may remove it.
+    let status = as_user(Command::new("/usr/bin/fusermount3").arg("-u").arg(&target))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(row(&target).is_none());
+}
+
 /// One attach through a fake helper: refused `Failed` at `attach:mount`,
 /// in about the helper deadline, with the words of `expected`; the entry
 /// returns to Unattached, nothing is mounted at the target and the
@@ -608,7 +660,10 @@ fn helper_refusal(label: &str, script: &str, expected: &[&str]) {
     let target = fs::canonicalize(&target).unwrap();
     assert!(row(&target).is_none(), "{:?}", row(&target));
     assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
-    control.unmount(token);
+    assert_eq!(
+        control.call(Request::ReleaseUnattached(token)),
+        Reply::Unmounted(token)
+    );
     deadline_ok(started);
 }
 

@@ -2,16 +2,75 @@
 use super::{
     accounting::Opcode,
     failure::{failed, KernelInput},
+    state::Shared,
     terminal, KernelFilesystem,
 };
-use crate::{attributes::Identity, RequestDisposition};
+use crate::RequestDisposition;
 use fuser::{Errno, FileHandle, FileType, INodeNo, ReplyDirectory, ReplyEmpty, Request};
 use layerfs_content::object::inode_leaf::InodeKind;
+use layerfs_overlay::{KernelDirectoryRead, PAGE_ROWS, READ_WINDOW};
 use layerfs_vfs::{
-    ports::mount::{Fence, ServiceError},
+    ports::mount::ServiceError,
     requests::{DirectoryStep, DirectoryStream},
 };
-use std::{ffi::OsStr, io, os::unix::ffi::OsStrExt};
+use std::{
+    ffi::OsStr,
+    io,
+    os::unix::ffi::OsStrExt,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+/// The smallest directory entry: 24 bytes and a name, padded to 8.
+const ENTRY_BYTES: usize = 32;
+/// The smallest READDIR reply the kernel asks for: one page.
+const REPLY_BYTES: usize = 4096;
+
+/// The bytes this mount's last READDIR replies had room for, and the bytes of
+/// one of their entries on average. The request carries the first, but the
+/// pinned library does not pass it on, so each reply tells it: one that
+/// refused a name was full, and one that took a whole window may have room for
+/// more. A window lists a few names more than such a reply can hold, and
+/// hardly any that only the next reply can send: neighbours in a directory
+/// have names of about one length. Both are hints. A window that was too short
+/// leaves its reply room and the kernel asks again after its last name.
+pub(super) struct DirectoryRoom {
+    bytes: AtomicUsize,
+    entry: AtomicUsize,
+}
+impl Default for DirectoryRoom {
+    fn default() -> Self {
+        Self {
+            bytes: AtomicUsize::new(REPLY_BYTES),
+            entry: AtomicUsize::new(ENTRY_BYTES),
+        }
+    }
+}
+impl DirectoryRoom {
+    fn names(&self) -> usize {
+        let fit = self.bytes.load(Ordering::Relaxed) / self.entry.load(Ordering::Relaxed);
+        (fit + fit / 16 + 1).min(PAGE_ROWS)
+    }
+    /// A reply refused a name after `entries` of `used` bytes.
+    fn full(&self, used: usize, entries: usize) {
+        let room = used.next_multiple_of(REPLY_BYTES).max(REPLY_BYTES);
+        self.bytes.store(room, Ordering::Relaxed);
+        self.lengths(used, entries);
+    }
+    /// A reply took every name of its window, `entries` of `used` bytes in
+    /// all, and more follow: their names are shorter than the last ones, or
+    /// the reply has more room than any before.
+    fn taken(&self, used: usize, entries: usize) {
+        if used >= self.bytes.load(Ordering::Relaxed) {
+            let room = (2 * used).min(READ_WINDOW);
+            self.bytes.store(room, Ordering::Relaxed);
+        }
+        self.lengths(used, entries);
+    }
+    fn lengths(&self, used: usize, entries: usize) {
+        let entry = used.checked_div(entries).unwrap_or(0).max(ENTRY_BYTES);
+        self.entry.store(entry, Ordering::Relaxed);
+    }
+}
 
 impl KernelFilesystem {
     pub(super) fn read_directory(
@@ -27,34 +86,37 @@ impl KernelFilesystem {
         else {
             return;
         };
-        let mount = self.queue.identity();
-        let services = self.services.clone();
-        let fence = self.fence.clone();
-        let identity = self.identity;
+        let shared = self.shared.clone();
         let request = req.unique().0;
         self.serve(
             permit,
             Box::pin(async move {
+                let mount = shared.mount;
                 let input = KernelInput::Directory {
                     inode: inode.0,
                     handle: handle.0,
                     offset,
                 };
                 let prepared = async {
-                    let serial = identity
+                    let serial = shared
+                        .identity
                         .serial(inode)
                         .map_err(|error| io::Error::from_raw_os_error(error.code()))?;
-                    let services = services.request(&fence)?;
+                    let services = shared.request()?;
+                    let read = KernelDirectoryRead {
+                        offset,
+                        after: None,
+                        attributes: false,
+                        names: shared.room.names(),
+                    };
                     Ok::<_, ServiceError>(
-                        DirectoryStream::prepare(
-                            services, mount, request, serial, handle.0, offset, false,
-                        )
-                        .await,
+                        DirectoryStream::prepare(services, mount, request, serial, handle.0, read)
+                            .await,
                     )
                 }
                 .await;
                 match prepared {
-                    Ok(Ok(stream)) => enumerate(reply, stream, identity, &fence).await,
+                    Ok(Ok(stream)) => enumerate(reply, stream, &shared).await,
                     // An offset from before the handle's last rewind: the
                     // visit recorded nothing and nothing is retained.
                     Ok(Err(failure)) if failure.rewound() => {
@@ -65,12 +127,12 @@ impl KernelFilesystem {
                     // this request alone answers ESTALE.
                     Ok(Err(failure)) if failure.stale() => {
                         reply.error(Errno::ESTALE);
-                        terminal::directory(&fence, failure).await
+                        terminal::directory(&shared.fence, failure).await
                     }
                     // The typed failure still owns whatever was acquired.
                     Ok(Err(failure)) if failure.fenced() => {
                         reply.error(terminal::STOPPED);
-                        terminal::directory(&fence, failure).await
+                        terminal::directory(&shared.fence, failure).await
                     }
                     Ok(Err(failure)) => {
                         reply.error(Errno::EIO);
@@ -96,18 +158,17 @@ impl KernelFilesystem {
         else {
             return;
         };
-        let mount = self.queue.identity();
-        let services = self.services.clone();
-        let fence = self.fence.clone();
+        let shared = self.shared.clone();
         let serial = self.identity.serial(inode);
         let request = req.unique().0;
         self.serve(
             permit,
             Box::pin(async move {
+                let mount = shared.mount;
                 let outcome = async {
                     let serial =
                         serial.map_err(|error| io::Error::from_raw_os_error(error.code()))?;
-                    let services = services.request(&fence)?;
+                    let services = shared.request()?;
                     // One owner job finds the open descriptor and closes it.
                     // It only gives back, so a stopped mount never refuses it.
                     let started = std::time::Instant::now();
@@ -143,10 +204,16 @@ impl KernelFilesystem {
 async fn enumerate(
     mut reply: ReplyDirectory,
     mut stream: DirectoryStream,
-    identity: Identity,
-    fence: &Fence,
+    shared: &Shared,
 ) -> RequestDisposition {
+    let Shared {
+        identity,
+        fence,
+        room,
+        ..
+    } = shared;
     let mut reply_bytes = 0;
+    let mut sent = 0;
     for (name, serial, cookie) in stream.dots() {
         let inode = match identity.inode(serial) {
             Ok(inode) => inode,
@@ -168,6 +235,7 @@ async fn enumerate(
             reply.ok();
             return RequestDisposition::Complete;
         }
+        sent += 1;
     }
     loop {
         let batch = match stream.next().await {
@@ -184,6 +252,7 @@ async fn enumerate(
             }
         };
         let mut accepted = 0;
+        let mut refused = false;
         let mut conversion_error = None;
         for (entry, cookie) in batch.entries() {
             let inode = match identity.inode(entry.serial) {
@@ -206,6 +275,7 @@ async fn enumerate(
                 kind,
                 OsStr::from_bytes(&entry.name),
             ) {
+                refused = true;
                 break;
             }
             accepted += 1;
@@ -215,6 +285,12 @@ async fn enumerate(
             return RequestDisposition::Retained(Box::new(
                 batch.retain(Box::new(io::Error::from_raw_os_error(error.code()))),
             ));
+        }
+        sent += accepted;
+        if refused {
+            room.full(reply_bytes, sent);
+        } else if !batch.at_end(accepted) {
+            room.taken(reply_bytes, sent);
         }
         stream = match batch.accept(accepted).await {
             Ok(stream) => stream,
@@ -239,7 +315,7 @@ fn add(
     // This bounds our reply even if the kernel offers a larger buffer. It does
     // not limit directory size: the last published cookie resumes the next call.
     let size = (24 + name.as_bytes().len()).next_multiple_of(8);
-    if size > layerfs_overlay::READ_WINDOW - *used {
+    if size > READ_WINDOW - *used {
         return true;
     }
     if reply.add(inode, cookie, kind, name) {

@@ -5,7 +5,7 @@
 //! of provider calls, not one per link. A keeping handle returns its kept
 //! ordinals before an orderly drop; any other handle keeps none.
 use crate::chains;
-use crate::metadata;
+use crate::{metadata, support};
 
 use chains::{copy, depth, ChainProvider};
 use layerfs_content::{
@@ -68,6 +68,57 @@ fn save(storage: &Storage, objects: &[FinalizedObject]) -> layerfs_storage::Stor
         save.accept(object.clone())?;
     }
     save.finish().map(drop)
+}
+
+/// Only a chunk is tried ahead of admission (#433). A pooled leaf with a
+/// stored base is not: its body names value ordinals, which another writer's
+/// copy of the same base may hold elsewhere, so only selection judges it.
+/// Nor is a whole file, which the workers do encode FULL ahead.
+#[test]
+fn a_pooled_leaf_and_a_whole_file_have_no_trial_ahead() {
+    let memory = Arc::new(metadata::MemoryMetadata::default());
+    let file = |edit: u8| {
+        let mut bytes = support::noise(8 * 1024);
+        bytes[4_000] ^= edit;
+        let canonical = support::assembled_small_object(&bytes);
+        FinalizedObject::new(ObjectRole::WholeFile, canonical).unwrap()
+    };
+    let (base, stored_file) = (version(0, None), file(0));
+    let stored = [base.clone(), stored_file.clone()];
+    save(&Storage::new(memory.clone()).unwrap(), &stored).unwrap();
+    // New chunks around it, so the encode workers have the slice.
+    let mut objects: Vec<_> = (0..40_u8)
+        .map(|n| {
+            let raw = vec![n; 16 * 1024];
+            let canonical = layerfs_content::file::mapping::encode_chunk_object(&raw).unwrap();
+            FinalizedObject::new(ObjectRole::Chunk, canonical).unwrap()
+        })
+        .collect();
+    let edited = version(1, Some(&base));
+    objects.insert(4, edited.clone());
+    let named = AdvisoryPredecessors::explicit(stored_file.id()).unwrap();
+    let edited_file = file(1).with_predecessors(named);
+    objects.insert(6, edited_file.clone());
+    let storage = Storage::new(memory.clone()).unwrap();
+    save(&storage, &objects).unwrap();
+    let index = storage.save_work().recent[0].selection.index;
+    assert_eq!(
+        [
+            index.trials_by_workers,
+            index.trials_by_save,
+            index.trials_unused
+        ],
+        [0; 3],
+        "{index:?}"
+    );
+    if std::thread::available_parallelism().map_or(1, usize::from) > 3 {
+        let ahead = index.ahead_by_workers + index.ahead_by_save;
+        assert!(ahead > 0, "fixture: no workers");
+    }
+    let state = memory.state.lock().unwrap();
+    assert_eq!(state.objects[&edited.id()].base, Some(base.id()));
+    let base = state.objects[&edited_file.id()].base;
+    assert_eq!(base, Some(stored_file.id()));
 }
 
 /// The pack ids each registration published, in order.

@@ -131,6 +131,25 @@ fn postgresql_mount_holder_preview_uses_local_owner_evidence() {
         Some("uncertain")
     );
     assert!(uncertain.remedy.is_none());
+    assert!(uncertain.no_fix_reason.is_some());
+    // this home closed the Sandbox, so the message names the operator's
+    // repair and what to know before it
+    let message = uncertain.message.expect("the finding");
+    assert!(message.contains("no other copy of this home"), "{message}");
+    for action in ["settle", "release"] {
+        let line = format!(
+            "`layerfs store repair-mount-holders s/app main {action} --op {}`",
+            op_hex(0x77)
+        );
+        assert!(message.contains(&line), "{message}");
+    }
+
+    // a holder newer than the tombstone may be active: no repair is named
+    hold(&home.root, "s", 0x79, ("sb", "dev"), &home.generation(400));
+    let newer = probe(&home.root, Kind::Store, "s");
+    assert_eq!(holders(&newer).len(), 2, "{newer:?}");
+    let message = newer.message.expect("the finding");
+    assert!(!message.contains("repair-mount-holders"), "{message}");
 
     let mut request = RepairRequest {
         project: "s/app".to_owned(),
@@ -142,12 +161,15 @@ fn postgresql_mount_holder_preview_uses_local_owner_evidence() {
     };
     let refused = repair(&home.root, &request).unwrap_err();
     assert_eq!(refused.code, "Conflict", "{refused:?}");
+    // the named repair needs no --force
     request.expect_dead = false;
-    request.force = true;
-    repair(&home.root, &request).unwrap();
-    request.force = false;
-    request.action = "release".to_owned();
-    repair(&home.root, &request).unwrap();
+    for op in [0x77, 0x79] {
+        request.op = Some(op_hex(op));
+        for action in ["settle", "release"] {
+            request.action = action.to_owned();
+            repair(&home.root, &request).unwrap();
+        }
+    }
 
     let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
     let boot = format!("boot:{}", boot.trim().replace('-', ""));

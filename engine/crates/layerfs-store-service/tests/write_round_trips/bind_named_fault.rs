@@ -1,8 +1,9 @@
-//! #818 W2 (lane W): a dropped connection, and a backend killed, at every
-//! server message of the SDK file call's private bind by name
-//! (`Store::bind_named_private`: the named snapshot statement, then the
-//! admission message, both on the mount admission peer), on PostgreSQL
-//! through the fault proxy.
+//! #818 W2 (lane W): a dropped connection at every step
+//! (`fault_proxy::steps`, a run's turn of them), and a backend killed at
+//! every message, of the flight of the SDK file call's private bind by
+//! name (`Store::bind_named_private`: the named snapshot statement, then
+//! the admission message, both on the mount admission peer), on
+//! PostgreSQL through the fault proxy.
 //!
 //! The flight is the repeated mount `mount_fault_*` sweeps (#768 step B)
 //! with the named snapshot statement in place of the by-id one, and the
@@ -30,7 +31,7 @@ use crate::adversary;
 use crate::fault_proxy;
 
 use adversary::{wait_until, Service, TestStore, PROJECT};
-use fault_proxy::{Fault, FaultProxy, Window};
+use fault_proxy::{assert_reached, steps, this_turn, Fault, FaultProxy, Window};
 use layerfs_history::WorkspaceId;
 use layerfs_store_service::store::{BoundWorkspace, NamedBindRequest};
 use std::time::Duration;
@@ -101,7 +102,9 @@ fn alive(store: &TestStore, pid: i32) -> bool {
 struct Run {
     window: Window,
     error: Option<String>,
-    /// Rows and the admission backend's keys right after the armed bind.
+    /// Rows and the admission backend's keys right after the armed bind;
+    /// when the writer was reopened, its keys once that backend ended (or
+    /// the bound ran out), since it gives them back only when it exits.
     rows: i64,
     keys: i64,
     rebound: bool,
@@ -164,6 +167,14 @@ fn run(store: &TestStore, proxy: &FaultProxy, name: &str, target: Option<(u64, F
         .reopens;
     let writer_alive =
         reopens == 0 || !wait_until(Duration::from_secs(10), || !alive(store, writer));
+    // Its keys go only when that backend exits, which lags the cut or the
+    // kill under load: read them again once it ended. A backend still
+    // there after the bound keeps its keys here and fails the check.
+    let keys_now = if reopens == 0 {
+        keys_now
+    } else {
+        keys(store, &[writer])
+    };
     let pids: Vec<i32> = proxy.pids().into_iter().flatten().collect();
     let observed = Run {
         window,
@@ -273,12 +284,21 @@ fn sweep(tag: &str, fault: Fault) {
         1,
         "only the admission peer answers: {kinds}"
     );
-    let mut states = std::collections::BTreeMap::<&str, u64>::new();
-    for n in 0..k {
+    let mut states = std::collections::BTreeMap::<&str, Vec<u64>>::new();
+    // A kill's outcome hangs on what the server finished first. One of them (the
+    // row landed, released at the reopen) was seen only away from the steps, so
+    // a kill takes every message, each run its turn of them.
+    let points = match fault {
+        Fault::HoldKill => (0..k).collect(),
+        _ => steps(&clean.window.log, fault),
+    };
+    for n in this_turn(tag, points) {
         let name = format!("n{n}");
         let faulted = run(&store, &proxy, &name, Some((n, fault)));
         assert!(faulted.window.fired.is_some(), "{name}: the fault fired");
-        *states.entry(check(&store, &name, &faulted)).or_default() += 1;
+        assert_reached(&clean.window.log, &faulted.window.log, n, &name);
+        let state = check(&store, &name, &faulted);
+        states.entry(state).or_default().push(n);
     }
     println!("NAMED_BIND_STATES {{\"tag\":\"{tag}\",\"K\":{k},\"states\":{states:?}}}");
     assert!(

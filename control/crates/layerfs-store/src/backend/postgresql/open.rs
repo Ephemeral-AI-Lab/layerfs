@@ -10,7 +10,7 @@ use crate::admin::open::args::{OpenArgs, PgSelection};
 use crate::admin::record::identity as stores;
 use crate::admin::record::identity::{Identity, Kind};
 use layerfs_home::reply::outcome::{refused, Outcome};
-use layerfs_protocol::sdk::SdkRefusal;
+use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store_service::{OpenRefusal, StoreService};
 use std::path::Path;
 
@@ -158,6 +158,44 @@ pub(crate) fn new_session_refused(store: &str, refusal: SdkRefusal) -> SdkRefusa
     layerfs_home::reply::outcome::with_fix(SdkRefusal { message, ..refusal }, fix)
 }
 
+/// A mount's refusal by Sandbox `sandbox`'s daemon of Store `store` that could
+/// make no session to its PostgreSQL server
+/// (Ephemeral-AI-Lab/layerfs#1277): the server refused the login or no
+/// connection was made. Its engine text is said plainly, `Unavailable`, with
+/// the check to run; it names no address or login. Any other refusal is
+/// returned as it is, one whose outcome is not known (`attempted`) too.
+pub fn daemon_session_refused(sandbox: &str, store: &str, refusal: SdkRefusal) -> SdkRefusal {
+    use layerfs_storage::port::PersistenceError::Refused;
+    if refusal.code != "Failed" || refusal.detail.get_bool("attempted") {
+        return refusal;
+    }
+    let said = |status: &str| {
+        let status = status.to_owned();
+        let error = Refused { status };
+        refusal.message.contains(&format!("{error:?}"))
+    };
+    let why = if said("Rejected") {
+        "the server refused its login (it may be restarting, or the database, user or password changed)"
+    } else if said("Closed") {
+        "it could not reach the server (it may be restarting, or be unreachable from there)"
+    } else {
+        return refusal;
+    };
+    let message = format!(
+        "nothing was mounted: the daemon of PostgreSQL Store {store} in Sandbox {sandbox} has no session: {why}"
+    );
+    let fix = format!(
+        "layerfs store get {} --with live",
+        layerfs_home::reply::outcome::shell_word(store)
+    );
+    let refusal = SdkRefusal {
+        code: "Unavailable".to_owned(),
+        message,
+        ..refusal
+    };
+    layerfs_home::reply::outcome::with_fix(refusal, fix)
+}
+
 /// How [`no_session`] says that no connection was made.
 const NO_CONNECTION: &str = "no connection to the server was made (it refused the connection, did not answer, or closed it)";
 
@@ -192,11 +230,10 @@ fn binding(url: &str, schema: &str, sync: &str) -> Result<Vec<u8>, SdkRefusal> {
     )
 }
 
-/// The PostgreSQL Store a `sandbox.create` call's daemon opens (#506), or
-/// None when the call's Store is not one. The URL is the call's
-/// (`postgresql.url`) and goes only into the daemon's private config. The
-/// caller's reach check found the project in the schema on its one session
-/// (#65; every route to `sandbox.create` runs it), so nothing is read here.
+/// The PostgreSQL Store a mount's daemon opens (#506), or None when the
+/// call's Store is not one. The URL is the call's (`postgresql.url`) and goes
+/// only into the daemon's private config. Nothing is read here: the daemon's
+/// open checks the Store, and its bind finds the project.
 pub fn sandbox_store(open: &OpenArgs) -> Result<Option<layerfs_protocol::DaemonStore>, SdkRefusal> {
     if !stores::postgresql(open)? {
         return Ok(None);
@@ -309,11 +346,16 @@ pub(crate) fn open_postgres_held(
 pub(crate) fn open_read_only(
     postgresql: Option<&PgSelection>,
     identity: &Identity,
+    next: Option<(&str, &SdkValue)>,
 ) -> Result<StoreService, SdkRefusal> {
     let (url, schema, sync) = resolve_postgres(postgresql, identity)?;
     let mut chosen = selection(url, schema, sync);
-    let opened =
-        StoreService::open_postgres_read_only(&chosen, &identity.binding, identity.cursor_key);
+    let opened = StoreService::open_postgres_read_only(
+        &chosen,
+        &identity.binding,
+        identity.cursor_key,
+        next,
+    );
     // this copy of the URL may hold the login (#819 P-B)
     layerfs_home::secret::wipe::text(std::mem::take(&mut chosen.url));
     opened.map_err(open_refusal)

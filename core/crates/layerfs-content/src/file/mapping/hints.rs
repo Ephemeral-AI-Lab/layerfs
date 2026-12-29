@@ -21,14 +21,16 @@
 
 use crate::error::{ContentError, ContentResult};
 use crate::file::mapping::codec::decode_node_with_context;
-use crate::file::mapping::node::{ExtentNode, FileState};
+use crate::file::mapping::node::FileState;
 use crate::object::ObjectId;
+use std::sync::Arc;
 
 /// Branch pages one [`PageHints::collect`] reads before it stops collecting.
 pub const PAGE_HINT_BRANCH_READS: usize = 64;
 
-/// Reads one stored mapping page's canonical bytes; `true` marks the root.
-pub type PageRead<'r> = &'r mut dyn FnMut(ObjectId, bool) -> ContentResult<Vec<u8>>;
+/// Reads one stored mapping page's canonical bytes, as the body its reader
+/// shares; `true` marks the root.
+pub type PageRead<'r> = &'r mut dyn FnMut(ObjectId, bool) -> ContentResult<Arc<Vec<u8>>>;
 
 /// The stored page at `level` holding logical offset `start` in the mapping
 /// `state` opens, or `None` when that tree has no such page.
@@ -49,29 +51,14 @@ pub fn page_at(
     let mut root = true;
     while current > level {
         let node = decode_node_with_context(&read(id, root)?, root)?;
-        let ExtentNode::Branch {
-            level: stored,
-            children,
-            ..
-        } = node
-        else {
-            return Err(ContentError::InvalidRecord("mapping hint level"));
-        };
-        if stored != current {
+        if node.level() != current {
             return Err(ContentError::InvalidRecord("mapping hint level"));
         }
-        let mut before = 0_u64;
-        let Some(child) = children.iter().find(|child| {
-            let holds = child.cumulative_logical_end > offset;
-            if !holds {
-                before = child.cumulative_logical_end;
-            }
-            holds
-        }) else {
+        let Some((before, child)) = node.children_from(offset).next() else {
             return Ok(None);
         };
         offset -= before;
-        id = child.child_object_id;
+        id = child.id;
         current -= 1;
         root = false;
     }
@@ -107,23 +94,15 @@ impl PageHints {
                 reads += 1;
                 let root = level == state.tree_level;
                 let node = decode_node_with_context(&read(id, root)?, root)?;
-                let ExtentNode::Branch {
-                    level: stored,
-                    children: descriptors,
-                    ..
-                } = node
-                else {
-                    return Err(ContentError::InvalidRecord("mapping hint level"));
-                };
-                if stored != level {
+                if node.level() != level {
                     return Err(ContentError::InvalidRecord("mapping hint level"));
                 }
                 let mut before = start;
-                for child in descriptors {
-                    let end = start
-                        .checked_add(child.cumulative_logical_end)
+                for (_, child) in node.children_from(0) {
+                    let end = before
+                        .checked_add(child.bytes)
                         .ok_or(ContentError::LengthOverflow)?;
-                    children.push((before, end, child.child_object_id));
+                    children.push((before, end, child.id));
                     before = end;
                 }
             }

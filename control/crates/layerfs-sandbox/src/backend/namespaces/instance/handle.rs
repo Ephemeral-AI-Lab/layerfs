@@ -10,16 +10,17 @@ use super::{
     cgroup,
     paths::Paths,
 };
+use crate::spawn::search_path::search_path;
 use crate::{ContainerId, RuntimeError, WireFailure};
 use crate::{LocalRecord, NamespaceRecord, SandboxRecord};
-use layerfs_os::process::LocalProcess;
+use layerfs_os::process::{LocalProcess, Retained};
 use std::{
     fs::{self, OpenOptions},
     io::{self, Read, Seek, SeekFrom},
     os::unix::fs::OpenOptionsExt,
     path::Path,
-    process::Child,
-    sync::Mutex,
+    process::{Child, Command, Stdio},
+    sync::{LazyLock, Mutex},
     time::{Duration, Instant},
 };
 
@@ -46,6 +47,11 @@ pub(crate) struct Recorded {
 const PAUSE: Duration = Duration::from_millis(20);
 /// Wait for the group's processes to be gone after `cgroup.kill`.
 const KILL_WAIT: Duration = Duration::from_secs(5);
+/// How long the group's killed processes get to end by themselves before the
+/// Workspace mounts they may wait on are forced off.
+const FREE_AFTER: Duration = Duration::from_millis(200);
+/// Helpers of a `free` stage that outlasted the wait, reaped later.
+static FREEING: LazyLock<Retained> = LazyLock::new(Retained::default);
 
 /// One acknowledged namespace Sandbox: the init stage of its namespaces, its
 /// listener and the cgroup that owns everything it started.
@@ -55,7 +61,7 @@ pub struct Sandbox {
     pub(super) paths: Paths,
     pub(super) cgroup: std::path::PathBuf,
     pub(super) labels: Vec<(String, String)>,
-    /// The helper executable this backend's init and exec stages run.
+    /// The helper executable this backend's stages run.
     pub(super) helper: std::path::PathBuf,
     /// The unpacked image its root is an overlay of, and its digest.
     pub(super) image: ImageRoot,
@@ -263,28 +269,80 @@ impl Sandbox {
             return Err(self.invalid("original namespaces Stop admission"));
         }
         self.stop_attempted = true;
-        cgroup::kill(&self.cgroup).map_err(|error| self.io(error))?;
+        self.end_group(timeout_seconds)?;
+        self.stopped = true;
+        Ok(())
+    }
+
+    /// Ends every process of the Sandbox's group, once, and waits until
+    /// nothing of it runs: one `cgroup.kill` write, then the group's count
+    /// (or a group already gone). A `stop` uses it; so do [`Sandbox::delete`]
+    /// and [`Sandbox::release`], because a Sandbox found stopped (its init
+    /// stage ended alone) never took `stop` and its group can still hold its
+    /// inner stage, its daemons and their commands (F3). Without it,
+    /// `cgroup::remove` refuses the running group and `sandbox remove` can
+    /// never reclaim the Sandbox. What still runs after [`FREE_AFTER`] may
+    /// wait in the kernel on a killed daemon's Workspace mount, which no
+    /// signal ends: [`Sandbox::free`] starts once, inside the same wait.
+    fn end_group(&mut self, timeout_seconds: u16) -> Result<(), Box<WireFailure>> {
+        match cgroup::kill(&self.cgroup) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(self.io(error)),
+        }
+        #[cfg(feature = "sandbox-fault")]
+        crate::lifecycle::destroy::gate::reach("destroy:AfterCgroupKill");
         let wait = Duration::from_secs(u64::from(timeout_seconds)).max(KILL_WAIT);
-        let deadline = Instant::now() + wait;
-        loop {
+        let killed = Instant::now();
+        let (mut asked, mut freeing) = (false, None);
+        let ended = loop {
             self.reap();
             if self.init.is_none_or(|init| !init.alive()) {
                 match cgroup::populated(&self.cgroup) {
-                    Ok(0) => break,
+                    Ok(0) => break Ok(()),
                     Ok(_) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => break,
-                    Err(error) => return Err(self.io(error)),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => break Ok(()),
+                    Err(error) => break Err(self.io(error)),
                 }
             }
-            if Instant::now() >= deadline {
-                return Err(
+            if killed.elapsed() >= wait {
+                break Err(
                     self.invalid("a process of the namespaces Sandbox runs after cgroup.kill")
                 );
             }
+            if !asked && killed.elapsed() >= FREE_AFTER {
+                asked = true;
+                freeing = self.free();
+            }
             std::thread::sleep(PAUSE);
+        };
+        if let Some(mut helper) = freeing {
+            if !matches!(helper.try_wait(), Ok(Some(_))) {
+                FREEING.retain(helper);
+            }
         }
-        self.stopped = true;
+        ended?;
+        #[cfg(feature = "sandbox-fault")]
+        crate::lifecycle::destroy::gate::reach("destroy:AfterKillProven");
         Ok(())
+    }
+
+    /// Starts one run of the helper's `free` stage, which ends the FUSE
+    /// connections the group's killed processes wait on. It says its own
+    /// failure on this process's stderr; the caller's wait then says what
+    /// still runs.
+    fn free(&self) -> Option<Child> {
+        Command::new(self.helper())
+            .arg("free")
+            .arg(&self.cgroup)
+            .env_clear()
+            .env("PATH", search_path())
+            .current_dir("/")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .map_err(|error| eprintln!("layerfs: starting the helper's free stage: {error}"))
+            .ok()
     }
 
     /// Deletes its cgroup and its directory once, after a known stop: a
@@ -301,6 +359,9 @@ impl Sandbox {
         if self.init.is_some_and(LocalProcess::alive) {
             return Err(self.invalid("namespaces Sandbox init runs again; nothing was deleted"));
         }
+        // a Sandbox found stopped took no `stop`; what its stage left in
+        // the group ends before the group goes (F3)
+        self.end_group(0)?;
         cgroup::remove(&self.cgroup).map_err(|error| self.io(error))?;
         match fs::remove_dir_all(self.directory()) {
             Ok(()) => {}
@@ -327,6 +388,7 @@ impl Sandbox {
         if self.init.is_some_and(LocalProcess::alive) {
             return Err(self.invalid("namespaces Sandbox init runs again; its cgroup is kept"));
         }
+        self.end_group(0)?;
         cgroup::remove(&self.cgroup).map_err(|error| self.io(error))
     }
 

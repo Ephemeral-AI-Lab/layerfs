@@ -4,12 +4,14 @@
 //! record by pack id, group and record number. Phase A copies retained packs
 //! whole under their own ids and retained rows byte for byte, and the mark
 //! retains every base of every retained delta, so each list stays exact. The
-//! scan [`verify_ancestors`] checks that before anything is swapped. A
-//! compaction that repacks (moves records into new packs or renumbers them)
-//! must remap every list that names a moved record in the same transaction
-//! that swaps in the new locations, or set it to NULL (unrecorded); copying
-//! the old lists would leave hints that a strict reader refuses
-//! (`chain_hint_stale`).
+//! kept-pack repack (#389 stage G, [`super::repack`]) then rewrites only packs
+//! whose rows carry no ancestor list and that no list names, under their own
+//! ids, so no list needs remapping (a delta with no recorded list finds its
+//! base by identity, wherever its record moved). The scan [`verify_ancestors`] checks that before anything
+//! is swapped. A repack that touched such a pack would have to remap every
+//! list naming a moved record in the transaction that swaps in the new
+//! locations, or set it to NULL (unrecorded); copying the old lists would
+//! leave hints that a strict reader refuses (`chain_hint_stale`).
 
 use super::op::quote_ident;
 use super::op::scalar;
@@ -338,14 +340,19 @@ pub(crate) fn build(
     if copied_rows != visited {
         return Err(HistoryError::Integrity("compaction batch count"));
     }
+    stage(session, |tx| {
+        tx.batch(&format!(
+            "CREATE UNIQUE INDEX object_location_object_id ON {scratch}.object_location (object_id);\
+             ALTER TABLE {scratch}.object_location \
+             ADD FOREIGN KEY (pack_id) REFERENCES {scratch}.pack(pack_id);"
+        ))?;
+        Ok(())
+    })?;
+    let repacked = super::repack::repack_scratch_packs(session, schema, scratch)?;
     verify_ancestors(session, schema, scratch)?;
     stage(session, |tx| {
         tx.batch(&format!(
-            "CREATE INDEX object_location_prefix ON {scratch}.object_location \
-             ((('x' || encode(substring(object_id FROM 1 FOR 8), 'hex'))::bit(64)::bigint));\
-             ALTER TABLE {scratch}.object_location \
-             ADD FOREIGN KEY (pack_id) REFERENCES {scratch}.pack(pack_id);\
-             ANALYZE {scratch}.pack; ANALYZE {scratch}.object_location;"
+            "ANALYZE {scratch}.pack; ANALYZE {scratch}.object_location;"
         ))?;
         Ok(())
     })?;
@@ -385,8 +392,8 @@ pub(crate) fn build(
     let (stored, metadata) = retained_pack_totals(session, schema)?;
     let dead = DeadTotals {
         canonical: tuple.canonical - canonical,
-        stored: tuple.stored - stored,
-        metadata: tuple.metadata - metadata,
+        stored: tuple.stored - (stored - repacked.bytes_saved),
+        metadata: tuple.metadata - (metadata - repacked.metadata_bytes_saved),
         logical: 0,
     };
     Ok(Built {

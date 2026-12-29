@@ -16,6 +16,7 @@
 use crate::admin::record::store::StoreRecord;
 use layerfs_home::disk;
 use layerfs_home::disk::paths;
+use layerfs_home::lock::entity::{self, EntityLock};
 use layerfs_home::record::process::{alive_as, me};
 use layerfs_home::reply::outcome::{failed, refused};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -24,7 +25,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// This process's leases and how many holders use each.
-static HELD: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+static HELD: Mutex<BTreeMap<PathBuf, Held>> = Mutex::new(BTreeMap::new());
+
+#[derive(Default)]
+struct Held {
+    count: usize,
+    users: Option<EntityLock>,
+}
 const HOST_WORKER: &str = "host-worker";
 
 /// One use of a Store's lease; the last drop in this process removes it.
@@ -33,6 +40,18 @@ pub struct Lease {
 }
 
 impl Lease {
+    /// One more use of this process's same lease, which this one keeps held
+    /// meanwhile: nothing is read or written.
+    pub fn share(&self) -> Lease {
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = self.path.as_ref().and_then(|path| held.get_mut(path)) {
+            entry.count += 1;
+        }
+        Lease {
+            path: self.path.clone(),
+        }
+    }
+
     /// Releases this use and reports failure to remove the last lease file.
     /// A file that is already absent is settled.
     pub fn release(mut self) -> Result<(), SdkRefusal> {
@@ -44,10 +63,10 @@ impl Lease {
             return Ok(());
         };
         let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(count) = held.get_mut(&path) {
-            *count -= 1;
-            if *count == 0 {
-                held.remove(&path);
+        if let Some(entry) = held.get_mut(&path) {
+            entry.count -= 1;
+            if entry.count == 0 {
+                let _last = held.remove(&path);
                 remove_file(&path)?;
             }
         }
@@ -76,7 +95,6 @@ pub fn claim(home: &Path, store: &str) -> Result<(Lease, StoreRecord), SdkRefusa
     if !paths::store_record(home, store).is_file() {
         return Err(none());
     }
-    crate::admin::record::settle::settle_dead(home, store)?;
     let _store = crate::admin::record::store::lock(home, store)?;
     let record = StoreRecord::read(home, store)?.ok_or_else(none)?;
     record.unblocked()?;
@@ -94,18 +112,54 @@ pub(crate) fn claim_unblocked_locked(home: &Path, store: &str) -> Result<Lease, 
 /// Holds Store `store`'s lease under `root` with no record check: the
 /// caller holds the Store's lock, or is a worker under its own root.
 pub fn hold_locked(root: &Path, store: &str) -> Result<Lease, SdkRefusal> {
-    hold_role_locked(root, store, None)
+    hold_role_locked(root, store, None, false)
+}
+
+/// A worker has no host record lock. Keep protection through the last
+/// cached use, including after the caller disappears.
+pub fn hold_worker(root: &Path, store: &str) -> Result<Lease, SdkRefusal> {
+    hold_role_locked(root, store, None, true)
+}
+
+/// Pin an existing Store for a diagnostic without claiming a PID lease.
+pub fn probe(root: &Path, store: &str) -> Result<EntityLock, SdkRefusal> {
+    users_lock(root, store, false)
+}
+
+pub(crate) fn users_lock(
+    root: &Path,
+    store: &str,
+    exclusive: bool,
+) -> Result<EntityLock, SdkRefusal> {
+    layerfs_home::names::StoreName::parse(store)?;
+    let dir = root.join("store");
+    if !exclusive {
+        disk::private_dir(&dir)?;
+    }
+    let path = dir.join(format!(".{store}.users.lock"));
+    entity::try_current(&path, exclusive)?
+        .ok_or_else(|| refused("InUse", format!("Store {store} is in use on this machine")))
 }
 
 /// Acquires a native worker cache lease while holding the Store record lock.
 pub(crate) fn hold_host_locked(root: &Path, store: &str) -> Result<Lease, SdkRefusal> {
-    hold_role_locked(root, store, Some(HOST_WORKER))
+    hold_role_locked(root, store, Some(HOST_WORKER), false)
 }
 
-fn hold_role_locked(root: &Path, store: &str, role: Option<&str>) -> Result<Lease, SdkRefusal> {
+fn hold_role_locked(
+    root: &Path,
+    store: &str,
+    role: Option<&str>,
+    worker: bool,
+) -> Result<Lease, SdkRefusal> {
     let dir = paths::lease_dir(root, store);
     let path = dir.join(std::process::id().to_string());
     let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    let users = if worker && held.get(&path).is_none_or(|entry| entry.users.is_none()) {
+        Some(users_lock(root, store, false)?)
+    } else {
+        None
+    };
     // The first use is counted only once the folder and the lease file
     // exist: a creation that fails leaves no holder behind, so no later
     // exclusive operation is refused `InUse` for a lease never taken.
@@ -127,7 +181,11 @@ fn hold_role_locked(root: &Path, store: &str, role: Option<&str>) -> Result<Leas
             return Err(failed(error));
         }
     }
-    *held.entry(path.clone()).or_insert(0) += 1;
+    let entry = held.entry(path.clone()).or_default();
+    if users.is_some() {
+        entry.users = users;
+    }
+    entry.count += 1;
     Ok(Lease { path: Some(path) })
 }
 

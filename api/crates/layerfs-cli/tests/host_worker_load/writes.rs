@@ -52,6 +52,7 @@ fn committed(answer: &SdkValue) {
 }
 
 #[test]
+#[ignore = "load: tools/run_tests.py load"]
 fn writes_queued_past_the_write_threads_wait_for_go_and_leave_reads_free() {
     let home = prepare(&["work"]);
     let path = &home.paths.home;
@@ -124,7 +125,11 @@ fn writes_queued_past_the_write_threads_wait_for_go_and_leave_reads_free() {
 
 #[test]
 fn a_stalled_input_is_refused_after_its_waiting_bound_despite_keepalives() {
-    let home = prepare(&["work"]);
+    // this worker's 30 s minimum-progress bound is shortened to 3 s
+    let home = fixture::Fixture::new();
+    let worker = home.start_with("LAYERFS_TEST_STREAM_WAIT_MS", 3_000);
+    home.ping();
+    let home = prepare_in(home, &["work"]);
     let path = &home.paths.home;
     ok(
         path,
@@ -133,7 +138,8 @@ fn a_stalled_input_is_refused_after_its_waiting_bound_despite_keepalives() {
     );
     let before = commits(path, "shop/api", "work");
     // after `go`, a little input, then only keepalives: they do not renew
-    // the worker's 30 s minimum-progress bound
+    // the worker's minimum-progress bound
+    assert_eq!(home.ping().get_int("pid"), Some(worker.pid()));
     let exchange = home.dial_writes();
     let id = "000000000000000000000000057a11ed";
     let mut socket: &UnixStream = exchange.socket();
@@ -147,7 +153,7 @@ fn a_stalled_input_is_refused_after_its_waiting_bound_despite_keepalives() {
     std::thread::spawn(move || {
         let mut socket = &keepalive;
         while socket.write_all(&frame(br#"{"wait":true}"#, false)).is_ok() {
-            std::thread::sleep(Duration::from_secs(10));
+            std::thread::sleep(Duration::from_secs(1));
         }
     });
     let answer = raw_answer(exchange.socket());
@@ -156,11 +162,13 @@ fn a_stalled_input_is_refused_after_its_waiting_bound_despite_keepalives() {
     assert_eq!(error.get_text("code"), Some("Unavailable"), "{answer:?}");
     let message = error.get_text("message").unwrap();
     assert!(
-        message.contains("less than") && message.contains("nothing was committed"),
+        message.contains("less than")
+            && message.contains("in 3 s of waiting")
+            && message.contains("nothing was committed"),
         "{answer:?}"
     );
     assert!(
-        waited >= Duration::from_secs(29) && waited < Duration::from_secs(50),
+        waited >= Duration::from_millis(2_900) && waited < Duration::from_secs(13),
         "{waited:?}"
     );
     drop(exchange);
@@ -265,10 +273,10 @@ impl Small {
         let made = if cfg!(target_os = "macos") {
             let dmg = format!("{i}.dmg");
             run(&[
-                "hdiutil", "create", "-size", "96m", "-fs", "APFS", "-volname", "lfs7n", &dmg,
+                "hdiutil", "create", "-size", "256m", "-fs", "APFS", "-volname", "lfs7n", &dmg,
             ]) && run(&["hdiutil", "attach", "-nobrowse", "-mountpoint", m, &dmg])
         } else {
-            run(&["truncate", "-s", "96M", i])
+            run(&["truncate", "-s", "256M", i])
                 && run(&["mkfs.ext4", "-q", i])
                 && run(&["mount", "-o", "loop", i, m])
         };
@@ -285,7 +293,11 @@ impl Drop for Small {
                 .args(["detach", m, "-force"])
                 .output()
         } else {
-            std::process::Command::new("umount").arg(m).output()
+            // Lazy: a worker that still ends keeps the volume busy, and a
+            // volume left mounted takes a loop device from the next run.
+            std::process::Command::new("umount")
+                .args(["-l", m])
+                .output()
         };
         let _ = std::fs::remove_dir(&self.mount);
         let _ = std::fs::remove_file(&self.image);
@@ -307,6 +319,10 @@ fn a_write_past_the_free_space_is_a_definite_capacity_refusal() {
         b"w\n",
     );
     let before = commits(path, "shop/api", "work");
+    // room that comes back after the refusal: a Store refuses every write
+    // that would leave less than 64 MiB free
+    let filler = small.mount.join("filler");
+    std::fs::write(&filler, vec![1; 160 << 20]).unwrap();
     // patterned, so neither compression nor deduplication makes it fit; a
     // file off the small volume, so it streams to the worker unspooled
     let input = small.mount.with_extension("input");
@@ -332,6 +348,7 @@ fn a_write_past_the_free_space_is_a_definite_capacity_refusal() {
     assert!(!found);
     assert_eq!(home.ping().get_text("state"), Some("ready"));
     assert!(retained(path).is_empty());
+    std::fs::remove_file(&filler).unwrap();
     ok(
         path,
         &["file", "write", "shop/api", "work", "/after"],

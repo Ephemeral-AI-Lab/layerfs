@@ -81,7 +81,7 @@ fn daemon(directory: &Path) -> DaemonRecord {
 fn sandbox(home: &Path, name: &str, machine: &str, run: Option<&Path>) {
     let mut fields = vec![
         ("name", t(name)),
-        ("layout", SdkValue::Int(4)),
+        ("layout", SdkValue::Int(5)),
         ("machine", t(machine)),
         ("id", t(name)),
         ("runtime", t("process")),

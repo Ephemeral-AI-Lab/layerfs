@@ -9,7 +9,8 @@
 //!   provider for their canonical lengths once
 //!   ([`AuthenticatedObjects::canonical_lengths`]) and cuts calls by exact
 //!   bytes, at most [`ReadBudget::bytes`] each, which the provider checks
-//!   before it fetches ([`AuthenticatedObjects::read_canonical_batch_within`]);
+//!   before it fetches
+//!   ([`AuthenticatedObjects::read_canonical_shared_batch_within`]);
 //!   an object reported longer than that budget is refused before any call,
 //!   and every returned object's length must equal the length reported;
 //! - a provider that reports no lengths, and a lookahead of at most
@@ -26,6 +27,7 @@
 //! its checks are the consumer's ([`Served`]).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use layerfs_telemetry::timer::{Active, TimingScope};
 
@@ -88,7 +90,7 @@ pub struct BatchCounters {
 /// The consumer of a batcher's calls.
 pub trait Served<D> {
     /// Serves `demands` in order; each names its object's index in `objects`.
-    fn serve(&mut self, objects: &[Vec<u8>], demands: &[(usize, D)]) -> ContentResult<()>;
+    fn serve(&mut self, objects: &[Arc<Vec<u8>>], demands: &[(usize, D)]) -> ContentResult<()>;
 }
 
 /// Ordered demands grouped into bounded calls; see the module documentation.
@@ -99,6 +101,9 @@ pub struct ObjectBatcher<'a, D> {
     /// provider reported none, and the read streams in waves.
     sized: Option<bool>,
     ids: Vec<ObjectId>,
+    /// Each held object's index, once more than one wave is held. Up to then
+    /// `ids` is searched itself: comparing a wave's identities costs less than
+    /// hashing one, and a read of one wave makes no map.
     slots: HashMap<ObjectId, usize>,
     demands: Vec<(usize, D)>,
     counters: BatchCounters,
@@ -111,9 +116,9 @@ impl<'a, D: Copy> ObjectBatcher<'a, D> {
             reader,
             budget,
             sized: None,
-            ids: Vec::new(),
+            ids: Vec::with_capacity(WAVE_OBJECTS),
             slots: HashMap::new(),
-            demands: Vec::new(),
+            demands: Vec::with_capacity(WAVE_OBJECTS),
             counters: BatchCounters::default(),
         }
     }
@@ -134,6 +139,27 @@ impl<'a, D: Copy> ObjectBatcher<'a, D> {
         }
     }
 
+    /// The index of `id` among the held objects.
+    fn slot(&self, id: &ObjectId) -> Option<usize> {
+        if self.ids.len() <= WAVE_OBJECTS {
+            self.ids.iter().position(|held| held == id)
+        } else {
+            self.slots.get(id).copied()
+        }
+    }
+
+    /// Holds `id`, which is not held yet, and returns its index.
+    fn hold(&mut self, id: ObjectId) -> usize {
+        let slot = self.ids.len();
+        self.ids.push(id);
+        if slot >= WAVE_OBJECTS {
+            for at in self.slots.len()..=slot {
+                self.slots.insert(self.ids[at], at);
+            }
+        }
+        slot
+    }
+
     /// Adds one demand of `id`; serves what is held when it is full.
     pub fn push(
         &mut self,
@@ -142,15 +168,13 @@ impl<'a, D: Copy> ObjectBatcher<'a, D> {
         scope: &TimingScope<'_, Active>,
         out: &mut dyn Served<D>,
     ) -> ContentResult<()> {
-        let slot = match self.slots.get(&id) {
-            Some(slot) => *slot,
+        let slot = match self.slot(&id) {
+            Some(slot) => slot,
             None => {
                 while self.ids.len() >= self.limits().0 {
                     self.drain(true, scope, out)?;
                 }
-                self.ids.push(id);
-                self.slots.insert(id, self.ids.len() - 1);
-                self.ids.len() - 1
+                self.hold(id)
             }
         };
         self.demands.push((slot, demand));
@@ -211,7 +235,7 @@ impl<'a, D: Copy> ObjectBatcher<'a, D> {
             }
             self.sized = Some(lengths.is_some());
         }
-        let mut group = Group::new(ids.len());
+        let mut group = Group::new(ids.len(), demands.len());
         for (slot, demand) in demands {
             if !group.holds(slot) {
                 let full = match &lengths {
@@ -238,12 +262,6 @@ impl<'a, D: Copy> ObjectBatcher<'a, D> {
         if more && lookahead && lengths.is_none() {
             // The open wave stays held: its slots are its own indices.
             self.ids = group.slots.iter().map(|slot| ids[*slot]).collect();
-            self.slots = self
-                .ids
-                .iter()
-                .enumerate()
-                .map(|(at, id)| (*id, at))
-                .collect();
             self.demands = group.served;
             return Ok(());
         }
@@ -260,13 +278,26 @@ impl<'a, D: Copy> ObjectBatcher<'a, D> {
         scope: &TimingScope<'_, Active>,
         out: &mut dyn Served<D>,
     ) -> ContentResult<()> {
-        let wanted: Vec<ObjectId> = group.slots.iter().map(|slot| ids[*slot]).collect();
+        // A wave usually names consecutive lookahead slots. Later waves
+        // can revisit earlier objects in a different order, even at full size.
+        let start = group.slots[0];
+        let range = start..start + group.slots.len();
+        let gathered: Vec<_>;
+        let wanted = if group.slots.iter().copied().eq(range.clone()) {
+            &ids[range]
+        } else {
+            gathered = group.slots.iter().map(|slot| ids[*slot]).collect();
+            &gathered
+        };
         let payload = scope.child("mapping.payload");
         let values = match lengths {
-            Some(_) => self
+            Some(_) => {
+                self.reader
+                    .read_canonical_shared_batch_within(wanted, group.bytes, payload)?
+            }
+            None => self
                 .reader
-                .read_canonical_batch_within(&wanted, group.bytes, payload)?,
-            None => self.reader.read_canonical_batch_scoped(&wanted, payload)?,
+                .read_canonical_shared_batch_scoped(wanted, payload)?,
         };
         if values.len() != wanted.len() {
             return Err(ContentError::BatchCardinality {
@@ -303,11 +334,11 @@ struct Group<D> {
 }
 
 impl<D> Group<D> {
-    fn new(slots: usize) -> Self {
+    fn new(slots: usize, demands: usize) -> Self {
         Self {
-            slots: Vec::new(),
+            slots: Vec::with_capacity(slots.min(WAVE_OBJECTS)),
             local: vec![usize::MAX; slots],
-            served: Vec::new(),
+            served: Vec::with_capacity(demands.min(WAVE_DEMANDS)),
             bytes: 0,
         }
     }

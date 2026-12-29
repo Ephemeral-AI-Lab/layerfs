@@ -1,5 +1,5 @@
 //! The SQLite engine behind the shared Metadata, Objects and history seams.
-use super::session::transaction::Transaction;
+use super::session::{rows, transaction::Transaction};
 use crate::backend::error::BackendError;
 use crate::backend::seam::{Column, Param, Record};
 use crate::backend::{HistoryStatements, Mechanics};
@@ -32,12 +32,13 @@ impl HistoryStatements for Transaction<'_> {
                 "",
                 ids,
             )),
-            ("hint_blocks_of_groups", [Column::I64(groups)]) => Some(sqlite_batch_i64(
-                self,
-                "SELECT grp, body FROM binding_hint_block WHERE grp IN",
-                " ORDER BY grp, seq",
-                groups,
-            )),
+            ("hint_blocks_of_groups", [Column::I64(groups), Column::I64(part)]) => {
+                Some(hint_blocks(self, groups, part))
+            }
+            (
+                "hint_blocks_recent",
+                [Column::I64(groups), Column::I64(below), Column::I64(share)],
+            ) => Some(recent_hint_blocks(self, groups, below, share)),
             _ => None,
         }
     }
@@ -68,26 +69,66 @@ fn sqlite_batch_bytes(
     Ok(rows)
 }
 
-fn sqlite_batch_i64(
+/// The blocks of `groups`, ascending, after the one that `part` names first
+/// as `(grp, seq)`, and at most as many as it says then.
+fn hint_blocks(
     tx: &Transaction<'_>,
-    prefix: &str,
-    suffix: &str,
-    values: &[i64],
+    groups: &[i64],
+    part: &[i64],
 ) -> Result<Vec<Record>, BackendError> {
-    if values.is_empty() {
-        return Ok(Vec::new());
-    }
-    let chunk = tx.input_limit(1, 128, 2)?;
-    let mut rows = Vec::with_capacity(values.len());
-    for page in values.chunks(chunk) {
+    let &[group, seq, most] = part else {
+        return Err(BackendError::Integrity);
+    };
+    let chunk = tx.input_limit(1, 256, 2)?;
+    let mut rows = Vec::new();
+    for page in groups.chunks(chunk) {
         let placeholders = std::iter::repeat_n("?", page.len())
             .collect::<Vec<_>>()
             .join(",");
-        let sql = format!("{prefix}({placeholders}){suffix}");
+        // The plus keeps the plan on the groups: a range of the key would
+        // read every block between the first and the last.
+        let sql = format!(
+            "SELECT grp, seq, body FROM binding_hint_block WHERE grp IN ({placeholders}) \
+             AND (+grp, seq) > ({group}, {seq}) ORDER BY grp, seq LIMIT {most}"
+        );
         let params = page.iter().copied().map(Param::I64).collect();
         rows.extend(tx.query(&sql, params)?);
+        if rows.len() as i64 >= most {
+            break;
+        }
     }
     Ok(rows)
+}
+
+/// The newest blocks of each of `groups` below the block that `below` gives
+/// beside it: until they hold as many bytes as `share` says first, and at most
+/// as many as it says then.
+fn recent_hint_blocks(
+    tx: &Transaction<'_>,
+    groups: &[i64],
+    below: &[i64],
+    share: &[i64],
+) -> Result<Vec<Record>, BackendError> {
+    let &[bytes, most] = share else {
+        return Err(BackendError::Integrity);
+    };
+    let sql = format!(
+        "SELECT grp, seq, body FROM binding_hint_block WHERE grp = ?1 AND seq < ?2 \
+         ORDER BY seq DESC LIMIT {most}"
+    );
+    let mut newest = tx.prepare(&sql)?;
+    let mut blocks = Vec::new();
+    for (group, below) in groups.iter().zip(below) {
+        let mut held = 0;
+        blocks.extend(newest.mapped_filter(&[group, below], 16, 0, |row| {
+            if held >= bytes {
+                return Ok(None);
+            }
+            held += rows::blob(row, 2)?.len() as i64;
+            rows::record(row, 3).map(Some)
+        })?);
+    }
+    Ok(blocks)
 }
 
 impl Mechanics for Transaction<'_> {

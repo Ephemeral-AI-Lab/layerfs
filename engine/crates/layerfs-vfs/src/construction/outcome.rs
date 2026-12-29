@@ -30,7 +30,8 @@ pub struct CapturedNamespaceWork {
     pub change_pages: u64,
     /// Largest captured page of either kind and either route, in rows.
     pub largest_page: u64,
-    /// Captured inode points that decided whether a parent keeps its header.
+    /// Fresh directories whose header was asked for: it stays, goes with a
+    /// tombstone or is written for no change.
     pub parent_points: u64,
     /// Grouped immutable-base demands, one per page that names a base inode.
     pub base_lookups: u64,
@@ -79,6 +80,9 @@ pub struct CapturedNamespaceWork {
     /// Fresh files constructed with a predecessor offered as their delta
     /// base: one a rename recorded or the base file at the same path.
     pub predecessors_offered: u64,
+    /// Batches of mapping pages fetched for those bases ahead of the files
+    /// constructed over them, on a Store that pays a round trip per demand.
+    pub earlier_version_batches: u64,
     /// Record jobs of this adapter's normalization and cursor: a point the
     /// cursor answers from its retained window is not a job. Content's own
     /// state jobs in the same scope are in the records custody.
@@ -136,6 +140,10 @@ pub struct CapturedNamespaceWork {
     pub backing_calls: u64,
     pub backing_keys: u64,
     pub backing_ns: u64,
+    /// Sum of the changed files' `chunk_ns`: the consumer's wall outside the
+    /// reads of whole-file runs (chunking, hashing, mapping and accepting),
+    /// inside `file_ns`. Raw wall, an observation only.
+    pub file_chunk_ns: u64,
 }
 /// Exact retained reader, operation owner and first-original failure for the
 /// caller's fences. Exactly one of `file`, `failure` and `records.failure`

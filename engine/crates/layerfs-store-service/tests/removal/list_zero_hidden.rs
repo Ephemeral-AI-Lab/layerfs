@@ -406,6 +406,7 @@ fn another_projects_markers_hide_nothing_in_this_one() {
                 branch: BranchId::from_authority([0x42; 16]),
                 branch_name: HistoryName::new("main").unwrap(),
                 scope_seed: [0x43; 32],
+                commands: layerfs_project::CommandUser::default(),
                 deadline: Instant::now() + Duration::from_secs(60),
             },
             timer,
@@ -690,6 +691,50 @@ fn damage(store: &installed::Fixture, id: ObjectId) {
         )
         .unwrap();
     assert_eq!(removed, 1, "the damaged object's location");
+}
+
+/// Visibility filters the answer, but does not suppress a read refusal
+/// inside a hidden folder, including on a resumed walk.
+#[test]
+fn glob_still_refuses_a_damaged_hidden_directory() {
+    let fixture = Fixture::new("glob-hidden-damage", |source| {
+        fs::create_dir(source.join("hidden")).unwrap();
+        fs::write(source.join("hidden/child"), "").unwrap();
+        fs::write(source.join("visible"), "").unwrap();
+        3
+    });
+    fixture.fork("work");
+    let folder = {
+        let service = &fixture.service.store;
+        let stack = lookup::project(service, PROJECT).unwrap();
+        let (reader, snap) = root::open(service, &stack, "work").unwrap();
+        let cached = Cached::new(&reader).unwrap();
+        cached
+            .entry(snap.root, "/hidden")
+            .unwrap()
+            .unwrap()
+            .value
+            .content_root
+    };
+    hide(&fixture, "/hidden");
+    let glob = |fixture: &Fixture, resume| {
+        let mut fields = vec![("branch", text("work")), ("pattern", text("*"))];
+        if resume {
+            fields.push(("afterPath", text("/hidden")));
+        }
+        fixture.try_call("file.glob", fields)
+    };
+    for resume in [false, true] {
+        assert_eq!(paths(&glob(&fixture, resume).unwrap()), ["/visible"]);
+    }
+    let host = fixture.close();
+    damage(&host, folder);
+    let fixture = reopen(host);
+    for resume in [false, true] {
+        let refusal = glob(&fixture, resume).expect_err("the hidden page is damaged");
+        assert_eq!(refusal.code, "Failed", "{refusal:?}");
+    }
+    fixture.cleanup();
 }
 
 /// A listing whose count is zero still refuses the object it cannot read: a

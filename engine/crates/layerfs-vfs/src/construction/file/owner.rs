@@ -1,7 +1,7 @@
 //! Consuming exact captured preparation; original custody never releases on Drop.
 use super::{
     context, normalize,
-    source::{Backing, Complete, Input},
+    source::{Complete, Input},
     state::{Shared, State},
 };
 use crate::construction::outcome::nanos;
@@ -10,13 +10,15 @@ use crate::{
     OverlayOperationRecords, Workspace, WorkspaceError,
 };
 use layerfs_content::{
-    apply_indexed_edits_view_backed, construct_runs, construct_runs_with_predecessor,
+    apply_indexed_edits_view, construct_next_whole, construct_runs,
+    construct_runs_with_predecessor,
     filesystem::{InodeIdentity, InodeScope},
-    CachedEditBacking, ConstructedFile, ConstructionCapacities, ConstructionPolicy, ContentError,
-    ContentResult, FileView, FinalizedConsumer, IndexedEditRequest, ObjectId, PredecessorBase,
-    EDIT_RECORD_CACHE_BYTES,
+    ConstructedFile, ConstructionCapacities, ConstructionPolicy, ContentError, ContentResult,
+    FileContent, FileView, FinalizedConsumer, IndexedEditRequest, ObjectId, PredecessorBase,
 };
-use layerfs_overlay::{CapturedReader, IndexedOperationRecordScope, InodeKind, OverlayError};
+use layerfs_overlay::{
+    CapturedReader, IndexedOperationRecordScope, Inode, InodeKind, OverlayError,
+};
 use layerfs_telemetry::timer::TimingScope;
 use std::{fmt, time::Instant};
 
@@ -39,8 +41,9 @@ pub struct CapturedFileWork {
     /// Successfully retained immutable file classifications; failed opens are
     /// represented by their original cause rather than counted as success.
     pub classifications: u64,
-    /// Bytes of references and inherited ranges that the edit script could
-    /// not retain, read from committed content and offered as new bytes.
+    /// Bytes of references and inherited ranges read from committed content:
+    /// those the edit script could not retain, offered as new bytes, and all
+    /// of a file that is built whole.
     pub committed_bytes: u64,
     /// Successful bounded windows authenticating a shifted edit edge.
     pub edge_windows: u64,
@@ -53,6 +56,11 @@ pub struct CapturedFileWork {
     /// and reading its runs (payload and committed bytes). Observations only.
     pub bind_ns: u64,
     pub source_ns: u64,
+    /// Nanoseconds the consumer spent on a whole file outside its reads, after
+    /// each run and after the last: chunking, hashing, mapping and accepting
+    /// it. Raw wall, an observation only; a changed base file built from
+    /// indexed edits reads no whole-file runs and reports zero.
+    pub chunk_ns: u64,
 }
 /// Exact retained reader, record scope and first-original errors for caller fences.
 /// This value and its Drop perform no reader/operation release or retry.
@@ -85,6 +93,44 @@ impl fmt::Debug for CapturedFileCustody {
             .finish()
     }
 }
+/// The file a fresh one replaces, offered as its delta base.
+#[derive(Clone, Copy)]
+pub(crate) enum Predecessor {
+    /// A base serial, resolved by the file's own construction.
+    Serial(Option<u64>),
+    /// The content root of a base regular file, resolved with its page's
+    /// ([`BaseView::earlier`](crate::BaseView)); `None` offers nothing.
+    Root(Option<ObjectId>),
+}
+impl Predecessor {
+    /// The content root to offer: a serial the base does not hold, or holds as
+    /// another kind, is no candidate; any other failure is the base's own.
+    pub fn root(self, base: &BaseView) -> Result<Option<ObjectId>, WorkspaceError> {
+        let serial = match self {
+            Self::Root(root) => return Ok(root),
+            Self::Serial(None) => return Ok(None),
+            Self::Serial(Some(serial)) => serial,
+        };
+        match base.captured_file(serial) {
+            Ok(file) => Ok(file.map(|file| file.view.root())),
+            Err(WorkspaceError::Content(ContentError::WrongLogicalRole)) => Ok(None),
+            Err(original) => Err(original),
+        }
+    }
+}
+/// What the page of a file has of it: its binding does not ask for that again.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Paged<'p> {
+    /// Its captured row.
+    pub inode: Option<&'p Inode>,
+    /// The page's base files, asked for in one demand (#810 F5): the base
+    /// file's length comes from there, and its content root was fetched with
+    /// the window's.
+    pub window: Option<&'p crate::base::BaseFiles>,
+    /// A file shorter than this whose base version is stored whole is built
+    /// from its complete runs.
+    pub whole_below: u64,
+}
 #[derive(Clone, Copy)]
 pub(super) struct Facts {
     pub reader: CapturedReader,
@@ -108,6 +154,8 @@ pub struct CapturedFileEdits<'a, P: OverlayCapturedRuns + OverlayOperationRecord
     facts: Option<Facts>,
     count: usize,
     context: Vec<u8>,
+    /// Whether the file is built from its complete runs, with no edit plan.
+    whole: bool,
 }
 impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFileEdits<'a, P> {
     /// Derives every root/kind/length from this Workspace's operation provider,
@@ -123,11 +171,16 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
         serial: u64,
         records_scope: IndexedOperationRecordScope,
     ) -> Result<Self, CapturedFileCustody> {
-        Self::prepare_in(workspace, provider, reader, serial, records_scope, None)
+        let paged = Paged::default();
+        Self::prepare_in(workspace, provider, reader, serial, records_scope, paged)
     }
-    /// [`Self::prepare`] with the window of base files its caller asked the
-    /// provider for in one demand (#810 F5): the base file's length comes
-    /// from there, and its content root was fetched with the window's.
+    /// [`Self::prepare`] with what the page of the file has of it.
+    ///
+    /// A file shorter than `paged.whole_below` whose committed version is
+    /// stored whole gets no plan. Its next version is one object with every
+    /// byte of it, so its complete runs are read once, over the version already
+    /// held, instead of once for the plan, once to compare and once to build.
+    /// The root is the same either way.
     #[allow(clippy::result_large_err)]
     pub(crate) fn prepare_in(
         workspace: &Workspace,
@@ -135,7 +188,7 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
         reader: CapturedReader,
         serial: u64,
         records_scope: IndexedOperationRecordScope,
-        window: Option<&crate::base::BaseFiles>,
+        paged: Paged<'_>,
     ) -> Result<Self, CapturedFileCustody> {
         let mut owner = Self {
             provider,
@@ -143,7 +196,7 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
                 records: IndexedConstructionRecords::new(provider, records_scope),
                 failure: None,
                 work: CapturedFileWork::default(),
-                cache: None,
+                window: Default::default(),
             }),
             base: None,
             file: None,
@@ -152,11 +205,18 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
             facts: None,
             count: 0,
             context: Vec::new(),
+            whole: false,
         };
         let result = owner
-            .bind(workspace, records_scope, window)
+            .bind(workspace, records_scope, paged)
             .and_then(|facts| {
                 owner.facts = Some(facts);
+                let stored = owner.file.as_ref().map(FileView::content);
+                owner.whole = (1..paged.whole_below).contains(&facts.final_size)
+                    && matches!(stored, Some(FileContent::WholeFile { .. }));
+                if owner.whole {
+                    return Ok((0, Vec::new()));
+                }
                 normalize::prepare(
                     provider,
                     &owner.shared,
@@ -205,13 +265,44 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
         consumer: &mut dyn FinalizedConsumer,
         scope: TimingScope<'_>,
     ) -> CapturedFileAttempt {
+        Self::construct_replacing(
+            workspace,
+            provider,
+            reader,
+            serial,
+            records_scope,
+            None,
+            Predecessor::Serial(predecessor),
+            policy,
+            capacities,
+            consumer,
+            scope,
+        )
+    }
+    /// [`Self::construct_new`] with the file's captured row, when its page has
+    /// it, over a predecessor its caller may have resolved with its page's
+    /// others.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn construct_replacing(
+        workspace: &Workspace,
+        provider: &'a P,
+        reader: CapturedReader,
+        serial: u64,
+        records_scope: IndexedOperationRecordScope,
+        inode: Option<&Inode>,
+        predecessor: Predecessor,
+        policy: ConstructionPolicy,
+        capacities: &ConstructionCapacities,
+        consumer: &mut dyn FinalizedConsumer,
+        scope: TimingScope<'_>,
+    ) -> CapturedFileAttempt {
         let mut owner = Self {
             provider,
             shared: Shared::new(State {
                 records: IndexedConstructionRecords::new(provider, records_scope),
                 failure: None,
                 work: CapturedFileWork::default(),
-                cache: None,
+                window: Default::default(),
             }),
             base: None,
             file: None,
@@ -220,9 +311,17 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
             facts: None,
             count: 0,
             context: Vec::new(),
+            whole: false,
         };
         let bound = owner
-            .bind(workspace, records_scope, None)
+            .bind(
+                workspace,
+                records_scope,
+                Paged {
+                    inode,
+                    ..Paged::default()
+                },
+            )
             .and_then(|facts| {
                 if facts.file_root.is_some() {
                     return Err(ContentError::InvalidRecord("captured new file has a base").into());
@@ -246,7 +345,7 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
     }
     fn run_new(
         &self,
-        predecessor: Option<u64>,
+        predecessor: Predecessor,
         policy: ConstructionPolicy,
         capacities: &ConstructionCapacities,
         consumer: &mut dyn FinalizedConsumer,
@@ -269,36 +368,42 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
             0,
             &[],
             self.base.as_ref(),
+            None,
         )?;
         let mut runs = Complete {
             input,
             position: 0,
             sealed: false,
+            exited: None,
+            gap_ns: 0,
         };
         let base = self
             .base
             .as_ref()
             .ok_or(ContentError::InvalidRecord("captured base binding"))?;
-        let view = match predecessor {
-            Some(serial) => predecessor_view(base, serial)
-                .map_err(|original| self.shared.borrow_mut().original(original))?,
-            None => None,
-        };
+        let root = predecessor
+            .root(base)
+            .map_err(|original| self.shared.borrow_mut().original(original))?;
         let client = base.client();
-        let offered = view
-            .as_ref()
-            .map(|view| PredecessorBase::new(client.as_ref(), view.root()));
-        construct_runs_with_predecessor(policy, capacities, &mut runs, offered, consumer, scope)
-            .map(|result| result.file)
+        let offered = root.map(|root| PredecessorBase::new(client.as_ref(), root));
+        let result = construct_runs_with_predecessor(
+            policy, capacities, &mut runs, offered, consumer, scope,
+        );
+        let gap_ns = runs.finish();
+        {
+            let mut owner = self.shared.borrow_mut();
+            owner.work.chunk_ns = owner.work.chunk_ns.saturating_add(gap_ns);
+        }
+        result.map(|result| result.file)
     }
     fn bind(
         &mut self,
         workspace: &Workspace,
         records_scope: IndexedOperationRecordScope,
-        window: Option<&crate::base::BaseFiles>,
+        paged: Paged<'_>,
     ) -> Result<Facts, WorkspaceError> {
         let started = Instant::now();
-        let facts = self.bound(workspace, records_scope, window);
+        let facts = self.bound(workspace, records_scope, paged);
         self.shared.borrow_mut().work.bind_ns = nanos(started);
         facts
     }
@@ -306,7 +411,7 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
         &mut self,
         workspace: &Workspace,
         records_scope: IndexedOperationRecordScope,
-        window: Option<&crate::base::BaseFiles>,
+        paged: Paged<'_>,
     ) -> Result<Facts, WorkspaceError> {
         if workspace.route().engine() != self.reader.capture().engine()
             || records_scope.owner.engine() != workspace.route().engine()
@@ -322,13 +427,16 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
         }
         self.base = Some(base.clone());
         InodeIdentity::new(base.root().scope(), self.serial)?;
-        let local = self.provider.captured_inode(self.reader, self.serial)?;
+        let local = match paged.inode {
+            Some(inode) => Some(inode.clone()),
+            None => self.provider.captured_inode(self.reader, self.serial)?,
+        };
         if local.as_ref().is_some_and(|inode| {
             inode.serial != self.serial || inode.kind != InodeKind::File || inode.nlink == 0
         }) {
             return Err(OverlayError::Missing.into());
         }
-        let file = base.captured_file_in(self.serial, window)?;
+        let file = base.captured_file_in(self.serial, paged.window)?;
         if file.is_none() && local.is_none() {
             return Err(ContentError::PathNotFound.into());
         }
@@ -393,7 +501,9 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
         let facts = self
             .facts
             .ok_or(ContentError::InvalidRecord("unbound captured plan"))?;
-        context::verify(&self.shared, &self.context)?;
+        if !self.whole {
+            context::verify(&self.shared, &self.context)?;
+        }
         let input = Input::new(
             self.provider,
             &self.shared,
@@ -401,19 +511,16 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
             self.count,
             &self.context,
             self.base.as_ref(),
+            self.file.as_ref().filter(|_| self.whole),
         )?;
-        if let Some(view) = &self.file {
+        let next = self.file.as_ref().filter(|_| !self.whole);
+        if let Some(view) = next {
             let client = self
                 .base
                 .as_ref()
                 .ok_or(ContentError::InvalidRecord("captured base binding"))?
                 .client();
-            // The scope already holds the captured context and edit plan, in
-            // kinds the editor never uses; its own kinds are empty, as the
-            // cache needs. Records the edit works on stay in memory up to the
-            // budget, and only what does not fit joins them in the scope.
-            let mut records = Backing(&self.shared);
-            apply_indexed_edits_view_backed(
+            apply_indexed_edits_view(
                 policy,
                 capacities,
                 client.as_ref(),
@@ -423,22 +530,35 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
                     source: &input,
                 },
                 consumer,
-                &mut CachedEditBacking::new(&mut records, EDIT_RECORD_CACHE_BYTES),
                 scope,
             )
         } else {
-            construct_runs(
-                policy,
-                capacities,
-                &mut Complete {
-                    input,
-                    position: 0,
-                    sealed: true,
-                },
-                consumer,
-                scope,
-            )
-            .map(|result| result.file)
+            let mut runs = Complete {
+                input,
+                position: 0,
+                sealed: !self.whole,
+                exited: None,
+                gap_ns: 0,
+            };
+            let result = match &self.file {
+                Some(stored) => construct_next_whole(
+                    policy,
+                    capacities,
+                    stored,
+                    facts.final_size,
+                    &mut runs,
+                    consumer,
+                    scope,
+                ),
+                None => construct_runs(policy, capacities, &mut runs, consumer, scope)
+                    .map(|result| result.file),
+            };
+            let gap_ns = runs.finish();
+            {
+                let mut owner = self.shared.borrow_mut();
+                owner.work.chunk_ns = owner.work.chunk_ns.saturating_add(gap_ns);
+            }
+            result
         }
     }
     fn into_custody(self) -> CapturedFileCustody {
@@ -452,16 +572,5 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
             failure: state.failure,
             work: state.work,
         }
-    }
-}
-
-/// The base's regular file `serial`, offered as a delta base. A serial the
-/// base does not hold, or holds as another kind, is no candidate; any other
-/// failure is the base's own and is returned.
-fn predecessor_view(base: &BaseView, serial: u64) -> Result<Option<FileView>, WorkspaceError> {
-    match base.captured_file(serial) {
-        Ok(file) => Ok(file.map(|file| file.view)),
-        Err(WorkspaceError::Content(ContentError::WrongLogicalRole)) => Ok(None),
-        Err(original) => Err(original),
     }
 }

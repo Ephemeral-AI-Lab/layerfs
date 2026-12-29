@@ -30,7 +30,7 @@ use crate::invariants::{
     SettledExpect,
 };
 
-use common::{layerfs, run, run_with_stdin, tempdir, text, LAYERFS};
+use common::{layerfs, remove_home, run, run_with_stdin, tempdir, text, LAYERFS};
 use layerfs_home::json;
 use layerfs_home::names::HOST_MACHINE;
 use layerfs_protocol::sdk::SdkValue;
@@ -391,7 +391,7 @@ fn exercise(arm: Arm) {
         },
     );
 
-    std::fs::remove_dir_all(&home).unwrap();
+    remove_home(&home);
     std::fs::remove_dir_all(&source).unwrap();
 }
 
@@ -642,7 +642,7 @@ fn sigint_and_sigterm_during_build_before_commit_stop_cleanly() {
                 }),
             },
         );
-        let _ = std::fs::remove_dir_all(&home);
+        remove_home(&home);
         let _ = std::fs::remove_dir_all(&source);
     }
 }

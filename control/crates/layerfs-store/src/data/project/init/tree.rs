@@ -14,6 +14,9 @@
 //!   bits (not a link's) and modification time, after its content; the
 //!   empty path is the folder itself. `M` records travel in parts of their
 //!   own, after every part before them was written.
+//! - `E path mode:u32 seconds:i64 nanoseconds:u32 evidence:u64`: an `M` of
+//!   a file, with the source's evidence of it
+//!   ([`layerfs_project::evidence`]).
 //!
 //! A record's folders on the way are made when not there yet, so the `D`,
 //! `W` and `L` records of parts sent at once apply in any order.
@@ -44,6 +47,7 @@ pub enum Record<'a> {
         mode: u32,
         seconds: i64,
         nanoseconds: u32,
+        evidence: Option<u64>,
     },
 }
 
@@ -51,6 +55,7 @@ const DIRECTORY: u8 = b'D';
 const WRITE: u8 = b'W';
 const LINK: u8 = b'L';
 const META: u8 = b'M';
+const EVIDENCE: u8 = b'E';
 
 /// The bytes a record with `path` and no fields takes.
 pub fn header(path: &[u8]) -> usize {
@@ -69,7 +74,9 @@ impl Record<'_> {
             Self::Directory { path } => header(path),
             Self::Write { path, bytes, .. } => header(path) + 8 + 4 + bytes.len(),
             Self::Link { path, target } => header(path) + 4 + target.len(),
-            Self::Meta { path, .. } => header(path) + 4 + 8 + 4,
+            Self::Meta { path, evidence, .. } => {
+                header(path) + 4 + 8 + 4 + evidence.map_or(0, |_| 8)
+            }
         }
     }
 
@@ -100,12 +107,14 @@ impl Record<'_> {
                 mode,
                 seconds,
                 nanoseconds,
+                evidence,
             } => {
-                out.push(META);
+                out.push(evidence.map_or(META, |_| EVIDENCE));
                 put(out, path);
                 out.extend_from_slice(&mode.to_be_bytes());
                 out.extend_from_slice(&seconds.to_be_bytes());
                 out.extend_from_slice(&nanoseconds.to_be_bytes());
+                out.extend(evidence.iter().flat_map(|evidence| evidence.to_be_bytes()));
             }
         }
     }
@@ -161,11 +170,15 @@ impl<'a> Reader<'a> {
                 path,
                 target: self.bytes()?,
             },
-            META => Record::Meta {
+            META | EVIDENCE => Record::Meta {
                 path,
                 mode: u32::from_be_bytes(self.fixed()?),
                 seconds: i64::from_be_bytes(self.fixed()?),
                 nanoseconds: u32::from_be_bytes(self.fixed()?),
+                evidence: match tag {
+                    EVIDENCE => Some(u64::from_be_bytes(self.fixed()?)),
+                    _ => None,
+                },
             },
             _ => return Err(malformed()),
         }))

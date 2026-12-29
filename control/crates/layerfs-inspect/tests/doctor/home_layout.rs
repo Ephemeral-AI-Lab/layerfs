@@ -143,6 +143,22 @@ fn a_folder_with_a_stray_file_and_no_layerfs_json_is_foreign_and_left_as_it_was(
 }
 
 #[test]
+fn a_layout_four_home_adopts_layout_five_under_its_existing_id() {
+    let home = tempdir("layout-four");
+    let id = "b".repeat(32);
+    std::fs::write(
+        home.join("layerfs.json"),
+        format!(r#"{{"layout":4,"id":"{id}"}}"#),
+    )
+    .unwrap();
+    let file = ensure(&home).unwrap();
+    assert_eq!(file.layout, LAYOUT_VERSION);
+    assert_eq!(file.id, id);
+    assert_eq!(detect(&home).unwrap(), Layout::Current(file));
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn a_layerfs_json_of_another_layout_or_unparsable_is_foreign() {
     let home = tempdir("other");
     let id = "b".repeat(32);
@@ -236,6 +252,16 @@ fn a_workers_data_disk_is_a_worker_root_not_a_home() {
         let fix = fix(&refused).unwrap_or_default();
         assert!(!fix.contains("mv "), "{fix}");
         assert!(!fix.contains("home init"), "{fix}");
+        // the setting this build reads names the root; no 2.0 build reads
+        // LAYERFS_HOME (#1662)
+        assert_eq!(fix, "unset LAYERFS_ROOT");
+        assert!(
+            refused.message.ends_with(
+                "this build writes nothing in it: point LAYERFS_ROOT at your LayerFS root"
+            ),
+            "{}",
+            refused.message
+        );
     }
     // refused before the home lock: no `layerfs.json`, no `layerfs.lock`
     assert_eq!(before, snapshot(&home), "the worker root was written");
@@ -291,6 +317,74 @@ fn a_home_s_folder_names_alone_are_not_a_home_that_lost_its_marker() {
     )
     .unwrap();
     assert_eq!(detect(&home).unwrap(), Layout::DataWithoutMarker);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A named pipe as `home`'s machine record: whoever reads it stops there
+/// until the test answers, with the home's folder already listed.
+fn stopping_record(home: &std::path::Path) -> PathBuf {
+    let record = home.join("machine/gate/record.json");
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    nix::unistd::mkfifo(&record, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    record
+}
+
+/// The pipe's writing end, once a reader has opened it.
+fn reached(record: &std::path::Path) -> std::fs::File {
+    use std::os::unix::fs::OpenOptionsExt;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        // refused (ENXIO) while no reader has it open
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits())
+            .open(record)
+        {
+            Ok(pipe) => return pipe,
+            Err(error) => assert_eq!(error.raw_os_error(), Some(nix::libc::ENXIO), "{error}"),
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "nobody read the record"
+        );
+        std::thread::yield_now();
+    }
+}
+
+type Opened = Result<layerfs_home::disk::layout::HomeFile, layerfs_protocol::sdk::SdkRefusal>;
+
+/// What `open` answers for `home` on a thread of its own.
+fn opening(home: &std::path::Path) -> std::sync::mpsc::Receiver<Opened> {
+    let (send, recv) = std::sync::mpsc::channel();
+    let home = home.to_owned();
+    std::thread::spawn(move || send.send(open(&home)));
+    recv
+}
+
+#[test]
+fn a_home_another_caller_makes_while_this_one_looks_is_that_home() {
+    // this caller has read no `layerfs.json` and has listed the folder when
+    // the other's `layerfs.json` arrives: it opens the home the other made
+    // and does not call it foreign
+    let answered = std::time::Duration::from_secs(20);
+    let home = tempdir("made-meanwhile");
+    let record = stopping_record(&home);
+    let caller = opening(&home);
+    let pipe = reached(&record);
+    let made = layerfs_home::disk::layout::create(&home).unwrap();
+    drop(pipe);
+    assert_eq!(caller.recv_timeout(answered).unwrap(), Ok(made));
+    // the same order with no `layerfs.json` written: refused, nothing written
+    std::fs::remove_file(home.join("layerfs.json")).unwrap();
+    let caller = opening(&home);
+    drop(reached(&record));
+    let refused = caller.recv_timeout(answered).unwrap().unwrap_err();
+    assert_eq!(refused.code, "Unsupported");
+    let names: Vec<_> = std::fs::read_dir(&home)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["machine"]);
     std::fs::remove_dir_all(home).unwrap();
 }
 
@@ -352,10 +446,12 @@ fn home_get_answers_a_worker_root_broken_unsupported_without_moving_it() {
     let fix = answer.get_text("fix").unwrap_or_default();
     assert!(!fix.contains("mv "), "{fix}");
     assert!(!fix.contains("home init"), "{fix}");
+    assert_eq!(fix, "unset LAYERFS_ROOT");
     assert!(
         answer
             .get_text("message")
-            .is_some_and(|message| message.contains("worker root")),
+            .is_some_and(|message| message.contains("worker root")
+                && message.ends_with("point LAYERFS_ROOT at your LayerFS root")),
         "{answer:?}"
     );
     assert_eq!(before, snapshot(&home), "home get wrote in the worker root");
@@ -643,7 +739,7 @@ fn a_worker_root_is_never_adoptable() {
         "{}",
         refused.message
     );
-    assert_eq!(fix(&refused), Some("unset LAYERFS_HOME"));
+    assert_eq!(fix(&refused), Some("unset LAYERFS_ROOT"));
     assert_eq!(before, snapshot(&home), "the worker root was written");
     assert!(!home.join("layerfs.json").exists());
     std::fs::remove_dir_all(home).unwrap();

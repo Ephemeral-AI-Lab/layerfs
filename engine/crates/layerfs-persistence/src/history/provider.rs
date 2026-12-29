@@ -15,6 +15,11 @@ pub struct HistoryProvider {
     /// hash over the stack and the normalized path, never a Store-independent
     /// `BLAKE3(path)` (§4.3).
     pub(crate) trace_salt: [u8; 32],
+    /// SQLite: intents whose release was refused `Busy` before anything of it
+    /// ran. Their owners are gone, so the next history write of this Store
+    /// deletes each row with its own work ([`Self::write`]); PostgreSQL keeps
+    /// its orphans on the session for the next reopen.
+    pub(crate) orphans: std::sync::Arc<std::sync::Mutex<Vec<[u8; 16]>>>,
     /// The budget every mark of this Store, and the compaction around it,
     /// sizes its buffers and caches from ([`super::objects::spill::Space`]).
     pub(crate) mark_budget: std::sync::atomic::AtomicU64,
@@ -33,6 +38,7 @@ impl HistoryProvider {
             cursor_key: self.cursor_key,
             digest_floor: self.digest_floor,
             trace_salt: self.trace_salt,
+            orphans: self.orphans.clone(),
             mark_budget: std::sync::atomic::AtomicU64::new(self.mark_budget()),
         }
     }

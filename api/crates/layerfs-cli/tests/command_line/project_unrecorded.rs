@@ -7,10 +7,9 @@ use std::process::{Command, Output};
 
 const LAYERFS: &str = env!("CARGO_BIN_EXE_layerfs");
 
+/// A home that is not there yet, alone in a fresh folder.
 fn home_path(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("lfs-cli-unrecorded-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    dir
+    crate::common::tempdir(&format!("unrecorded-{tag}")).join("home")
 }
 
 fn layerfs(home: &Path, words: &[&str]) -> Output {
@@ -38,5 +37,5 @@ fn project_delete_removes_a_folder_with_no_record() {
     let said = String::from_utf8(out.stdout).unwrap();
     assert!(said.contains("\"outcome\":\"entry_removed\""), "{said}");
     assert!(!orphan.exists(), "the entry is gone");
-    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(home.parent().unwrap()).unwrap();
 }

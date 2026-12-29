@@ -1,12 +1,13 @@
 //! The fault sweep the `mount_fault_*` binaries run (#768 step B and C):
 //! one Workspace mount, or one unmount, on PostgreSQL through
 //! [`FaultProxy`], first clean (to count the `K` server messages of its
-//! flight), then once per message `N` in `0..K` with one fault injected at
-//! `N`. Each run has its own Branch and its own Store service dialing
-//! through the proxy; before the armed call the service has prefilled its
-//! idle reader and mounted and unmounted once, so the armed mount is a
-//! repeated mount (the writer's snapshot read and its admission message)
-//! and the armed unmount is the owner's release.
+//! flight), then once per message `N` that `fault_proxy::steps` picks of them,
+//! with one fault injected at `N`; every faulted run is checked to send the
+//! clean run's messages up to `N`. Each run has its own Branch and its own
+//! Store service dialing through the proxy; before the armed call the service
+//! has prefilled its idle reader and mounted and unmounted once, so the armed
+//! mount is a repeated mount (the writer's snapshot read and its admission
+//! message) and the armed unmount is the owner's release.
 //!
 //! After each run, while the faulted service is still open, from a direct
 //! admin connection, and then again after the same service mounted and
@@ -32,7 +33,7 @@
 //!
 //! At the end no backend of the Store is left idle in a transaction.
 use super::adversary::{self, wait_until, Service, TestStore};
-use super::fault_proxy::{Fault, FaultProxy, Window};
+use super::fault_proxy::{assert_reached, steps, this_turn, Fault, FaultProxy, Window};
 use std::time::Duration;
 
 /// The lane wait of the faulted sessions.
@@ -56,7 +57,9 @@ struct Run {
     error: Option<String>,
     /// Live intent rows of the Branch after the armed call.
     rows: i64,
-    /// Session keys the writer's backend held after the armed call.
+    /// Session keys the writer's backend held after the armed call; when
+    /// the writer was reopened, once that backend ended (or the bound ran
+    /// out), since it gives its keys back only when it exits.
     keys: i64,
     /// Whether the old writer's backend still ran after the next mount
     /// (waited for, bounded, when the writer was reopened).
@@ -224,6 +227,14 @@ fn check_now(
     // A reopened writer closed its old connection: its backend ends.
     let writer_alive =
         reopens == 0 || !wait_until(Duration::from_secs(10), || !alive(store, writer));
+    // Its keys go only when that backend exits, which lags the cut or the
+    // kill under load: read them again once it ended. A backend still
+    // there after the bound keeps its keys here and fails the check.
+    let held = if reopens == 0 {
+        held
+    } else {
+        keys(store, writer)
+    };
     Run {
         window,
         ok,
@@ -360,7 +371,7 @@ fn check(store: &TestStore, name: &str, flight: Flight, run: &Run) -> &'static s
     }
 }
 
-/// The sweep: `fault` at every server message of the `flight` call.
+/// The sweep: `fault` at every step of the `flight` call.
 pub fn sweep(tag: &str, fault: Fault, flight: Flight) {
     let Some(store) = TestStore::postgres(tag, &[("/seed", b"seed\n")]) else {
         return;
@@ -380,14 +391,16 @@ pub fn sweep(tag: &str, fault: Fault, flight: Flight) {
     );
     assert!(k > 0, "the call sends something");
     assert_eq!(connections.len(), 1, "only the writer answers: {kinds}");
-    let mut states = std::collections::BTreeMap::<&str, u64>::new();
-    for n in 0..k {
+    let mut states = std::collections::BTreeMap::<&str, Vec<u64>>::new();
+    for n in this_turn(tag, steps(&clean.window.log, fault)) {
         let name = format!("n{n}");
         let faulted = run(&store, &proxy, &name, flight, Some((n, fault)));
         assert!(faulted.window.fired.is_some(), "{name}: the fault fired");
-        *states
+        assert_reached(&clean.window.log, &faulted.window.log, n, &name);
+        states
             .entry(check(&store, &name, flight, &faulted))
-            .or_default() += 1;
+            .or_default()
+            .push(n);
     }
     println!("MOUNT_FAULT_STATES {{\"tag\":\"{tag}\",\"K\":{k},\"states\":{states:?}}}");
     assert!(

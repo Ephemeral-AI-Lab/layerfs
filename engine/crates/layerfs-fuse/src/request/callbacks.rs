@@ -191,18 +191,17 @@ impl Filesystem for KernelFilesystem {
         else {
             return;
         };
-        let mount = self.queue.identity();
         let serial = self.identity.serial(inode);
-        let services = self.services.clone();
-        let fence = self.fence.clone();
+        let shared = self.shared.clone();
         let request = req.unique().0;
         self.serve(
             permit,
             Box::pin(async move {
+                let mount = shared.mount;
                 let outcome = async {
                     let serial =
                         serial.map_err(|error| io::Error::from_raw_os_error(error.code()))?;
-                    let services = services.request(&fence)?;
+                    let services = shared.request()?;
                     drop(services.close_file(mount, serial, handle.0).await?);
                     Ok::<_, layerfs_vfs::ports::mount::ServiceError>(())
                 }

@@ -1,16 +1,17 @@
 //! Per-mount request drain and failure custody. Receive workers run requests directly.
 use super::{DispatchError, FailureView, MountWork, RequestDisposition, RequestFuture};
 use layerfs_overlay::KernelMount;
-use layerfs_vfs::ports::mount::Fence;
+use layerfs_vfs::ports::{mount::Fence, wait::wait};
 use std::{
     any::Any,
     fmt,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{Arc, Condvar, Mutex},
-    task::{Context, Poll, Wake, Waker},
     thread,
     time::Instant,
 };
+/// The most characters [`MountRequests::stopped_by`] answers.
+const CAUSE_CHARS: usize = 512;
 enum Failure {
     Request(Box<dyn std::error::Error + Send + Sync>),
     Panic {
@@ -19,17 +20,27 @@ enum Failure {
     },
 }
 struct State {
-    work: MountWork,
+    requests: u64,
+    completed: u64,
+    terminal: bool,
     failures: Vec<Failure>,
     threads: Vec<thread::Thread>,
     quiescent_waiters: usize,
     finished: bool,
 }
 impl State {
+    fn work(&self) -> MountWork {
+        MountWork {
+            active: self.threads.len(),
+            retained: self.failures.len(),
+            requests: self.requests,
+            completed: self.completed,
+            terminal: self.terminal,
+        }
+    }
     fn retain(&mut self, failure: Failure) {
         self.failures.push(failure);
-        self.work.retained += 1;
-        self.work.terminal = true;
+        self.terminal = true;
     }
 }
 struct Shared {
@@ -44,6 +55,8 @@ pub struct MountRequests {
 }
 pub struct Received {
     mount: MountRequests,
+    /// The receiving thread, named in the mount's state while it is active.
+    thread: thread::ThreadId,
     active: bool,
 }
 pub struct RequestOwner {
@@ -58,27 +71,15 @@ impl fmt::Debug for InputFailure {
         self.reason.fmt(f)
     }
 }
-struct Current(thread::Thread);
-impl Wake for Current {
-    fn wake(self: Arc<Self>) {
-        self.0.unpark();
-    }
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.unpark();
-    }
-}
-// A stale thread-local waker can only cause an extra poll: it unparks the same
-// thread that main's per-request waker would, and the park loop re-polls.
-thread_local! {
-    static THREAD_WAKER: Waker = Waker::from(Arc::new(Current(thread::current())));
-}
 impl MountRequests {
     pub fn new(mount: KernelMount) -> Self {
         Self {
             mount,
             shared: Arc::new(Shared {
                 state: Mutex::new(State {
-                    work: MountWork::default(),
+                    requests: 0,
+                    completed: 0,
+                    terminal: false,
                     failures: Vec::new(),
                     threads: Vec::new(),
                     quiescent_waiters: 0,
@@ -101,14 +102,16 @@ impl MountRequests {
         if state.finished {
             return Err(DispatchError::Stale);
         }
-        if state.work.terminal {
+        if state.terminal {
             return Err(DispatchError::Stopped);
         }
-        state.threads.push(thread::current());
-        state.work.active += 1;
-        state.work.requests = state.work.requests.saturating_add(1);
+        let current = thread::current();
+        let thread = current.id();
+        state.threads.push(current);
+        state.requests = state.requests.saturating_add(1);
         Ok(Received {
             mount: self.clone(),
+            thread,
             active: true,
         })
     }
@@ -116,7 +119,7 @@ impl MountRequests {
         self.shared
             .state
             .lock()
-            .map(|state| state.work)
+            .map(|state| state.work())
             .map_err(|_| DispatchError::Failed)
     }
     pub fn fence(&self) -> Fence {
@@ -127,7 +130,6 @@ impl MountRequests {
             .state
             .lock()
             .map_err(|_| DispatchError::Failed)?
-            .work
             .terminal = true;
         self.shared.changed.notify_all();
         Ok(())
@@ -157,11 +159,11 @@ impl MountRequests {
             .state
             .lock()
             .map_err(|_| DispatchError::Failed)?;
-        if state.work.active == 0 {
-            return Ok(state.work);
+        if state.threads.is_empty() {
+            return Ok(state.work());
         }
         state.quiescent_waiters += 1;
-        while state.work.active != 0 && Instant::now() < deadline {
+        while !state.threads.is_empty() && Instant::now() < deadline {
             state = self
                 .shared
                 .changed
@@ -170,19 +172,41 @@ impl MountRequests {
                 .0;
         }
         state.quiescent_waiters -= 1;
-        Ok(state.work)
+        Ok(state.work())
     }
+    /// The session has detached and joined its workers, or never mounted.
+    /// Release errors and panicked futures outside the lock without retrying.
     pub fn finish(&self) -> Result<(), DispatchError> {
         let mut state = self
             .shared
             .state
             .lock()
             .map_err(|_| DispatchError::Failed)?;
-        if !state.work.terminal || state.work.active != 0 || state.work.retained != 0 {
+        if !state.terminal || !state.threads.is_empty() {
             return Err(DispatchError::Busy);
         }
         state.finished = true;
+        let failures = std::mem::take(&mut state.failures);
+        drop(state);
+        drop(failures);
         Ok(())
+    }
+    /// Why the mount stopped, as one bounded line: the cause of its first
+    /// retained failure, None while it retains none. The innermost cause: the
+    /// outer errors print the whole request.
+    pub fn stopped_by(&self) -> Option<String> {
+        self.inspect_failure(0, |failure| match failure {
+            FailureView::Request(error) => {
+                let mut cause: &dyn std::error::Error = error;
+                while let Some(inner) = cause.source() {
+                    cause = inner;
+                }
+                let line = cause.to_string().replace(char::is_control, " ");
+                line.chars().take(CAUSE_CHARS).collect()
+            }
+            FailureView::Panic(_) => "a request panicked".to_owned(),
+        })
+        .ok()
     }
     pub fn inspect_failure<T>(
         &self,
@@ -201,13 +225,11 @@ impl MountRequests {
     }
 }
 impl Received {
-    fn finish_locked(active: &mut bool, state: &mut State) -> bool {
+    fn finish_locked(active: &mut bool, current: thread::ThreadId, state: &mut State) -> bool {
         if !*active {
             return false;
         }
         *active = false;
-        state.work.active -= 1;
-        let current = thread::current().id();
         if let Some(index) = state
             .threads
             .iter()
@@ -215,7 +237,7 @@ impl Received {
         {
             state.threads.swap_remove(index);
         }
-        state.work.active == 0 && state.quiescent_waiters != 0
+        state.threads.is_empty() && state.quiescent_waiters != 0
     }
     pub fn request(self, input_bytes: usize) -> Result<RequestOwner, InputFailure> {
         if input_bytes > super::MAX_INPUT_BYTES {
@@ -238,7 +260,7 @@ impl Drop for Received {
                     .state
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                Self::finish_locked(&mut self.active, &mut state)
+                Self::finish_locked(&mut self.active, self.thread, &mut state)
             };
             if notify {
                 self.mount.shared.changed.notify_all();
@@ -248,15 +270,7 @@ impl Drop for Received {
 }
 impl RequestOwner {
     pub fn serve(mut self, mut future: RequestFuture) -> Result<(), DispatchError> {
-        let result = THREAD_WAKER.with(|waker| {
-            let mut context = Context::from_waker(waker);
-            catch_unwind(AssertUnwindSafe(|| loop {
-                match future.as_mut().poll(&mut context) {
-                    Poll::Ready(result) => break result,
-                    Poll::Pending => thread::park(),
-                }
-            }))
-        });
+        let result = catch_unwind(AssertUnwindSafe(|| wait(future.as_mut())));
         let failure = match result {
             Ok(RequestDisposition::Complete) => {
                 drop(future);
@@ -292,9 +306,9 @@ impl RequestOwner {
             if let Some(failure) = failure {
                 state.retain(failure);
             } else {
-                state.work.completed = state.work.completed.saturating_add(1);
+                state.completed = state.completed.saturating_add(1);
             }
-            Received::finish_locked(&mut self.received.active, &mut state)
+            Received::finish_locked(&mut self.received.active, self.received.thread, &mut state)
         };
         if notify {
             self.received.mount.shared.changed.notify_all();

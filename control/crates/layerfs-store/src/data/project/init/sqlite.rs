@@ -14,7 +14,7 @@ use layerfs_home::record::token::random;
 use layerfs_home::reply::outcome::{failed, refused, shell_word, with_fix, Outcome};
 use layerfs_persistence::{PersistenceConfig, SealedStore, SqlitePersistenceProfile};
 use layerfs_project::store::{AddRequest, InitError, ProjectApi};
-use layerfs_project::{InitCounters, ProjectError};
+use layerfs_project::{CommandUser, InitCounters, ProjectError};
 use layerfs_protocol::provision::manifest::{ProviderKind, StoreManifest, StoreProfile};
 use layerfs_protocol::sdk::hex;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -223,6 +223,14 @@ pub fn add_project_stoppable(request: &ProjectAdd, stop: Option<Arc<AtomicBool>>
         branch,
         branch_name: history("main")?,
         scope_seed: random()?,
+        // A Sandbox on this Mac runs its commands as this user.
+        commands: match worker_route || !cfg!(target_os = "macos") {
+            true => CommandUser::default(),
+            false => CommandUser {
+                uid: layerfs_home::lock::flock::euid(),
+                gid: layerfs_home::lock::flock::egid(),
+            },
+        },
         deadline,
     };
     let counters = Arc::new(InitCounters::new());
@@ -276,9 +284,9 @@ pub fn add_project_stoppable(request: &ProjectAdd, stop: Option<Arc<AtomicBool>>
     ]))
 }
 
-/// An add's refusal. One that wrote nothing to the Store (the name taken,
-/// no acquisition tables, another add working, or a refused source entry)
-/// removes the entry this call made, if any; any other keeps it for
+/// An add's refusal. One that published nothing in the Store (the name taken,
+/// no acquisition tables, another add working, or a source entry refused or
+/// not readable) removes the entry this call made, if any; any other keeps it for
 /// diagnosis.
 pub fn add_failure(error: InitError, entry: Option<&Path>, name: &str, store: &str) -> SdkRefusal {
     let refusal = match &error {
@@ -302,6 +310,10 @@ pub fn add_failure(error: InitError, entry: Option<&Path>, name: &str, store: &s
             "InvalidInput",
             format!("adding {name} refused {}: {reason}", path.display()),
         ),
+        // the words of the copy to another machine (`send.rs` `io`)
+        InitError::Project(error @ ProjectError::Unreadable { .. }) => {
+            refused("Failed", crate::words::project_error(error))
+        }
         // A history refusal from Init is the call's own: `Busy`/
         // `MountsActive`/`Unresolved` keeps its code and detail, and an
         // `Unknown` keeps spec §10 A6's entity, phase and operation instead

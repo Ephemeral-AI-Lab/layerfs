@@ -11,9 +11,8 @@ use std::sync::Arc;
 const FILE_BYTES: usize = 128 * 1024 - 1;
 
 fn payloads(count: usize, seed: usize) -> Vec<FinalizedObject> {
-    support::noise(FILE_BYTES * (count + seed))
+    support::noise_at(FILE_BYTES * seed, FILE_BYTES * count)
         .chunks_exact(FILE_BYTES)
-        .skip(seed)
         .map(|bytes| {
             FinalizedObject::new(
                 ObjectRole::WholeFile,
@@ -40,6 +39,11 @@ fn reads_back(store: &Arc<MemoryMetadata>, objects: &[FinalizedObject]) {
     let read = reader.reader().unwrap().read_objects(&ids).unwrap();
     let expected: Vec<_> = objects.iter().map(|o| o.canonical().to_vec()).collect();
     assert!(read == expected, "objects read back differ");
+}
+/// The profile of the last Save this handle completed.
+fn last_profile(storage: &Storage) -> layerfs_storage::save::SaveProfile {
+    let history = storage.save_work();
+    history.recent[(history.completed as usize - 1) % 4].selection
 }
 
 /// The process's encode workers, by thread name; None without `/proc`.
@@ -95,4 +99,52 @@ fn the_encode_workers_start_once_and_stay() {
         all.extend(objects);
     }
     reads_back(&store, &all);
+}
+
+/// A Save with few new bytes is admitted without the workers: waking them
+/// costs more CPU than its records take (#1440). A larger one is offered.
+#[test]
+fn a_small_save_is_not_offered_to_the_encode_workers() {
+    let store = Arc::new(MemoryMetadata::default());
+    let storage = Storage::new(store.clone()).unwrap();
+    let small = payloads(3, 0);
+    save(&storage, &small);
+    let index = last_profile(&storage).index;
+    assert_eq!(
+        (index.ahead_by_workers, index.ahead_by_save),
+        (0, 0),
+        "384 KiB of new objects: {index:?}"
+    );
+    let large = payloads(16, 3);
+    save(&storage, &large);
+    let index = last_profile(&storage).index;
+    assert!(
+        index.ahead_by_workers + index.ahead_by_save > 0,
+        "2 MiB of new objects: {index:?}"
+    );
+    reads_back(&store, &small);
+    reads_back(&store, &large);
+}
+
+/// The workers' encode wall and the Save thread's wait for their records are
+/// the Save's own observations, apart from its thread's walls (#343).
+#[test]
+fn the_profile_separates_the_workers_wall_from_the_save_threads_wait() {
+    let store = Arc::new(MemoryMetadata::default());
+    let storage = Storage::new(store.clone()).unwrap();
+    let objects = payloads(240, 0);
+    save(&storage, &objects);
+    let profile = last_profile(&storage);
+    let off_thread = profile.off_thread;
+    println!(
+        "WORKER_PROFILE ahead_by_workers={} ahead_by_save={} full_ns={} {off_thread:?}",
+        profile.index.ahead_by_workers, profile.index.ahead_by_save, profile.full_ns
+    );
+    assert!(
+        profile.index.ahead_by_workers > 0,
+        "fixture: no record came from a worker: {profile:?}"
+    );
+    assert!(off_thread.encode_ns > 0, "{off_thread:?}");
+    assert!(off_thread.wait_ns <= profile.full_ns, "{off_thread:?}");
+    reads_back(&store, &objects);
 }

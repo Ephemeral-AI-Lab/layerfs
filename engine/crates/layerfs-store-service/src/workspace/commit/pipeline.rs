@@ -12,9 +12,10 @@
 //! the producer builds the next ones. A same-Save read is a request on the
 //! same queue: the producer first hands over its pending batch, then waits for
 //! the answer, so the Save has accepted every object emitted before the read,
-//! exactly as when one thread did both. The queue holds at most
-//! [`QUEUE_SLOTS`] messages, and a batch at most [`BATCH_BYTES`] or one larger
-//! object alone, the bounds Project Init uses; nothing grows with the Commit.
+//! exactly as when one thread did both. The queue holds at most one wave of the
+//! backend ([`QUEUE_SLOTS_SQLITE`] or [`QUEUE_SLOTS_PG`] messages), and a batch
+//! at most [`BATCH_BYTES`] or one larger object alone, the bounds Project Init
+//! uses; nothing grows with the Commit.
 //!
 //! The first failure ends the pipeline, with no retry or replay. A refused
 //! object stops the calling thread's acceptance and closes the queue, so the
@@ -23,12 +24,13 @@
 //! producer, and the calling thread abandons the Save as before. A job that
 //! panics ends its own Commit alone: the calling thread takes the panic up
 //! again, and the construct thread is free for the next Commit.
+use crate::store::CommitHandoff;
 use layerfs_content::{
     AuthenticatedObjects, ContentError, ContentResult, FinalizedConsumer, FinalizedObject, ObjectId,
 };
 use layerfs_storage::{read::CapturedLocators, Save};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::VecDeque,
     sync::{mpsc, Arc, Condvar, Mutex},
     time::{Duration, Instant},
@@ -38,16 +40,34 @@ use std::{
 const BATCH_BYTES: usize = 256 * 1024;
 /// Most objects in one batch.
 const BATCH_OBJECTS: usize = 512;
-/// Messages in flight to the Save: 32 MiB of objects at the default
-/// small-file threshold (128 MiB at its largest), two of a PostgreSQL Store's 16 MiB waves, so the
-/// producer and the Save each ride out the other's pauses instead of taking
-/// turns waiting (#342: each waited ~1.1 s of a 5.7 s Commit with 8 MiB).
-const QUEUE_SLOTS: usize = 128;
+/// Messages in flight to the Save on SQLite: 8 x 256 KiB = 2 MiB of objects
+/// at the default small-file threshold (half a SQLite wave). The producer and
+/// the Save each ride out the other's pauses instead of taking turns waiting:
+/// #342 measured each waiting ~1.1 s of a 5.7 s Commit on PostgreSQL with half
+/// a wave. A Save whose producer is faster than the Save thread fills the
+/// hand-over queue; with 128 slots (32 MiB) a Commit of 5,000 random edits
+/// gained about 16 MB of peak RSS (+28% on SQLite, +15% on PG) when the edit
+/// plan made the producer fast (#439). 16 slots (4 MiB) still measured a
+/// median peak +12.6% over main60 on that Commit; 8 slots bound the hand-over
+/// at 2 MiB so the peak stays within the 10% line (measured in the campaign
+/// report; the time cost is reported there too).
+pub(super) const QUEUE_SLOTS_SQLITE: usize = 8;
+/// Messages in flight to the Save on PostgreSQL: 32 x 256 KiB = 8 MiB of
+/// objects at the default small-file threshold, half of a PostgreSQL
+/// publication wave (`PUBLICATION_BYTES_MAX` 16 MiB). Measured on a Commit of
+/// 5,000 random edits against main60: 8 MiB hand-over peaked +6.7% over main60
+/// (90.4 against 84.7 MB) at 1321 ms; 16 MiB peaked +10.3-14.9% (92.8-93.5
+/// against 80.8-84.8 MB) at 1113-1342 ms, no reliable time gain. 8 MiB keeps the
+/// peak within the 10% line on both backends (#439).
+pub(super) const QUEUE_SLOTS_PG: usize = 32;
 
 /// How long a wait polls before it parks its thread.
 const POLL: Duration = Duration::from_micros(200);
 
 type Reply = ContentResult<Vec<Vec<u8>>>;
+/// The job's result with the producer's walls: its sends, and its waits for
+/// a read's answer.
+type Done<T> = std::thread::Result<(T, Duration, Duration)>;
 
 enum Message {
     /// Objects in emission order.
@@ -66,6 +86,8 @@ pub(super) struct Piped<T> {
     pub(super) rejected: bool,
     /// Time the calling thread spent accepting objects and serving reads.
     pub(super) accept: Duration,
+    /// Both threads' hand-over walls, `accept` in nanoseconds among them.
+    pub(super) handoff: CommitHandoff,
 }
 
 /// The producer's ends of the queue: the objects it has not handed over yet,
@@ -73,6 +95,9 @@ pub(super) struct Piped<T> {
 struct Pipe {
     sender: mpsc::SyncSender<Message>,
     pending: RefCell<(Vec<FinalizedObject>, usize)>,
+    /// Wall of its sends, and of its waits for a read's answer.
+    blocked: Cell<Duration>,
+    read_wait: Cell<Duration>,
 }
 impl Pipe {
     /// Hands the pending batch over; refused once the Save side stopped.
@@ -88,9 +113,13 @@ impl Pipe {
         self.send(Message::Objects(objects))
     }
     fn send(&self, message: Message) -> ContentResult<()> {
-        self.sender
+        let started = Instant::now();
+        let sent = self
+            .sender
             .send(message)
-            .map_err(|_| ContentError::OutputRejected)
+            .map_err(|_| ContentError::OutputRejected);
+        self.blocked.set(self.blocked.get() + started.elapsed());
+        sent
     }
     fn push(&self, object: FinalizedObject) -> ContentResult<()> {
         let bytes = object.canonical_len();
@@ -118,7 +147,10 @@ impl Pipe {
         self.flush()?;
         let (reply, answer) = mpsc::sync_channel(1);
         self.send(message(reply))?;
-        next(&answer).ok_or(ContentError::OutputRejected)
+        let mut waited = Duration::ZERO;
+        let answer = next(&answer, &mut waited);
+        self.read_wait.set(self.read_wait.get() + waited);
+        answer.ok_or(ContentError::OutputRejected)
     }
 }
 /// No length lookup crosses the pipe (#272): the pipe answers none, so a
@@ -149,19 +181,25 @@ impl FinalizedConsumer for PipeSink<'_> {
 /// The next message, or None once its sender is gone. A hand-over or a
 /// read's answer usually follows within microseconds, while waking a parked
 /// thread costs much more: a small Commit makes a dozen such exchanges, so
-/// each wait first polls for [`POLL`] before it parks.
-fn next<T>(receiver: &mpsc::Receiver<T>) -> Option<T> {
+/// each wait first polls for [`POLL`] before it parks. Its whole wall is
+/// added to `wait`.
+fn next<T>(receiver: &mpsc::Receiver<T>, wait: &mut Duration) -> Option<T> {
     let started = Instant::now();
-    loop {
+    let message = loop {
         match receiver.try_recv() {
-            Ok(message) => return Some(message),
-            Err(mpsc::TryRecvError::Disconnected) => return None,
+            Ok(message) => break Some(message),
+            Err(mpsc::TryRecvError::Disconnected) => break None,
             Err(mpsc::TryRecvError::Empty) if started.elapsed() < POLL => {
                 std::thread::yield_now();
             }
-            Err(mpsc::TryRecvError::Empty) => return receiver.recv().ok(),
+            Err(mpsc::TryRecvError::Empty) => break receiver.recv().ok(),
         }
-    }
+    };
+    *wait += started.elapsed();
+    message
+}
+fn nanos(time: Duration) -> u64 {
+    time.as_nanos().min(u64::MAX as u128) as u64
 }
 
 /// Fixed ceiling on long-lived construct threads owned by one Store.
@@ -264,18 +302,20 @@ impl ConstructPool {
     /// once the job has ended and dropped all it owned but its result, which
     /// comes back here; a panic of the job resumes here.
     /// `handoff` decides whether the producer's unsent final batch can go to Save.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn construct<T: Send + 'static>(
         &self,
         save: &Save<'_>,
         consumer: &mut dyn FinalizedConsumer,
         locators: Option<&Arc<CapturedLocators>>,
+        queue_slots: usize,
         produce: impl FnOnce(&dyn AuthenticatedObjects, &mut dyn FinalizedConsumer) -> T
             + Send
             + 'static,
         handoff: impl FnOnce(&T) -> bool + Send + 'static,
     ) -> std::io::Result<Piped<T>> {
-        let (sender, receiver) = mpsc::sync_channel::<Message>(QUEUE_SLOTS);
-        let (done, finished) = mpsc::sync_channel::<std::thread::Result<T>>(1);
+        let (sender, receiver) = mpsc::sync_channel::<Message>(queue_slots);
+        let (done, finished) = mpsc::sync_channel::<Done<T>>(1);
         self.submit(Box::new(move || {
             // Guard both the job and any undelivered result drop so a
             // panic ends only this Commit, never the pool's construct thread.
@@ -284,15 +324,19 @@ impl ConstructPool {
                     let pipe = Pipe {
                         sender,
                         pending: RefCell::new((Vec::new(), 0)),
+                        blocked: Cell::new(Duration::ZERO),
+                        read_wait: Cell::new(Duration::ZERO),
                     };
                     let produced = produce(&pipe, &mut PipeSink(&pipe));
                     if handoff(&produced) {
                         // The Save side reports a refusal to take the batch.
                         let _ = pipe.flush();
                     }
+                    let blocked = pipe.blocked.get();
+                    let read_wait = pipe.read_wait.get();
                     // First, so that no message follows the answer.
                     drop(pipe);
-                    produced
+                    (produced, blocked, read_wait)
                 }));
                 let _ = done.send(outcome);
             }));
@@ -303,8 +347,9 @@ impl ConstructPool {
         };
         let mut rejected = false;
         let mut accept = Duration::ZERO;
+        let mut wait = Duration::ZERO;
         // Ends when the job drops its sender, or at the first refusal.
-        while let Some(message) = next(guard.receiver()) {
+        while let Some(message) = next(guard.receiver(), &mut wait) {
             let started = Instant::now();
             match message {
                 Message::Objects(objects) => {
@@ -326,11 +371,17 @@ impl ConstructPool {
             }
         }
         // A stopped Save side refuses every later hand-over and read.
-        match guard.finish() {
-            Some(Ok(produced)) => Ok(Piped {
+        match guard.finish(&mut wait) {
+            Some(Ok((produced, blocked, read_wait))) => Ok(Piped {
                 produced,
                 rejected,
                 accept,
+                handoff: CommitHandoff {
+                    accept_ns: nanos(accept),
+                    wait_ns: nanos(wait),
+                    blocked_ns: nanos(blocked),
+                    read_wait_ns: nanos(read_wait),
+                },
             }),
             Some(Err(panic)) => std::panic::resume_unwind(panic),
             None => Err(worker_exited()),
@@ -343,16 +394,16 @@ impl ConstructPool {
 /// dropping the final `Arc<Store>` on itself.
 struct JobGuard<T> {
     receiver: Option<mpsc::Receiver<Message>>,
-    finished: Option<mpsc::Receiver<std::thread::Result<T>>>,
+    finished: Option<mpsc::Receiver<Done<T>>>,
 }
 impl<T> JobGuard<T> {
     fn receiver(&self) -> &mpsc::Receiver<Message> {
         self.receiver.as_ref().expect("active pipeline receiver")
     }
-    fn finish(mut self) -> Option<std::thread::Result<T>> {
+    fn finish(mut self, wait: &mut Duration) -> Option<Done<T>> {
         drop(self.receiver.take());
         let finished = self.finished.take()?;
-        next(&finished)
+        next(&finished, wait)
     }
 }
 impl<T> Drop for JobGuard<T> {

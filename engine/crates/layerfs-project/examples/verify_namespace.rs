@@ -98,18 +98,22 @@ fn manifest(bytes: &[u8]) -> Result<BTreeMap<String, Expected>, Box<dyn std::err
     Ok(expected)
 }
 
-/// A fixed-size cross-tree sample plus both endpoints of each occupied size band.
+/// Whether `path` is where git keeps an index, which Init writes anew.
+fn is_git_index(path: &str) -> bool {
+    path.ends_with("/index") && path.split('/').any(|name| name == ".git")
+}
+
+/// A fixed-size cross-tree sample plus both endpoints of each occupied size
+/// band, without the git indexes: those are not the source's any more.
 fn sampled_paths(expected: &BTreeMap<String, Expected>) -> BTreeSet<String> {
-    let count = expected.values().filter(|row| row.kind == 'f').count();
+    let files =
+        || (expected.iter()).filter(|(path, row)| row.kind == 'f' && !is_git_index(path.as_str()));
+    let count = files().count();
     let stride = count.div_ceil(SAMPLE_TARGET).max(1);
     let mut first = [None; 65];
     let mut last = [None; 65];
     let mut sampled = BTreeSet::new();
-    for (index, (path, row)) in expected
-        .iter()
-        .filter(|(_, row)| row.kind == 'f')
-        .enumerate()
-    {
+    for (index, (path, row)) in files().enumerate() {
         if index % stride == 0 || index + 1 == count {
             sampled.insert(path.clone());
         }
@@ -140,6 +144,14 @@ fn check_metadata(
         InodeKind::RegularFile => 'f',
         InodeKind::Symlink => 's',
     };
+    // Init writes each git index anew (stat data, checksum and perhaps time);
+    // only its path, kind and count are the source's.
+    if is_git_index(path) {
+        return match kind == wanted.kind {
+            true => Ok(()),
+            false => Err(format!("metadata mismatch: {path}")),
+        };
+    }
     let key = (value.metadata_root, value.kind);
     let portable = match *memo {
         Some((previous, portable)) if previous == key => portable,
@@ -359,16 +371,21 @@ mod tests {
     #[test]
     fn lite_sample_covers_anchors_empty_sizes_and_tree_tail() {
         let mut expected = BTreeMap::new();
-        for index in 0..256 {
+        for index in 0..=256 {
             let size = match index {
                 0 | 1 => 100_000_000,
                 10 => 0,
                 128 => 4_000,
                 255 => 50_000,
+                256 => 1,
                 _ => 50,
             };
+            let path = match index {
+                256 => ".git/index".to_owned(),
+                _ => format!("f{index:03}"),
+            };
             expected.insert(
-                format!("f{index:03}"),
+                path,
                 Expected {
                     kind: 'f',
                     mode: 0o640,
@@ -382,6 +399,7 @@ mod tests {
         for path in ["f000", "f001", "f010", "f128", "f255"] {
             assert!(sample.contains(path), "missing {path}");
         }
+        assert!(!sample.contains(".git/index"));
         assert!(sample.len() <= 195);
         assert!(sample.len() < expected.len());
     }

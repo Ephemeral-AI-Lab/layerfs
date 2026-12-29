@@ -173,28 +173,11 @@ pub fn project_removal_at(stack: LayerStackId, op: [u8; 16], project: Option<&st
 }
 
 /// A lowercase hex token, used to keep one process's owner tokens distinct.
-fn hex16(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
-}
+use layerfs_content::object::hex::hex as hex16;
 
 /// This process's PID-namespace inode, when the platform names one. A pid is
 /// only meaningful inside the namespace that wrote it.
-fn pid_namespace() -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        let target = std::fs::read_link("/proc/self/ns/pid").ok()?;
-        let text = target.to_str()?;
-        text.strip_prefix("pid:[")?.strip_suffix(']')?.parse().ok()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
-}
+use layerfs_os::process::pid_namespace;
 
 /// The owner evidence every intent records: this process (`pid` and its start
 /// time, plus the PID namespace that makes the id meaningful) and this boot.
@@ -286,10 +269,15 @@ pub fn mount_intent(
     .authorized(authority)
 }
 
+/// How a Workspace's close releases its intent.
+pub(crate) type Release = fn(&dyn HistoryCatalog, &[u8; 16]) -> HistoryResult<()>;
+
 /// Releases one intent. When the Store refuses the delete, the owner has gone
 /// (a failed unmount or a lost bind): the row is marked uncertain instead of
 /// staying `live`, so a later call reports `Unresolved` and the owning call
 /// can settle it, rather than every GC call meeting `MountsActive` forever.
+/// On SQLite the mark after a `Busy` release is a history write, so it deletes
+/// the row instead of marking it.
 pub fn release_or_mark(
     catalog: &dyn HistoryCatalog,
     op_id: &[u8; 16],
@@ -300,6 +288,40 @@ pub fn release_or_mark(
             let _ = catalog.gc_mark_uncertain(op_id);
             Err(error)
         }
+    }
+}
+
+/// Deletes the row of a call that is over. When PostgreSQL did not answer,
+/// one more try deletes it once the lost backend is proven gone; the error is
+/// returned all the same. If that fails too, or the delete is refused, the
+/// row is marked uncertain, so a later call reports `Unresolved` instead of a
+/// permanent `Busy`. It stays live where the mark cannot be sent either.
+pub(crate) fn release_or_give_up(
+    catalog: &dyn HistoryCatalog,
+    op_id: &[u8; 16],
+) -> HistoryResult<()> {
+    let released = catalog.gc_release(op_id);
+    if let Err(error) = &released {
+        if !error.unknown() || catalog.gc_release_lost(op_id).is_err() {
+            let _ = catalog.gc_mark_uncertain(op_id);
+        }
+    }
+    released
+}
+
+/// [`release_or_give_up`] for a call whose change is already published: a
+/// definite refusal leaves only this call's own row behind, so it is not the
+/// call's answer. On SQLite a row refused `Busy` is deleted by the next write
+/// of the same handle. Any other row stays, marked uncertain if the mark is
+/// accepted, and refuses the removals it covers until it is settled.
+/// A release whose outcome is unknown is still reported (spec §10 A6).
+pub fn release_landed(
+    catalog: &dyn HistoryCatalog,
+    op_id: &[u8; 16],
+) -> Result<(), layerfs_history::HistoryError> {
+    match release_or_give_up(catalog, op_id) {
+        Err(error) if error.unknown() => Err(error),
+        _ => Ok(()),
     }
 }
 
@@ -357,13 +379,18 @@ impl<'a> SharedIntent<'a> {
             // real provider's `Unsupported` (a pooled connection) refuses.
             Err(error) if error.no_admission() => false,
             Err(error) => {
+                // A lost reply may have left the row; the refusal stays the
+                // answer.
+                if error.unknown() {
+                    let _ = catalog.gc_release_lost(&op);
+                }
                 return Err(lookup::history_in(
                     error,
                     scope_kind,
                     &entity,
                     Some(&phase),
                     Some(&op),
-                ))
+                ));
             }
         };
         Ok(Self {
@@ -377,31 +404,29 @@ impl<'a> SharedIntent<'a> {
         })
     }
 
-    /// Releases the intent, reporting a failed delete.
+    /// Releases the intent of a change that is published, reporting only a
+    /// delete whose outcome is unknown ([`release_landed`]).
     pub fn release(mut self) -> Result<(), SdkRefusal> {
         self.released = true;
         if !self.admitted {
             return Ok(());
         }
-        match self.catalog.gc_release(&self.op_id) {
-            Ok(()) | Err(layerfs_history::HistoryError::Unsupported(_)) => Ok(()),
-            Err(error) => Err(lookup::history_in(
+        release_landed(self.catalog, &self.op_id).map_err(|error| {
+            lookup::history_in(
                 error,
                 self.scope_kind,
                 &self.entity,
                 Some(&self.phase),
                 Some(&self.op_id),
-            )),
-        }
+            )
+        })
     }
 }
 
 impl Drop for SharedIntent<'_> {
     fn drop(&mut self) {
         if !self.released && self.admitted {
-            // A release that is refused leaves the row uncertain, so a later
-            // call reports `Unresolved` instead of a permanent `Busy`.
-            let _ = release_or_mark(self.catalog, &self.op_id);
+            let _ = release_or_give_up(self.catalog, &self.op_id);
         }
     }
 }

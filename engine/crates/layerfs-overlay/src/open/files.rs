@@ -1,6 +1,6 @@
 //! Open-file reference counts.
-use super::OpenState;
-use crate::{OpenFile, OverlayError, OverlayResult, ReferenceKind};
+use super::{state::KernelReference, OpenState};
+use crate::{KernelMount, OpenFile, OverlayError, OverlayResult, ReferenceKind};
 
 impl OpenState {
     /// Changes the writeback index in the same job as the exact descriptor.
@@ -23,23 +23,38 @@ impl OpenState {
         }
         Ok(())
     }
+    /// The attached or revoked mount, when it is `owner`.
+    pub fn held_mount(&self, owner: u64) -> Option<KernelMount> {
+        let (held, _) = self.mount?;
+        (held.owner == owner).then_some(held)
+    }
+    /// `serial`'s lookup row under `mount`; another mount's is not found.
+    pub fn kernel_reference(&self, mount: u64, serial: u64) -> Option<KernelReference> {
+        self.held_mount(mount)?;
+        self.kernel.rows.get(&serial).copied()
+    }
+    /// Every reference on one file: its custody row's and the one its lookup
+    /// row of the mount stands for.
+    pub fn references(&self, serial: i64) -> FileReferences {
+        let mut refs = self.custody.rows.get(&serial).copied().unwrap_or_default();
+        refs.lookups += u64::from(self.kernel.rows.contains_key(&(serial as u64)));
+        refs
+    }
 }
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct FileReferences {
     pub opens: u64,
     pub lookups: u64,
-    pub readers: u64,
 }
 impl FileReferences {
     pub fn total(self) -> u64 {
-        self.opens + self.lookups + self.readers
+        self.opens + self.lookups
     }
     pub fn change(&mut self, kind: ReferenceKind, add: bool) -> OverlayResult<()> {
         let value = match kind {
             ReferenceKind::File => &mut self.opens,
             ReferenceKind::Lookup => &mut self.lookups,
-            ReferenceKind::Reader => &mut self.readers,
         };
         *value = if add {
             value.checked_add(1)

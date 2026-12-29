@@ -14,11 +14,12 @@ use layerfs_protocol::sdk::SdkValue;
 use layerfs_storage::encoding::delta::select::DepthHistogram;
 use layerfs_telemetry::timer::{
     waits::{self, WAITS, WAIT_NAMES},
-    Active, NodeOutcome, Timing, TimingNode, TimingReport, TimingScope,
+    Active, NodeOutcome, Timing, TimingNode, TimingReport, TimingScope, MAX_NODES,
 };
 use std::{
     cell::{Cell, RefCell},
     marker::PhantomData,
+    sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -26,15 +27,24 @@ use std::{
 const REPORTS: usize = 16;
 /// Most timing nodes one reply carries; the rest are counted as omitted.
 const NODES: usize = 256;
+/// Most nodes the phases of one root attach from the roots finished inside
+/// them. Those trees grow with the changed files and the merged entries; the
+/// rest of the recording is left for the phases that run after them.
+const ATTACHED: usize = MAX_NODES - NODES;
 
 /// Shortest wait reported as a `wait.*` node.
 const WAIT_NODE: Duration = Duration::from_micros(50);
+
+/// Traced requests running in this process.
+static TRACED: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     static RECORDING: Cell<bool> = const { Cell::new(false) };
     /// Wait already reported by a node on this thread, by kind.
     static ATTRIBUTED: Cell<[u64; WAITS]> = const { Cell::new([0; WAITS]) };
     static FINISHED: RefCell<Vec<TimingReport>> = const { RefCell::new(Vec::new()) };
+    /// Nodes the phases of the running root may still attach.
+    static ROOM: Cell<usize> = const { Cell::new(ATTACHED) };
     /// The caller's SQL counter reader, while it attributes SQL work to phases.
     static SQL_PROBE: RefCell<Option<SqlProbe>> = const { RefCell::new(None) };
     /// Each finished phase's SQL work, in finishing order.
@@ -95,6 +105,7 @@ impl Recording {
     pub fn start() -> Self {
         FINISHED.with_borrow_mut(Vec::clear);
         RECORDING.set(true);
+        TRACED.fetch_add(1, Ordering::Relaxed);
         Self {
             thread: PhantomData,
         }
@@ -106,6 +117,7 @@ impl Recording {
 }
 impl Drop for Recording {
     fn drop(&mut self) {
+        TRACED.fetch_sub(1, Ordering::Relaxed);
         RECORDING.set(false);
         FINISHED.with_borrow_mut(Vec::clear);
     }
@@ -151,6 +163,13 @@ pub fn recording() -> bool {
     RECORDING.get()
 }
 
+/// True while any thread of this process serves a traced request. Kernel
+/// requests run on their own threads, so the Workspace database measures its
+/// statements by this and not by [`recording`].
+pub fn traced() -> bool {
+    TRACED.load(Ordering::Relaxed) != 0
+}
+
 /// One timing root: recorded only while this thread is traced.
 pub fn timed<T, E>(
     name: &'static str,
@@ -161,7 +180,9 @@ pub fn timed<T, E>(
     }
     let (result, report) = Timing::record(name, |scope| {
         let mark = WaitMark::now();
+        let outer = ROOM.replace(ATTACHED);
         let result = operation(scope);
+        ROOM.set(outer);
         mark.attach(scope);
         result
     });
@@ -173,7 +194,39 @@ pub fn timed<T, E>(
     result
 }
 
-/// One phase below `scope`. Roots finished inside it are attached beneath it.
+/// `report` cut to the nodes the running root's phases may still attach, in
+/// pre-order as a recording clips; `None`, which marks the phase incomplete,
+/// when there are none left.
+fn within_room(report: TimingReport) -> Option<TimingReport> {
+    fn cut(node: &TimingNode, room: &mut usize) -> Option<TimingNode> {
+        *room = room.checked_sub(1)?;
+        let mut kept = TimingNode::new(node.name().to_owned(), node.elapsed())
+            .with_outcome(node.outcome())
+            .with_incomplete(node.is_incomplete());
+        for child in node.children() {
+            let Some(child) = cut(child, room) else {
+                return Some(kept.with_incomplete(true));
+            };
+            kept.push_child(child);
+        }
+        Some(kept)
+    }
+    let mut room = ROOM.get();
+    let kept = match room.checked_sub(report.node_count()) {
+        Some(left) => {
+            room = left;
+            Some(report)
+        }
+        None => (report.root())
+            .and_then(|root| cut(root, &mut room))
+            .map(TimingReport::from_root),
+    };
+    ROOM.set(room);
+    kept
+}
+
+/// One phase below `scope`. Roots finished inside it are attached beneath it,
+/// at most [`ATTACHED`] nodes of them for all phases of one root.
 pub fn phase<T, E>(
     scope: &TimingScope<'_, Active>,
     name: &'static str,
@@ -202,7 +255,7 @@ pub fn phase<T, E>(
                 FINISHED.with_borrow_mut(|finished| finished.split_off(mark.min(finished.len())));
             inner
                 .into_iter()
-                .for_each(|report| phase.attach(Some(report)));
+                .for_each(|report| phase.attach(within_room(report)));
             waited.attach(phase);
         }
         result
@@ -297,6 +350,15 @@ pub fn delta(before: SaveCounters, after: SaveCounters) -> Option<SdkValue> {
         ("payload".to_owned(), payload),
         ("metadata".to_owned(), metadata),
     ];
+    // Only where there is one: a wrong count, which nothing is known to make
+    // (layerfs#1477).
+    let short = |saved: &SaveCounters| saved.delta.counted_short + saved.pool.counted_short;
+    if short(&after) != short(&before) {
+        fields.push((
+            "counted_short".to_owned(),
+            less(short(&after), short(&before)),
+        ));
+    }
     // Merge path naming (#352): merges, walk fallbacks, inodes named, the
     // distinct inodes climbed, recorded-binding reads and object read demands.
     let (a, b) = (&after.merge, &before.merge);

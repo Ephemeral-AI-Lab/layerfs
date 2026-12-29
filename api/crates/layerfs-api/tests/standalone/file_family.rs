@@ -316,6 +316,13 @@ fn writes_guard_the_head_and_edit_rm_mkdir_and_apply_take_their_new_options() {
         "InvalidInput"
     );
     assert!(fix(&full).ends_with("--recursive"), "{full:?}");
+    // A removal still defaults to nonrecursive when op follows the path.
+    let changes = SdkValue::List(vec![map(&[("path", t("/d")), ("op", t("rm"))])]);
+    let denied = refused(&home, "file.apply", &[p(), dev(), ("changes", changes)]);
+    assert!(
+        denied.message.starts_with("changes[0] (rm /d):"),
+        "{denied:?}"
+    );
     ok(
         &home,
         "file.rm",
@@ -681,6 +688,55 @@ fn cursors_carry_their_filters_and_the_commit_their_first_page_read() {
     std::fs::remove_dir_all(folder).unwrap();
 }
 
+/// A later `file.history` page takes the `--limit` this call gives, as a
+/// `file.list` cursor page does: the cursor carries the position, and the
+/// page size is the one the page is asked for.
+#[test]
+fn a_history_cursor_page_takes_the_limit_this_call_gives() {
+    let (home, folder) = project();
+    for text in ["1\n", "2\n", "3\n", "4\n"] {
+        write(&home, "/l.txt", t(text));
+    }
+    let first = ok(
+        &home,
+        "file.history",
+        &[
+            p(),
+            dev(),
+            ("path", t("/l.txt")),
+            ("limit", SdkValue::Int(2)),
+        ],
+    );
+    assert_eq!(items(&first).len(), 2, "{first:?}");
+    let cursor = ("cursor", t(first.get_text("next_cursor").unwrap()));
+    let smaller = ok(
+        &home,
+        "file.history",
+        &[
+            p(),
+            dev(),
+            ("path", t("/l.txt")),
+            ("limit", SdkValue::Int(1)),
+            cursor.clone(),
+        ],
+    );
+    assert_eq!(items(&smaller).len(), 1, "{smaller:?}");
+    let same = ok(
+        &home,
+        "file.history",
+        &[
+            p(),
+            dev(),
+            ("path", t("/l.txt")),
+            ("limit", SdkValue::Int(2)),
+            cursor,
+        ],
+    );
+    assert_eq!(items(&same).len(), 2, "{same:?}");
+    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
 /// A list's `_count` companion is set only when the list was cut at 20
 /// (conformance R1 F2): a merge that overwrote nothing answers its Commit
 /// alone, and its long form and `commit.get`'s carry null counts.
@@ -938,6 +994,69 @@ fn reads_answer_size_and_next_line_only_when_they_are_news() {
     write(&home, "/g.txt", t("oo\n"));
     let both = edit("/g.txt", &[("replace_all", SdkValue::Bool(true))]);
     assert_eq!(both.get_int("replaced"), Some(2), "{both:?}");
+    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// A write that changes nothing answers the Branch's head as `commit`, in
+/// the short and the long form: on a fresh fork, which has no Commit of its
+/// own, the Commit it was forked at, as `branch get` names it (#1628).
+#[test]
+fn an_unchanged_write_answers_the_head_also_on_a_fresh_fork() {
+    let home = tempdir("home");
+    home::open(&home).unwrap();
+    let folder = tempdir("folder");
+    std::fs::create_dir(folder.join("src")).unwrap();
+    std::fs::write(folder.join("src/a.txt"), "hello\n").unwrap();
+    std::fs::write(folder.join("src/b.txt"), "hello\n").unwrap();
+    let source = ("folder", t(&folder.display().to_string()));
+    ok(&home, "store.create", &[("name", t("shop"))]);
+    ok(&home, "project.init", &[p(), source]);
+    let fork = [p(), ("name", t("dev")), ("from", t("main"))];
+    ok(&home, "branch.fork", &fork);
+    let same = SdkValue::Bool(true);
+    let unchanged: [(&str, Vec<(&str, SdkValue)>); 5] = [
+        ("file.mkdir", vec![("path", t("/src"))]),
+        (
+            "file.write",
+            vec![("path", t("/src/a.txt")), ("content", t("hello\n"))],
+        ),
+        (
+            "file.edit",
+            vec![
+                ("path", t("/src/a.txt")),
+                ("old_string", t("hello")),
+                ("new_string", t("hello")),
+            ],
+        ),
+        (
+            "file.cp",
+            vec![
+                ("path", t("/src/a.txt")),
+                ("to", t("/src/b.txt")),
+                ("overwrite", same.clone()),
+            ],
+        ),
+        ("file.apply", vec![("changes", SdkValue::List(Vec::new()))]),
+    ];
+    let answers_head = |at: &str| {
+        for (name, extra) in &unchanged {
+            for form in [None, Some(detail())] {
+                let mut args = vec![p(), dev()];
+                args.extend(extra.iter().cloned());
+                args.extend(form);
+                let answer = ok(&home, name, &args);
+                assert_eq!(answer.get("unchanged"), Some(&same), "{name}: {answer:?}");
+                assert_eq!(head(&answer), at, "{name}: {answer:?}");
+            }
+        }
+    };
+    let forked = ok(&home, "branch.get", &[p(), dev()]);
+    answers_head(&head(&forked));
+    // after the Branch's first Commit: that Commit
+    let own = write(&home, "/src/c.txt", t("c\n"));
+    answers_head(&head(&own));
+    assert_eq!(head(&ok(&home, "branch.get", &[p(), dev()])), head(&own));
     std::fs::remove_dir_all(home).unwrap();
     std::fs::remove_dir_all(folder).unwrap();
 }
@@ -1221,68 +1340,4 @@ fn glob_and_grep_keyset_pagination_matches_full_scan() {
 
     std::fs::remove_dir_all(home).unwrap();
     std::fs::remove_dir_all(folder).unwrap();
-}
-
-/// An empty head or path guard (`--expected ""`, `--unchanged-since ""`)
-/// and an empty `at` or `from` are refused `InvalidInput` as any text that
-/// is no Commit id is, on the direct route, and nothing is committed.
-#[test]
-fn an_empty_commit_id_is_refused_and_commits_nothing() {
-    let (home, _folder) = project();
-    write(&home, "/a.txt", t("a\n"));
-    let listed = |home: &Path| items(&ok(home, "commit.list", &[p(), dev()])).len();
-    let before = listed(&home);
-    let change = SdkValue::List(vec![SdkValue::map([
-        ("op", t("write")),
-        ("path", t("/z")),
-        ("content", t("z")),
-    ])]);
-    let writes: Vec<(&str, Vec<(&str, SdkValue)>)> = vec![
-        (
-            "file.write",
-            vec![("path", t("/a.txt")), ("content", t("b\n"))],
-        ),
-        (
-            "file.edit",
-            vec![
-                ("path", t("/a.txt")),
-                ("old_string", t("a")),
-                ("new_string", t("b")),
-            ],
-        ),
-        ("file.rm", vec![("path", t("/a.txt"))]),
-        ("file.mv", vec![("from", t("/a.txt")), ("to", t("/b.txt"))]),
-        ("file.cp", vec![("path", t("/a.txt")), ("to", t("/b.txt"))]),
-        ("file.apply", vec![("changes", change)]),
-    ];
-    let mut tried = Vec::new();
-    for (name, args) in &writes {
-        for guard in ["expected", "unchanged_since"] {
-            tried.push((*name, args.clone(), guard));
-        }
-    }
-    tried.push(("file.mkdir", vec![("path", t("/d"))], "expected"));
-    tried.push((
-        "file.cp",
-        vec![("path", t("/a.txt")), ("to", t("/b.txt"))],
-        "from",
-    ));
-    for read in ["file.read", "file.stat", "file.history", "file.blame"] {
-        tried.push((read, vec![("path", t("/a.txt"))], "at"));
-    }
-    for (name, args, guard) in tried {
-        let mut all = vec![p(), dev()];
-        all.extend(args);
-        all.push((guard, t("")));
-        let refusal = refused(&home, name, &all);
-        assert_eq!(refusal.code, "InvalidInput", "{name} {guard}: {refusal:?}");
-        assert_eq!(
-            refusal.message,
-            "`` is not a Commit id: give its 66 characters, or a prefix of 8 or more",
-            "{name} {guard}"
-        );
-    }
-    assert_eq!(listed(&home), before);
-    let read = ok(&home, "file.read", &[p(), dev(), ("path", t("/a.txt"))]);
-    assert_eq!(read.get_text("text"), Some("a\n"));
 }

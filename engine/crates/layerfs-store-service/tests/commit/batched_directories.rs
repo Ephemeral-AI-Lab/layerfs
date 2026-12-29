@@ -273,9 +273,10 @@ fn directory_rewrites_are_batched_sqlite() {
     shapes(
         &store,
         Pins {
-            add: (8, 41),
-            again: (10, 46),
-            remove: (8, 35),
+            // #1409 (pages carried through the Commit): 41, 46 and 35 before.
+            add: (8, 40),
+            again: (10, 44),
+            remove: (8, 34),
         },
     );
 }
@@ -290,9 +291,15 @@ fn directory_rewrites_are_batched_postgresql() {
     shapes(
         &store,
         Pins {
-            add: (4, 19),
-            again: (4, 24),
-            remove: (4, 16),
+            // #412: a Save's small transactions take one message each: 19, 24 and 16 before.
+            // layerfs-project#469: `add` (4, 15) and `again` (4, 20) before. A stat of
+            // a directory no longer reads the kinds of its children, so construction
+            // reads an inode page and a block of its values that a write before the
+            // Commit used to read. Writes and Commit together: 142 trips before and
+            // after, and 153 before, 152 after.
+            add: (7, 17),
+            again: (7, 22),
+            remove: (4, 14),
         },
     );
 }

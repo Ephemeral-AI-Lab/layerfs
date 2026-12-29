@@ -1,6 +1,7 @@
 //! Typed facade failures over the single existing control exchange owner.
 use crate::internal::{Control, ControlFailure};
 use layerfs_protocol::daemon::{ControlRefusal, Reply, Request};
+use layerfs_protocol::sdk::SdkValue;
 use std::fmt;
 
 /// Original facade operation and its exact exchange or daemon refusal custody.
@@ -28,7 +29,34 @@ pub enum OperationCause {
     Unexpected(Reply),
 }
 pub fn exchange(control: &mut Control, request: Request) -> Result<Reply, Box<OperationFailure>> {
-    let reply = control.call(request.clone()).map_err(|cause| {
+    let reply = control.call(request.clone());
+    settled(request, reply)
+}
+/// [`exchange`] of `request` as a traced observation under the nonzero
+/// `scope`: its own reply, and the daemon's telemetry of it when that fitted
+/// beside the reply. A failure names `request` itself, as untraced.
+pub fn exchange_traced(
+    control: &mut Control,
+    request: Request,
+    scope: [u8; 32],
+) -> Result<(Reply, Option<SdkValue>), Box<OperationFailure>> {
+    let reply = control.call(Request::Observed {
+        scope,
+        request: Box::new(request.clone()),
+        traced: true,
+    });
+    let (reply, telemetry) = match reply {
+        Ok(Reply::Observed { reply, telemetry }) => (Ok(*reply), Some(telemetry)),
+        reply => (reply, None),
+    };
+    settled(request, reply).map(|reply| (reply, telemetry))
+}
+/// The reply `request` was answered with, unless it refuses or retains it.
+fn settled(
+    request: Request,
+    reply: Result<Reply, Box<ControlFailure>>,
+) -> Result<Reply, Box<OperationFailure>> {
+    let reply = reply.map_err(|cause| {
         Box::new(OperationFailure {
             request: request.clone(),
             cause: OperationCause::Exchange(cause),

@@ -3,20 +3,27 @@
 //! The mark reports the most those files held at one time, removes a name an
 //! interrupted mark left, and fails as refused I/O when it may not write
 //! there. A Store of many Commits and many packs is marked through the same
-//! bounded lists: its history closure in batches, its retained packs as one
-//! bit each and its partly dead packs through a sort file.
+//! bounded lists: its retained packs as one bit each and its partly dead packs
+//! through a sort file.
+//!
+//! The budget only sizes the buffers, so most of these marks run under a small
+//! one on a small Store; `a_name_an_interrupted_mark_left_is_removed` sorts
+//! through files under the budget of the product.
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::support;
 
 use layerfs_content::{FinalizedObject, ObjectId};
 use layerfs_history::HistoryError;
 use layerfs_persistence::{
-    CompactPath, CompactRequest, PersistenceConfig, SqliteHandles, SqlitePersistenceProfile,
+    internals::BUDGET_BYTES, CompactPath, CompactRequest, PersistenceConfig, SqliteHandles,
+    SqlitePersistenceProfile,
 };
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
 use support::doctor::Fixture;
-use support::marks::{leaf, left_beside, publish_files, publish_packs, retain, small_file};
+use support::marks::{
+    leaf, left_beside, publish_files, publish_packs, retain, small_file, LEAST_BUDGET,
+};
 
 /// Payload objects one extent page of these Stores names.
 const EXTENTS: usize = 120;
@@ -50,8 +57,11 @@ fn pages(f: &Fixture, pages: usize) -> usize {
 /// than this bound.
 #[test]
 fn the_sort_files_are_counted_as_held_together() {
-    const PAGES: usize = 9_200;
+    // A sixteenth of the objects a sorter of the product is filled by, and a
+    // sixteenth of the budget.
+    const PAGES: usize = 575;
     let f = Fixture::new();
+    f.handles.history.set_mark_budget(BUDGET_BYTES / 16);
     let payload = pages(&f, PAGES) as u64;
     let mark = f.handles.history.mark().unwrap();
     assert_eq!(mark.objects().len() as u64, payload + PAGES as u64);
@@ -85,6 +95,7 @@ fn a_name_an_interrupted_mark_left_is_removed() {
     std::fs::write(f.temp.join(".layerfs-marker"), b"kept").unwrap();
     let mark = f.handles.history.mark().unwrap();
     assert!(mark.scratch_bytes() > 0, "the mark sorted through files");
+    assert_eq!(mark.objects().len(), 920 * (EXTENTS + 1));
     assert_eq!(left_beside(&f), vec![".layerfs-marker".to_owned()]);
 }
 
@@ -94,7 +105,8 @@ fn a_name_an_interrupted_mark_left_is_removed() {
 #[test]
 fn a_mark_refused_its_sort_files_fails_as_refused_io() {
     let f = Fixture::new();
-    pages(&f, 920);
+    f.handles.history.set_mark_budget(LEAST_BUDGET);
+    pages(&f, 60);
     let before = f.handles.history.mark().unwrap();
     assert!(before.scratch_bytes() > 0, "the mark sorted through files");
     let directory = f.temp.join(".");
@@ -121,16 +133,16 @@ fn a_mark_refused_its_sort_files_fails_as_refused_io() {
     assert_eq!(after.live_heads_digest(), before.live_heads_digest());
 }
 
-/// A Store of 20,000 Commits and 20,000 packs, each pack holding one
-/// retained and one dead record. The history closure is longer than one of
-/// its statements follows; the retained packs are a set of ids; the partly
+/// A Store of 2,500 Commits and 2,500 packs, each pack holding one
+/// retained and one dead record. The retained packs are a set of ids; the partly
 /// dead packs are more than their sorter holds and come back in pack order,
 /// streamed and listed alike. A compaction of this Store rebuilds it from
 /// that mark and keeps exactly the retained objects.
 #[test]
 fn many_commits_and_packs_are_marked_through_bounded_lists() {
-    const PACKS: usize = 20_000;
+    const PACKS: usize = 2_500;
     let f = Fixture::new();
+    f.handles.history.set_mark_budget(LEAST_BUDGET);
     let files: Vec<_> = (0..2 * PACKS as u64).map(small_file).collect();
     let packs = publish_packs(&f, &files, 2);
     assert_eq!(packs.len(), PACKS);

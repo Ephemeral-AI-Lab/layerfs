@@ -1,18 +1,13 @@
 //! A `layerfs` call closes the Stores it opened before the process ends:
 //! a sqlite Store is left with no write-ahead log, so a later `store push`
 //! is not refused for an unfinished one (#535 terminal pass, lane K2).
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const LAYERFS: &str = env!("CARGO_BIN_EXE_layerfs");
 
 fn tempdir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("lfs-cli-closed-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
+    crate::common::tempdir(&format!("closed-{tag}"))
 }
 
 fn layerfs(home: &Path, words: &[&str]) {
@@ -41,6 +36,6 @@ fn a_cli_call_leaves_no_write_ahead_log() {
     let wal = store.join("store.sqlite-wal");
     let left = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
     assert_eq!(left, 0, "{} holds {left} bytes", wal.display());
-    std::fs::remove_dir_all(&home).unwrap();
+    crate::common::remove_home(&home);
     std::fs::remove_dir_all(&source).unwrap();
 }

@@ -1,6 +1,6 @@
 //! Every CLI call is a new process: continuations cannot rely on process caches.
 use crate::common;
-use common::{layerfs, run, tempdir, text};
+use common::{layerfs, remove_home, run, tempdir, text};
 use layerfs_home::json;
 use layerfs_protocol::sdk::SdkValue;
 use std::path::Path;
@@ -179,7 +179,7 @@ fn sqlite_saved_queries_resume_in_new_processes() {
     let source = tempdir("continuation-source");
     call(&home, &["store", "create", "q"]);
     check(&home, &source);
-    std::fs::remove_dir_all(home).unwrap();
+    remove_home(&home);
     std::fs::remove_dir_all(source).unwrap();
 }
 #[test]
@@ -212,6 +212,6 @@ fn postgresql_saved_queries_resume_in_new_processes() {
     );
     assert!(out.status.success(), "{}", text(&out.stderr));
     check(&home, &source);
-    std::fs::remove_dir_all(home).unwrap();
+    remove_home(&home);
     std::fs::remove_dir_all(source).unwrap();
 }

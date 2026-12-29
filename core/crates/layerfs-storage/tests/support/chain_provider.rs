@@ -4,26 +4,33 @@
 use super::metadata::MemoryMetadata;
 use layerfs_content::{
     construct_bytes_with_predecessor, ConstructionPolicy, ContentResult, FinalizedConsumer,
-    FinalizedObject, ObjectId, PredecessorBase,
+    FinalizedObject, ObjectId, ObjectRole, PredecessorBase,
 };
 use layerfs_storage::{
     location::{
         ChainMember, InodeValueRow, LocatedChain, LocatedChains, LocatedObject, PackDirectory,
-        SignatureRow,
+        PackDomain, SignatureRow,
     },
     pack::layout,
-    policy::{StoragePolicy, DEPENDENCY_PACK_CACHE_BYTES},
+    policy::{
+        located_group_bytes, StoragePolicy, DEPENDENCY_PACK_CACHE_BYTES, GROUP_READ_BYTES,
+        PACK_LIMIT,
+    },
     port::*,
     Storage,
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
 };
 
 type Edit = Box<dyn FnMut(&mut LocatedChains) + Send>;
 type Step = Box<dyn FnOnce() + Send>;
 type ClassifiedFault = Result<Vec<(i64, PersistenceError)>, PersistenceError>;
+/// One pack's groups a joined locate lends: the pack, where they start in it
+/// and their bytes.
+pub type Lent = (i64, usize, Vec<u8>);
+type EditLent = Box<dyn FnMut(&mut Vec<Lent>) + Send>;
 
 /// Chains follow the `base` the memory engine stored with each published row.
 pub struct ChainProvider {
@@ -48,12 +55,32 @@ pub struct ChainProvider {
     pub chains: bool,
     /// The `batched_chain_reads` knob.
     pub batched: bool,
+    /// The catalog generation the provider names, if it does.
+    pub generation: Option<u64>,
     /// The roots of every chain locate, in call order.
     pub asked: Mutex<Vec<Vec<ObjectId>>>,
     /// Runs before the next publication, as another writer would.
     pub before_publish: Mutex<Option<Step>>,
     /// The next chain locate fails with this, once.
     pub fail_locate: Mutex<Option<PersistenceError>>,
+    /// The next read of groups or of a pack fails with this, once.
+    pub fail_read: Mutex<Option<PersistenceError>>,
+    /// The next read of this pack fails so, once.
+    pub fail_pack: Mutex<Option<(i64, PersistenceError)>>,
+    /// A pack that is still located and whose body answers `Missing`.
+    pub gone: Mutex<Option<i64>>,
+    /// Joined locates return the whole eligible packs their rows name that
+    /// are not resident, as the PostgreSQL provider does.
+    pub joined: bool,
+    /// A read's joined locate also lends the groups its FULL chunks lie in,
+    /// as PostgreSQL does: one run of a pack all of whose rows are FULL.
+    pub carries: bool,
+    /// Rewrites what a read's joined locate lends before it is lent.
+    pub edit_lent: Mutex<Option<EditLent>>,
+    /// The resident list of every joined locate, in call order.
+    pub residents: Mutex<Vec<Vec<i64>>>,
+    /// Every pack whose body it sent, by any read or a joined locate.
+    pub sent: Mutex<Vec<i64>>,
 }
 impl ChainProvider {
     pub fn new(inner: Arc<MemoryMetadata>) -> Self {
@@ -69,10 +96,193 @@ impl ChainProvider {
             classified_fault: Mutex::new(None),
             chains: true,
             batched: false,
+            generation: None,
             asked: Mutex::new(Vec::new()),
             before_publish: Mutex::new(None),
             fail_locate: Mutex::new(None),
+            fail_read: Mutex::new(None),
+            fail_pack: Mutex::new(None),
+            gone: Mutex::new(None),
+            joined: false,
+            carries: false,
+            edit_lent: Mutex::new(None),
+            residents: Mutex::new(Vec::new()),
+            sent: Mutex::new(Vec::new()),
         }
+    }
+    /// The scripted failure of a read of pack `id`, if there is one.
+    fn fail(&self, id: i64) -> Result<(), PersistenceError> {
+        if let Some(error) = self.fail_read.lock().unwrap().take() {
+            return Err(error);
+        }
+        let failed = self.fail_pack.lock().unwrap().take_if(|fail| fail.0 == id);
+        if let Some((_, error)) = failed {
+            return Err(error);
+        }
+        match *self.gone.lock().unwrap() == Some(id) {
+            true => Err(PersistenceError::Missing),
+            false => Ok(()),
+        }
+    }
+    /// Records one group read of at most `bound` requested bytes.
+    fn asked_groups(&self, reads: &[GroupRead], bound: usize) {
+        let mut sent = self.sent.lock().unwrap();
+        sent.extend(reads.iter().map(|read| read.pack.pack_id));
+        self.inner
+            .calls
+            .lock()
+            .unwrap()
+            .push(("read_groups", reads.len()));
+        self.requests.lock().unwrap().push(reads.to_vec());
+        let requested: usize = reads
+            .iter()
+            .map(|read| match read.ranges.is_empty() {
+                true => read.pack.length,
+                false => read.ranges.iter().map(|range| range.length).sum(),
+            })
+            .sum();
+        assert!(requested <= bound, "byte cap per call");
+    }
+    /// One pack's answer to a group read.
+    fn group_answer(&self, read: &GroupRead) -> Result<GroupReadAnswer, PersistenceError> {
+        self.fail(read.pack.pack_id)?;
+        let state = self.inner.state.lock().unwrap();
+        let pack = state
+            .packs
+            .get(&read.pack.pack_id)
+            .ok_or(PersistenceError::Missing)?;
+        if read.ranges.is_empty() || !self.ranged {
+            let body = pack.body.as_ref().clone();
+            return PersistedPack::authenticate(pack.info, body).map(GroupReadAnswer::Whole);
+        }
+        // A range that reaches past its body comes back short.
+        let mut bodies = Vec::new();
+        for range in &read.ranges {
+            let end = pack.body.len().min(range.offset + range.length);
+            let bytes = pack.body.get(range.offset..end).unwrap_or_default();
+            if bytes.len() < range.length && !read.short {
+                return Err(PersistenceError::Malformed);
+            }
+            bodies.push(bytes.to_vec());
+        }
+        if let Some((pack, at)) = *self.corrupt_range.lock().unwrap() {
+            for (range, body) in read.ranges.iter().zip(&mut bodies) {
+                let inside = range.offset <= at && at < range.offset + range.length;
+                if pack == read.pack.pack_id && inside {
+                    if let Some(byte) = body.get_mut(at - range.offset) {
+                        *byte ^= 0x5a;
+                    }
+                }
+            }
+        }
+        Ok(GroupReadAnswer::Ranges(bodies))
+    }
+    /// A joined locate's bodies: each pack a row names (a Save demand's
+    /// only for inode and directory roles; metadata unless `all`), ordinary
+    /// sized or paged, not resident, while they fit [`PACK_LIMIT`] together.
+    fn joined_packs(
+        &self,
+        rows: &[LocatedObject],
+        resident: &[i64],
+        all: bool,
+        bodies: &mut Vec<PersistedPack>,
+    ) -> Result<(), PersistenceError> {
+        bodies.clear();
+        self.residents.lock().unwrap().push(resident.to_vec());
+        if !self.joined {
+            return Ok(());
+        }
+        let state = self.inner.state.lock().unwrap();
+        let (mut total, mut sent) = (0, BTreeSet::new());
+        for row in rows {
+            let info = row.pack;
+            let eligible = all
+                || info.domain == PackDomain::Metadata
+                    && matches!(
+                        row.location.role,
+                        ObjectRole::InodeLeaf
+                            | ObjectRole::InodeBranch
+                            | ObjectRole::DirectoryLeaf
+                            | ObjectRole::DirectoryBranch
+                    );
+            let body = &state.packs[&info.pack_id].body;
+            let version = u32::from_le_bytes(body[8..12].try_into().unwrap());
+            if !eligible
+                || resident.contains(&info.pack_id)
+                || !matches!(
+                    version,
+                    layout::VERSION_ORDINARY_SIZED | layout::VERSION_ORDINARY_PAGES
+                )
+                || total + info.length > PACK_LIMIT
+                || !sent.insert(info.pack_id)
+            {
+                continue;
+            }
+            total += info.length;
+            self.sent.lock().unwrap().push(info.pack_id);
+            bodies.push(PersistedPack::authenticate(info, body.as_ref().clone())?);
+        }
+        Ok(())
+    }
+    /// Sends what the reply to a locate of `roots` objects carries.
+    fn lend(
+        &self,
+        roots: usize,
+        rows: &[LocatedObject],
+        resident: &[i64],
+        groups: GroupTaker<'_>,
+    ) -> Result<(), PersistenceError> {
+        if !self.carries {
+            return Ok(());
+        }
+        let state = self.inner.state.lock().unwrap();
+        let mut wanted: BTreeMap<i64, (BTreeSet<usize>, bool)> = BTreeMap::new();
+        for row in rows {
+            let group = (row.pack.pack_id, row.location.group_number);
+            if groups.held.contains(&group) {
+                continue;
+            }
+            let (numbers, full) = wanted
+                .entry(row.pack.pack_id)
+                .or_insert((BTreeSet::new(), true));
+            numbers.insert(row.location.group_number);
+            *full &= row.location.base.is_none();
+        }
+        let (mut lent, mut total) = (Vec::new(), 0);
+        for (id, (numbers, full)) in wanted {
+            let body = &state.packs[&id].body;
+            let header = layout::parse_header(body).unwrap();
+            let (low, high) = (*numbers.first().unwrap(), *numbers.last().unwrap());
+            if header.lane != layout::PackLane::Chunk
+                || !full
+                || resident.contains(&id)
+                || numbers.len() != high - low + 1
+            {
+                continue;
+            }
+            let views = layout::directory_group_views(body, header).unwrap();
+            let (start, end) = (views[low].start, views[high].end);
+            total += end - start;
+            if total > located_group_bytes(roots) {
+                break;
+            }
+            lent.push((id, start, body[start..end].to_vec()));
+        }
+        if let Some(edit) = self.edit_lent.lock().unwrap().as_mut() {
+            edit(&mut lent);
+        }
+        for (id, offset, bytes) in &lent {
+            let pack = &state.packs[id];
+            let header = layout::parse_header(&pack.body).unwrap();
+            self.sent.lock().unwrap().push(*id);
+            groups.groups.push(LocatedGroups {
+                pack: pack.info,
+                directory: pack.body[..header.body_offset].to_vec(),
+                offset: *offset,
+                bytes: bytes.clone(),
+            });
+        }
+        Ok(())
     }
     pub fn calls(&self, name: &str) -> usize {
         let calls = self.inner.calls.lock().unwrap();
@@ -146,55 +356,41 @@ impl PackPersistence for ChainProvider {
         }
         Ok(())
     }
+    fn locate_chains_with_packs(
+        &self,
+        roots: &[ObjectId],
+        resident: &[i64],
+        rows: &mut Vec<LocatedObject>,
+        chains: &mut LocatedChains,
+        bodies: &mut Vec<PersistedPack>,
+    ) -> Result<(), PersistenceError> {
+        self.locate_chains(roots, rows, chains)?;
+        self.joined_packs(rows, resident, false, bodies)
+    }
+    fn locate_chains_with_all_packs(
+        &self,
+        roots: &[ObjectId],
+        resident: &[i64],
+        rows: &mut Vec<LocatedObject>,
+        chains: &mut LocatedChains,
+        bodies: &mut Vec<PersistedPack>,
+        groups: Option<GroupTaker<'_>>,
+    ) -> Result<(), PersistenceError> {
+        self.locate_chains(roots, rows, chains)?;
+        if let Some(groups) = groups {
+            self.lend(roots.len(), rows, resident, groups)?;
+        }
+        self.joined_packs(rows, resident, true, bodies)
+    }
     fn read_groups(
         &self,
         reads: &[GroupRead],
         out: &mut Vec<GroupReadAnswer>,
     ) -> Result<(), PersistenceError> {
-        self.inner
-            .calls
-            .lock()
-            .unwrap()
-            .push(("read_groups", reads.len()));
-        self.requests.lock().unwrap().push(reads.to_vec());
-        let state = self.inner.state.lock().unwrap();
-        let requested: usize = reads
-            .iter()
-            .map(|read| match read.ranges.is_empty() {
-                true => read.pack.length,
-                false => read.ranges.iter().map(|range| range.length).sum(),
-            })
-            .sum();
-        assert!(
-            requested <= DEPENDENCY_PACK_CACHE_BYTES,
-            "byte cap per call"
-        );
+        self.asked_groups(reads, DEPENDENCY_PACK_CACHE_BYTES);
         out.clear();
         for read in reads {
-            let Some(pack) = state.packs.get(&read.pack.pack_id) else {
-                return Err(PersistenceError::Missing);
-            };
-            if read.ranges.is_empty() || !self.ranged {
-                let body = pack.body.as_ref().clone();
-                out.push(GroupReadAnswer::Whole(PersistedPack::authenticate(
-                    pack.info, body,
-                )?));
-                continue;
-            }
-            let mut bodies: Vec<Vec<u8>> = read
-                .ranges
-                .iter()
-                .map(|range| pack.body[range.offset..range.offset + range.length].to_vec())
-                .collect();
-            if let Some((pack, at)) = *self.corrupt_range.lock().unwrap() {
-                for (range, body) in read.ranges.iter().zip(&mut bodies) {
-                    let inside = range.offset <= at && at < range.offset + range.length;
-                    if pack == read.pack.pack_id && inside {
-                        body[at - range.offset] ^= 0x5a;
-                    }
-                }
-            }
-            out.push(GroupReadAnswer::Ranges(bodies));
+            out.push(self.group_answer(read)?);
         }
         if self.reverse {
             out.reverse();
@@ -204,6 +400,9 @@ impl PackPersistence for ChainProvider {
     fn batched_chain_reads(&self) -> bool {
         self.batched
     }
+    fn captured_locator_generation(&self) -> Option<u64> {
+        self.generation
+    }
     fn read_groups_classified(
         &self,
         reads: &[GroupRead],
@@ -211,9 +410,25 @@ impl PackPersistence for ChainProvider {
     ) -> Result<(), PersistenceError> {
         let fault = self.classified_fault.lock().unwrap().take();
         let Some(fault) = fault else {
-            let mut answers = Vec::new();
-            self.read_groups(reads, &mut answers)?;
-            out.extend(answers.into_iter().map(Ok));
+            self.asked_groups(reads, GROUP_READ_BYTES);
+            out.clear();
+            if let Some(error) = self.fail_read.lock().unwrap().take() {
+                return Err(error);
+            }
+            // As PostgreSQL's: a pack of another length than its descriptor's
+            // fails whole, whatever its read asks for.
+            let whole = |read: &GroupRead| {
+                let state = self.inner.state.lock().unwrap();
+                let pack = state.packs.get(&read.pack.pack_id);
+                pack.is_none_or(|pack| pack.body.len() == read.pack.length)
+            };
+            out.extend(reads.iter().map(|read| match whole(read) {
+                true => self.group_answer(read),
+                false => Err(PersistenceError::Malformed),
+            }));
+            if self.reverse {
+                out.reverse();
+            }
             return Ok(());
         };
         self.requests.lock().unwrap().push(reads.to_vec());
@@ -244,6 +459,7 @@ impl PackPersistence for ChainProvider {
         ids: &[i64],
         out: &mut Vec<PersistedPack>,
     ) -> Result<(), PersistenceError> {
+        self.sent.lock().unwrap().extend_from_slice(ids);
         self.inner.read_packs(ids, out)
     }
     fn read_pack_selection(
@@ -251,6 +467,8 @@ impl PackPersistence for ChainProvider {
         id: i64,
         plan: &mut dyn PackReadPlan,
     ) -> Result<PersistedPackRead, PersistenceError> {
+        self.sent.lock().unwrap().push(id);
+        self.fail(id)?;
         self.inner.read_pack_selection(id, plan)
     }
     fn read_scoped_pack(
@@ -258,6 +476,8 @@ impl PackPersistence for ChainProvider {
         id: i64,
         plan: &mut dyn PackReadPlan,
     ) -> Result<AcquiredPackRead, PersistenceError> {
+        self.sent.lock().unwrap().push(id);
+        self.fail(id)?;
         self.inner.read_scoped_pack(id, plan)
     }
     fn inode_values(
@@ -362,6 +582,9 @@ pub fn history_with(
         if shape.reopen == Some(version) {
             storage = open();
         }
+        // Each Save reads its chains itself, not from the packs the last one
+        // left (`save/kept_reads.rs`).
+        storage.forget_reads();
         for (file, bytes) in contents.iter_mut().enumerate() {
             if shape.rewrite {
                 *bytes = noise((version * 1000 + file) as u64 + 7, bytes.len());

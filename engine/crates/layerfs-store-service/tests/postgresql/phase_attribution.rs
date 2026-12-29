@@ -28,7 +28,7 @@
 //! the test profile, a container on the server's network, and observer
 //! queries between steps). `CONNECT <json>` lines time one connection's
 //! parts. Needs `LAYERFS_TEST_POSTGRES_URL`; NOT_RUN without it. Run with
-//! `--test-threads=1 --nocapture`.
+//! `--test-threads=1 --nocapture`, and `--ignored` for the cases.
 use layerfs_history::{
     BranchId, ForkRequest, ForkSource, HistoryCatalog, HistoryCatalogConfig, HistoryName,
     LayerStackId, WorkspaceId,
@@ -76,6 +76,7 @@ const PHASES: &[&str] = &[
 ];
 
 #[test]
+#[ignore = "load: tools/run_tests.py load"]
 fn postgresql_case_attribution() {
     let Ok(url) = std::env::var("LAYERFS_TEST_POSTGRES_URL") else {
         eprintln!("NOT_RUN: LAYERFS_TEST_POSTGRES_URL is unset");
@@ -114,9 +115,10 @@ fn postgresql_case_attribution() {
 }
 
 /// The first PostgreSQL session open of a process against later ones, after
-/// one plain driver connect: the first open also builds the process's TLS
-/// connector (persistence `session/connection.rs` `tls()`), whatever the
-/// URL's `sslmode`. Run it
+/// one plain driver connect: against a server that accepts TLS the first
+/// open also builds the process's TLS connector (persistence
+/// `session/tls.rs`); against one without TLS it costs what a later one
+/// does. Run it
 /// alone (`--test postgresql -- --exact phase_attribution::postgresql_first_open`)
 /// so nothing opened a session
 /// before it in this process. Each open reads only the server version

@@ -125,24 +125,23 @@ pub struct StoreDiagnostics {
     pub readers: Vec<SqlWork>,
 }
 impl OpenedStore {
-    /// Prepares the writer's mount and unmount statements in one flight
-    /// (#768): on PostgreSQL one round trip and one read transaction, so a
-    /// mount's admission and an unmount's release prepare nothing. Only a
-    /// service that mounts calls it, the daemon at its Store open; an SDK
-    /// call, an install or a restore does not pay it, and a mount on such a
-    /// service prepares its statements at first use instead. Nothing on
-    /// SQLite.
+    /// Prepares what a daemon's Commits send on the writer (#274), then opens
+    /// the mount admission peer, whose check prepares what a mount and an
+    /// unmount send (#768, #862): on PostgreSQL one connection, two round
+    /// trips and two read transactions. Only a service that mounts calls it,
+    /// the daemon at its Store open; an SDK call, an install or a restore does
+    /// not pay it, and the first mount on such a service opens the peer
+    /// instead. Nothing on SQLite.
     pub fn prepare_mounts(&self) -> StorageResult<()> {
         match &self.writer {
             Writer::ReadOnly(_) | Writer::Sqlite(_) | Writer::DeferredSqlite { .. } => Ok(()),
             Writer::Postgres(storage) => storage.prepare_mount_writes().map_err(StorageError::from),
         }
     }
-    /// Prepares the writer's create statements in one flight (#818 W4): on
-    /// PostgreSQL one round trip and one read transaction, so a first create
-    /// (an SDK write that does not take the fused Commit) prepares none of
-    /// them, and its serial reservation is one message. The SDK's Store open
-    /// calls it (`StoreService::open_postgres`); the daemon does not.
+    /// Prepares what the writer sends for a change of files in one flight
+    /// (#818 W4): on PostgreSQL one round trip and one read transaction, so a
+    /// first file call prepares none of it later. The SDK's service asks for
+    /// it with its first file-changing call; the daemon does not.
     /// Nothing on SQLite (its deferred writer included) or on a read-only
     /// PostgreSQL service, which sends no writes.
     pub fn prepare_sdk_writes(&self) -> StorageResult<()> {
@@ -181,12 +180,17 @@ impl OpenedStore {
     }
     /// Whether a held PostgreSQL service can serve another call at the
     /// generation it opened at (`PostgresStorage::current`: one round trip):
-    /// a read service's one session, or a writable service's writer
-    /// session (#819 P-B writes), whose readers check themselves when used.
-    /// `None` for a SQLite service.
-    pub fn postgres_session_current(&self) -> Option<bool> {
+    /// a read service's one session, on which what the call reads `first`
+    /// goes along, or a writable service's writer session (#819
+    /// P-B writes), whose readers check themselves when used. `None` for a
+    /// SQLite service.
+    pub fn postgres_session_current(
+        &self,
+        first: Option<&layerfs_persistence::FirstRead>,
+    ) -> Option<bool> {
         match &self.writer {
-            Writer::ReadOnly(session) | Writer::Postgres(session) => Some(session.current()),
+            Writer::ReadOnly(session) => Some(session.current(first)),
+            Writer::Postgres(session) => Some(session.current(None)),
             _ => None,
         }
     }
@@ -254,8 +258,8 @@ pub fn open_store(
     )
     .map(|opened| opened.store)
 }
-/// One control reader opens at startup. Each Workspace reader opens once at bind,
-/// never in the middle of a request. Persistence verifies its 2 MiB page cache.
+/// A control reader opens at startup on SQLite (lazily on PostgreSQL). Each
+/// demand borrows a pooled reader per request; mount opens none.
 pub fn open_store_observed(
     config: impl Into<layerfs_persistence::StoreSelection>,
     binding: &[u8],
@@ -368,15 +372,20 @@ pub(crate) fn open_sqlite_for_calls(
 }
 
 /// A one-shot read over a single PostgreSQL session with Full validation.
+/// `first` is what its first call reads before any object, if that is known.
 pub(crate) fn open_postgres_read_only(
     selection: &layerfs_persistence::PostgresSelection,
     binding: &[u8],
     cursor_key: [u8; 32],
     cache_bytes: usize,
+    first: Option<layerfs_persistence::FirstRead>,
 ) -> StorageResult<OpenedStore> {
     use layerfs_persistence::{PostgresCheck, PostgresHandles};
     let selection = selection.clone().with_check(PostgresCheck::Full);
-    let opened = PostgresHandles::open_read_only(&selection, binding, cursor_key)?;
+    let opened = match &first {
+        Some(first) => PostgresHandles::open_reader(&selection, binding, cursor_key, Some(first))?,
+        None => PostgresHandles::open_read_only(&selection, binding, cursor_key)?,
+    };
     let session = opened.storage.clone();
     let version = format!("postgresql {}", opened.storage.server_version());
     let observations = registry();
@@ -408,10 +417,11 @@ pub(crate) fn open_postgres_read_only(
 
 /// A PostgreSQL Store (#506): one writer session, checked as `selection`
 /// says, and read-only sessions with the light check (#63), each observed as
-/// on SQLite. Readers are shared (#64): the control reader opens at its first
-/// use, and an unmounted Workspace's healthy reader serves the next mount,
-/// so the daemon holds at most the writer, its lane connection, the control
-/// reader, one reader per mounted Workspace and `IDLE_READERS` idle ones.
+/// on SQLite. Readers are lent per demand from a daemon-wide pool capped at
+/// `POOL_CAP`: the control reader opens at its first use, `prefill_reader`
+/// opens at most one idle reader after readiness, and idle pool readers are
+/// trimmed to `POOL_MIN` at last unmount, so PostgreSQL connections stay
+/// independent of mounted Workspace count.
 /// A merge's records never reach the server: they spill to the folder
 /// application assembly sets ([`Store::set_merge_scratch`]).
 fn open_postgres(
@@ -433,23 +443,32 @@ fn open_postgres(
     let binding = binding.to_vec();
     let observations = registry();
     let registry = observations.clone();
+    let places: Arc<layerfs_storage::read::SharedPlaces> = Arc::default();
     let factory: crate::store::ReaderFactory = Arc::new(move |index| {
-        let opened = PostgresHandles::open_read_only(&selection, &binding, cursor_key)?;
+        // #768: a Workspace reader (the control reader is index 0) prepares
+        // its mount statements in the message of its open's check: at the
+        // mount that opens it, or after readiness for the idle reader.
+        let opened = match index {
+            0 => PostgresHandles::open_read_only(&selection, &binding, cursor_key)?,
+            _ => PostgresHandles::open_reader(&selection, &binding, cursor_key, None)?,
+        };
         // A reader reopens too: a read changes nothing on the server, so a
         // lost reply leaves no custody, and a reader whose connection
         // closed (a lost reply, a restart) serves its next call on a new
         // one instead of failing every later read of its Workspace.
         opened.storage.enable_reopen();
-        // #768: a Workspace reader (the control reader is index 0) prepares
-        // its mount statements in one flight when it opens: at the mount
-        // that opens it, or after readiness for the idle reader.
-        if index != 0 {
-            opened.storage.prepare_mount_reads()?;
-        }
         let provider: Weak<dyn Observed> = Arc::downgrade(&opened.storage) as Weak<_>;
         let session = opened.storage.clone();
-        let reader = StoreReader::new(Storage::new(opened.storage)?, Arc::new(opened.history))
+        let stop = opened.storage.stopper();
+        // The pool lends any of its readers to a demand, so they tell each
+        // other where files lie (#412). Reader 0 is not in the pool.
+        let mut storage = Storage::new(opened.storage)?;
+        if index != 0 {
+            storage = storage.sharing_places(places.clone());
+        }
+        let reader = StoreReader::new(storage, Arc::new(opened.history))
             .with_usable(move || session.usable())
+            .with_stop(stop)
             .reopening();
         observe(&registry, index, provider, reader)
     });

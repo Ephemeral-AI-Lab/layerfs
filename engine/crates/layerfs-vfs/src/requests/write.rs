@@ -85,16 +85,16 @@ pub fn time(instant: SystemTime) -> Option<Time> {
         }),
         Err(before) => {
             let before = before.duration();
-            let whole = i64::try_from(before.as_secs()).ok()?;
+            let seconds = -i128::from(before.as_secs());
             let nanos = before.subsec_nanos();
             Some(if nanos == 0 {
                 Time {
-                    seconds: whole.checked_neg()?,
+                    seconds: i64::try_from(seconds).ok()?,
                     nanoseconds: 0,
                 }
             } else {
                 Time {
-                    seconds: whole.checked_neg()?.checked_sub(1)?,
+                    seconds: i64::try_from(seconds - 1).ok()?,
                     nanoseconds: 1_000_000_000 - nanos,
                 }
             })

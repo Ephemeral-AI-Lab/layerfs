@@ -20,6 +20,9 @@ type Result<T> = std::result::Result<T, SdkRefusal>;
 /// The record field of a PostgreSQL Store's [`StoreRecord::login_revision`].
 const LOGIN_REVISION: &str = "login_revision";
 
+/// The record field of a PostgreSQL Store's [`StoreRecord::dial_revision`].
+const DIAL_REVISION: &str = "dial_revision";
+
 /// The kind a Store record names; a record with no `kind`, or any other
 /// text, is refused, never read as sqlite.
 pub fn kind_of(record: &SdkValue) -> Result<StoreKind> {
@@ -151,23 +154,6 @@ pub fn lock_stoppable(
     stop: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<EntityLock> {
     take_lock(home, name, entity::WAIT, stop)
-}
-
-/// [`lock`] for a record write that follows a run which goes on whatever
-/// the record says (N9): a free lock is taken at once, even with `stop`
-/// raised, so it is always written (S2, B5); a held one is waited for as
-/// [`lock_stoppable`] waits, `Stopped` at once when `stop` is raised.
-pub fn lock_following(
-    home: &Path,
-    name: &str,
-    stop: &std::sync::atomic::AtomicBool,
-) -> Result<EntityLock> {
-    match take_lock(home, name, std::time::Duration::ZERO, None) {
-        Err(error) if error.code == "Unavailable" => {
-            take_lock(home, name, entity::WAIT, Some(stop))
-        }
-        taken => taken,
-    }
 }
 
 /// The machine Store `name` lives on when its record exists and names a sqlite Store.
@@ -342,6 +328,10 @@ impl StoreRecord {
         &self.fields
     }
 
+    pub(crate) fn into_record(self) -> SdkValue {
+        self.fields
+    }
+
     /// The record with field `field` set to `value` (added when absent).
     pub fn with(self, field: &str, value: SdkValue) -> Self {
         Self {
@@ -408,6 +398,22 @@ impl StoreRecord {
     pub fn with_new_login_revision(self) -> Result<Self> {
         let token = layerfs_protocol::sdk::hex(&layerfs_home::record::token::random()?[..16]);
         Ok(self.with(LOGIN_REVISION, SdkValue::text(token)))
+    }
+
+    /// A PostgreSQL Store's dial revision (Ephemeral-AI-Lab/layerfs#1277): a
+    /// non-secret token `store connect` writes when it saves another address,
+    /// user or password than the record's. A daemon a mount found at an
+    /// earlier one (its Sandbox's `DaemonEntry`) still dials what it was
+    /// started with. `None` until the first such change.
+    pub fn dial_revision(&self) -> Option<&str> {
+        self.text(DIAL_REVISION)
+            .filter(|revision| !revision.is_empty())
+    }
+
+    /// The record with a new [`Self::dial_revision`].
+    pub fn with_new_dial_revision(self) -> Result<Self> {
+        let token = layerfs_protocol::sdk::hex(&layerfs_home::record::token::random()?[..16]);
+        Ok(self.with(DIAL_REVISION, SdkValue::text(token)))
     }
 
     /// The record without field `field`.
@@ -519,6 +525,10 @@ impl StoreRecord {
             Some(SdkValue::Map(links)) => links,
             _ => &[],
         }
+    }
+
+    pub(crate) fn has_links(&self) -> bool {
+        !self.raw_links().is_empty()
     }
 
     /// The Store's link to each bucket, `(bucket, link)` in record order.

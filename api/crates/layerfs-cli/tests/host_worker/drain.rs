@@ -1,8 +1,7 @@
 #![cfg(all(feature = "machine", any(target_os = "macos", target_os = "linux")))]
-//! Explicit drain and idle exit. Expected runtime about 65 s (the idle case
-//! waits out the 60 s idle limit); the long idle cases live one per file
-//! (`host_worker_idle_ping.rs`, `host_worker_idle_queue.rs`) so each test
-//! invocation stays under 100 s without running tests in parallel.
+//! Explicit drain, and idle exit with nobody asking (about 10 s: the idle
+//! limit is shortened to 8 s, and what a held hello is given to 2 s). The
+//! other idle cases are in `idle.rs`.
 
 use crate::fixture;
 
@@ -44,16 +43,23 @@ fn management_drains_independently_of_full_ordinary_pool() {
 #[test]
 fn idle_worker_releases_endpoints_even_after_abandoned_hellos() {
     let home = Fixture::new();
-    let mut worker = home.start();
-    home.ping();
     let last_call = Instant::now();
-    std::thread::sleep(Duration::from_secs(50));
+    let mut worker = home.start_with_waits(&[
+        ("LAYERFS_TEST_HOST_WORKER_IDLE_MS", 8_000),
+        ("LAYERFS_TEST_HOST_INGRESS_MS", 2_000),
+    ]);
+    home.ping();
+    std::thread::sleep(Duration::from_secs(4));
     // Both have consumed a hello, but neither sent a complete operation.
     drop(home.dial(false));
     let pending = home.dial(false);
-    assert!(worker.wait(Duration::from_secs(22)).success());
+    // The held one is dropped after its 2 s, well before the idle limit, and
+    // nothing wakes the worker after that: it looks at its idle time by
+    // itself, and exits 1 s after it, about 5.5 s from here. Either of them
+    // counted as a call would keep it 9 s from here.
+    assert!(worker.wait(Duration::from_millis(7_300)).success());
     drop(pending);
-    assert!(last_call.elapsed() >= Duration::from_secs(59));
+    assert!(last_call.elapsed() >= Duration::from_secs(8));
     assert!(home.paths.try_hold().unwrap().is_some());
     assert!(!home.paths.socket.exists());
     assert!(!home.paths.writes.exists());

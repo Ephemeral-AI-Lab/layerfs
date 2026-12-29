@@ -110,7 +110,7 @@ fn sandbox(home: &Path, machine: &str, environment: SdkValue) {
     write_entity(
         &paths::sandbox_record(home, "sb"),
         &SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("machine", t(machine)),
             ("id", t("sb")),
             ("environment", environment),

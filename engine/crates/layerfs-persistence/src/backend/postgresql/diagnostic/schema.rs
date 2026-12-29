@@ -224,7 +224,7 @@ fn projection() -> String {
         base_columns.push_str(line);
         base_columns.push('\n');
     }
-    // A Store `store upgrade` brought from schema 3 (#804) has `attempt`
+    // A Store an earlier release upgraded from schema 3 (#804) has `attempt`
     // after `history_serial`, where `ADD COLUMN` appended it (and `caller`
     // after both, as every schema-6 Store has it); its recorded definition
     // follows that real order, and both orders are admitted.
@@ -251,7 +251,7 @@ pub(super) fn row(session: &Session) -> Result<(SimpleQueryRow, bool), BackendEr
         session.settings.schema,
         projection()
     );
-    let mut groups = session.simple(&sql, true)?;
+    let mut groups = session.simple(&sql, true, Default::default())?;
     if groups.len() != 4 {
         return Err(BackendError::Integrity);
     }

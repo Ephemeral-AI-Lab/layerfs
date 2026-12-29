@@ -24,7 +24,7 @@ use layerfs_daemon::Mounted;
 use std::{
     fs,
     net::TcpListener,
-    os::unix::fs::PermissionsExt,
+    os::{fd::AsRawFd, unix::fs::PermissionsExt},
     path::{Path, PathBuf},
     sync::{atomic::Ordering, Arc},
     time::Duration,
@@ -167,7 +167,7 @@ fn every_changing_procedure_and_its_statuses() {
     let dir = c.mkdir(&root, b"d", 0o750).unwrap();
     assert_eq!(
         (dir.attr.kind, dir.attr.mode, dir.attr.nlink),
-        (2, 0o750, 2)
+        (2, 0o750, 1)
     );
     assert_eq!(c.mkdir(&root, b"d", 0o750).map(|_| ()), Err(EXIST));
     let (_, up) = c.lookup(&dir.handle, b"..").unwrap();
@@ -202,7 +202,7 @@ fn every_changing_procedure_and_its_statuses() {
         c.getattr(&root).unwrap().fileid,
         ".. follows a move"
     );
-    assert_eq!(c.getattr(&dir.handle).unwrap().nlink, 2);
+    assert_eq!(c.getattr(&dir.handle).unwrap().nlink, 1);
     assert_ne!(
         c.rename(&root, b"d", &dir.handle, b"inside").map(|_| ()),
         Ok(())
@@ -535,6 +535,137 @@ fn apple_double_files_stay_out_of_the_workspace() {
         ),
         (0, 1, 2, 1)
     );
+    let (_, outstanding) = rig.stop(released);
+    assert_eq!(outstanding, 0);
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn apple_double_link_refuses_a_workspace_held_dot_underscore_name() {
+    let base = temp("appledouble-link-workspace-name");
+    let tree = base.join("tree");
+    source(&tree);
+    // The Workspace view holds real `._` entries (file, directory, symlink and
+    // a file in a subdirectory). Those names belong to the Workspace, not a
+    // companion, and a companion must never shadow them.
+    fs::write(tree.join("._held"), b"workspace keeps this\n").unwrap();
+    fs::create_dir(tree.join("._hdir")).unwrap();
+    fs::write(tree.join("._hdir/inside.txt"), b"inside held dir\n").unwrap();
+    std::os::unix::fs::symlink("README.md", tree.join("._hlink")).unwrap();
+    fs::write(tree.join("src/._held"), b"nested workspace keeps this\n").unwrap();
+    let rig = rig::Rig::new(&tree, &base.join("rig"), Duration::from_secs(30));
+    let server = rig.export(TcpListener::bind("127.0.0.1:0").unwrap(), UID, GID, false);
+    let mut c = Client::connect(server.local_addr(), UID, GID);
+    let root = c.mnt("/");
+    // The Workspace file is served as an ordinary file under its `._` name.
+    let _ = c.lookup(&root, b"._held").unwrap();
+    // A companion exists under another `._` name.
+    let comp = c.touch(&root, b"._comp", 0o644).unwrap();
+    c.write(&comp.handle, 0, b"AppleDouble header").unwrap();
+    // LINK of that companion onto the Workspace-held `._held` is refused with
+    // NFS3ERR_ACCES, so the companion never shadows the Workspace file.
+    let linked = c.link(&comp.handle, &root, b"._held").map(|_| ());
+    assert_eq!(linked, Err(ACCES));
+    // The Workspace file is untouched: still reachable, with its own bytes.
+    let (again, _) = c.lookup(&root, b"._held").unwrap();
+    assert_eq!(c.read_all(&again, 4096), b"workspace keeps this\n");
+    // Workspace-held `._` directory, symlink and subdirectory file are equally
+    // protected from companion LINK and remain intact.
+    assert_eq!(
+        c.link(&comp.handle, &root, b"._hdir").map(|_| ()),
+        Err(ACCES)
+    );
+    let (hdir, hdir_attr) = c.lookup(&root, b"._hdir").unwrap();
+    assert_eq!(hdir_attr.kind, 2);
+    let (inside, _) = c.lookup(&hdir, b"inside.txt").unwrap();
+    assert_eq!(c.read_all(&inside, 4096), b"inside held dir\n");
+    assert_eq!(
+        c.link(&comp.handle, &root, b"._hlink").map(|_| ()),
+        Err(ACCES)
+    );
+    let (hlink, hlink_attr) = c.lookup(&root, b"._hlink").unwrap();
+    assert_eq!(hlink_attr.kind, 5);
+    assert_eq!(c.readlink(&hlink).unwrap(), b"README.md");
+    let (src, _) = c.lookup(&root, b"src").unwrap();
+    assert_eq!(
+        c.link(&comp.handle, &src, b"._held").map(|_| ()),
+        Err(ACCES)
+    );
+    let (nested, _) = c.lookup(&src, b"._held").unwrap();
+    assert_eq!(c.read_all(&nested, 4096), b"nested workspace keeps this\n");
+    // A companion handle is a regular file, never a directory: using it as the
+    // parent directory for LINK or CREATE answers NFS3ERR_NOTDIR, not STALE.
+    assert_eq!(
+        c.link(&comp.handle, &comp.handle, b"._held").map(|_| ()),
+        Err(NOTDIR)
+    );
+    assert_eq!(
+        c.touch(&comp.handle, b"._x", 0o644).map(|_| ()),
+        Err(NOTDIR)
+    );
+    // Only the companion `._comp` is here; no second name was added.
+    assert_eq!(server.held().companions, 1);
+    drop(c);
+    let released = server.stop();
+    let (_, outstanding) = rig.stop(released);
+    assert_eq!(outstanding, 0);
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn apple_double_exclusive_create_honors_its_verifier() {
+    let base = temp("appledouble-exclusive");
+    let tree = base.join("tree");
+    source(&tree);
+    let rig = rig::Rig::new(&tree, &base.join("rig"), Duration::from_secs(30));
+    let server = rig.export(TcpListener::bind("127.0.0.1:0").unwrap(), UID, GID, false);
+    let mut c = Client::connect(server.local_addr(), UID, GID);
+    let root = c.mnt("/");
+    // An EXCLUSIVE CREATE of a `._` companion and its retransmission.
+    let first = c
+        .create(&root, b"._xattr", How::Exclusive(*b"verifier"))
+        .unwrap();
+    c.write(&first.handle, 0, b"AppleDouble header").unwrap();
+    let replay = c
+        .create(&root, b"._xattr", How::Exclusive(*b"verifier"))
+        .unwrap();
+    assert_eq!(first.attr.fileid, replay.attr.fileid);
+    assert_eq!(c.read_all(&replay.handle, 4096), b"AppleDouble header");
+    // A different verifier, and GUARDED, find the companion name taken.
+    let other = c.create(&root, b"._xattr", How::Exclusive(*b"another!"));
+    assert_eq!(other.map(|_| ()), Err(EXIST));
+    let guarded = c.create(&root, b"._xattr", How::Guarded(Set::default()));
+    assert_eq!(guarded.map(|_| ()), Err(EXIST));
+    // After REMOVE and recreation (GUARDED or a new EXCLUSIVE verifier), a
+    // retransmission with the retired verifier answers EXIST, while the new
+    // verifier matches the recreated companion.
+    c.remove(&root, b"._xattr").unwrap();
+    let recreated_guarded = c
+        .create(&root, b"._xattr", How::Guarded(Set::default()))
+        .unwrap();
+    assert_ne!(recreated_guarded.attr.fileid, first.attr.fileid);
+    assert_eq!(
+        c.create(&root, b"._xattr", How::Exclusive(*b"verifier"))
+            .map(|_| ()),
+        Err(EXIST)
+    );
+    c.remove(&root, b"._xattr").unwrap();
+    let second = c
+        .create(&root, b"._xattr", How::Exclusive(*b"secondv2"))
+        .unwrap();
+    assert_ne!(second.attr.fileid, first.attr.fileid);
+    assert_eq!(
+        c.create(&root, b"._xattr", How::Exclusive(*b"verifier"))
+            .map(|_| ()),
+        Err(EXIST)
+    );
+    let second_replay = c
+        .create(&root, b"._xattr", How::Exclusive(*b"secondv2"))
+        .unwrap();
+    assert_eq!(second.attr.fileid, second_replay.attr.fileid);
+    assert_eq!(server.held().companions, 1);
+    drop(c);
+    let released = server.stop();
     let (_, outstanding) = rig.stop(released);
     assert_eq!(outstanding, 0);
     fs::remove_dir_all(base).unwrap();
@@ -1050,6 +1181,18 @@ fn open_fds() -> Option<usize> {
         .map(|entries| entries.flatten().count())
 }
 
+/// The processor time this process has used.
+fn cpu_time() -> Duration {
+    // SAFETY: an all-zero `rusage` is valid, and `getrusage` only fills it.
+    let (asked, usage) = unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        (libc::getrusage(libc::RUSAGE_SELF, &mut usage), usage)
+    };
+    assert_eq!(asked, 0, "the process's own usage is readable");
+    let time = |at: libc::timeval| Duration::new(at.tv_sec as u64, at.tv_usec as u32 * 1000);
+    time(usage.ru_utime) + time(usage.ru_stime)
+}
+
 #[test]
 fn a_spilled_companion_keeps_its_length_and_bytes_together() {
     let base = temp("appledouble-spilled-race");
@@ -1146,6 +1289,68 @@ fn run_alone(marker: &str, name: &str) {
         std::thread::sleep(Duration::from_millis(50));
     };
     assert!(status.success(), "{name} failed in its own process");
+}
+
+/// An export whose process has no descriptor left waits between its accepts
+/// instead of spinning, serves new clients once there are some again, and
+/// stops promptly while there are none: the connection that wakes its accept
+/// has a descriptor kept for it.
+#[test]
+fn an_export_out_of_descriptors_serves_again_and_still_stops() {
+    if std::env::var_os(FD_LIMIT_CHILD).is_none() {
+        run_alone(
+            FD_LIMIT_CHILD,
+            "an_export_out_of_descriptors_serves_again_and_still_stops",
+        );
+        return;
+    }
+    let base = temp("no-descriptors");
+    let tree = base.join("tree");
+    source(&tree);
+    let rig = rig::Rig::new(&tree, &base.join("rig"), Duration::from_secs(30));
+    let server = rig.export(TcpListener::bind("127.0.0.1:0").unwrap(), UID, GID, false);
+    let address = server.local_addr();
+    let mut c = Client::connect(address, UID, GID);
+    let root = c.mnt("/");
+
+    // Files on the low descriptor numbers, then one more client: the accept
+    // that waits after it (Linux takes its descriptor before it waits) holds a
+    // number above theirs.
+    let mut low: Vec<_> = (0..100)
+        .map(|_| fs::File::open("/dev/null").unwrap())
+        .collect();
+    let mut other = Client::connect(address, UID, GID);
+    assert_eq!(other.mnt("/"), root);
+    std::thread::sleep(Duration::from_millis(50));
+    // Only the number of the last file can be given out now, and the next
+    // client takes it. On Linux each accept after that client's fails at once
+    // until the limit is back; macOS drops the client and waits.
+    let last = low.pop().unwrap();
+    let limited = SoftNofile::lower(last.as_raw_fd() as libc::rlim_t + 1);
+    drop(last);
+    let late = std::net::TcpStream::connect(address);
+    let before = cpu_time();
+    std::thread::sleep(Duration::from_millis(200));
+    let used = cpu_time() - before;
+    drop(limited);
+    drop((low, late));
+    assert!(used < Duration::from_millis(100), "it spins: {used:?}");
+    let mut again = Client::connect(address, UID, GID);
+    assert_eq!(again.mnt("/"), root);
+
+    let (soft, hard) = nofile_limits();
+    let limited = SoftNofile::lower(soft.min(hard).min(256));
+    let taken: Vec<_> = std::iter::from_fn(|| fs::File::open("/dev/null").ok()).collect();
+    let started = std::time::Instant::now();
+    let released = server.stop();
+    let spent = started.elapsed();
+    drop(taken);
+    drop(limited);
+    assert!(spent < Duration::from_secs(10), "{spent:?}");
+    drop((c, other, again));
+    let (_, outstanding) = rig.stop(released);
+    assert_eq!(outstanding, 0);
+    fs::remove_dir_all(base).unwrap();
 }
 
 /// The export opens a spilled body by path for one operation and closes it
@@ -1533,15 +1738,12 @@ impl layerfs_vfs::ports::mount::RequestServices for CountingRequest {
         mount: layerfs_overlay::KernelMount,
         serial: u64,
         handle: u64,
-        offset: u64,
-        after: Option<Vec<u8>>,
-        attributes: bool,
+        read: layerfs_overlay::KernelDirectoryRead,
     ) -> layerfs_vfs::ports::mount::ServiceFuture<
         '_,
         layerfs_vfs::ports::mount::ServiceReply<Arc<layerfs_vfs::KernelDirectoryWindow>>,
     > {
-        self.inner
-            .directory_visit(mount, serial, handle, offset, after, attributes)
+        self.inner.directory_visit(mount, serial, handle, read)
     }
     fn directory_attributes(
         &self,
@@ -1556,7 +1758,7 @@ impl layerfs_vfs::ports::mount::RequestServices for CountingRequest {
     fn publish_cookies(
         &self,
         offer: layerfs_overlay::KernelCookieOffer,
-        names: Vec<Vec<u8>>,
+        names: Vec<layerfs_vfs::NameBytes>,
     ) -> layerfs_vfs::ports::mount::ServiceFuture<'_, layerfs_vfs::ports::mount::ServiceReply<()>>
     {
         self.inner.publish_cookies(offer, names)
@@ -1655,7 +1857,10 @@ impl layerfs_vfs::ports::mount::RequestServices for CountingRequest {
         self.counts.forget.fetch_add(1, Ordering::AcqRel);
         self.inner.forget(mount, serial, count, lookup_owner)
     }
-    fn reserve_serial(&self) -> Result<Option<u64>, layerfs_vfs::ports::mount::ServiceError> {
+    fn reserve_serial(
+        &self,
+    ) -> Result<Result<u64, layerfs_vfs::requests::Declined>, layerfs_vfs::ports::mount::ServiceError>
+    {
         self.inner.reserve_serial()
     }
     fn reply_attempted(

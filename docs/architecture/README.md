@@ -7,6 +7,8 @@ maintained design reference for contributors. To *use* LayerFS, read the
 [2.0.0 manual](../versioned/2.0.0/README.md). Terms are in the
 [glossary](glossary.md).
 
+[Shared parts](shared-parts.md) lists the implementations available to each caller.
+
 ## The four layers
 
 A layer may depend only on the layers below it. The boundary guard
@@ -54,7 +56,7 @@ enforces it.
 |  | [Compare and merge](core/compare-and-merge/README.md) | `layerfs-content` | Diffing two trees or files, and merging Branches: decisions, conflict markers and revert. |
 |  | [Physical storage](core/physical-storage/README.md) | `layerfs-storage` | How objects become bytes: encoding, delta bases, packs, saves, reads and the persistence ports. |
 |  | [History](core/history/README.md) | `layerfs-history` | LayerStacks, Branches, Commits, Layers and stages: the immutable history metadata. |
-|  | [Telemetry](core/telemetry/README.md) | `layerfs-telemetry` | Parent/child timing trees, how they are printed or written as JSON, and who records them. |
+|  | [Telemetry](core/telemetry/README.md) | `layerfs-telemetry` | Parent/child timing trees and who records them. |
 | [Engine](engine/README.md) | [Store](engine/store/README.md) | `layerfs-persistence` | The one global Store: SQLite and PostgreSQL backends, one writer, short holds and the publish lane. |
 |  | [Store calls](engine/store-calls/README.md) | `layerfs-store-service` | Typed reads, file changes and Branch history over the Store, run in the caller's process. |
 |  | [Project Init](engine/project-init/README.md) | `layerfs-project` | Turning a native directory into a project's first Commit: import, construction, seal and install. |

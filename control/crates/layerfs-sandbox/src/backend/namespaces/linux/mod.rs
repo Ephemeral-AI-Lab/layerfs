@@ -16,5 +16,5 @@ pub mod environment;
 #[cfg(target_os = "linux")]
 pub(crate) mod host_checks;
 #[cfg(target_os = "linux")]
-pub(crate) mod mounts;
+pub mod mounts;
 pub mod runtime;

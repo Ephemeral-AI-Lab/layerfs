@@ -21,7 +21,7 @@
 use crate::rt::{self, branch_arg as branch, path_arg as path, t, Store};
 
 use layerfs_content::filesystem::PathName;
-use layerfs_history::{BranchId, HistoryName, LayerStackId, WorkspaceId};
+use layerfs_history::{BranchId, HistoryName, WorkspaceId};
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_store_service::store::{BindRequest, CommitOptions};
 use layerfs_vfs::{Operation, Outcome, Position, Time};
@@ -43,10 +43,7 @@ fn text() -> Vec<u8> {
 fn mounted_write(opened: &rt::Opened, path: &str, offset: u64, bytes: &[u8]) {
     let request = BindRequest {
         workspace: WorkspaceId::from_authority([7; 32]).unwrap(),
-        branch: BranchId::named(
-            LayerStackId::from_authority([81; 16]),
-            &HistoryName::new(rt::BRANCH).unwrap(),
-        ),
+        branch: BranchId::named(rt::stack(), &HistoryName::new(rt::BRANCH).unwrap()),
     };
     let bound = opened.service.store.bind(opened.owner.client(), request);
     let workspace = bound.unwrap().workspace;

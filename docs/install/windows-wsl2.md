@@ -43,10 +43,9 @@ The setup steps below follow the current source.
    wsl --install -d Ubuntu-24.04
    ```
 
-   Ubuntu 24.04 ships glibc 2.39, which matches LayerFS 2.0's prebuilt Linux
-   artifact requirement ([2.0.0 release notes](../release-notes/2.0.0/README.md#known-limits)).
-   Ubuntu 22.04 (glibc 2.35) also works when building from source, as tested
-   here.
+   The [release builds](README.md#install-a-release) need glibc 2.35 or newer:
+   Ubuntu 22.04 has 2.35, Ubuntu 24.04 has 2.39. Building from source was
+   tested here on Ubuntu 22.04.
 
 2. **Check the WSL2 kernel and enable systemd** (required for cgroup v2
    delegation if you plan to run root `linux-host` Sandboxes):
@@ -112,7 +111,7 @@ Even in host mode, [Linux runs the bundle's daemon](../architecture/control/mach
 On x86_64, `target/debug/layerfs` looks for it at
 `target/bundle/linux-x86_64/layerfs-daemon`.
 
-With Docker and Python 3.11 or newer available inside WSL2, follow
+With Docker Engine and Python 3.11 or newer available inside WSL2, follow
 [step 3 of the install guide](README.md#3-seal-the-linux-bundle-when-you-need-it)
 in `~/layerfs`. Start with the image pulls and finish with
 `python3 tools/linux_bundle.py seal --dest "$PWD/target"`.
@@ -300,8 +299,8 @@ sudo unshare --net bash -euo pipefail -c '
 | `PermissionDenied` (`Access is denied`) when opening a mounted `--host` Workspace from Windows Explorer or PowerShell via `\\wsl.localhost\<distro>\...` | Host mode mounts FUSE as your Linux user without `allow_other` by default ([`mount.rs`](../../engine/crates/layerfs-fuse/src/mount.rs)); WSL2's `plan9` server runs as `root` (uid `0`, switching only its filesystem uid to your user per request), which the kernel FUSE driver then refuses | Mount with `--allow-other` ([Opening a host mount from Windows programs](#opening-a-host-mount-from-windows-programs)), or work from inside WSL2 (WSL terminal, `layerfs workspace exec`, or VS Code / editor **Remote - WSL**, which runs as your Linux user) |
 | `--allow-other` refused `Unsupported`: `/etc/fuse.conf does not hold user_allow_other` | `fusermount3` grants `allow_other` to an ordinary user only with that setting | Add the line as [Opening a host mount from Windows programs](#opening-a-host-mount-from-windows-programs) shows (it ends the file's last line first), then mount again |
 | `no sealed Linux bundle at <dir>` or `no LayerFS daemon at <dir>/layerfs-daemon` | Cargo builds the binaries. The Linux bundle requires a separate build | Follow [step 3 of the install guide](README.md#3-seal-the-linux-bundle-when-you-need-it) in `~/layerfs`. Seal with the absolute path `--dest "$PWD/target"` |
-| `home doctor` reports `machine:docker error ... /var/run/docker.sock does not answer` | Docker Desktop is stopped or its WSL2 integration is disabled for this distro | Expected when using only `linux-host` / `--host`. To use the `docker` machine, enable Docker Desktop's WSL2 integration for your distro and provide a sealed Linux bundle |
+| `home doctor` reports `machine:docker error ... /var/run/docker.sock does not answer` | Docker Engine is not running inside the distribution | Expected when using only `linux-host` / `--host`. To use the `docker` machine, install and start Docker Engine inside the distribution (`sudo systemctl start docker`) and provide a sealed Linux bundle. Docker Desktop's WSL2 integration runs the Engine in a VM of its own, which the `docker` machine on Linux is not designed for |
 | `sandbox create` refuses with `net.ipv4.ip_forward=0` | WSL2 starts with IPv4 forwarding disabled | Run `sudo sysctl -w net.ipv4.ip_forward=1` |
 | `sandbox create` on `docker` refuses `Unavailable` with `the forward chain FORWARD of table ip filter drops what it does not accept` | Docker Engine inside WSL2 sets the `FORWARD` policy to drop, and LayerFS never changes another table | Add the two `DOCKER-USER` rules of [Use `docker` Sandboxes](README.md#use-docker-sandboxes) with the `nf_tables` iptables (`sudo apt-get install -y iptables`); add them again after `wsl --shutdown` |
 | `sandbox create` refuses with `<dir> is not traversable by others (o+x)` | `/root` or a `LAYERFS_ROOT` created by `home init` has mode `0700` | Use a `LAYERFS_ROOT` outside `/root` and pre-create it with `mkdir -p -m 755 "$LAYERFS_ROOT"` (or `chmod o+x "$LAYERFS_ROOT"`) |
-| Prebuilt Linux binary fails with `GLIBC_2.39 not found` | Ubuntu 22.04 ships glibc `2.35` | Use Ubuntu 24.04+, or build from source inside WSL2 with Rust `1.85.1` |
+| Prebuilt Linux binary fails with `GLIBC_2.35 not found` or a later version | The distribution is older than Ubuntu 22.04 (glibc `2.35`) | Use Ubuntu 22.04 or newer, or build from source inside WSL2 with Rust `1.85.1` |

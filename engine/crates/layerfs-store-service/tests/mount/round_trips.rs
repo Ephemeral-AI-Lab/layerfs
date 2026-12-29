@@ -69,6 +69,10 @@ struct Pin {
 // statements, 1 transaction). Now both mount kinds touch only the writer
 // (admission) and their own reader: the snapshot, then one statement with
 // the serial and markers after the intent commits.
+// #394 (pool readers lent per request): a repeated mount borrows the pooled
+// reader that stayed idle across the unmount, so it skips `open_read_only`
+// and its `KeptReads` answer the root's content reads; only the snapshot and
+// the removal markers run (6 statements, 2 txs, down from 41 / 4).
 const SQLITE: &[Pin] = &[
     Pin {
         scenario: "mount.by_id.first",
@@ -80,7 +84,7 @@ const SQLITE: &[Pin] = &[
         scenario: "mount.by_id.again",
         writer: [0, 0, 3, 1],
         control: [0, 0, 0, 0],
-        workspace: [0, 0, 41, 4],
+        workspace: [0, 0, 6, 2],
     },
     Pin {
         scenario: "mount.by_name.first",
@@ -119,14 +123,16 @@ const SQLITE: &[Pin] = &[
 // check, prepare flight) and reads the root's five dependent objects: 15 ->
 // 9 (writer 6 -> 2, reader [1, 9, 8, 1] -> [1, 7, 6, 1]).
 // #274 WS4B: cold root read fetches locator + bounded whole pack inline
-// (`whole_packs_all`), cutting first mount workspace reads from [1, 7, 6, 1]
+// (`carried_packs`), cutting first mount workspace reads from [1, 7, 6, 1]
 // to [1, 6, 5, 1] (-1 round trip, -1 statement).
+// #412: a new session prepares what its call sends with its check:
+// `mount.by_id.first` 8 to 7, `mount.by_name.first` 8 to 7.
 const POSTGRESQL: &[Pin] = &[
     Pin {
         scenario: "mount.by_id.first",
         writer: [0, 2, 6, 1],
         control: [0, 0, 0, 0],
-        workspace: [1, 6, 5, 1],
+        workspace: [1, 5, 5, 1],
     },
     Pin {
         scenario: "mount.by_id.again",
@@ -138,7 +144,7 @@ const POSTGRESQL: &[Pin] = &[
         scenario: "mount.by_name.first",
         writer: [0, 2, 6, 1],
         control: [0, 0, 0, 0],
-        workspace: [1, 6, 5, 1],
+        workspace: [1, 5, 5, 1],
     },
 ];
 
@@ -198,10 +204,13 @@ const POSTGRESQL: &[Pin] = &[
 // alternative, not taken: a producer handle that keeps no ordinal (pack ids
 // only) sends nothing at close, but its second Commit reserves ordinals
 // again: 21 statements in 2 transactions instead of 16 in 1.
+//
+// #1409 carries the inode pages one Commit read or wrote to its logical count
+// and merge, so the first Commit reads one page less: 35 -> 34 statements.
 const SQLITE_COMMIT: &[Pin] = &[
     Pin {
         scenario: "commit.first",
-        writer: [0, 0, 35, 5],
+        writer: [0, 0, 34, 5],
         control: [0, 0, 0, 0],
         workspace: [0, 0, 0, 0],
     },
@@ -297,10 +306,15 @@ const SQLITE_COMMIT: &[Pin] = &[
 // statements in its existing single startup flight (zero extra RTs on
 // `store.prepare`), cutting `commit.first` from 23 -> 18 RTs (-5 RTs) and
 // `commit.second` from 3 -> 2 RTs (0 cold prepares).
+// #1409 (see `SQLITE_COMMIT`): `commit.first` 18 -> 17.
+// #412: a new session prepares what its call sends with its check:
+// `commit.first` 17 to 15.
+// #412: a Save's small transactions take one message each: `commit.first` 15
+// to 10, `close` 4 to 1.
 const POSTGRESQL_COMMIT: &[Pin] = &[
     Pin {
         scenario: "commit.first",
-        writer: [0, 18, 21, 3],
+        writer: [0, 10, 23, 2],
         control: [0, 0, 0, 0],
         workspace: [0, 0, 0, 0],
     },
@@ -324,7 +338,8 @@ const POSTGRESQL_COMMIT: &[Pin] = &[
     },
     Pin {
         scenario: "close",
-        writer: [0, 5, 2, 1],
+        // #389: [0, 4, 1, 1].
+        writer: [0, 1, 4, 1],
         control: [0, 0, 0, 0],
         workspace: [0, 0, 0, 0],
     },
@@ -370,7 +385,7 @@ const SQLITE_CYCLE: &[Pin] = &[
     },
     Pin {
         scenario: "cycle.commit",
-        writer: [0, 0, 35, 5],
+        writer: [0, 0, 34, 5],
         control: [0, 0, 0, 0],
         workspace: [0, 0, 0, 0],
     },
@@ -384,7 +399,8 @@ const SQLITE_CYCLE: &[Pin] = &[
         scenario: "mount.after_commit",
         writer: [0, 0, 3, 1],
         control: [0, 0, 0, 0],
-        workspace: [0, 0, 41, 4],
+        // #394: pooled reader reuse and kept caches, as `mount.by_id.again`.
+        workspace: [0, 0, 6, 2],
     },
 ];
 
@@ -432,6 +448,10 @@ const SQLITE_CYCLE: &[Pin] = &[
 // transaction): the Store open is [1, 9, 5, 1] - 4 x [0, 2, 1, 0] =
 // [1, 1, 1, 1], the open check alone, and the daemon's open plus prepare
 // [1, 2, 1, 2].
+// #412: a new session prepares what its call sends with its check:
+// `store.prepare` 3 to 2, `reader.prefill` 2 to 1, `cycle.commit` 17 to 15.
+// #412: a Save's small transactions take one message each: `cycle.commit` 15
+// to 10.
 const POSTGRESQL_CYCLE: &[Pin] = &[
     Pin {
         scenario: "store.open",
@@ -443,7 +463,7 @@ const POSTGRESQL_CYCLE: &[Pin] = &[
     // then the admission peer's connect, backend read and mount prepares.
     Pin {
         scenario: "store.prepare",
-        writer: [1, 3, 1, 2],
+        writer: [1, 2, 1, 2],
         control: [0, 0, 0, 0],
         workspace: [0, 0, 0, 0],
     },
@@ -451,7 +471,7 @@ const POSTGRESQL_CYCLE: &[Pin] = &[
         scenario: "reader.prefill",
         writer: [0, 0, 0, 0],
         control: [0, 0, 0, 0],
-        workspace: [1, 2, 1, 1],
+        workspace: [1, 1, 1, 1],
     },
     // #274 WS4B (-1 RT, -1 stmt) and WS5A (-5 RTs on first Commit).
     Pin {
@@ -462,7 +482,7 @@ const POSTGRESQL_CYCLE: &[Pin] = &[
     },
     Pin {
         scenario: "cycle.commit",
-        writer: [0, 18, 21, 3],
+        writer: [0, 10, 23, 2],
         control: [0, 0, 0, 0],
         workspace: [0, 0, 0, 0],
     },
@@ -533,6 +553,10 @@ fn sqlite_merge_commit_validates_through_the_reader() {
 fn postgresql_merge_commit_validates_through_the_reader() {
     if let Some(measured) = on_postgresql("postgresql-merge", "merge", merge_scenarios) {
         check_merge("postgresql", &measured);
+        // Writer, control and Workspace reader trips, including prepares.
+        let trips = |m: &Measured| m.counts.map(|counts| counts[1]);
+        assert_eq!(trips(&measured[0]), [52, 4, 4], "commit.merge");
+        assert_eq!(trips(&measured[1]), [2, 0, 0], "commit.after_merge");
     }
 }
 

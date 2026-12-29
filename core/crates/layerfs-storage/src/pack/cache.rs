@@ -3,17 +3,25 @@ use crate::{policy, StorageError, StorageResult};
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
+    sync::Arc,
 };
 
 #[derive(Debug)]
 struct Entry {
-    body: Vec<u8>,
+    body: Arc<Vec<u8>>,
     info: Option<crate::location::PackInfo>,
     unit: Option<(
         crate::pack::layout::PackHeader,
         crate::pack::layout::GroupView,
     )>,
     touched: Cell<u64>,
+}
+impl Entry {
+    /// One group of a chunk pack, retained by itself.
+    fn is_chunk_group(&self) -> bool {
+        self.unit
+            .is_some_and(|(header, _)| header.lane == crate::pack::layout::PackLane::Chunk)
+    }
 }
 /// Actual body-cache work over one owning reader/save lifetime.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -25,9 +33,12 @@ pub struct PackCacheWork {
     /// Highest retained body-byte count, including the isolated singleton exception.
     pub peak_bytes: usize,
 }
-/// One reader/save's owned bodies. Ordinary retention is at most 2 MiB and
+/// One reader/save's bodies. Ordinary retention is at most 2 MiB and
 /// READ_OBJECT_LIMIT entries. An oversized singleton is isolated and bounded by
-/// SINGLETON_PACK_LIMIT. No body is shared with another operation or setup.
+/// SINGLETON_PACK_LIMIT. The cache is never shared with another operation or
+/// setup; a body in it may be: a pack this handle's Save published is the body
+/// that Save's own records hold (#393). The charge counts it here, and
+/// releasing it here leaves the body to its other holders.
 #[derive(Debug, Default)]
 pub struct PackCache {
     entries: BTreeMap<(i64, Option<usize>), Entry>,
@@ -51,13 +62,39 @@ impl PackCache {
     pub fn contains_key(&self, id: &i64) -> bool {
         self.entries.contains_key(&(*id, None))
     }
-    /// Pack IDs with any retained body or group.
+    /// Pack IDs with any retained body or group, except those of which only
+    /// chunk groups are retained ([`Self::chunk_groups`]).
     pub(crate) fn resident_ids(&self) -> impl Iterator<Item = i64> + '_ {
-        self.entries.keys().map(|(pack, _)| *pack)
+        let other = self.entries.iter().filter(|(_, e)| !e.is_chunk_group());
+        other.map(|((pack, _), _)| *pack)
+    }
+    /// The chunk groups retained by themselves, as (pack, group) in order.
+    pub(crate) fn chunk_groups(&self) -> impl Iterator<Item = (i64, usize)> + '_ {
+        let chunks = self.entries.iter().filter(|(_, e)| e.is_chunk_group());
+        chunks.filter_map(|((pack, group), _)| Some((*pack, (*group)?)))
+    }
+    /// Keeps a chunk group a locate carried, as [`Self::admit_groups`] keeps one
+    /// that a group read returned.
+    pub(crate) fn keep_carried(
+        &mut self,
+        source: &dyn crate::location::Source,
+        info: crate::location::PackInfo,
+        number: usize,
+        group: crate::encoding::GroupSlice<'_>,
+    ) -> StorageResult<()> {
+        self.check_descriptor(info)?;
+        let before = self.work;
+        let body = group.bytes.to_vec();
+        self.admit_unit(info, number, group.header, group.view, body)?;
+        source.note_pack_evictions(
+            self.work.evictions - before.evictions,
+            self.work.evicted_bytes - before.evicted_bytes,
+        );
+        Ok(())
     }
 
     /// Borrows an immutable retained body and records its recency.
-    pub fn get(&self, id: &i64) -> Option<&Vec<u8>> {
+    pub fn get(&self, id: &i64) -> Option<&Arc<Vec<u8>>> {
         let entry = self.entries.get(&(*id, None))?;
         let next = self.clock.get().saturating_add(1);
         self.clock.set(next);
@@ -72,13 +109,30 @@ impl PackCache {
     pub fn work(&self) -> PackCacheWork {
         self.work
     }
+    /// These bodies for the next owner, at most `limit` bytes of them, the
+    /// most recently used. A pack never changes while its Store is open. A
+    /// compaction stores a changed pack under the same id, and what is kept
+    /// here does not outlive one: it closes the held Store or changes its
+    /// generation. Each use still checks the pack's descriptor. The counts and
+    /// options of this owner end with it.
+    pub(crate) fn handed_on(mut self, limit: usize) -> StorageResult<Self> {
+        while self.retained > limit {
+            self.evict(&BTreeSet::new())?;
+        }
+        Ok(Self {
+            entries: self.entries,
+            retained: self.retained,
+            clock: self.clock,
+            ..Self::default()
+        })
+    }
     /// Releases bodies at an explicit private-write or owner boundary.
     pub fn clear(&mut self) {
         self.entries.clear();
         self.retained = 0;
     }
     /// Transfers one body out, preserving exact retained-byte accounting.
-    pub fn remove(&mut self, id: &i64) -> Option<Vec<u8>> {
+    pub fn remove(&mut self, id: &i64) -> Option<Arc<Vec<u8>>> {
         let entry = self.entries.remove(&(*id, None))?;
         self.retained -= entry.body.len();
         Some(entry.body)
@@ -134,12 +188,14 @@ impl PackCache {
         Ok(())
     }
     /// Admits a real acquired immutable body, releasing only needed victims.
-    pub fn insert(&mut self, id: i64, body: Vec<u8>) -> StorageResult<()> {
+    /// A body its caller shares is kept as that same body (#393).
+    pub fn insert(&mut self, id: i64, body: impl Into<Arc<Vec<u8>>>) -> StorageResult<()> {
+        let body = body.into();
         if id <= 0 || body.is_empty() || body.len() > policy::SINGLETON_PACK_LIMIT {
             return Err(StorageError::Integrity("pack cache body"));
         }
         if let Some(prior) = self.get(&id) {
-            if prior != &body {
+            if !Arc::ptr_eq(prior, &body) && prior.as_ref() != body.as_ref() {
                 return Err(StorageError::Integrity("immutable cached pack changed"));
             }
             return Ok(());
@@ -167,7 +223,7 @@ impl PackCache {
         );
         Ok(())
     }
-    fn remove_entry(&mut self, key: (i64, Option<usize>)) -> Option<Vec<u8>> {
+    fn remove_entry(&mut self, key: (i64, Option<usize>)) -> Option<Arc<Vec<u8>>> {
         let entry = self.entries.remove(&key)?;
         self.retained -= entry.body.len();
         Some(entry.body)
@@ -197,7 +253,7 @@ impl PackCache {
             Ok(Some(crate::encoding::GroupSlice {
                 header,
                 view,
-                bytes: &entry.body,
+                bytes: entry.body.as_slice(),
             }))
         } else {
             let header = crate::pack::layout::parse_header(&entry.body)?;
@@ -231,7 +287,7 @@ impl PackCache {
             return Some(crate::encoding::GroupSlice {
                 header,
                 view,
-                bytes: &entry.body,
+                bytes: entry.body.as_slice(),
             });
         }
         let header = crate::pack::layout::parse_header(&entry.body).ok()?;
@@ -325,7 +381,14 @@ impl PackCache {
                 && (info.domain == crate::location::PackDomain::Metadata
                     || retained_bytes >= info.length.div_ceil(2))
         });
-        let acquired = source.acquire_groups(id, &missing, whole_for_reuse)?;
+        let before = self.work;
+        let mut lend = |length: usize| self.vacate(id, length);
+        let acquired = source.acquire_groups_lending(id, &missing, whole_for_reuse, &mut lend);
+        source.note_pack_evictions(
+            self.work.evictions - before.evictions,
+            self.work.evicted_bytes - before.evicted_bytes,
+        );
+        let acquired = acquired?;
         if whole_for_reuse && !matches!(&acquired, crate::encoding::PackAcquisition::Whole { .. }) {
             return Err(StorageError::Integrity("whole reuse selection reply"));
         }
@@ -486,13 +549,39 @@ impl PackCache {
         self.entries.insert(
             (info.pack_id, Some(number)),
             Entry {
-                body,
+                body: Arc::new(body),
                 info: Some(info),
                 unit: Some((header, view)),
                 touched: Cell::new(next),
             },
         );
         Ok(())
+    }
+    /// Makes room for pack `id`'s whole body of `length` bytes before it is
+    /// read, as [`Self::reserve`] else does when it is kept, and returns the
+    /// memory of another pack's body that left for it.
+    fn vacate(&mut self, id: i64, length: usize) -> Option<Vec<u8>> {
+        // One group of the pack may be all that is kept, or an oversized pack
+        // alone: their admission decides who leaves.
+        if self.sparse_whole_files || length > policy::PACK_LIMIT {
+            return None;
+        }
+        // The whole body replaces the pack's own units.
+        let units = self.entries.range((id, Some(0))..=(id, Some(usize::MAX)));
+        let units: usize = units.map(|(_, entry)| entry.body.len()).sum();
+        let own = BTreeSet::from([id]);
+        let mut memory = None;
+        while self.retained - units + length > policy::DEPENDENCY_PACK_CACHE_BYTES {
+            // Only a body's last owner gets its memory: one that somebody still
+            // holds (#393) stays theirs, and no slice out of this cache lives
+            // while it is borrowed mutably. Memory much longer than `length`
+            // would be kept without being counted.
+            let left = Arc::into_inner(self.evict(&own).ok()?);
+            memory = left
+                .filter(|left| (length..=length + length / 4).contains(&left.capacity()))
+                .or(memory);
+        }
+        memory
     }
     fn check_descriptor(&self, info: crate::location::PackInfo) -> StorageResult<()> {
         if self
@@ -506,7 +595,8 @@ impl PackCache {
         }
         Ok(())
     }
-    fn evict(&mut self, protected: &BTreeSet<i64>) -> StorageResult<()> {
+    /// Removes the body read longest ago, outside `protected`, and returns it.
+    fn evict(&mut self, protected: &BTreeSet<i64>) -> StorageResult<Arc<Vec<u8>>> {
         let id = self
             .entries
             .iter()
@@ -519,6 +609,6 @@ impl PackCache {
             .ok_or(StorageError::Integrity("pack cache victim"))?;
         self.work.evictions += 1;
         self.work.evicted_bytes += body.len() as u64;
-        Ok(())
+        Ok(body)
     }
 }

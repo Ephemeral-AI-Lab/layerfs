@@ -17,7 +17,6 @@ mod fault_sweep;
 mod first_drop;
 mod first_kill;
 mod kill;
-mod race_custody;
 mod race_drop;
 mod race_kill;
 mod similar_drop;

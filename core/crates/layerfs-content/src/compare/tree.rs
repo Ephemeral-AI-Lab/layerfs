@@ -8,94 +8,17 @@
 //! every listing is bounded by an explicit entry limit; reaching it is
 //! reported as truncation, never as a smaller complete answer.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::pages::{difference, DifferenceWork};
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::name::path::PathName;
-use crate::filesystem::root::{FilesystemRoot, FilesystemRootId};
-use crate::filesystem::tree::directory::read::{list_after, visit_after, DirectoryReadWork};
-use crate::filesystem::tree::inode::read::{lookup_many, InodeReadWork, InodeTable};
+use crate::filesystem::root::FilesystemRootId;
 use crate::filesystem::tree::pages::format::{CompactDirectory, CompactInodes};
-use crate::filesystem::tree::pages::DirectoryRoot;
-use crate::object::inode_leaf::{InodeKind, InodeValue};
+use crate::object::inode_leaf::{InodeKind, InodeMetadata, InodeValue};
 use crate::object::{AuthenticatedObjects, ObjectId};
 
-/// Names one listing request returns.
-const LISTING_WINDOW: usize = 256;
-/// At most sixteen name windows (4,096 names) share one batched child-kind lookup.
-const KIND_WINDOW: usize = LISTING_WINDOW * 16;
-
-/// One checked root's inode table, decoded once.
-#[derive(Clone, Copy, Debug)]
-pub struct TreeTable {
-    /// The decoded root.
-    pub root: FilesystemRoot,
-    /// Its inode table.
-    pub table: InodeTable,
-}
-
-impl TreeTable {
-    /// Decodes one filesystem root.
-    pub fn open(reader: &dyn AuthenticatedObjects, root: FilesystemRootId) -> ContentResult<Self> {
-        Ok(Self::from_root(FilesystemRoot::decode(
-            &reader.read_canonical(root.0)?,
-        )?))
-    }
-
-    /// The table of a root already decoded.
-    pub fn from_root(root: FilesystemRoot) -> Self {
-        Self {
-            root,
-            table: InodeTable {
-                root: root.inode_table(),
-                root_serial: root.root_inode().serial(),
-            },
-        }
-    }
-
-    /// Serial of the root directory.
-    pub fn root_serial(&self) -> u64 {
-        self.table.root_serial
-    }
-
-    /// Values of many serials in demand order.
-    pub fn values(
-        &self,
-        reader: &dyn AuthenticatedObjects,
-        serials: &[u64],
-    ) -> ContentResult<Vec<Option<InodeValue>>> {
-        lookup_many(reader, self.table, serials, &mut InodeReadWork::default())
-    }
-
-    /// One serial's value.
-    pub fn value(
-        &self,
-        reader: &dyn AuthenticatedObjects,
-        serial: u64,
-    ) -> ContentResult<Option<InodeValue>> {
-        Ok(self.values(reader, &[serial])?.pop().flatten())
-    }
-
-    /// The binding of one name in one directory serial of this tree.
-    pub fn lookup(
-        &self,
-        reader: &dyn AuthenticatedObjects,
-        directory: u64,
-        name: &PathName,
-    ) -> ContentResult<Option<u64>> {
-        match self.value(reader, directory)? {
-            Some(value) if value.kind == InodeKind::Directory => {
-                crate::filesystem::tree::directory::read::lookup(
-                    reader,
-                    DirectoryRoot(value.content_root),
-                    name,
-                )
-            }
-            _ => Ok(None),
-        }
-    }
-}
+use crate::filesystem::tree::entries::{join, locate, subtree, EntryFacts, TreeTable};
 
 /// Values equal apart from the derived reference count.
 pub fn same_value(left: &InodeValue, right: &InodeValue) -> bool {
@@ -104,9 +27,7 @@ pub fn same_value(left: &InodeValue, right: &InodeValue) -> bool {
         && left.metadata_root == right.metadata_root
 }
 
-/// Semantic equality of two values: the strict [`same_value`] check, then —
-/// when only the metadata forms differ — the decoded portable values, so a
-/// root-form row and an inline row of the same logical metadata compare equal.
+/// Semantic equality of two values, including opaque metadata attributes.
 pub fn same_inode(
     reader: &dyn AuthenticatedObjects,
     left: &InodeValue,
@@ -119,36 +40,34 @@ pub fn same_inode(
     if left.kind != right.kind || left.content_root != right.content_root {
         return Ok(false);
     }
-    Ok(crate::filesystem::tree::attribute::read_portable(
+    same_metadata(
         reader,
-        left.metadata_root,
         left.kind,
-        work,
-    )? == crate::filesystem::tree::attribute::read_portable(
-        reader,
+        left.metadata_root,
         right.metadata_root,
-        right.kind,
         work,
-    )?)
+    )
 }
 
-/// Whether two metadata fields decode to the same portable value, with the
-/// strict byte fast path first. Use where the form may differ but the value
-/// must mean the same thing.
+/// Whether two metadata fields have the same portable and opaque attributes.
+/// Rooted forms use canonical tree identity. A mixed pair can be equal only
+/// when the tree contains exactly the two keys represented inline.
 pub fn same_metadata(
     reader: &dyn AuthenticatedObjects,
-    kind: crate::object::inode_leaf::InodeKind,
-    left: crate::object::inode_leaf::InodeMetadata,
-    right: crate::object::inode_leaf::InodeMetadata,
+    kind: InodeKind,
+    left: InodeMetadata,
+    right: InodeMetadata,
     work: &mut crate::filesystem::tree::attribute::AttributeReadWork,
 ) -> ContentResult<bool> {
     if left == right {
         return Ok(true);
     }
-    Ok(
-        crate::filesystem::tree::attribute::read_portable(reader, left, kind, work)?
-            == crate::filesystem::tree::attribute::read_portable(reader, right, kind, work)?,
-    )
+    let (root, inline) = match (left, right) {
+        (InodeMetadata::Root(root), InodeMetadata::Inline(inline))
+        | (InodeMetadata::Inline(inline), InodeMetadata::Root(root)) => (root, inline),
+        _ => return Ok(false),
+    };
+    crate::filesystem::tree::attribute::read::matches_inline(reader, root, kind, inline, work)
 }
 
 /// Every inode whose value differs between two roots, in serial order.
@@ -193,7 +112,9 @@ pub fn inode_differences(
 /// Most changed directories retained for reuse after logical counting.
 /// Larger changes stream bindings from their immutable roots.
 const RETAINED_DIRECTORIES: usize = 4096;
-type ChangedDirectory = (u64, Option<ObjectId>, ObjectId);
+/// A directory whose listing changed: its serial, the listing it had (`None`:
+/// it was not there) and the one it has.
+pub type ChangedDirectory = (u64, Option<ObjectId>, ObjectId);
 
 /// Bounded reuse of the directory changes found during logical counting.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -264,19 +185,17 @@ pub fn new_bindings(
     stream_bindings(reader, left, right, None, visit)
 }
 
-/// Directories one [`directory_bindings`] window reads together: both root
-/// pages of each fit one read-ahead demand.
-pub(crate) const DIRECTORY_WINDOW: usize = 128;
+/// Directories one [`listing_changes`] window reads together: both root pages
+/// of each fit one read-ahead demand.
+pub const DIRECTORY_WINDOW: usize = 128;
 const _: () = assert!(
     DIRECTORY_WINDOW * 2 * crate::filesystem::limits::MAXIMUM_PAGE_BYTES <= 2 * 1024 * 1024
 );
 
 /// The new bindings of every noted directory, as [`new_bindings`] visits
-/// them, in the same order. The directories are taken a window at a time:
-/// the root pages of a window's two listings are read in one demand (#810
-/// F1), and each directory's difference then reads only its deeper changed
-/// pages, with its own read-ahead. A directory the left lacks is compared
-/// with the empty listing: all of its bindings.
+/// them, in the same order, read as [`listing_changes`] reads them. A
+/// directory the left lacks is compared with the empty listing: all of its
+/// bindings.
 pub fn directory_bindings(
     reader: &dyn AuthenticatedObjects,
     directories: &ChangedDirectories,
@@ -341,11 +260,31 @@ fn visit_directories(
     start: Option<(u64, &PathName)>,
     visit: &mut impl FnMut(u64, u64, &PathName) -> ContentResult<()>,
 ) -> ContentResult<()> {
-    let mut work = DifferenceWork::default();
     let first = start.map_or(0, |(parent, _)| {
         directories.partition_point(|entry| entry.0 < parent)
     });
-    for window in directories[first..].chunks(DIRECTORY_WINDOW) {
+    listing_changes(reader, &directories[first..], |parent, name, _, child| {
+        let early = start.is_some_and(|(from, first)| parent == from && name < first);
+        match child {
+            Some(child) if !early => visit(child, parent, name),
+            _ => Ok(()),
+        }
+    })
+}
+
+/// Every name whose binding differs between the two listings of each
+/// directory, as `(parent, name, before, after)`, directory by directory as
+/// they are given. They are taken a window at a time: the root pages of a
+/// window's listings are read in one demand (#810 F1), and each directory's
+/// difference then reads only its deeper changed pages, with its own
+/// read-ahead.
+pub fn listing_changes(
+    reader: &dyn AuthenticatedObjects,
+    directories: &[ChangedDirectory],
+    mut visit: impl FnMut(u64, &PathName, Option<u64>, Option<u64>) -> ContentResult<()>,
+) -> ContentResult<()> {
+    let mut work = DifferenceWork::default();
+    for window in directories.chunks(DIRECTORY_WINDOW) {
         let mut ids = Vec::with_capacity(window.len() * 2);
         for (_, was, now) in window {
             for id in was.iter().chain(std::iter::once(now)) {
@@ -356,13 +295,8 @@ fn visit_directories(
         }
         let held = Held::read(reader, &ids)?;
         for (parent, was, now) in window {
-            binding_changes(&held, *was, Some(*now), &mut work, |name, _, child| {
-                if start.is_some_and(|(from_parent, from_name)| {
-                    *parent == from_parent && name < from_name
-                }) {
-                    return Ok(());
-                }
-                child.map_or(Ok(()), |child| visit(child, *parent, name))
+            binding_changes(&held, *was, Some(*now), &mut work, |name, before, after| {
+                visit(*parent, name, before, after)
             })?;
         }
     }
@@ -371,13 +305,16 @@ fn visit_directories(
 
 /// One window's root pages, read in one demand and kept for the window; any
 /// other page is read from `inner`, one demand per request as asked.
-struct Held<'a> {
+pub(super) struct Held<'a> {
     inner: &'a dyn AuthenticatedObjects,
     pages: HashMap<ObjectId, Vec<u8>>,
 }
 
 impl<'a> Held<'a> {
-    fn read(inner: &'a dyn AuthenticatedObjects, ids: &[ObjectId]) -> ContentResult<Self> {
+    pub(super) fn read(
+        inner: &'a dyn AuthenticatedObjects,
+        ids: &[ObjectId],
+    ) -> ContentResult<Self> {
         let bodies = inner.read_canonical_batch(ids)?;
         if bodies.len() != ids.len() {
             return Err(ContentError::BatchCardinality {
@@ -436,160 +373,6 @@ pub fn binding_changes(
     })
 }
 
-/// Lists one directory's bindings, all windows, in name order.
-pub fn list_directory(
-    reader: &dyn AuthenticatedObjects,
-    directory: ObjectId,
-    mut each: impl FnMut(&PathName, u64) -> ContentResult<bool>,
-) -> ContentResult<()> {
-    let mut after: Option<PathName> = None;
-    let mut work = DirectoryReadWork::default();
-    loop {
-        let page = list_after(
-            reader,
-            DirectoryRoot(directory),
-            after.as_ref(),
-            LISTING_WINDOW,
-            LISTING_WINDOW * 300,
-            &mut work,
-        )?;
-        for (name, serial) in &page.entries {
-            if !each(name, *serial)? {
-                return Ok(());
-            }
-        }
-        match page.continuation {
-            Some(next) => after = Some(next),
-            None => return Ok(()),
-        }
-    }
-}
-
-/// Joins a parent path and one name; the root is "/".
-pub fn join(parent: &str, name: &PathName) -> String {
-    if parent == "/" {
-        format!("/{}", name.as_str())
-    } else {
-        format!("{parent}/{}", name.as_str())
-    }
-}
-
-/// Paths of the wanted serials, breadth first from the root, first path only.
-///
-/// The walk ends when every wanted serial is named or `limit` directories have
-/// been listed; an unnamed serial is then simply absent from the answer.
-pub fn locate(
-    reader: &dyn AuthenticatedObjects,
-    tree: &TreeTable,
-    wanted: &BTreeSet<u64>,
-    limit: usize,
-) -> ContentResult<BTreeMap<u64, String>> {
-    let mut found = BTreeMap::new();
-    if wanted.contains(&tree.root_serial()) {
-        found.insert(tree.root_serial(), "/".to_owned());
-    }
-    let mut queue = VecDeque::from([(tree.root_serial(), "/".to_owned())]);
-    let mut listed = 0usize;
-    while let Some((directory, path)) = queue.pop_front() {
-        if found.len() == wanted.len() || listed >= limit {
-            break;
-        }
-        listed += 1;
-        let Some(value) = tree.value(reader, directory)? else {
-            continue;
-        };
-        let remaining = limit - listed;
-        let mut children = Vec::new();
-        let classify = |children: &mut Vec<(PathName, u64)>,
-                        queue: &mut VecDeque<(u64, String)>|
-         -> ContentResult<()> {
-            if children.is_empty() || queue.len() == remaining {
-                return Ok(());
-            }
-            let serials: Vec<_> = children.iter().map(|(_, serial)| *serial).collect();
-            let values = tree.values(reader, &serials)?;
-            for ((name, serial), value) in children.drain(..).zip(values) {
-                if value.is_some_and(|value| value.kind == InodeKind::Directory) {
-                    queue.push_back((serial, join(&path, &name)));
-                    if queue.len() == remaining {
-                        break;
-                    }
-                }
-            }
-            Ok(())
-        };
-
-        visit_after(
-            reader,
-            DirectoryRoot(value.content_root),
-            None,
-            &mut DirectoryReadWork::default(),
-            |name, serial| {
-                if wanted.contains(&serial) {
-                    found.entry(serial).or_insert_with(|| join(&path, name));
-                    if found.len() == wanted.len() {
-                        return Ok(false);
-                    }
-                }
-                // Name matches stop on their own name. Classify remaining
-                // children in bounded groups so a late hit or miss on a remote
-                // Store does not demand the inode table anew for every name
-                // window. A full group waits for the next name, so a hit there
-                // that completes the request pays no lookup.
-                if children.len() == KIND_WINDOW {
-                    classify(&mut children, &mut queue)?;
-                }
-                if queue.len() < remaining {
-                    children.push((name.clone(), serial));
-                }
-                Ok(true)
-            },
-        )?;
-        if found.len() < wanted.len() {
-            classify(&mut children, &mut queue)?;
-        }
-    }
-    Ok(found)
-}
-
-/// Every entry below one directory, depth first, paths relative to `path`.
-pub fn subtree(
-    reader: &dyn AuthenticatedObjects,
-    tree: &TreeTable,
-    path: &str,
-    directory: u64,
-    limit: usize,
-    out: &mut Vec<(String, u64, InodeValue)>,
-) -> ContentResult<bool> {
-    let mut stack = vec![(directory, path.to_owned())];
-    while let Some((serial, path)) = stack.pop() {
-        let Some(value) = tree.value(reader, serial)? else {
-            return Err(ContentError::InvalidRecord("listed directory record"));
-        };
-        let mut children = Vec::new();
-        list_directory(reader, value.content_root, |name, child| {
-            children.push((join(&path, name), child));
-            Ok(true)
-        })?;
-        let serials = children
-            .iter()
-            .map(|(_, serial)| *serial)
-            .collect::<Vec<_>>();
-        let values = tree.values(reader, &serials)?;
-        for ((child, serial), value) in children.into_iter().zip(values).rev() {
-            let value = value.ok_or(ContentError::InvalidRecord("bound inode record"))?;
-            if out.len() >= limit {
-                return Ok(false);
-            }
-            if value.kind == InodeKind::Directory {
-                stack.push((serial, child.clone()));
-            }
-            out.push((child, serial, value));
-        }
-    }
-    Ok(true)
-}
-
 /// Kind of one path-level change from the left root to the right root.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChangeKind {
@@ -599,15 +382,6 @@ pub enum ChangeKind {
     Removed,
     /// Present on both with a different inode or value.
     Modified,
-}
-
-/// One side of a changed path.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct EntryFacts {
-    /// Inode serial.
-    pub serial: u64,
-    /// Inode value.
-    pub value: InodeValue,
 }
 
 /// One path-level change.
@@ -692,7 +466,7 @@ pub fn root_changes(
         };
         if before.kind == InodeKind::Directory && after.kind == InodeKind::Directory {
             // When the content roots agree, inode_changes already compared
-            // the portable metadata. Binding changes take precedence at a
+            // the metadata. Binding changes take precedence at a
             // path where the directory was moved or replaced.
             if before.metadata_root != after.metadata_root
                 && !entries.contains_key(path)

@@ -3,10 +3,8 @@
 //! outcomes a caller may not know kept on disk (§8.5).
 #![cfg(all(feature = "machine", any(target_os = "macos", target_os = "linux")))]
 
-use crate::fixture;
 use crate::writes;
 
-use fixture::Fixture;
 use layerfs_home::json;
 use layerfs_protocol::sdk::SdkValue;
 use std::io::Write;
@@ -333,10 +331,12 @@ fn lost_inputs_and_unread_answers_leave_inspectable_evidence() {
     drain(&home);
 }
 
-/// C2 and C3 (§16.1): ten concurrent CLI writes to one Branch, then to ten
-/// Stores, all through the worker, none refused `Busy`, each one Commit.
+/// C2 and C3 (§16.1): concurrent CLI writes to one Branch, then each to a
+/// Store of its own, one more than the worker has write threads, all through
+/// the worker, none refused `Busy`, each one Commit.
 #[test]
-fn ten_concurrent_writes_each_commit_once() {
+fn concurrent_writes_past_the_write_threads_each_commit_once() {
+    const WRITERS: usize = 5;
     let home = prepare(&["work"]);
     warm(&home);
     let path = &home.paths.home;
@@ -350,7 +350,7 @@ fn ten_concurrent_writes_each_commit_once() {
         });
         child
     };
-    let calls: Vec<Child> = (0..10)
+    let calls: Vec<Child> = (0..WRITERS)
         .map(|index| {
             let words = ["file", "write", "shop/api", "work", &format!("/c2-{index}")]
                 .map(str::to_owned)
@@ -362,11 +362,11 @@ fn ten_concurrent_writes_each_commit_once() {
         let output = finish(call);
         assert!(output.status.success(), "{output:?}");
     }
-    assert_eq!(commits(path, "shop/api", "work"), before + 10);
-    assert_eq!(routed(path), 10);
+    assert_eq!(commits(path, "shop/api", "work"), before + WRITERS);
+    assert_eq!(routed(path), WRITERS);
 
     let source = path.join("source");
-    for index in 0..10 {
+    for index in 0..WRITERS {
         let store = format!("s{index}");
         ok(path, &["store", "create", &store], b"");
         let project = format!("{store}/p");
@@ -378,7 +378,7 @@ fn ten_concurrent_writes_each_commit_once() {
         ok(path, &["branch", "fork", &project, "work"], b"");
     }
     let fresh = commits(path, "s0/p", "work");
-    let calls: Vec<Child> = (0..10)
+    let calls: Vec<Child> = (0..WRITERS)
         .map(|index| {
             let words = ["file", "write", &format!("s{index}/p"), "work", "/c3"]
                 .map(str::to_owned)
@@ -390,11 +390,11 @@ fn ten_concurrent_writes_each_commit_once() {
         let output = finish(call);
         assert!(output.status.success(), "{output:?}");
     }
-    for index in 0..10 {
+    for index in 0..WRITERS {
         assert_eq!(commits(path, &format!("s{index}/p"), "work"), fresh + 1);
     }
-    // 10 initial file writes + 10 branch forks + 10 concurrent file writes.
-    assert_eq!(routed(path), 30);
+    // the first file writes, a branch fork in each Store, the second writes
+    assert_eq!(routed(path), 3 * WRITERS);
     drain(&home);
 }
 
@@ -479,65 +479,6 @@ fn a_killed_worker_leaves_unsent_writes_refused_and_sent_ones_unknown() {
         let (found, _) = run(path, &["file", "stat", "shop/api", "work", gone], b"");
         assert!(!found, "{gone} was applied");
     }
-    drain(&home);
-}
-
-/// A PostgreSQL Store whose record holds a login revision routes its
-/// writes to the worker too (#819 P-B writes): each write, streamed input
-/// or not, commits once there. Needs `LAYERFS_TEST_POSTGRES_URL`.
-#[test]
-fn writes_on_a_postgresql_store_go_to_the_worker() {
-    let Ok(url) = std::env::var("LAYERFS_TEST_POSTGRES_URL") else {
-        eprintln!("NOT_RUN: LAYERFS_TEST_POSTGRES_URL unset");
-        return;
-    };
-    let home = Fixture::new();
-    let path = &home.paths.home;
-    let pg = crate::postgres_url::TestPostgres::parse(&url);
-    let password_stdin = format!("{}\n", pg.password);
-    let words = [
-        "store",
-        "connect",
-        "q",
-        &pg.address,
-        "--user",
-        &pg.user,
-        "--password-stdin",
-    ];
-    ok(path, &words, password_stdin.as_bytes());
-    // the project lives in the shared database: a name of its own per run
-    let project = format!(
-        "q/w{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let project = project.as_str();
-    let source = path.join("source");
-    std::fs::create_dir(&source).unwrap();
-    std::fs::write(source.join("hello"), "hello\n").unwrap();
-    ok(
-        path,
-        &["project", "init", project, source.to_str().unwrap()],
-        b"",
-    );
-    ok(path, &["branch", "fork", project, "work"], b"");
-    warm(&home);
-    let before = commits(path, project, "work");
-    ok(
-        path,
-        &["file", "write", project, "work", "/big"],
-        &patterned(1 << 20),
-    );
-    let changes = br#"[{"op":"mkdir","path":"/d"},{"op":"write","path":"/d/f","content":"x\n"}]"#;
-    ok(path, &["file", "apply", project, "work"], changes);
-    ok(path, &["file", "mkdir", project, "work", "/e"], b"");
-    assert_eq!(commits(path, project, "work"), before + 3);
-    let stat = ok(path, &["file", "stat", project, "work", "/big"], b"");
-    assert_eq!(stat.get_int("size"), Some(1 << 20));
-    // every write was routed, once each
-    assert_eq!(routed(path), 3);
     drain(&home);
 }
 

@@ -83,7 +83,7 @@ pub(crate) fn backfill_lineage(backend: &BackendTransaction<'_>) -> Result<(), B
         let stack = LayerStackId::from_slice(&row.get::<Vec<u8>>(0)?).map_err(fail)?;
         let source = CommitId::from_slice(&row.get::<Vec<u8>>(1)?).map_err(fail)?;
         let line = records::commit_line(&tx, source).map_err(fail)?;
-        records::absorb(&tx, stack, &line, row.get::<i64>(2)?).map_err(fail)?;
+        records::absorb(&tx, stack, &line, row.get::<i64>(2)?, Vec::new).map_err(fail)?;
     }
     Ok(())
 }
