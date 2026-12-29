@@ -2,7 +2,6 @@
 //! returns, or a Sandbox on it closes, with no other call running here, its
 //! write-ahead log is checkpointed and truncated once. The Store stays open.
 use super::cache::*;
-use crate::admin::open::args::OpenArgs;
 use crate::admin::open::service as direct;
 use layerfs_home::reply::outcome::failed;
 use layerfs_protocol::sdk::SdkRefusal;
@@ -14,21 +13,16 @@ pub(crate) fn holds(path: &Path) -> bool {
 }
 
 /// Starts an idle checkpoint on `entry` when it is the last user here: no
-/// call and no other checkpoint running. Its open arguments.
-pub(super) fn settle(entry: &mut Entry) -> Option<OpenArgs> {
-    if entry.calls > 0 || entry.settling > 0 {
-        return None;
-    }
-    entry.settling += 1;
-    Some(entry.args.clone())
+/// call and no other checkpoint running. Close waits for the result.
+pub(super) fn settle(entry: &mut Entry) -> bool {
+    entry.calls == 0 && entry.checkpoint.take().is_some()
 }
 
 /// Ends an idle checkpoint started by [`settle`] on the Store at `path`.
 pub(super) fn settled(path: &Path, result: Result<Option<bool>, SdkRefusal>) {
     let mut open = cache();
     if let Some(entry) = open.get_mut(path).and_then(Cached::ready) {
-        entry.settling -= 1;
-        entry.checkpoint = result;
+        entry.checkpoint = Some(result);
     }
     CHANGED.notify_all();
 }
@@ -49,14 +43,14 @@ pub(super) fn wal_remaining(path: &Path) -> Option<bool> {
     }
 }
 
-/// One `wal_checkpoint(TRUNCATE)` on the open Store `args` name, through
+/// One `wal_checkpoint(TRUNCATE)` on the Store at `path`, through
 /// its open service. `Some(true)`: its log is empty; `Some(false)`: left for
 /// the idle close; `None`: no writer available or the checkpoint failed.
 /// An explicit Sandbox release can start a writer to complete its checkpoint.
-pub(super) fn checkpoint(args: &OpenArgs, explicit: bool) -> Result<Option<bool>, SdkRefusal> {
-    direct::with_service(args, |service| {
-        service.opened.checkpoint(explicit).map_err(failed)
-    })
+pub(super) fn checkpoint(path: &Path, explicit: bool) -> Result<Option<bool>, SdkRefusal> {
+    // The cache entry owns a client until settled, even if close is waiting.
+    let service = direct::service_at(path, direct::Route::Direct)?;
+    service.opened.checkpoint(explicit).map_err(failed)
 }
 
 /// A Sandbox on the Store at `path` has closed: with no call running on it
@@ -67,16 +61,15 @@ pub fn released(path: &Path) -> Option<bool> {
     if !has_log(path) {
         return None;
     }
-    let args = {
+    {
         let mut open = cache();
         let cached = open.get_mut(path)?;
-        if cached.host.is_some() {
+        if cached.host.is_some() || !settle(cached.ready()?) {
             return None;
         }
-        settle(cached.ready()?)?
-    };
+    }
     direct::transition(
-        || checkpoint(&args, true),
+        || checkpoint(path, true),
         |result| {
             let done = result.as_ref().ok().copied().flatten();
             settled(path, result);

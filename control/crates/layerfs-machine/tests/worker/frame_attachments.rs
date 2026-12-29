@@ -5,7 +5,7 @@
 //! that size is allocated or read.
 use layerfs_home::json;
 use layerfs_machine::route::{
-    frame_bytes, read_frame, read_frame_within, ATTACHED, MAX_FRAME, MAX_HELLO,
+    frame_bytes, read_frame, read_frame_within, write_frame, ATTACHED, MAX_FRAME, MAX_HELLO,
 };
 use layerfs_protocol::sdk::SdkValue;
 use std::io::Cursor;
@@ -16,6 +16,9 @@ fn read(bytes: Vec<u8>) -> Result<Option<SdkValue>, (String, String)> {
 
 fn round_trip(value: &SdkValue) -> Vec<u8> {
     let bytes = frame_bytes(value).unwrap();
+    let mut written = Vec::new();
+    write_frame(&mut written, value).unwrap();
+    assert_eq!(written, bytes);
     assert_eq!(read(bytes.clone()).unwrap().as_ref(), Some(value));
     bytes
 }
@@ -36,6 +39,44 @@ fn attached(json: &str, attachments: &[&[u8]]) -> Vec<u8> {
 
 fn header(frame: &[u8]) -> u32 {
     u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]])
+}
+
+#[test]
+fn a_large_single_attachment_is_borrowed_and_a_partial_failure_stops_the_frame() {
+    struct Sink {
+        payload: *const u8,
+        header: Vec<u8>,
+        seen: bool,
+    }
+    impl std::io::Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.seen {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            if bytes.as_ptr() == self.payload {
+                self.seen = true;
+                return Ok(5);
+            }
+            self.header.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            panic!("failed frame must not flush")
+        }
+    }
+    let bytes = vec![7; 1 << 20];
+    let mut sink = Sink {
+        payload: bytes.as_ptr(),
+        header: Vec::new(),
+        seen: false,
+    };
+    let value = SdkValue::map([("bytes", SdkValue::Bytes(bytes))]);
+    let full = round_trip(&value);
+    let error = write_frame(&mut sink, &value).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    assert!(sink.seen);
+    assert_eq!(sink.header, full[..full.len() - (1 << 20)]);
 }
 
 #[test]

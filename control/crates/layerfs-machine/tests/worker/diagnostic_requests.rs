@@ -31,6 +31,17 @@ fn server(
 fn serve(
     respond: impl FnOnce(&mut TcpStream) + Send + 'static,
 ) -> (Endpoint, std::thread::JoinHandle<String>) {
+    accept(move |socket| {
+        let request = read_frame(socket).unwrap().unwrap();
+        let op = request.get_text("op").unwrap().to_owned();
+        respond(socket);
+        op
+    })
+}
+
+fn accept<T: Send + 'static>(
+    receive: impl FnOnce(&mut TcpStream) -> T + Send + 'static,
+) -> (Endpoint, std::thread::JoinHandle<T>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -65,10 +76,7 @@ fn serve(
             .to_frame(),
         )
         .unwrap();
-        let request = read_frame(&mut socket).unwrap().unwrap();
-        let op = request.get_text("op").unwrap().to_owned();
-        respond(&mut socket);
-        op
+        receive(&mut socket)
     });
     (
         Endpoint {
@@ -78,6 +86,23 @@ fn serve(
         thread,
     )
 }
+
+#[test]
+fn disconnect_during_a_large_request_does_not_allow_resend() {
+    use std::io::Read;
+    let (endpoint, server) = accept(|socket| {
+        // Close after consuming some payload but before the entire frame.
+        let mut prefix = [0; 4096];
+        socket.read_exact(&mut prefix).unwrap();
+        assert_eq!(&prefix[4000..], &[7; 96]);
+    });
+    let args = SdkValue::map([("bytes", SdkValue::Bytes(vec![7; 8 << 20]))]);
+    let outcome = layerfs_machine::route::attempt(&endpoint, "store.file", args, &mut |_| {})
+        .expect("the request reached the worker");
+    assert_eq!(outcome.unwrap_err().code, "Unknown");
+    server.join().unwrap();
+}
+
 #[test]
 fn full_store_audit_can_outlive_hello_deadline_and_stream_bounded_observations() {
     let (endpoint, server) = server(Duration::from_millis(100), true, false);

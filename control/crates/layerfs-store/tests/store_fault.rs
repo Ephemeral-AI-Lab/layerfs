@@ -1003,7 +1003,7 @@ fn a_restore_settle_reads_project_entries_again_under_the_home_lock() {
         ("name", SdkValue::text("backup.restore")),
         ("phase", SdkValue::text("install")),
         ("args", args),
-        ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+        ("owner", SdkValue::map([("pid", SdkValue::Int(99_999_999))])),
         ("started", SdkValue::Int(1)),
         ("updated", SdkValue::Int(1)),
         ("uncertain", SdkValue::Bool(true)),

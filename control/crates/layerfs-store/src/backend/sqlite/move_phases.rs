@@ -232,6 +232,9 @@ fn run(
     let (mut source, mut target_side) = at("check", reach(&home, name, &from, &to))?;
     let args = SdkValue::map([("from", SdkValue::text(&from)), ("to", SdkValue::text(&to))]);
     let op = at("check", Op::begin(call, "check", args))?;
+    let binding = record
+        .binding()
+        .ok_or_else(|| ("check", refused("InvalidInput", "Store record binding")))?;
     let begun = begin_maintenance_stoppable(
         &home,
         name,
@@ -240,7 +243,9 @@ fn run(
         worker,
         Some(&stop_flag),
         |record| {
-            if sides(&home, record, target)? != Some((from.clone(), to.clone())) {
+            if record.binding() != Some(binding)
+                || sides(&home, record, target)? != Some((from.clone(), to.clone()))
+            {
                 return Err(refused(
                     "Conflict",
                     format!("Store {name} moved meanwhile; nothing was sent"),
@@ -288,9 +293,9 @@ fn run(
     phases(
         &home,
         events,
-        op,
+        written,
         name,
-        (&from, &mut source),
+        (&from, &mut source, binding),
         (&to, &mut target_side),
     )
 }
@@ -448,7 +453,7 @@ fn write_entries(
     name: &str,
     owner: Option<&str>,
 ) -> Result<()> {
-    let record = StoreRecord::of(home, name)?.to_record().clone();
+    let record = StoreRecord::of(home, name)?.into_record();
     let frame = StepFrame {
         store: name.to_owned(),
         store_record: Some(record),
@@ -505,11 +510,12 @@ fn entries_where_held(home: &Path, name: &str) -> Result<()> {
 fn phases(
     home: &Path,
     events: &mut Events<'_>,
-    op: &mut Op,
+    written: &mut Option<Op>,
     name: &str,
-    (from, source): (&str, &mut Executor),
+    (from, source, binding): (&str, &mut Executor, &[u8]),
     (to, target): (&str, &mut Executor),
 ) -> Phased<SdkValue> {
+    let op = written.as_mut().expect("move admitted");
     let stop_here = |phase: &'static str, committed: bool, machine: &str| {
         (phase, stopped(Some(phase), committed, Some(machine)))
     };
@@ -528,9 +534,12 @@ fn phases(
     let home = home.to_path_buf();
     // the Store's record travels with the snapshot: a crashed opener's
     // leftover write-ahead log is checkpointed through its binding
-    let store_record = at("snapshot", StoreRecord::of(&home, name))?
-        .to_record()
-        .clone();
+    let store_record = at("snapshot", StoreRecord::of(&home, name))?;
+    if store_record.binding() != Some(binding)
+        || store_record.field(op::FIELD) != Some(op.to_record())
+    {
+        return Err(("snapshot", refused("Conflict", "move ownership changed")));
+    }
     progress(events, "snapshot", None);
     if events.stopped() {
         return Err(stop_here("snapshot", false, from));
@@ -546,7 +555,7 @@ fn phases(
             source,
             &StepFrame {
                 store: name.to_owned(),
-                store_record: Some(store_record),
+                store_record: Some(store_record.into_record()),
                 step: StoreStep::Snapshot,
             }
             .placement(op.id()),
@@ -640,7 +649,6 @@ fn phases(
     // certainty: from here until the record names the target a crash leaves
     // both copies, so the intent is written uncertain before it (H4–H6); the
     // next move deletes the copy the record does not name
-    *op = op.clone().as_uncertain();
     enter(&home, events, op, name, "install", from, None)?;
     map_step(
         "install",
@@ -693,9 +701,7 @@ fn phases(
             None
         }
     };
-    *op = op.clone().at("retire");
-    let retiring = with_field(op.to_record().clone(), "uncertain", SdkValue::Bool(false));
-    at(
+    let published = at(
         "record",
         (|| {
             let _store =
@@ -710,7 +716,10 @@ fn phases(
                 return Err(stopped(Some("record"), false, Some(from)));
             }
             let record = StoreRecord::of(&home, name)?;
-            if record.machine()? != from || record.op().is_none_or(|held| held.id() != op.id()) {
+            if record.binding() != Some(binding)
+                || record.sqlite_machine() != Some(from)
+                || record.field(op::FIELD) != Some(op.to_record())
+            {
                 return Err(refused("Busy", format!("Store {name} changed during move")));
             }
             if let Some(lock) = &installed {
@@ -718,7 +727,7 @@ fn phases(
                 super::copy::require(lock, &super::copy::fingerprint(&file, op.id(), "copy")?)?;
             }
             let record = record.with("machine", SdkValue::text(to));
-            let record = record.with("last_transfer", last.clone());
+            let record = record.with("last_transfer", last);
             let record = settle::add_leftover(
                 record,
                 Leftover {
@@ -728,7 +737,15 @@ fn phases(
                     at: disk::now_ms(),
                 },
             );
-            record.with(op::FIELD, retiring.clone()).write(&home)
+            let next = op.clone().at("retire");
+            let retiring = with_field(next.to_record().clone(), "uncertain", SdkValue::Bool(false));
+            let published = record.with(op::FIELD, retiring);
+            let marker = published
+                .op()
+                .ok_or_else(|| refused("Conflict", "missing retire marker"))?;
+            published.write(&home)?;
+            *op = marker;
+            Ok(published)
         })(),
     )?;
     drop(installed);
@@ -741,9 +758,27 @@ fn phases(
         return Err(stop_here("retire", true, to));
     }
     let now = at("retire", StoreRecord::of(&home, name))?;
-    if at("retire", now.machine())? != to || now.op().is_none_or(|held| held.id() != op.id()) {
+    // No later record can grant the original move new deletion rights.
+    if now.sqlite_machine() != Some(to) || now.binding() != Some(binding) {
+        // This record can no longer identify the owner or settle our move.
+        *written = None;
+        let mut cause = refused(
+            "Conflict",
+            "move authority changed before source retirement",
+        );
+        cause.detail = SdkValue::map([
+            ("source", SdkValue::text(from)),
+            ("retired", SdkValue::Bool(false)),
+        ]);
+        return Err(("retire", cause));
+    }
+    if [op::FIELD, "last_transfer", store::LEFTOVERS]
+        .iter()
+        .any(|key| now.field(key) != published.field(key))
+    {
         return Err(("retire", refused("Conflict", "move authority changed")));
     }
+    drop((now, published));
     let retire = match source {
         Executor::Local => StoreStep::Retire,
         Executor::Worker(_) => StoreStep::Remove,
@@ -764,7 +799,7 @@ fn phases(
     // the source's copy is gone: no stop is read from here on, and the
     // bookkeeping that says so runs to its end (S2, B4); a record that
     // cannot be written still answers that the copy was retired
-    retired(&home, name, op.id()).map_err(|mut refusal| {
+    retired(&home, name, op).map_err(|mut refusal| {
         refusal.detail = with_field(refusal.detail, "retired", SdkValue::Bool(true));
         ("retire", refusal)
     })?;

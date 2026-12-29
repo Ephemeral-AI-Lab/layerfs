@@ -7,7 +7,7 @@ use layerfs_protocol::sdk::hex;
 use layerfs_protocol::sdk::SdkValue;
 
 /// The link field naming the copy a `backup.create` is about to send,
-/// `{ file, at, bytes, sha256 }`, written before its first upload request.
+/// `{ file, sha256 }`, written before its first upload request.
 /// A create that is killed, or loses its answer, after its upload replaced
 /// the bucket's copy leaves it, so the next create knows that copy as this
 /// home's. A create or restore that works writes a new link without it.
@@ -100,20 +100,15 @@ impl StoreLink {
         sending.get_text("sha256").and_then(pieces::parse_hex32)
     }
 
-    /// This link naming the copy of `file` (`bytes`, `sha256`) a create is
-    /// about to send, as [`SENDING`]. A link that did not exist yet names
-    /// `file` too.
-    pub fn with_sending(link: Option<Self>, file: &str, bytes: u64, sha256: &[u8; 32]) -> Self {
+    /// Only the target and digest identify an interrupted upload. Keep the
+    /// size argument for existing callers. Older records' extra fields are ignored.
+    pub fn with_sending(link: Option<Self>, file: &str, _bytes: u64, sha256: &[u8; 32]) -> Self {
         let fields = link.map_or_else(
             || SdkValue::map([("file", SdkValue::text(file))]),
             |link| link.fields,
         );
-        let sending = SdkValue::map([
-            ("file", SdkValue::text(file)),
-            ("at", SdkValue::Int(disk::now_ms())),
-            ("bytes", SdkValue::Int(bytes as i64)),
-            ("sha256", hex_text(sha256)),
-        ]);
+        let target = SdkValue::text(file);
+        let sending = SdkValue::map([("file", target), ("sha256", hex_text(sha256))]);
         Self::from_record(disk::with_field(fields, SENDING, sending))
     }
 

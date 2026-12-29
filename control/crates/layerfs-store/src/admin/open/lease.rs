@@ -22,31 +22,21 @@ use layerfs_home::reply::outcome::{failed, refused};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-/// This process's leases and how many holders use each.
-static HELD: Mutex<BTreeMap<PathBuf, Held>> = Mutex::new(BTreeMap::new());
-
-#[derive(Default)]
-struct Held {
-    count: usize,
-    users: Option<EntityLock>,
-}
+/// One shared path per process lease, with the worker guard if acquired.
+static HELD: Mutex<BTreeMap<Arc<Path>, Option<EntityLock>>> = Mutex::new(BTreeMap::new());
 const HOST_WORKER: &str = "host-worker";
 
 /// One use of a Store's lease; the last drop in this process removes it.
 pub struct Lease {
-    path: Option<PathBuf>,
+    path: Option<Arc<Path>>,
 }
 
 impl Lease {
     /// One more use of this process's same lease, which this one keeps held
     /// meanwhile: nothing is read or written.
     pub fn share(&self) -> Lease {
-        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = self.path.as_ref().and_then(|path| held.get_mut(path)) {
-            entry.count += 1;
-        }
         Lease {
             path: self.path.clone(),
         }
@@ -55,22 +45,25 @@ impl Lease {
     /// Releases this use and reports failure to remove the last lease file.
     /// A file that is already absent is settled.
     pub fn release(mut self) -> Result<(), SdkRefusal> {
-        self.release_file()
+        self.release_file().map(|_| ())
     }
 
-    fn release_file(&mut self) -> Result<(), SdkRefusal> {
+    /// Report whether this was the final user under the same lock as unlink.
+    pub(super) fn release_file(&mut self) -> Result<bool, SdkRefusal> {
         let Some(path) = self.path.take() else {
-            return Ok(());
+            return Ok(true);
         };
         let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = held.get_mut(&path) {
-            entry.count -= 1;
-            if entry.count == 0 {
-                let _last = held.remove(&path);
-                remove_file(&path)?;
-            }
+        // The registry and this closing lease each own a reference. Sharing
+        // requires another live lease. Drop our reference under HELD so two
+        // concurrent releases cannot both leave the unlink to the other.
+        if Arc::strong_count(&path) > 2 {
+            drop(path);
+            return Ok(false);
         }
-        Ok(())
+        let _last = held.remove(&path);
+        remove_file(&path)?;
+        Ok(true)
     }
 }
 
@@ -186,37 +179,31 @@ fn hold_role_locked(
     let dir = paths::lease_dir(root, store);
     let path = dir.join(std::process::id().to_string());
     let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-    let users = if worker && held.get(&path).is_none_or(|entry| entry.users.is_none()) {
-        Some(users_lock(root, store, false)?)
-    } else {
-        None
-    };
-    // The first use is counted only once the folder and the lease file
-    // exist: a creation that fails leaves no holder behind, so no later
-    // exclusive operation is refused `InUse` for a lease never taken.
-    if !held.contains_key(&path) {
-        disk::private_dir(&dir)?;
-        let mut text = disk::now_ms().to_string();
-        if let Some((start, boot)) = me() {
-            text.push_str(&format!(" {start} {boot:032x}"));
+    if let Some((existing, users)) = held.get_key_value(path.as_path()) {
+        let path = existing.clone();
+        if worker && users.is_none() {
+            held.insert(path.clone(), Some(users_lock(root, store, false)?));
         }
-        if let Some(role) = role {
-            text.push(' ');
-            text.push_str(role);
-        }
-        text.push('\n');
-        if let Err(error) = std::fs::write(&path, text) {
-            // a write that made the file and then failed (a full disk)
-            // leaves no lease file another process would count as held
-            let _ = std::fs::remove_file(&path);
-            return Err(failed(error));
-        }
+        return Ok(Lease { path: Some(path) });
     }
-    let entry = held.entry(path.clone()).or_default();
-    if users.is_some() {
-        entry.users = users;
+    let users = worker.then(|| users_lock(root, store, false)).transpose()?;
+    disk::private_dir(&dir)?;
+    let mut text = disk::now_ms().to_string();
+    if let Some((start, boot)) = me() {
+        text.push_str(&format!(" {start} {boot:032x}"));
     }
-    entry.count += 1;
+    if let Some(role) = role {
+        text.push(' ');
+        text.push_str(role);
+    }
+    text.push('\n');
+    if let Err(error) = std::fs::write(&path, text) {
+        // A partial write must not leave a lease for a failed admission.
+        let _ = std::fs::remove_file(&path);
+        return Err(failed(error));
+    }
+    let path: Arc<Path> = path.into();
+    held.insert(path.clone(), users);
     Ok(Lease { path: Some(path) })
 }
 
@@ -225,7 +212,7 @@ pub fn held_here(root: &Path, store: &str) -> bool {
     let path = paths::lease_dir(root, store).join(std::process::id().to_string());
     HELD.lock()
         .unwrap_or_else(|e| e.into_inner())
-        .contains_key(&path)
+        .contains_key(path.as_path())
 }
 
 /// A process identity that can be matched to a lease without PID reuse.

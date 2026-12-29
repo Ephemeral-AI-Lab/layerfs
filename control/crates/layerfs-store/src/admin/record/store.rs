@@ -433,6 +433,39 @@ impl StoreRecord {
         Op::of(&self.fields)
     }
 
+    /// Do not treat an undecodable operation as an empty slot.
+    pub(crate) fn has_intent(&self) -> bool {
+        !matches!(self.field(op::FIELD), None | Some(SdkValue::Null))
+    }
+
+    pub(crate) fn maintenance_op(&self) -> Result<Option<Op>> {
+        if !self.has_intent() {
+            return Ok(None);
+        }
+        let held = self.op().filter(|op| {
+            let owner = match op.to_record().get("owner") {
+                None | Some(SdkValue::Null) => true,
+                Some(value) => value
+                    .get_int("pid")
+                    .is_some_and(|pid| (1..=i64::from(i32::MAX)).contains(&pid)),
+            };
+            owner
+                && !op.id().is_empty()
+                && !op.name().is_empty()
+                && !op.phase().is_empty()
+                && matches!(
+                    op.to_record().get("uncertain"),
+                    None | Some(SdkValue::Bool(_))
+                )
+        });
+        held.map(Some).ok_or_else(|| {
+            refused(
+                "InvalidInput",
+                format!("Store {} has a malformed op", self.name),
+            )
+        })
+    }
+
     /// Returns a copy with settled `op` recorded as `last_op { name, phase, at, outcome }`
     /// and the active `op` field removed.
     pub(crate) fn settle_op_as(self, op: &Op, outcome: &str, at_ms: i64) -> Self {
@@ -470,7 +503,7 @@ impl StoreRecord {
     /// arrived meanwhile may need recovery, even if its process just died.
     /// Only settlement can consume its evidence.
     pub(crate) fn require_settled(&self) -> Result<()> {
-        let Some(held) = self.op() else {
+        let Some(held) = self.maintenance_op()? else {
             return Ok(());
         };
         self.refuse(&held)?;

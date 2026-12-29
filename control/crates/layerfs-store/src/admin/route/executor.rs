@@ -289,6 +289,10 @@ impl Worker {
         request: SdkValue,
         events: &mut dyn FnMut(SdkValue),
     ) -> std::result::Result<Outcome, Unreached> {
+        if let Some(endpoint) = &self.endpoint {
+            return route::attempt(endpoint, op, request, events)
+                .map_err(|Unreached(why)| Unreached(stopped(&self.home, &self.machine, why)));
+        }
         let request = match route::request(op, request) {
             Ok(request) => request,
             Err(refusal) => return Ok(Err(refusal)),

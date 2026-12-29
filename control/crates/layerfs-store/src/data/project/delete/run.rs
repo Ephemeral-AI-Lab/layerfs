@@ -365,7 +365,7 @@ fn finish_entry(
     // A malformed entry is a cleanup failure, never a failed Store marker.
     let clearable = match ProjectRecord::read(home, store, project) {
         Ok(Some(entry)) => match pin {
-            Some(Pin::Claimed(owner)) => owner.matches(&entry),
+            Some(Pin::Claimed(owner)) => owner.owned_op(&entry).is_some(),
             Some(Pin::Retry(_)) => false,
             None => {
                 let changed = entry.stack_id().is_some_and(|stack| stack != saved.stack);
@@ -437,17 +437,21 @@ pub fn delete_pinned(
         .map(|_| layerfs_home::lock::home::take(home))
         .transpose()?;
     let record = ProjectRecord::read(home, store, project)?;
-    if let Some(Pin::Claimed(owner)) = pin {
-        if !record.as_ref().is_some_and(|entry| owner.matches(entry)) {
-            return Err(refused("Conflict", "delete claim changed"));
+    let record_stack = match pin {
+        Some(Pin::Claimed(owner)) => {
+            if record.as_ref().and_then(|r| owner.owned_op(r)).is_none() {
+                return Err(refused("Conflict", "delete claim changed"));
+            }
+            owner.stack
         }
-    }
-    let record_stack = record.as_ref().and_then(ProjectRecord::stack_id);
+        _ => record.as_ref().and_then(ProjectRecord::stack_id),
+    };
     let intent = Intent::read(home, store, project)?;
     if retry.is_some() && (record.is_some() || intent.as_ref() != retry) {
         return Err(refused("Unresolved", "project delete receipt changed"));
     }
 
+    drop(record);
     // The Stack the name resolves to now: the caller's listing first, then
     // the record. A different Stack id for the same name is a project made
     // again: the stale intent must not touch its entry, so it is discarded
@@ -660,56 +664,43 @@ pub fn delete(
     project: &ProjectRef,
     related: crate::users::Related,
 ) -> Outcome {
-    let home = home.to_path_buf();
     let store = project.store.as_str();
     let name = project.project.as_str();
-    let record = StoreRecord::read(&home, store)?;
+    let record = StoreRecord::read(home, store)?;
     // §5: a recorded Sandbox is another user of the project, even with
     // nothing mounted; refuse before the sidecar and the marker.
     if record.is_some() || pin.claim().is_some() {
-        (related.can_remove_project)(&home, project.to_string().as_str())?;
+        (related.can_remove_project)(home, project.to_string().as_str())?;
     }
-    let stack = pin.claim().and_then(|owner| owner.stack);
-    match record {
-        Some(record) => {
-            record.unblocked()?;
-            // the caller holds the Store's lease while it sends the call
-            // there, as every call that runs in a worker does
-            let (_lease, record) = lease::claim(&home, store)?;
-            let store_ref = record.store_ref()?.clone();
-            match executor::plan(&home, &store_ref)? {
-                Executor::Local => {
-                    let open = OpenArgs::of_record(&home, store, &record)?.with_project(name);
-                    // Resolve the project by the Stack its Store lists now,
-                    // never by the home record alone: a fresh delete of a
-                    // retired project is `NoSuchProject`, and a stale record
-                    // from another home is not evidence (spec §4.2). A retry
-                    // resolves itself through its sidecar inside
-                    // `delete_with`.
-                    let stack = listed_stack(&open, name)?;
-                    let mut effects = Local {
-                        project: name.to_owned(),
-                        open,
-                    };
-                    delete_pinned(&home, store, name, stack, Some(pin), &mut effects)
-                }
-                Executor::Worker(worker) => {
-                    // Ask the worker when no local identity is available.
-                    let stack = match stack {
-                        None => listed_on_worker(&home, name, &record)?,
-                        known => known,
-                    };
-                    let mut effects = Remote {
-                        worker,
-                        store: store.to_owned(),
-                        project: name.to_owned(),
-                        store_record: record.to_record().clone(),
-                        place: crate::admin::route::place_view::encoded_from_home(&home),
-                    };
-                    delete_pinned(&home, store, name, stack, Some(pin), &mut effects)
-                }
-            }
+    record
+        .ok_or_else(|| refused("NoSuchStore", format!("no Store named {store}")))?
+        .unblocked()?;
+    // Only the leased Store record is needed during admission and marking.
+    let (_lease, record) = lease::claim(home, store)?;
+    match executor::plan(home, record.store_ref()?)? {
+        Executor::Local => {
+            let open = OpenArgs::of_record(home, store, &record)?.with_project(name);
+            // A stale home record alone cannot authorize a fresh local delete.
+            let stack = listed_stack(&open, name)?;
+            let mut effects = Local {
+                project: name.to_owned(),
+                open,
+            };
+            delete_pinned(home, store, name, stack, Some(pin), &mut effects)
         }
-        None => Err(refused("NoSuchStore", format!("no Store named {store}"))),
+        Executor::Worker(worker) => {
+            let stack = match pin.claim().and_then(|owner| owner.stack) {
+                None => listed_on_worker(home, name, &record)?,
+                known => known,
+            };
+            let mut effects = Remote {
+                worker,
+                store: store.to_owned(),
+                project: name.to_owned(),
+                store_record: record.into_record(),
+                place: crate::admin::route::place_view::encoded_from_home(home),
+            };
+            delete_pinned(home, store, name, stack, Some(pin), &mut effects)
+        }
     }
 }

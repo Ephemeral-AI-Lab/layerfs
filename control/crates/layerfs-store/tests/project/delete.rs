@@ -357,6 +357,44 @@ fn a_delete_cannot_take_over_a_live_operation_in_the_same_process() {
 }
 
 #[test]
+fn compact_delete_claim_keeps_the_live_owner_and_only_marks_a_lost_answer() {
+    use layerfs_home::record::intent::{Op, Standing, FIELD};
+    use layerfs_store::data::project::record::intent::{begin, DELETE};
+    use layerfs_store::data::project::record::project::ProjectRecord;
+
+    let home = home("delete-owner");
+    project_record(&home, "shop", "app", stack(24));
+    let read = || ProjectRecord::read(&home, "shop", "app").unwrap().unwrap();
+    let pin = begin(&home, "shop", "app", DELETE, "mark")
+        .unwrap()
+        .unwrap();
+    let live = read();
+    let raw = live.field(FIELD).unwrap();
+    assert!(raw.get("uncertain").is_none());
+    assert!(raw.get("args").is_none());
+    // Read directly through the generic home reader used by older builds.
+    let op = Op::of(live.to_record()).unwrap();
+    assert_eq!(op.standing(), Standing::Running);
+    assert_eq!(op.args(), &SdkValue::Null);
+    assert!(!op.uncertain());
+    assert_eq!(op.clone().unowned().standing(), Standing::Stale);
+    pin.claim()
+        .unwrap()
+        .finish(&home, "shop", "app", Some("lost marker reply"))
+        .unwrap();
+    let lost = read();
+    let released = Op::of(lost.to_record()).unwrap();
+    assert_eq!(released.id(), op.id());
+    assert_eq!(released.standing(), Standing::Unresolved);
+    assert_eq!(lost.stack_id(), Some(stack(24)));
+    assert_eq!(
+        lost.field(FIELD).unwrap().get("uncertain"),
+        Some(&SdkValue::Bool(true))
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
 fn init_needs_only_the_claim_owner_across_a_failed_delete() {
     use layerfs_home::record::intent::FIELD;
     use layerfs_home::reply::state::{Reason, State};

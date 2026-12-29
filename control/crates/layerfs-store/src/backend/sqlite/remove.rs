@@ -5,7 +5,7 @@ use crate::admin::record::store::{self, StoreRef};
 use crate::admin::route::executor::{self, Executor};
 use crate::admin::stage::stage;
 use crate::admin::{host_worker::handoff, record::intent};
-use crate::backend::sqlite::family::{advance, begin_maintenance, ended, settle, step};
+use crate::backend::sqlite::family::{begin_maintenance, ended, settle, step};
 use crate::backend::sqlite::step_request::{StepFrame, StoreStep};
 use crate::Related;
 use layerfs_home::disk::paths;
@@ -57,38 +57,9 @@ pub fn remove(home: &Path, name: &str, related: Related) -> Outcome {
     }
     crate::admin::record::settle::clean_init_staged(home, name, None)?;
     crate::data::project::export::sweep_dead_staging(home, name, record.binding());
-    // The Store keeps its original copy IDs until the record itself goes.
-    // Duplicating machine names in the remove intent lost that provenance.
-    let mut want_left = std::collections::BTreeSet::new();
-    for left in crate::backend::sqlite::move_leftover::leftover(&record) {
-        if left.on != machine {
-            want_left.insert(left.on);
-        }
-    }
-    let mut leftover_executors = Vec::new();
-    for on in &want_left {
-        let mut ex = executor::on_machine(home, on)?;
-        if let Executor::Worker(worker) = &mut ex {
-            worker.ready()?;
-        }
-        leftover_executors.push(ex);
-    }
-    let args = SdkValue::map([("machine", SdkValue::text(&machine))]);
-    // what a remove that goes on deletes before the Store's folder: the
-    // copies on workers, and the Store's file when a worker holds it
-    let mut deleted: Vec<String> = want_left
-        .iter()
-        .zip(&leftover_executors)
-        .filter(|(_, ex)| matches!(ex, Executor::Worker(_)))
-        .map(|(on, _)| on.clone())
-        .collect();
-    if matches!(executor, Executor::Worker(_)) {
-        deleted.push(machine.clone());
-    }
-    let steps = steps_lock(home, name)?;
-    let mut op = Op::begin(intent::REMOVE, "check", args)?;
-    let worker = handoff::observe(home, &record);
-    let expected = record.binding();
+    // Admission requires a settled record. Derive destinations and their
+    // original owner IDs from the same set that admission rechecks.
+    record.require_settled()?;
     let copies = |record: &store::StoreRecord| {
         pending_cleanups(record)
             .into_iter()
@@ -96,29 +67,33 @@ pub fn remove(home: &Path, name: &str, related: Related) -> Outcome {
             .collect::<Vec<_>>()
     };
     let pending = copies(&record);
-    // Resolve every destination before preparing or deleting any copy.
-    let owners = want_left
+    let destinations = pending
         .iter()
-        .map(|on| copy_owner(name, on, &pending))
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(|item| item.on.as_str())
+        .filter(|on| *on != machine)
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut leftovers = Vec::with_capacity(destinations.len());
+    for on in destinations {
+        let owner = copy_owner(name, on, &pending)?;
+        let mut ex = executor::on_machine(home, on)?;
+        if let Executor::Worker(worker) = &mut ex {
+            worker.ready()?;
+        }
+        leftovers.push((on, owner, ex));
+    }
+    let steps = steps_lock(home, name)?;
+    let args = SdkValue::map([("machine", SdkValue::text(&machine))]);
+    // No new copies are created. An interrupted remove always retries
+    // against the original copy list, even if no delete has started.
+    let op = Op::begin(intent::REMOVE, "remove", args)?.as_uncertain();
+    let worker = handoff::observe(home, &record);
+    let expected = record.binding();
     let ((), worker) = begin_maintenance(home, name, &op, related, worker, |record| {
         if record.machine()? != machine || record.binding() != expected || copies(record) != pending
         {
             return Err(refused(
                 "Conflict",
                 format!("Store {name} moved off {machine} meanwhile; nothing was removed"),
-            ));
-        }
-        let now_left: std::collections::BTreeSet<String> =
-            crate::backend::sqlite::move_leftover::leftover(record)
-                .into_iter()
-                .filter(|left| left.on != machine)
-                .map(|left| left.on)
-                .collect();
-        if now_left != want_left {
-            return Err(refused(
-                "Conflict",
-                format!("Store {name} changed meanwhile; nothing was removed"),
             ));
         }
         Ok(())
@@ -131,15 +106,39 @@ pub fn remove(home: &Path, name: &str, related: Related) -> Outcome {
     let mut gone: Vec<String> = Vec::new();
     let local_file = paths::store_file(home, name);
     let mut local_proof = None;
+    let mut displaced = false;
     let removed = settle(home, name, related, &op).and_then(|lease| {
         drop(lease);
-        // a crash from here on leaves the file's fate unknown
+        stage!("store.remove", "BeforeDelete", false);
         phase = "remove";
-        let unknown = op.clone().as_uncertain();
-        op = unknown;
-        advance(home, name, &mut op, phase)?;
+        {
+            let _store = store::lock(home, name)?;
+            let now = store::StoreRecord::of(home, name)?;
+            if now.field(layerfs_home::record::intent::FIELD) != Some(op.to_record())
+                || now.binding() != expected
+                || now.machine()? != machine
+                || copies(&now) != pending
+            {
+                displaced = true;
+                return Err(refused("Conflict", "Store changed before removal"));
+            }
+        }
         if super::copy::exists(&local_file)? {
-            local_proof = Some(super::copy::fingerprint(&local_file, op.id(), "copy")?);
+            let proof = |state| super::copy::fingerprint(&local_file, op.id(), state);
+            if matches!(executor, Executor::Local) {
+                // Reading the catalog can touch shared memory. Keep the database
+                // stable across the read, then bind the resulting sidecars.
+                let before = proof("snapshot")?;
+                let binding =
+                    expected.ok_or_else(|| refused("Conflict", "missing Store binding"))?;
+                super::copy::verify_binding(&local_file, binding)?;
+                local_proof = Some(proof("copy")?);
+                if before != proof("snapshot")? {
+                    return Err(refused("Conflict", "Store changed during removal"));
+                }
+            } else {
+                local_proof = Some(proof("copy")?);
+            }
         } else if super::copy::exists(&super::step_run::with_suffix(&local_file, ".incoming"))? {
             local_proof = Some(super::copy::fingerprint(&local_file, op.id(), "verified")?);
         }
@@ -152,14 +151,14 @@ pub fn remove(home: &Path, name: &str, related: Related) -> Outcome {
             .placement(op.id());
             step(home, &mut executor, &prepare)?;
         }
-        for ((on, ex), original) in want_left.iter().zip(&mut leftover_executors).zip(owners) {
+        for (on, original, ex) in &mut leftovers {
             if let Executor::Worker(_) = ex {
                 step(
                     home,
                     ex,
                     &StepFrame::on(name, StoreStep::Remove).placement(original),
                 )?;
-                gone.push(on.clone());
+                gone.push((*on).to_owned());
             } else {
                 let lock = &steps
                     .as_ref()
@@ -171,21 +170,26 @@ pub fn remove(home: &Path, name: &str, related: Related) -> Outcome {
         match executor {
             Executor::Local => Ok(SdkValue::Null),
             Executor::Worker(_) => {
-                if !leftover_executors
+                if !leftovers
                     .iter()
-                    .any(|ex| matches!(ex, Executor::Local))
+                    .any(|(_, _, ex)| matches!(ex, Executor::Local))
                 {
                     super::copy::absent(&paths::store_file(home, name))?;
                 }
-                step(
+                let answer = step(
                     home,
                     &mut executor,
                     &StepFrame::on(name, StoreStep::Remove).placement(op.id()),
-                )
+                )?;
+                gone.push(machine.clone());
+                Ok(answer)
             }
         }
     });
     if let Err(refusal) = removed {
+        if displaced {
+            return Err(refusal);
+        }
         let uncertain = refusal.code == "Unknown";
         let ended = ended(home, name, &op, phase, &refusal, uncertain);
         // once a copy is gone, the answer says so (S2, #373 review F4)
@@ -203,17 +207,16 @@ pub fn remove(home: &Path, name: &str, related: Related) -> Outcome {
     let had = has_file(home, name);
     if let Err((cause, stays)) = finish(home, name, steps, &op, local_proof) {
         if had && !has_file(home, name) {
-            let local = want_left
-                .iter()
-                .zip(&leftover_executors)
-                .filter(|(_, ex)| matches!(ex, Executor::Local))
-                .map(|(on, _)| on);
-            let local = std::iter::once(&machine)
-                .filter(|_| matches!(executor, Executor::Local))
-                .chain(local);
-            deleted.extend(local.cloned());
+            if matches!(executor, Executor::Local) {
+                gone.push(machine);
+            }
+            for (on, _, ex) in leftovers {
+                if matches!(ex, Executor::Local) {
+                    gone.push(on.to_owned());
+                }
+            }
         }
-        let refusal = unfinished(name, cause, &deleted, &stays);
+        let refusal = unfinished(name, cause, &gone, &stays);
         let ended = ended(home, name, &op, phase, &refusal, true);
         return Err(intent::with_settle(refusal, ended));
     }
@@ -279,8 +282,8 @@ fn finish(
     let now = store::StoreRecord::read(home, name).map_err(records)?;
     if now
         .as_ref()
-        .and_then(|r| r.op())
-        .is_none_or(|held| held.id() != op.id())
+        .and_then(|r| r.field(layerfs_home::record::intent::FIELD))
+        != Some(op.to_record())
     {
         return Err(records(refused(
             "Conflict",

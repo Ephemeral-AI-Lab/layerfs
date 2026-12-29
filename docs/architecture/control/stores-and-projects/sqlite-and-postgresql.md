@@ -69,6 +69,15 @@ authority write records the source ID in `leftovers[].by`. Retirement after
 restart checks that original ID against the saved fingerprint. Only explicit
 removal of the active worker copy uses `prepare-remove`, which checks its
 catalog and binding. Ambiguous or missing ownership evidence preserves files.
+Removal records one uncertain `remove` intent after admission, preserving
+the live owner and any worker close fence. Before deletion it rechecks the
+intent, binding, machine and pending copies under the Store lock. Both legacy
+`check` and `remove` interruptions retain the same original copy IDs for retry.
+A move pins its binding from admission through publication. Before retiring
+the source it compares the published operation, transfer and source evidence
+with the current record. A mismatch preserves both copies. Local and worker
+SQLite upgrades check the admitted binding in the engine transaction before
+reporting a current format or converting a Store.
 Move adds no explicit sync. Process recovery does not guarantee persistence
 through power or VM loss.
 

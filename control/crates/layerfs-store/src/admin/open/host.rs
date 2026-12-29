@@ -10,9 +10,16 @@ use crate::admin::record::store::{self, StoreRecord, StoreRef};
 use layerfs_home::disk::paths;
 use layerfs_home::reply::outcome::{refused, with_next, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(super) const HOST_STORES: usize = 16;
+
+/// A cached host slot keeps its home and the two identity fields a hit must recheck.
+pub(super) struct Host {
+    home: PathBuf,
+    binding: Option<SdkValue>,
+    cursor: Option<SdkValue>,
+}
 
 /// Runs one host worker method from the real home. The worker takes its own
 /// lease and validates the Store under the same lock as maintenance on
@@ -78,7 +85,7 @@ pub fn host_store_count(home: &Path) -> usize {
 
 pub(super) fn count_host(open: &Cache, home: &Path) -> usize {
     open.values()
-        .filter(|slot| slot.host.as_deref() == Some(home))
+        .filter(|slot| slot.host.as_ref().is_some_and(|host| host.home == home))
         .count()
 }
 
@@ -114,8 +121,8 @@ pub(super) fn enter_host(
         if let Some(cached) = open.get_mut(&path) {
             match &mut cached.state {
                 Slot::Ready(entry) => {
-                    check_identity(&entry.args, &record)?;
-                    if cached.host.is_some() {
+                    if let Some(host) = &cached.host {
+                        check_identity(host, &record)?;
                         entry.admit(1);
                         let mut args = OpenArgs::in_root(home, store, None);
                         if !project.is_empty() {
@@ -150,9 +157,14 @@ pub(super) fn enter_host(
                 }
             }
         } else if count_host(&open, home) < HOST_STORES {
-            let pending = reserve(&mut open, path.clone(), Some(home.to_path_buf()));
+            let host = Host {
+                home: home.to_path_buf(),
+                binding: record.field("binding").cloned(),
+                cursor: record.field("cursor").cloned(),
+            };
+            let pending = reserve(&mut open, path.clone(), Some(host));
             drop(open);
-            let mut args = OpenArgs::in_root(home, store, Some(record.to_record().clone()));
+            let mut args = OpenArgs::in_root(home, store, Some(record.into_record()));
             if !project.is_empty() {
                 args = args.with_project(project);
             }
@@ -174,9 +186,9 @@ pub(super) fn enter_host(
                 .iter()
                 .filter_map(|(path, slot)| match &slot.state {
                     Slot::Ready(entry)
-                        if slot.host.as_deref() == Some(home)
+                        if slot.host.as_ref().is_some_and(|host| host.home == home)
                             && entry.calls == 0
-                            && entry.settling == 0 =>
+                            && entry.checkpoint.is_some() =>
                     {
                         Some((path, entry.last))
                     }
@@ -196,15 +208,10 @@ pub(super) fn enter_host(
     }
 }
 
-pub(super) fn check_identity(args: &OpenArgs, record: &StoreRecord) -> Result<(), SdkRefusal> {
-    let opened = args
-        .store_record
-        .as_ref()
-        .expect("host admission supplied a record");
-    let same = ["binding", "cursor"]
-        .into_iter()
-        .all(|key| opened.get(key) == record.field(key));
-    if same {
+fn check_identity(host: &Host, record: &StoreRecord) -> Result<(), SdkRefusal> {
+    if host.binding.as_ref() == record.field("binding")
+        && host.cursor.as_ref() == record.field("cursor")
+    {
         Ok(())
     } else {
         Err(refused(
@@ -233,7 +240,7 @@ pub fn close_host(
         Slot::Opening(_) => "opening",
         Slot::Closing(_) => "closing",
         Slot::Ready(entry) if entry.calls > 0 => "active",
-        Slot::Ready(entry) if entry.settling > 0 => "checkpointing",
+        Slot::Ready(entry) if entry.checkpoint.is_none() => "checkpointing",
         Slot::Ready(_) if cached.host.is_none() => "direct",
         Slot::Ready(_) => {
             let closing = start_close(&mut open, &path);
