@@ -112,16 +112,38 @@ record or missing Branch cannot authorize a fork or adopt a new Stack.
 The worker handles this check in the read-only mode of `project.settle`,
 leaving its discovery record alone.
 
-The next write or maintenance call resolves a dead Init and a legacy
-incomplete entry through the same Store lookup and comparison in
+A dead Init at `check` or `send` cannot have published a Stack. Recovery
+retires the claim locally and retains the address of any staged copy for
+cleanup. An unexpected Stack pin or unknown phase prevents that removal.
+For install, record and legacy incomplete entries, the next write or
+maintenance call uses the Store lookup and comparison in
 [`settle_project`](../../../../control/crates/layerfs-store/src/data/project/record/settle.rs).
-Local SQLite Init pins its proposed Stack in the install claim before the
-Store transaction. One final home write publishes both manifests, the folder
-and creation time and clears the claim. Failure of that write returns
-`Unknown`. A later local lookup can remove the uninstalled reservation only
-when the Store confirms there is no Stack by that name. A different Stack
-or missing `main` on a pinned Stack refuses repair. A worker reply reporting
-absence cannot retire a pinned reservation.
+All routes pin the proposed Stack in the install claim before dispatch.
+A worker accepts an optional `stack_id`. With an older caller it generates
+its own identity. An older worker may ignore the pin, so its direct successful
+reply determines the published identity. A lost reply cannot authorize
+adopting a different Stack. The final home write publishes the project and
+clears the claim. Failure of that write returns `Unknown`.
+
+Recovery retires a reservation only when the Store confirms there is no
+Stack by that name. A different Stack or missing `main` refuses repair.
+The worker must also confirm the staging copy is gone and echo the pin on
+absence. Older workers can report absence on mismatch, so their unqualified
+absence keeps the reservation. A fresh worker delete through an interrupted
+Init checks the published name against the reservation before marking it.
+
+The home lock covers the claim and index writes. It is released while
+walking, sending and importing the folder. Independent worker sends can
+overlap, and unrelated project writes can finish during either send. The
+engine prepares objects before publishing the Stack and main together.
+The caller returns the fields from its own successful index write. A later
+change to the entry cannot alter that reply.
+
+Recovery holds a lease on the current Store through the home index update.
+A changed binding or a damaged Stack pin leaves the original claim intact.
+Only an unpinned legacy claim with the explicit `uncertain` flag can
+authorize recovery by name. Rebuilding discovery manifests applies the
+same check before copying the interrupted Init's folder.
 
 Each Init requires a fresh directory. The caller compares the full install
 record under the home lock before publishing, including when two callers
@@ -207,9 +229,12 @@ process, SQLite behind a worker
 
 `project.delete(project)` retires project `project` in its Store, here or in
 the Store's worker, and removes only the caller's home entry; other projects
-stay. A hint-less worker delete removes the entry whose record names that
-Stack. The Store-name fallback applies only when no entry names that Stack
-and the Store-named record has no usable Stack id ([delete/worker.rs](../../../../control/crates/layerfs-store/src/data/project/delete/worker.rs)). The Stack's marker (`mark_stack_deleted`) is the commit point, so a
+stay. An older caller may omit its name hint. The worker still requires a
+matching Stack ID in the index. A legacy entry named like the Store with
+no identity could belong to a new project. The worker leaves it in place,
+along with malformed or contradictory identity fields
+([delete/worker.rs](../../../../control/crates/layerfs-store/src/data/project/delete/worker.rs)).
+The Stack's marker (`mark_stack_deleted`) is the commit point, so a
 lost reply is finished by a same-home retry of the durable intent, whose
 Store side classifies the marker as `Marked`, `Retired` or `Absent`. It is
 refused `Busy` while a Sandbox of the project is recorded
@@ -225,9 +250,35 @@ owner still blocks a second caller. A lost answer explicitly sets
 `uncertain` and releases the owner. A saved Init remains in the arguments
 so a failed delete can restore its claim and staging address.
 
-The caller attempts one release for a failed admission, even if the worker
-lost the reply. It uses the operation stored in the pending receipt and
-keeps that receipt for an explicit retry.
+The worker checks the requested name against the live Stack ID before
+admission. It returns the checked name with `Admitted`. With an older
+worker that omits this field, the caller checks the ID against that
+worker's listing before sending a marker. The Store checks the name again
+in the marker transaction, using the Stack row it already reads. A legacy
+request with no name can still operate by ID. Worker cleanup and repair
+take the project discovery guard before the home lock. Repair verifies
+the live Stack after taking its turn. Cleanup leaves claimed entries alone.
+If cleanup fails after the marker commits, a caller advertising
+`can_defer_cleanup` receives `cleanup_pending`, releases the admission and
+retains a `marked` receipt. Its next delete finishes cleanup only. If the
+caller cannot take its own home lock after confirmation, it reports the
+committed deletion with `home_entry_kept` and preserves the original
+receipt and admission identity for an explicit retry. Older
+callers receive `Unknown` with explicit notice of the committed marker
+and keep their pending receipt. Older callers read only `kind` and `stack_id` from
+`Admitted`, so the name is additive. An older worker retains its own
+legacy index cleanup behavior until upgraded.
+
+The caller attempts one release even after a lost admission reply.
+A missing or mismatched `Released` acknowledgement leaves the operation ID
+in the pending receipt for explicit retry. The marker transaction settles
+dead conflicting owners and commits the marker together. The caller's own
+admission spans worker calls, so it must still be recoverable until release.
+If ending a claim fails, the caller records that exact operation as ended
+in its process. Another process still needs proof that the owner is gone.
+Get and list compare the recorded Stack with the live listing once per
+entry. A dead, certain delete on a different Stack cannot mask the current
+head or supply the replacement's creation time.
 
 A delete retry without a home entry pins its exact receipt under the home lock.
 A changed receipt or recreated entry refuses admission. Entry cleanup rechecks
@@ -240,9 +291,11 @@ cannot infer the intended identity from the current name alone. The caller keeps
 `pending` receipt through marker publication and admission release, then
 unlinks it directly after successful entry cleanup. If the caller dies
 before unlink, the next explicit delete checks the same Stack and reuses
-the saved admission identity. A retry holding the project claim reuses its
-durable admission receipt without rewriting it. A missing identity or
-missing entry still requires a write. A second caller in the same process
+the saved admission identity. A retry reuses its durable receipt without
+rewriting it. Only a missing legacy operation ID needs a write. An invalid
+ID refuses recovery and leaves the receipt untouched. Without an entry,
+a nonblocking lock on the receipt prevents two retries from releasing
+each other's admission. A second caller in the same process
 must respect a live claim. Successful unlink ends the claim. The caller
 does not open the name again because a different Init can already own it.
 After an error, even after partial entry removal, ending the claim, marking
@@ -259,11 +312,13 @@ A record the Store does not list is cleared by the same call: when the
 Store answers `NoSuchProject` and its own list, read once more, does not
 hold the record's stack id (or its name, for a record without one), the
 home entry is removed and the call answers as a delete; a list that cannot
-be read leaves the entry and the refusal. An Init through a machine's
-worker whose outcome is not known leaves a record with no stack id: the
-delete reads the Store's list once in that worker. A live name without a
-matching receipt is `Unresolved`. A project the list does not hold only
-loses its entry, and a lost answer is `Unknown` with the entry kept
+be read leaves the entry and the refusal. After an interrupted worker Init, delete checks
+the worker's listing. On absence it first asks the worker to discard the
+staged copy. A held copy returns `Busy`. After discard it checks again for
+a concurrent publication. A stale receipt cannot clear an interrupted Init
+on a mismatched live name. A live name must match the pinned Stack. A legacy Init without an ID needs a matching receipt to delete a
+live project. A mismatch is `Unresolved`. A lost listing reply is
+`Unknown` and keeps the entry
 ([`delete/remote.rs`](../../../../control/crates/layerfs-store/src/data/project/delete/remote.rs)
 `listed_on_worker`).
 

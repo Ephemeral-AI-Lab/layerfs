@@ -55,7 +55,7 @@
 //! failed call leaves no admission row behind.
 use crate::admin::open::args::OpenArgs;
 use crate::admin::open::{lease, service};
-use crate::admin::record::store::StoreRecord;
+use crate::admin::record::store::{StoreRecord, StoreRef};
 use crate::admin::route::executor::{self, Executor};
 use crate::data::project::record::intent::{Pin, DELETE};
 use crate::data::project::record::project::ProjectRecord;
@@ -171,13 +171,13 @@ impl Intent {
             .get_text("state")
             .and_then(IntentState::parse)
             .ok_or_else(malformed)?;
-        let op = match value.get_text("op_id") {
-            Some(text) => {
+        let op = match value.get("op_id") {
+            Some(SdkValue::Text(text)) => {
                 let bytes = unhex(text).ok_or_else(malformed)?;
-                let body: [u8; 16] = bytes.as_slice().try_into().map_err(|_| malformed())?;
-                Some(body)
+                Some(bytes.try_into().map_err(|_| malformed())?)
             }
             None => None,
+            Some(_) => return Err(malformed()),
         };
         Ok(Some(Self {
             store: store.to_owned(),
@@ -309,6 +309,7 @@ pub trait Effects {
     /// unknown Store outcome. A provider without admission releases nothing.
     fn release(&mut self, admission: Admission) -> Result<()>;
 
+    /// Returns the marker outcome and whether worker cleanup is outstanding.
     /// Marks (or reclassifies) `admission`'s Stack, reusing the admission's
     /// operation identity. A retry passes the intent's `deleted_ms`.
     /// `pending_retry` is true when the caller is retrying a sidecar written
@@ -319,7 +320,7 @@ pub trait Effects {
         admission: Admission,
         deleted_ms: i64,
         pending_retry: bool,
-    ) -> Result<Deletion>;
+    ) -> Result<(Deletion, bool)>;
 
     /// Removes the Store-side home entry a `marked` sidecar still names: the
     /// worker's own entry when the Store runs there, nothing on the local
@@ -358,7 +359,11 @@ fn finish_entry(
     effects: &mut dyn Effects,
 ) -> Outcome {
     let (store, project) = (saved.store.as_str(), saved.project.as_str());
-    let _lock = layerfs_home::lock::home::take(home)?;
+    // Publication and release have already been confirmed. A home lock
+    // failure leaves the original receipt for the next explicit retry.
+    let Ok(_lock) = layerfs_home::lock::home::take(home) else {
+        return Ok(removed(store, project, deleted_ms, false));
+    };
     if Intent::read(home, store, project).ok().flatten().as_ref() != Some(saved) {
         return Ok(removed(store, project, deleted_ms, false));
     }
@@ -462,6 +467,12 @@ pub fn delete_pinned(
     if let (Some(stale), Some(current)) = (&intent, current_stack) {
         if stale.stack != current {
             Intent::discard(home, store, project)?;
+            if pin.and_then(Pin::claim).is_some_and(|c| c.prior.is_some()) {
+                return Err(refused(
+                    "Unresolved",
+                    "stale receipt during interrupted Init",
+                ));
+            }
             return Err(refused(
                 "NoSuchProject",
                 format!("no project {store}/{project}"),
@@ -510,27 +521,36 @@ pub fn delete_pinned(
     // Save identity before admission so a lost reply can reuse its row.
     let stack = current.stack;
     let op = current.op.unwrap_or_else(store_admission::op_id);
-    // A claimed retry already has a durable identity. Only fresh and
-    // pre-op_id receipts need a write. Without a project entry, refresh
-    // the receipt under the home lock to fence another unclaimed retry.
-    if current.op.is_none() || retry.is_some() {
+    // Only a fresh or pre-op_id receipt needs a durable write.
+    if current.op.is_none() {
         current.op = Some(op);
         current.attempt_ms = now_ms();
         Intent::write(home, &current)?;
     }
+    // An orphan retry has no project claim. Pin the saved receipt inode
+    // without waiting so two callers cannot admit and release the same op.
+    let _receipt = if retry.is_some() {
+        let path = Intent::path(home, store, project);
+        Some(
+            layerfs_home::lock::entity::try_current(&path, true)?
+                .ok_or_else(|| refused("Busy", "project delete retry in progress"))?,
+        )
+    } else {
+        None
+    };
     drop(guard);
     let admission = match effects.admit(stack, op, project) {
         Ok(admission) => admission,
         Err(refusal) => {
-            let _ = effects.release(Admission::new(stack, op));
-            return Err(refusal);
+            let released = effects.release(Admission::new(stack, op));
+            return Err(crate::admin::record::intent::with_settle(refusal, released));
         }
     };
     // Keep the pending receipt through release. A lost release reply must
     // leave the operation id available to the next explicit attempt.
     let attempt = effects.mark(admission, current.deleted_ms, pending_retry);
     let released = effects.release(admission);
-    let deletion = match (attempt, released) {
+    let (deletion, cleanup_pending) = match (attempt, released) {
         (Ok(deletion), Ok(())) => deletion,
         (Err(error), Ok(())) | (Ok(_), Err(error)) => return Err(error),
         (Err(error), Err(cause)) => {
@@ -544,7 +564,7 @@ pub fn delete_pinned(
         }
     };
     let marked = matches!(deletion, Deletion::Marked { .. });
-    if !pending_retry && !marked {
+    if !pending_retry && !marked && !cleanup_pending {
         let _lock = layerfs_home::lock::home::take(home)?;
         if Intent::read(home, store, project)?.as_ref() != Some(&current) {
             return Err(refused("Unresolved", "project delete receipt changed"));
@@ -560,7 +580,7 @@ pub fn delete_pinned(
         home,
         &current,
         deleted_ms,
-        pending_retry && marked,
+        cleanup_pending || (pending_retry && marked),
         pin,
         effects,
     )
@@ -633,7 +653,7 @@ impl Effects for Local {
         admission: Admission,
         deleted_ms: i64,
         _pending_retry: bool,
-    ) -> Result<Deletion> {
+    ) -> Result<(Deletion, bool)> {
         let intent = store_admission::project_removal_at(
             admission.stack,
             admission.op,
@@ -643,6 +663,7 @@ impl Effects for Local {
         crate::admin::route::place_view::scoped(open, || {
             service::with_service(open, |service| {
                 delete_stack_with(&service.store, admission.stack, deleted_ms, &intent)
+                    .map(|deletion| (deletion, false))
             })
         })
     }
@@ -689,15 +710,42 @@ pub fn delete(
             delete_pinned(home, store, name, stack, Some(pin), &mut effects)
         }
         Executor::Worker(worker) => {
-            let stack = match pin.claim().and_then(|owner| owner.stack) {
-                None => listed_on_worker(home, name, &record)?,
-                known => known,
+            // An interrupted Init reserved a Stack before dispatch. Only the
+            // worker can confirm which Stack was actually published.
+            let claim = pin.claim();
+            let mut stack = match claim {
+                Some(owner) if owner.prior.is_none() && owner.stack.is_some() => owner.stack,
+                _ => listed_on_worker(home, name, &record)?,
             };
+            // The worker can publish between the first listing and discard.
+            // Fence the staged copy before relying on absence, even on retry.
+            let prior = claim.and_then(|owner| owner.prior.as_ref());
+            if let Some(init) = prior.filter(|_| stack.is_none()) {
+                let args = init.args();
+                if let Some(copy) = args.get_text("copy") {
+                    let machine = match record.store_ref()? {
+                        StoreRef::Sqlite { machine, .. }
+                            if args.get_text("machine") == Some(machine.as_str()) =>
+                        {
+                            machine
+                        }
+                        _ => return Err(refused("Unresolved", "worker changed during Init")),
+                    };
+                    crate::admin::record::settle::discard_init_staged_copy(
+                        home,
+                        store,
+                        name,
+                        machine.as_str(),
+                        copy,
+                    )?;
+                    stack = listed_on_worker(home, name, &record)?;
+                }
+            }
             let mut effects = Remote {
                 worker,
                 store: store.to_owned(),
                 project: name.to_owned(),
-                store_record: record.into_record(),
+                store_record: record,
                 place: crate::admin::route::place_view::encoded_from_home(home),
             };
             delete_pinned(home, store, name, stack, Some(pin), &mut effects)
