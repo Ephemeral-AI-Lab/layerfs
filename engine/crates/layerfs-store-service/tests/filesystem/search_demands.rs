@@ -102,6 +102,40 @@ fn walk(fixture: &Fixture, path: &str, names: usize) -> Vec<(usize, bool)> {
     met
 }
 
+#[test]
+fn exclusions_leave_later_siblings_after_an_inclusive_resume() {
+    let fixture = Fixture::new("walk-excluded-resume", |source| {
+        folder(source, "a", 2, 1) + folder(source, "b", 1, 1) + folder(source, "c", 1, 1)
+    });
+    let store = &fixture.service.store;
+    let stack = lookup::project(store, "installed").unwrap();
+    let (reader, snap) = root::open(store, &stack, "main").unwrap();
+    for wide in [false, true] {
+        let memo = Memo::new(&*reader);
+        let entry = root::existing(&memo, &snap, "/").unwrap();
+        let mut paths = Vec::new();
+        walk::walk_excluding_after(
+            memo,
+            &snap,
+            "/",
+            entry,
+            None,
+            wide,
+            Some("/a/0"),
+            true,
+            |path| matches!(path, "/a/0" | "/b"),
+            |path, _| {
+                paths.push(path.to_owned());
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(paths, ["/a/1", "/c", "/c/0"]);
+    }
+    drop(reader);
+    fixture.cleanup();
+}
+
 /// The levels of pages below the root page of the folder at `path`.
 fn levels(fixture: &Fixture, path: &str) -> u8 {
     let store = &fixture.service.store;

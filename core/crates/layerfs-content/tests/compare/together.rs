@@ -46,6 +46,31 @@ impl Counting {
     }
 }
 
+#[test]
+fn grouped_tree_lookups_keep_slots_for_missing_and_non_directory_parents() {
+    let mut shape = Shape::new();
+    let folder = shape.dir(ROOT, "folder");
+    let file = shape.file(folder, "key");
+    let other = shape.file(ROOT, "key");
+    let tree = shape.build();
+    let reader = Counting {
+        store: tree.store,
+        demands: Cell::new(0),
+        largest: Cell::new(0),
+        lost: RefCell::default(),
+    };
+    let table = TreeTable::open(&reader, tree.root).unwrap();
+    reader.counted();
+    let name = |parent| (parent, PathName::new("key").unwrap());
+    let mixed = [file, folder, ROOT, 999, folder, other].map(name);
+    let expected = [None, Some(file), Some(other), None, Some(file), None];
+    assert_eq!(table.lookups(&reader, &mixed).unwrap(), expected);
+    assert_eq!(reader.counted(), (2, 2));
+    let absent = [file, 999, other].map(name);
+    assert_eq!(table.lookups(&reader, &absent).unwrap(), [None; 3]);
+    assert_eq!(reader.counted(), (1, 1));
+}
+
 #[derive(Clone, Default)]
 struct Hints(HashMap<u64, Vec<(u64, PathName)>>);
 impl Hints {

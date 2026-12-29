@@ -200,21 +200,34 @@ pub(crate) fn lookup_names<N: std::borrow::Borrow<PathName>>(
     demands: &[(DirectoryRoot, N)],
     work: &mut DirectoryReadWork,
 ) -> ContentResult<Vec<Option<u64>>> {
+    lookup_indexed(
+        reader,
+        demands.iter().map(|(root, _)| Some(*root)),
+        |index| demands[index].1.borrow(),
+        work,
+    )
+}
+
+/// Group the original name indices by root. A missing or non-directory
+/// parent leaves its answer empty without issuing a directory demand.
+pub(crate) fn lookup_indexed<'n>(
+    reader: &dyn AuthenticatedObjects,
+    parents: impl ExactSizeIterator<Item = Option<DirectoryRoot>>,
+    name: impl Fn(usize) -> &'n PathName,
+    work: &mut DirectoryReadWork,
+) -> ContentResult<Vec<Option<u64>>> {
+    let count = parents.len();
     let mut roots: BTreeMap<ObjectId, Vec<usize>> = BTreeMap::new();
-    for (index, (root, _)) in demands.iter().enumerate() {
-        roots.entry(root.0).or_default().push(index);
+    for (index, root) in parents.enumerate() {
+        if let Some(root) = root {
+            roots.entry(root.0).or_default().push(index);
+        }
     }
     let roots = roots
         .into_iter()
         .map(|(root, indices)| (Binding::new(root), indices))
         .collect();
-    descend(
-        reader,
-        roots,
-        demands.len(),
-        |index| demands[index].1.borrow(),
-        work,
-    )
+    descend(reader, roots, count, name, work)
 }
 
 /// Resolves `count` names, `name(i)` each, under the roots that name their

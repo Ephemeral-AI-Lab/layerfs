@@ -36,6 +36,10 @@ and logical size, within [Filesystem trees](README.md).
 | `build_filesystem_streamed[_timed]`, `update_filesystem_streamed[_timed]` | none / required | `PreparedDirectoryStreams` |
 | `build_filesystem_streamed_backed[_timed]`, `update_filesystem_streamed_backed[_timed]` | none / required | streams plus a caller `IndexedEditBacking` for serial state |
 
+The driver borrows either source through one private input view. Each
+directory pass owns the source cursor directly. Streamed inputs keep their
+batch methods and validate point lookups against the header and change rows.
+
 A build with a base, or an update without one, is `InvalidRecord`. The
 bracketed phases are the scopes recorded through `FilesystemPhases`
 ([`objects.rs`](../../../../core/crates/layerfs-content/src/filesystem/objects.rs))
