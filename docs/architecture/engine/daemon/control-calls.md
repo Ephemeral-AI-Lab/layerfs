@@ -136,11 +136,12 @@ request leaves discovery off.
 The trusted controller owns normal mapping, checking the exact letter
 and export, ordinary client detach and observing the letter free. Only
 then may it send Detached for the same token, mount number and letter.
-A valid MNT for this export must have started its reply before Detached or
-ClosedUnc can enter the drain. The client may have received those bytes
+The server must start sending the Workspace root before Detached or
+ClosedUnc can enter the drain. A drive requires a valid MNT. A writable
+UNC also accepts a complete private child LOOKUP. The client may have received those bytes
 before the worker recorded success. The final drain, outside the registry
 lock, requires the successful write. A direct Finish cannot release a discovered export. A wrong mount,
-wrong letter or missing MNT leaves the existing server in custody.
+wrong letter or missing grant leaves the existing server in custody.
 After acknowledgement the daemon withdraws discovery and applies the
 same peer drain and engine release checks. A retained mapping or uncertain
 client result gives the controller no right to send Detached.
@@ -153,10 +154,12 @@ independently establish a Windows cache flush or desktop visibility.
 
 #### Letterless UNC
 
-The controller can instead choose Unc for a private Windows share. Each
+The controller can instead choose Unc for a private Windows path. Each
 Workspace selects a loopback address from two bytes of its identity in
-127.0.1.1 through 127.0.254.254. The share name is independently random.
-The address is public. A discovery collision fails that one request.
+127.0.1.1 through 127.0.254.254. Read-only offers use `\\host\<private>`.
+Writable offers use `\\host\layerfs\<private>`. Both draw a fresh 128-bit
+private name. Only the fixed [parent directory](../kernel-routes/nfs.md#windows-tcp-export)
+is listed for a writable UNC. A discovery collision fails that one request.
 There is no drive reservation. The private reply yields a UNC path after
 validating the token, mount, access mode and path. Never log it.
 
@@ -179,7 +182,7 @@ authorizes a close or a Commit.
 
 The controller flushes and closes all writers and verifies delivery before
 reporting ClosedUnc with the exact token and mount. Uncertain callers keep
-custody. The daemon checks the target and the MNT reply, withdraws discovery
+custody. The daemon checks the target and Workspace grant, withdraws discovery
 and [seals request admission](../kernel-routes/nfs.md#windows-tcp-export).
 The two-second UNC seal budget starts before waiting for a connection
 being registered. An expired budget refuses the seal, even if the last

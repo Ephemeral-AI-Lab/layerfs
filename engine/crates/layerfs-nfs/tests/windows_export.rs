@@ -9,6 +9,8 @@ mod admission;
 mod client;
 #[path = "windows_export/lost.rs"]
 mod lost;
+#[path = "windows_export/unc.rs"]
+mod unc;
 
 use client::Client;
 use layerfs_nfs::{ExportConfig, Server};

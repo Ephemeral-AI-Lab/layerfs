@@ -81,6 +81,10 @@ fn endpoint(root: &Path, port: u16) -> io::Result<(SocketAddrV4, String)> {
         .and_then(|s| s.strip_prefix(r"\\"))
         .and_then(|s| s.split_once('\\'))
         .ok_or_else(invalid)?;
+    // The redirector unmounts the fixed parent. Validate the private
+    // child on the original controller receipt before selecting it.
+    let child = name.strip_prefix(r"layerfs\");
+    let name = child.unwrap_or(name);
     let host: Ipv4Addr = addr.parse().map_err(|_| invalid())?;
     if !matches!(host.octets(), [127, 0, 1..=254, 1..=254])
         || port < 1024
@@ -91,7 +95,12 @@ fn endpoint(root: &Path, port: u16) -> io::Result<(SocketAddrV4, String)> {
     {
         return Err(invalid());
     }
-    Ok((SocketAddrV4::new(host, port), format!("/{name}")))
+    let path = if child.is_some() {
+        crate::procedures::unc::SHARE.to_owned()
+    } else {
+        format!("/{name}")
+    };
+    Ok((SocketAddrV4::new(host, port), path))
 }
 
 fn serve(listener: TcpListener, path: &str, stop: &AtomicBool, until: Instant) -> io::Result<()> {

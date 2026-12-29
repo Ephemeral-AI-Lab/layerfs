@@ -103,7 +103,19 @@ fn an_unlisted_share_on_the_unc_loopback_range_is_required_before_open() {
             matches!(Source::open(Ipv4Addr::from(host),&share,"x","y"),Err(e)if e.kind()==ErrorKind::InvalidInput)
         );
     }
-    for bad in ["..", "private/dir", &"A".repeat(32), &"a".repeat(31)] {
+    for bad in [
+        "..",
+        "private/dir",
+        &"A".repeat(32),
+        &"a".repeat(31),
+        "layerfs",
+        "layerfs/",
+        "layerfs/..",
+        &format!("other/{share}"),
+        &format!("layerfs/{share}/x"),
+        &format!("layerfs/{}", share.to_uppercase()),
+        &format!(r"layerfs\{share}"),
+    ] {
         assert!(
             matches!(Source::open(Ipv4Addr::new(127,0,1,1),bad,"x","y"),Err(e)if e.kind()==ErrorKind::InvalidInput)
         );

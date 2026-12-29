@@ -208,6 +208,8 @@ struct Shared {
     /// The WRITE/COMMIT verifier: fresh for every export.
     verifier: [u8; 8],
     config: ExportConfig,
+    #[cfg(windows)]
+    directory: Option<crate::procedures::unc::Directory>,
     counters: Counters,
     stopping: AtomicBool,
     #[cfg(windows)]
@@ -281,7 +283,7 @@ impl Server {
         )
     }
 
-    /// Unlisted Windows UNC export. Ordinary NFS and drive exports keep
+    /// Windows UNC export. Ordinary NFS and drive exports keep
     /// their normal replacement rules. Only UNC protects same-parent names.
     #[cfg(windows)]
     pub fn start_windows_unc(
@@ -309,19 +311,27 @@ impl Server {
         config.check_host()?;
         let address = listener.local_addr()?;
         #[cfg(windows)]
+        let directory = if unc && !config.read_only {
+            crate::procedures::unc::Directory::parse(&config.path)
+        } else {
+            None
+        };
+        #[cfg(windows)]
         {
             let name = config.path.strip_prefix('/').unwrap_or_default();
             if !address.is_ipv4()
                 || !address.ip().is_loopback()
                 || name.is_empty()
+                || (unc && config.path == crate::procedures::unc::SHARE)
                 || name.len() > 255
-                || !name
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+                || (directory.is_none()
+                    && !name
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'))
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "expected IPv4 loopback and a single export name",
+                    "expected IPv4 loopback and a valid export name",
                 ));
             }
         }
@@ -347,6 +357,8 @@ impl Server {
             kernel,
             verifier: fresh_verifier(),
             config,
+            #[cfg(windows)]
+            directory,
             counters: Counters::default(),
             stopping: AtomicBool::new(false),
             #[cfg(windows)]
@@ -391,14 +403,15 @@ impl Server {
         Ok(address)
     }
 
-    /// This export answered a valid MOUNT3 MNT and the reply write
-    /// succeeded. This alone proves neither a drive mapping nor a flush.
+    /// The Workspace root handle was sent in a private MNT or a successful
+    /// private child LOOKUP. A public directory MNT never qualifies.
+    /// This alone proves neither a drive mapping nor a flush.
     #[cfg(windows)]
     pub fn mount_replied(&self) -> bool {
         self.shared.mount_replied.load(Ordering::Acquire)
     }
 
-    /// A valid MNT response is being sent or has completed. The controller
+    /// A Workspace grant is being sent or has completed. The controller
     /// can acknowledge an export immediately after receiving its reply.
     /// This only admits a drain. Final release requires a successful send.
     #[cfg(windows)]
@@ -406,8 +419,9 @@ impl Server {
         self.shared.granting.load(Ordering::Acquire) != 0 || self.mount_replied()
     }
 
-    /// Successfully answered UMNT calls for this exact path. These can
-    /// include Windows probes. Never use the count as permission to detach.
+    /// Successfully answered UMNT calls for this exact private path or
+    /// its public UNC parent after a grant. These can include Windows
+    /// probes. Never use the count as permission to detach.
     #[cfg(windows)]
     pub fn unmount_replies(&self) -> u64 {
         self.shared.unmount_replies.load(Ordering::Acquire)
@@ -671,6 +685,14 @@ fn names_export(shared: &Shared, record: &[u8]) -> bool {
     };
     match (call.program, call.version) {
         (program::PROGRAM, program::VERSION) => {
+            #[cfg(windows)]
+            if shared
+                .directory
+                .as_ref()
+                .is_some_and(|d| d.names_child(call.procedure, &arguments))
+            {
+                return true;
+            }
             program::names_handle(&shared.kernel, call.procedure, &mut arguments)
         }
         (mount::PROGRAM, mount::VERSION) => {
@@ -736,7 +758,7 @@ fn connection(stream: TcpStream, shared: &Shared, standing: &Standing) {
         if sent.is_err() {
             return;
         }
-        // Publish MOUNT observations only after retiring this record. A
+        // Publish grant and UMNT observations after retiring this record. A
         // controller can seal immediately after observing the last UMNT.
         // Buffered data still owns the next record and prevents a seal.
         #[cfg(windows)]
@@ -775,7 +797,19 @@ fn answer(
         Err(Refused::Undecodable) => return None,
     };
     let mut out = rpc::accepted(call.xid, Accept::Success);
+    #[cfg(windows)]
+    let directory_request = shared.directory.as_ref().and_then(|dir| {
+        dir.request(call.procedure, &arguments)
+            .map(|args| (dir, args))
+    });
     let result = match (call.program, call.version) {
+        #[cfg(windows)]
+        (program::PROGRAM, program::VERSION) if directory_request.is_some() => {
+            let (directory, args) = directory_request.unwrap();
+            directory
+                .call(&shared.kernel, call.procedure, args, &mut out)
+                .map(|reply| *observed = reply)
+        }
         (program::PROGRAM, program::VERSION) => program::call(
             &shared.kernel,
             Policy {
@@ -791,6 +825,10 @@ fn answer(
         (mount::PROGRAM, mount::VERSION) => mount::call(
             &shared.kernel,
             &shared.config.path,
+            #[cfg(windows)]
+            shared.directory.as_ref(),
+            #[cfg(windows)]
+            shared.mount_replied.load(Ordering::Acquire),
             call.procedure,
             &mut arguments,
             &mut out,

@@ -125,17 +125,23 @@ impl Source {
     /// The caller must have matched its live mount receipt and writable mode.
     pub fn open(host: Ipv4Addr, share: &str, relative: &str, name: &str) -> io::Result<Self> {
         validate(relative, name)?;
+        // The controller supplies the exact private MNT path without its
+        // initial slash. Only the fixed directory and one checked nonce
+        // may precede the relative path. Hold the child like every parent.
+        let child = share.strip_prefix("layerfs/");
+        let nonce = child.unwrap_or(share);
         if !matches!(host.octets(), [127, 0, 1..=254, 1..=254])
-            || share.len() != 32
-            || !share
+            || nonce.len() != 32
+            || !nonce
                 .bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
         {
             return Err(invalid());
         }
+        let share = if child.is_some() { "layerfs" } else { share };
         let mut path = PathBuf::from(format!(r"\\{}\{}", host, share));
         let mut parents = Vec::new();
-        let mut parts = relative.split('/').peekable();
+        let mut parts = child.into_iter().chain(relative.split('/')).peekable();
         while let Some(part) = parts.next() {
             path.push(part);
             let last = parts.peek().is_none();

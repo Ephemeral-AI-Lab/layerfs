@@ -63,12 +63,16 @@ The controller must capture the first answer with `--detail` privately.
    `namespace`, `mount`, `outcome` and `read_only`. The long answer includes
    the private `path`, NFS `port` and starting `commit`. Preserve the returned
    `host:<id>` as `$ws`. Do not replace the raw Workspace ID in the envelope.
-2. Open the UNC path in the Windows client. Verify actual file access.
+2. Open the entire returned UNC path in the Windows client. A writable
+   mount uses `\\host\layerfs\<private>`. Keep the last component private.
+   The listed `layerfs` directory by itself has no visible children.
+   Use matching controller and service builds. Verify actual file access.
    `offered` and `Attaching` describe the server. They say nothing about OS
    readiness or client writes. A port conflict fails this request. After a
    successful Bind followed by a refused export, retain the returned
    binding information and investigate before taking any further action.
-3. Write files. To change one name in place use
+3. Write files. Ordinary path renames use Windows Client for NFS directly.
+   For the explicit same-directory controller operation use
    `rename $ws stage/note receipt.txt --controller-stdin --json`. It needs
    the exact live, writable UNC attachment. Both arguments can be ASCII
    paths relative to the mount. Use a slash or backslash between names.
@@ -78,8 +82,8 @@ The controller must capture the first answer with `--detail` privately.
    Devices, traversal, reparse points, case-only
    changes, existing targets and cross-directory moves are refused.
    [The native operation](../../engine/bridge/README.md#windows-attachment-records)
-   sends one handle-relative request. Windows Explorer and other tools may
-   still receive Windows error 17. No copy, delete or automatic retry follows.
+   sends one handle-relative request. Neither path replays a failure or
+   substitutes a copy and delete.
 4. Flush all writers, close clients and independently check the server view.
    `status $ws --observe-unc --controller-stdin --json` samples UMNT reply
    counts. A probe can change them. They cannot prove delivery or closure.
@@ -131,8 +135,24 @@ publishes pending writes, removes its overlay or proves a client flush.
 
 ## Renaming through Windows
 
-Choose the rename operation before attempting the change. For example, in
-PowerShell the controller can pass two relative Windows paths to the CLI.
+On a writable UNC, use the full returned root for ordinary filesystem
+calls. For example, a controller holding the private root in `$root` can
+rename an existing file to a free sibling name in PowerShell.
+
+```powershell
+Rename-Item -LiteralPath (Join-Path $root 'reports\draft\item.txt') -NewName 'final report.txt'
+```
+
+The [NFS server](../../engine/kernel-routes/nfs.md#windows-tcp-export)
+advertises a fixed parent so the Windows redirector can resolve the
+source and destination on the same share. The Workspace root itself
+stays private. The service tests cover a file and a nonempty directory
+at the root, in a subdirectory and between directories on the same
+attachment. A same-directory rename cannot replace an existing entry.
+Shell path resolution and interactive Explorer require separate checks.
+
+Choose the operation before attempting a change. To use the explicit
+same-directory CLI request on a separate file, pass two relative paths.
 Write the private JSON to its input pipe exactly as for the other calls.
 
 ```powershell
@@ -157,7 +177,7 @@ letter exclusively until the call returns. For example, with an existing
 layerfs workspace rename $ws 'Y:\reports\draft\item.txt' 'Y:\reports\draft\final report.txt' --controller-stdin --json
 ```
 
-The CLI never needs an absolute UNC path. Keep the private host/share in
+The CLI never needs an absolute UNC path. Keep the full private path in
 the typed call. A [drive check](../../engine/bridge/README.md#windows-attachment-records)
 reads the current target before opening the source and again before the
 rename. Neither command creates or releases a mapping. A network drive
@@ -166,9 +186,9 @@ outside this contract. The controller opens through its original UNC
 root, and sends just the new leaf on the opened handle. This command
 installs no Shell extension.
 
-Explorer and ordinary filesystem calls such as `std::fs::rename` can report
+An older writable export with an empty MOUNT EXPORT list can trigger
 [ERROR_NOT_SAME_DEVICE (17)](https://learn.microsoft.com/en-us/windows/win32/debug/system-error-codes--0-499-)
-even within one UNC export. A controller cannot infer from this code
+even within one UNC root. A controller cannot infer from that code
 whether a particular request reached the server. Inspect the original
 and destination names and keep custody on an uncertain outcome. Do not
 repeat the operation through another route.

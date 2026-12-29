@@ -86,6 +86,12 @@ fn invalid_receipts_and_an_occupied_address_never_listen() {
         ROOT.replace(HOST, "192.0.2.5"),
         ROOT.replace(HOST, "localhost"),
         format!("{ROOT}\\file"),
+        format!(r"{ROOT}\{}", &ROOT[ROOT.len() - 32..]),
+        format!(r"{ROOT}\1234567890abcdef1234567890abcdef\file"),
+        format!(r"{ROOT}\1234567890abcdef1234567890abcdeF"),
+        format!(r"\\{HOST}\layerfs"),
+        format!(r"\\{HOST}\layerfs\1234567890abcdef1234567890abcdeF"),
+        format!(r"\\{HOST}\layerfs\1234567890abcdef1234567890abcdef\file"),
         ROOT.to_ascii_uppercase(),
         ROOT[..ROOT.len() - 1].to_owned(),
     ] {
@@ -112,4 +118,23 @@ fn cancellation_joins_even_with_a_partial_record() {
     drop(old);
     assert!(start.elapsed() < Duration::from_secs(3));
     TcpListener::bind(addr).unwrap();
+}
+
+#[test]
+fn a_lost_writable_unc_observes_the_listed_mount_only() {
+    let address = local();
+    let mut child = exit(false);
+    let root = format!(r"\\{HOST}\layerfs\1234567890abcdef1234567890abcdef");
+    let recovered = LostUnc::after_exit(&mut child, Path::new(&root), address.port()).unwrap();
+    let mut peer = Client::connect(address, 10, 10);
+    let mut other = Writer::new();
+    other.opaque(b"/1234567890abcdef1234567890abcdef");
+    assert_eq!(peer.call(MOUNT, 3, other.as_bytes()).0, 4);
+    let mut actual = Writer::new();
+    actual.opaque(b"/layerfs");
+    assert_eq!(peer.call(MOUNT, 3, actual.as_bytes()), (0, Vec::new()));
+    assert_eq!(peer.call(MOUNT, 4, &[]), (0, Vec::new()));
+    drop(peer);
+    recovered.wait().unwrap();
+    TcpListener::bind(address).unwrap();
 }

@@ -85,7 +85,8 @@ pub struct WindowsNfsEndpoint {
     pub unc: bool,
     /// Mode enforced by the server.
     pub read_only: bool,
-    /// Unlisted MNT path. Never log it or put it on a command line.
+    /// Private MNT path. For writable UNC only its parent can be listed.
+    /// Never log the path or put it on a command line.
     pub path: String,
 }
 impl fmt::Debug for WindowsNfsEndpoint {
@@ -172,6 +173,10 @@ impl WindowsNfsControl {
         })
     }
 }
+const PATH_BYTES: usize = 33;
+const WINDOWS_PARENT: &str = "/layerfs";
+const UNC_PATH_BYTES: usize = WINDOWS_PARENT.len() + PATH_BYTES;
+
 impl WindowsNfsEndpoint {
     /// Both Portmapper transports and the data socket use this IPv4
     /// address. GETPORT cannot distinguish exports by path.
@@ -184,17 +189,22 @@ impl WindowsNfsEndpoint {
     }
 
     /// Separate UNC discovery from every 127.0.0.x drive. The address
-    /// is public. The random share remains private to the controller.
+    /// is public. The complete path remains private to the controller.
     pub fn unc_host(token: WorkspaceToken) -> std::net::Ipv4Addr {
         let id = token.workspace.to_bytes();
         std::net::Ipv4Addr::new(127, 0, 1 + id[0] % 254, 1 + id[2] % 254)
     }
 
     fn check(&self) -> Result<(), ControlError> {
+        let path = if self.unc && !self.read_only {
+            self.path.strip_prefix(WINDOWS_PARENT).unwrap_or(&self.path)
+        } else {
+            &self.path
+        };
         if self.port == 0
             || (self.unc && self.letter.is_some())
-            || self.path.len() != 33
-            || !self.path.strip_prefix('/').is_some_and(|name| {
+            || path.len() != PATH_BYTES
+            || !path.strip_prefix('/').is_some_and(|name| {
                 name.bytes()
                     .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
             })
@@ -218,7 +228,7 @@ impl WindowsNfsReply {
         Ok(format!(
             r"\\{}\{}",
             WindowsNfsEndpoint::unc_host(self.token),
-            &endpoint.path[1..]
+            endpoint.path[1..].replace('/', r"\")
         ))
     }
 
@@ -234,7 +244,13 @@ impl WindowsNfsReply {
         } else if let Some(endpoint) = &self.endpoint {
             endpoint.check()?;
             if endpoint.unc {
-                out.byte(if endpoint.read_only { 7 } else { 8 })?;
+                // The longer writable offer has its own tag. Never let an
+                // older peer treat the public share as the private root.
+                out.byte(match (endpoint.read_only, endpoint.path.len()) {
+                    (true, _) => 7,
+                    (false, UNC_PATH_BYTES) => 12,
+                    _ => 8,
+                })?;
             } else if let Some(letter) = endpoint.letter {
                 out.byte(if endpoint.read_only { 4 } else { 5 })?;
                 out.byte(drive(letter)?)?;
@@ -256,9 +272,9 @@ impl WindowsNfsReply {
                 unmount_replies = Some(u64::from_be_bytes(input.array()?));
                 None
             }
-            tag @ (1 | 2 | 4 | 5 | 7 | 8) => {
+            tag @ (1 | 2 | 4 | 5 | 7 | 8 | 12) => {
                 let endpoint = WindowsNfsEndpoint {
-                    unc: matches!(tag, 7 | 8),
+                    unc: matches!(tag, 7 | 8 | 12),
                     letter: if matches!(tag, 4 | 5) {
                         Some(drive(input.byte()?)?)
                     } else {
@@ -266,9 +282,13 @@ impl WindowsNfsReply {
                     },
                     port: u16::from_be_bytes(input.array()?),
                     read_only: matches!(tag, 1 | 4 | 7),
-                    path: std::str::from_utf8(input.take(33)?)
-                        .map_err(|_| ControlError("Windows NFS path"))?
-                        .to_owned(),
+                    path: std::str::from_utf8(input.take(if tag == 12 {
+                        UNC_PATH_BYTES
+                    } else {
+                        PATH_BYTES
+                    })?)
+                    .map_err(|_| ControlError("Windows NFS path"))?
+                    .to_owned(),
                 };
                 endpoint.check()?;
                 Some(endpoint)

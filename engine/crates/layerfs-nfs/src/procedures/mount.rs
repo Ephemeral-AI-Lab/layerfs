@@ -1,5 +1,7 @@
 //! MOUNT program 100005 version 3 (RFC 1813 appendix I): one export, handed
-//! out by its path alone. No procedure tells the path.
+//! out by its private path. A Windows UNC parent lists only its public name.
+#[cfg(windows)]
+use super::unc::{Directory, HANDLE, SHARE};
 use crate::{
     kernel::Kernel,
     protocol::{
@@ -26,6 +28,8 @@ pub enum Answer {
 pub fn call(
     kernel: &Kernel,
     path: &str,
+    #[cfg(windows)] directory: Option<&Directory>,
+    #[cfg(windows)] granted: bool,
     procedure: u32,
     arguments: &mut Reader<'_>,
     out: &mut Writer,
@@ -41,6 +45,12 @@ pub fn call(
             if arguments.remaining() != 0 {
                 return Err(Accept::GarbageArguments);
             }
+            #[cfg(windows)]
+            if directory.is_some() && exported(asked, SHARE) {
+                // This is a public directory, never a Workspace grant.
+                out.u32(MNT3_OK).opaque(HANDLE).u32(1).u32(AUTH_UNIX);
+                return Ok(Answer::Other);
+            }
             if exported(asked, path) {
                 out.u32(MNT3_OK);
                 out.opaque(&kernel.encode(kernel.root()));
@@ -51,8 +61,12 @@ pub fn call(
                 Ok(Answer::Other)
             }
         }
-        // DUMP and EXPORT: empty lists.
+        // DUMP stays empty. EXPORT never includes the private path.
         2 | 5 => {
+            #[cfg(windows)]
+            if procedure == 5 && directory.is_some() {
+                out.bool(true).opaque(SHARE.as_bytes()).bool(false);
+            }
             out.bool(false);
             Ok(Answer::Other)
         }
@@ -60,7 +74,10 @@ pub fn call(
             let asked = arguments
                 .opaque(MNTPATHLEN)
                 .map_err(|_| Accept::GarbageArguments)?;
-            Ok(if arguments.remaining() == 0 && exported(asked, path) {
+            let matches = exported(asked, path);
+            #[cfg(windows)]
+            let matches = matches || (granted && directory.is_some() && exported(asked, SHARE));
+            Ok(if arguments.remaining() == 0 && matches {
                 Answer::Unmount
             } else {
                 Answer::Other

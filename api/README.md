@@ -11,7 +11,8 @@ A controller can also open an [optional Windows Shell view](crates/layerfs-shell
 for same-directory renames. The experimental
 [File Explorer entry](crates/layerfs-shell/README.md#open-in-desktop-file-explorer)
 requires the registered LayerFS folder in the same interactive logon.
-Ordinary Explorer paths can still return Windows error 17.
+Ordinary path renames use the full [writable UNC root](../docs/architecture/api/sdk/windows-nfs.md#renaming-through-windows)
+directly and require no Shell component.
 The package table below describes the released Unix surface.
 
 `api/` holds the JavaScript package `@layerfs/node` (in [`node/`](node)), the

@@ -92,9 +92,11 @@ receipt. Neither endpoint delivery nor the first MOUNT reply establishes a
 Windows drive mapping.
 
 The [UNC offer](../../engine/daemon/control-calls.md#letterless-unc)
-has a distinct mode and no letter. The caller constructs its private root
-from the authenticated offer, ensures the Windows writes are flushed and
-closed, verifies the server view and sends ClosedUnc exactly once. This
+has a distinct mode and no letter. The caller takes the entire private
+path from the authenticated offer. For a writable attachment the path
+includes the private child below `\\host\layerfs`. The caller flushes and
+closes its Windows writers, verifies the server view and sends ClosedUnc
+exactly once. This
 mode cannot claim drive ownership or be substituted for a direct connection.
 An optional ObserveUnc sample carries a reply count and no endpoint. The
 channel rejects a different token, mount or reply kind. Probes can affect

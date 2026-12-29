@@ -9,8 +9,8 @@ the original name and the proposed new name, including any extension.
 
 The [desktop entry](#open-in-desktop-file-explorer) can request a LayerFS
 folder in File Explorer when the same user's registered component and
-desktop support it. Opening the ordinary NFS path still uses the Windows
-filesystem handler and may report error 17. This package installs no class,
+desktop support it. The [ordinary writable UNC path](../../../docs/architecture/api/sdk/windows-nfs.md#renaming-through-windows)
+uses the Windows filesystem handler directly. This package installs no class,
 drive, service or menu. The CLI and SDK call table
 have no new command. See the [architecture](../../../docs/architecture/api/front-ends/README.md#windows-shell-view).
 

@@ -54,6 +54,15 @@ impl<'a> Reader<'a> {
         }
         self.fixed(length)
     }
+    /// Inspect the Windows UNC directory handle without consuming the
+    /// caller's arguments for the ordinary NFS dispatcher.
+    #[cfg(windows)]
+    pub(crate) fn preview(&self) -> Self {
+        Self {
+            data: self.data,
+            at: self.at,
+        }
+    }
     /// The bytes not yet decoded.
     pub fn remaining(&self) -> usize {
         self.data.len() - self.at

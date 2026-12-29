@@ -112,7 +112,12 @@ impl Service {
                 owner.kernel_mount(route, root)
             })
             .map_err(Stop::from_failure)?;
-        let started = export_path().and_then(|path| {
+        let started = export_path().and_then(|mut path| {
+            // Expose only a fixed, empty parent to Windows share discovery.
+            // The existing random name is still private to the controller.
+            if target == Target::Unc && access != WindowsNfsAccess::ReadOnly {
+                path.insert_str(0, "/layerfs");
+            }
             let mut config = ExportConfig::writable(path, uid, gid);
             config.read_only = access == WindowsNfsAccess::ReadOnly;
             config.windows_client = target != Target::Direct;
@@ -359,7 +364,7 @@ impl Service {
                         || !binding.pending_nfs.as_ref().is_some_and(|active| {
                             active.mount.owner_id() == mount
                                 && active.target == target
-                                // A client can already have the first MNT reply.
+                                // A client can already have the root handle.
                                 // Only the final drain, outside the registry lock,
                                 // checks that its worker actually completed.
                                 && (target == Target::Direct || active.server.mount_reply_pending_or_sent())

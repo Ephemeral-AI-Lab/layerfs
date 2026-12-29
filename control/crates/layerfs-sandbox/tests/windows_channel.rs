@@ -46,6 +46,13 @@ fn unc(read_only: bool) -> WindowsNfsReply {
     result
 }
 
+fn writable_child() -> WindowsNfsReply {
+    let mut response = unc(false);
+    response.endpoint.as_mut().unwrap().path =
+        "/layerfs/abcdef0123456789abcdef0123456789".to_owned();
+    response
+}
+
 fn observed(mount: u64, n: u64) -> WindowsNfsReply {
     WindowsNfsReply {
         unmount_replies: Some(n),
@@ -125,6 +132,8 @@ fn each_stage_matches_only_its_own_reply() {
         (Step::Finish(6), closed(6)),
         (Step::Unc { read_only: true }, unc(true)),
         (Step::Unc { read_only: false }, unc(false)),
+        (Step::Unc { read_only: false }, writable_child()),
+        (Step::ForRename(6), writable_child()),
         (Step::ClosedUnc(6), closed(6)),
         (Step::ObserveUnc(6), observed(6, 0)),
         (Step::ForRename(6), unc(false)),
@@ -665,7 +674,9 @@ mod live {
         let child = wire.lookup(&parent, b"draft").unwrap().0;
         let file = wire.lookup(&child, b"item.txt").unwrap().0;
         let kept = wire.lookup(&child, b"occupied").unwrap().0;
-        let other = PathBuf::from(format!(r"\\{host}\{}x", &ep.path[1..]));
+        let private = ep.path.strip_prefix("/layerfs/").unwrap();
+        let parent_only = PathBuf::from(format!(r"\\{host}\layerfs"));
+        let other = parent_only.join(format!("{private}x"));
         let refused = [
             (source.clone(), dir.join("wrong")),
             (source.clone(), root.join("wrong")),
@@ -673,6 +684,7 @@ mod live {
             (source.clone(), before.join(r".\other")),
             (source.clone(), before.join("ITEM.txt")),
             (source.clone(), before.join("LPT1")),
+            (source.clone(), parent_only.join(r"reports\draft\wrong")),
             (source.clone(), other.join(r"reports\draft\wrong")),
             (other.join(r"reports\draft\name"), target.clone()),
             (source.clone(), PathBuf::from("leaf")),
@@ -682,7 +694,7 @@ mod live {
         for (old, new) in refused {
             let err = api.rename_unc_paths(token, mount, &old, &new).unwrap_err();
             assert_eq!(err.code, "InvalidInput");
-            assert!(!format!("{err:?}").contains(&ep.path[1..]));
+            assert!(!format!("{err:?}").contains(private));
         }
         let err = api
             .rename_unc_paths(token, mount, &source, &collision)
@@ -732,7 +744,7 @@ mod live {
                 )
                 .unwrap_err();
             assert_eq!(err.code, "InvalidInput");
-            assert!(!format!("{err:?}").contains(&ep.path[1..]));
+            assert!(!format!("{err:?}").contains(private));
             assert!(wire.lookup(&child, b"final report.txt").unwrap().0 == file);
             assert_eq!(wire.lookup(&child, b"stale.txt").err(), Some(2));
             println!("CHECK SDK refused a released letter");
@@ -854,4 +866,69 @@ fn only_checked_letterless_offers_have_a_private_unc_root() {
     response.endpoint.as_mut().unwrap().letter = None;
     response.endpoint.as_mut().unwrap().path.push_str("/more");
     assert!(response.unc_root().is_err());
+}
+
+#[test]
+fn only_writable_unc_can_have_a_separate_public_directory() {
+    let response = writable_child();
+    let child = "abcdef0123456789abcdef0123456789";
+    assert_eq!(
+        response.unc_root().unwrap(),
+        format!(r"\\127.0.8.8\layerfs\{child}")
+    );
+    let text = format!("{response:?}");
+    assert!(!text.contains(&NAME[1..]) && !text.contains(child));
+    for path in [
+        format!("{NAME}{NAME}"),
+        format!("//layerfs/{child}"),
+        format!("/layerfs/{}", child.to_ascii_uppercase()),
+        format!("/layerfs/{}", &child[..31]),
+        format!("/layerfs/{child}/more"),
+        format!("/layerfs//{child}"),
+        format!("/other/{child}"),
+        format!("/LAYERFS/{child}"),
+        format!("{NAME}/{}", child.to_ascii_uppercase()),
+        format!("{NAME}/{}", &child[..31]),
+        format!("{NAME}/{child}/more"),
+        format!("{NAME}//{child}"),
+        format!(r"{NAME}\{child}"),
+    ] {
+        let mut bad = response.clone();
+        bad.endpoint.as_mut().unwrap().path = path;
+        assert!(bad.unc_root().is_err());
+    }
+    let mut ro = response;
+    ro.endpoint.as_mut().unwrap().read_only = true;
+    assert!(ro.unc_root().is_err());
+}
+
+#[test]
+fn a_writable_child_cannot_decode_as_a_single_component_offer() {
+    for (value, tag) in [(writable_child(), 12), (unc(false), 8), (unc(true), 7)] {
+        let path_len = value.endpoint.as_ref().unwrap().path.len();
+        let answer = Answer {
+            id: 1,
+            reply: Reply::WindowsNfs(value),
+        };
+        let bytes = answer.encode().unwrap();
+        assert_eq!(Answer::decode(&bytes).unwrap(), answer);
+        // The discriminant precedes a two-byte port and the final path.
+        let at = bytes.len() - path_len - 3;
+        assert_eq!(bytes[at], tag);
+        for wrong in [7, 8, 12, 255] {
+            if wrong != tag && (tag == 12 || wrong == 12 || wrong == 255) {
+                let mut other = bytes.clone();
+                other[at] = wrong;
+                assert!(Answer::decode(&other).is_err());
+            }
+        }
+        for end in at..bytes.len() {
+            assert!(Answer::decode(&bytes[..end]).is_err());
+        }
+        if tag == 12 {
+            let mut broken = bytes.clone();
+            broken[at + 4] = b'L';
+            assert!(Answer::decode(&broken).is_err());
+        }
+    }
 }

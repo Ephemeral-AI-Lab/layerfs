@@ -47,7 +47,19 @@ impl Offered {
             .strip_prefix(&format!(r"\\{host}\"))
             .unwrap()
             .to_owned();
-        assert!(share.len() == 32 && share.bytes().all(|b| b.is_ascii_hexdigit()));
+        let valid = |name: &str| {
+            name.len() == 32
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        };
+        if writable {
+            let (public, private) = share.split_once('\\').unwrap();
+            assert!(public == "layerfs" && valid(private));
+        } else {
+            assert!(valid(&share));
+        }
+        let share = share.replace('\\', "/");
         let port = u16::try_from(offer.get_int("port").unwrap()).unwrap();
         println!("CHECK CLI offered namespace {namespace}");
         for program in [client::MOUNT, client::NFS] {
@@ -114,6 +126,9 @@ impl Offered {
         let held = daemon.state.join(format!("{namespace}.sqlite"));
         assert!(held.is_file());
         daemon.check_trace(&self.share);
+        if let Some((_, private)) = self.share.split_once('/') {
+            daemon.check_trace(private);
+        }
         println!("CHECK CLI NOT_CLEANED overlay {namespace}");
     }
 }

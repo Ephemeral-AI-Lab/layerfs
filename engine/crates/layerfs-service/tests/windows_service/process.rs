@@ -672,7 +672,9 @@ fn unc_endpoint_ends_only_after_exact_ack_and_preserves_mode_after_commit() {
     ));
     let ep = w.endpoint.unwrap();
     assert!(ep.unc && !ep.read_only && ep.letter.is_none());
-    assert!(path == format!(r"\\{head}\{}", &ep.path[1..]));
+    let (public, private) = ep.path[1..].split_once('/').unwrap();
+    assert!(public == "layerfs" && private.len() == 32);
+    assert!(path == format!(r"\\{head}\{public}\{private}"));
     // A valid GETPORT from a client that closes without reading the
     // datagram must leave discovery available for the following clients.
     let leaving = UdpSocket::bind((head, 0)).unwrap();
@@ -710,7 +712,18 @@ fn unc_endpoint_ends_only_after_exact_ack_and_preserves_mode_after_commit() {
         matches!(app.call(close(token,w.mount)),Reply::Refused(r) if r.code==ControlCode::Invalid)
     );
     let mut writer = Client::connect((head, ep.port).into(), 501, 20);
+    let outer = writer.mnt("/layerfs");
+    assert!(matches!(
+        writer.lookup(&outer, b"other"),
+        Err(super::client::NOENT)
+    ));
+    assert!(
+        matches!(app.call(close(token,w.mount)),Reply::Refused(r) if r.code==ControlCode::Invalid)
+    );
+    let admitted = writer.lookup(&outer, private.as_bytes()).unwrap().0;
+    assert_ne!(admitted, outer);
     let root = writer.mnt(&ep.path);
+    assert_eq!(admitted, root);
     let file = writer.touch(&root, b"data", 0o644).unwrap().handle;
     writer.write_all(&file, 0, b"from UNC", 8);
     writer.commit(&file).unwrap();

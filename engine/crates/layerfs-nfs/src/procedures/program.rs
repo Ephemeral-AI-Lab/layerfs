@@ -252,18 +252,7 @@ pub fn call(
             mutation::call(kernel, procedure, arguments, out, tickets, verifier).map_err(garbage)
         }
         2 | 7..=15 | 21 => {
-            // Each changing procedure's failure carries wcc_data (two absent
-            // optional fields) per directory it names; LINK also its object's
-            // post_op_attr.
-            let absent = match procedure {
-                14 => 4,
-                15 => 3,
-                _ => 2,
-            };
-            out.u32(Status::RoFs.code());
-            for _ in 0..absent {
-                out.bool(false);
-            }
+            read_only(procedure, out);
             Ok(())
         }
         _ => Err(Accept::ProcedureUnavailable),
@@ -309,7 +298,7 @@ fn read(kernel: &Kernel, serial: u64, offset: u64, count: u32) -> Result<(Vec<u8
     }
 }
 /// FSSTAT, FSINFO and PATHCONF results after the object's attributes.
-fn filesystem(procedure: u32, out: &mut Writer) {
+pub(super) fn filesystem(procedure: u32, out: &mut Writer) {
     match procedure {
         18 => {
             out.u64(DECLARED_BLOCKS * BLOCK_BYTES);
@@ -340,5 +329,20 @@ fn filesystem(procedure: u32, out: &mut Writer) {
             out.bool(false); // case_insensitive
             out.bool(true); // case_preserving
         }
+    }
+}
+
+pub(super) fn read_only(procedure: u32, out: &mut Writer) {
+    // Each changing procedure's failure carries wcc_data (two absent
+    // optional fields) per directory it names; LINK also its object's
+    // post_op_attr.
+    let absent = match procedure {
+        14 => 4,
+        15 => 3,
+        _ => 2,
+    };
+    out.u32(Status::RoFs.code());
+    for _ in 0..absent {
+        out.bool(false);
     }
 }

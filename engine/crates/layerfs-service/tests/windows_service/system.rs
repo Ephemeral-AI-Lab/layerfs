@@ -738,3 +738,82 @@ mod carried_write {
         app.process.terminate();
     }
 }
+
+// No direct NFS MNT here. A direct reader could accidentally satisfy the
+// grant needed to close the system client, hiding a broken Windows LOOKUP.
+#[test]
+#[ignore = "private PostgreSQL, ordinary Windows Client for NFS, default IDs, two loopback port 111 slots"]
+fn system_unc_root_renames_without_a_direct_mount() {
+    assert!(std::env::var("LAYERFS_TEST_WINDOWS_UNC").is_ok_and(|v| v == "default-ids"));
+    let url = std::env::var("LAYERFS_TEST_POSTGRES_URL").unwrap();
+    let pid = std::process::id();
+    let schema = format!("unc_root_{pid}");
+    let branch = seed(&PostgresSelection::new(&url, &schema));
+    let home = std::env::temp_dir().join(format!("win-nfs-{pid}-root"));
+    fs::create_dir(&home).unwrap();
+    let first = home.join("first");
+    let mut app = system_client(&url, &schema, &first);
+    let before = app.process.0.id();
+    let token = app.bind(branch, 120);
+    let (id, root, _) = offer_unc(&mut app, token, false);
+
+    publish_file(&root, b"at the root");
+    let dir = root.join("before");
+    fs::create_dir(&dir).unwrap();
+    publish_file(&dir, b"nonempty");
+    let mut failed = Vec::new();
+    let mut paths = Vec::new();
+    for (old, new, folder, bytes) in [
+        ("shared", "finished.txt", false, b"at the root".as_slice()),
+        ("before", "after", true, b"nonempty".as_slice()),
+    ] {
+        let attempt = fs::rename(root.join(old), root.join(new));
+        let (present, missing, code) = match attempt {
+            Ok(()) => (new, old, 0),
+            Err(error) => {
+                failed.push((old, error.raw_os_error()));
+                (old, new, error.raw_os_error().unwrap_or(-1))
+            }
+        };
+        println!("CHECK root rename {old} {code}");
+        let file = if folder {
+            PathBuf::from(present).join("shared")
+        } else {
+            PathBuf::from(present)
+        };
+        assert_eq!(fs::read(root.join(&file)).unwrap(), bytes);
+        assert!(!root.join(missing).try_exists().unwrap());
+        paths.push((file, missing, bytes));
+    }
+    release_unc(&mut app, token, id, root.join(&paths[0].0));
+    let Reply::Committed(CommitOutcome::Committed {
+        record,
+        displaced: None,
+    }) = app.call(publish(token))
+    else {
+        panic!("missing root rename Commit")
+    };
+    app.close(token, &first);
+    app.process.terminate();
+    drop(app);
+    let next = home.join("restart");
+    let mut app = system_client(&url, &schema, &next);
+    assert_ne!(app.process.0.id(), before);
+    let token = app.bind(branch, 121);
+    assert!(
+        matches!(app.call(Request::Status(token)),Reply::Status(s) if s.binding.branch.head_commit==Some(record.id))
+    );
+    let (id, root, _) = offer_unc(&mut app, token, true);
+    for (file, missing, bytes) in &paths {
+        assert_eq!(fs::read(root.join(file)).unwrap(), *bytes);
+        assert!(!root.join(missing).try_exists().unwrap());
+    }
+    release_unc(&mut app, token, id, root.join(&paths[0].0));
+    app.close(token, &next);
+    app.process.terminate();
+    println!("CHECK root namespace after restart {:?}", record.id);
+    assert!(
+        failed.is_empty(),
+        "ordinary Windows root rename failures {failed:?}"
+    );
+}

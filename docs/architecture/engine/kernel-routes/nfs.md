@@ -62,8 +62,8 @@ over UDP and TCP on the same port. It advertises the TCP port for MOUNT3
 and NFSv3 only. It cannot register other services, forward calls or return
 the export path. An occupied socket refuses publication. Discovery is off
 by default. The [daemon's opt-in discovery stage](../daemon/control-calls.md#optional-discovery-for-the-controller)
-keeps the advertised export separate from direct completion. The
-MOUNT handler identifies a grant only for the configured path. The
+keeps the advertised export separate from direct completion. A private
+MNT or an exact private child LOOKUP can grant the Workspace root. The
 controller can enter a drain during that reply. The worker counts each
 pending grant until its send fails or the record completes. Only a
 successful write publishes the grant required for a clean release.
@@ -72,14 +72,36 @@ A temporary socket error during discovery drops just that UDP datagram or
 pending TCP connection. The mapper never resends a reply. A failed listener
 still prevents a clean detach.
 
+For a writable Windows UNC, the redirector needs a listed share to
+recognize two ordinary paths on the same volume. On the tested client,
+an empty MOUNT EXPORT list let reads succeed but a path rename returned
+Windows error 17 before the server received RENAME. The
+[Windows directory](../../../../engine/crates/layerfs-nfs/src/procedures/unc.rs)
+provides a fixed `/layerfs` parent. MOUNT EXPORT lists only this name.
+DUMP stays empty. No Workspace name, path component or handle appears in
+the list. Other export modes keep empty lists for both procedures.
+
+MNT of the public parent returns a constant, read-only directory handle,
+distinct from every Workspace handle. READDIR and READDIRPLUS have no
+entries. ACCESS admits only read and lookup. Attempts to change the
+directory fail with `NFS3ERR_ROFS`. Only the exact private child name in
+a complete LOOKUP or the entire private path in MNT can return the
+Workspace root. A public MNT cannot qualify a drain. The
+[wire tests](../../../../engine/crates/layerfs-nfs/tests/windows_export/unc.rs)
+compare the public replies across distinct private names. Anyone who
+obtains the private path can use it on this host. Loopback and AUTH_SYS
+do not establish Windows account isolation.
+
 On read-only Windows UNC and drive exports, fattr3 masks all three write
 bits so the redirector sees a read-only object. The NFS procedures still
 enforce read-only policy. Direct clients and stored inode modes are unchanged.
 
 On Windows, MNT requires a complete path argument without trailing data.
-Each export counts successful reply writes to complete UMNT calls naming
-its path, using the same trailing slash rule as MNT. UMNTALL and calls
-for other paths do not count. The worker publishes both observations
+An export counts successful replies to complete UMNT calls naming its
+private path, using the same trailing slash rule as MNT. Once the server
+has sent the Workspace root, it also counts the Windows redirector's UMNT
+for the fixed parent of that writable UNC. UMNTALL and other paths do not
+count. The worker publishes both observations
 after completing that record. A sampled change locates publication of the
 count, which may follow the send. Buffered successors still prevent a seal.
 Neither a probe nor a later increment identifies the client or proves the
@@ -193,6 +215,11 @@ different fixtures (127.0.99.99 and 127.0.100.100). Each compares handles
 and verifies the published namespace after a daemon restart. A failed
 Windows rename must fail that test even when the original name survives
 Commit. No failed operation is repeated or translated into copy and delete.
+`system_unc_root_renames_without_a_direct_mount` uses 127.0.121.121 and
+127.0.122.122 for a file and a nonempty directory at the root. It uses
+only the system client for data access. An independent MNT would mask a
+missing grant on Windows LOOKUP. It checks the exact Commit, bytes, new
+names and absence of the old names after restarting the service.
 The [Windows controller tests](../../api/sdk/windows-nfs.md#checks-and-limits)
 separately exercise an explicit handle-based rename on a fresh export.
 
@@ -218,8 +245,11 @@ exit on that handle and binds only the former high TCP port on its exact
 UNC loopback address. No portmapper, NFS server, mount grant, Store or
 Workspace is created. A bind conflict is final.
 
-Only the complete MOUNT v3 UMNT naming that export and a subsequent
-argument-free UMNTALL from the same loopback IP can complete the observer.
+The controller supplies the complete original UNC path. For a writable
+`\\host\layerfs\<private>` offer the redirector unmounts `/layerfs`.
+For a single-component offer it unmounts that component. Only a complete
+MOUNT v3 UMNT for the expected name on that socket followed by an
+argument-free UMNTALL from the same loopback IP completes the observer.
 Windows can use different connections for them. The latter has no name,
 so on its own it is never evidence of a specific release. The old observer
 has no mount table to clear. It cannot affect a live export's state or its
@@ -254,7 +284,7 @@ socket to check that the worker has stopped.
 | `Server::start` | Starts the accept thread; one connection serves one call at a time, in arrival order | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 | `ExportConfig` | `path` (what MNT accepts: [Who can reach an export](#who-can-reach-an-export)), `uid`/`gid` shown on every inode, `read_only`, `refuse_apple_double`, `lookups_held`, `companion_spill_dir`, `companion_resident_bytes`, `companions_held`; `writable(path, uid, gid)` is the default. It has no `Debug`, which would print the path | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 | `Server::stop` | Stop accepting, shut down and join every connection, then `Kernel::release`: descriptors first, then lookup references. The engine mount stays with the caller. The accept thread is woken by a connection of the export's own, for which it keeps one spare descriptor; the wake is repeated until that thread has ended, so a connect that fails for a moment does not leave the stop waiting | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
-| `CONNECTIONS_HELD` | 16 connections at once, counted after the ended ones are forgotten. With all of them taken, a new one takes the place of the oldest that has not named the export: sent MNT or UMNT of its path, or an NFS call on a handle of it. When every one has, the new one is closed as soon as it is accepted, with no thread. The host's client keeps one for NFS, opens a short one for MNT and UMNT, and may leave an old one behind for a moment when it reconnects. When an accept or the copy of a connection's descriptor fails (the process is out of descriptors), the ended connections are forgotten too, and the next accept waits 50 ms | `accept_loop` in [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
+| `CONNECTIONS_HELD` | 16 connections at once, counted after the ended ones are forgotten. With all of them taken, a new one takes the place of the oldest that has not named the export: sent MNT or UMNT for its private path, a Windows LOOKUP of the exact private child, or an NFS call on a Workspace handle. When every one has, the new one is closed as soon as it is accepted, with no thread. The host's client keeps one for NFS, opens a short one for MNT and UMNT, and may leave an old one behind for a moment when it reconnects. When an accept or the copy of a connection's descriptor fails (the process is out of descriptors), the ended connections are forgotten too, and the next accept waits 50 ms | `accept_loop` in [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 | `Kernel` | What a FUSE kernel would hold for a stateless client: one lookup reference per handed-out serial, implicit file and directory descriptors with the facts last published through them, a parent index for `..` | [`references.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/references.rs) |
 | Verifier | One WRITE/COMMIT verifier per export, from the clock and process id under a random key | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 | Futures | Run to completion on the connection thread; not ready parks the thread until woken | [`wait.rs`](../../../../engine/crates/layerfs-vfs/src/ports/wait.rs) |
@@ -639,7 +669,7 @@ or container, where the environment is passed differently.
 | On macOS every helper is the daemon's child, and macOS judges a process's access to a network volume (an NFS mount is one) by its responsible process, which the daemon inherits from the process that started it: the first host mount of its Store, made by whichever agent or terminal ran it. So the caller of an unmount does not decide whether macOS lets the daemon's `umount` through, and a caller's own `umount` of the same path can pass where the daemon's is refused. On 2026-12-13 the System Policy refused `file-unmount` to one daemon's `umount` for about 20 minutes without asking TCC, while the callers' own `umount` passed; its Workspaces stayed `Retained(Detach)` until a later `--force` asked again (#1230). The daemon is started with the starter's responsibility; nothing in LayerFS changes it (#1243). | `Mounter::host` in [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs), the process backend's [`create.rs`](../../../../control/crates/layerfs-sandbox/src/backend/process/instance/create.rs) |
 | A helper past `KILL` and `REAP_WAIT` is reaped in the background by the shared retained queue, with nothing waiting for it or signalling twice. | [`process/retained.rs`](../../../../engine/crates/layerfs-os/src/process/retained.rs) |
 
-| MOUNT procedure | Answer |
+| Unix MOUNT procedure | Answer |
 | --- | --- |
 | 0 `NULL`, 4 `UMNTALL` | Empty success |
 | 1 `MNT` | The export's path (trailing slashes ignored): `MNT3_OK`, root handle, `AUTH_UNIX`; else `MNT3ERR_NOENT` |
@@ -657,7 +687,9 @@ Forced teardown on this route is in
 
 ### Who can reach an export
 
-The export listens on `127.0.0.1`. Its path is what admits a client:
+For the [Windows TCP export](#windows-tcp-export), the client needs the
+private path to reach Workspace data. The following rules cover the Unix
+host export on `127.0.0.1`.
 
 | Rule | Source |
 | --- | --- |

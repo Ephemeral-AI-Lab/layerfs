@@ -217,9 +217,10 @@ the first returned name describes the current mapping. The raw target stays
 private to the controller and can contain an export capability. The query
 cannot reserve a slot or pin it across a later filesystem operation.
 
-For an existing DOS alias, the rename controller admits only
-`\??\UNC\<host>\<share>` with at most one final separator. The host and
-entire share must match the authenticated writable UNC offer. After the
+For an existing DOS alias, the rename controller admits only the exact
+offered root with at most one final separator. A writable offer for
+`\??\UNC\<host>\layerfs\<private>` requires all three components.
+An alias to the listed parent alone cannot select a Workspace. After the
 controller opens the source by UNC and checks the live attachment, it
 queries the same letter again and compares the original target including
 its spelling. An unknown or changed target prevents the rename. This
@@ -232,13 +233,18 @@ carries a Workspace token and an explicit access mode or a nonzero mount
 number to finish. Discover and Detached also carry the same uppercase
 drive slot. The codec rejects other slots, unknown stages and incomplete
 frames. The initial offer and a matching ForRename reply (step 11)
-carry the loopback TCP port and one private 32-hex path component.
-Debug formatting omits the path. Status and ObserveUnc omit the endpoint.
+carry the loopback TCP port and a private path. Reply tag 12 carries the
+41 bytes of `/layerfs/<private>` for a writable UNC. The final component
+is 32 lowercase hexadecimal digits. Read-only UNC (7), earlier writable
+UNC (8), direct and drive records keep their 33-byte single-component
+paths. Unknown reply tags fail decoding. Deploy the controller and service
+together. Debug formatting omits the path. Status and ObserveUnc omit the endpoint.
 The controller checks the token, mount, UNC mode and writable access.
 
 [The audited rename operation](../../../../engine/crates/layerfs-os/src/windows_rename.rs)
 opens a synchronous file or directory on that exact share under the current
-user. It holds the parent handles, rejects reparse points and rechecks
+user. It holds every parent below the share, including the private
+directory of a writable offer, rejects reparse points and rechecks
 the attachment before using NtSetInformationFile with FileRenameInformation
 once. The counted destination is one ASCII name. RootDirectory and the
 replace flags are zero. The [controller](../../control/sandboxes/daemon-channel-and-exec.md)
