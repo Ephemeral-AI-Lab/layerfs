@@ -177,7 +177,7 @@ fn record(
     let manifests = main.manifests(store, &project.name, restored)?;
     let entry = existing
         .unwrap_or_else(|| ProjectRecord::found(store, &project.name, project.stack.clone()));
-    let mut record = merge_rebuilt(entry, &project.stack, manifests);
+    let mut record = merge_rebuilt(entry, &project.stack, manifests)?;
     // the record's own time: a restored project's is when it was restored
     if record.created().is_none() {
         record = record.created_now();
@@ -189,7 +189,20 @@ fn merge_rebuilt(
     mut record: ProjectRecord,
     stack: &SdkValue,
     (manifest, installed): (SdkValue, SdkValue),
-) -> ProjectRecord {
+) -> Result<ProjectRecord> {
+    if let Some(op) = record.op().filter(|op| op.name() == super::intent::INIT) {
+        if op.owner_alive()
+            || !record.recoverable_install(&op)
+            || record
+                .stack_id()
+                .is_some_and(|id| stack != &SdkValue::text(hex(id.as_slice())))
+        {
+            return Err(refused(
+                "Conflict",
+                "cannot attribute rebuilt Stack to Init",
+            ));
+        }
+    }
     if record.field("folder").is_none() {
         if let Some(folder) = record
             .op()
@@ -202,10 +215,10 @@ fn merge_rebuilt(
     if record.field("stack").is_none() {
         record = record.with("stack", stack.clone());
     }
-    record
+    Ok(record
         .without(layerfs_home::record::intent::FIELD)
         .with("manifest", manifest)
-        .with("installed", installed)
+        .with("installed", installed))
 }
 
 /// True when `record` holds what `discovery::project` reads: a `manifest`
@@ -299,7 +312,7 @@ fn match_rebuilt(
         return Ok(None);
     };
     let manifests = main.manifests(store, name, restored)?;
-    Ok(Some(merge_rebuilt(existing, &item.stack, manifests)))
+    merge_rebuilt(existing, &item.stack, manifests).map(Some)
 }
 
 /// A record repair needs: it holds no `op` (and is not [`complete`]), or holds
@@ -413,7 +426,7 @@ pub fn repair_project(
     if current.as_ref().map(ProjectRecord::to_record) != Some(existing.to_record()) {
         return Ok(None);
     }
-    let updated = merge_rebuilt(existing, &stack, manifests);
+    let updated = merge_rebuilt(existing, &stack, manifests)?;
     updated.write(home)?;
     Ok(Some(updated))
 }
