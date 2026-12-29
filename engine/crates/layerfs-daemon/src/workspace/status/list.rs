@@ -63,6 +63,7 @@ impl Service {
                             value.activity(),
                             value.kernel.block(),
                             value.broken(),
+                            value.retirement.is_some(),
                         ))
                     }
                     _ => None,
@@ -72,20 +73,28 @@ impl Service {
         };
         let views = copies
             .into_iter()
-            .map(|(workspace, binding, state, kernel, broken)| {
+            .map(|(workspace, binding, state, kernel, broken, retired)| {
                 let route = workspace.route();
-                // An observation: it leaves queued maintenance queued (#679).
-                let observed = self
-                    .job(route, |client, route| client.observe_state(route))
-                    .ok();
-                let pending = matches!(workspace.has_pending_merge(), Ok(true));
+                // Keep retiring generations visible without waiting on their
+                // overlay owner or a Commit that still owns the merge state.
+                let (observed, pending) = if retired {
+                    (None, false)
+                } else {
+                    let observed = self
+                        .job(route, |client, route| client.observe_state(route))
+                        .ok();
+                    (observed, matches!(workspace.has_pending_merge(), Ok(true)))
+                };
                 WorkspaceView {
                     workspace: layerfs_store_service::lookup::hex(&workspace.identity().to_bytes()),
                     namespace: route.namespace(),
                     activity: activity(state),
                     mounted: kernel.phase == MountPhase::Ready,
                     broken,
-                    directory: kernel.ready.map(|ready| ready.directory),
+                    directory: kernel
+                        .ready
+                        .filter(|_| !kernel.detached)
+                        .map(|r| r.directory),
                     revision: observed.map(|s| s.revision),
                     dirty: observed.map(|s| (s.dirty_inodes, s.dirty_directory_entries)),
                     pending_merge: pending

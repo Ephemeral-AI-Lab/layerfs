@@ -637,7 +637,8 @@ $ layerfs workspace commit tests:agent -m 'test output'
 ### workspace.unmount
 
 Permanently destroy this Workspace. Commit first to preserve changes.
-Unmount stops its commands and can lose all uncommitted work, including
+Unmount revokes this Workspace, attempts detach, then stops its commands.
+A refusal before revocation leaves commands running. Unmount can lose all uncommitted work, including
 writes still in the kernel cache. It does not publish or repair a Commit.
 
 ```text

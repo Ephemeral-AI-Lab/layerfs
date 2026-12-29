@@ -849,6 +849,74 @@ fn runs(count: &Path) -> usize {
     fs::read_to_string(count).map_or(0, |text| text.lines().count())
 }
 
+/// An exit status of zero alone must never release the only export.
+#[test]
+fn successful_helpers_need_mount_table_confirmation() {
+    let base = base("zero-exit");
+    drop(fs::remove_dir_all(&base));
+    fs::create_dir_all(base.join("src")).unwrap();
+    fs::create_dir_all(base.join("mounts")).unwrap();
+    fs::write(base.join("src/file"), b"fixture").unwrap();
+    let table = base.join("mount.table");
+    let rig = rig::Rig::new(
+        &base.join("src"),
+        &base.join("work"),
+        Duration::from_secs(5),
+    );
+    let mut config = ExportServingConfig::new(
+        base.join("mounts"),
+        501,
+        20,
+        Mounter {
+            mount: Helper(vec![
+                "sh".into(),
+                "-c".into(),
+                "echo \"$1\" > \"$2\"".into(),
+                "mount".into(),
+                "{dir}".into(),
+                table.display().to_string(),
+            ]),
+            force: Helper::words("true").unwrap(),
+            flush: None,
+        },
+    );
+    config.mount_table = Some(table.clone());
+    let service = rig.service(Arc::new(ExportServing::start(config)));
+    let (token, directory) = attached(&service, rig.branch, 44);
+    assert_eq!(fs::read_to_string(&table).unwrap().trim(), directory);
+
+    // Forced teardown may not close a still-listed export.
+    assert!(
+        matches!(force(&service, token), Err(Failure::Retained(ref kept))
+        if !kept.detached && kept.force_admitted && kept.detail.contains("still mounted"))
+    );
+    assert_eq!(service.workspaces(), Some(1));
+    assert!(Path::new(&directory).is_dir());
+
+    // An explicit retry can complete once the table confirms removal.
+    fs::write(&table, b"").unwrap();
+    assert!(matches!(
+        force(&service, token),
+        Ok(Reply::ForceUnmounted(_))
+    ));
+    assert!(!Path::new(&directory).exists());
+    assert_eq!(service.workspaces(), Some(0));
+
+    // A table read error after a zero exit leaves the original export held.
+    let (token, directory) = attached(&service, rig.branch, 45);
+    fs::remove_file(&table).unwrap();
+    fs::create_dir(&table).unwrap();
+    assert!(
+        matches!(force(&service, token), Err(Failure::Retained(ref kept))
+        if !kept.detached && !kept.force_admitted && kept.detail.contains("cannot verify detach"))
+    );
+    assert_eq!(service.workspaces(), Some(1));
+    assert!(Path::new(&directory).is_dir());
+    drop(service);
+    drop(rig);
+    fs::remove_dir_all(base).unwrap();
+}
+
 /// A forced client unmount that fails without `busy` while the host still
 /// lists the mount (macOS `umount -f` that cannot reach the mount point,
 /// #1230) keeps `Retained(Detach)` with `detach: Failed` and what the helper
@@ -1065,4 +1133,82 @@ fn killed_force_helper(label: &'static str, seed: u8, kill: Kill) {
         .recv_timeout(Duration::from_secs(10))
         .expect("bounded test timed out");
     worker.join().unwrap();
+}
+
+/// Attaching an NFS export on a broken Workspace must refuse with
+/// `workspace:broken` before launching any mount helper, matching FUSE.
+#[test]
+fn attach_export_refuses_broken_workspace_without_running_mount_helper() {
+    let base = base("attach-broken");
+    drop(fs::remove_dir_all(&base));
+    fs::create_dir_all(base.join("src")).unwrap();
+    fs::create_dir_all(base.join("mounts")).unwrap();
+    fs::write(base.join("src/file"), b"fixture").unwrap();
+    let count = base.join("mount.count");
+    let rig = rig::Rig::new(
+        &base.join("src"),
+        &base.join("work"),
+        Duration::from_secs(5),
+    );
+    let config = ExportServingConfig::new(
+        base.join("mounts"),
+        501,
+        20,
+        Mounter {
+            mount: Helper(vec![
+                "sh".into(),
+                "-c".into(),
+                format!("echo x >> {}", count.display()),
+            ]),
+            force: Helper::words("true").unwrap(),
+            flush: None,
+        },
+    );
+    let service = rig.service(Arc::new(ExportServing::start(config)));
+    let token = match service
+        .execute_control(&Request::Mount {
+            workspace: WorkspaceId::from_authority([46; 32]).unwrap(),
+            branch: rig.branch,
+        })
+        .unwrap()
+        .reply
+    {
+        Reply::Bound { token, .. } => token,
+        other => panic!("{other:?}"),
+    };
+    let op = service.operation(token).unwrap();
+    let route = op.workspace().route();
+    let _ = op
+        .overlay()
+        .call(
+            route,
+            layerfs_daemon::ServiceClass::General,
+            None,
+            |_| -> Result<(), layerfs_overlay::OverlayError> { panic!("nfs-broken-attach") },
+        )
+        .expect_err("panicking owner job breaks the Workspace");
+    drop(op);
+
+    let err = service
+        .execute_control(&Request::Attach(token))
+        .unwrap_err();
+    match err {
+        Failure::Kernel(refusal) => {
+            assert_eq!(refusal.phase, "workspace:broken", "{refusal:?}");
+            assert!(
+                refusal.detail.contains("nfs-broken-attach"),
+                "expected original broken cause, got {refusal:?}"
+            );
+        }
+        other => panic!("expected workspace:broken refusal, got {other:?}"),
+    }
+    assert_eq!(
+        runs(&count),
+        0,
+        "mount helper must not run for a broken Workspace"
+    );
+
+    drop(service);
+    drop(rig);
+    fs::remove_dir_all(base).unwrap();
 }

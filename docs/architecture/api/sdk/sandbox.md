@@ -227,7 +227,9 @@ waits. A list is `ready` while one daemon answers, its other daemons'
 refusals kept in their `daemons` rows; when none answers, the first
 refusal decides: a machine that says the Sandbox does
 not run is `broken` `lost`; a daemon that admits no control connection is
-`broken` `not_answering`, its `message` carrying the refusal's counts; a
+`broken` `not_answering`, its `message` naming the refusal code and resource
+(`(Capacity on daemon_control_slot)`, no counts — `daemon_capacity` reports
+only `{ open, limit }` on a ready read); a
 daemon that closes the connection before admitting it or does not answer
 in the bound, and a machine that does not answer, is `unknown`, with `observed_at`
 (when its state was last known). When it was observed is kept in
@@ -264,20 +266,20 @@ from the create: its host end on the machine and its commands' address,
 (`{pid, started_at}`), `usage` (`{cpu_ms, memory_bytes, memory_peak_bytes,
 memory_file_bytes, pid_count, oom_kill_count}` of its cgroup, or null with
 `usage_reason`: `host_process`, `not_supported`, `cgroup_v1`, `no_cgroup`,
-`not_observed`, `no_controller`), `daemon_capacity` (the daemon's
-control-capacity model, one more bounded call) and `workspaces`
+`not_observed`, `no_controller`), `daemon_capacity` (`{open, limit}`, the daemon's control-connection count
+and limit, one more bounded call) and `workspaces`
 (`[{workspace, overlay_bytes, usage, usage_reason}]`). A Workspace's `usage` is
 that of its `ws-<workspace>` group: the usage of its commands since the
 Workspace's first command; a Workspace with no command running is omitted from
 the list.
 
-Run on macOS (`macos-host`) with a debug build:
+Run on macOS (`macos-host`) with a debug build (`daemon_capacity` updated for the `{open, limit}` shape):
 
 ```console
 $ layerfs sandbox get tests
 {"state":"ready"}
 $ layerfs sandbox get tests --with stats
-{"state":"ready","workspaces":[{"workspace":"tests:agent","branch":"agent"}],"stats":{"daemon":{"pid":75696,"started_at":"2026-11-18T22:05:16Z"},"usage_reason":"host_process","daemon_capacity":{"admission":{"pool_vacant":7,"pool_running":1,"reserved_vacant":1,"reserved_running":0},"retained":{"limit":64,"ttl_ms":3600000,"count":0,"dropped":0,"recorded":0}},"workspaces":[{"workspace":"tests:agent","overlay_bytes":77824,"usage_reason":"host_process"}]}}
+{"state":"ready","workspaces":[{"workspace":"tests:agent","branch":"agent"}],"stats":{"daemon":{"pid":75696,"started_at":"2026-11-18T22:05:16Z"},"usage_reason":"host_process","daemon_capacity":{"open":1,"limit":32},"workspaces":[{"workspace":"tests:agent","overlay_bytes":77824,"usage_reason":"host_process"}]}}
 ```
 
 ### sandbox.remove

@@ -1,14 +1,11 @@
 //! Per-mount kernel serving configuration, and the exact owners an entry keeps.
-use super::super::kernel::{bounded, KernelConfig};
+use super::super::kernel::KernelConfig;
 use layerfs_fuse::{
-    session::{DrainStage, KernelSession, SessionFacts, SessionObserver, Undrained},
+    session::{KernelSession, SessionFacts, SessionObserver},
     DispatchError, MountRequests,
 };
 use layerfs_overlay::KernelMount;
-use layerfs_protocol::daemon::{
-    AbortDisposition, DetachDisposition, ForcedFacts, MountPhase, MountReceipt, MountWork,
-    ReadyMount, TeardownCustody, TeardownStage, WorkspaceToken,
-};
+use layerfs_protocol::daemon::{MountPhase, MountReceipt, MountWork, ReadyMount, WorkspaceToken};
 use std::fmt;
 
 /// Kernel serving for every mount of this daemon; each mount has its own receive loops.
@@ -39,88 +36,12 @@ impl fmt::Debug for KernelServing {
 }
 pub(crate) struct Attached {
     pub session: KernelSession,
-    pub ready: ReadyMount,
+    pub ready: Option<ReadyMount>,
 }
 pub(crate) struct Leaving {
-    pub ready: ReadyMount,
+    pub ready: Option<ReadyMount>,
     pub observer: SessionObserver,
     pub phase: MountPhase,
-}
-/// Custody that a terminal or attach operation could not finish disposing.
-/// Nothing here is dropped, retried or settled by a later observation.
-pub(crate) struct Kept {
-    pub ready: Option<ReadyMount>,
-    pub stage: TeardownStage,
-    pub detail: String,
-    pub observer: Option<SessionObserver>,
-    /// The original owner, exactly as the stopping boundary left it.
-    pub evidence: Evidence,
-    /// Abort effects as recorded where teardown stopped.
-    pub forced: Option<ForcedFacts>,
-}
-impl fmt::Debug for Kept {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Kept")
-            .field("ready", &self.ready)
-            .field("stage", &self.stage)
-            .field("detail", &self.detail)
-            .field("observer", &self.observer)
-            .field("evidence", &self.evidence)
-            .field("forced", &self.forced)
-            .finish()
-    }
-}
-/// Only a refused detach can be retried. Its abort is never repeated.
-pub(crate) enum Evidence {
-    /// A forced teardown's connection, wherever its drain stopped (#538).
-    Forced(Box<Undrained>),
-    /// An undrained session, a drained receipt or a refused engine completion.
-    Other(Box<dyn fmt::Debug + Send>),
-}
-/// Shows the owner itself, as the retained-owner observation always has.
-impl fmt::Debug for Evidence {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Forced(undrained) => undrained.fmt(f),
-            Self::Other(owner) => owner.fmt(f),
-        }
-    }
-}
-impl Kept {
-    /// A forced teardown stopped at its one plain detach, which the kernel
-    /// refused `EBUSY`: its abort is written and the mount still held. A
-    /// later unmount may ask for that detach again (#538).
-    pub(crate) fn retryable(&self) -> bool {
-        matches!(self.evidence, Evidence::Forced(_))
-            && self.stage == TeardownStage::Detach
-            && self.ready.is_some()
-            && self.observer.is_some()
-            && self.forced.as_ref().is_some_and(|facts| {
-                facts.abort == AbortDisposition::Written && facts.detach == DetachDisposition::Busy
-            })
-    }
-    pub(crate) fn custody(&self, token: WorkspaceToken) -> TeardownCustody {
-        let facts = self.observer.as_ref().map(SessionObserver::facts);
-        TeardownCustody {
-            token,
-            stage: self.stage,
-            detached: facts.as_ref().is_some_and(|facts| facts.detached),
-            work: facts.as_ref().map(work),
-            detail: bounded(&self.detail),
-            forced: self.forced.clone(),
-            // The same predicate gates ticket rotation and FUSE custody transfer.
-            force_admitted: self.retryable(),
-        }
-    }
-}
-pub(crate) fn stage(stage: DrainStage) -> TeardownStage {
-    match stage {
-        DrainStage::Detach => TeardownStage::Detach,
-        DrainStage::Join => TeardownStage::Join,
-        DrainStage::Owner => TeardownStage::Owner,
-        DrainStage::Requests => TeardownStage::Requests,
-        DrainStage::Lane => TeardownStage::Lane,
-    }
 }
 fn narrow(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)

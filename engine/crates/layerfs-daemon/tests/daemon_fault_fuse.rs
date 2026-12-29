@@ -11,11 +11,13 @@ mod installed;
 #[allow(dead_code)]
 mod mounted;
 
-use layerfs_daemon::workspace::fault::{arm, FaultPoint};
-use layerfs_daemon::workspace::Failure;
+use layerfs_daemon::workspace::{
+    fault::{arm, FaultPoint},
+    Failure,
+};
 use layerfs_protocol::daemon::{
-    Activity, CommitControl, CommitKnowledge, DetachDisposition, MountPhase, Reply, Request,
-    TeardownStage,
+    Activity, CommitControl, CommitKnowledge, ControlCode, DetachDisposition, MountPhase, Reply,
+    Request,
 };
 use std::path::Path;
 use std::sync::Mutex;
@@ -78,7 +80,10 @@ fn mounted_fuse_commit_publish_panic_allows_force_unmount_and_removes_overlay() 
     assert_eq!(state.activity, Activity::Uncertain);
     assert!(state.published.is_none());
 
-    let forced = harness.service.unmount(token).unwrap();
+    let forced = harness
+        .service
+        .unmount(token)
+        .expect("mounted unmount must succeed after Commit panic without force:custody");
     let Reply::ForceUnmounted(done) = forced.reply else {
         panic!("unexpected force reply: {:?}", forced.reply);
     };
@@ -210,24 +215,55 @@ fn mounted_fuse_close_panic_retains_the_detached_receipt() {
         panic!("unexpected status reply: {:?}", status.reply);
     };
     assert_eq!(state.activity, Activity::Uncertain);
-    let kernel = state.kernel.expect("retained FUSE session status");
-    assert_eq!(kernel.phase, MountPhase::Retained);
-    assert!(kernel.detached);
-    let retained = harness
-        .service
-        .retained_kernel(token)
-        .unwrap()
-        .expect("KernelSession owner must stay retained");
-    assert!(
-        retained.contains("Drained"),
-        "expected the drained receipt: {retained}"
-    );
+    let kernel = state.kernel.expect("detached FUSE session status");
+    assert_eq!(kernel.phase, MountPhase::Unattached);
     assert!(overlay.exists());
-    let Err(Failure::Retained(custody)) = harness.try_unmount(token) else {
-        panic!("a detached mount cannot be detached again");
-    };
-    assert_eq!(custody.stage, TeardownStage::Close);
-    assert!(custody.detached);
-    assert_eq!(custody.forced.unwrap().detach, DetachDisposition::Detached);
+    assert!(matches!(
+        harness.try_unmount(token),
+        Err(Failure::Kernel(ref refusal)) if refusal.code == ControlCode::Busy
+    ));
     harness.stop_retained();
+}
+
+#[test]
+fn failed_attach_keeps_only_the_original_session_for_force() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("TMPDIR", env!("CARGO_TARGET_TMPDIR"));
+    let fixture = installed::Fixture::new(1, "daemon-fault-attach-held");
+    let store = layerfs_daemon::bootstrap::open_store(
+        fixture.config.clone(),
+        installed::BINDING,
+        installed::CURSOR,
+        4,
+        2 * 1024 * 1024,
+        layerfs_storage::ReservationBlocks::default(),
+    )
+    .unwrap();
+    let harness = mounted::Harness::new(store, &fixture.directory, fixture.branch);
+    let token = harness.bind(15);
+    fusectl::mount();
+    let _guard = arm(FaultPoint::AttachStillMounted);
+    let Err(failure) = harness.try_attach(token) else {
+        panic!("injected attach succeeded");
+    };
+    assert_eq!(failure.wire().phase, "unmount:still_mounted");
+    assert!(harness.try_attach(token).is_err());
+    let status = harness
+        .service
+        .execute_control(&Request::Status(token))
+        .unwrap();
+    let Reply::Status(state) = status.reply else {
+        panic!("expected status");
+    };
+    let kernel = state.kernel.unwrap();
+    assert_eq!(kernel.phase, MountPhase::Stopping);
+    assert!(kernel.ready.is_none());
+    assert!(!kernel.detached);
+    let forced = harness.service.unmount(token).unwrap();
+    let Reply::ForceUnmounted(done) = forced.reply else {
+        panic!("expected forced detach");
+    };
+    assert_eq!(done.outcome.facts.detach, DetachDisposition::Detached);
+    assert!(matches!(done.outcome.facts.commit, CommitKnowledge::Absent));
+    harness.stop();
 }

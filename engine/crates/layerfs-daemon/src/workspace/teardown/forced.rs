@@ -1,6 +1,6 @@
-//! Forced terminal unmount: a before-effect guard, one abort write, the local
-//! drain with its one plain detach, then Revoke and Close. Nothing is repeated.
-//! NFS uses a forced client unmount. Retry only an established detach refusal.
+//! Destructive terminal unmount: revoke this generation before detach.
+//! FUSE uses one abort + lazy detach path; NFS uses one forced client unmount.
+//! A held Commit inherits final cleanup, never the mount or permission to publish again.
 use super::super::{
     kernel::Kernel,
     receipts::KernelFailure,
@@ -9,32 +9,21 @@ use super::super::{
 };
 #[cfg(target_os = "linux")]
 use super::{
-    super::fuse::dispatcher::{stage, work, Attached, Evidence},
-    kernel_detach::Drain,
+    super::fuse::dispatcher::{work, Attached},
+    kernel_detach::{abort_disposition, still_mounted_refusal},
 };
 #[cfg(target_os = "linux")]
 use crate::store::BoundWorkspace;
 use crate::workspace::registry::Work;
 #[cfg(target_os = "linux")]
-use layerfs_fuse::{
-    mount::AbortWrite,
-    session::{DetachAttempt, Drained, SessionFacts, SessionObserver, Undrained},
-};
-#[cfg(target_os = "linux")]
-use layerfs_overlay::KernelMount;
-#[cfg(target_os = "linux")]
-use layerfs_protocol::daemon::ForcedFacts;
-#[cfg(target_os = "linux")]
-use layerfs_protocol::daemon::{AbortDisposition, DetachDisposition, MountPhase, TeardownStage};
+use layerfs_fuse::session::SessionFacts;
 use layerfs_protocol::daemon::{CommitKnowledge, ControlCode, WorkspaceToken};
 #[cfg(target_os = "linux")]
-use nix::errno::Errno;
+use layerfs_protocol::daemon::{DetachDisposition, ForcedFacts, MountPhase};
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
 
 const ADMISSION: &str = "force:admission";
-#[cfg(target_os = "linux")]
-const CAPABILITY: &str = "force:capability";
 
 fn refused(code: ControlCode, phase: &'static str, detail: &'static str) -> Failure {
     Failure::Kernel(Box::new(KernelFailure {
@@ -57,8 +46,6 @@ fn fresh_commit(value: &Binding, token: WorkspaceToken) -> Result<CommitKnowledg
     };
     match &value.kernel {
         Kernel::ExportKept(kept) => Err(Failure::Retained(Box::new(kept.custody(token)))),
-        #[cfg(target_os = "linux")]
-        Kernel::Retained(kept) => Err(Failure::Retained(Box::new(kept.custody(token)))),
         _ if matches!(value.work, Work::Mount) => Err(refused(
             ControlCode::Busy,
             ADMISSION,
@@ -68,12 +55,6 @@ fn fresh_commit(value: &Binding, token: WorkspaceToken) -> Result<CommitKnowledg
             ControlCode::Unknown,
             ADMISSION,
             "original Attach outcome retained",
-        )),
-        #[cfg(target_os = "linux")]
-        Kernel::Ready(attached) if !attached.session.abort_bound() => Err(refused(
-            ControlCode::Failed,
-            CAPABILITY,
-            "no abort control is bound to this connection",
         )),
         #[cfg(target_os = "linux")]
         Kernel::Ready(_) => Ok(value.closing_commit()),
@@ -131,8 +112,8 @@ impl Service {
         })
     }
 
-    /// First exchange of destructive unmount. The machine can now end
-    /// commands holding the mount before it asks for the actual detach.
+    /// First exchange of destructive unmount. Revoke publication before
+    /// attempting detach, leaving command settlement until after detach.
     /// Lost replies can be reconciled with the same generation only.
     pub(crate) fn revoke_for_unmount(&self, token: WorkspaceToken) -> Result<Success, Failure> {
         let ticket = self.stage_unmount(token)?;
@@ -150,8 +131,24 @@ impl Service {
         let ticket = previous
             .checked_add(1)
             .ok_or_else(|| refused(ControlCode::Failed, ADMISSION, "detach ticket exhausted"))?;
+        // A previously authorized dispatch can finish while the original
+        // detach is failing. Carry its result into this generation's retry.
+        let latest = |commit: &CommitKnowledge| match (commit, &value.published) {
+            (CommitKnowledge::Unknown, Some(done)) => {
+                CommitKnowledge::Published(Box::new(done.clone()))
+            }
+            _ => commit.clone(),
+        };
         let commit = match &value.retirement {
-            Some(retired) if retired.staged.is_some() => retired.staged.clone().expect("staged"),
+            Some(retired) if retired.staged.is_some() => {
+                latest(retired.staged.as_ref().expect("staged"))
+            }
+            #[cfg(target_os = "linux")]
+            Some(retired)
+                if retired.retry.is_some() && matches!(value.kernel, Kernel::Ready(_)) =>
+            {
+                latest(retired.retry.as_ref().expect("retryable"))
+            }
             Some(retired) => match &value.kernel {
                 // An interrupted logical release never owned a kernel mount.
                 Kernel::Unattached
@@ -159,16 +156,8 @@ impl Service {
                 {
                     value.closing_commit()
                 }
-                #[cfg(target_os = "linux")]
-                Kernel::Retained(kept) if kept.retryable() => {
-                    kept.forced.as_ref().expect("retryable").commit.clone()
-                }
                 Kernel::ExportKept(kept) if kept.restartable() => {
-                    kept.forced.as_ref().expect("restartable").commit.clone()
-                }
-                #[cfg(target_os = "linux")]
-                Kernel::Retained(kept) => {
-                    return Err(Failure::Retained(Box::new(kept.custody(token))))
+                    latest(&kept.forced.as_ref().expect("restartable").commit)
                 }
                 Kernel::ExportKept(kept) => {
                     return Err(Failure::Retained(Box::new(kept.custody(token))))
@@ -184,6 +173,10 @@ impl Service {
             None => fresh_commit(value, token)?,
         };
         let retired = value.revoke();
+        #[cfg(target_os = "linux")]
+        {
+            retired.retry = None;
+        }
         retired.ticket = ticket;
         retired.staged = Some(commit);
         Ok(ticket)
@@ -221,12 +214,13 @@ impl Service {
         }
         #[cfg(target_os = "linux")]
         {
-            let drain = super::kernel_detach::take(&mut value.kernel)?;
-            value.revoke();
+            let attached = super::kernel_detach::take(&mut value.kernel)?;
+            let retired = value.revoke();
+            retired.retry = None;
             let workspace = value.workspace.clone();
             drop(entries);
             self.guard_custody(token, || {
-                self.drain_forced(token, inline, workspace, drain, commit)
+                self.force_admitted(token, inline, workspace, attached, commit)
             })
         }
         #[cfg(not(target_os = "linux"))]
@@ -237,153 +231,45 @@ impl Service {
         ))
     }
 }
-#[cfg(target_os = "linux")]
-fn detach(attempt: DetachAttempt) -> DetachDisposition {
-    match attempt {
-        DetachAttempt::NotAttempted => DetachDisposition::NotAttempted,
-        DetachAttempt::Detached => DetachDisposition::Detached,
-        // Aborted and still mounted: never the reversible normal answer.
-        DetachAttempt::Failed(Errno::EBUSY) => DetachDisposition::Busy,
-        DetachAttempt::Failed(_) => DetachDisposition::Failed,
-    }
-}
+
 #[cfg(target_os = "linux")]
 impl Service {
-    /// Only an initial attempt consumes the abort control. Keep the live
-    /// session on any refusal, including a partial write.
-    fn abort_forced(
-        &self,
-        token: WorkspaceToken,
-        attached: Box<Attached>,
-        observer: &SessionObserver,
-        commit: CommitKnowledge,
-    ) -> Result<(layerfs_fuse::session::KernelSession, ForcedFacts), Failure> {
-        let mut facts = ForcedFacts {
-            abort: AbortDisposition::Failed,
-            detach: DetachDisposition::NotAttempted,
-            commit,
-            fenced: 0,
-        };
-        let mut guard =
-            super::kernel_detach::SessionGuard::forced(self, token, attached, facts.clone());
-        let detail = match guard.attached_mut().session.abort() {
-            Ok(AbortWrite::Written) => {
-                facts.abort = AbortDisposition::Written;
-                return Ok((guard.disarm().session, facts));
-            }
-            Ok(AbortWrite::Short(count)) => {
-                facts.abort = AbortDisposition::Short;
-                format!("abort write returned {count} of 1 byte; nothing further attempted")
-            }
-            Ok(AbortWrite::Failed(errno)) => {
-                format!("abort write: {errno}; nothing further attempted")
-            }
-            Err(refusal) => format!("abort refused after revocation: {refusal:?}"),
-        };
-        let session = guard.disarm().session;
-        Err(self.retain(
-            token,
-            TeardownStage::Abort,
-            detail,
-            Some(observer.clone()),
-            Box::new(session),
-            Some(facts),
-        ))
-    }
-    /// Keeps a forced connection whose drain stopped, typed so that a later
-    /// terminal call can ask again for the one detach the kernel refused.
-    fn keep_forced(
-        &self,
-        token: WorkspaceToken,
-        what: &str,
-        observer: SessionObserver,
-        undrained: Box<Undrained>,
-        mut facts: ForcedFacts,
-    ) -> Failure {
-        let attempt = undrained
-            .forced
-            .map_or(DetachAttempt::NotAttempted, |forced| forced.detach);
-        facts.detach = detach(attempt);
-        facts.fenced = undrained.forced.map_or(0, |forced| forced.terminal_replies);
-        self.keep(
-            token,
-            stage(undrained.stage),
-            format!(
-                "{what} stopped at {:?}: detach {attempt:?}, loops {:?}, work {:?}",
-                undrained.stage, undrained.loops, undrained.work
-            ),
-            Some(observer),
-            Evidence::Forced(undrained),
-            Some(facts),
-        )
-    }
-    /// Revoke once a forced connection's one detach held. Read and dropped
-    /// at once: its Lifecycle slot returns before Close. A failed Revoke
-    /// keeps the drained receipt in the entry.
-    pub(super) fn revoke(
-        &self,
-        token: WorkspaceToken,
-        workspace: &BoundWorkspace,
-        mount: KernelMount,
-        observer: &SessionObserver,
-        drained: Box<Drained>,
-        facts: &ForcedFacts,
-    ) -> Result<Box<Drained>, Failure> {
-        self.leaving(token, MountPhase::Draining);
-        let mut drained_guard = super::kernel_detach::DrainedGuard::new(
-            self,
-            token,
-            TeardownStage::Revoke,
-            drained,
-            Some(facts),
-            &facts.commit,
-        )
-        .with_context(None, observer.clone());
-        let revoked = self.revoke_kernel(workspace, mount);
-        let drained = drained_guard.disarm();
-        match revoked {
-            Ok(()) => Ok(drained),
-            Err(failure) => Err(self.retain(
-                token,
-                TeardownStage::Revoke,
-                failure.wire().detail,
-                Some(observer.clone()),
-                Box::new((failure, drained)),
-                Some(facts.clone()),
-            )),
-        }
-    }
-    /// Both paths drain once. Only a confirmed busy refusal reaches Retry.
-    fn drain_forced(
+    fn force_admitted(
         &self,
         token: WorkspaceToken,
         inline: bool,
         workspace: Arc<BoundWorkspace>,
-        drain: Drain,
+        attached: Box<Attached>,
         commit: CommitKnowledge,
     ) -> Result<Success, Failure> {
-        let session = match &drain {
-            Drain::Initial(attached) => &attached.session,
-            Drain::Retry(undrained, _) => &undrained.session,
-        };
-        let mount = session.mount();
-        let observer = session.observer();
-        let (what, mut facts, result) = match drain {
-            Drain::Initial(attached) => {
-                let (session, facts) = self.abort_forced(token, attached, &observer, commit)?;
-                ("forced drain", facts, session.force_drain())
-            }
-            Drain::Retry(undrained, mut facts) => {
-                facts.commit = commit;
-                ("detach retry", facts, undrained.retry_detach())
-            }
-        };
-        let drained = match result {
+        let mount = attached.session.mount();
+        let observer = attached.session.observer();
+        let Attached { session, ready } = *attached;
+        let mut drained = match session.force_unmount() {
             Ok(drained) => drained,
-            Err(undrained) => return Err(self.keep_forced(token, what, observer, undrained, facts)),
+            Err(still_mounted) => {
+                let detail = still_mounted.to_string();
+                let restored = Box::new(Attached {
+                    session: still_mounted.session,
+                    ready,
+                });
+                // Keep both the target reservation and revocation. Only a
+                // later unmount may take this stopped session for a new detach.
+                let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+                let value = bound_mut(&mut entries, token)?;
+                value.retirement.as_mut().expect("revoked").retry = Some(commit);
+                value.kernel = Kernel::Ready(restored);
+                return Err(still_mounted_refusal(detail));
+            }
         };
-        facts.detach = DetachDisposition::Detached;
-        facts.fenced = drained.forced.map_or(0, |forced| forced.terminal_replies);
+        let facts = ForcedFacts {
+            abort: abort_disposition(drained.forced.and_then(|forced| forced.abort)),
+            detach: DetachDisposition::Detached,
+            commit,
+            fenced: drained.forced.map_or(0, |forced| forced.terminal_replies),
+        };
+        self.leaving(token, MountPhase::Draining);
+        let pending_drain = drained.pending.is_some();
         // The mount is released, so its last counters come from the receipt.
         let work = work(&SessionFacts {
             work: Ok(drained.work),
@@ -391,8 +277,11 @@ impl Service {
             ..observer.facts()
         });
         let pending = Success::detached(token, &facts, work);
-        self.after_detach(token, inline, pending, move |service| {
-            let drained = service.revoke(token, &workspace, mount, &observer, drained, &facts)?;
+        self.after_detach(token, inline && !pending_drain, pending, move |service| {
+            if let Some(pending) = drained.pending.take() {
+                pending.finish();
+            }
+            service.revoke_kernel(&workspace, mount)?;
             service.close_forced(token, &workspace, Some(drained), facts, work)
         })
     }

@@ -614,7 +614,11 @@ exec /usr/bin/fusermount3 -o "$options" -- "$4"
     let token = control.bind(6);
     let reply = control.attach(token, false, None, Some(&target));
     assert!(
-        matches!(&reply, Reply::Retained(kept) if !kept.detached),
+        matches!(
+            &reply,
+            Reply::Refused(refusal)
+                if refusal.code == ControlCode::Unknown && refusal.phase == "unmount:still_mounted"
+        ),
         "{reply:?}"
     );
     assert_eq!(row(&target).unwrap().1, "foreign");

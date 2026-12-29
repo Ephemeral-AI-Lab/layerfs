@@ -21,6 +21,7 @@
 //!   every reference and descriptor given back), revokes the engine mount
 //!   and runs the one logical Close. A step that is not established keeps
 //!   the export and its engine mount in the entry, as FUSE custody is kept.
+//!   A successful helper must leave the mount absent from the host table.
 //!   A helper that failed or ran out of time is judged by the host's mount
 //!   table, never by the mount itself: only a mount Attach saw listed there,
 //!   and only an ordinary (not lazy) helper, can be known gone
@@ -390,6 +391,9 @@ impl Service {
         if let Kernel::ExportKept(kept) = &value.kernel {
             return Err(Failure::Retained(Box::new(kept.custody(token))));
         }
+        if let Some(cause) = value.broken() {
+            return Err(super::super::registry::broken(cause));
+        }
         idle(value)?;
         if !matches!(value.kernel, Kernel::Unattached) {
             return Err(kernel_failure(
@@ -630,32 +634,36 @@ impl Service {
         }
         Ok(true)
     }
-    fn detach_helper(&self, exported: &Exported) -> (Option<Helper>, Ran) {
-        let helper = self.export.as_ref().map(|s| s.config.mounter.force.clone());
-        let ran = match &helper {
-            Some(h) => self.export.as_ref().unwrap().helpers.run(
-                h,
-                &Address::of(&exported.server),
-                &exported.ready.directory,
-            ),
-            None => Ran::Failed("export serving not assembled".into()),
+    /// A zero exit still needs a mount-table check. A failed helper can
+    /// establish detach only if Attach saw this mount and the non-lazy
+    /// helper has ended. A running or lazy Linux unmount can drop the
+    /// table entry while the superblock is still flushing writes.
+    fn detach_helper(&self, exported: &Exported) -> Ran {
+        let Some(serving) = &self.export else {
+            return Ran::Failed("export serving not assembled".into());
         };
-        (helper, ran)
-    }
-    /// Whether a failed or timed-out helper proves the client mount is gone:
-    /// Attach saw the mount listed (`tracked`), the helper cannot detach
-    /// lazily, the helper has ended, and the host's table does not list it
-    /// now. A lazy detach (`umount -l`, the Linux force helper) removes the
-    /// table entry while the kernel still holds the superblock, so it is
-    /// never proof. Neither is a plain Linux `umount` still running: it drops
-    /// the table entry before the superblock's shutdown, which flushes the
-    /// client's writes through this export ([`Ran::ended`]).
-    fn detached_export(&self, exported: &Exported, helper: Option<&Helper>, ran: &Ran) -> bool {
-        !helper.is_some_and(Helper::lazy)
-            && ran.ended()
-            && exported.tracked
-            && (self.export.as_ref())
-                .is_some_and(|s| matches!(s.is_mounted(&exported.ready.directory), Ok(false)))
+        let helper = &serving.config.mounter.force;
+        let directory = &exported.ready.directory;
+        let ran = serving
+            .helpers
+            .run(helper, &Address::of(&exported.server), directory);
+        match ran {
+            Ran::Done => match serving.is_mounted(directory) {
+                Ok(false) => Ran::Done,
+                Ok(true) => Ran::Failed("helper exited successfully but still mounted".into()),
+                // An unreadable table proves neither detach nor a safe
+                // second attempt against the same client mount.
+                Err(error) => Ran::Interrupted(format!("cannot verify detach: {error}"), true),
+            },
+            _ if exported.tracked
+                && ran.ended()
+                && !helper.lazy()
+                && matches!(serving.is_mounted(directory), Ok(false)) =>
+            {
+                Ran::Done
+            }
+            _ => ran,
+        }
     }
     /// After the client mount is gone: stop the export, revoke the engine
     /// mount, remove the directory and leave the entry Unattached for Close.
@@ -782,12 +790,10 @@ impl Service {
                 ..facts.clone()
             };
             let mut export_guard = ExportGuard::new(self, token, exported, Some(panic_facts));
-            let (helper, ran) = self.detach_helper(export_guard.exported());
+            let ran = self.detach_helper(export_guard.exported());
             let helper_ended = ran.answered();
             match ran {
                 Ran::Done => {}
-                Ran::Busy(_) | Ran::Failed(_) | Ran::Signaled(_) | Ran::Interrupted(..)
-                    if self.detached_export(export_guard.exported(), helper.as_ref(), &ran) => {}
                 other => {
                     let (detach, detail) = match other {
                         Ran::Busy(detail) => (DetachDisposition::Busy, detail),
