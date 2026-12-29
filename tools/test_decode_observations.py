@@ -1,6 +1,7 @@
 """Focused tests for the daemon numeric observation decoder."""
 
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -41,6 +42,47 @@ def group(call, scope=SCOPE):
 
 
 class DecoderTests(unittest.TestCase):
+    def test_operation_codes_match_the_daemon_and_keep_retired_ids(self):
+        root = Path(__file__).resolve().parents[1]
+        source = root / "engine/crates/layerfs-daemon/src/application/observed/records.rs"
+        match_body = source.read_text(encoding="utf-8").split("fn operation_code(", 1)[1].split("\n}", 1)[0]
+        # Both forms of the same commit operation deliberately share code 2.
+        commit = "Request::Commit(_) | Request::CommitAttempt(_, _) => 2,"
+        self.assertIn(commit, match_body)
+        match_body = match_body.replace(commit, "Request::Commit(_) => 2,", 1)
+        pairs = re.findall(r"Request::(\w+).*?=> (\d+),", match_body)
+        self.assertEqual(len(pairs), match_body.count("Request::"))
+        active = {int(code): name for name, code in pairs}
+        self.assertEqual(len(active), len(pairs), "active requests must use distinct codes")
+        retired = {5: "Fork", 6: "History", 11: "ForceUnmount", 13: "Cleanup", 14: "Branches"}
+        self.assertTrue(active.keys().isdisjoint(retired))
+        self.assertEqual(active[18], "MountNamedPlaced")
+        active[18] = "MountNamedPlaced (or legacy AttachNamed)"
+        self.assertEqual(decode_observations.OPERATIONS, active | retired)
+
+    def test_old_and_new_operation_records(self):
+        for code, expected in [
+            (2, "Commit"),
+            (5, "Fork"),
+            (11, "ForceUnmount"),
+            (13, "Cleanup"),
+            (16, "MountNamed"),
+            (17, "MountPlaced"),
+            (18, "MountNamedPlaced (or legacy AttachNamed)"),
+            (19, "AttachWith"),
+            (20, "Drain"),
+            (21, "AttachNamed"),
+            (27, "ForceUnmount"),
+            (28, 28),
+            (29, "DetachRevoked"),
+            (30, "RevokeForUnmount"),
+            (31, "ReleaseUnattached"),
+            (32, "ResumeRelease"),
+            (999, 999),
+        ]:
+            [decoded] = decode_observations.decode([row(1, 0, 0, [code, 0, 0])], {})
+            self.assertEqual(decoded["operation"], expected)
+
     def test_names_sections_and_values_from_the_source_order(self):
         lines = ["daemon starting", *group(3), "unrelated text"]
         [decoded] = list(decode_observations.decode(lines, {}))

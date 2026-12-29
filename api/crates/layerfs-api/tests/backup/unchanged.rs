@@ -1,8 +1,7 @@
 //! `backup.create` of a Store unchanged since its link last moved that
 //! file answers `unchanged` and sends nothing (#1240), in its default answer
-//! too. A path the project hides since then, and an earlier create that
-//! failed (its `last_op`) or a link that records a failed transfer
-//! (`attempt`) are sent again, and the create that works clears them. Needs the LAYERFS_REMOTE_* variables
+//! too. A newly hidden path or a failed transfer on this link forces a
+//! send. A Store-wide failure summary alone does not. Needs the LAYERFS_REMOTE_* variables
 //! tests/minio_service.sh prints; without them it says NOT_RUN and passes.
 use layerfs_api::home::{self, paths, read_record, write_record};
 use layerfs_protocol::sdk::SdkValue;
@@ -133,7 +132,7 @@ fn an_unchanged_create_skips_only_a_clean_copy() {
     assert!(!create(&home), "a newly hidden path is sent");
     assert!(create(&home));
 
-    // an earlier create that failed: sent again, and its `last_op` cleared
+    // A prior snapshot stop is diagnostic and cannot invalidate verified evidence.
     let path = paths::store_record(&home, "shop");
     let record = read_record(&path).unwrap().unwrap();
     let failed = SdkValue::map([
@@ -142,9 +141,10 @@ fn an_unchanged_create_skips_only_a_clean_copy() {
         ("at", SdkValue::Int(1)),
         ("outcome", t("stopped")),
     ]);
-    write_record(&path, &home::with_field(record, "last_op", failed)).unwrap();
-    assert!(!create(&home), "a create after a failed one is sent");
-    assert_eq!(last_op(&home), None, "the create that worked cleared it");
+    write_record(&path, &home::with_field(record.clone(), "last_op", failed)).unwrap();
+    assert!(create(&home), "the verified copy is still current");
+    assert!(last_op(&home).is_some(), "no mutation on unchanged");
+    write_record(&path, &record).unwrap();
     assert!(create(&home));
 
     // a failed transfer on this bucket's link (`attempt`), with no

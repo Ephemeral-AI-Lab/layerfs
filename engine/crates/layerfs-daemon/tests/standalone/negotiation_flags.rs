@@ -49,9 +49,7 @@
 //! on one. It counts every receive-loop thread of the process, so it is a
 //! binary of its own (#828): another test's mount would add to the count.
 #![cfg(target_os = "linux")]
-#[allow(dead_code)]
-#[path = "../support/kernel/fusectl.rs"]
-mod fusectl;
+use mounted::fusectl;
 #[allow(dead_code)]
 #[path = "../support/installed_store.rs"]
 mod installed;
@@ -449,7 +447,7 @@ fn fp2_the_ready_receipt_is_exactly_the_section_8_1_profile_with_every_forbidden
     until("the receive loop left the thread table", || {
         loop_threads() == 0
     });
-    let closed = rig.harness.try_unmount(helper).unwrap();
+    let closed = rig.harness.release(helper).unwrap();
     assert_eq!(closed.reply, Reply::Unmounted(helper));
     drop(closed);
     rig.finish();
@@ -548,7 +546,7 @@ fn fp2_the_kernel_sends_the_requests_of_a_connection_without_four_forbidden_capa
         "WRITEBACK_CACHE is not in effect: {receipt}"
     );
     drop(guard);
-    let closed = rig.harness.try_unmount(helper).unwrap();
+    let closed = rig.harness.release(helper).unwrap();
     assert_eq!(closed.reply, Reply::Unmounted(helper));
     drop(closed);
     rig.finish();
@@ -618,7 +616,7 @@ fn fp2_the_largest_read_and_write_frames_stay_within_the_negotiated_131072() {
     assert!(count(Opcode::Read) >= LENGTH as u64 / LIMIT, "{receipt}");
     assert!(count(Opcode::Write) >= LENGTH as u64 / LIMIT, "{receipt}");
     drop(guard);
-    let closed = rig.harness.try_unmount(helper).unwrap();
+    let closed = rig.harness.release(helper).unwrap();
     assert_eq!(closed.reply, Reply::Unmounted(helper));
     drop(closed);
     rig.finish();

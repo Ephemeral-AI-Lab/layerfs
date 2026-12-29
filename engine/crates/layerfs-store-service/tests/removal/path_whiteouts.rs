@@ -47,6 +47,33 @@ fn absent(fixture: &Fixture, branch: &str, path: &str) {
 }
 
 #[test]
+fn sorted_markers_cover_descendants_across_intervening_siblings() {
+    // Nine unrelated names come first, so both frontier resolution and
+    // suppression of z/b after z and z! use their binary search paths.
+    let fixture = Fixture::new("whiteout-prefix", |source| {
+        fs::create_dir(source.join("z")).unwrap();
+        for path in [
+            "z/b", "z!", "zb", "a", "b", "c", "d", "e", "f", "g", "h", "i",
+        ] {
+            fs::write(source.join(path), "x").unwrap();
+        }
+        13
+    });
+    fixture.fork("work");
+    for path in [
+        "/z/b", "/z!", "/z", "/a", "/b", "/c", "/d", "/e", "/f", "/g", "/h", "/i",
+    ] {
+        remove(&fixture, path);
+    }
+    fixture.apply("work", vec![write("/new", "new")]);
+    for path in ["/z", "/z!", "/z/b", "/i"] {
+        absent(&fixture, "work", path);
+    }
+    assert_eq!(visible(&fixture, "work", "/zb"), "x");
+    fixture.cleanup();
+}
+
+#[test]
 fn a_one_shot_commit_after_remove_stays_absent() {
     let fixture = Fixture::new("t55-commit", |source| {
         fs::write(source.join("a"), "a\n").unwrap();
@@ -81,13 +108,11 @@ fn a_marker_under_a_live_mount_is_refused_and_materializes_after_it_closes() {
     // path still has to materialize a marker written before the Workspace
     // binds, which the second Workspace below commits through.
     let fixture = Fixture::new("t55-workspace", |source| {
-        fs::write(
-            source.join("a"),
-            "a
-",
-        )
-        .unwrap();
-        1
+        fs::write(source.join("a"), "a\n").unwrap();
+        fs::create_dir(source.join("nested")).unwrap();
+        fs::write(source.join("nested/longer-than-an-inline-name"), "x").unwrap();
+        fs::write(source.join("nested/kept"), "kept").unwrap();
+        4
     });
     fixture.fork("work");
     fixture.workspace_commit("work", &[Change::Create("/w", b"w")], 31, || {
@@ -108,10 +133,13 @@ fn a_marker_under_a_live_mount_is_refused_and_materializes_after_it_closes() {
         );
     });
     remove(&fixture, "/a");
+    remove(&fixture, "/nested/longer-than-an-inline-name");
     // A Workspace bound after the marker materializes the whiteout into its
     // overlay: a Commit of a change elsewhere must not resurrect /a.
     fixture.workspace_commit("work", &[Change::Create("/v", b"v")], 33, || {});
     absent(&fixture, "work", "/a");
+    absent(&fixture, "work", "/nested/longer-than-an-inline-name");
+    assert_eq!(visible(&fixture, "work", "/nested/kept"), "kept");
     assert_eq!(visible(&fixture, "work", "/w"), "w");
     assert_eq!(visible(&fixture, "work", "/v"), "v");
     let listed = fixture.call(

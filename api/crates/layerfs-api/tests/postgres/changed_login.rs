@@ -260,7 +260,6 @@ fn host(home: &Path, deploy: &Deploy) -> Host {
         deploy: Some(deploy.clone()),
         postgresql: Some(postgresql),
         message: Message::Absent,
-        started: None,
         reach_hint: None,
         others: Vec::new(),
     }
@@ -387,9 +386,15 @@ fn a_daemon_another_process_started_is_used_and_not_ended() {
 
 /// The mount holds the Sandbox folder's guard while it checks the server, so
 /// one that takes the login and then says nothing is given up on: after the
-/// URL's `connect_timeout` and 5 s more.
+/// URL's `connect_timeout` and 5 s more, 2 s in this test.
 #[test]
 fn a_server_silent_after_the_login_holds_the_mount_for_a_bounded_time() {
+    let shipped = layerfs_persistence::READER_CHECK_TIMEOUT;
+    assert_eq!(shipped, Duration::from_secs(5));
+    let name = "changed_login::a_server_silent_after_the_login_holds_the_mount_for_a_bounded_time";
+    if !crate::shortened::shortened(name, &[("LAYERFS_TEST_LOGIN_CHECK_MS", 2_000)]) {
+        return;
+    }
     let Some(fixture) = Fixture::new("silent1277") else {
         return;
     };
@@ -408,10 +413,10 @@ fn a_server_silent_after_the_login_holds_the_mount_for_a_bounded_time() {
         let refusal = fixture.place(&through, false).map(drop).unwrap_err();
         let took = asked.elapsed();
         assert_eq!(refusal.code, "Unavailable", "{refusal:?}");
-        let said = "did not answer the check within 6 s";
+        let said = "did not answer the check within 3 s";
         assert!(refusal.message.contains(said), "{refusal:?}");
         assert!(refusal.message.contains("nothing was ended"), "{refusal:?}");
-        let (least, most) = (Duration::from_secs(6), Duration::from_secs(12));
+        let (least, most) = (Duration::from_secs(3), Duration::from_secs(9));
         assert!(took >= least && took < most, "{took:?}");
         assert!(running.alive() && fixture.daemon() == *running);
     };

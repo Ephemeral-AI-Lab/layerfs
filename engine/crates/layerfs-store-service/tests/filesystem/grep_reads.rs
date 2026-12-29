@@ -410,12 +410,12 @@ fn grep_offset_resume_with_paths_larger_than_a_control_record() {
 }
 
 /// Pages `request` to its end through `nextResume` alone and returns every
-/// item in order, with each cursor it followed.
+/// item in order, with its cursors and final skipped count.
 fn grep_pages(
     fixture: &Fixture,
     request: &[(&str, SdkValue)],
     size: i64,
-) -> (Vec<SdkValue>, Vec<SdkValue>) {
+) -> (Vec<SdkValue>, Vec<SdkValue>, i64) {
     let mut items = Vec::new();
     let mut cursors = Vec::new();
     let mut cursor: Option<SdkValue> = None;
@@ -450,11 +450,85 @@ fn grep_pages(
             }
             _ => {
                 assert!(!page.get_bool("hasMore"), "{page:?}");
-                return (items, cursors);
+                return (items, cursors, page.get_int("skipped").unwrap());
             }
         }
     }
     panic!("grep at page size {size} did not finish");
+}
+
+fn mixed_file() -> Vec<u8> {
+    let mut bytes = b"needle needle\nplain\nneedle\n".to_vec();
+    bytes.resize(16_384, b'\n');
+    bytes.extend_from_slice(b"needle\n\0needle\n");
+    bytes
+}
+
+#[test]
+fn grep_count_keeps_matches_before_a_binary_window() {
+    let fixture = Fixture::new("sdk-grep-count-binary", |source| {
+        fs::write(source.join("mixed"), mixed_file()).unwrap();
+        fs::write(source.join("binary"), b"\0needle\n").unwrap();
+        2
+    });
+    for (pattern, extended) in [("needle", false), ("^needl[e]", true)] {
+        let mut request = vec![
+            ("branch", SdkValue::text("main")),
+            ("pattern", SdkValue::text(pattern)),
+            ("extended", SdkValue::Bool(extended)),
+        ];
+        let (lines, _, skipped) = grep_pages(&fixture, &request, 100);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(skipped, 2);
+
+        request.push(("count", SdkValue::Bool(true)));
+        let (counts, _, skipped) = grep_pages(&fixture, &request, 100);
+        assert_eq!(skipped, 2);
+        assert_eq!(counts.len(), 1);
+        assert_eq!(counts[0].get_text("path"), Some("/mixed"));
+        assert_eq!(counts[0].get_int("count"), Some(lines.len() as i64));
+
+        request.pop();
+        request.push(("filesOnly", SdkValue::Bool(true)));
+        let (files, _, skipped) = grep_pages(&fixture, &request, 100);
+        assert_eq!(skipped, 1);
+        assert_eq!(files, [SdkValue::map([("path", SdkValue::text("/mixed"))])]);
+    }
+    fixture.cleanup();
+}
+
+#[test]
+fn grep_count_pages_preserve_binary_skips_at_file_boundaries() {
+    let fixture = Fixture::new("sdk-grep-count-pages", |source| {
+        fs::write(source.join("a"), "needle\n").unwrap();
+        fs::write(source.join("b"), mixed_file()).unwrap();
+        fs::write(source.join("c"), "needle\n").unwrap();
+        3
+    });
+    for paths in [vec!["/a", "/b", "/c"], vec!["/b", "/c"]] {
+        let request = [
+            ("branch", SdkValue::text("main")),
+            ("pattern", SdkValue::text("needle")),
+            ("count", SdkValue::Bool(true)),
+            (
+                "paths",
+                SdkValue::List(paths.iter().copied().map(SdkValue::text).collect()),
+            ),
+        ];
+        let (whole, _, skipped) = grep_pages(&fixture, &request, 100);
+        assert_eq!(whole.len(), paths.len());
+        assert_eq!(skipped, 1);
+        let (paged, cursors, final_skipped) = grep_pages(&fixture, &request, 1);
+        assert_eq!(paged, whole);
+        assert_eq!(final_skipped, skipped);
+        assert_eq!(cursors.len(), paths.len() - 1);
+        for (cursor, path) in cursors.iter().zip(paths) {
+            assert_eq!(cursor.get_text("path"), Some(path));
+            assert!(cursor.get_bool("done"));
+            assert_eq!(cursor.get_int("skipped"), Some(i64::from(path == "/b")));
+        }
+    }
+    fixture.cleanup();
 }
 
 /// Keyset pages give exactly the largest page's answer across nested roots, lines
@@ -499,7 +573,7 @@ fn grep_keyset_pages_equal_one_unpaged_scan() {
             ("before", SdkValue::Int(context.0)),
             ("after", SdkValue::Int(context.1)),
         ];
-        let (whole, _) = grep_pages(&fixture, &request, 1_000);
+        let (whole, _, _) = grep_pages(&fixture, &request, 1_000);
         assert!(whole.len() > 100, "{context:?}: {}", whole.len());
         // The NUL's window is binary: nothing from it is reported.
         assert!(
@@ -509,7 +583,7 @@ fn grep_keyset_pages_equal_one_unpaged_scan() {
             "{context:?}: a line of the binary window was reported"
         );
         for size in [1, 2, 3, 7] {
-            let (paged, cursors) = grep_pages(&fixture, &request, size);
+            let (paged, cursors, _) = grep_pages(&fixture, &request, size);
             assert_eq!(paged.len(), whole.len(), "{context:?} size {size}");
             assert!(paged == whole, "{context:?} size {size}: pages differ");
             if size == 1 {

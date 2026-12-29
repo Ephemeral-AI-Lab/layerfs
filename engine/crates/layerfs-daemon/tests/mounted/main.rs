@@ -13,9 +13,7 @@ mod failure_scope;
 #[path = "../support/complete/fixture.rs"]
 mod fixture;
 #[cfg(target_os = "linux")]
-#[allow(dead_code)]
-#[path = "../support/kernel/fusectl.rs"]
-mod fusectl;
+use mounted::fusectl;
 mod git_index;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]

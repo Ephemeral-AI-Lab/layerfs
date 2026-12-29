@@ -316,6 +316,13 @@ fn writes_guard_the_head_and_edit_rm_mkdir_and_apply_take_their_new_options() {
         "InvalidInput"
     );
     assert!(fix(&full).ends_with("--recursive"), "{full:?}");
+    // A removal still defaults to nonrecursive when op follows the path.
+    let changes = SdkValue::List(vec![map(&[("path", t("/d")), ("op", t("rm"))])]);
+    let denied = refused(&home, "file.apply", &[p(), dev(), ("changes", changes)]);
+    assert!(
+        denied.message.starts_with("changes[0] (rm /d):"),
+        "{denied:?}"
+    );
     ok(
         &home,
         "file.rm",
@@ -677,6 +684,55 @@ fn cursors_carry_their_filters_and_the_commit_their_first_page_read() {
         ],
     );
     assert_eq!(items(&rest)[0].get_text("change"), Some("added"));
+    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// A later `file.history` page takes the `--limit` this call gives, as a
+/// `file.list` cursor page does: the cursor carries the position, and the
+/// page size is the one the page is asked for.
+#[test]
+fn a_history_cursor_page_takes_the_limit_this_call_gives() {
+    let (home, folder) = project();
+    for text in ["1\n", "2\n", "3\n", "4\n"] {
+        write(&home, "/l.txt", t(text));
+    }
+    let first = ok(
+        &home,
+        "file.history",
+        &[
+            p(),
+            dev(),
+            ("path", t("/l.txt")),
+            ("limit", SdkValue::Int(2)),
+        ],
+    );
+    assert_eq!(items(&first).len(), 2, "{first:?}");
+    let cursor = ("cursor", t(first.get_text("next_cursor").unwrap()));
+    let smaller = ok(
+        &home,
+        "file.history",
+        &[
+            p(),
+            dev(),
+            ("path", t("/l.txt")),
+            ("limit", SdkValue::Int(1)),
+            cursor.clone(),
+        ],
+    );
+    assert_eq!(items(&smaller).len(), 1, "{smaller:?}");
+    let same = ok(
+        &home,
+        "file.history",
+        &[
+            p(),
+            dev(),
+            ("path", t("/l.txt")),
+            ("limit", SdkValue::Int(2)),
+            cursor,
+        ],
+    );
+    assert_eq!(items(&same).len(), 2, "{same:?}");
     std::fs::remove_dir_all(home).unwrap();
     std::fs::remove_dir_all(folder).unwrap();
 }

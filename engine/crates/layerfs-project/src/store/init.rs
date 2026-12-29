@@ -1,9 +1,8 @@
 //! Host Init and original handoff/failure custody.
 use crate as layerfs_project;
-use crate::init::init_unknown_state;
 use layerfs_history::{
-    error::NameTakenState, BranchId, BranchSnapshot, ForkRequest, ForkSource, HistoryCatalog,
-    HistoryCatalogConfig, HistoryError, HistoryName, InitStatistics, LayerStackId,
+    error::NameTakenState, BranchId, BranchSnapshot, HistoryCatalog, HistoryCatalogConfig,
+    HistoryError, HistoryName, InitStatistics, LayerStackId,
 };
 use layerfs_persistence::{
     PersistenceConfig, SealedStore, SqliteAcquisitionSchema, SqliteHandles,
@@ -129,7 +128,7 @@ pub(crate) fn initialize(
         let handles = SqliteHandles::create(config, request.policy, &request.catalog)
             .map_err(InitError::Persistence)?;
         let storage = Storage::new(handles.storage.clone()).map_err(InitError::Storage)?;
-        let imported = layerfs_project::init_observed(
+        let (imported, first) = crate::init::import(
             &storage,
             &handles.history,
             layerfs_project::InitRequest {
@@ -140,28 +139,21 @@ pub(crate) fn initialize(
                 scope_seed: request.scope_seed,
                 deadline: request.deadline,
             },
+            crate::init::ImportControl::default(),
             timer,
             Arc::clone(&counters),
+            |stack| {
+                handles.history.initialize_project(
+                    stack,
+                    request.branch,
+                    request.branch_name.clone(),
+                )
+            },
         )
         .map_err(InitError::Project)?;
         counters.step(InitStep::Seal);
-        let source = ForkSource::Layer(imported.stack.head_layer);
         initialized = Some(imported);
-        branch = Some(
-            handles
-                .history
-                .fork(&ForkRequest {
-                    stack: request.stack,
-                    branch: request.branch,
-                    name: request.branch_name.clone(),
-                    source,
-                })
-                .map_err(|error| {
-                    InitError::History(
-                        error.with_unknown(init_unknown_state(request.stack_name.as_str(), None)),
-                    )
-                })?,
-        );
+        branch = Some(first);
         let totals = handles.history.statistics().map_err(InitError::History)?;
         let counts = counters.read();
         handles

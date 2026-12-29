@@ -40,8 +40,9 @@ pub struct WorkspaceView {
     pub binding: BranchSnapshot,
     pub activity: &'static str,
     pub mounted: bool,
-    /// True only when a failed kernel request stopped a FUSE mount.
-    pub mount_stopped: bool,
+    /// Why the Workspace is broken, when it is (a failed kernel request
+    /// stopped its FUSE mount, or its overlay failed for good).
+    pub broken: Option<String>,
     pub directory: Option<String>,
     /// Changed inodes and names not yet captured, when observed.
     pub dirty: Option<(u64, u64)>,
@@ -116,8 +117,9 @@ fn workspace_value(
             view.revision.map_or(SdkValue::Null, SdkValue::Int),
         ),
     ];
-    if view.mount_stopped {
-        fields.push(("mountStopped", SdkValue::Bool(true)));
+    if let Some(cause) = &view.broken {
+        fields.push(("broken", SdkValue::Bool(true)));
+        fields.push(("brokenCause", SdkValue::text(cause.as_str())));
     }
     SdkValue::Map(
         fields

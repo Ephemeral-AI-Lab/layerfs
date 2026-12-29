@@ -28,7 +28,7 @@ Read-only audits of a [Store](README.md): one pinned snapshot, streamed observat
 | `Observation { id, outcome, message, object, label, update }` | One stage, such as `store.snapshot`, `store.identity`, `store.schema`, `store.database.structure`, `store.history.lineage` or `store.ordinal_blocks`; messages never carry credentials | [`observation.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/observation.rs) |
 | `Outcome` | `Pass`, `Fail` (a concrete inconsistency), `Skipped` (excluded on purpose), `Unknown` (coverage not established); unsupported coverage is never a pass | same |
 | `Options.quick` | Skip exhaustive pack, canonical object and namespace or content reads | same |
-| `Options.deadline`, `cancelled` | Checked at SQL interruption and bounded readers; expiry leaves coverage incomplete, never a corruption verdict. When SQLite has either set, or PostgreSQL has a cancellation flag and sink, a watcher thread is admitted before the SQL it guards runs: one the OS refuses is `Refused { status: "Capacity" }` and that SQL does not run | same |
+| `Options.deadline`, `cancelled` | Checked at SQL interruption and bounded readers; expiry leaves coverage incomplete, never a corruption verdict. When SQLite has either set, or a pinned PostgreSQL audit has a cancellation flag and sink, a watcher thread is admitted before the SQL it guards runs: one the OS refuses is `Refused { status: "Capacity" }` and that SQL does not run | same |
 | `Resolver` | Bounded host resolution supplied by the control layer for PostgreSQL | same |
 
 A SQLite audit runs in the kernel that holds the file. The control
@@ -37,6 +37,14 @@ schema cut for a SQLite Store on another machine. That cut reads identity,
 schema and bounded admission views. Data scans use the engine audit.
 
 ## SQLite audit
+
+SQLite clears an interrupt delivered between statements when the next
+statement starts. During an audit, supplemental structure check or scratch
+scan, the [watcher](../../../../engine/crates/layerfs-persistence/src/diagnostic/observation.rs)
+continues to interrupt at 20 ms intervals after cancellation or deadline
+expiry until the guarded work ends. Finishing the work wakes the watcher.
+For a shared Store connection the read transaction owns the watcher and
+joins it before commit, rollback or connection reuse.
 
 ```text
  audit: one read transaction on the original file, including WAL
@@ -108,7 +116,20 @@ authority, objects or history
 | Heap tables, materialized views and sequences get `verify_heapam(check_toast, skip=none)`; ready, valid B-tree indexes get `bt_index_check(heapallindexed)`. Other relations are `Unknown` without a call. | [`run.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/diagnostic/run.rs) |
 | Missing amcheck, a missing signature or denied execution is `Unknown`; SQLSTATE `XX001`/`XX002` or returned heap rows are a `Fail` for that relation. amcheck is never installed, `bt_index_parent_check` never called, offline checksums never claimed. Heap output is capped at 100 rows. | same |
 | Randomized multi-host admission is refused rather than changing the saved selection's meaning. | [`driver.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/driver.rs) |
-| Cancellation is carried by a scoped, joined watcher that is admitted before the audited body runs: a thread the OS refuses is `Capacity`, and no check runs. The exporting session and its readers share up to 750 ms for server cancellation and `ROLLBACK`, and unacknowledged release leaves coverage incomplete. Nothing is replayed. | [`driver.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/driver.rs), [`run.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/diagnostic/run.rs) |
+| During connection preflight, the driver reads the caller’s borrowed cancellation flag while preparing and executing each query. It checks at intervals of up to 20 ms without a relay thread. | [`connection.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/diagnostic/connection.rs) |
+| For pinned sessions, cancellation is carried by a scoped, joined watcher that is admitted before the audited body runs: a thread the OS refuses is `Capacity`, and no check runs. The exporting session and its readers share up to 750 ms for server cancellation and `ROLLBACK`, and unacknowledged release leaves coverage incomplete. Nothing is replayed. | [`driver.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/driver.rs), [`run.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/diagnostic/run.rs) |
+
+Opening validation owns the private session. Project diagnosis and verification
+start the relay only after entering the session turn. These paths retain a
+relay because the public stop flag is borrowed, while the driver and exported
+snapshot readers share an owned flag. Dropping the sole completion sender
+wakes the relay even on unwind. Readers and relay join before the next
+turn. A stop before polling a SQL future rolls back without sending a cancel
+request. A confirmed rollback permits reuse in that case. Once a cancel may
+have been sent on another socket, even a confirmed rollback cannot establish
+that the cancel arrived. That session stays quarantined, as does a session with
+uncertain cleanup. A later check needs an explicitly opened fresh handle.
+Nothing automatically reconnects. Reader shutdown remains independent.
 
 Reads already admitted in the pinned transaction can stay valid after access
 is revoked; a later denied read leaves coverage incomplete. Losing the backend

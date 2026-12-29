@@ -604,10 +604,16 @@ const DIGEST_BATCH: i64 = 1000;
 /// set, in bounded batches. The dead set holds roots, not digests, so a row
 /// with a dead root is removed even when a different digest names it.
 /// `file_digest` has no index on `root`, so one scan first lists the keys of
-/// the rows to delete in a numbered session table; each batch then deletes
-/// its own key range by primary key and checks the root against `gc_dead`
-/// again. The `gc_dead` rows stay until [`settle`], so a crash here resumes
-/// them: the next run lists what is left.
+/// the rows to delete in a numbered session table; each batch then takes
+/// its own key range by primary key, checks the root against `gc_dead`
+/// again, and locks its rows in `(digest, length)` order: a Commit writes
+/// digests beside it in that order, and rows locked in one order cannot
+/// deadlock. A row a Commit changes while the batch waits for it is left
+/// alone: a live root is kept, while a root already in this run's dead set
+/// stays until a writer rewrites the row or a later run that rebuilds
+/// lists it again. The
+/// `gc_dead` rows stay until [`settle`], so a crash here
+/// resumes them: the next run lists what is left.
 fn delete_dead_digests(session: &Arc<Session>, schema: &str) -> HistoryResult<()> {
     let total = stage(session, |tx| -> HistoryResult<i64> {
         tx.batch(&format!(
@@ -631,11 +637,15 @@ fn delete_dead_digests(session: &Arc<Session>, schema: &str) -> HistoryResult<()
         stage(session, |tx| {
             tx.query(
                 &format!(
-                    "DELETE FROM {schema}.file_digest fd USING pg_temp.gc_dead_digest b \
-                      WHERE b.n > $1 AND b.n <= $2 \
-                        AND fd.digest=b.digest AND fd.length=b.length \
-                        AND EXISTS (SELECT 1 FROM {schema}.gc_dead d \
-                                     WHERE d.kind='digest' AND d.id=fd.root)"
+                    "WITH v AS MATERIALIZED (SELECT fd.ctid AS ctid \
+                        FROM {schema}.file_digest fd, pg_temp.gc_dead_digest b \
+                        WHERE b.n > $1 AND b.n <= $2 \
+                          AND fd.digest=b.digest AND fd.length=b.length \
+                          AND EXISTS (SELECT 1 FROM {schema}.gc_dead d \
+                                       WHERE d.kind='digest' AND d.id=fd.root) \
+                        ORDER BY fd.digest, fd.length FOR UPDATE OF fd) \
+                     DELETE FROM {schema}.file_digest fd USING v \
+                      WHERE fd.ctid = v.ctid"
                 ),
                 vec![Param::I64(done), Param::I64(done + DIGEST_BATCH)],
             )?;

@@ -15,7 +15,7 @@ apply, and the covering checks still run once at final identity.
 | --- | --- | --- | --- |
 | **quick** | the tests of the parts you changed, each under 0.5 s, and about 30 basic checks of the whole product | after each edit | yes |
 | **default** | every test but the load tests, mounts too | once, on the final version | yes |
-| **load** | tests that need heavy load or a fast machine: many callers at once, limits on time and memory | before a release, or when asked | no |
+| **load** | tests that need heavy load or a fast machine: many callers at once, limits on time and memory; and long measurements that check nothing | before a release, or when asked | no |
 
 One command builds and runs a tier, and says at the end what it did not run:
 
@@ -25,6 +25,17 @@ python3 tools/run_tests.py default
 sudo python3 tools/run_tests.py default --mount   # the tests that mount FUSE: Linux, a container of its own
 python3 tools/run_tests.py load             # and with --mount, as default
 ```
+
+**With Docker, on Linux or a Mac, let one command set all of it up.** It starts the container and the
+PostgreSQL that the tests need, runs both halves, and removes them. Do not build a
+container by hand: a wrong one fails dozens of tests that have nothing wrong
+(68 on 2026-12-28).
+
+```bash
+python3 tools/test_container.py default     # both halves; or quick, or load
+```
+
+The first run compiles everything; the next one only what changed.
 
 **How quick knows what you changed.** It asks git which files differ from where
 the tree left `origin/main`; inside LayerFS that is the last sync from upstream.
@@ -70,7 +81,8 @@ planted in Commit (2026-12-26), the quick tests of the whole workspace found thr
 every turn of the slow ones a fourth, and only some turns the fifth. Of two more
 (2026-12-28), quick caught a Commit whose lost answer was read as success, and
 missed names listed in the wrong order during a Commit: only the tests that mount
-found that one. **So a default run is both commands, without and with `--mount`.**
+found that one. **So a default run is both commands, without and with `--mount`,** or
+`tools/test_container.py default`, which runs both.
 There is no CI: whoever merges runs the default tier first.
 
 - **After each fix,** run quick. §2 and §3 say what else a fix can affect.
@@ -79,6 +91,16 @@ There is no CI: whoever merges runs the default tier first.
 
 If a loop selection misses something, the final run catches it at the cost of
 one more loop. That is cheaper than a full run after every fix.
+
+### When a test cannot install its listener
+
+If `unmount_stalled` or a thread admission test reports `EBUSY` while
+installing a seccomp filter, check where the test runs. Linux allows one
+notification listener per filter chain. A privileged container can inherit
+one from its host. `Seccomp_filters` in `/proc/self/status` counts filters,
+not listeners. Run the unchanged tests in an isolated Linux VM with a fresh
+kernel and the same mount prerequisites. A failed filter setup leaves the
+operation under test unverified.
 
 ### What holds a merge
 

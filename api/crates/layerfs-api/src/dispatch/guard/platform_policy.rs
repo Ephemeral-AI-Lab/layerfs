@@ -1,7 +1,7 @@
 //! Refuse new work on removed platforms before home creation, locks, or
 //! dispatch. Read-only inspection and explicit teardown retain their routes.
 //! This also runs in builds without machine adapters, so a recorded worker or
-//! a forwarded daemon cannot bypass the product policy. Each table entry
+//! a daemon cannot bypass the product policy. Each table entry
 //! says which [`Policy`] checks it, so no call name is written here.
 use layerfs_home::reply::outcome::refused;
 use layerfs_machine::record::machine::MachineRecord;

@@ -14,10 +14,9 @@
 //!   its mount phase `Ready`), not a `stat` of the root, which would block
 //!   past any deadline on a mount that does not answer. A mount being made
 //!   or removed (`binding`, `attaching`, `closing`) is not a finding.
-//! - `workspace.activity` (error): an uncertain outcome, a local failure or
-//!   a failed request that stopped its mount, whose custody its daemon
-//!   retains (Ephemeral-AI-Lab/layerfs#747). No call gives up custody, so it
-//!   carries `no_fix_reason`.
+//! - `workspace.activity` (error): a broken Workspace (its uncommitted
+//!   changes are lost), or an uncertain outcome or a local failure whose
+//!   custody its daemon retains; it carries `no_fix_reason`.
 //!
 //! A list with no verdict never reads as `ok` (Ephemeral-AI-Lab/layerfs#747:
 //! a `Busy` or lost list used to leave the Sandbox `ok`): the Workspace is
@@ -46,12 +45,16 @@ pub const PAGE: usize = 32;
 
 /// Why no remedy is given for a Workspace its daemon does not hold as
 /// recorded, or whose mount is gone.
-const NO_FIX: &str = "no proven remedy: `workspace unmount --discard --force` is not proven to \
+const NO_FIX: &str = "no proven remedy: `workspace unmount` is not proven to \
                       clear it";
+/// Why none is given for a broken Workspace: unmount
+/// loses its uncommitted changes, so it stays a manual call.
+const NO_FIX_BROKEN: &str = "unmount loses uncommitted changes, so the \
+                             doctor does not run it automatically: run `layerfs workspace \
+                             unmount <ws>` by hand";
 /// Why none is given for retained custody.
-const NO_FIX_CUSTODY: &str = "no call gives up custody: `workspace unmount --discard --force` is \
-                              refused while its daemon retains it \
-                              (Ephemeral-AI-Lab/layerfs#747)";
+const NO_FIX_CUSTODY: &str =
+    "a retained teardown may still be running; inspect its detach outcome before another unmount";
 
 /// One row of a daemon's Workspace list.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,9 +66,9 @@ pub struct Row {
     pub activity: String,
     /// Whether its kernel mount is ready.
     pub mounted: bool,
-    /// The cause of the failed request that stopped its mount; None when
-    /// none did, and from a daemon that does not say.
-    pub stopped: Option<String>,
+    /// Why it is broken; None when it is not, and from a daemon that does
+    /// not say.
+    pub broken: Option<String>,
 }
 
 /// One Workspace record of a Sandbox, as the probe names it.
@@ -196,8 +199,8 @@ pub fn judge(id: &str, recorded: bool, listed: Option<&Row>) -> Verdict {
             ("activity", SdkValue::text(&row.activity)),
             ("mounted", SdkValue::Bool(row.mounted)),
         ];
-        if let Some(cause) = &row.stopped {
-            facts.push(("stopped", SdkValue::text(cause)));
+        if let Some(cause) = &row.broken {
+            facts.push(("broken", SdkValue::text(cause)));
         }
         if listed_only {
             facts.push(("recorded", SdkValue::Bool(false)));
@@ -227,14 +230,17 @@ pub fn judge(id: &str, recorded: bool, listed: Option<&Row>) -> Verdict {
         .evidence(facts(false))
         .no_fix(NO_FIX);
     }
-    if let Some(cause) = &row.stopped {
+    if let Some(cause) = &row.broken {
         return Verdict::found(
             Status::Error,
             ACTIVITY,
-            format!("a failed request stopped its mount ({cause}), and its daemon retains custody"),
+            format!(
+                "it is broken ({cause}): its uncommitted changes are lost, and \
+                 `workspace unmount` ends it"
+            ),
         )
         .evidence(facts(false))
-        .no_fix(NO_FIX_CUSTODY);
+        .no_fix(NO_FIX_BROKEN);
     }
     let why = match row.activity.as_str() {
         "uncertain" => {
@@ -406,7 +412,7 @@ fn row_of(item: &SdkValue) -> Option<Row> {
     let Some(SdkValue::Bool(mounted)) = item.get("mounted") else {
         return None;
     };
-    let stopped = match item.get("stopped") {
+    let broken = match item.get("broken") {
         None | Some(SdkValue::Null) => None,
         Some(SdkValue::Text(cause)) => Some(cause.clone()),
         Some(_) => return None,
@@ -415,6 +421,6 @@ fn row_of(item: &SdkValue) -> Option<Row> {
         id: id.to_owned(),
         activity: activity.to_owned(),
         mounted: *mounted,
-        stopped,
+        broken,
     })
 }

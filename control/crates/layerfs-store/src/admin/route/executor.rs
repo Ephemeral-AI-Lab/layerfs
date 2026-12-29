@@ -4,8 +4,6 @@
 //! Store's run in this process on a machine whose platform runs them
 //! locally (`native`, except on Windows, whose Stores are in its worker),
 //! else in that machine's worker, `docker` on every host included (G8).
-//! A Sandbox's daemon reached directly (G4) is not an executor here: its
-//! Workspace calls take that route in `sandbox/direct.rs`.
 use crate::admin::record::store::StoreRef;
 use layerfs_home::reply::outcome::shell_word;
 use layerfs_home::reply::outcome::{refused, with_fix, with_next, Outcome, FIX};
@@ -108,6 +106,15 @@ pub const READ: Budget = Budget {
     hello: Duration::from_secs(2),
     answer: Duration::from_secs(8),
 };
+
+/// [`READ`], its answer waited for as long as a test shortens it to with
+/// `LAYERFS_TEST_WORKER_READ_MS` (hidden, for tests only).
+pub fn read_budget() -> Budget {
+    Budget {
+        answer: layerfs_machine::test_wait("LAYERFS_TEST_WORKER_READ_MS", READ.answer),
+        ..READ
+    }
+}
 
 /// [`on_machine`] for a call that only reads (layerfs-project#179 A):
 /// where it runs while a machine operation holds the machine's intent too,

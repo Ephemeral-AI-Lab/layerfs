@@ -451,6 +451,14 @@ use layerfs_history::{CommitRecord, CommitVia, LayerRecord, NodeId};
 // Home, machine and sandbox use the SDK without depending on content.
 pub use layerfs_content::object::hex::{hex, unhex};
 
+/// A Commit attempt is exactly 16 bytes of hex. No prefixes or signs.
+pub fn commit_attempt(text: &str) -> Option<layerfs_history::CommitAttempt> {
+    if text.len() != 32 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    layerfs_history::CommitAttempt::from_slice(&unhex(text)?).ok()
+}
+
 /// A node's identity as text.
 pub fn node_text(node: NodeId) -> String {
     hex(node.as_slice())

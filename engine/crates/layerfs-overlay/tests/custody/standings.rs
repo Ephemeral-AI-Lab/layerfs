@@ -15,7 +15,6 @@ fn directory(serial: u64, nlink: u64) -> Inode {
         inherited_cutoff: 0,
         born: 0,
         entries: 0,
-        subdirs: 0,
     }
 }
 fn link(serial: u64, parent: u64, name: &str) -> KernelLink {

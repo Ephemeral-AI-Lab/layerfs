@@ -324,7 +324,11 @@ fn a_caller_that_stops_reading_is_cut_once_and_the_step_still_ends() {
         },
     };
     let started = Instant::now();
-    let stalled = sent(&worker.endpoint, "store.file", piece.encode());
+    let stalled = sent(
+        &worker.endpoint,
+        "store.file",
+        piece.placement("send").encode(),
+    );
     until(Duration::from_secs(1), "the request being served", || {
         worker.faults.serving_now() == 1
     });

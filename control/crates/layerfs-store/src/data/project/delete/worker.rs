@@ -71,6 +71,7 @@ pub fn admit_project(root: &Path, frame: &DeleteAdmitFrame) -> Outcome {
             "project.delete.admit needs the Store's record",
         )
     })?;
+    let _lease = crate::admin::open::lease::hold_worker(root, frame.store.as_str())?;
     let open = OpenArgs::in_root(root, frame.store.as_str(), Some(store_record));
     service::with_service(&open, |service| {
         let project = worker_project(service.store.history(), frame.stack, frame.project.clone())?;
@@ -104,6 +105,7 @@ pub fn release_project(root: &Path, frame: &DeleteReleaseFrame) -> Outcome {
             "project.delete.release needs the Store's record",
         )
     })?;
+    let _lease = crate::admin::open::lease::hold_worker(root, frame.store.as_str())?;
     let open = OpenArgs::in_root(root, frame.store.as_str(), Some(store_record));
     service::with_service(&open, |service| {
         match store_admission::release_or_mark(service.store.history(), &frame.op) {
@@ -124,6 +126,7 @@ pub fn delete_project(root: &Path, frame: &DeleteFrame) -> Outcome {
         .store_record
         .clone()
         .ok_or_else(|| refused("InvalidInput", "project.delete needs the Store's record"))?;
+    let _lease = crate::admin::open::lease::hold_worker(root, store)?;
     let open = OpenArgs {
         project: frame.project.clone(),
         ..OpenArgs::in_root(root, store, Some(store_record))

@@ -85,7 +85,8 @@ export const steps = [
   bad("fork exists", "validation", "branch.fork", [P, B, "main"], "Exists"),
   bad("wrong kind text for int", "validation", "branch.list", [P], "InvalidInput", { limit: "10" }, { cli: "skip", check: (v) => assert.match(v.message, /whole number/) }),
   bad("wrong kind number for text", "validation", "file.stat", [P, B, 7], "InvalidInput", {}, { cli: "skip", check: (v) => assert.match(v.message, /text/) }),
-  bad("wrong kind text for bool", "validation", "workspace.unmount", ["x"], "InvalidInput", { force: "yes" }, { cli: "usage", loose: true }),
+  bad("removed unmount discard", "validation", "workspace.unmount", ["x"], "InvalidInput", { discard: true }, { cli: "usage", loose: true }),
+  bad("removed unmount force", "validation", "workspace.unmount", ["x"], "InvalidInput", { force: true }, { cli: "usage", loose: true }),
   bad("bad cursor", "validation", "branch.list", [P], "InvalidInput", { cursor: "zzz" }, { loose: true }),
   bad("apply not a list", "validation", "file.apply", [P, B, { op: "mkdir", path: "/z" }], "InvalidInput", {}, { check: (v) => assert.match(v.message, /list/) }),
   bad("apply unknown op", "validation", "file.apply", [P, B, [{ op: "frobnicate", path: "/z" }]], "InvalidInput", { detail: true }, { check: (v) => assert.deepEqual(v.detail, { index: 0 }) }),
@@ -165,8 +166,12 @@ export const steps = [
   ok("project get", "flow", "project.get", [P]),
   ok("projects", "flow", "project.list", []),
   ok("stores", "flow", "store.list", []),
+  // A healthy home answers `{ ok: true }` and nothing else: the build
+  // folder the test holds is a complete bundle of this build, so no
+  // machine finding fires. A home doctor would report instead — a
+  // findings shape with no `ok` — and this check must fail on it.
   ok("doctor", "flow", "home.doctor", [], {}, {
-    check: (v) => assert.ok(v.ok === true || Array.isArray(v.findings) || Array.isArray(v.not_checked)),
+    check: (v) => assert.equal(v.ok, true),
   }),
 
   // --- project.export: a fresh directory, the default and an explicit Branch, and refusals

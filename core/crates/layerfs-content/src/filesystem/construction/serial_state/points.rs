@@ -42,7 +42,7 @@ impl<'a> SerialState<'a> {
     pub fn backed(&self) -> bool {
         self.backing.is_some()
     }
-    pub fn begin(&self, input: &dyn OperationInput) -> ContentResult<()> {
+    pub fn begin(&self, input: &OperationInput<'_>) -> ContentResult<()> {
         if self.backed() {
             self.apply(vec![codec::change(
                 codec::CONTEXT,
@@ -211,10 +211,10 @@ impl<'a> SerialState<'a> {
             Ok(self.parents.borrow().get(&serial).copied())
         }
     }
-    pub fn dropped_view<'s>(&'s self, input: &'s dyn OperationInput) -> DroppedView<'s, 'a> {
+    pub fn dropped_view<'s>(&'s self, input: &'s OperationInput<'s>) -> DroppedView<'s, 'a> {
         DroppedView { state: self, input }
     }
-    pub fn dropped(&self, input: &dyn OperationInput, serial: u64) -> ContentResult<bool> {
+    pub fn dropped(&self, input: &OperationInput<'_>, serial: u64) -> ContentResult<bool> {
         if self.backed() {
             // While nothing is dropped the count answers for every serial.
             if self.dropped.get() == 0 || !tracked(input, serial)? {
@@ -227,7 +227,7 @@ impl<'a> SerialState<'a> {
             Ok(self.parent(serial)? == Some(false))
         }
     }
-    pub fn hold_parent(&self, input: &dyn OperationInput, serial: u64) -> ContentResult<()> {
+    pub fn hold_parent(&self, input: &OperationInput<'_>, serial: u64) -> ContentResult<()> {
         let next;
         if self.backed() {
             if !tracked(input, serial)? {
@@ -276,7 +276,7 @@ impl<'a> SerialState<'a> {
             self.parents.borrow_mut().retain(|_, held| !*held);
         }
     }
-    pub fn initial_counts(&self, input: &dyn OperationInput) -> ContentResult<()> {
+    pub fn initial_counts(&self, input: &OperationInput<'_>) -> ContentResult<()> {
         if self.backed() {
             let mut serials = input.new_inodes()?;
             let mut seen = 0usize;
@@ -361,14 +361,14 @@ impl<'a> SerialState<'a> {
     }
 }
 /// Whether a serial is a new directory with a header, which some name must bind.
-fn tracked(input: &dyn OperationInput, serial: u64) -> ContentResult<bool> {
+fn tracked(input: &OperationInput<'_>, serial: u64) -> ContentResult<bool> {
     Ok(serial != input.root_serial()
         && input.is_new(serial)?
         && input.directory_for(serial)?.is_some())
 }
 pub(crate) struct DroppedView<'s, 'b> {
     state: &'s SerialState<'b>,
-    input: &'s dyn OperationInput,
+    input: &'s OperationInput<'s>,
 }
 impl DroppedParents for DroppedView<'_, '_> {
     fn contains(&self, serial: u64) -> ContentResult<bool> {

@@ -248,10 +248,14 @@ fn a_mount_that_a_failed_request_stopped_is_workspace_activity() {
     finding(&verdict, "workspace.activity");
     let message = verdict.message.as_deref().unwrap();
     assert!(
-        message.contains("stopped its mount (disk I/O error)"),
+        message.contains("it is broken (disk I/O error)"),
         "{message}"
     );
-    assert_eq!(verdict.evidence.get_text("stopped"), Some("disk I/O error"));
+    assert!(
+        message.contains("uncommitted changes are lost"),
+        "{message}"
+    );
+    assert_eq!(verdict.evidence.get_text("broken"), Some("disk I/O error"));
     server.join().unwrap();
 }
 
@@ -262,7 +266,7 @@ fn judge_follows_the_check_order() {
         id: id(1),
         activity: activity.to_owned(),
         mounted,
-        stopped: None,
+        broken: None,
     };
     // the root before the activity
     let verdict = workspace::judge(&id(1), true, Some(&row("uncertain", false)));
@@ -276,7 +280,7 @@ fn judge_follows_the_check_order() {
     );
     // an unmount that found the failed request leaves the row `closing`
     let kept = Row {
-        stopped: Some("disk I/O error".into()),
+        broken: Some("disk I/O error".into()),
         ..row("closing", false)
     };
     let verdict = workspace::judge(&id(1), true, Some(&kept));

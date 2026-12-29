@@ -87,6 +87,7 @@ struct Fake {
     pending_retries: Vec<bool>,
     /// The Stacks whose worker-side entry a `marked` sidecar asked to remove.
     settled: Vec<LayerStackId>,
+    replacement: Option<LayerStackId>,
 }
 
 impl Fake {
@@ -106,6 +107,7 @@ impl Fake {
             released: Vec::new(),
             pending_retries: Vec::new(),
             settled: Vec::new(),
+            replacement: None,
         }
     }
 
@@ -185,6 +187,9 @@ impl Effects for Fake {
 
     fn settle(&mut self, stack: LayerStackId) -> Result<(), SdkRefusal> {
         self.settled.push(stack);
+        if let Some(new) = self.replacement {
+            project_record(&self.home, &self.store, &self.project, new);
+        }
         Ok(())
     }
 
@@ -525,12 +530,87 @@ fn a_done_intent_settles_the_entry_without_a_second_marker() {
     let mut done = intent(&home, store, project, stack, 44);
     done.state = IntentState::Done;
     Intent::write(&home, &done).unwrap();
+    let mut failed = Fake::new(&home, store, project, Vec::new());
+    failed.fail_removal = true;
+    let outcome = delete_with(&home, store, project, Some(stack), &mut failed).unwrap();
+    assert!(!outcome.get_bool("home_entry_removed"));
+    assert_eq!(Intent::read(&home, store, project).unwrap(), Some(done));
     let mut fake = Fake::new(&home, store, project, Vec::new());
     let outcome = delete_with(&home, store, project, Some(stack), &mut fake).unwrap();
     assert!(fake.seen.is_empty(), "a done intent marks nothing");
     assert!(fake.settled.is_empty(), "a done intent makes no Store call");
     assert_eq!(outcome.get_int("deleted_ms"), Some(44));
     assert!(outcome.get_bool("home_entry_removed"));
+    assert_eq!(Intent::read(&home, store, project).unwrap(), None);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_replacement_during_worker_cleanup_keeps_its_home_entry() {
+    let home = home("replaced-during-settle");
+    let (store, project, old, new) = ("shop", "app", stack(8), stack(9));
+    project_record(&home, store, project, old);
+    let mut saved = intent(&home, store, project, old, 44);
+    saved.state = IntentState::Marked;
+    Intent::write(&home, &saved).unwrap();
+    let mut fake = Fake::new(&home, store, project, Vec::new());
+    fake.replacement = Some(new);
+    let answer = delete_with(&home, store, project, None, &mut fake).unwrap();
+    assert!(!answer.get_bool("home_entry_removed"));
+    assert!(paths::project_record(&home, store, project).exists());
+    assert_eq!(Intent::read(&home, store, project).unwrap(), Some(saved));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_misplaced_receipt_cannot_drive_a_delete() {
+    let home = home("misplaced");
+    let (store, project, stack) = ("shop", "app", stack(8));
+    project_record(&home, store, project, stack);
+    let old = intent(&home, store, "old", stack, 44);
+    Intent::write(&home, &old).unwrap();
+    std::fs::rename(
+        Intent::path(&home, store, "old"),
+        Intent::path(&home, store, project),
+    )
+    .unwrap();
+    let mut fake = Fake::new(&home, store, project, Vec::new());
+    let error = delete_with(&home, store, project, Some(stack), &mut fake).unwrap_err();
+    assert_eq!(error.code, "InvalidInput");
+    assert!(fake.admitted.is_empty());
+    assert!(paths::project_record(&home, store, project).exists());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn an_unclaimed_retry_cannot_admit_a_new_stack_after_receipt_cleanup() {
+    use layerfs_store::data::project::delete::run::delete_pinned;
+    let home = home("displaced-retry");
+    let (store, project, old, new) = ("shop", "app", stack(8), stack(9));
+    let mut saved = intent(&home, store, project, old, 44);
+    saved.state = IntentState::Marked;
+    Intent::write(&home, &saved).unwrap();
+    Intent::unlink(&home, store, project).unwrap();
+    project_record(&home, store, project, new);
+    let mut fake = Fake::new(&home, store, project, Vec::new());
+    let result = delete_pinned(&home, store, project, Some(new), Some(&saved), &mut fake);
+    assert_eq!(result.unwrap_err().code, "Unresolved");
+    assert!(fake.admitted.is_empty());
+    assert!(paths::project_record(&home, store, project).exists());
+    assert_eq!(Intent::read(&home, store, project).unwrap(), None);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_stale_listing_cannot_remove_a_recreated_home_entry() {
+    let home = home("stale-listing");
+    let (store, project, old, new) = ("shop", "app", stack(8), stack(9));
+    project_record(&home, store, project, new);
+    let mut fake = Fake::new(&home, store, project, Vec::new());
+    let error = delete_with(&home, store, project, Some(old), &mut fake).unwrap_err();
+    assert_eq!(error.code, "Unresolved");
+    assert!(fake.admitted.is_empty());
+    assert!(paths::project_record(&home, store, project).exists());
     assert_eq!(Intent::read(&home, store, project).unwrap(), None);
     let _ = std::fs::remove_dir_all(&home);
 }

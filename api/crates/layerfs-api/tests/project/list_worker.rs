@@ -387,6 +387,19 @@ fn a_worker_store_lists_only_its_live_projects() {
     assert_eq!(live.get_text("store"), Some("shop"), "{live:?}");
     assert_eq!(live.get_text("state"), Some("ready"), "{live:?}");
     assert!(paths::project_record(&home, "shop", "retired").exists());
+    let path = paths::project_record(&home, "shop", "live");
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(names(&ok(&home, "project.list", &[])), vec!["live"]);
+    let found = ok(&home, "project.get", &[("project", t("shop/live"))]);
+    assert_eq!(found.get("commit"), live.get("commit"));
+    assert_eq!(found.get_text("state"), Some("ready"));
+    let delete = call(&home, "project.delete", &[("project", t("shop/live"))]);
+    assert_eq!(delete.unwrap_err().0, "Unresolved");
+    assert_eq!(
+        ok(&home, "project.get", &[("project", t("shop/live"))]),
+        found
+    );
+    assert!(!path.exists());
     let _ = std::fs::remove_dir_all(home);
     let _ = std::fs::remove_dir_all(root);
 }

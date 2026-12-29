@@ -7,8 +7,8 @@
 //! changes: every byte present, nothing duplicated beyond a reported
 //! Conflict, nothing resurrected or lost.
 use crate::{
-    bounded_commit, commit_ok, commit_through, conflict_of, del, diff, head_tree, live_conflict,
-    outcome, put, quota, refusal_text, ren, rig, rig::root, rw, set, view_tree, Tree,
+    bounded_commit, commit_ok, commit_through, conflict_of, del, diff, head_tree, outcome, put,
+    quota, refusal_text, ren, rig, rig::root, rw, set, view_tree, Tree,
 };
 use layerfs_protocol::daemon::{CommitControl, ReadyMount, Request};
 use layerfs_store_service::telemetry::{mark_phases, Recording};
@@ -100,10 +100,9 @@ fn setup(
     let done = result
         .recv_timeout(Duration::from_secs(30))
         .expect("A's Commit did not return");
-    assert_eq!(
-        live_conflict(&done),
-        Some(true),
-        "A must publish but defer installation: {}",
+    assert!(
+        matches!(&done, Ok(done) if matches!(done.reply, layerfs_protocol::daemon::Reply::MergeFolded(_))),
+        "A must confirm publication and warn about the local fold: {}",
         outcome(&done)
     );
     let fd = descriptor
@@ -324,6 +323,10 @@ fn nospace_during_foldback() {
     println!("WB3 fold_nospace: writer fsync after {synced:?}");
     drop(big);
     fs::remove_file(mount.join("big.bin")).unwrap();
+    // A newly dirtied page after space returns must survive alongside the
+    // late append and the edit already published by the other Workspace.
+    fs::write(mount.join("after.txt"), b"space recovered\n").unwrap();
+    set(&mut model, "after.txt", b"space recovered\n");
     let (done, answers) = commit_through(&rig, d.a.token, 3, "fold_nospace: after removal");
     println!(
         "WB3 fold_nospace: answers {answers:?} conflict {:?}",

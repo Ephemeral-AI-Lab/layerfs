@@ -6,8 +6,8 @@
 //! without a report, none duplicated, and the Workspace must not be left
 //! with no way out but a forced unmount.
 use crate::{
-    bounded_commit, bounded_unmount, commit_ok, count, file, live_conflict, outcome, put, rig,
-    rig::root, rw, tree_of,
+    bounded_commit, bounded_unmount, commit_ok, count, file, outcome, put, rig, rig::root, rw,
+    tree_of,
 };
 use layerfs_protocol::daemon::{CommitControl, ReadyMount, Reply, Request};
 use layerfs_store_service::telemetry::{mark_phases, Recording};
@@ -95,9 +95,8 @@ fn defer(rig: &rig::Rig, b: &ReadyMount) -> Deferred {
         .try_recv()
         .unwrap_or_else(|_| panic!("A's Commit reached no install phase: {}", outcome(&first)))
         .expect("open the merge-changed file before install");
-    assert_eq!(
-        live_conflict(&first),
-        Some(true),
+    assert!(
+        matches!(&first, Ok(done) if matches!(done.reply, Reply::MergeFolded(_))),
         "A must publish but defer installation: {}",
         outcome(&first)
     );
@@ -190,40 +189,6 @@ fn deferred_then_write_close_commit() {
 }
 
 /// After the deferral: one append through the late descriptor, close, then a
-/// normal unmount. It must not answer `Unmounted` with the append
-/// uncommitted; it reports Dirty or refuses, and the Workspace must then be
-/// committable or discardable.
-#[test]
-fn deferred_then_write_close_normal_unmount() {
-    let (rig, b, d) = setup("wb2-pni-unmount");
-    let mut fd = d.fd;
-    fd.write_all(b"A-late\n").unwrap();
-    drop(fd);
-    let first = bounded_unmount(&rig, d.a.token, false, "pni_unmount: normal");
-    let gone = matches!(&first, Ok(done) if matches!(done.reply, Reply::Unmounted(_)));
-    assert!(
-        !gone,
-        "a normal unmount detached with the late append uncommitted"
-    );
-    let commit = bounded_commit(&rig, d.a.token, "pni_unmount: Commit after the refusal");
-    let discard = bounded_unmount(&rig, d.a.token, true, "pni_unmount: discard");
-    let discarded = matches!(&discard, Ok(done) if matches!(done.reply, Reply::Unmounted(_)));
-    if !discarded {
-        let forced = rig.harness.try_force(d.a.token, true);
-        println!("WB2 pni_unmount: forced -> {}", outcome(&forced));
-    }
-    rig.harness.unmount(&b);
-    assert!(
-        commit.is_ok() || discarded,
-        "STUCK: normal unmount {}, Commit {}, discard unmount {}",
-        outcome(&first),
-        outcome(&commit),
-        outcome(&discard)
-    );
-    rig.finish();
-}
-
-/// After the deferral: one append through the late descriptor, close, then a
 /// discard unmount. Discarding uncommitted changes must end the Workspace.
 #[test]
 fn deferred_then_write_close_discard_unmount() {
@@ -231,16 +196,12 @@ fn deferred_then_write_close_discard_unmount() {
     let mut fd = d.fd;
     fd.write_all(b"A-late\n").unwrap();
     drop(fd);
-    let first = bounded_unmount(&rig, d.a.token, true, "pni_discard: discard");
-    let gone = matches!(&first, Ok(done) if matches!(done.reply, Reply::Unmounted(_)));
+    let first = bounded_unmount(&rig, d.a.token, "pni_discard: discard");
+    let gone = matches!(&first, Ok(done) if matches!(done.reply, Reply::ForceUnmounted(_)));
     // The published merge must be in the Branch whatever the unmount did.
     let head = rig.history().records[0].root;
     let tree = rig.published(head);
     let log = file(&tree, &d.name).to_vec();
-    if !gone {
-        let forced = rig.harness.try_force(d.a.token, true);
-        println!("WB2 pni_discard: forced -> {}", outcome(&forced));
-    }
     rig.harness.unmount(&b);
     assert_eq!(log, MERGED, "head after deferral");
     assert!(gone, "STUCK: discard unmount refused: {}", outcome(&first));

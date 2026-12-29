@@ -8,15 +8,16 @@ use super::{
     },
     dispatcher::{ready, stage, Attached, Evidence, Kept, KernelServing},
 };
+use crate::workspace::registry::Work;
 use layerfs_fuse::{
     attributes::Identity,
     mount::Mounting,
-    session::{AttachRemainder, KernelSession, SessionConfig},
+    session::{AttachPhase, AttachRemainder, KernelSession, SessionConfig},
     DispatchError,
 };
 use layerfs_overlay::KernelMount;
 use layerfs_protocol::daemon::{
-    Activity, ControlCode, Reply, TeardownStage, WorkspaceToken, MOUNT_DIRECTORY_LIMIT,
+    ControlCode, Reply, TeardownStage, WorkspaceToken, MOUNT_DIRECTORY_LIMIT,
 };
 use layerfs_store_service::store::BoundWorkspace;
 use std::sync::Arc;
@@ -32,7 +33,7 @@ enum Stop {
 }
 impl Service {
     /// Ready is acknowledged only after the kernel mount exists, the handshake
-    /// completed, every receive loop entered and the registry records it.
+    /// completed, all loops entered, the abort control bound and the registry recorded it.
     /// `name` names its mount home folder (#846); `None` keeps the
     /// namespace number. `target` replaces the mount home's folder with an
     /// adopted empty directory ([`MountPoint`]). `allow_other` (#1207) is
@@ -87,11 +88,11 @@ impl Service {
         }) {
             Ok(attached) => {
                 let reply = Reply::Ready(Box::new(attached.ready.clone()));
-                self.settle(token, Kernel::Ready(Box::new(attached)), Activity::Idle);
+                self.settle(token, Kernel::Ready(Box::new(attached)), Work::Idle);
                 Ok(Success::reply(reply))
             }
             Err(Stop::Unattached(failure)) => {
-                self.settle(token, Kernel::Unattached, Activity::Idle);
+                self.settle(token, Kernel::Unattached, Work::Idle);
                 // A kernel that does not offer the writeback cache: nothing
                 // of this attempt remains, and there is no fallback.
                 if matches!(&failure, Failure::Kernel(kernel) if kernel.phase == "attach:writeback")
@@ -106,12 +107,12 @@ impl Service {
                 Err(failure)
             }
             Err(Stop::Unknown(failure)) => {
-                self.settle(token, Kernel::Attaching, Activity::Uncertain);
+                self.settle(token, Kernel::Attaching, Work::Broken { local: false });
                 Err(failure)
             }
             Err(Stop::Retained(kept)) => {
                 let custody_reply = kept.custody(token);
-                self.settle(token, Kernel::Retained(kept), Activity::Uncertain);
+                self.settle(token, Kernel::Retained(kept), Work::Broken { local: false });
                 Err(Failure::Retained(Box::new(custody_reply)))
             }
         };
@@ -128,7 +129,7 @@ impl Service {
         attachable(token, value)?;
         value.kernel = Kernel::Attaching;
         value.writeback = writeback;
-        value.enter(Activity::Attaching);
+        value.enter(Work::Mount);
         value.epoch = value.epoch.saturating_add(1);
         Ok(value.workspace.clone())
     }
@@ -224,7 +225,7 @@ impl Service {
             }
         };
         let config = &serving.config;
-        let attached = KernelSession::attach(
+        let attached = KernelSession::attach_with_abort(
             SessionConfig {
                 directory: point.path,
                 adopted: point.adopted,
@@ -285,6 +286,8 @@ impl Service {
         }
         let phase = if writeback && layerfs_fuse::mount::writeback_absent(&failure.cause) {
             "attach:writeback"
+        } else if failure.phase == AttachPhase::Abort {
+            "attach:abort"
         } else if failure.mounted {
             "attach:session"
         } else {
@@ -302,10 +305,7 @@ impl Service {
         mount: KernelMount,
         failure: KernelFailure,
     ) -> Stop {
-        match self.job(
-            workspace.route(),
-            |job_client: &crate::OwnerClient, job_route| job_client.kernel_revoke(job_route, mount),
-        ) {
+        match self.revoke_kernel(workspace, mount) {
             Ok(()) => Stop::Unattached(Failure::Kernel(Box::new(failure))),
             other => Stop::Retained(Box::new(Kept {
                 ready: None,

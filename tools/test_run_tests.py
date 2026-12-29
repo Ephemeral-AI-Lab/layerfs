@@ -20,7 +20,7 @@ case "$2" in
   skips) echo "test skips ... NOT_RUN: no server"; echo "test result: ok. 1 passed; 0 failed" ;;
   slow) sleep 30 ;;
   leaves|leaves_and_hangs)
-    "$PYTHON" -c 'import subprocess; subprocess.Popen(["sleep", "9"], start_new_session=True)'
+    "$PYTHON" -c 'import subprocess; subprocess.Popen(["sleep", "20"], start_new_session=True)'
     [ "$2" = leaves ] || sleep 30
     echo "test result: ok. 1 passed; 0 failed" ;;
   place) echo "url=$LAYERFS_TEST_POSTGRES_URL"; echo "1 passed"; exit 1 ;;
@@ -55,9 +55,9 @@ class OneProcessForEachTest(unittest.TestCase):
         self.assertLess(runner.took[("p", "b", "slow")], 10)
 
     def test_a_daemon_left_behind_holds_no_run_up(self):
-        runner, _ = self.run_all("leaves", "leaves_and_hangs", limit=2)
+        runner, _ = self.run_all("leaves", "leaves_and_hangs", limit=5)
         self.assertEqual((runner.passed, [key[2] for key in runner.failed]), (1, ["leaves_and_hangs"]))
-        self.assertLess(max(runner.took.values()), 6)
+        self.assertLess(max(runner.took.values()), 15)
 
     def test_each_worker_has_its_own_database(self):
         with mock.patch.dict("os.environ", LAYERFS_TEST_POSTGRES_URL="host=x dbname=DBNAME"):

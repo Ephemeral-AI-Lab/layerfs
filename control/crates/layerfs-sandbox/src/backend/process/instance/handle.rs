@@ -203,9 +203,8 @@ impl Sandbox {
             labels: self.labels().to_vec(),
         })
     }
-    /// The daemon's recorded endpoint. Whether it is gone is decided by
-    /// one look at it (one-root §3.4a, `Dial::hello_once`), not from its
-    /// process here. One this process started and
+    /// The daemon's recorded endpoint, used for operations only. Exact-process
+    /// evidence, never this address, decides whether it is gone. One this process started and
     /// has reaped exited: the stopped observation
     /// ([`WireFailure::container_stopped`]).
     pub fn endpoint(&self) -> Result<SocketAddr, Box<WireFailure>> {

@@ -74,31 +74,26 @@ pub fn since(
 
 /// The paths `change` changes, each with whether everything under it counts
 /// too (a folder removed, moved away or copied onto).
-pub fn changed(change: &Change<'_>, paths: &mut Vec<(String, bool)>) {
+pub fn changed<'a>(change: &'a Change<'_>, mut add: impl FnMut(&'a str, bool)) {
     match change {
         Change::Write { path, .. }
         | Change::Streamed { path, .. }
         | Change::Edit { path, .. }
         | Change::Patch { path, .. }
         | Change::Mkdir { path, .. }
-        | Change::Chmod { path, .. } => paths.push((path.clone(), false)),
-        Change::Rm { path, recursive } => paths.push((path.clone(), *recursive)),
-        Change::Cp { to, .. } => paths.push((to.clone(), true)),
+        | Change::Chmod { path, .. } => add(path, false),
+        Change::Rm { path, recursive } => add(path, *recursive),
+        Change::Cp { to, .. } => add(to, true),
         Change::Mv { from, to } => {
-            paths.push((from.clone(), true));
-            paths.push((to.clone(), true));
+            add(from, true);
+            add(to, true);
         }
     }
 }
 
 /// The paths named in a message: the first [`NAMED`], then how many more.
-fn named(paths: &[String]) -> String {
-    let mut text = paths
-        .iter()
-        .take(NAMED)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(", ");
+fn named(paths: &[&str]) -> String {
+    let mut text = paths[..paths.len().min(NAMED)].join(", ");
     if paths.len() > NAMED {
         text.push_str(&format!(" and {} more", paths.len() - NAMED));
     }
@@ -112,7 +107,7 @@ fn conflict(
     reason: &str,
     branch: &str,
     head: NodeId,
-    paths: &[String],
+    paths: &[&str],
     since: Option<NodeId>,
 ) -> SdkRefusal {
     let mut detail = vec![
@@ -121,7 +116,7 @@ fn conflict(
         ("head".to_owned(), SdkValue::text(node_text(head))),
     ];
     detail.extend(since.map(|node| ("since".to_owned(), SdkValue::text(node_text(node)))));
-    let listed = paths.iter().map(SdkValue::text).collect();
+    let listed = paths.iter().copied().map(SdkValue::text).collect();
     detail.push(("conflicts".to_owned(), SdkValue::List(listed)));
     refuse("Conflict", message, SdkValue::Map(detail))
 }
@@ -130,7 +125,7 @@ fn conflict(
 pub fn exists(path: &str, branch: &str, head: NodeId) -> SdkRefusal {
     let message =
         format!("{path} already exists at the head of Branch {branch}; nothing was committed");
-    conflict(message, "exists", branch, head, &[path.to_owned()], None)
+    conflict(message, "exists", branch, head, &[path], None)
 }
 
 /// The trees the guard compares: the head's and the Commit's, read through
@@ -154,12 +149,12 @@ pub fn unchanged(
     since: &Since,
     branch: &str,
     head: NodeId,
-    mut paths: Vec<(String, bool)>,
+    mut paths: Vec<(std::borrow::Cow<'_, str>, bool)>,
 ) -> Result<()> {
     if since.root == sides.head_root || paths.is_empty() {
         return Ok(());
     }
-    paths.sort();
+    paths.sort_unstable();
     // one row per path, deep when any change of it was
     paths.dedup_by(|later, kept| {
         let same = later.0 == kept.0;
@@ -170,21 +165,19 @@ pub fn unchanged(
         TreeTable::open(sides.reader, FilesystemRootId(since.root)).map_err(args::content)?;
     let serial = Visibility::node_serial(store, since.node)?;
     let mut differing = Vec::new();
+    // Only reuse a parent in the same immutable tree. Resolve each path in
+    // order so a later lookup cannot mask an earlier comparison failure.
+    let mut parents = None;
     for (path, deep) in &paths {
-        let now = visible(
-            sides.reader,
-            sides.head,
-            path,
-            sides.visibility.hidden(path),
-        )?;
-        let before = visible(
-            sides.reader,
-            &then,
-            path,
-            sides.visibility.hidden_at(path, serial),
-        )?;
+        // A single marker frontier governs both snapshots. Still resolve
+        // hidden paths so corruption wins over a later comparison failure.
+        let frontier = sides.visibility.hidden_at(path, 0);
+        let [now, before] =
+            root::find_siblings(sides.reader, [sides.head, &then], path, &mut parents)?;
+        let now = now.filter(|_| frontier.is_none_or(|f| f < sides.visibility.serial()));
+        let before = before.filter(|_| frontier.is_none_or(|f| f < serial));
         if !same(sides.reader, sides.head, &then, now, before, *deep)? {
-            differing.push(path.clone());
+            differing.push(path.as_ref());
         }
     }
     if differing.is_empty() {
@@ -199,26 +192,14 @@ pub fn unchanged(
         node_text(since.node),
         named(&differing)
     );
-    let refusal = conflict(
+    Err(conflict(
         message,
         "changed",
         branch,
         head,
         &differing,
         Some(since.node),
-    );
-    Err(refusal)
-}
-
-/// The entry at `path` in `tree` unless a marker hides it there. A name
-/// below a file or a symlink is absent.
-fn visible(
-    reader: &StorePorts,
-    tree: &TreeTable,
-    path: &str,
-    hidden: Option<u64>,
-) -> Result<Option<EntryFacts>> {
-    Ok(root::find(reader, tree, path)?.filter(|_| hidden.is_none()))
+    ))
 }
 
 /// Whether two entries are the same: kind, content and metadata; a folder
@@ -248,6 +229,9 @@ fn same(
             &mut work,
         );
         return same.map_err(args::content);
+    }
+    if !folders {
+        return same_inode(reader, &left, &right, &mut work).map_err(args::content);
     }
     // folders whose listings are one object bind the same names to the same
     // serials, so their children are compared serial by serial

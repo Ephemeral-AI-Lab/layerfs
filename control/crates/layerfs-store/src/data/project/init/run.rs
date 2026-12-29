@@ -75,16 +75,12 @@ fn same_folder(recorded: &str, requested: &str) -> bool {
 /// `project.init`'s answer: the project's record fields, `commit` (main's
 /// first Layer, the full id), `unchanged`, `root` and `outcome`.
 fn init_answer(
-    home: &Path,
-    store: &StoreName,
-    name: &str,
+    project: &ProjectRecord,
     record: &StoreRecord,
     commit: SdkValue,
     root: SdkValue,
     unchanged: bool,
 ) -> Outcome {
-    let project = ProjectRecord::read(home, store.as_str(), name)?
-        .unwrap_or_else(|| ProjectRecord::from_record(store.as_str(), name, SdkValue::Null));
     let outcome = if unchanged { "unchanged" } else { "created" };
     let mut fields: Vec<(String, SdkValue)> = vec![
         ("commit".to_owned(), commit),
@@ -108,10 +104,10 @@ fn created(
     record: &StoreRecord,
     added: &SdkValue,
 ) -> Outcome {
+    let project = ProjectRecord::read(home, store.as_str(), name)?
+        .unwrap_or_else(|| ProjectRecord::from_record(store.as_str(), name, SdkValue::Null));
     init_answer(
-        home,
-        store,
-        name,
+        &project,
         record,
         added.get("layer").cloned().unwrap_or_default(),
         added.get("root").cloned().unwrap_or_default(),
@@ -194,33 +190,7 @@ pub fn init(home: &Path, events: &mut Events<'_>, request: &ProjectInit) -> Outc
                 &record,
                 &existing,
             )? {
-                let mut updated = existing.clone();
-                let mut needs_write = updated.field("stack").is_none();
-                updated = updated.with("stack", truth.stack.clone());
-                if updated.created().is_none() {
-                    needs_write = true;
-                    updated = match truth.created {
-                        Some(ms) => updated.with("created", SdkValue::Int(ms)),
-                        None => updated.created_now(),
-                    };
-                }
-                if let Some(manifest) = &truth.manifest {
-                    if updated.field("manifest").is_none() {
-                        needs_write = true;
-                        updated = updated.with("manifest", manifest.clone());
-                    }
-                }
-                if let Some(installed) = &truth.installed {
-                    if updated.field("installed").is_none() {
-                        needs_write = true;
-                        updated = updated.with("installed", installed.clone());
-                    }
-                }
-                if needs_write {
-                    let _lock = layerfs_home::lock::home::take(&home)?;
-                    updated.write(&home)?;
-                }
-                return init_answer(&home, store, name, &record, truth.commit, truth.root, true);
+                return init_answer(&existing, &record, truth.commit, truth.root, true);
             }
         }
     }

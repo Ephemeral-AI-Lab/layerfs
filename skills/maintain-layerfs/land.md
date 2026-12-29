@@ -63,8 +63,7 @@ lands after the merge in its own pull request, but only when it does not
    - Run the tests of both sides again. Give the list to the fresh agent of
      step 7, and put it in the review record.
 
-   A larger one: `git -C <dir> merge --abort`, unmount with
-   `--discard`, and reply.
+   A larger one: `git -C <dir> merge --abort`, unmount, and reply.
 
    The project's `/.git` is shallow when setup imported a `--depth 1` clone, and every
    fetch into it stays in the Store with the Commit. A fetch with no depth
@@ -87,8 +86,7 @@ lands after the merge in its own pull request, but only when it does not
      --project <project> --branch pr-<pr> --base "$U" --tree <dir> --out <scratch>/evidence || exit
    ```
 
-   When this or the commit below fails, unmount `host:pr-<pr>` with
-   `--discard` before you go back to step 4.
+   When this or the commit below fails, unmount `host:pr-<pr>` before you go back to step 4.
 
 6. **One fix commit, ending in the trailers.** Do not push it yet:
 

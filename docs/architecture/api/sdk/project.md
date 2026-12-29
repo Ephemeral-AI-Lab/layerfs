@@ -58,9 +58,9 @@ manifest gives `broken` with `reason: failed`. A project is never
 
 An interrupted Init or an unusable manifest carries no delete suggestion.
 An Init can advance between reading its record and listing the Store.
-A worker can still publish after the caller exits. If another Stack now
-owns the name, its Commit and size stay hidden. An unresolved delete
-still names the command to finish it.
+A worker can still publish after the caller exits. While an operation is
+pending, another Stack under the same name cannot supply its Commit or
+size. An unresolved delete still names the command to finish it.
 
 Without a pending operation, a project missing from the Store's list
 is hidden from `list` and `NotFound` to `get` (`project doctor` reports it
@@ -486,7 +486,7 @@ $ layerfs project hide-path shop/api /x.txt
 
 ```text
 layerfs project doctor <store>/<project> [--progress]
-layerfs.project.doctor("store>/<project")
+layerfs.project.doctor("<store>/<project>")
 ```
 
 Check its record, Store listing and manifest.

@@ -36,7 +36,6 @@ fn node(serial: u64, kind: InodeKind, size: u64) -> Inode {
         inherited_cutoff: 0,
         born: 0,
         entries: u64::from(kind == InodeKind::Directory),
-        subdirs: 0,
     }
 }
 fn apply(db: &Overlay, changes: &Changes) {
