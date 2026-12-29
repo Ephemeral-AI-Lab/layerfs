@@ -878,16 +878,27 @@ fn compact_release_refusal(
     with_fix(refusal, format!("layerfs store compact {store}"))
 }
 
-/// An open refusal before the run: `Busy` is definite, everything else a
-/// failure with its own text.
-fn open_refusal(error: layerfs_storage::port::PersistenceError) -> SdkRefusal {
+/// An open refusal before the run: a Store another writer holds is `Busy`, a
+/// Store of an older schema version is `Unsupported` with the call that
+/// clears it (as an open answers one, #1707), and everything else a failure
+/// with its own text. Public for the crate's tests alone.
+#[doc(hidden)]
+pub fn open_refusal(error: layerfs_storage::port::PersistenceError) -> SdkRefusal {
     use layerfs_storage::port::PersistenceError;
     let refusal = match error {
         PersistenceError::Busy => refused("Busy", "the Store is held by another writer"),
-        PersistenceError::Refused { status } => refused(
-            "Busy",
-            format!("the Store refused the compaction: {status}"),
-        ),
+        PersistenceError::Refused { status } => {
+            match layerfs_persistence::outdated_store(&status) {
+                Some(known) if known == status => refused(
+                    "Unsupported",
+                    format!("the Store refused the compaction: {status}"),
+                ),
+                _ => refused(
+                    "Busy",
+                    format!("the Store refused the compaction: {status}"),
+                ),
+            }
+        }
         other => failed(crate::words::persistence(&other)),
     };
     note_refusal(&refusal);
