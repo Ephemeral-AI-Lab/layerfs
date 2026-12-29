@@ -47,7 +47,7 @@ pub const OPS: [(Op, &str); 10] = [
     (Op::Exec, "workspace.exec"),
     (Op::ExecCancel, "workspace.cancel"),
     (Op::Commit, "workspace.commit"),
-    (Op::Unmount, "workspace.unmount"),
+    (Op::Unmount, "workspace.destroy"),
     (Op::Status, "backend.daemon.workspace.status"),
 ];
 
@@ -148,7 +148,7 @@ pub enum Call {
         place: Option<(String, String)>,
     },
     /// `sandbox.close(force)`; `held` names Workspaces the caller records
-    /// (a Sandbox it reaches directly, #535 G4).
+    /// on its own side.
     Close {
         force: bool,
         held: Option<Vec<String>>,
@@ -183,34 +183,27 @@ pub enum Call {
         caller: Option<String>,
     },
     /// `workspace.exec(path, command, { cwd, env, stdin })` with its exec
-    /// id; `directory` and the Workspace's id (`workspace`) from a caller
-    /// that keeps the Workspace's record and the command's (#535 G4); `cwd`
-    /// is a folder of the Workspace as a path from its root, `env` its
+    /// id; `cwd` is a folder of the Workspace as a path from its root, `env` its
     /// `K=V` variables and `stdin` its whole standard input (call surface
     /// 2.0); `tag` is the log tag of the call that asked for it, and
     /// `caller` its caller, both kept in the command's record
     /// (layerfs-project#178).
     Exec {
         path: Option<String>,
-        directory: Option<String>,
         command: Option<String>,
         cwd: Option<String>,
         env: Vec<String>,
         stdin: Option<Vec<u8>>,
         exec_id: Option<String>,
-        workspace: Option<String>,
         tag: Option<String>,
         caller: Option<String>,
     },
     /// `workspace.cancel(path, { exec })`: the command `exec_id` names, or
-    /// with none every command running in the Workspace; the Workspace's
-    /// id (`workspace`) from a caller that keeps the command's record
-    /// (#535 G4), so this side keeps none.
+    /// with none every command running in the Workspace.
     ExecCancel {
         path: Option<String>,
         exec_id: Option<String>,
         grace_ms: Option<i64>,
-        workspace: Option<String>,
     },
     /// `workspace.commit(path, { force, expected })`; a flag a caller did
     /// not send is `None`; `expected` is the Commit id (hex) the Branch's
@@ -219,18 +212,17 @@ pub enum Call {
         path: Option<String>,
         force: Option<bool>,
         expected: Option<String>,
+        /// Lookup identity assigned before dispatch.
+        attempt: Option<layerfs_history::CommitAttempt>,
         /// Who makes the Commit (#1104).
         caller: Option<String>,
         /// Whether the call asked for its long form: the Commit is traced
         /// and its answer has `timings` (layerfs-project#343).
         detail: bool,
     },
-    /// `workspace.unmount(path, { discard, force })`.
-    Unmount {
-        path: Option<String>,
-        discard: Option<bool>,
-        force: Option<bool>,
-    },
+    /// Destructive unmount has its own operation name. Legacy requests
+    /// without explicit consent to destroy must fail at the wire boundary.
+    Unmount { path: Option<String> },
     /// A Workspace's status, its changes listed at or below folder `under`
     /// when it names one (call surface 2.0); given `after` (the `next` of
     /// an earlier status) or `limit`, one page of those changes.
@@ -311,8 +303,8 @@ pub struct Deploy {
 
 /// What every host operation runs on: the home (or a worker's root), the
 /// project and its Store, the Sandbox it names and how it is deployed. A
-/// call on a Sandbox the home reaches directly (#535 G4) has no Store
-/// record, path or deployment. No `Debug`: it carries the PostgreSQL
+/// call whose Sandbox names no Store has no Store record, path or
+/// deployment. No `Debug`: it carries the PostgreSQL
 /// selection, password included.
 #[derive(Clone)]
 pub struct Host {
@@ -335,10 +327,6 @@ pub struct Host {
     pub postgresql: Option<PgSelection>,
     /// The request's Commit message.
     pub message: Message,
-    /// Where a forwarded command's exec tells, while it runs, that the
-    /// command started (`{ exec_started: { stop } }`): the caller that keeps
-    /// its record records the stop handle then (layerfs-project#113).
-    pub started: Option<std::sync::mpsc::Sender<SdkValue>>,
     /// What a create's daemon adds when it cannot connect to its
     /// PostgreSQL Store's server (`layerfs_machine::platform::loopback_hint`,
     /// from the caller), never written.

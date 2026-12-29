@@ -237,11 +237,22 @@ impl Events<'_> {
         struct Tracker {
             active: Option<String>,
             byte_counted: bool,
-            last_bytes: Option<(String, u64, Option<u64>)>,
+            last_bytes: Option<(u64, Option<u64>)>,
             phase_started: Instant,
             last_emit: Instant,
         }
         impl Tracker {
+            fn enter(&mut self, phase: &str, on_phase_entered: &mut dyn FnMut(&str)) {
+                if self.active.as_deref() != Some(phase) {
+                    self.active = Some(phase.to_owned());
+                    self.byte_counted = false;
+                    self.last_bytes = None;
+                    self.phase_started = Instant::now();
+                    on_phase_entered(phase);
+                }
+                self.last_emit = Instant::now();
+            }
+
             fn apply(
                 &mut self,
                 events: &mut Events<'_>,
@@ -250,26 +261,14 @@ impl Events<'_> {
             ) {
                 match update {
                     PhaseUpdate::Phase(phase) => {
-                        if self.active.as_deref() != Some(phase.as_str()) {
-                            self.active = Some(phase.clone());
-                            self.byte_counted = false;
-                            self.last_bytes = None;
-                            self.phase_started = Instant::now();
-                            on_phase_entered(&phase);
-                        }
-                        self.last_emit = Instant::now();
+                        self.enter(&phase, on_phase_entered);
                         events.phase(&phase, None, None, Vec::new());
                     }
                     PhaseUpdate::Bytes { phase, done, total } => {
-                        if self.active.as_deref() != Some(phase.as_str()) {
-                            self.active = Some(phase.clone());
-                            self.phase_started = Instant::now();
-                            on_phase_entered(&phase);
-                        }
+                        self.enter(&phase, on_phase_entered);
                         self.byte_counted = true;
-                        self.last_emit = Instant::now();
-                        let next = (phase.clone(), done, total);
-                        if self.last_bytes.as_ref() != Some(&next) {
+                        let next = (done, total);
+                        if self.last_bytes != Some(next) {
                             let count = |n: u64| Some(n.min(i64::MAX as u64) as i64);
                             events.phase(&phase, count(done), total.and_then(count), Vec::new());
                             self.last_bytes = Some(next);
@@ -278,16 +277,9 @@ impl Events<'_> {
                     PhaseUpdate::Event(event) => {
                         if let Some(p) = event.get("progress") {
                             if let Some(phase) = p.get_text("phase") {
-                                if self.active.as_deref() != Some(phase) {
-                                    self.active = Some(phase.to_owned());
-                                    self.byte_counted = false;
-                                    self.last_bytes = None;
-                                    self.phase_started = Instant::now();
-                                }
-                                if p.get_int("done").is_some() {
-                                    self.byte_counted = true;
-                                }
-                                self.last_emit = Instant::now();
+                                // Relayed phases only update heartbeat tracking.
+                                self.enter(phase, &mut |_| {});
+                                self.byte_counted |= p.get_int("done").is_some();
                             }
                         }
                         events.event(event);
@@ -332,13 +324,9 @@ impl Events<'_> {
             loop {
                 let wait = interval.saturating_sub(tracker.last_emit.elapsed());
                 match rx.recv_timeout(wait) {
-                    Ok((update, ack)) => {
-                        tracker.apply(self, update, on_phase_entered);
-                        if let Some(ack) = ack {
-                            let _ = ack.send(());
-                        }
-                        while let Ok((more, ack)) = rx.try_recv() {
-                            tracker.apply(self, more, on_phase_entered);
+                    Ok(first) => {
+                        for (update, ack) in std::iter::once(first).chain(rx.try_iter()) {
+                            tracker.apply(self, update, on_phase_entered);
                             if let Some(ack) = ack {
                                 let _ = ack.send(());
                             }
@@ -358,12 +346,6 @@ impl Events<'_> {
                         on_tick();
                     }
                     Err(RecvTimeoutError::Disconnected) => break,
-                }
-            }
-            while let Ok((update, ack)) = rx.try_recv() {
-                tracker.apply(self, update, on_phase_entered);
-                if let Some(ack) = ack {
-                    let _ = ack.send(());
                 }
             }
             Ok(worker

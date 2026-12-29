@@ -395,6 +395,20 @@ fn the_next_job_hands_over_what_a_commit_left_queued_and_close_deletes_the_rest(
     // as a whole, with no step run for it.
     let (queued, _) = committed(&fixture, 73);
     let left = maintenance(&fixture);
+    let route = queued.route();
+    let client = fixture.owner.client();
+    let hold = client.hold_maintenance(route).unwrap();
+    let owner = client.acquire_operation(route, 911).unwrap();
+    let source = client.acquire_base_source(route, 912).unwrap();
+    queued.revoke_publication();
+    drop(hold);
+    assert!(client.acquire_operation(route, 913).is_err());
+    assert!(client.acquire_base_source(route, 914).is_err());
+    let mutation = client.call(route, ServiceClass::Mutation, None, |_| Ok(()));
+    assert!(matches!(mutation, Err(OwnerError::Unattempted { .. })));
+    client.release_base_source(route, source).unwrap();
+    client.release_operation(route, owner).unwrap();
+    queued.reclaim().unwrap();
     queued.close().unwrap();
     assert_eq!(maintenance(&fixture), left);
     assert!(fixture
@@ -752,7 +766,7 @@ fn commit_elsewhere(
 }
 
 /// The answer of [`commit_elsewhere`], within a bound. A Commit still waiting
-/// is released by closing the Workspace, so its thread ends either way.
+/// is released by revoking the Workspace, so its thread ends either way.
 fn answer(
     workspace: &BoundWorkspace,
     answered: &mpsc::Receiver<Result<(), Box<CommitFailure>>>,
@@ -760,7 +774,7 @@ fn answer(
     match answered.recv_timeout(Duration::from_secs(20)) {
         Ok(committed) => committed.expect_err("the Commit cannot capture"),
         Err(_) => {
-            workspace.close().unwrap();
+            workspace.revoke_publication();
             let released = answered.recv_timeout(Duration::from_secs(20));
             panic!("the Commit waits for a fold no step will run; after close: {released:?}");
         }
@@ -853,6 +867,16 @@ fn folding_in_a_full_overlay(fixture: &support::Fixture, id: u8) -> Folding {
 fn stopped(fixture: &support::Fixture) -> Arc<OverlayError> {
     let failure = || fixture.owner.client().maintenance_failure().unwrap();
     until("the fold step fails", || failure().is_some());
+    failure().unwrap()
+}
+
+/// The first failure that broke the Workspace, once there is one.
+fn broken(fixture: &support::Fixture) -> Arc<OwnerError> {
+    let failure = || match fixture.owner.client().maintenance_failure() {
+        Err(OwnerError::Retained(cause)) => Some(cause),
+        _ => None,
+    };
+    until("the Workspace breaks", || failure().is_some());
     failure().unwrap()
 }
 
@@ -1011,9 +1035,10 @@ fn a_commit_goes_on_with_a_fold_that_a_full_overlay_stopped() {
 }
 
 /// A step refused for lack of space whose rollback cannot be established (the
-/// overlay file is not the one it was) has an outcome nobody knows. It stays
-/// retained, and so does a known refusal once the engine has closed itself:
-/// no Commit has a step tried again.
+/// overlay file is not the one it was) has an outcome nobody knows: it breaks
+/// the Workspace, and so does the failed observation that closes an engine
+/// whose known refusal waits for a capture. The first cause stays, and no
+/// Commit has a step tried again (#469).
 #[test]
 fn a_commit_never_tries_a_step_of_a_closed_engine_again() {
     for known_first in [false, true] {
@@ -1040,8 +1065,11 @@ fn a_commit_never_tries_a_step_of_a_closed_engine_again() {
             std::fs::hard_link(&file, &other).unwrap();
             drop(hold);
         }
-        let kept = stopped(&fixture);
-        assert_eq!(kept.is_no_space(), known_first, "{kept:?}");
+        let kept = broken(&fixture);
+        assert!(
+            matches!(kept.as_ref(), OwnerError::Overlay(cause) if !cause.is_no_space()),
+            "{kept:?}"
+        );
         std::fs::remove_file(&other).unwrap();
         let steps = maintenance(&fixture).0;
         for _ in 0..2 {
@@ -1050,10 +1078,78 @@ fn a_commit_never_tries_a_step_of_a_closed_engine_again() {
             // The Commit is refused before its capture; the capture itself.
             let client = fixture.owner.client();
             client.capture(route).expect_err("the engine is closed");
-            assert!(Arc::ptr_eq(&kept, &stopped(&fixture)), "{kept:?}");
+            assert!(Arc::ptr_eq(&kept, &broken(&fixture)), "{kept:?}");
         }
         assert_eq!(maintenance(&fixture).0, steps, "a step ran");
         drop(workspace);
         fixture.cleanup();
     }
+}
+
+#[test]
+fn terminal_revocation_ends_a_capture_without_running_the_failed_fold() {
+    let fixture = quota_fixture("revoke-fold");
+    let Folding {
+        workspace, hold, ..
+    } = folding_in_a_full_overlay(&fixture, 95);
+    let before = maintenance(&fixture);
+    let route = workspace.route();
+    let waiting = commit_elsewhere(&workspace);
+    assert!(waiting.recv_timeout(Duration::from_millis(300)).is_err());
+    workspace.revoke_publication();
+    let refused = answer(&workspace, &waiting);
+    assert!(refused.capture.is_none(), "{refused:?}");
+    drop((refused, hold));
+    workspace.close().unwrap();
+    drop(workspace);
+    let namespace = route.namespace();
+    fixture.owner.client().retire_namespace(namespace).unwrap();
+    assert_eq!(maintenance(&fixture), before);
+    assert!(!fixture
+        .host
+        .directory
+        .join(format!("{namespace}.sqlite"))
+        .exists());
+    fixture.cleanup();
+}
+
+#[test]
+fn retiring_a_held_connection_leaves_other_routes_available() {
+    std::env::set_var("TMPDIR", env!("CARGO_TARGET_TMPDIR"));
+    let fixture = fixture("retire-held");
+    let old = bound(&fixture, 96);
+    let other = bound(&fixture, 97);
+    let route = old.route();
+    let pin = Pin::hold(&fixture, &old);
+    old.revoke_publication();
+    assert!(old.cleanup_may_block());
+    pin.release();
+    old.close().unwrap();
+    let (entered, inside) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let client = fixture.owner.client();
+    let job = std::thread::spawn(move || {
+        client
+            .call(route, ServiceClass::General, None, move |_| {
+                entered.send(()).unwrap();
+                released.recv_timeout(Duration::from_secs(20)).unwrap();
+                Ok(())
+            })
+            .unwrap();
+    });
+    inside.recv_timeout(Duration::from_secs(10)).unwrap();
+    let client = fixture.owner.client();
+    let retire = std::thread::spawn(move || client.retire_namespace(route.namespace()));
+    let roster = fixture.owner.client();
+    until("old route left the roster", || {
+        roster.workspace_client(route).is_err()
+    });
+    assert!(!retire.is_finished());
+    roster.state(other.route()).unwrap();
+    release.send(()).unwrap();
+    job.join().unwrap();
+    retire.join().unwrap().unwrap();
+    drop(old);
+    other.close().unwrap();
+    fixture.cleanup();
 }

@@ -12,12 +12,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use super::memo::Memo;
-use super::tree::{Held, TreeTable, DIRECTORY_WINDOW, KIND_WINDOW};
+use super::tree::{Held, DIRECTORY_WINDOW};
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::name::path::PathName;
 use crate::filesystem::tree::directory::read::{
     lookup_directories, visit_ahead, DirectoryReadWork,
 };
+use crate::filesystem::tree::entries::{TreeTable, KIND_WINDOW};
 use crate::filesystem::tree::pages::DirectoryRoot;
 use crate::object::inode_leaf::InodeKind;
 use crate::object::{AuthenticatedObjects, ObjectId};

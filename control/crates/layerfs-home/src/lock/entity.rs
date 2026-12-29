@@ -34,6 +34,57 @@ impl EntityLock {
         same_inode(&self.0, path)
     }
 
+    /// Store a fixed-size fingerprint under a held step lock. An interrupted
+    /// update must leave either the old proof, the new proof or no usable proof.
+    pub fn remember(&self, fingerprint: &[u8; 32]) -> Result<(), SdkRefusal> {
+        use std::os::unix::fs::{FileExt, MetadataExt};
+        let meta = self.0.metadata().map_err(failed)?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(refused("Conflict", "unexpected links to a step lock"));
+        }
+        self.0.set_len(0).map_err(failed)?;
+        self.0.write_all_at(fingerprint, 0).map_err(failed)
+    }
+
+    /// Record the expected result before a rename or unlink. A short
+    /// append leaves the first proof intact and cannot authorize deletion.
+    pub fn prepare_change(&self, next: &[u8; 32]) -> Result<(), SdkRefusal> {
+        use std::os::unix::fs::FileExt;
+        if self.remembered()?.is_none() {
+            return Err(refused("Conflict", "missing original step proof"));
+        }
+        self.0.set_len(32).map_err(failed)?;
+        self.0.write_all_at(next, 32).map_err(failed)
+    }
+
+    /// Keep the second slot until the final fingerprint is complete.
+    pub fn finish_change(&self, proof: &[u8; 32]) -> Result<(), SdkRefusal> {
+        use std::os::unix::fs::FileExt;
+        self.0.write_all_at(proof, 0).map_err(failed)?;
+        self.0.set_len(32).map_err(failed)
+    }
+
+    /// Only a complete fingerprint on this lock is evidence of ownership.
+    pub fn pending_change(&self) -> Result<Option<[u8; 32]>, SdkRefusal> {
+        self.slot(32)
+    }
+
+    /// The primary fingerprint, unchanged while a transition is prepared.
+    pub fn remembered(&self) -> Result<Option<[u8; 32]>, SdkRefusal> {
+        self.slot(0)
+    }
+
+    fn slot(&self, offset: u64) -> Result<Option<[u8; 32]>, SdkRefusal> {
+        use std::os::unix::fs::{FileExt, MetadataExt};
+        let meta = self.0.metadata().map_err(failed)?;
+        if meta.nlink() != 1 || !(offset + 32..=64).contains(&meta.len()) {
+            return Ok(None);
+        }
+        let mut value = [0; 32];
+        self.0.read_exact_at(&mut value, offset).map_err(failed)?;
+        Ok(Some(value))
+    }
+
     /// Removes `path` while this lock is held, then releases it.
     pub fn remove(self, path: &Path) -> Result<(), SdkRefusal> {
         match std::fs::remove_file(path) {
@@ -42,6 +93,16 @@ impl EntityLock {
             Err(error) => Err(failed(error)),
         }
     }
+}
+
+/// One attempt on a permanent lock file shared by users of a resource.
+pub fn try_current(path: &Path, exclusive: bool) -> Result<Option<EntityLock>, SdkRefusal> {
+    let file = open_lock(path)?;
+    if !crate::lock::flock::try_lock(&file, exclusive).map_err(failed)? {
+        return Ok(None);
+    }
+    let lock = EntityLock(file);
+    Ok(lock.is_current(path)?.then_some(lock))
 }
 
 fn open_lock(path: &Path) -> Result<File, SdkRefusal> {

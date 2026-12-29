@@ -19,6 +19,8 @@ mod directory_remove;
 #[allow(dead_code)]
 #[path = "../support/kernel/fusectl.rs"]
 mod fusectl;
+#[path = "../support/kernel/hold_loop.rs"]
+mod hold_loop;
 #[allow(dead_code)]
 #[path = "../support/installed_store.rs"]
 mod installed;
@@ -46,6 +48,9 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+// Only the test that identifies a receiver by thread name needs exclusivity.
+static MOUNTS: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 /// Every bounded readiness or completion observation of the test.
 const WAIT: Duration = Duration::from_secs(5);
@@ -131,6 +136,7 @@ impl Drop for Copy {
 
 #[test]
 fn a_normal_unmount_retires_a_copied_mount_before_join_without_abort() {
+    let _mounts = MOUNTS.read().unwrap();
     fusectl::mount();
     let rig = Rig::new("stalled-join");
     let ready = rig.mount(1);
@@ -181,14 +187,11 @@ fn rejected_abort(errno: Option<u32>, disposition: AbortDisposition, detail: &st
     let mut copy = Copy::spawn(root(&ready));
     let service = rig.harness.service.clone();
     let (send, receive) = mpsc::channel();
-    let (listen, listener) = mpsc::channel();
+    let hold = errno.is_none().then(hold_loop::pause);
     let thread = thread::spawn(move || {
         directory_remove::deny();
-        match errno {
-            Some(errno) => abort_write::deny_write(descriptor, errno),
-            None => listen
-                .send(abort_write::intercept_write(descriptor))
-                .unwrap(),
+        if let Some(errno) = errno {
+            abort_write::deny_write(descriptor, errno);
         }
         let result = service.execute_control(&Request::Unmount(UnmountControl {
             token,
@@ -196,9 +199,6 @@ fn rejected_abort(errno: Option<u32>, disposition: AbortDisposition, detail: &st
         }));
         send.send(result).unwrap();
     });
-    if errno.is_none() {
-        abort_write::acknowledge_write(listener.recv_timeout(WAIT).unwrap(), descriptor);
-    }
     let result = receive.recv_timeout(Duration::from_secs(15)).unwrap();
     thread.join().unwrap();
     let custody = match result {
@@ -210,6 +210,15 @@ fn rejected_abort(errno: Option<u32>, disposition: AbortDisposition, detail: &st
     let again = rig.harness.try_unmount(token);
     let forced = rig.harness.try_force(token, false);
     let evidence = rig.harness.service.retained_kernel(token).unwrap().unwrap();
+    if hold.is_some() {
+        // A stalled Join alone cannot establish that the abort really ran.
+        let answer = copy.ask("probe");
+        assert!(
+            answer.contains("Transport endpoint is not connected"),
+            "{answer}"
+        );
+    }
+    drop(hold);
     assert!(copy.leave());
     drop(copy);
     until("retained connection loops joined", || {
@@ -245,15 +254,18 @@ fn rejected_abort(errno: Option<u32>, disposition: AbortDisposition, detail: &st
 
 #[test]
 fn stalled_abort_failure_preserves_errno_and_custody() {
+    let _mounts = MOUNTS.read().unwrap();
     rejected_abort(Some(nix::libc::EIO as u32), AbortDisposition::Failed, "EIO");
 }
 
 #[test]
 fn stalled_short_abort_preserves_count_and_custody() {
+    let _mounts = MOUNTS.read().unwrap();
     rejected_abort(Some(0), AbortDisposition::Short, "0 of 1 byte");
 }
 
 fn later_failure(stage: TeardownStage) {
+    let _mounts = MOUNTS.read().unwrap();
     fusectl::mount();
     let rig = Rig::with_drain_wait("stalled-later-failure", DRAIN_WAIT);
     let ready = rig.mount(1);
@@ -305,6 +317,17 @@ fn later_failure(stage: TeardownStage) {
     rig.harness.stop_retained();
     drop(rig.store);
     rig.fixture.cleanup();
+    if stage == TeardownStage::Revoke {
+        // #469: the panic broke the Workspace, whose kernel references go
+        // with its file, so the discarding unmount ends it; nothing is left
+        // to force.
+        let Ok(done) = result else {
+            panic!("expected the broken Workspace to end: {result:?}");
+        };
+        assert_eq!(done.reply, Reply::Unmounted(token));
+        assert!(again.is_err(), "{again:?}");
+        return;
+    }
     let Err(Failure::Retained(custody)) = result else {
         panic!("expected retained {stage:?}: {result:?}");
     };
@@ -324,7 +347,7 @@ fn later_failure(stage: TeardownStage) {
 }
 
 #[test]
-fn stalled_abort_facts_survive_revoke_failure() {
+fn a_stalled_unmount_of_a_workspace_broken_before_revoke_ends_it() {
     later_failure(TeardownStage::Revoke);
 }
 
@@ -335,11 +358,13 @@ fn stalled_abort_facts_survive_close_failure() {
 
 #[test]
 fn stalled_abort_facts_survive_a_second_drain_stop() {
+    let _mounts = MOUNTS.write().unwrap();
     rejected_abort(None, AbortDisposition::Written, "Some(Written)");
 }
 
 #[test]
 fn a_failed_directory_removal_survives_the_successful_abort_fallback() {
+    let _mounts = MOUNTS.read().unwrap();
     fusectl::mount();
     let rig = Rig::with_drain_wait("stalled-removal-error", DRAIN_WAIT);
     let ready = rig.mount(1);

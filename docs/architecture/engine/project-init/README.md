@@ -31,7 +31,7 @@ index gets the numbers a mount shows for its files ([Git index](#git-index)).
    | Tree: build_directory, build_table, FilesystemRoot --> Save
    v
  discard working rows -> Save::finish -> binding hints
-   -> initialize_layerstack -> fork first Branch
+   -> initialize_project (genesis + first Branch in one transaction)
         |                                        |
         v                                        v
  live add (project.init)                  init / create_store
@@ -87,8 +87,8 @@ only the opened handles differ ([`store/init.rs`](../../../../engine/crates/laye
    Save #3: git indexes, directories, inode table, root
    discard working rows                            Publish
    Save #3 finish; record_new_bindings
-   initialize_layerstack(genesis_root)
- caller: fork first Branch; seal or close          Seal
+   publish genesis and first Branch together
+ caller: seal or close                             Seal
 ```
 
 | Step | Library call | Source |
@@ -98,7 +98,7 @@ only the opened handles differ ([`store/init.rs`](../../../../engine/crates/laye
 | Directories, table, root | Content `build_directory`, `empty_directory` (once), `build_table`, `FilesystemRoot::new` | [`import/namespace.rs`](../../../../engine/crates/layerfs-project/src/import/namespace.rs) |
 | Logical bytes | Each constructor sums its files' scanned lengths (`stamp.len`, which construction checked equal to the built length); `check_aliases` adds the identity's length for every later path. That is `logical_size` of the built root (length × namespace references, regular files only), with no read of the roots (#818 I1); tests keep `logical_size` as the oracle | [`import/files.rs`](../../../../engine/crates/layerfs-project/src/import/files.rs) |
 | Binding hints | Every binding of the new root, 4096 rows per write | [`import/hints.rs`](../../../../engine/crates/layerfs-project/src/import/hints.rs) |
-| Genesis and Branch | `initialize_layerstack`, then `fork` from the head Layer | [`import/run.rs`](../../../../engine/crates/layerfs-project/src/import/run.rs), [`store/init.rs`](../../../../engine/crates/layerfs-project/src/store/init.rs) |
+| Genesis and Branch | `initialize_project` creates both in one history write before Init releases its admission | [`import/run.rs`](../../../../engine/crates/layerfs-project/src/import/run.rs), [`store/init.rs`](../../../../engine/crates/layerfs-project/src/store/init.rs) |
 
 Three Saves keep each step reading only finished objects. Init adds no
 encoder: `layerfs-project` depends only on Content, Storage, History,
@@ -184,7 +184,8 @@ in [Bridge](../bridge/README.md).
 `add_project` opens a writable session on a Store already in use (SQLite
 file, or a PostgreSQL schema with the feature), refuses a taken name
 (`Exists`), runs the same Init through the Store's admission and writer lane,
-forks the first Branch and closes the session: no seal, no replace. On
+publishes the genesis and first Branch together and closes the session. A
+failed fork rolls back the new stack. No seal or replacement is needed. On
 PostgreSQL the release of the last operation empties the acquisition tables
 ([`store/live.rs`](../../../../engine/crates/layerfs-project/src/store/live.rs),
 [`store/live_open.rs`](../../../../engine/crates/layerfs-project/src/store/live_open.rs),

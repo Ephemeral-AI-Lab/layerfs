@@ -35,9 +35,7 @@ pub struct SandboxState {
     pub name: String,
     /// Its Sandbox's folder, `<root>/sandbox/<id>/`.
     pub directory: PathBuf,
-    /// Its Sandbox's environment, observed where it runs; `None` for a
-    /// daemon this process reaches only through its forwarded port (#535
-    /// G4), whose environment is in its machine.
+    /// Its Sandbox's environment, observed where it runs.
     pub runtime: Option<Arc<crate::Sandbox>>,
     /// Its daemon process, observed where it runs.
     pub daemon: Option<Box<crate::Daemon>>,
@@ -148,6 +146,16 @@ pub fn sandbox(host: &Host) -> Result<Arc<SandboxState>, SdkRefusal> {
     daemon(host, &host.store)
 }
 
+/// State for one recovery call. Do not cache a cold reopen before its
+/// caller authenticates, or wait for a pooled connection or mount scan.
+pub fn recovery(host: &Host) -> Result<Arc<SandboxState>, SdkRefusal> {
+    let directory = crate::record::discovery::sandbox_dir(host)?;
+    match known(&(directory, host.store.clone()))? {
+        Some(state) => Ok(state),
+        None => crate::record::discovery::reopen_with_pool(host, &host.store, None),
+    }
+}
+
 /// The daemon of Store `store` in the Sandbox `host` names ([`sandbox`]).
 pub fn daemon(host: &Host, store: &str) -> Result<Arc<SandboxState>, SdkRefusal> {
     daemon_within(
@@ -183,14 +191,13 @@ pub fn sandbox_live(host: &Host) -> Result<Arc<SandboxState>, SdkRefusal> {
     daemon_live(host, &host.store)
 }
 
-/// The daemon of Store `store` in the Sandbox `host` names when it still
-/// runs: this process's state of the one recorded now ([`known`]), checked by
-/// one answer on its endpoint (`Controls::answers`, one-root §3.4a), or
-/// reopened from its records (which asks it too). A definitive answer that it is not there makes this
-/// process forget the state and reopen the daemon from its records as they
-/// are now; only their daemon, found gone too, is the refusal of
-/// `reopen::gone`. The next placement of its Store closes its Workspaces and
-/// starts another. No answer in time is `Busy` (`place::no_answer`), never gone.
+/// The daemon of Store `store` in the Sandbox `host` names when its exact
+/// recorded process is not proven gone: this process's state of the one
+/// recorded now ([`known`]), or one reopened from its records. A proven-gone
+/// process makes this process forget the state and reopen from the records,
+/// whose process check returns `reopen::gone`. The next placement of its Store
+/// closes its Workspaces and starts another. No endpoint answer participates
+/// in this judgment.
 pub fn daemon_live(host: &Host, store: &str) -> Result<Arc<SandboxState>, SdkRefusal> {
     daemon_live_within(
         host,
@@ -215,44 +222,14 @@ pub fn daemon_live_within(
     let Some(state) = known(&key)? else {
         return daemon_within(host, store, wait);
     };
-    let Some(daemon) = &state.daemon else {
-        // a forwarded daemon: its forward must still run (#535 G4)
-        if let Err(refusal) = crate::route::direct::live(&state) {
-            forget_state(&key, &state)?;
-            return Err(refusal);
-        }
+    if state.daemon.is_none() {
         return Ok(state);
-    };
-    if let Err(failure) = daemon.endpoint() {
-        forget_state(&key, &state)?;
-        return match failure.container_stopped() {
-            true => daemon_within(host, store, wait),
-            false => Err(crate::route::daemon::refusal::wire(failure)),
-        };
     }
-    // one look at its endpoint (one-root §3.4a), on an idle pooled
-    // connection when there is one: gone only on a definitive answer, busy
-    // (refused, kept in the table) when none came in time
-    use crate::route::daemon::channel::pool::{Heard, ANSWER_WAIT};
-    let heard = state.controls.answers(ANSWER_WAIT.min(wait));
-    let heard = match crate::record::discovery::daemon_record(&state.directory, &state.store) {
-        Ok(Some(value)) => crate::record::discovery::busy_or_gone(&value, heard),
-        _ => heard,
-    };
-    match heard {
-        Heard::Answered(_) => Ok(state),
-        Heard::Busy(why) => Err(crate::route::place::no_answer(
-            &state.directory,
-            &state.store,
-            &why,
-        )),
-        Heard::Unreadable => {
-            forget_state(&key, &state)?;
-            Err(crate::route::daemon::refusal::unreadable_hello())
-        }
-        // what this process held says no more than that: the records as they
-        // are now say whether a daemon of its Store runs
-        Heard::Gone(_) => {
+    match crate::record::discovery::daemon_record(&state.directory, &state.store)? {
+        Some(value) if !crate::record::discovery::process_gone(&value) => Ok(state),
+        // What this process held says no more than that: the records as they
+        // are now decide whether a daemon of its Store runs.
+        _ => {
             forget_state(&key, &state)?;
             daemon_within(host, store, wait)
         }
@@ -285,8 +262,7 @@ pub fn end_idle_sessions(within: std::time::Duration) -> usize {
 }
 
 impl SandboxState {
-    /// Its Sandbox's environment; a forwarded daemon's is its machine's,
-    /// which this process does not run (its commands go through the worker).
+    /// Its Sandbox's environment.
     pub fn runtime(&self) -> Result<&crate::Sandbox, SdkRefusal> {
         self.runtime.as_deref().ok_or_else(|| {
             refused(

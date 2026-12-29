@@ -183,10 +183,9 @@ fn takes_from(call: &Call, name: &str) -> bool {
 }
 
 /// The command line given, quoted for a shell, without the options `drop`
-/// and their values (an option name also written with `_`, or its `-from`
-/// file form, as the parser takes it) and with the words `add`: before a
-/// `--` that ends the options (every family but `file`, where `--` marks
-/// only the next word), else at the end. What reads the next page.
+/// and their values, including underscore spellings and `-from` file forms.
+/// Insert `add` before the option terminator or at the end. For `file`,
+/// `--` marks only the next word, so drop it when no word follows.
 fn again(call: &Call, words: &[String], drop: &[&str], add: &[String]) -> String {
     let named = |word: &str| {
         let Some(name) = word.strip_prefix("--") else {
@@ -213,12 +212,14 @@ fn again(call: &Call, words: &[String], drop: &[&str], add: &[String]) -> String
         if std::mem::take(&mut expect_value) || rest || std::mem::take(&mut literal) {
             line.push(quote(word));
         } else if word == "--" {
-            rest = call.family != "file";
-            literal = !rest;
-            if rest {
+            if call.family != "file" {
+                rest = true;
                 line.extend_from_slice(add);
+                line.push(word.clone());
+            } else if idx + 1 < words.len() {
+                literal = true;
+                line.push(word.clone());
             }
-            line.push(word.clone());
         } else if named(word) {
             skip = true;
         } else if !word.split_once('=').is_some_and(|(word, _)| named(word)) {
@@ -285,13 +286,7 @@ fn takes_value(call: &Call, word: &str, next: Option<&str>) -> bool {
 
 /// `word` as one shell word: as it is when it is plain, else in single
 /// quotes.
-pub fn quote(word: &str) -> String {
-    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./:@%+=,".contains(c);
-    match !word.is_empty() && word.chars().all(plain) {
-        true => word.to_owned(),
-        false => format!("'{}'", word.replace('\'', r"'\''")),
-    }
-}
+pub use layerfs_home::reply::outcome::shell_word as quote;
 
 /// `file blame`: one row per range of lines, with its Commit and message.
 fn blame(value: &SdkValue) -> String {

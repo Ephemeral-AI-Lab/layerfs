@@ -29,6 +29,11 @@ fn call(
 }
 #[test]
 fn force_stop_bypasses_in_use_and_dead_worker_preserving_disk_store_and_records() {
+    let name =
+        "force::force_stop_bypasses_in_use_and_dead_worker_preserving_disk_store_and_records";
+    if !crate::shortened::shortened(name, &[("LAYERFS_TEST_WORKER_HELLO_MS", 2_000)]) {
+        return;
+    }
     let _env = crate::env_lock();
     let root = std::env::temp_dir().join(format!("lfs-force-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();

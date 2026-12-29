@@ -236,7 +236,7 @@ fn a_failed_flush_refuses_the_unmount_of_a_listed_mount_only() {
 fn a_write_back_that_does_not_end_is_refused_at_the_deadline() {
     let served = Served::with("deadline", |_, config| {
         config.write_back = Some(Helper(vec!["/bin/sleep".into(), "30".into()]));
-        config.helper_wait = Duration::from_secs(2);
+        config.helper_wait = Duration::from_secs(1);
     });
     let started = Instant::now();
     for (request, phase) in [

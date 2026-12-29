@@ -194,12 +194,12 @@ pub fn flag(args: &SdkValue, name: &str, default: bool) -> Result<bool, SdkRefus
 
 /// The required absolute path argument `name`, checked.
 pub fn path(args: &SdkValue, name: &str) -> Result<String, SdkRefusal> {
-    run::path(text(args, name)?)
+    crate::filesystem::path::path(text(args, name)?)
 }
 
 /// The `path` argument, checked; `/` when absent.
 pub fn optional_path(args: &SdkValue) -> Result<String, SdkRefusal> {
-    run::path(args.get_text("path").unwrap_or("/"))
+    crate::filesystem::path::path(args.get_text("path").unwrap_or("/"))
 }
 
 /// A positive line number argument; `default` when absent or null.
@@ -228,7 +228,21 @@ fn mode(change: &SdkValue) -> Result<Option<u32>, SdkRefusal> {
 /// streamed source; without one it is refused where it is applied. A
 /// declared byte length (`streamed: n`) is refused: no route sends one.
 pub fn change(change: &SdkValue) -> Arg<Change<'_>> {
-    let kind = text(change, "op")?;
+    parse_change(change, text(change, "op")?)
+}
+
+/// The old single-change map appended the method after all supplied fields.
+/// An explicit first op, even a malformed one, still wins. Keep parse failures
+/// inside Listed so the engine preserves project and branch refusal order.
+pub(super) fn commit_single(service: &StoreService, args: &SdkValue, kind: &str) -> Answer {
+    let one = match args.get("op") {
+        None => parse_change(args, kind),
+        Some(_) => change(args),
+    };
+    commit_from(service, args, run::Changes::Listed(&[one]))
+}
+
+fn parse_change<'a>(change: &'a SdkValue, kind: &str) -> Arg<Change<'a>> {
     let p = |name| path(change, name);
     Ok(match kind {
         "write" => match (

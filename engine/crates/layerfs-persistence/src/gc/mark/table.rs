@@ -17,10 +17,10 @@
 //! unnamed file. The locate pass of a wave asks for ranks in ascending
 //! order, so it reads each page once. Everything else is one window of
 //! blocks.
-use super::super::spill::sort::Space;
 use super::paged::Paged;
 use super::{super::spill::records, objects::storage};
 use crate::backend::{Mechanics, Ranked};
+use crate::storage::spill::sort::Space;
 use layerfs_content::ObjectId;
 use layerfs_history::error::{HistoryError, HistoryResult};
 use layerfs_storage::{location::ObjectLocation, StorageError};

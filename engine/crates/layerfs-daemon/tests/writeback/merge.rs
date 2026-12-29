@@ -160,6 +160,22 @@ fn a_lookup_after_the_held_check_defers_the_install_to_the_next_commit() {
         looker.join().unwrap();
         seen.recv_timeout(Duration::from_secs(5)).unwrap();
         match first {
+            Ok(done) if matches!(done.reply, Reply::MergeFolded(_)) => {
+                deferred += 1;
+                let next = rig.commit(ready.token);
+                assert!(
+                    matches!(&next, Ok(done) if matches!(done.reply, Reply::Committed(_) | Reply::MergeCommitted(_))),
+                    "after the late lookup: {next:?}"
+                );
+                assert_eq!(fs::metadata(&target).unwrap().len(), 19, "round {n}");
+                same_bytes(
+                    &fs::read(&target).unwrap(),
+                    b"base
+merged-append
+",
+                    &format!("round {n}, after fold"),
+                );
+            }
             Ok(_) => {
                 merged += 1;
                 // Merged and installed: the view is the merge at once.

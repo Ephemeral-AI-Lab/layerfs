@@ -95,7 +95,7 @@ fn sandbox(root: &Path, name: &str, directory: &Path, uid: u32) {
         &paths::sandbox_record(root, name),
         &SdkValue::map([
             ("name", t(name)),
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("id", t(name)),
             ("runtime", t("process")),

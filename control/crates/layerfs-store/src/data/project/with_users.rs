@@ -12,7 +12,7 @@ use crate::StoreUsers;
 use layerfs_home::names::ProjectRef;
 use layerfs_home::record::intent::Standing;
 use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::Outcome;
+use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
@@ -48,43 +48,57 @@ pub fn list(home: &Path, request: &ProjectList, users: &dyn StoreUsers) -> Outco
 /// next run, the project being retired already.
 pub fn delete(
     home: &Path,
-    events: &mut Events<'_>,
+    _events: &mut Events<'_>,
     project: &ProjectRef,
     users: &dyn StoreUsers,
 ) -> Outcome {
     let (store, name) = (project.store.as_str(), project.project.as_str());
-    let prior = ProjectRecord::read(home, store, name)?.and_then(|record| record.op());
+    crate::admin::record::settle::clean_init_staged(home, store, Some(name))?;
+    let (entry, retry) = intent::begin(home, store, name, DELETE, "mark")?;
+    let claimed = entry.is_some();
+    let prior = entry.as_ref().and_then(ProjectRecord::op);
     let left_init = prior
         .as_ref()
         .is_some_and(|op| op.name() == INIT && op.standing() != Standing::Running);
-    crate::admin::record::settle::clean_init_staged(home, store, Some(name))?;
-    intent::begin(home, store, name, DELETE, "mark")?;
-    let outcome =
-        match crate::data::project::delete::run::delete(home, events, project, users.related()) {
-            Err(refusal) if refusal.code == "NoSuchProject" => {
-                // a list that cannot be read leaves the Store's answer and
-                // the entry as they are
-                let clear = left_init || unlisted(home, store, name).unwrap_or(false);
-                let now = layerfs_home::disk::now_ms();
-                match clear {
-                    true => intent::remove_entry(home, store, name).map(|()| removed(now, true)),
-                    // a folder with no record is no project: only its entry goes
-                    false => match intent::remove_unrecorded_entry(home, store, name)? {
-                        true => Ok(entry_removed(now)),
-                        // a staged copy cleaned above removed no entry
-                        false => Err(refusal),
-                    },
-                }
-            }
-            Ok(value) => {
-                let deleted_ms = value
-                    .get_int("deleted_ms")
-                    .unwrap_or_else(layerfs_home::disk::now_ms);
-                Ok(removed(deleted_ms, value.get_bool("home_entry_removed")))
-            }
-            Err(refusal) => Err(refusal),
+    if !claimed && retry.is_none() {
+        // No recorded identity and no retry. A concurrent Init can claim
+        // the name now, so this path must never enter marker admission.
+        let record = crate::admin::record::store::StoreRecord::read(home, store)?
+            .ok_or_else(|| refused("NoSuchStore", format!("no Store named {store}")))?;
+        (users.related().can_remove_project)(home, &project.to_string())?;
+        let live = crate::data::project::status::live::projects(home, store, &record, false)?;
+        if live.iter().any(|item| item.name == name) {
+            return Err(refused("Unresolved", "live project has no home record"));
+        }
+        return match intent::remove_unrecorded_entry(home, store, name)? {
+            true => Ok(entry_removed(layerfs_home::disk::now_ms())),
+            false => Err(refused("NoSuchProject", format!("no project {project}"))),
         };
-    settle(home, store, name, &outcome);
+    }
+    let result =
+        crate::data::project::delete::run::delete(home, retry.as_ref(), project, users.related());
+    let outcome = match result {
+        Err(refusal) if claimed && refusal.code == "NoSuchProject" => {
+            // a list that cannot be read leaves the Store's answer and
+            // the entry as they are
+            let clear = left_init || unlisted(home, store, name).unwrap_or(false);
+            let now = layerfs_home::disk::now_ms();
+            match clear {
+                true => intent::remove_entry(home, store, name).map(|()| removed(now, true)),
+                false => Err(refusal),
+            }
+        }
+        Ok(value) => {
+            let deleted_ms = value
+                .get_int("deleted_ms")
+                .unwrap_or_else(layerfs_home::disk::now_ms);
+            Ok(removed(deleted_ms, value.get_bool("home_entry_removed")))
+        }
+        Err(refusal) => Err(refusal),
+    };
+    if claimed {
+        settle(home, store, name, &outcome);
+    }
     // an Init this process ran ended once it was marked uncertain
     let settled = prior.as_ref().filter(|op| {
         op.name() == INIT && (op.standing() != Standing::Running || (op.mine() && op.uncertain()))

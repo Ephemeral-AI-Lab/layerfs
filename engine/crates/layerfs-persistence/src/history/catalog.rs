@@ -7,6 +7,32 @@ use super::{
     provider::HistoryProvider,
 };
 use layerfs_history::*;
+
+impl HistoryProvider {
+    /// Publish a project's genesis and its first Branch in one transaction.
+    /// A failed fork must leave neither the stack name nor the genesis visible.
+    pub fn initialize_project(
+        &self,
+        request: &StackInitialization,
+        branch: BranchId,
+        name: HistoryName,
+    ) -> HistoryResult<(LayerStackRecord, BranchSnapshot)> {
+        self.write(|tx| {
+            let stack = layerstack::initialize_layerstack(tx, request)?;
+            let first = branch::fork(
+                tx,
+                &ForkRequest {
+                    stack: stack.id,
+                    branch,
+                    name,
+                    source: ForkSource::Layer(stack.head_layer),
+                },
+            )?;
+            Ok((stack, first))
+        })
+    }
+}
+
 impl HistoryCatalog for HistoryProvider {
     fn query_authenticator(&self, payload: &[u8]) -> HistoryResult<[u8; 32]> {
         layerfs_history::catalog::query::authenticate_query(
@@ -23,7 +49,7 @@ impl HistoryCatalog for HistoryProvider {
         HistoryProvider::record_init(self, totals)
     }
     fn record_bindings(&self, rows: &[BindingHint]) -> HistoryResult<()> {
-        self.write(|tx| hints::record(tx, rows))
+        self.write_admit(|tx| hints::record(tx, rows))
     }
     fn record_overflow_bindings(&self, rows: &[BindingHint]) -> HistoryResult<()> {
         if let crate::backend::Engine::Postgres(session) = &self.engine {
@@ -172,7 +198,7 @@ impl HistoryCatalog for HistoryProvider {
         if rows.iter().all(|row| row.length < self.digest_floor) {
             return Ok(());
         }
-        self.write(|tx| super::index::digests::record(tx, rows, self.digest_floor))
+        self.write_admit(|tx| super::index::digests::record(tx, rows, self.digest_floor))
     }
     fn file_roots(&self, contents: &[([u8; 32], u64)]) -> HistoryResult<Vec<Option<[u8; 32]>>> {
         super::index::digests::roots(self, contents)

@@ -725,6 +725,10 @@ pub struct SettleFrame {
     pub store_record: Option<SdkValue>,
     /// Optional staging copy id (`incoming/init-<id>`) to discard if no longer held.
     pub staged: Option<String>,
+    /// The home entry's Stack, when known. Never repair another incarnation.
+    pub expected: Option<LayerStackId>,
+    /// Same-folder Init only reads the snapshot.
+    pub inspect: bool,
 }
 
 impl SettleFrame {
@@ -736,6 +740,12 @@ impl SettleFrame {
         ];
         if let Some(record) = &self.store_record {
             fields.push(("store_record".to_owned(), record.clone()));
+        }
+        if let Some(stack) = self.expected {
+            fields.push(("stack_id".to_owned(), SdkValue::text(hex(stack.as_slice()))));
+        }
+        if self.inspect {
+            fields.push(("inspect".to_owned(), SdkValue::Bool(true)));
         }
         if let Some(staged) = &self.staged {
             fields.push(("staged".to_owned(), SdkValue::text(staged)));
@@ -757,6 +767,8 @@ impl SettleFrame {
             name,
             store_record,
             staged,
+            expected: frame.get_text("stack_id").map(stack_id).transpose()?,
+            inspect: frame.get_bool("inspect"),
         })
     }
 }

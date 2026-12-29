@@ -372,17 +372,18 @@ impl<'a> Mutation<'a> {
     /// `read` answers from an offset, a window at a time, and gives it
     /// `mode`. Like [`Self::write_stream`], a piece is compared while every
     /// byte before it was the same and only what differs is written.
-    pub(super) fn refill(
+    pub(super) fn refill<B: AsRef<[u8]>>(
         &mut self,
         target: &ViewStat,
         mode: u32,
         length: u64,
-        mut read: impl FnMut(&Self, u64) -> Result<Vec<u8>>,
+        mut read: impl FnMut(&Self, u64) -> Result<B>,
     ) -> Result<()> {
         let existing = target.logical_len;
         let (mut changed, mut offset) = (false, 0u64);
         while offset < length {
             let piece = read(self, offset)?;
+            let piece = piece.as_ref();
             if piece.is_empty() {
                 return Err(args::failed("copy shortened"));
             }

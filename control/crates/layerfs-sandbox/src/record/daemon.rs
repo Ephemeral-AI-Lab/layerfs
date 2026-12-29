@@ -12,7 +12,6 @@
 use layerfs_home::record::fields::{self, Fields};
 use layerfs_home::reply::outcome::refused;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
-use std::net::SocketAddr;
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
@@ -32,7 +31,6 @@ enum Field {
     Port(i64),
     Image(String),
     Labels(Vec<(String, String)>),
-    Forward(Forward),
     Network(String),
     Store(String),
     Workspaces(i64),
@@ -77,7 +75,6 @@ impl fields::Field for Field {
             "port" => Self::Port(int()?),
             "image" => Self::Image(text()?),
             "labels" => Self::Labels(labels(value)?),
-            "forward" => Self::Forward(Forward::decode(value)?),
             "network" => Self::Network(text()?),
             "store" => Self::Store(text()?),
             "workspaces" => Self::Workspaces(int()?),
@@ -101,7 +98,6 @@ impl fields::Field for Field {
             Self::Port(_) => "port",
             Self::Image(_) => "image",
             Self::Labels(_) => "labels",
-            Self::Forward(_) => "forward",
             Self::Network(_) => "network",
             Self::Store(_) => "store",
             Self::Workspaces(_) => "workspaces",
@@ -124,7 +120,6 @@ impl fields::Field for Field {
                     })
                     .collect(),
             ),
-            Self::Forward(forward) => forward.fields.encode(),
             Self::Platform(text)
             | Self::Name(text)
             | Self::Container(text)
@@ -392,156 +387,9 @@ impl DaemonRecord {
         }
     }
 
-    /// The forward of its daemon's port to this host (#535 G4), if any.
-    pub fn forward(&self) -> Option<&Forward> {
-        self.fields.get(|f| match f {
-            Field::Forward(forward) => Some(forward),
-            _ => None,
-        })
-    }
-
     /// Whether it names the retired docker backend: `runtime` `docker`, or
     /// none at all, which only a docker record lacked.
     pub fn retired(&self) -> bool {
         matches!(self.runtime(), None | Some("docker"))
-    }
-}
-
-/// The fields a forward record knows.
-#[derive(Clone, Debug, PartialEq)]
-enum ForwardField {
-    Address(String),
-    Machine(String),
-    Pid(i64),
-    PidStart(String),
-    PidBoot(String),
-}
-
-impl fields::Field for ForwardField {
-    fn decode(name: &str, value: &SdkValue) -> Option<Self> {
-        let text = || fields::text(value);
-        Some(match name {
-            "address" => Self::Address(text()?),
-            "machine" => Self::Machine(text()?),
-            "pid" => Self::Pid(fields::int(value)?),
-            "pid_start" => Self::PidStart(text()?),
-            "pid_boot" => Self::PidBoot(text()?),
-            _ => return None,
-        })
-    }
-
-    fn name(&self) -> &'static str {
-        match self {
-            Self::Address(_) => "address",
-            Self::Machine(_) => "machine",
-            Self::Pid(_) => "pid",
-            Self::PidStart(_) => "pid_start",
-            Self::PidBoot(_) => "pid_boot",
-        }
-    }
-
-    fn encode(&self) -> SdkValue {
-        match self {
-            Self::Pid(n) => SdkValue::Int(*n),
-            Self::Address(text)
-            | Self::Machine(text)
-            | Self::PidStart(text)
-            | Self::PidBoot(text) => SdkValue::text(text),
-        }
-    }
-}
-
-/// A forward's process as observed: its start time and boot, when known.
-pub type Carrier = Option<(u64, Option<u128>)>;
-
-/// The forward of a worker's Sandbox daemon's port to this host: its host
-/// address, the machine and the process that carries it, by id, start time
-/// and boot.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Forward {
-    fields: Fields<ForwardField>,
-}
-
-impl Forward {
-    /// The forward `value` holds, when it is a map.
-    pub(super) fn decode(value: &SdkValue) -> Option<Self> {
-        matches!(value, SdkValue::Map(_)).then(|| Self {
-            fields: Fields::decode(value),
-        })
-    }
-
-    /// The forward as written.
-    pub(super) fn encode(&self) -> SdkValue {
-        self.fields.encode()
-    }
-
-    /// A forward to `address` that machine `machine` carries, by process
-    /// `pid` (with its start time and boot, when known).
-    pub fn new(address: SocketAddr, machine: &str, pid: Option<(u32, Carrier)>) -> Self {
-        let mut fields = vec![
-            ForwardField::Address(address.to_string()),
-            ForwardField::Machine(machine.to_owned()),
-        ];
-        if let Some((pid, process)) = pid {
-            fields.push(ForwardField::Pid(i64::from(pid)));
-            // the forward's identity, so a reused id is never taken for it
-            if let Some((start, boot)) = process {
-                fields.push(ForwardField::PidStart(start.to_string()));
-                if let Some(boot) = boot {
-                    fields.push(ForwardField::PidBoot(format!("{boot:032x}")));
-                }
-            }
-        }
-        Self {
-            fields: Fields::of(fields),
-        }
-    }
-
-    /// The host address it reaches the daemon at.
-    pub fn address(&self) -> Option<SocketAddr> {
-        let text = self.fields.get(|f| match f {
-            ForwardField::Address(text) => Some(text),
-            _ => None,
-        })?;
-        text.parse().ok()
-    }
-
-    /// The machine that carries it.
-    pub fn machine(&self) -> Option<&str> {
-        self.fields
-            .get(|f| match f {
-                ForwardField::Machine(text) => Some(text),
-                _ => None,
-            })
-            .map(String::as_str)
-    }
-
-    /// The process that carries it, as recorded.
-    pub fn pid(&self) -> Option<i64> {
-        self.fields.get(|f| match f {
-            ForwardField::Pid(n) => Some(*n),
-            _ => None,
-        })
-    }
-
-    /// Whether the process it names is alive, the same process when its
-    /// start time and boot were recorded (`layerfs_home::record::process`).
-    pub fn alive(&self) -> bool {
-        let Some(pid) = self.pid().and_then(|p| u32::try_from(p).ok()) else {
-            return false;
-        };
-        let start = self.fields.get(|f| match f {
-            ForwardField::PidStart(text) => Some(text),
-            _ => None,
-        });
-        let boot = self.fields.get(|f| match f {
-            ForwardField::PidBoot(text) => Some(text),
-            _ => None,
-        });
-        layerfs_home::record::process::alive_as(
-            pid,
-            start.and_then(|s| s.parse().ok()),
-            boot.and_then(|b| u128::from_str_radix(b, 16).ok()),
-        )
     }
 }

@@ -49,7 +49,6 @@ fn remembered_regular_file_allocation_is_measured_without_a_population_cap() {
                     inherited_cutoff: 0,
                     born: 0,
                     entries: 0,
-                    subdirs: 0,
                 }),
                 value: serial,
             })

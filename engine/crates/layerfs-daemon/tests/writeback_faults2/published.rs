@@ -6,8 +6,8 @@
 //! without a report, none duplicated, and the Workspace must not be left
 //! with no way out but a forced unmount.
 use crate::{
-    bounded_commit, bounded_unmount, commit_ok, count, file, live_conflict, outcome, put, rig,
-    rig::root, rw, tree_of,
+    bounded_commit, bounded_unmount, commit_ok, count, file, outcome, put, rig, rig::root, rw,
+    tree_of,
 };
 use layerfs_protocol::daemon::{CommitControl, ReadyMount, Reply, Request};
 use layerfs_store_service::telemetry::{mark_phases, Recording};
@@ -95,9 +95,8 @@ fn defer(rig: &rig::Rig, b: &ReadyMount) -> Deferred {
         .try_recv()
         .unwrap_or_else(|_| panic!("A's Commit reached no install phase: {}", outcome(&first)))
         .expect("open the merge-changed file before install");
-    assert_eq!(
-        live_conflict(&first),
-        Some(true),
+    assert!(
+        matches!(&first, Ok(done) if matches!(done.reply, Reply::MergeFolded(_))),
         "A must publish but defer installation: {}",
         outcome(&first)
     );

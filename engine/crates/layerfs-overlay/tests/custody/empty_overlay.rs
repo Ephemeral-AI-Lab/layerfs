@@ -22,7 +22,6 @@ fn inode(serial: u64, kind: InodeKind) -> Inode {
         inherited_cutoff: 0,
         born: 1,
         entries: 0,
-        subdirs: 0,
     }
 }
 
@@ -416,7 +415,7 @@ fn a_lone_row_that_finds_no_room_leaves_the_file_as_it_was() {
         0,
         "one statement needs no transaction around it"
     );
-    assert!(!db.quarantined());
+    assert!(!db.broken());
     // The refused row is not there, the others are, and one of them can
     // still be changed in its place.
     db.reply_attempted(mode(last - 1, 0o640).unwrap()).unwrap();

@@ -31,8 +31,9 @@
 //! same root with fewer locates and no more pack reads.
 use crate::{chains::ChainProvider, metadata::MemoryMetadata};
 
-use layerfs_content::compare::{ChangeWalk, EntryFacts, TreeTable};
+use layerfs_content::compare::ChangeWalk;
 use layerfs_content::filesystem::tree::attribute::portable::PortableMetadata;
+use layerfs_content::filesystem::tree::entries::{EntryFacts, TreeTable};
 use layerfs_content::filesystem::{
     build_filesystem, scope_for_seed, update_filesystem, DirectoryUpdate, FilesystemInput,
     FilesystemObjects, FilesystemResources, FilesystemRootId, InodeScope, InodeUpdate, PathName,
@@ -43,9 +44,9 @@ use layerfs_content::merge::{
 };
 use layerfs_content::object::inode_leaf::{InodeKind, InodeMetadata, InodeValue};
 use layerfs_content::{
-    AuthenticatedObjects, ConstructionPolicy, ConstructionRecordApply, ConstructionRecordChange,
-    ConstructionRecordExpected, ConstructionRecordKey, ContentResult, FinalizedConsumer,
-    FinalizedObject, IndexedConstructionBacking, ObjectId,
+    AuthenticatedObjects, ConstructionPolicy, ContentResult, EditRecordApply, EditRecordChange,
+    EditRecordExpected, EditRecordKey, FinalizedConsumer, FinalizedObject, IndexedEditBacking,
+    ObjectId,
 };
 use layerfs_storage::port::PersistenceError;
 use layerfs_storage::{Save, Storage, StorageError, StoragePolicy};
@@ -582,10 +583,10 @@ fn a_failed_prelocate_fails_the_merge_once_and_ends_the_save() {
 
 /// Merge records kept in memory, as a bounded merge keeps them.
 #[derive(Default)]
-struct Records(BTreeMap<ConstructionRecordKey, Vec<u8>>);
+struct Records(BTreeMap<EditRecordKey, Vec<u8>>);
 impl Records {
     fn window(&self, kind: u32, after: Option<[u8; 32]>) -> impl Iterator<Item = [u8; 32]> + '_ {
-        let start = ConstructionRecordKey {
+        let start = EditRecordKey {
             kind,
             key: after.unwrap_or([0; 32]),
         };
@@ -597,22 +598,19 @@ impl Records {
             .map(|key| key.key)
     }
 }
-impl IndexedConstructionBacking for Records {
-    fn get(&mut self, key: ConstructionRecordKey) -> ContentResult<Option<Vec<u8>>> {
+impl IndexedEditBacking for Records {
+    fn get(&mut self, key: EditRecordKey) -> ContentResult<Option<Vec<u8>>> {
         Ok(self.0.get(&key).cloned())
     }
-    fn apply(
-        &mut self,
-        changes: Vec<ConstructionRecordChange>,
-    ) -> ContentResult<ConstructionRecordApply> {
+    fn apply(&mut self, changes: Vec<EditRecordChange>) -> ContentResult<EditRecordApply> {
         for (index, change) in changes.iter().enumerate() {
             let actual = self.0.get(&change.key);
             let matches = match &change.expected {
-                ConstructionRecordExpected::Missing => actual.is_none(),
-                ConstructionRecordExpected::ExactBytes(bytes) => actual == Some(bytes),
+                EditRecordExpected::Missing => actual.is_none(),
+                EditRecordExpected::ExactBytes(bytes) => actual == Some(bytes),
             };
             if !matches {
-                return Ok(ConstructionRecordApply::NotApplied {
+                return Ok(EditRecordApply::NotApplied {
                     index,
                     key: change.key,
                     actual: actual.cloned(),
@@ -625,7 +623,7 @@ impl IndexedConstructionBacking for Records {
                 None => self.0.remove(&change.key),
             };
         }
-        Ok(ConstructionRecordApply::Applied)
+        Ok(EditRecordApply::Applied)
     }
     fn keys_after(&mut self, kind: u32, after: Option<[u8; 32]>) -> ContentResult<Vec<[u8; 32]>> {
         Ok(self.window(kind, after).take(64).collect())

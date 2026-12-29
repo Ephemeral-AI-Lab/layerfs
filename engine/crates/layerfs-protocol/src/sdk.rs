@@ -448,30 +448,15 @@ fn utc((seconds, nanoseconds): (i64, u32)) -> String {
 // Commits and Layers travel as the lowercase hex of their tagged identity.
 use layerfs_history::{CommitRecord, CommitVia, LayerRecord, NodeId};
 
-/// Lowercase hex of bytes.
-pub fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    bytes
-        .iter()
-        .flat_map(|byte| {
-            [
-                DIGITS[usize::from(byte >> 4)],
-                DIGITS[usize::from(byte & 15)],
-            ]
-        })
-        .map(char::from)
-        .collect()
-}
+// Home, machine and sandbox use the SDK without depending on content.
+pub use layerfs_content::object::hex::{hex, unhex};
 
-/// Bytes of lowercase or uppercase hex.
-pub fn unhex(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 {
+/// A Commit attempt is exactly 16 bytes of hex. No prefixes or signs.
+pub fn commit_attempt(text: &str) -> Option<layerfs_history::CommitAttempt> {
+    if text.len() != 32 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    (0..text.len())
-        .step_by(2)
-        .map(|at| u8::from_str_radix(text.get(at..at + 2)?, 16).ok())
-        .collect()
+    layerfs_history::CommitAttempt::from_slice(&unhex(text)?).ok()
 }
 
 /// A node's identity as text.

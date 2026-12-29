@@ -23,7 +23,7 @@ fn native_sandbox(home: &Path) -> PathBuf {
         &paths::sandbox_record(home, "s1"),
         &SdkValue::map([
             ("name", t("s1")),
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("machine", t(layerfs_api::names::HOST_MACHINE)),
             ("id", t("s1")),
             ("runtime", t("process")),

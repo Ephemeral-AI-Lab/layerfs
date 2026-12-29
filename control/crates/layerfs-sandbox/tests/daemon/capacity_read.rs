@@ -206,8 +206,7 @@ fn trickle(raw: &mut TcpStream, seen: &Seen) {
 }
 
 /// Sandbox `s1`'s folder in `home`, recording the daemon keys its queries
-/// read (`control.json`) and, with `forward`, the record that reaches its
-/// daemon through that forward.
+/// read (`control.json`).
 fn sandbox_folder(home: &Path, endpoint: SocketAddr, registered: bool) {
     let dir = paths::sandbox_dir(home, "s1");
     std::fs::create_dir_all(&dir).unwrap();
@@ -225,7 +224,7 @@ fn sandbox_folder(home: &Path, endpoint: SocketAddr, registered: bool) {
     if registered {
         // records layout 4: the environment, and its daemon of Store `shop`
         let record = SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("name", t("s1")),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("id", t("s-1")),
@@ -333,7 +332,6 @@ fn the_worker_s_side_reads_the_capacity_model() {
         deploy: None,
         postgresql: None,
         message: Message::Absent,
-        started: None,
         reach_hint: None,
         others: Vec::new(),
     };
@@ -406,7 +404,7 @@ fn a_process_ends_the_sessions_of_the_sandboxes_it_reached() {
     let (endpoint, seen) = daemon(Behavior::Model);
     let dial = dial(endpoint);
     let first = dial.open().unwrap();
-    // a forwarded Sandbox: its daemon is in a machine, never on this Mac
+    // a daemon this process reached
     let directory = tempdir("registry");
     let state = Arc::new(SandboxState {
         id: "s1".to_owned(),
@@ -530,7 +528,13 @@ fn a_quarantined_connection_attempts_nothing() {
 pub(crate) struct NoDrain;
 
 impl layerfs_sandbox::lifecycle::serve::WorkspaceDrain for NoDrain {
-    fn drain(&self, _: &layerfs_sandbox::route::machine::Host, _: &str) {}
+    fn drain(
+        &self,
+        _: &layerfs_sandbox::route::machine::Host,
+        _: &str,
+        _: &layerfs_store::data::project::record::discovery::Guard,
+    ) {
+    }
 }
 
 /// `what`'s outcome: an answer, or its refusal.

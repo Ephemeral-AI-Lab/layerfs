@@ -105,7 +105,7 @@ pub fn sqlite_identity(path: &Path, identity: &Identity) -> Result<bool, SdkRefu
 /// its text.
 ///
 /// [`OLD_STORE`]: crate::admin::status::state::OLD_STORE
-fn open_refusal(error: layerfs_storage::port::PersistenceError) -> SdkRefusal {
+pub(super) fn open_refusal(error: layerfs_storage::port::PersistenceError) -> SdkRefusal {
     use layerfs_storage::port::PersistenceError;
     let code = match &error {
         PersistenceError::Busy => "Busy",

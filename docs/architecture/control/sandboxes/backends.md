@@ -88,7 +88,7 @@ daemon's Store connection (the URL as configured) and its name resolution
 | `linux-host` | this host's network namespace | out through this host (masqueraded); not this host's `127.0.0.1` |
 | `docker` on a Linux host | this host's network namespace (`--network host` worker) | as `linux-host` |
 | `docker` on macOS (Docker Desktop) | the worker container's namespace | out through the worker's bridge; not the worker's port 7070 on the container's addresses (its published port on this Mac stays reachable by `host.docker.internal`) |
-| `lima` | the VM's | out through the VM; not the VM's `127.0.0.1` (its worker, its daemons; their forwards on this Mac stay reachable by `host.lima.internal`) |
+| `lima` | the VM's | out through the VM; not the VM's `127.0.0.1` (its worker and daemons; its worker's forward on this Mac stays reachable by `host.lima.internal`) |
 | `apple-container` | the container's in its VM | out through the container; not the worker's port 7070 on the container's addresses |
 
 ```text
@@ -143,8 +143,8 @@ lists what is left; host-side forwards stay reachable (below).
 
 **Host-side forwards (owner to confirm, 2026-11-24).** Goal 5 holds for the
 machine's own addresses only. LayerFS's forwards on the host that runs the
-machine are not closed: on a Mac, lima's `ssh -L` daemon forwards and its
-worker forward, Docker Desktop's published worker port
+machine are not closed: on a Mac, lima's `ssh -L` worker forward,
+Docker Desktop's published worker port
 (`127.0.0.1::7070`) and apple-container's (`127.0.0.1:<port>:7070`) all
 listen on the Mac's `127.0.0.1`, which a command reaches through the host
 gateway name (`host.lima.internal`, `host.docker.internal`): the packet
@@ -157,7 +157,6 @@ local process: a daemon admits only its controller (a Noise handshake with
 the controller's static key, the peer key its setup authorizes, and the
 expected instance), and a worker only a client that sends its 32-byte
 secret first. Neither is readable by a command: the controller keys are in
-`sandbox/<name>/control.json` (0600) in the caller's home on the Mac or in
 the worker's root (`/layerfs/data`, outside the Sandbox's pivoted root);
 the worker's secret is `/layerfs/state/secret` (0600, root; a 0700 tmpfs in
 the Docker worker), outside it too; the daemon's own setup in the Sandbox
@@ -166,8 +165,8 @@ directory, which is bound into the root, is `config/daemon.setup` 0600 in a
 `mounts: []`; the Docker worker has its data volume, the bundle read-only
 and the state tmpfs; apple-container its data volume); and every command
 runs as a nonroot uid with no capabilities and no-new-privs. On a Linux
-host there is no such forward: the daemons and a Linux Engine's worker are
-on the host's `127.0.0.1`, which no Sandbox reaches.
+host the daemons and a Linux Engine's worker are on the host's `127.0.0.1`,
+which no Sandbox reaches.
 
 A `namespaces` Sandbox resolves names as the kernel that runs it does: the
 init stage binds that machine's `/etc/hosts` and its resolver file (above)
@@ -252,7 +251,7 @@ and reports `attempted: true` on both. The exit is the root
 process's;
 descendants are not signalled when the command answers and keep running in the
 Sandbox until they exit or are ended by `workspace.cancel`,
-`workspace.unmount --force` or `sandbox.remove` (on `process`, a descendant that
+`workspace.unmount` or `sandbox.remove` (on `process`, a descendant that
 calls `setsid` leaves the command's process group and escapes `workspace.cancel`
 and Sandbox stop; because stdout and stderr pipes close at `POST_EXIT_DRAIN`, a
 background child that keeps writing without redirecting output receives
@@ -263,7 +262,7 @@ background child that keeps writing without redirecting output receives
 ```text
  <root>/<name>/                0755  one directory per Sandbox (namespaces:
                                      0700; its root shows it as /layerfs/daemon)
-   daemon/<store>/             0755  one Store daemon's folder (records layout 4)
+   daemon/<store>/             0755  one Store daemon's folder (records layout 5)
      config/daemon.setup       0600  in a 0700 dir; written once
      overlay/template.sqlite         in a 0700 dir (daemon's template)
      overlay/<namespace>.sqlite      one per mounted Workspace
@@ -398,14 +397,14 @@ environment
             path, the directory's tmp/ at /layerfs/home, the runtime layer
             read-only at /layerfs/tools, a tmpfs at /layerfs/workspaces,
             this host's /etc/hosts and resolver file read-only over the
-            root's; pivot; then reaps, forever (records layout 4: it
+            root's; pivot; then reaps, forever (records layout 5: it
             starts no daemon)
    wait for <sandbox>/ready (the inner stage's host pid, which the outer
      stage writes through a descriptor of the Sandbox directory it opened
      before the pivot moved its root); read
      <sandbox>/network
 
- start_daemon (one per Store, on its first mount; records layout 4)
+ start_daemon (one per Store, on its first mount; records layout 5)
    daemon/<store>/ in the Sandbox directory: 0600 setup, overlay/, log
      (a folder no record names is an earlier start's: see below)
    helper daemon --spec <spec> --inner <pid>:<start> --config <guest>
@@ -451,7 +450,7 @@ environment
    tools/lib/  tools/bin/        the runtime layer, read-only (if it has one)
    daemon/                       the run folder: root only (0700)
      bin/                        the daemon's program and the helper
-     daemon/<store>/             one Store daemon's folder (records layout 4)
+     daemon/<store>/             one Store daemon's folder (records layout 5)
        config/  overlay/         its setup; template.sqlite, <namespace>.sqlite
        daemon.log
      rootfs/upper/  work/        this root's own writable layer
@@ -537,9 +536,6 @@ Desktop and in this host's on a Linux Engine, and the worker's own port on
 the container's addresses is closed to them (Every `namespaces` Sandbox's
 own network, above; its port published on the Mac is not: Host-side
 forwards).
-Docker publishes ports only when a container starts, so the
-machine refuses a forward and every call goes through the worker
-([Machines: platforms](../machines/platforms.md)).
 
 A Sandbox record written by the retired docker backend (`backend` or
 `runtime` `docker`, or a started docker-machine record with no `runtime`) is

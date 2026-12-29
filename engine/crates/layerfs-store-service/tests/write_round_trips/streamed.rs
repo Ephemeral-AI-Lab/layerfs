@@ -124,6 +124,7 @@ fn streamed_content_and_changes_commit_once_and_lost_input_commits_nothing() {
     ];
     let answer = streamed(&fixture, "file.write", fields.clone(), &mut source).unwrap();
     assert_eq!(answer.get_text("kind"), Some("Committed"));
+    let since = answer.get_text("head").unwrap().to_owned();
     assert_eq!(commits(&fixture), 1);
     let stat = fixture.call(
         "file.stat",
@@ -177,6 +178,33 @@ fn streamed_content_and_changes_commit_once_and_lost_input_commits_nothing() {
     .unwrap();
     assert_eq!(read(&fixture, "/d/f"), "one two\n");
     assert_eq!(read(&fixture, "/d/g"), "inline\n");
+    assert_eq!(commits(&fixture), 3);
+
+    // Guard paths outlive the individual parsed records, including a
+    // repeated name. The first change must still contribute its conflict.
+    let mut writes = Script::new(
+        ["/old.txt", "/d/g", "/d/g"]
+            .map(|path| {
+                Item::Change(SdkValue::map([
+                    ("op", t("write")),
+                    ("path", t(path)),
+                    ("content", t("mine")),
+                ]))
+            })
+            .into(),
+    );
+    let refusal = streamed(
+        &fixture,
+        "file.apply",
+        vec![("branch", t("feat")), ("unchangedSince", t(&since))],
+        &mut writes,
+    )
+    .unwrap_err();
+    assert_eq!(refusal.code, "Conflict");
+    assert_eq!(
+        refusal.detail.get("conflicts"),
+        Some(&SdkValue::List(vec![t("/d/g"), t("/old.txt")]))
+    );
     assert_eq!(commits(&fixture), 3);
 
     // the input stops inside a content, then between changes: no Commit

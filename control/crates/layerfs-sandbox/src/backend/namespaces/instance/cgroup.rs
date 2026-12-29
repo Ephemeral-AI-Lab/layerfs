@@ -265,8 +265,8 @@ pub(crate) fn remove_exec(directory: &Path) {
 /// `sandbox`, with the empty command groups left in it, once the Workspace
 /// is gone: no command of it starts any more. A group something still runs
 /// in stays, and ends with its Sandbox.
-pub(crate) fn remove_workspace(sandbox: &Path, workspace: &str) {
-    let _ = remove_tree(&workspace_path(sandbox, workspace));
+pub(crate) fn remove_workspace(sandbox: &Path, workspace: &str) -> io::Result<()> {
+    remove_tree(&workspace_path(sandbox, workspace))
 }
 
 /// One command's group as its stop handle names it (`crate::runtime::cancel`).

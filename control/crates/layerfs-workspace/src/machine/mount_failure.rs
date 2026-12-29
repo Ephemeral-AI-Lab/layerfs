@@ -21,7 +21,7 @@ use layerfs_sandbox::{
 ///   serve: [`still_bound`];
 /// - a definite refusal, any code but `Unknown`: the daemon kept nothing of
 ///   the attempt, and a Workspace that was never mounted holds no work. One
-///   discarding `Unmount` on the connection the mount used releases it, and
+///   synchronous release on the connection the mount used releases it, and
 ///   the call answers `Failed` in the daemon's own words (#1342). An
 ///   unmount refused `Missing` at admission ([`absent`]) found nothing
 ///   bound and answers the same. An unmount that fails or is refused
@@ -54,15 +54,15 @@ pub(crate) fn finish_mount_failure(
             still_bound(refusal.clone(), sandbox, bound)
         }
         // A definite refusal leaves the Workspace bound and never mounted:
-        // one discarding unmount on the same connection releases it.
+        // one synchronous release on the same connection releases it.
         (Some(bound), OperationCause::Remote(refused)) if refused.code != ControlCode::Unknown => {
             let id = id(bound);
             // a discarding unmount is never answered `Dirty`. A mount's
             // failed attach answers `Failed` in the daemon's words: its
             // control code is not a call's (`Busy` there is a mount point in
             // use, not a daemon to wait for)
-            match api.unmount_checked(bound.token, true) {
-                Ok(_) => released(failure),
+            match api.release_unattached(bound.token) {
+                Ok(()) => released(failure),
                 // the daemon holds no such Workspace: as released as an
                 // `Unmounted` answer, and nothing is left to end
                 Err(release) if absent(&release) => released(failure),

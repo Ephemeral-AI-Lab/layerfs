@@ -3,8 +3,8 @@ use crate::admin::record::store::{self, StoreRef};
 use crate::admin::route::executor::{self, Executor};
 use crate::admin::stage::stage;
 use crate::admin::{host_worker::handoff, record::intent};
-use crate::backend::sqlite::family::{advance, begin_maintenance, ended, settle, step_on};
-use crate::backend::sqlite::step_request::StoreStep;
+use crate::backend::sqlite::family::{advance, begin_maintenance, ended, settle, step};
+use crate::backend::sqlite::step_request::{StepFrame, StoreStep};
 use crate::Related;
 use layerfs_home::disk::paths;
 use layerfs_home::lock::entity::{self, EntityLock};
@@ -22,8 +22,8 @@ use std::path::{Path, PathBuf};
 /// build does not read, or on a machine whose record has no 2.0 name, goes
 /// by its records alone, and `left` says what may remain. The Store's step
 /// lock is taken before its operation is recorded and before the home and
-/// Store locks it holds for that operation, so a wait for another call's
-/// step holds neither (C3). The ended restore folders the record names are
+/// Store locks it holds for that operation. A contended step refuses
+/// removal before either lock. The ended restore folders the record names are
 /// swept first, before anything is deleted or sent (F6); only this Store's
 /// own folders that stay hold the remove (N3; one naming no Store holds
 /// none, #373 review item 6). Once anything is deleted, a refusal names it
@@ -98,8 +98,18 @@ pub fn remove(home: &Path, name: &str, related: Related) -> Outcome {
     let steps = steps_lock(home, name)?;
     let mut op = Op::begin(intent::REMOVE, "check", args)?;
     let worker = handoff::observe(home, &record);
+    let expected = record.binding();
+    let copies = |record: &store::StoreRecord| {
+        use crate::admin::record::settle::Kind;
+        crate::admin::record::leftovers::pending_cleanups(record)
+            .into_iter()
+            .filter(|item| matches!(item.kind, Kind::Partial | Kind::StoreCopy))
+            .collect::<Vec<_>>()
+    };
+    let pending = copies(&record);
     let (previous, worker) = begin_maintenance(home, name, &op, related, worker, |record| {
-        if record.machine()? != machine {
+        if record.machine()? != machine || record.binding() != expected || copies(record) != pending
+        {
             return Err(refused(
                 "Conflict",
                 format!("Store {name} moved off {machine} meanwhile; nothing was removed"),
@@ -139,6 +149,8 @@ pub fn remove(home: &Path, name: &str, related: Related) -> Outcome {
     let mut phase = "check";
     // the leftover copies deleted so far, which a later refusal names
     let mut gone: Vec<String> = Vec::new();
+    let local_file = paths::store_file(home, name);
+    let mut local_proof = None;
     let removed = settle(home, name, related, &op).and_then(|lease| {
         drop(lease);
         // a crash from here on leaves the file's fate unknown
@@ -146,15 +158,56 @@ pub fn remove(home: &Path, name: &str, related: Related) -> Outcome {
         let unknown = op.clone().as_uncertain();
         op = unknown;
         advance(home, name, &mut op, phase)?;
+        if super::copy::exists(&local_file)? {
+            local_proof = Some(super::copy::fingerprint(&local_file, op.id(), "copy")?);
+        } else if super::copy::exists(&super::step_run::with_suffix(&local_file, ".incoming"))? {
+            local_proof = Some(super::copy::fingerprint(&local_file, op.id(), "verified")?);
+        }
+        if matches!(executor, Executor::Worker(_)) {
+            let prepare = StepFrame {
+                store: name.to_owned(),
+                store_record: Some(record.to_record().clone()),
+                step: StoreStep::PrepareRemove,
+            }
+            .placement(op.id());
+            step(home, &mut executor, &prepare)?;
+        }
         for (on, ex) in want_left.iter().zip(&mut leftover_executors) {
+            let original = pending
+                .iter()
+                .find(|p| p.on == *on)
+                .and_then(|p| p.by.as_deref())
+                .ok_or_else(|| refused("Conflict", "missing leftover identity"))?;
             if let Executor::Worker(_) = ex {
-                step_on(home, ex, name, StoreStep::Remove)?;
+                step(
+                    home,
+                    ex,
+                    &StepFrame::on(name, StoreStep::Remove).placement(original),
+                )?;
                 gone.push(on.clone());
+            } else {
+                let lock = &steps
+                    .as_ref()
+                    .ok_or_else(|| refused("Conflict", "missing leftover lock"))?
+                    .1;
+                super::copy::check_delete(&paths::store_file(home, name), lock, original)?;
             }
         }
         match executor {
             Executor::Local => Ok(SdkValue::Null),
-            Executor::Worker(_) => step_on(home, &mut executor, name, StoreStep::Remove),
+            Executor::Worker(_) => {
+                if !leftover_executors
+                    .iter()
+                    .any(|ex| matches!(ex, Executor::Local))
+                {
+                    super::copy::absent(&paths::store_file(home, name))?;
+                }
+                step(
+                    home,
+                    &mut executor,
+                    &StepFrame::on(name, StoreStep::Remove).placement(op.id()),
+                )
+            }
         }
     });
     if let Err(refusal) = removed {
@@ -181,7 +234,7 @@ pub fn remove(home: &Path, name: &str, related: Related) -> Outcome {
     // machine whose calls run in this process: the Store's own, or the one
     // an earlier move left a copy on (#373 review item 5)
     let had = has_file(home, name);
-    if let Err((cause, stays)) = finish(home, name, steps) {
+    if let Err((cause, stays)) = finish(home, name, steps, &op, local_proof) {
         if had && !has_file(home, name) {
             let local = want_left
                 .iter()
@@ -222,11 +275,39 @@ fn finish(
     home: &Path,
     name: &str,
     steps: Option<(PathBuf, EntityLock)>,
+    op: &Op,
+    local_proof: Option<[u8; 32]>,
 ) -> Result<(), (SdkRefusal, String)> {
     let records = |refusal| (refusal, RECORDS_STAY.to_owned());
     let _lock = layerfs_home::lock::home::take(home).map_err(records)?;
     let _store = store::lock(home, name).map_err(records)?;
     let now = store::StoreRecord::read(home, name).map_err(records)?;
+    if now
+        .as_ref()
+        .and_then(|r| r.op())
+        .is_none_or(|held| held.id() != op.id())
+    {
+        return Err(records(refused(
+            "Conflict",
+            "Store removal ownership changed",
+        )));
+    }
+    let file = paths::store_file(home, name);
+    if let Some(proof) = local_proof {
+        let state = if super::copy::exists(&file).map_err(records)? {
+            "copy"
+        } else {
+            "verified"
+        };
+        if super::copy::fingerprint(&file, op.id(), state).map_err(records)? != proof {
+            return Err(records(refused(
+                "Conflict",
+                "the local Store changed during removal",
+            )));
+        }
+    } else {
+        super::copy::absent(&file).map_err(records)?;
+    }
     if now.is_some_and(|r| restore_staging(&r)) {
         let left = crate::backup::jobs::staging::sweep_of(&home.join("store"), name);
         if left > 0 {
@@ -240,9 +321,7 @@ fn finish(
 /// Store `name`'s step lock (`store/.<name>.steps.lock`) when a step ever
 /// made it, taken with no home or Store lock held, before the ones the
 /// remove holds for its operation, and held until the Store's folder
-/// is gone. A step another call holds is waited for, bounded; past the
-/// bound the remove is refused `Busy`, naming the lock, with nothing
-/// changed (C3, S3).
+/// is gone. Refuse a contended step immediately, before recording removal.
 fn steps_lock(home: &Path, name: &str) -> Result<Option<(PathBuf, EntityLock)>, SdkRefusal> {
     let path = paths::store_steps_lock(home, name);
     match std::fs::symlink_metadata(&path) {
@@ -254,7 +333,7 @@ fn steps_lock(home: &Path, name: &str) -> Result<Option<(PathBuf, EntityLock)>, 
         "another step of Store {name} held its step lock ({})",
         path.display()
     );
-    match entity::take_current(&path, entity::WAIT, &held) {
+    match entity::take_current(&path, std::time::Duration::ZERO, &held) {
         Ok(lock) => Ok(Some((path, lock))),
         Err(refusal) if refusal.code == "Unavailable" => Err(refused(
             "Busy",
@@ -374,7 +453,10 @@ fn remove_store_dir(
 /// and stops at the first error, so a subfolder that cannot go could leave
 /// the folder without its record, and the next remove could not find the
 /// Store to finish.
-fn empty_record_last(dir: &Path, record: &Path) -> std::io::Result<()> {
+pub(super) fn empty_record_last(dir: &Path, record: &Path) -> std::io::Result<()> {
+    if !std::fs::symlink_metadata(dir)?.is_dir() {
+        return Err(std::io::Error::other("expected Store directory"));
+    }
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         if entry.path() == record {
@@ -466,6 +548,17 @@ fn forget_on_nameless(
             let cause = refused("Failed", folders_left(name, left));
             return Err(unfinished(name, cause, &[], SWEEPS_AGAIN));
         }
+    }
+    let file = paths::store_file(home, name);
+    let copies = crate::admin::record::settle::leftovers(&now);
+    let mut local = copies.iter().filter(|item| {
+        item.kind == crate::admin::record::settle::Kind::StoreCopy && here.contains(&item.on)
+    });
+    match (local.next(), local.next(), &steps) {
+        (Some(copy), None, Some((_, lock))) if !copy.by.is_empty() => {
+            super::copy::check_delete(&file, lock, &copy.by)?;
+        }
+        _ => super::copy::absent(&file)?,
     }
     let had = has_file(home, name);
     remove_store_dir(home, name, steps).map_err(|(cause, stays)| {

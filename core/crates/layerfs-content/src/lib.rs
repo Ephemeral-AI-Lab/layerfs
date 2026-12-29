@@ -23,6 +23,7 @@ pub mod filesystem;
 pub mod merge;
 pub mod object;
 pub mod policy;
+pub mod records;
 pub(crate) mod verify;
 
 pub use error::{ContentError, ContentResult};
@@ -30,17 +31,9 @@ pub use file::{
     apply_edits, apply_indexed_edits_view, begin_whole_file_payload, construct_bytes,
     construct_bytes_with_predecessor, construct_next_whole, construct_runs,
     construct_runs_with_predecessor, construct_stream, encode_whole_file_payload, read_all,
-    read_all_bounded, read_range, whole_file_payload, ConstructedFile, Edit, EditRecordApply,
-    EditRecordChange, EditRecordExpected, EditRecordKey, EditRequest, EditSequence, EditSource,
-    Extent, ExtentCursor, FileContent, FileRun, FileRuns, FileView, IndexedEditBacking,
+    read_all_bounded, read_range, whole_file_payload, ConstructedFile, Edit, EditRequest,
+    EditSequence, EditSource, Extent, ExtentCursor, FileContent, FileRun, FileRuns, FileView,
     IndexedEditRequest, IndexedEditSource, PredecessorBase, RunConstruction,
-};
-/// Neutral names for the same opaque construction-record protocol. Existing
-/// file-edit names remain public and refer to these identical types/trait.
-pub use file::{
-    EditRecordApply as ConstructionRecordApply, EditRecordChange as ConstructionRecordChange,
-    EditRecordExpected as ConstructionRecordExpected, EditRecordKey as ConstructionRecordKey,
-    IndexedEditBacking as IndexedConstructionBacking, IndexedRecordPage,
 };
 pub use filesystem::tree::inode::InodeChange;
 pub use filesystem::{
@@ -61,4 +54,8 @@ pub use policy::{
     DEFAULT_SMALL_FILE_THRESHOLD_BYTES, DEFAULT_WHOLE_FILE_DELTA_MAX_DEPTH,
     MAXIMUM_DELTA_MAX_DEPTH, MAXIMUM_SMALL_FILE_THRESHOLD_BYTES,
     MINIMUM_SMALL_FILE_THRESHOLD_BYTES,
+};
+pub use records::{
+    EditRecordApply, EditRecordChange, EditRecordExpected, EditRecordKey, IndexedEditBacking,
+    IndexedRecordPage,
 };

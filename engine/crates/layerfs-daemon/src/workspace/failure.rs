@@ -126,13 +126,9 @@ impl Failure {
                     code = ControlCode::Unknown;
                     detail = format!("Commit custody retained after: {detail}");
                 }
-                // A writeback mount's kernel referenced a file the merge
-                // changed only after the publication: the install waits.
-                if failed.published.is_some()
-                    && matches!(failed.error, CommitError::LiveConflict { .. })
-                {
+                if failed.published.is_some() {
                     detail = format!(
-                        "published, not installed: the kernel references a file the merge changed; the Workspace installs it at a later Commit once released ({detail})"
+                        "Local install failed and unpublished edits may be lost. Check history before discarding this Workspace. {detail}"
                     );
                 }
                 // Only a moved-head answer carries the moved state; the

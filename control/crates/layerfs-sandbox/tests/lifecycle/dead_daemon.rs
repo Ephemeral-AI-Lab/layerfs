@@ -129,7 +129,7 @@ fn a_dead_daemon_s_mounts_are_cleared_before_its_store_s_next_daemon() {
     write_record(
         &paths::sandbox_record(&home, "s1"),
         &SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("name", t("s1")),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("id", t("s1")),
@@ -246,7 +246,7 @@ fn placed(tag: &str, sandbox: &'static str) -> Placed {
     write_record(
         &paths::sandbox_record(&home, sandbox),
         &SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("name", t(sandbox)),
             ("id", t(sandbox)),
             ("machine", t(machine)),
@@ -534,7 +534,7 @@ fn an_unmount_never_reads_or_sends_postgresql_url_and_ends_handed_reclaimed_inte
     let sandbox = SandboxRecord::from_record(
         HOST_ENVIRONMENT,
         SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("name", t(HOST_ENVIRONMENT)),
             ("id", t(HOST_ENVIRONMENT)),
             ("machine", t(HOST_MACHINE)),
@@ -560,8 +560,6 @@ fn an_unmount_never_reads_or_sends_postgresql_url_and_ends_handed_reclaimed_inte
         &sandbox,
         Call::Unmount {
             path: Some("/w/shop".to_owned()),
-            discard: Some(false),
-            force: Some(false),
         },
         unmount_without_pg_url,
     );
@@ -603,7 +601,7 @@ fn an_unmount_never_reads_or_sends_postgresql_url_and_ends_handed_reclaimed_inte
         1,
         "unrelated Store intent must stay untouched"
     );
-    // Reclaiming a gone PostgreSQL daemon via a forwarded no-path `Host`
+    // Reclaiming a gone PostgreSQL daemon via a no-path `Host`
     // (`store_path: None`, `store_record: None`, `postgresql: None`) still
     // hands its bound intents back; missing login on the caller side strips
     // `ending` without refusing the unmount.
@@ -647,4 +645,52 @@ fn an_unmount_never_reads_or_sends_postgresql_url_and_ends_handed_reclaimed_inte
     );
     assert_eq!(stripped.get_text("kind"), Some("Unmounted"));
     assert!(stripped.get(HANDED).is_none());
+}
+
+#[test]
+fn reclaimed_idle_and_dead_daemons_end_only_their_retired_intents() {
+    for (tag, sandbox, matches) in [
+        ("held-idle", HOST_ENVIRONMENT, true),
+        ("held-crash", "s1", true),
+        ("held-other", "s1", false),
+    ] {
+        let f = placed(tag, sandbox);
+        let instance = [41u8; 32];
+        layerfs_home::secret::keys::save_daemon_keys(
+            &discovery::daemon_dir(&f.folder, "shop"),
+            &SdkValue::map([("instance", SdkValue::Bytes(instance.to_vec()))]),
+        )
+        .unwrap();
+        let json = f
+            .folder
+            .join("workspace")
+            .join(format!("{}.json", hex(&[7; 32])));
+        let receipt = json.with_extension("unmount");
+        let binding = disk::read_record(&json).unwrap().unwrap();
+        let recorded = if matches { instance } else { [42; 32] };
+        layerfs_store::data::project::record::discovery::save(
+            &receipt,
+            SdkValue::map([
+                ("v", SdkValue::Int(1)),
+                ("state", t("Unmounted")),
+                ("path", t(f.held[0].point.to_str().unwrap())),
+                ("binding", binding),
+                ("instance", t(&hex(&recorded))),
+                ("controlCleanup", SdkValue::Bool(false)),
+                ("answer", SdkValue::map([("cleanup", t("Held"))])),
+            ]),
+        )
+        .unwrap();
+        std::fs::remove_file(json).unwrap();
+        // The old kernel path has been reused. Never add this receipt's
+        // path to the list of mounts to clear.
+        let marker = f.held[0].point.join("replacement");
+        std::fs::write(&marker, b"kept").unwrap();
+        assert_eq!(intents(&f, 0).len(), 1);
+        serve::reclaim_daemon(&f.held[0].host, "shop").unwrap();
+        assert_eq!(receipt.exists(), !matches);
+        assert_eq!(intents(&f, 0).is_empty(), matches);
+        assert_eq!(intents(&f, 1).len(), 1);
+        assert_eq!(std::fs::read(marker).unwrap(), b"kept");
+    }
 }

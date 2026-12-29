@@ -1,0 +1,645 @@
+{
+  "cases": {
+    "lane_contention": {
+      "fuse": {
+        "goal": "time_ms",
+        "env": {
+          "os": "Linux-6.12.122+deb13-cloud-amd64-x86_64-with-glibc2.41",
+          "cpu": "x86_64, 30 cores",
+          "store": "postgresql",
+          "round_trip_ms": 10.3,
+          "warnings": []
+        },
+        "small": {
+          "commit_rounds": 3,
+          "time_ms": [
+            449.6,
+            311.8
+          ],
+          "cpu_ms": [
+            80.0,
+            90.0
+          ],
+          "peak_memory_mb": [
+            60.8,
+            61.2
+          ],
+          "idle_memory_mb": [
+            57.2,
+            55.5
+          ],
+          "disk_kb": [
+            1753.1,
+            1753.1
+          ],
+          "commit_p50_ms": [
+            102.3,
+            98.7
+          ],
+          "commit_p95_ms": [
+            195.7,
+            103.6
+          ],
+          "holder_p95_ms": [
+            350.8,
+            353.5
+          ],
+          "pairs": {
+            "time_ms": [
+              [
+                449.1,
+                311.8
+              ],
+              [
+                452.7,
+                315.8
+              ],
+              [
+                449.6,
+                307.7
+              ]
+            ],
+            "cpu_ms": [
+              [
+                70.0,
+                90.0
+              ],
+              [
+                90.0,
+                90.0
+              ],
+              [
+                80.0,
+                90.0
+              ]
+            ],
+            "peak_memory_mb": [
+              [
+                61.0,
+                61.0
+              ],
+              [
+                60.8,
+                61.2
+              ],
+              [
+                60.7,
+                61.2
+              ]
+            ],
+            "idle_memory_mb": [
+              [
+                57.8,
+                56.9
+              ],
+              [
+                57.2,
+                55.5
+              ],
+              [
+                52.8,
+                53.6
+              ]
+            ],
+            "disk_kb": [
+              [
+                1753.1,
+                1753.1
+              ],
+              [
+                1753.1,
+                1769.5
+              ],
+              [
+                1753.1,
+                1753.1
+              ]
+            ],
+            "commit_p50_ms": [
+              [
+                104.6,
+                98.7
+              ],
+              [
+                100.0,
+                101.0
+              ],
+              [
+                102.3,
+                97.9
+              ]
+            ],
+            "commit_p95_ms": [
+              [
+                193.8,
+                103.7
+              ],
+              [
+                202.2,
+                103.5
+              ],
+              [
+                195.7,
+                103.6
+              ]
+            ],
+            "holder_p95_ms": [
+              [
+                350.2,
+                353.5
+              ],
+              [
+                352.7,
+                355.8
+              ],
+              [
+                350.8,
+                347.4
+              ]
+            ]
+          },
+          "counts": {
+            "kernel_requests": [
+              42,
+              42
+            ],
+            "kernel_requests_by_type": [
+              {
+                "lookup": 6,
+                "getattr": 6,
+                "write": 12,
+                "release": 6,
+                "create": 6,
+                "ioctl": 6
+              },
+              {
+                "lookup": 6,
+                "getattr": 6,
+                "write": 12,
+                "release": 6,
+                "create": 6,
+                "ioctl": 6
+              }
+            ],
+            "pg_round_trips": [
+              38,
+              38
+            ],
+            "pg_statements": [
+              92,
+              92
+            ],
+            "pg_kb": [
+              1.6,
+              1.6
+            ],
+            "overlay_sqlite_statements": [
+              684,
+              684
+            ],
+            "overlay_sqlite_commits": [
+              102,
+              102
+            ],
+            "overlay_sqlite_full_scan_steps": [
+              0,
+              0
+            ],
+            "commit_lane_waits": [
+              3,
+              0
+            ],
+            "holder_lane_waits": [
+              0,
+              0
+            ],
+            "holder_calls": [
+              6,
+              6
+            ]
+          }
+        },
+        "large": {
+          "commit_rounds": 30,
+          "time_ms": [
+            4000.8,
+            3199.2
+          ],
+          "cpu_ms": [
+            780.0,
+            800.0
+          ],
+          "peak_memory_mb": [
+            61.1,
+            61.2
+          ],
+          "idle_memory_mb": [
+            57.2,
+            58.9
+          ],
+          "disk_kb": [
+            16850.9,
+            16883.7
+          ],
+          "commit_p50_ms": [
+            119.9,
+            98.3
+          ],
+          "commit_p95_ms": [
+            187.3,
+            136.1
+          ],
+          "holder_p95_ms": [
+            344.6,
+            339.5
+          ],
+          "pairs": {
+            "time_ms": [
+              [
+                4000.8,
+                3177.4
+              ],
+              [
+                3994.6,
+                3199.2
+              ],
+              [
+                4093.4,
+                3261.0
+              ]
+            ],
+            "cpu_ms": [
+              [
+                780.0,
+                780.0
+              ],
+              [
+                820.0,
+                800.0
+              ],
+              [
+                770.0,
+                810.0
+              ]
+            ],
+            "peak_memory_mb": [
+              [
+                61.1,
+                63.0
+              ],
+              [
+                61.0,
+                61.2
+              ],
+              [
+                61.3,
+                61.1
+              ]
+            ],
+            "idle_memory_mb": [
+              [
+                55.6,
+                59.4
+              ],
+              [
+                59.0,
+                56.8
+              ],
+              [
+                57.2,
+                58.9
+              ]
+            ],
+            "disk_kb": [
+              [
+                16850.9,
+                16883.7
+              ],
+              [
+                16941.1,
+                16859.1
+              ],
+              [
+                16850.9,
+                16949.2
+              ]
+            ],
+            "commit_p50_ms": [
+              [
+                119.4,
+                98.3
+              ],
+              [
+                120.2,
+                98.1
+              ],
+              [
+                119.9,
+                100.4
+              ]
+            ],
+            "commit_p95_ms": [
+              [
+                187.3,
+                136.1
+              ],
+              [
+                188.3,
+                137.3
+              ],
+              [
+                180.8,
+                135.2
+              ]
+            ],
+            "holder_p95_ms": [
+              [
+                343.3,
+                339.5
+              ],
+              [
+                344.6,
+                341.5
+              ],
+              [
+                365.5,
+                339.2
+              ]
+            ]
+          },
+          "counts": {
+            "kernel_requests": [
+              420,
+              420
+            ],
+            "kernel_requests_by_type": [
+              {
+                "lookup": 60,
+                "getattr": 60,
+                "write": 120,
+                "release": 60,
+                "create": 60,
+                "ioctl": 60
+              },
+              {
+                "lookup": 60,
+                "getattr": 60,
+                "write": 120,
+                "release": 60,
+                "create": 60,
+                "ioctl": 60
+              }
+            ],
+            "pg_round_trips": [
+              362,
+              362
+            ],
+            "pg_statements": [
+              902,
+              902
+            ],
+            "pg_kb": [
+              5.4,
+              5.4
+            ],
+            "overlay_sqlite_statements": [
+              6840,
+              6840
+            ],
+            "overlay_sqlite_commits": [
+              1020,
+              1020
+            ],
+            "overlay_sqlite_full_scan_steps": [
+              0,
+              0
+            ],
+            "commit_lane_waits": [
+              33,
+              12
+            ],
+            "holder_lane_waits": [
+              15,
+              2
+            ],
+            "holder_calls": [
+              30,
+              30
+            ]
+          }
+        },
+        "opposite": {
+          "commit_rounds": 10,
+          "time_ms": [
+            1999.7,
+            1996.0
+          ],
+          "cpu_ms": [
+            270.0,
+            270.0
+          ],
+          "peak_memory_mb": [
+            61.5,
+            61.1
+          ],
+          "idle_memory_mb": [
+            57.9,
+            56.4
+          ],
+          "disk_kb": [
+            5627.9,
+            5627.9
+          ],
+          "commit_p50_ms": [
+            97.8,
+            97.6
+          ],
+          "commit_p95_ms": [
+            100.9,
+            101.8
+          ],
+          "holder_p95_ms": [
+            null,
+            null
+          ],
+          "pairs": {
+            "time_ms": [
+              [
+                2010.2,
+                1996.0
+              ],
+              [
+                1926.0,
+                2066.9
+              ],
+              [
+                1999.7,
+                1938.1
+              ]
+            ],
+            "cpu_ms": [
+              [
+                280.0,
+                270.0
+              ],
+              [
+                250.0,
+                270.0
+              ],
+              [
+                270.0,
+                240.0
+              ]
+            ],
+            "peak_memory_mb": [
+              [
+                61.1,
+                61.6
+              ],
+              [
+                61.5,
+                60.9
+              ],
+              [
+                62.7,
+                61.1
+              ]
+            ],
+            "idle_memory_mb": [
+              [
+                56.9,
+                58.2
+              ],
+              [
+                57.9,
+                56.1
+              ],
+              [
+                62.7,
+                56.4
+              ]
+            ],
+            "disk_kb": [
+              [
+                5627.9,
+                5627.9
+              ],
+              [
+                5627.9,
+                5627.9
+              ],
+              [
+                5627.9,
+                5627.9
+              ]
+            ],
+            "commit_p50_ms": [
+              [
+                98.9,
+                97.6
+              ],
+              [
+                93.6,
+                101.5
+              ],
+              [
+                97.8,
+                96.4
+              ]
+            ],
+            "commit_p95_ms": [
+              [
+                106.7,
+                101.8
+              ],
+              [
+                100.9,
+                103.2
+              ],
+              [
+                100.1,
+                101.0
+              ]
+            ],
+            "holder_p95_ms": [
+              [
+                null,
+                null
+              ],
+              [
+                null,
+                null
+              ],
+              [
+                null,
+                null
+              ]
+            ]
+          },
+          "counts": {
+            "kernel_requests": [
+              140,
+              140
+            ],
+            "kernel_requests_by_type": [
+              {
+                "lookup": 20,
+                "getattr": 20,
+                "write": 40,
+                "release": 20,
+                "create": 20,
+                "ioctl": 20
+              },
+              {
+                "lookup": 20,
+                "getattr": 20,
+                "write": 40,
+                "release": 20,
+                "create": 20,
+                "ioctl": 20
+              }
+            ],
+            "pg_round_trips": [
+              122,
+              122
+            ],
+            "pg_statements": [
+              302,
+              302
+            ],
+            "pg_kb": [
+              2.6,
+              2.6
+            ],
+            "overlay_sqlite_statements": [
+              2293,
+              2280
+            ],
+            "overlay_sqlite_commits": [
+              343,
+              340
+            ],
+            "overlay_sqlite_full_scan_steps": [
+              0,
+              0
+            ],
+            "commit_lane_waits": [
+              0,
+              0
+            ],
+            "holder_lane_waits": [
+              0,
+              0
+            ],
+            "holder_calls": [
+              0,
+              0
+            ]
+          }
+        }
+      }
+    }
+  },
+  "main": "32c107296d783be2de920da8a600175bedd75af149a8bbeba7b4ee360db1c74f21",
+  "change": "12145ffdcdafb1952625301013f7e161fe3aa13611eba77c38f7f66a0fbdf76496"
+}

@@ -8,7 +8,7 @@ const START: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// A mount's turn on its Sandbox's folder. One that waits longer than a
 /// start takes, and finds no daemon of its Store recorded (or a record this
-/// build cannot read, which names no daemon), may be behind mounts that each
+/// build cannot read, which provides no started-daemon evidence), may be behind mounts that each
 /// wait for a server that does not answer: it asks that server itself, beside
 /// them, before it waits on, so all are refused after one wait and with the
 /// cause.
@@ -16,7 +16,7 @@ pub(super) fn turn(
     host: &Host,
     directory: &std::path::Path,
 ) -> Result<layerfs_store::data::project::record::discovery::Guard, SdkRefusal> {
-    use layerfs_store::data::project::record::discovery::{guard, guard_soon};
+    use layerfs_sandbox::record::discovery::{guard, guard_soon};
     if let Some(guard) = guard_soon(directory, START)? {
         return Ok(guard);
     }

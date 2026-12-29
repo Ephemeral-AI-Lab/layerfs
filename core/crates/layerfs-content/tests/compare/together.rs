@@ -8,8 +8,9 @@
 //! have ended before it.
 use crate::support;
 
-use layerfs_content::compare::{below, BindingHints, ChangeWalk, Memo, Pair, Plan, TreeTable};
+use layerfs_content::compare::{below, BindingHints, ChangeWalk, Memo, Pair, Plan};
 use layerfs_content::filesystem::name::path::PathName;
+use layerfs_content::filesystem::tree::entries::TreeTable;
 use layerfs_content::filesystem::FilesystemResources;
 use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_content::{AuthenticatedObjects, ContentError, ContentResult, ObjectId};
@@ -43,6 +44,31 @@ impl Counting {
     fn counted(&self) -> (usize, usize) {
         (self.demands.replace(0), self.largest.replace(0))
     }
+}
+
+#[test]
+fn grouped_tree_lookups_keep_slots_for_missing_and_non_directory_parents() {
+    let mut shape = Shape::new();
+    let folder = shape.dir(ROOT, "folder");
+    let file = shape.file(folder, "key");
+    let other = shape.file(ROOT, "key");
+    let tree = shape.build();
+    let reader = Counting {
+        store: tree.store,
+        demands: Cell::new(0),
+        largest: Cell::new(0),
+        lost: RefCell::default(),
+    };
+    let table = TreeTable::open(&reader, tree.root).unwrap();
+    reader.counted();
+    let name = |parent| (parent, PathName::new("key").unwrap());
+    let mixed = [file, folder, ROOT, 999, folder, other].map(name);
+    let expected = [None, Some(file), Some(other), None, Some(file), None];
+    assert_eq!(table.lookups(&reader, &mixed).unwrap(), expected);
+    assert_eq!(reader.counted(), (2, 2));
+    let absent = [file, 999, other].map(name);
+    assert_eq!(table.lookups(&reader, &absent).unwrap(), [None; 3]);
+    assert_eq!(reader.counted(), (1, 1));
 }
 
 #[derive(Clone, Default)]

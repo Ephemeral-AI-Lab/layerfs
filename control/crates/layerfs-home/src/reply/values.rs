@@ -5,6 +5,18 @@
 use crate::reply::outcome::refused;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 
+/// Move the first matching field out of a received frame, leaving null in
+/// its place. Like `SdkValue::get`, a present null differs from a missing key.
+pub fn take_field(frame: &mut SdkValue, name: &str) -> Option<SdkValue> {
+    let SdkValue::Map(fields) = frame else {
+        return None;
+    };
+    fields
+        .iter_mut()
+        .find(|(field, _)| field == name)
+        .map(|(_, value)| std::mem::take(value))
+}
+
 /// A required text field `name` of a map (`value`, a record's or a frame's).
 pub fn text<'a>(value: &'a SdkValue, name: &str) -> Result<&'a str, SdkRefusal> {
     value

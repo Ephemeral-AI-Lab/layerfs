@@ -52,7 +52,7 @@ reply arrives, and nothing guesses or resends.
 
 | # | What happens | Owning topic |
 | --- | --- | --- |
-| 1 | The API finds the Workspace's Sandbox record, refuses a held intent, and sends `workspace.commit` where the Sandbox's Workspace calls run (here, the worker, or a forwarded daemon). | [Control: where each call runs](../control/README.md#where-each-call-runs), [SDK: `workspace.commit`](../api/sdk/workspace.md#workspacecommit) |
+| 1 | The API finds the Workspace's Sandbox record, refuses a held intent, and sends `workspace.commit` where the Sandbox's Workspace calls run (here or the worker). | [Control: where each call runs](../control/README.md#where-each-call-runs), [SDK: `workspace.commit`](../api/sdk/workspace.md#workspacecommit) |
 | 2 | One pooled control connection carries one `Commit` request to the daemon. | [Daemon channel and exec: the control channel](../control/sandboxes/daemon-channel-and-exec.md#daemon-the-control-channel), [Bridge: control records](../engine/bridge/README.md#control-records) |
 | 3 | The daemon's registry admits the Workspace only when it is idle; one Commit at a time per Workspace. | [Daemon control calls: registry](../engine/daemon/control-calls.md#registry), [Commit: invariants](../engine/commit/README.md#invariants) |
 | 4 | Nothing changed and the head unchanged: `UpToDate`, with no capture, Save, lane or install. | [Commit: what it does](../engine/commit/README.md#what-it-does) |
@@ -62,7 +62,7 @@ reply arrives, and nothing guesses or resends.
 | 8 | Under the lane: head re-read, an in-lane merge of only what landed, then one write transaction that checks the expected head and advances the Branch. | [Store: the publish lane in a Commit](../engine/store/README.md#the-publish-lane-in-a-commit), [History: operations](../core/history/README.md#operations) |
 | 9 | After the lane, install sets the base to the published root; rows written after the capture stay on top of the view. A merged root is installed only when no such row covers what the merge changed (else `LiveConflict`, nothing published, the capture folds back); the check runs once before the lane, unheld, and again under the hold; mutations wait from the held check to the install. | [Commit: what it does](../engine/commit/README.md#what-it-does), [Workspace: state, serials and install](../engine/workspace/README.md#state-serials-and-install) |
 | 10 | For a merged root, the daemon invalidates the kernel entries that changed before it replies. | [Kernel routes: coherence](../engine/kernel-routes/README.md#coherence) |
-| 11 | The reply is `Committed` or `UpToDate`; a conflict is the `Conflict` refusal and nothing is published. A published Commit whose install failed, or an uncertain outcome, is kept as custody; the next Commit request first runs one resolution (read the head once: our Commit is installed, the unmoved head folds the capture back) and is refused `Unknown` only when that does not settle it. | [Commit: custody and settle](../engine/commit/README.md#custody-and-settle), [Errors and events](../api/calls/errors-and-events.md) |
+| 11 | A confirmed writeback fold answers with the publication and a local warning. Unresolved publication stops the mount. Later requests never repeat the install. | [Commit](../engine/commit/README.md) |
 
 ## Related
 

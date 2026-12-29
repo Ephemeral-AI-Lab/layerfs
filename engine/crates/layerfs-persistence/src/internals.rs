@@ -27,7 +27,9 @@ pub use crate::backend::sqlite::compact::{
 pub use crate::backend::sqlite::metadata::locations::locate_width;
 pub use crate::gc::compact::{cap_delta_references, DELTA_BASE_REFERENCES_CAP};
 pub use crate::history::spill::{Space, BUDGET_BYTES, LEAST_BUDGET_BYTES};
-pub use crate::storage::pack_spill::{room as pack_spill_room, spilled_bytes as pack_spill_bytes};
+pub use crate::storage::spill::packs::{
+    room as pack_spill_room, spilled_bytes as pack_spill_bytes,
+};
 pub use crate::upgrade::chain::{
     check_chain as upgrade_check_chain, plan as upgrade_plan, run as upgrade_run,
     Step as UpgradeStep,
@@ -47,7 +49,7 @@ pub fn pack_spills_within(
 pub fn pack_spill_label(
     directory: &std::path::Path,
 ) -> Result<&'static str, layerfs_storage::port::PersistenceError> {
-    let folder = crate::storage::pack_spill::PackSpillFolder {
+    let folder = crate::storage::spill::packs::PackSpillFolder {
         directory: directory.into(),
         process_bytes: 0,
     };
@@ -85,7 +87,7 @@ pub fn sqlite_upgrade_through<C: SqliteUpgradeChain>(
     request: &crate::upgrade::UpgradeRequest<'_>,
     phase: &mut dyn FnMut(&'static str),
 ) -> Result<crate::upgrade::UpgradeReport, crate::upgrade::UpgradeError> {
-    crate::backend::sqlite::upgrade::run::upgrade_through::<C>(path, request, phase)
+    crate::backend::sqlite::upgrade::run::upgrade_through::<C>(path, None, request, phase)
 }
 
 /// [`crate::upgrade::sqlite_format_evidence`] as the steps of `C` read it.

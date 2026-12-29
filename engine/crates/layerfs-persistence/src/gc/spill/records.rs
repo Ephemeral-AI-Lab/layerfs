@@ -1,6 +1,6 @@
 //! The fixed-width values one mark sorts in bounded memory ([`super::spill`]):
 //! what it reached, in which order it walks it, and what it read.
-use super::sort::Item;
+use crate::storage::spill::sort::Item;
 use layerfs_content::{ObjectId, ObjectRole};
 use layerfs_storage::{
     location::ObjectLocation,

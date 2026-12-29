@@ -1,4 +1,6 @@
-//! One overflow binding batch under the ordinary standalone write lane.
+//! One overflow binding batch as one message that takes no lane row: hint
+//! blocks take their numbers from `binding_hint_seq`, and no publication
+//! reads them.
 use super::super::session::attempt::nonce;
 use super::fused::HINTS;
 use crate::{
@@ -7,7 +9,6 @@ use crate::{
         postgresql::session::{
             connection::Session,
             pipeline::{Refusal, Reply, Request},
-            profile::barrier_leftover,
         },
     },
     storage::blocks::hints::Block,
@@ -15,6 +16,9 @@ use crate::{
 use postgres::{error::SqlState, SimpleQueryMessage};
 use std::sync::atomic::Ordering;
 
+/// Whether a write that needs nothing from the lane may run outside one:
+/// the session's generation is known, and this thread holds no lane (inside
+/// one it is a nested write there).
 pub(crate) fn eligible(session: &Session) -> Result<bool, BackendError> {
     Ok(session.incarnation.load(Ordering::SeqCst) != 0 && !session.admission.held_by_caller()?)
 }
@@ -23,9 +27,9 @@ pub(crate) fn run(session: &Session, blocks: Vec<Block>) -> Result<(), BackendEr
     let generation = session.incarnation.load(Ordering::SeqCst);
     let schema = &session.settings.schema;
     let attempt = nonce();
-    let begin = session.settings.write_begin(true);
-    // As in Mode::Write, fence after acquiring the lane. A separate request
-    // keeps a BEGIN/lane error distinguishable from a generation refusal.
+    let begin = session.settings.publish_begin();
+    // As in Mode::Admit, fence after BEGIN. A separate request keeps a BEGIN
+    // error distinguishable from a generation refusal.
     let fence = format!(
         "SELECT CASE WHEN g IS NULL THEN (32768 + (g IS NULL)::int)::smallint::int          ELSE 1/(g={generation})::int END FROM          (SELECT (SELECT catalog_incarnation FROM {schema}.history_meta WHERE id=1) AS g) m;          SELECT set_config('layerfs.attempt','{attempt}',true)"
     );
@@ -49,10 +53,10 @@ pub(crate) fn run(session: &Session, blocks: Vec<Block>) -> Result<(), BackendEr
         },
         Request::Simple(&commit),
     ];
-    // A guard refusal skips the COMMIT in its simple message. End that
-    // transaction and clear a lane barrier whose release was interrupted.
-    let cleanup = format!("; ROLLBACK{}", barrier_leftover(schema));
-    let outcome = session.pipeline_judged(&requests, &cleanup, |replies, trusted| {
+    // A guard refusal skips the COMMIT in its simple message: end that
+    // transaction. No barrier was taken, so none is released.
+    let cleanup = "; ROLLBACK";
+    let outcome = session.pipeline_judged(&requests, cleanup, |replies, trusted| {
         let result = decide(&replies, trusted, &attempt);
         (result, result == Err(BackendError::Unknown))
     })?;

@@ -52,6 +52,7 @@ fn committed(answer: &SdkValue) {
 }
 
 #[test]
+#[ignore = "load: tools/run_tests.py load"]
 fn writes_queued_past_the_write_threads_wait_for_go_and_leave_reads_free() {
     let home = prepare(&["work"]);
     let path = &home.paths.home;

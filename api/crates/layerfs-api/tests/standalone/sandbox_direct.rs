@@ -1,14 +1,13 @@
-//! Direct Workspace calls (#535 G4, phase 6) with stand-ins only: no VM,
-//! container or daemon runs. A stand-in worker answers `sandbox.create`
+//! Workspace calls with stand-ins only: no VM, container or daemon runs. A
+//! stand-in worker answers `sandbox.create`
 //! with its daemon's endpoint and keys, `workspace.exec` and
 //! `sandbox.close`, and refuses everything else.
 //!
 //! What it proves: a Sandbox on an `ssh` machine left by an older home is
 //! refused `Unsupported` (the platform was removed in 2.0) before the worker
 //! is asked; on `docker` (namespaces in its worker container, D-8), whose
-//! adapter forwards nothing, every call goes through the worker as before. What it does not prove: a real daemon answering
-//! (`sandbox_daemon/direct_live.rs` dials a host daemon). One test, because it
-//! sets the process's environment.
+//! adapter carries no daemon port, every call goes through the worker. One
+//! test, because it sets the process's environment.
 #![cfg(all(unix, feature = "machine"))]
 #[path = "../support/root.rs"]
 mod root;
@@ -233,8 +232,7 @@ fn ssh_is_refused_and_docker_goes_through_its_worker() {
 
     // docker: its worker container runs namespaces Sandboxes (D-8), whose
     // daemon ports Docker cannot publish after the container started, so
-    // it records no keys or forward here and its
-    // Workspace calls go through the worker
+    // its Workspace calls go through the worker
     let (address, log) = worker(gone);
     machine(&home, "docker", "docker", &[], address, "dock");
     call(

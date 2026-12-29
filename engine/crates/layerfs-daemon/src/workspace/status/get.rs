@@ -34,9 +34,33 @@ impl Service {
         Ok(success)
     }
     pub(crate) fn status(&self, token: WorkspaceToken) -> Result<Success, Failure> {
-        let (workspace, binding, activity, epoch, published, kernel) = {
+        let (workspace, binding, activity, epoch, published, kernel, broken, retired) = {
             let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
-            let value = bound(&entries, token)?;
+            let value = match bound(&entries, token) {
+                Ok(value) => value,
+                Err(missing @ Failure::Rejected(ControlCode::Missing, _)) => {
+                    drop(entries);
+                    // The final request or receipt may still pin a retired
+                    // file. A stale tuple was never this owner's generation.
+                    return Err(
+                        match self.owner.observe_cleanup(
+                            None,
+                            token.namespace,
+                            token.workspace.to_bytes(),
+                        ) {
+                            Ok(layerfs_overlay::CleanupState::Gone)
+                            | Err(layerfs_store_service::OwnerError::Overlay(
+                                layerfs_overlay::OverlayError::Stale,
+                            )) => missing,
+                            Ok(_) => {
+                                Failure::Rejected(ControlCode::Busy, "Workspace cleanup pending")
+                            }
+                            Err(error) => Failure::Owner(error),
+                        },
+                    );
+                }
+                Err(other) => return Err(other),
+            };
             (
                 value.workspace.clone(),
                 value.snapshot.clone(),
@@ -45,14 +69,36 @@ impl Service {
                 value.published.clone(),
                 // Copied with the control fields: maintained counters only.
                 (self.kernel.is_some() || self.export.is_some()).then(|| value.kernel.block()),
+                value
+                    .broken()
+                    .or_else(|| match value.activity {
+                        layerfs_protocol::daemon::Activity::LocalFailure => {
+                            Some("Commit could not be installed safely".into())
+                        }
+                        layerfs_protocol::daemon::Activity::Uncertain => {
+                            Some("Commit outcome is unknown".into())
+                        }
+                        _ => None,
+                    })
+                    .map(|cause| super::super::kernel::bounded(&cause)),
+                value.retirement.is_some(),
             )
         };
-        let observed = self.job(
-            workspace.route(),
-            |job_client: &crate::OwnerClient, job_route| job_client.observe_state(job_route),
-        );
+        let observed = (!retired).then(|| {
+            self.job(
+                workspace.route(),
+                |job_client: &crate::OwnerClient, job_route| job_client.observe_state(job_route),
+            )
+        });
         let (local, observation_failure) = match observed {
-            Ok(state) => (
+            None => (
+                None,
+                Some(Box::new(Failure::Rejected(
+                    layerfs_protocol::daemon::ControlCode::Missing,
+                    "Workspace revoked; local observation unavailable",
+                ))),
+            ),
+            Some(Ok(state)) => (
                 Some(LocalObservation {
                     revision: state.revision,
                     active: state.active.number(),
@@ -66,7 +112,7 @@ impl Service {
                 }),
                 None,
             ),
-            Err(error) => (None, Some(Box::new(error))),
+            Some(Err(error)) => (None, Some(Box::new(error))),
         };
         let local_failure = observation_failure.as_ref().map(|error| error.wire());
         Ok(Success {
@@ -79,6 +125,7 @@ impl Service {
                 published,
                 local,
                 local_failure,
+                broken,
                 kernel,
             })),
             commit: None,

@@ -62,7 +62,7 @@ fn a_private_control_tree_is_mounted_once_reused_and_never_adopted() {
         assert_eq!(root, Path::new(CONTROL));
         assert!(!home.join("fusectl").exists(), "a private tree was made");
         fs::remove_dir(&home).unwrap();
-        println!("CONTROL_ROOT shared tree mounted: private cases not run");
+        println!("NOT_RUN: the shared control tree is mounted, so the private cases are left out");
         return;
     }
 

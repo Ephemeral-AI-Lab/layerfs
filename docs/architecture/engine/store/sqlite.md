@@ -351,8 +351,8 @@ every buffer at a fraction of its size.
 | Block identities | 4 MiB of pages (the blocks of 67 million objects); the array is 32 bytes per 512 located objects, in a file | one page | [`table.rs`](../../../../engine/crates/layerfs-persistence/src/gc/mark/table.rs), [`paged.rs`](../../../../engine/crates/layerfs-persistence/src/gc/mark/paged.rs) |
 | Reached as a logical reference, reached as a delta base | 8 MiB of pages (33.5 million objects); the array is two bits an object, in a file | one page | same |
 | Read-ahead of locator blocks | 16 blocks of 512 rows | the same | [`table.rs`](../../../../engine/crates/layerfs-persistence/src/gc/mark/table.rs) |
-| Sorters | one buffer each, allocated once at its size, and as much again in windows while its runs are merged: reached identities awaiting their locator 8 MiB, the next wave's locators 8 MiB, reached records for kept waste 4 MiB, the non-payload inventory 4 MiB, located records per pack 4 MiB, group layouts 4 MiB, body reads 1 MiB, objects first reached as a delta base 1 MiB, retained packs 1 MiB, runs of inode value ordinals 1 MiB, history nodes still to follow 1 MiB twice, partly dead packs 256 KiB | 32 KiB each | [`sort.rs`](../../../../engine/crates/layerfs-persistence/src/gc/spill/sort.rs), [`records.rs`](../../../../engine/crates/layerfs-persistence/src/gc/spill/records.rs), [`lists.rs`](../../../../engine/crates/layerfs-persistence/src/gc/spill/lists.rs) |
-| A sorter's runs | 16 bytes a run, at most as many runs a level as the sorter merges at a time (128 for 8 MiB), one level for each such factor of items: three levels of an 8 MiB sorter are 16 TiB of items | two runs a level | [`sort.rs`](../../../../engine/crates/layerfs-persistence/src/gc/spill/sort.rs) |
+| Sorters | one buffer each, allocated once at its size, and as much again in windows while its runs are merged: reached identities awaiting their locator 8 MiB, the next wave's locators 8 MiB, reached records for kept waste 4 MiB, the non-payload inventory 4 MiB, located records per pack 4 MiB, group layouts 4 MiB, body reads 1 MiB, objects first reached as a delta base 1 MiB, retained packs 1 MiB, runs of inode value ordinals 1 MiB, history nodes still to follow 1 MiB twice, partly dead packs 256 KiB | 32 KiB each | [`sort.rs`](../../../../engine/crates/layerfs-persistence/src/storage/spill/sort.rs), [`records.rs`](../../../../engine/crates/layerfs-persistence/src/gc/spill/records.rs), [`lists.rs`](../../../../engine/crates/layerfs-persistence/src/gc/spill/lists.rs) |
+| A sorter's runs | 16 bytes a run, at most as many runs a level as the sorter merges at a time (128 for 8 MiB), one level for each such factor of items: three levels of an 8 MiB sorter are 16 TiB of items | two runs a level | [`sort.rs`](../../../../engine/crates/layerfs-persistence/src/storage/spill/sort.rs) |
 | The non-payload inventory, once sorted | one sealed run in pack order and at most 65,536 pack ids (512 KiB): the id of every 128th row, and of every 256th, 512th and so on once those are that many; a pack's rows are found by that index and read through one 64 KiB window | 16 ids | same |
 | The pack being walked | its non-payload objects' locators and the headers of at most 256 payload packs or 16,384 rows; bounded by the pack format (256 groups of 8,191 records), not by the Store | 64 rows | [`walk.rs`](../../../../engine/crates/layerfs-persistence/src/gc/mark/walk.rs) |
 | Kept-waste round | the reached records of at most 4,096 retained packs, 256 packs whose directory is still unread or 262,144 records | 16 packs, 1,024 records | [`waste.rs`](../../../../engine/crates/layerfs-persistence/src/gc/mark/waste.rs) |
@@ -678,7 +678,7 @@ step drops them, with this sweep, the doctor's check and compaction's checks.
 
 | Rule | Value | Source |
 | --- | --- | --- |
-| No writes | No merge writes `merge_operation` or `merge_record` | [`merge_records.rs`](../../../../engine/crates/layerfs-persistence/src/storage/merge_records.rs) |
+| No writes | No merge writes `merge_operation` or `merge_record` | [`merge_records.rs`](../../../../engine/crates/layerfs-persistence/src/storage/spill/merge_records.rs) |
 | Lease sweep | `MERGE_LEASE` 600 s; a writable open removes rows an older process's merge left, so they never block compaction | [`merge_records.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/merge_records.rs) |
 
 ## Related
@@ -701,7 +701,14 @@ them](README.md#a-store-written-before-layerfs-200).
 The run below stays for the next step; the crate's tests take it through
 a small step of their own
 ([`tests/support/small_step.rs`](../../../../engine/crates/layerfs-persistence/tests/support/small_step.rs)).
-It opens one raw connection (DEFENSIVE off, `busy_timeout=0`), sets
+A raw format probe and an upgrade in one process must not overlap on the
+same file. Closing a second descriptor releases POSIX locks held by the
+process on that inode. Both paths register the device and inode before
+opening the file and return `Busy` on conflict. The registry mutex protects
+only registration and removal. Concurrent probes and other Stores proceed
+independently. Normal workspace execution and Commit do not use this registry.
+
+The upgrade opens one raw connection (DEFENSIVE off, `busy_timeout=0`), sets
 `locking_mode=EXCLUSIVE` before the first read, then the Normal profile's
 `synchronous=NORMAL`, `checkpoint_fullfsync=1` and `wal_autocheckpoint=0`.
 

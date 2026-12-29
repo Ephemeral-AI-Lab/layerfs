@@ -67,7 +67,7 @@ pub const PAGE: usize = 4096;
 pub fn tree_of(rig: &rig::Rig, done: &Success, what: &str) -> Option<Flat> {
     let outcome = match &done.reply {
         Reply::Committed(outcome) => outcome,
-        Reply::MergeCommitted(merged) => &merged.outcome,
+        Reply::MergeCommitted(merged) | Reply::MergeFolded(merged) => &merged.outcome,
         Reply::Conflict(_) => return None,
         other => panic!("{what}: unexpected reply {other:?}"),
     };
@@ -150,6 +150,7 @@ pub fn outcome(done: &Result<Success, Failure>) -> String {
             Reply::Committed(CommitOutcome::Committed { .. }) => "Committed".into(),
             Reply::Committed(CommitOutcome::UpToDate { .. }) => "UpToDate".into(),
             Reply::MergeCommitted(_) => "MergeCommitted".into(),
+            Reply::MergeFolded(_) => "MergeFolded".into(),
             Reply::Conflict(_) => "Conflict".into(),
             Reply::Unmounted(_) => "Unmounted".into(),
             Reply::Dirty(report) => {
@@ -539,10 +540,9 @@ pub fn defer_on(
         .try_recv()
         .unwrap_or_else(|_| panic!("A's Commit reached no install phase: {}", outcome(&first)))
         .expect("open the merge-changed file before install");
-    assert_eq!(
-        live_conflict(&first),
-        Some(true),
-        "A must publish but defer installation: {}",
+    assert!(
+        matches!(&first, Ok(done) if matches!(done.reply, layerfs_protocol::daemon::Reply::MergeFolded(_))),
+        "A must confirm publication and warn about the local fold: {}",
         outcome(&first)
     );
     println!("WB4 defer: round {round} published, not installed");
