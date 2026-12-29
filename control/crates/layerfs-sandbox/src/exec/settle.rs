@@ -13,7 +13,7 @@ use layerfs_home::disk::{log_line, now_ms, write_entity};
 use layerfs_home::reply::outcome::{failed, refused, shell_word, with_fix};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
@@ -207,6 +207,14 @@ fn logged(dir: &Path, found: &ExecRecord, outcome: Outcome, kept: bool) {
 /// live ones refuse it `Busy`, or with `force` are each
 /// cancelled first, with the default grace.
 pub fn settle(dir: &Path, sandbox: &str, workspace: Option<&str>, force: bool) -> Result<()> {
+    if force {
+        return settle_until(
+            dir,
+            sandbox,
+            workspace,
+            Instant::now() + Duration::from_millis(GRACE_MS as u64),
+        );
+    }
     let mut live = Vec::new();
     for (file, found) in exec::listed(dir, workspace)? {
         if found.detached {
@@ -266,35 +274,66 @@ pub fn settle(dir: &Path, sandbox: &str, workspace: Option<&str>, force: bool) -
         return Ok(());
     }
     let ids = || SdkValue::List(live.iter().map(|(_, r)| SdkValue::text(&r.id)).collect());
-    if !force {
-        let cancel = match (&named, workspace) {
-            (Some(handle), _) => format!("`layerfs workspace cancel {}`", shell_word(handle)),
-            (None, Some(_)) => "`layerfs workspace cancel`".to_owned(),
-            (None, None) => "`layerfs workspace cancel` in each Workspace".to_owned(),
-        };
-        let refusal = SdkRefusal {
-            code: "Busy".to_owned(),
-            message: format!(
-                "{whose} still runs {} command(s): cancel them with {cancel}, or pass \
-                 `--force` to cancel them first",
-                live.len()
-            ),
-            detail: SdkValue::map([
-                ("execs", ids()),
-                ("next", SdkValue::map([("running", ids())])),
-            ]),
-        };
-        return Err(match &named {
-            Some(handle) => with_fix(
-                refusal,
-                format!("layerfs workspace cancel {}", shell_word(handle)),
-            ),
-            None => refusal,
-        });
+    let cancel = match (&named, workspace) {
+        (Some(handle), _) => format!("`layerfs workspace cancel {}`", shell_word(handle)),
+        (None, Some(_)) => "`layerfs workspace cancel`".to_owned(),
+        (None, None) => "`layerfs workspace cancel` in each Workspace".to_owned(),
+    };
+    let refusal = SdkRefusal {
+        code: "Busy".to_owned(),
+        message: format!(
+            "{whose} still runs {} command(s): cancel them with {cancel}, or pass \
+             `--force` to cancel them first",
+            live.len()
+        ),
+        detail: SdkValue::map([
+            ("execs", ids()),
+            ("next", SdkValue::map([("running", ids())])),
+        ]),
+    };
+    Err(match &named {
+        Some(handle) => with_fix(
+            refusal,
+            format!("layerfs workspace cancel {}", shell_word(handle)),
+        ),
+        None => refusal,
+    })
+}
+
+/// Close registration before gathering stop handles. A still-pending
+/// spawn sees the mark when it reports its handle. The caller owns the
+/// generation's unmount lease until cleanup or the published refusal.
+pub fn settle_until(
+    dir: &Path,
+    sandbox: &str,
+    workspace: Option<&str>,
+    deadline: Instant,
+) -> Result<()> {
+    let mut stops = Vec::new();
+    let mut mark_error = None;
+    {
+        let _sandbox = crate::record::lock_within(
+            dir,
+            sandbox,
+            deadline.saturating_duration_since(Instant::now()),
+        )?;
+        for (path, mut record) in exec::listed(dir, workspace)? {
+            if record.owned() && record.cancel.is_none() {
+                record.cancel = Some(now_ms());
+                if let Err(error) = write_entity(&path, &record.encode()) {
+                    // A full disk must not prevent signalling known handles.
+                    // Retain custody for pending spawns and failed marks.
+                    mark_error.get_or_insert(error);
+                }
+            }
+            if let Some(handle) = record.stop {
+                stops.push(handle);
+            }
+        }
     }
-    let grace = Duration::from_millis(GRACE_MS as u64);
-    for (file, _) in &live {
-        cancel(dir, sandbox, file, grace)?;
+    crate::runtime::stop::end_all(&stops, deadline).map_err(failed)?;
+    match mark_error {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
-    Ok(())
 }

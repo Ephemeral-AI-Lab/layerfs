@@ -51,9 +51,35 @@ fn terminal_unmount_deletes_only_its_file_after_retained_requests_release() {
         .observe_cleanup(None, a_token.namespace, a_token.workspace.to_bytes())
         .unwrap();
     assert_eq!(queued, CleanupState::Queued);
+    assert!(matches!(
+        f.service.execute_control(&Request::Status(a_token)),
+        Err(layerfs_daemon::workspace::Failure::Rejected(
+            layerfs_protocol::daemon::ControlCode::Busy,
+            _
+        ))
+    ));
+    // An unrelated Workspace ID cannot observe this generation's held file.
+    let unrelated = layerfs_protocol::daemon::WorkspaceToken {
+        workspace: b_token.workspace,
+        namespace: a_token.namespace,
+    };
+    assert!(matches!(
+        f.service.execute_control(&Request::Status(unrelated)),
+        Err(layerfs_daemon::workspace::Failure::Rejected(
+            layerfs_protocol::daemon::ControlCode::Invalid,
+            _
+        ))
+    ));
 
     drop((a, held_a));
     assert!(!a_file.exists(), "last request releases the closed file");
+    assert!(matches!(
+        f.service.execute_control(&Request::Status(a_token)),
+        Err(layerfs_daemon::workspace::Failure::Rejected(
+            layerfs_protocol::daemon::ControlCode::Missing,
+            _
+        ))
+    ));
     assert!(b_file.exists());
     assert!(f.service.execute_control(&Request::Status(b_token)).is_ok());
     let c = mount(113);
@@ -118,12 +144,15 @@ fn a_replaced_terminal_path_is_retained_and_never_deleted_on_a_guess() {
     drop((bound, held));
     assert_eq!(std::fs::read(&path).unwrap(), b"replacement custody");
     assert_eq!(std::fs::read(&retained).unwrap(), original);
-    // The deletion refused is logged and the slot freed: no failure keeps
-    // one of the daemon's Workspaces for good (#469).
-    let cleanup = (f.owner.client())
-        .observe_cleanup(None, selected.namespace, selected.workspace.to_bytes())
-        .unwrap();
-    assert_eq!(cleanup, CleanupState::Gone);
+    // The original file and slot are retained. Other slots remain usable.
+    let cleanup =
+        f.owner
+            .client()
+            .observe_cleanup(None, selected.namespace, selected.workspace.to_bytes());
+    assert!(matches!(
+        cleanup,
+        Err(layerfs_store_service::OwnerError::Retained(_))
+    ));
     let other = f
         .service
         .execute_control(&Request::Mount {

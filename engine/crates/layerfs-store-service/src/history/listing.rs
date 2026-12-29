@@ -722,19 +722,18 @@ pub fn commits(
     crate::filesystem::root::answer(fields)
 }
 
-/// One Commit of the project by its id or a prefix, with its whole message;
+/// One resolved Commit of the project, with its whole message;
 /// with `branch`, refused `NotInHistory` unless that Branch's history holds
 /// it. On main a publication's id is read the same way.
 pub fn commit(
     store: &Arc<Store>,
     stack: &LayerStackRecord,
-    text: &str,
+    saved: &Saved,
     branch: Option<&str>,
 ) -> Answer {
-    let saved = resolve::commit(store, stack, text)?;
     if let Some(branch) = branch {
         let head = head(store, stack, branch)?;
         held(store, branch, head, saved.node())?;
     }
-    row(store, &mut BranchNames::default(), &saved, Use::Get)
+    row(store, &mut BranchNames::default(), saved, Use::Get)
 }

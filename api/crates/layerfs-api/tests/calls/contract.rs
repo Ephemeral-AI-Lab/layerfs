@@ -1390,7 +1390,9 @@ fn the_doctors_trees_and_fail_on_are_the_specification_s() {
     // 33: `workspace exec` without `--stream` or output functions (#1274);
     // 34: `workspace.commit --detail` answers `timings` (layerfs-project#343);
     // 35: `workspace commit`'s `displaced` in the short form.
-    assert_eq!(spec.get_int("version"), Some(35));
+    // 36: lookup of a Workspace publication by caller attempt (#470).
+    // 37: destructive Workspace unmount with a separate cleanup receipt.
+    assert_eq!(spec.get_int("version"), Some(37));
     assert!(spec.get_text("unfrozen").is_some(), "the unfreeze is said");
     let doctor = at(&spec, "doctor");
     // the doctors and the trees: every one in the table, made by its run

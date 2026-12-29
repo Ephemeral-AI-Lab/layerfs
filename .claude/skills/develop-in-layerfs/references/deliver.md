@@ -157,7 +157,7 @@ mkdir -p <dir>
 layerfs workspace mount --caller <caller> <project> sync-<date> --host --path <dir> --name sync-<date> || exit
 git -C <dir> pull --ff-only origin main
 layerfs workspace commit --caller <caller> host:sync-<date> -m "sync from upstream $(git -C <dir> rev-parse HEAD)" || exit
-layerfs workspace unmount --caller <caller> host:sync-<date> --discard
+layerfs workspace unmount --caller <caller> host:sync-<date>
 layerfs branch publish --caller <caller> <project> sync-<date> --expected "$H" || exit
 ```
 

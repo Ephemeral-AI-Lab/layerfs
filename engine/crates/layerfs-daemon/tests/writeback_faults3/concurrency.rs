@@ -356,6 +356,8 @@ fn writeback_beside_default_30_rounds() {
                 d_log.write_all(line('D', written[1]).as_bytes()).unwrap();
             }
             written[side] += 1;
+            let peer = root(ready).join(theirs);
+            let before = peer.try_exists().unwrap().then(|| fs::read(&peer).unwrap());
             let done = bounded_commit(&rig, ready.token, &format!("mixed round {round} {owner}"));
             if live_conflict(&done).is_some() {
                 refused += 1;
@@ -378,13 +380,23 @@ fn writeback_beside_default_30_rounds() {
                 ));
             }
             if let Some(entry) = tree.get(theirs.as_bytes()) {
-                let view = root(ready).join(theirs);
-                let size = fs::metadata(&view).unwrap().len();
-                let bytes = fs::read(&view).unwrap();
-                if size as usize != entry.payload.len() || bytes != entry.payload {
+                // A fold publishes without replacing the local view.
+                // Check the previous bytes (or absence) for that receipt.
+                let expected =
+                    if matches!(done.reply, layerfs_protocol::daemon::Reply::MergeFolded(_)) {
+                        before.as_deref()
+                    } else {
+                        Some(entry.payload.as_slice())
+                    };
+                let size = peer
+                    .try_exists()
+                    .unwrap()
+                    .then(|| fs::metadata(&peer).unwrap().len() as usize);
+                let bytes = size.map(|_| fs::read(&peer).unwrap());
+                if size != expected.map(<[u8]>::len) || bytes.as_deref() != expected {
                     stale.push(format!(
-                        "round {round} {owner}: view of {theirs} size {size} / {} bytes, published {}",
-                        bytes.len(),
+                        "round {round} {owner}: view of {theirs} size {size:?} / {:?} bytes, published {}",
+                        bytes.as_ref().map(Vec::len),
                         entry.payload.len()
                     ));
                 }

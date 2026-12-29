@@ -69,6 +69,13 @@ pub fn status(status: &WorkspaceStatus, current_head: Option<Option<CommitId>>) 
         ("activity", SdkValue::text(format!("{:?}", status.activity))),
         ("broken", SdkValue::Bool(status.broken.is_some())),
         ("brokenCause", SdkValue::opt_text(status.broken.clone())),
+        (
+            "published",
+            match &status.published {
+                Some(CommitOutcome::Committed { record, .. }) => head(Some(record.id)),
+                _ => SdkValue::Null,
+            },
+        ),
         ("writeback", SdkValue::Bool(writeback)),
         (
             "overlay",
@@ -119,14 +126,14 @@ fn outcome(
 /// `sandbox.commit`: Committed or UpToDate, with `merged` when the head had
 /// moved; a conflict is the `Conflict` refusal.
 pub fn commit(reply: &CommitReply) -> Result<SdkValue, SdkRefusal> {
-    match reply {
-        CommitReply::Committed(done) => Ok(outcome(
+    let value = match reply {
+        CommitReply::Committed(done) | CommitReply::Folded(done) => Ok(outcome(
             done,
             SdkValue::Null,
             SdkValue::List(Vec::new()),
             false,
         )),
-        CommitReply::Merged(done) => Ok(outcome(
+        CommitReply::Merged(done) | CommitReply::MergeFolded(done) => Ok(outcome(
             &done.outcome,
             SdkValue::map([("from", head(done.from)), ("head", head(done.head))]),
             lww(&done.lww),
@@ -183,7 +190,15 @@ pub fn commit(reply: &CommitReply) -> Result<SdkValue, SdkRefusal> {
                 }),
             ]),
         }),
-    }
+    }?;
+    Ok(match reply {
+        CommitReply::Folded(_) | CommitReply::MergeFolded(_) => layerfs_home::disk::with_field(
+            value,
+            "warning",
+            SdkValue::text("The Workspace kept its previous base and local edits. Check the Branch for the current view."),
+        ),
+        _ => value,
+    })
 }
 
 /// The conflicts of `report` the merge wrote marker blocks into: a text
@@ -205,7 +220,7 @@ fn marked(report: &ConflictReport) -> usize {
 /// which then follows the new head; nothing is published either way.
 pub fn conflict_message(report: &ConflictReport) -> String {
     let count = report.conflicts.len();
-    let redo = "or unmount with --discard and mount again at the head to redo the change there";
+    let redo = "or unmount and create a fresh Workspace at the head to redo the change there";
     if report.markers {
         return format!(
             "{count} file(s) still contain conflict markers from an earlier merge; nothing was \
@@ -288,6 +303,11 @@ pub fn unmounted(answer: &Unmounted) -> Result<SdkValue, SdkRefusal> {
         Unmounted::Closed => Ok(SdkValue::map([("kind", SdkValue::text("Unmounted"))])),
         Unmounted::ClosedWithCommit(commit) => Ok(SdkValue::map([
             ("kind", SdkValue::text("Unmounted")),
+            ("commit", commit_notice(commit)),
+        ])),
+        Unmounted::Pending(commit) => Ok(SdkValue::map([
+            ("kind", SdkValue::text("Unmounted")),
+            ("cleanup", SdkValue::text("Held")),
             ("commit", commit_notice(commit)),
         ])),
         Unmounted::Forced(outcome) => Ok(force_unmounted(outcome)),

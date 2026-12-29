@@ -30,6 +30,7 @@ const ROOM_FLOOR: u64 = 64 << 20;
 /// holds it and no failure stopped it.
 fn serving<'a>(shared: &Shared, state: &'a State) -> Option<&'a Overlay> {
     let serves = !state.stopping
+        && !shared.retired.load(Ordering::Acquire)
         && shared.broken.get().is_none()
         && state.no_space_maintenance.is_none()
         && shared.held.load(Ordering::Acquire) == 0;
@@ -50,7 +51,8 @@ pub fn due(shared: &Shared, state: &State) -> bool {
 /// engine that has broken since, or while an unmount holds the queue and no
 /// step would run. Any other failure broke the Workspace.
 pub fn ask_again(shared: &Shared, state: &mut State) {
-    if state.no_space_maintenance.is_some()
+    if !shared.retired.load(Ordering::Acquire)
+        && state.no_space_maintenance.is_some()
         && state.db.is_some()
         && shared.held.load(Ordering::Acquire) == 0
     {

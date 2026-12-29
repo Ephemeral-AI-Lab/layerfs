@@ -64,7 +64,7 @@ pub(super) fn written_paths(
 /// A Workspace whose local base or next merge base is not its history
 /// binding's root. A conflicted Workspace: its local base is the merge with
 /// markers, while its history binding is the head it merged with. A
-/// writeback Workspace whose published merge folded back (`resolve.rs`):
+/// writeback Workspace whose published merge folded back (`settle.rs`):
 /// its local base stays, and its next merge is made against the candidate
 /// root of the capture that publication holds, so only what the Workspace
 /// wrote since and what the head gained since are merged.

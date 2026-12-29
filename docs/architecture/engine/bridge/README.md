@@ -30,7 +30,7 @@ by [Control: Machines](../../control/machines/workers-and-reach.md).
      record = u16 BE length | AEAD(plaintext <= 65 519) | 16-byte tag
 
  first record (InitialRecord::decode, by magic)
-   "LFSC\x02" Call { id, Request }  --> Answer { id, Reply }  "LFSA\x03"
+   "LFSC\x03" Call { id, Request }  --> Answer { id, Reply }  "LFSA\x04"
    "LFSI\x01" StoreManifest         --> InstallReply           "LFSR\x01"
               file bytes ... "LFSF\x01" INSTALL_FINISH
 
@@ -57,17 +57,17 @@ by [Control: Machines](../../control/machines/workers-and-reach.md).
 ### Control records
 
 ```text
-Call   = "LFSC\x02" | id u64 BE (nonzero) | [12|21, scope[32]] | tag | fields
-Answer = "LFSA\x03" | id u64 BE           | reply kind          | fields
+Call   = "LFSC\x03" | id u64 BE (nonzero) | [12|21, scope[32]] | tag | fields
+Answer = "LFSA\x04" | id u64 BE           | reply kind          | fields
 ```
 
-The versions moved from `LFSC\x01` / `LFSA\x02` when `WorkspaceStatus`
-gained `broken` and tag 13 (`Cleanup`) was removed (#469 steps 3–4): there
+The versions moved from `LFSC\x02` / `LFSA\x03` to reject older peers
+at Hello before sending a caller-identified Commit (#470). There
 is no compatibility period. A first record that is a control call of another
 version (`LFSC` with another version byte) is answered, before the
 connection closes, `Refused { Failed, phase: "hello:version" }` in this
 build's form (`version_refusal`). When reopening a Sandbox, the previous
-client rejects the `LFSA\x03` magic and reports `Failed` with
+client rejects the `LFSA\x04` magic and reports `Failed` with
 `layerfs home doctor` as the fix. It would treat EOF as a busy daemon
 and a `Failed` reply encoded in its own format as a temporary refusal.
 The current client also reports an unreadable Hello or premature EOF
@@ -80,7 +80,8 @@ before sending the requested operation
 | 1 | `Mount { workspace, branch }` | `Bound { token, binding }` |
 | 15 | `MountNamed { workspace, project, branch }` | `Bound`, or `SdkRefused` `NoSuchProject` / `NoSuchBranch` |
 | 9 | `Attach(token)` | `Ready(ReadyMount)` |
-| 2 | `Commit(CommitControl { token, force, message })` | `Committed`, `MergeCommitted` or `Conflict` |
+| 2 | `Commit(CommitControl)` (legacy, service assigns the attempt) | `Committed`, `MergeCommitted` or `Conflict` |
+| 26 | 16-byte caller attempt followed by the tag 2 fields | Same replies. An older daemon rejects this tag before admission. The caller never retries it as tag 2. |
 | 3 | `Status(token)` | `Status(WorkspaceStatus)` |
 | 10 | `Locate(workspace)` | `Located(WorkspaceStatus)` |
 | 4 | `Unmount(UnmountControl { token, discard })` | `Unmounted` or `Dirty(DirtyReport)` |

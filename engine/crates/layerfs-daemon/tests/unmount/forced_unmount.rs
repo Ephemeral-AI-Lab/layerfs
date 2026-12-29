@@ -74,6 +74,14 @@ mode, mount = sys.argv[1], sys.argv[2]
 fd = -1
 if mode == "cwd":
     os.chdir(mount)
+elif mode == "mapping":
+    import mmap
+    fd = os.open(os.path.join(mount, "dirty-page"), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    os.ftruncate(fd, mmap.PAGESIZE)
+    page = mmap.mmap(fd, mmap.PAGESIZE, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+    page[:4] = b"held"
+    assert os.pread(fd, 4, 0) == b"held"
+    os.close(fd)  # keep the mapping alive without an explicit flush
 else:
     fd = os.open(os.path.join(mount, "README.md"), os.O_RDONLY | os.O_DIRECT)
 def say(text):
@@ -87,6 +95,9 @@ while True:
         try:
             if mode == "cwd":
                 os.stat("holder-probe-%d" % probes)
+                say("ok")
+            elif mode == "mapping":
+                os.stat(os.path.join(mount, "mapping-probe-%d" % probes))
                 say("ok")
             else:
                 say("ok %d" % len(os.pread(fd, 4096, 0)))
@@ -236,7 +247,7 @@ struct Holder {
     what: String,
 }
 impl Holder {
-    /// `mode` is `cwd` or `descriptor`. Returns once the reference is held.
+    /// `mode` is `cwd`, `mapping` or `descriptor`. Returns once the reference is held.
     fn spawn(mode: &str, mount: &Path) -> Self {
         let mut child = Process::new("python3")
             .arg("-c")
@@ -459,7 +470,11 @@ fn abandon(rig: Rig) {
 fn held_reference(name: &'static str, label: &str, mode: &str) {
     fusectl::mount();
     let rig = Rig::new(label);
-    let ready = rig.mount(1);
+    let ready = if mode == "mapping" {
+        rig.mount_writeback(1)
+    } else {
+        rig.mount(1)
+    };
     let _guard = Mounted(ready.directory.clone());
     let token = ready.token;
     let mut checks = Checks::default();
@@ -602,7 +617,19 @@ fn held_reference(name: &'static str, label: &str, mode: &str) {
     // working-directory case by a normal unmount, answered `Unmounted`.
     let by_force = mode == "descriptor";
     let recovered = if by_force {
-        rig.harness.try_force(token, false)
+        let service = &rig.harness.service;
+        for ticket in 1..=2 {
+            let ack = service
+                .execute_control(&Request::RevokeForUnmount(token))
+                .unwrap();
+            assert_eq!(ack.reply, Reply::Revoked(token, ticket));
+        }
+        assert!(matches!(
+            service.execute_control(&Request::DetachRevoked(token, 1)),
+            Err(Failure::Rejected(ControlCode::Invalid, _))
+        ));
+        assert_eq!(row(&ready.directory), Some(before_row.clone()));
+        service.execute_control(&Request::DetachRevoked(token, 2))
     } else {
         rig.harness.try_unmount(token)
     };
@@ -636,6 +663,33 @@ fn held_reference(name: &'static str, label: &str, mode: &str) {
         if by_force { "ForceUnmounted" } else { "Unmounted" },
         connection.exists()
     );
+    if by_force {
+        within("the ticketed retry retires its generation", || {
+            matches!(
+                rig.harness.service.execute_control(&Request::Status(token)),
+                Err(Failure::Rejected(ControlCode::Missing, _))
+            )
+        });
+    }
+    if mode == "mapping" {
+        let replacement = rig.mount_writeback(1);
+        let _replacement_guard = Mounted(replacement.directory.clone());
+        assert_eq!(replacement.token.workspace, token.workspace);
+        assert_ne!(replacement.token.namespace, token.namespace);
+        assert!(matches!(
+            rig.harness.try_force(token, false),
+            Err(Failure::Rejected(ControlCode::Invalid, _))
+        ));
+        passed(
+            &bash_in(
+                COMMAND,
+                root(&replacement),
+                "test ! -e dirty-page && printf new >dirty-page && test \"$(cat dirty-page)\" = new",
+            ),
+            "the replacement accepts fresh writes and inherits no discarded page",
+        );
+        rig.harness.unmount(&replacement);
+    }
     abandon(rig);
     checks.done(name);
 }
@@ -643,6 +697,11 @@ fn held_reference(name: &'static str, label: &str, mode: &str) {
 #[test]
 fn fp33_a_held_working_directory_leaves_the_mount_aborted_and_retained() {
     held_reference("FP-33 cwd", "fp33-cwd", "cwd");
+}
+
+#[test]
+fn a_dirty_shared_mapping_holds_detach_until_release_and_cannot_follow_remount() {
+    held_reference("470 mapping", "force-mapping", "mapping");
 }
 
 #[test]

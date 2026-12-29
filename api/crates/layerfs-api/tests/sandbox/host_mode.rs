@@ -813,9 +813,6 @@ fn workspace_changes_pages_every_change_once() {
     ok(
         &home,
         "workspace.unmount",
-        &[
-            ("workspace", t("host:pages")),
-            ("discard", SdkValue::Bool(true)),
-        ],
+        &[("workspace", t("host:pages"))],
     );
 }

@@ -65,7 +65,7 @@ pub const PAGE: usize = 4096;
 pub fn tree_of(rig: &rig::Rig, done: &Success, what: &str) -> Option<Flat> {
     let outcome = match &done.reply {
         Reply::Committed(outcome) => outcome,
-        Reply::MergeCommitted(merged) => &merged.outcome,
+        Reply::MergeCommitted(merged) | Reply::MergeFolded(merged) => &merged.outcome,
         Reply::Conflict(_) => return None,
         other => panic!("{what}: unexpected reply {other:?}"),
     };
@@ -148,6 +148,7 @@ pub fn outcome(done: &Result<Success, Failure>) -> String {
             Reply::Committed(CommitOutcome::Committed { .. }) => "Committed".into(),
             Reply::Committed(CommitOutcome::UpToDate { .. }) => "UpToDate".into(),
             Reply::MergeCommitted(_) => "MergeCommitted".into(),
+            Reply::MergeFolded(_) => "MergeFolded".into(),
             Reply::Conflict(_) => "Conflict".into(),
             Reply::Unmounted(_) => "Unmounted".into(),
             Reply::Dirty(report) => {
@@ -329,10 +330,12 @@ impl Drop for Helper {
 }
 /// This process's resident set (the daemon runs in-process here), KiB.
 pub fn vm_rss_kib() -> u64 {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap();
-    status
+    // VmRSS uses approximate counters. Their errors can exceed the margin
+    // in the difference of two lookup deltas. Sum the resident mappings.
+    std::fs::read_to_string("/proc/self/smaps_rollup")
+        .expect("measuring lookup RSS requires Linux smaps_rollup")
         .lines()
-        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .find_map(|line| line.strip_prefix("Rss:"))
         .and_then(|rest| rest.split_whitespace().next())
         .and_then(|n| n.parse().ok())
         .unwrap()

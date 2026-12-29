@@ -762,6 +762,10 @@ fn discard_and_force_end_broken_workspace_and_release_all_resources() {
         relinquish_unknown: true,
     };
     let failed = service.execute_control(&force).unwrap_err();
+    // This is now a release-only retry. The old generation must remain
+    // closed to operations even though its namespace has not yet retired.
+    assert!(service.operation(token_b).is_err());
+    assert!(overlay_b.exists());
     writer.release();
     assert!(matches!(failed, Failure::Custody(ref refusal) if refusal.phase == "force:close"));
 
@@ -828,12 +832,30 @@ fn discard_and_force_end_broken_workspace_and_release_all_resources() {
         }))
         .expect("Commit on remounted Workspace must succeed");
     assert!(matches!(committed_c.reply, Reply::Committed(_)));
-    service
-        .execute_control(&Request::Unmount(UnmountControl {
-            token: token_c,
-            discard: true,
-        }))
-        .unwrap();
+    let writer = held_writer::HeldWriter::acquire(&base.config.path);
+    let call = |request| service.execute_control(&request).map(|done| done.reply);
+    assert!(call(Request::ResumeRelease(token_c)).is_err());
+    assert_eq!(
+        call(Request::RevokeForUnmount(token_c)).unwrap(),
+        Reply::Revoked(token_c, 1)
+    );
+    let receipt = call(Request::DetachRevoked(token_c, 1)).unwrap();
+    assert!(matches!(receipt, Reply::UnmountPending(..)));
+    wait_until("definite Store release refusal", || {
+        matches!(call(Request::Status(token_c)), Ok(Reply::Status(status))
+            if status.broken.as_deref() == Some(layerfs_protocol::daemon::RELEASE_PENDING))
+    });
+    writer.release();
+    assert!(service.operation(token_c).is_err());
+    assert_eq!(call(Request::ResumeRelease(token_c)).unwrap(), receipt);
+    assert!(call(Request::ResumeRelease(token_c)).is_err());
+    wait_until("release-only retry", || service.workspaces() == Some(0));
+    assert!(opened
+        .store
+        .history()
+        .gc_intents(GcScopeKind::Branch, base.branch.as_slice())
+        .unwrap()
+        .is_empty());
 
     drop(service);
     owner.stop().unwrap();
