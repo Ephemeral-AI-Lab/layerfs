@@ -164,6 +164,37 @@ fn committed_copy_preserves_empty_files_links_and_window_edges() {
 }
 
 #[test]
+fn committed_copy_checks_the_source_before_replacing_its_prefix() {
+    let fixture = Fixture::new("copy-at-prefix", |source| {
+        fs::create_dir_all(source.join("original/hide")).unwrap();
+        fs::write(source.join("original/hide/file"), "hidden").unwrap();
+        fs::create_dir_all(source.join("original/hide-too")).unwrap();
+        fs::write(source.join("original/hide-too/f"), "visible").unwrap();
+        5
+    });
+    fixture.fork("feat");
+    fixture.call("project.hide_path", vec![("path", t("/original/hide"))]);
+    let at = [("at", t("main"))];
+    copy(&fixture, "/original", "/x", &at).unwrap();
+    let long = format!("/{}", "a".repeat(255));
+    copy(&fixture, "/", &long, &at).unwrap();
+    for prefix in ["/x".into(), format!("{long}/original")] {
+        assert_eq!(text(&fixture, &format!("{prefix}/hide-too/f")), "visible");
+        let hidden = fixture
+            .try_call(
+                "file.stat",
+                vec![
+                    ("branch", t("feat")),
+                    ("path", t(&format!("{prefix}/hide"))),
+                ],
+            )
+            .unwrap_err();
+        assert_eq!(hidden.code, "NoSuchPath", "{hidden:?}");
+    }
+    fixture.cleanup();
+}
+
+#[test]
 fn a_copy_reads_one_commit_and_names_what_it_cannot_find() {
     let fixture = Fixture::new("copy-at-refused", |source| {
         fs::write(source.join("a.txt"), b"main\n").unwrap();

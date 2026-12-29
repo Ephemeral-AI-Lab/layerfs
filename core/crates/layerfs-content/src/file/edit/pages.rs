@@ -224,13 +224,7 @@ impl<'a> Pages<'a> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let pages = self.reader.read_canonical_shared_batch(&ids)?;
-        if pages.len() != ids.len() {
-            return Err(ContentError::BatchCardinality {
-                requested: ids.len(),
-                returned: pages.len(),
-            });
-        }
+        let pages = crate::object::checked_shared_batch(self.reader, &ids)?;
         let read = ids.len() as u64;
         self.counters.nodes_read = self.counters.nodes_read.saturating_add(read);
         Ok(ids.into_iter().zip(pages).collect())

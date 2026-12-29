@@ -207,13 +207,15 @@ impl<'s, 'r> PlanRows<'s, 'r> {
         if let Some(rank) = window.serials[index].1 {
             return Ok(Some(rank));
         }
-        let bytes = self
+        let rank = self
             .spill
-            .get(FRESH, single(serial))?
+            .read(FRESH, single(serial), |bytes| {
+                let mut cursor = Cursor(&bytes);
+                let rank = usize::try_from(cursor.number()?).map_err(|_| malformed())?;
+                cursor.end()?;
+                Ok(rank)
+            })?
             .ok_or_else(malformed)?;
-        let mut cursor = Cursor(&bytes);
-        let rank = usize::try_from(cursor.number()?).map_err(|_| malformed())?;
-        cursor.end()?;
         window.serials[index].1 = Some(rank);
         Ok(Some(rank))
     }
@@ -225,15 +227,12 @@ impl<'s, 'r> PlanRows<'s, 'r> {
                 return Ok(header);
             }
         }
-        let header = match self.spill.get(HEADER, single(parent))? {
-            None => None,
-            Some(bytes) => {
-                let mut cursor = Cursor(&bytes);
-                let header = (cursor.number()?, cursor.number()?);
-                cursor.end()?;
-                Some(header)
-            }
-        };
+        let header = self.spill.read(HEADER, single(parent), |bytes| {
+            let mut cursor = Cursor(&bytes);
+            let header = (cursor.number()?, cursor.number()?);
+            cursor.end()?;
+            Ok(header)
+        })?;
         *self.header.borrow_mut() = Some((parent, header));
         Ok(header)
     }
@@ -247,7 +246,7 @@ impl<'s, 'r> PlanRows<'s, 'r> {
                 if changes.last().is_some_and(|(high, _)| name <= high) || chunk + 1 == chunks {
                     return Ok(*chunk);
                 }
-                if self.first_name(parent, chunk + 1)?.as_slice() > name.as_bytes() {
+                if !self.starts_at_or_before(parent, chunk + 1, name)? {
                     return Ok(*chunk);
                 }
             }
@@ -256,7 +255,7 @@ impl<'s, 'r> PlanRows<'s, 'r> {
         let (mut low, mut high) = (0u64, chunks);
         while high - low > 1 {
             let middle = low + (high - low) / 2;
-            if self.first_name(parent, middle)?.as_slice() <= name.as_bytes() {
+            if self.starts_at_or_before(parent, middle, name)? {
                 low = middle;
             } else {
                 high = middle;
@@ -266,16 +265,16 @@ impl<'s, 'r> PlanRows<'s, 'r> {
     }
 
     fn chunk(&self, parent: u64, chunk: u64) -> ContentResult<Vec<Change>> {
-        let bytes = self
-            .spill
-            .get(CHANGES, pair(parent, chunk))?
-            .ok_or_else(malformed)?;
-        decode_changes(&bytes)
+        self.spill
+            .read(CHANGES, pair(parent, chunk), |bytes| decode_changes(&bytes))?
+            .ok_or_else(malformed)
     }
 
-    fn first_name(&self, parent: u64, chunk: u64) -> ContentResult<Vec<u8>> {
+    fn starts_at_or_before(&self, parent: u64, chunk: u64, name: &PathName) -> ContentResult<bool> {
         self.spill
-            .get(FIRST, pair(parent, chunk))?
+            .read(FIRST, pair(parent, chunk), |first| {
+                Ok(first.as_ref() <= name.as_bytes())
+            })?
             .ok_or_else(malformed)
     }
 }
@@ -419,9 +418,7 @@ impl StreamedRowSource for PlanRows<'_, '_> {
     }
     fn value_for(&self, serial: u64) -> ContentResult<Option<InodeValue>> {
         self.spill
-            .get(VALUE, single(serial))?
-            .map(|bytes| decode_inode_value(&bytes))
-            .transpose()
+            .read(VALUE, single(serial), |bytes| decode_inode_value(&bytes))
     }
     fn new_position(&self, serial: u64) -> ContentResult<Option<usize>> {
         self.rank(serial)
