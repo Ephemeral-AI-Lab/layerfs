@@ -27,7 +27,8 @@
 use super::super::{Failure, Service};
 use super::pass::{Bound, Pass};
 use crate::store::StorePorts;
-use layerfs_content::compare::{checked_bindings, walked_bindings, Bindings, TreeTable};
+use layerfs_content::compare::{checked_bindings, walked_bindings, Bindings};
+use layerfs_content::filesystem::tree::entries::TreeTable;
 use layerfs_content::filesystem::{FilesystemRootId, PathName};
 use layerfs_content::{ContentError, ObjectId};
 use layerfs_history::RecentBindings;

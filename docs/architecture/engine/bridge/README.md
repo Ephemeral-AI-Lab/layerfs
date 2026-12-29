@@ -30,7 +30,7 @@ by [Control: Machines](../../control/machines/workers-and-reach.md).
      record = u16 BE length | AEAD(plaintext <= 65 519) | 16-byte tag
 
  first record (InitialRecord::decode, by magic)
-   "LFSC\x01" Call { id, Request }  --> Answer { id, Reply }  "LFSA\x02"
+   "LFSC\x03" Call { id, Request }  --> Answer { id, Reply }  "LFSA\x04"
    "LFSI\x01" StoreManifest         --> InstallReply           "LFSR\x01"
               file bytes ... "LFSF\x01" INSTALL_FINISH
 
@@ -57,21 +57,39 @@ by [Control: Machines](../../control/machines/workers-and-reach.md).
 ### Control records
 
 ```text
-Call   = "LFSC\x01" | id u64 BE (nonzero) | [12|21, scope[32]] | tag | fields
-Answer = "LFSA\x02" | id u64 BE           | reply kind          | fields
+Call   = "LFSC\x03" | id u64 BE (nonzero) | [12|21, scope[32]] | tag | fields
+Answer = "LFSA\x04" | id u64 BE           | reply kind          | fields
 ```
+
+The versions moved from `LFSC\x02` / `LFSA\x03` to reject older peers
+at Hello before sending a caller-identified Commit (#470). There
+is no compatibility period. A first record that is a control call of another
+version (`LFSC` with another version byte) is answered, before the
+connection closes, `Refused { Failed, phase: "hello:version" }` in this
+build's form (`version_refusal`). When reopening a Sandbox, the previous
+client rejects the `LFSA\x04` magic and reports `Failed` with
+`layerfs home doctor` as the fix. It would treat EOF as a busy daemon
+and a `Failed` reply encoded in its own format as a temporary refusal.
+The current client also reports an unreadable Hello or premature EOF
+before sending the requested operation
+([`hello.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/hello.rs),
+[`pool.rs`](../../../../control/crates/layerfs-sandbox/src/route/daemon/channel/pool.rs) `hello_failed`).
 
 | Tag | `Request` | Daemon answer on success |
 | --- | --- | --- |
 | 1 | `Mount { workspace, branch }` | `Bound { token, binding }` |
 | 15 | `MountNamed { workspace, project, branch }` | `Bound`, or `SdkRefused` `NoSuchProject` / `NoSuchBranch` |
 | 9 | `Attach(token)` | `Ready(ReadyMount)` |
-| 2 | `Commit(CommitControl { token, force, message })` | `Committed`, `MergeCommitted` or `Conflict` |
+| 2 | `Commit(CommitControl)` (legacy, service assigns the attempt) | `Committed`, `MergeCommitted` or `Conflict` |
+| 26 | 16-byte caller attempt followed by the tag 2 fields | Same replies. An older daemon rejects this tag before admission. The caller never retries it as tag 2. |
 | 3 | `Status(token)` | `Status(WorkspaceStatus)` |
 | 10 | `Locate(workspace)` | `Located(WorkspaceStatus)` |
-| 13 | `Cleanup(token)` | `Cleanup { token, state }` |
-| 4 | `Unmount(UnmountControl { token, discard })` | `Unmounted` or `Dirty(DirtyReport)` |
-| 11 | `ForceUnmount { token, relinquish_unknown }` | `ForceUnmounted` |
+| 19 | `Drain(token)` | `Drained(token)` |
+| 30 | `RevokeForUnmount(token)` | `Revoked(token, ticket)` |
+| 29 | `DetachRevoked(token, ticket)` | `ForceUnmounted` for a mount, `UnmountPending` for deferred logical cleanup |
+| 31 | `ReleaseUnattached(token)` | `Unmounted(token)` after Close |
+| 32 | `ResumeRelease(token)` | The retained detach receipt for the same generation |
+| 4, 11, 27 | Retired teardown requests | Reject these tags. Reply tag 4 still means `Unmounted`. |
 | 7 | `Hello(HelloRequest)` | `Hello(DaemonStatus)` |
 | 8 | `EndSession` | `SessionEnded` |
 | 20 | `Sdk(SdkCall { method, args })` | `Sdk(value)` or `SdkRefused` |
@@ -88,12 +106,11 @@ effect, `Retained(TeardownCustody)`. Source:
 | --- | --- | --- |
 | `WorkspaceToken` | `WorkspaceId` + daemon-local `namespace`; a stale token is refused, never redirected | [`request.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/request.rs) |
 | `ControlRefusal` | `ControlCode` (`Busy`, `HeadMoved`, `Missing`, `Capacity`, `Invalid`, `Failed`, `Unknown`), phase, `moved`, `published`, detail. The code decides; detail is never parsed | [`request.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/request.rs) |
-| `WorkspaceStatus` | token, last acknowledged binding, `Activity` (`Idle`, `Committing`, `Closing`, `Uncertain`, `LocalFailure`, `Attaching`), epoch, `published`, `LocalObservation`, `local_failure`, `MountStatus` | [`request.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/request.rs) |
-| `MountStatus`, `ReadyMount`, `MountReceipt` | `MountPhase` 1–7 (`Unattached`, `Attaching`, `Ready`, `Probing`, `Draining`, `Retained`, `Stopping`); mount directory at most `MOUNT_DIRECTORY_LIMIT` 1 024 bytes; negotiated kernel facts | [`mount.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/mount.rs) |
+| `WorkspaceStatus` | token, last acknowledged binding, `Activity` (`Idle`, `Committing`, `Closing`, `Uncertain`, `LocalFailure`, `Attaching`), epoch, `published`, `LocalObservation`, `local_failure`, `broken` (the cause, when the Workspace is broken), `MountStatus` | [`request.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/request.rs) |
+| `MountStatus`, `ReadyMount`, `MountReceipt` | `MountPhase` 1–3 and 5–7 (`Unattached`, `Attaching`, `Ready`, `Draining`, `Retained`, `Stopping`); mount directory at most `MOUNT_DIRECTORY_LIMIT` 1 024 bytes; negotiated kernel facts | [`mount.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/mount.rs) |
 | `TeardownCustody` | token, first `TeardownStage` not established (1–9), `detached`, `MountWork`, detail, `force_admitted` (the daemon admits a later forced unmount of it), optional `ForcedFacts` | [`mount.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/mount.rs) |
 | `ForceUnmounted` | `ForcedFacts { abort, detach, commit, fenced }`, `MountWork`, `ForcedCleanup` (`Held`, `Queued`, `Gone`, `Unobserved`) | [`forced.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/forced.rs) |
 | `ConflictReport`, `MergedCommit` | Text fields carry up to `TEXT_FIELD_LIMIT` (4,096 bytes). The conflict report always fits one control record: it keeps the leading conflicts whose headers fit, then each one's leading hunks, whole, while they fit beside the headers still to come. It sets `truncated` when conflicts or hunks are omitted or a hunk line is clipped. | [`commit.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/commit.rs) |
-| `DirtyReport` | Carries the token, changed paths while they fit, inode and entry counts, and `pending_merge`. Omitted or clipped paths set `truncated`. | [`unmount.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/unmount.rs) |
 | `HelloRequest`, `DaemonStatus` | `expected_instance` (never zero), `wait_for_store`; status = instance, `DaemonPhase` (`InstallPending` 1, `Installing` 2, `Retained` 3, `ControlReady` 4, `Recovery` 5: ready, on the reserved slot), overlay and Store SQLite versions (both required at `ControlReady` and `Recovery`), then one trailing `StoreSession` byte (`Unknown` 0, `NotOpen` 1, `Open` 2, `Quarantined` 3, `Uncertain` 4, `Stale` 5; an answer that ends before it reads `Unknown`, a larger byte is refused; [Daemon](../daemon/README.md#phases-and-hello)) | [`hello.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/hello.rs), [`hello.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/hello.rs) |
 
 ### SDK values

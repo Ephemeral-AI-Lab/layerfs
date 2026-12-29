@@ -130,23 +130,6 @@ impl Item {
     }
 }
 impl Overlay {
-    /// Bounded read-only observation of pending namespace maintenance. Held
-    /// items are pending, not silently reclaimed. This never drives cleanup.
-    pub fn maintenance_idle(&self) -> OverlayResult<bool> {
-        self.state()?;
-        if self.releases_waiting() {
-            return Ok(false);
-        }
-        Ok(self
-            .query(
-                StatementKind::Reclaim,
-                "SELECT 1 FROM cleanup_task LIMIT 1",
-                &[],
-                8,
-                |_| Ok(()),
-            )?
-            .is_empty())
-    }
     pub(crate) fn enqueue(&self, kind: i64, resource: i64, target: i64) -> OverlayResult<()> {
         self.execute(
             StatementKind::Reclaim,

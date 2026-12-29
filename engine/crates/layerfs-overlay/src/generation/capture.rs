@@ -109,20 +109,6 @@ impl Overlay {
         }
         Ok(overlap)
     }
-    // Bounded exact custody observations; observing never replays or releases work.
-    /// Observes the retained capture after a lost completion, including during
-    /// logical close. Later active revisions cannot change this frozen identity.
-    /// None means the bound Workspace has no capture; Stale means no Workspace
-    /// is bound. No upstream history outcome is inferred.
-    pub fn retained_capture(&self) -> OverlayResult<Option<Capture>> {
-        let state = self.state()?;
-        Ok(state.captured.map(|generation| Capture {
-            engine: self.identity,
-            generation,
-            revision: state.captured_revision.expect("paired captured revision"),
-            base_root: state.base_root,
-        }))
-    }
     pub(crate) fn checked_capture(&self, capture: Capture) -> OverlayResult<()> {
         let state = self.state()?;
         if capture.engine != self.identity

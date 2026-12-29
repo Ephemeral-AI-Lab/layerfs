@@ -182,7 +182,15 @@ fn does_not_hold_the_project(kind: &str, call: fn(&Service, &str) -> Answer) {
     let (clean, log) = run("clean", None, 0);
     assert_eq!(clean, ended("Ok", 1, free));
     let kinds: String = log.iter().map(|(_, kind)| *kind).collect();
-    let registered = kinds.find("DCCZ").unwrap() as u64 + 3;
+    // Drop ReadyForQuery after registration's DataRow and two CommandComplete
+    // replies. PostgreSQL 18 reports the restored search_path (ParameterStatus)
+    // before ReadyForQuery. Keep the original wire index, including that reply.
+    let registered = ["DCCZ", "DCCSZ"]
+        .into_iter()
+        .filter_map(|tail| kinds.find(tail).map(|i| i + tail.len() - 1))
+        .min()
+        .unwrap_or_else(|| panic!("{kind}: missing registration reply in {kinds}"))
+        as u64;
     let (lost, faulted) = run("registered", Some((registered, Fault::Drop)), 0);
     assert_reached(&log, &faulted, registered, kind);
     assert_eq!(lost, ended("Unknown", 1, "Ok"), "registered, then deleted");

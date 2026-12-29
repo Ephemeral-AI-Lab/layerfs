@@ -971,7 +971,7 @@ fn postgresql_fork_off_lane_dag_contention_and_read_failure() {
                             in_tx = true;
                             if armed_bg.load(Ordering::SeqCst) {
                                 let n = tx_bg.fetch_add(1, Ordering::SeqCst) + 1;
-                                if matches!(n, 2 | 4 | 6) {
+                                if n == 2 {
                                     let _ = pause_tx.send(n);
                                     let _ = resume_bg
                                         .lock()
@@ -1011,8 +1011,8 @@ fn postgresql_fork_off_lane_dag_contention_and_read_failure() {
         })
         .unwrap();
 
-    // Part 1: repeated epoch changes across all 3 off-lane walks must keep
-    // store_lane free during every walk and refuse Conflict on attempt 4.
+    // Part 1: the lane stays free during verification. A single changed
+    // epoch must refuse the insert immediately, without a second walk.
     let dest_conflict = branch_of(52);
     armed.store(true, Ordering::SeqCst);
     let worker = std::thread::spawn(move || {
@@ -1028,11 +1028,11 @@ fn postgresql_fork_off_lane_dag_contention_and_read_failure() {
     });
 
     let mut admin = schema.admin();
-    for expected_tx in [2usize, 4, 6] {
+    {
         let seen_tx = pause_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("fork must pause inside off-lane read tx");
-        assert_eq!(seen_tx, expected_tx);
+        assert_eq!(seen_tx, 2);
         admin
             .batch_execute(
                 "BEGIN; SELECT 1 FROM store_lane WHERE id = 1 FOR UPDATE NOWAIT; ROLLBACK",
@@ -1049,9 +1049,9 @@ fn postgresql_fork_off_lane_dag_contention_and_read_failure() {
     let conflict = worker.join().unwrap();
     assert!(
         matches!(conflict, Err(HistoryError::Conflict("fork source"))),
-        "repeated epoch changes must refuse Conflict without an in-lane walk: {conflict:?}"
+        "one epoch change must refuse Conflict without a second walk: {conflict:?}"
     );
-    assert_eq!(tx_count.load(Ordering::SeqCst), 7);
+    assert_eq!(tx_count.load(Ordering::SeqCst), 3);
     assert!(history.branch(dest_conflict).unwrap().is_none());
 
     // Part 2: missing intermediate lineage row in the off-lane read must

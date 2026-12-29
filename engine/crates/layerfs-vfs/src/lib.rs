@@ -30,7 +30,7 @@ pub(crate) use ports as port;
 
 pub(crate) use operations::file::write;
 
-pub use base::{BaseContent, BaseRead, BaseStat, BaseView, DIRECTORY_COUNT_CAPACITY};
+pub use base::{BaseContent, BaseRead, BaseStat, BaseView};
 pub use binding::{Workspace, WorkspaceError, WorkspaceResult};
 pub use cache::{CanonicalCache, ConstructedObjects};
 pub use client::{CanonicalClient, ClientWork, SiblingReads};

@@ -33,16 +33,16 @@ mod support;
 
 mod concurrency;
 mod drain_hostile;
-mod latency;
 mod memory;
 mod names;
 mod published;
 mod release;
 mod signals;
+mod small_commits;
 
 use layerfs_daemon::workspace::{Failure, Success};
 use layerfs_history::CommitOutcome;
-use layerfs_protocol::daemon::{Reply, Request, UnmountControl, WorkspaceToken};
+use layerfs_protocol::daemon::{Reply, Request, WorkspaceToken};
 use layerfs_store_service::store::CommitError;
 use model::{Flat, FILE};
 use std::{
@@ -65,7 +65,7 @@ pub const PAGE: usize = 4096;
 pub fn tree_of(rig: &rig::Rig, done: &Success, what: &str) -> Option<Flat> {
     let outcome = match &done.reply {
         Reply::Committed(outcome) => outcome,
-        Reply::MergeCommitted(merged) => &merged.outcome,
+        Reply::MergeCommitted(merged) | Reply::MergeFolded(merged) => &merged.outcome,
         Reply::Conflict(_) => return None,
         other => panic!("{what}: unexpected reply {other:?}"),
     };
@@ -123,22 +123,17 @@ pub fn timed_commit(
 pub fn bounded_unmount(
     rig: &rig::Rig,
     token: WorkspaceToken,
-    discard: bool,
     what: &str,
 ) -> Result<Success, Failure> {
     let service = rig.harness.service.clone();
     let (send, receive) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = send
-            .send(service.execute_control(&Request::Unmount(UnmountControl { token, discard })));
+        let _ = send.send(service.unmount(token));
     });
     let done = receive
         .recv_timeout(Duration::from_secs(30))
         .unwrap_or_else(|_| panic!("{what}: unmount did not return within 30 s (hang)"));
-    println!(
-        "WB2 {what}: unmount(discard={discard}) -> {}",
-        outcome(&done)
-    );
+    println!("WB2 {what}: unmount -> {}", outcome(&done));
     done
 }
 /// A bounded one-line description of a control answer.
@@ -148,12 +143,9 @@ pub fn outcome(done: &Result<Success, Failure>) -> String {
             Reply::Committed(CommitOutcome::Committed { .. }) => "Committed".into(),
             Reply::Committed(CommitOutcome::UpToDate { .. }) => "UpToDate".into(),
             Reply::MergeCommitted(_) => "MergeCommitted".into(),
+            Reply::MergeFolded(_) => "MergeFolded".into(),
             Reply::Conflict(_) => "Conflict".into(),
-            Reply::Unmounted(_) => "Unmounted".into(),
-            Reply::Dirty(report) => {
-                let text = format!("Dirty {report:?}");
-                text.chars().take(400).collect()
-            }
+            Reply::ForceUnmounted(_) => "ForceUnmounted".into(),
             other => format!("{other:?}").chars().take(400).collect(),
         },
         Err(failure) => short(failure),
@@ -329,10 +321,12 @@ impl Drop for Helper {
 }
 /// This process's resident set (the daemon runs in-process here), KiB.
 pub fn vm_rss_kib() -> u64 {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap();
-    status
+    // VmRSS uses approximate counters. Their errors can exceed the margin
+    // in the difference of two lookup deltas. Sum the resident mappings.
+    std::fs::read_to_string("/proc/self/smaps_rollup")
+        .expect("measuring lookup RSS requires Linux smaps_rollup")
         .lines()
-        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .find_map(|line| line.strip_prefix("Rss:"))
         .and_then(|rest| rest.split_whitespace().next())
         .and_then(|n| n.parse().ok())
         .unwrap()

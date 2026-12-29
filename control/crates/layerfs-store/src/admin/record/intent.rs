@@ -20,6 +20,7 @@
 //! it ([`unended`]).
 use crate::admin::record::store::{self, StoreRecord};
 use layerfs_home::record::intent::{self, Op, Standing};
+use layerfs_home::reply::outcome::refused;
 use layerfs_home::reply::time;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
@@ -268,6 +269,11 @@ pub fn mark(
     args: SdkValue,
 ) -> Result<Option<Op>> {
     let op = Op::begin(name, phase, args)?;
+    let op = if name == COMPACT {
+        op.as_uncertain()
+    } else {
+        op
+    };
     let _store = store::lock(home, store)?;
     let record = StoreRecord::of(home, store)?;
     if record.op().is_some() {
@@ -277,28 +283,6 @@ pub fn mark(
         .with(intent::FIELD, op.to_record().clone())
         .write(home)?;
     Ok(Some(op))
-}
-
-/// [`advance`] for a run that goes on whatever its record says (N9): a
-/// free lock is always taken and written, even with `stop` raised (S2,
-/// B5); a held one is waited for until it is free, the bound passes or
-/// `stop` is raised, which answers `Stopped` at once instead of after the
-/// whole bound. `op` is moved only once the record was written.
-pub(crate) fn advance_following(
-    home: &Path,
-    store: &str,
-    op: &mut Op,
-    phase: &str,
-    stop: &AtomicBool,
-) -> Result<()> {
-    if op.phase() == phase {
-        return Ok(());
-    }
-    let next = op.clone().at(phase);
-    let lock = store::lock_following(home, store, stop)?;
-    replace_locked(home, store, op.id(), Some(&next), lock)?;
-    *op = next;
-    Ok(())
 }
 
 /// `op` moved to `phase`, in Store `store`'s record too while the record
@@ -514,24 +498,14 @@ pub fn replace_stop(
     op: Option<&Op>,
     stop: Option<&AtomicBool>,
 ) -> Result<()> {
-    replace_locked(
-        home,
-        store,
-        id,
-        op,
-        store::lock_stoppable(home, store, stop)?,
-    )
-}
-
-fn replace_locked(
-    home: &Path,
-    store: &str,
-    id: &str,
-    op: Option<&Op>,
-    _lock: impl Sized,
-) -> Result<()> {
+    let _lock = store::lock_stoppable(home, store, stop)?;
     let record = StoreRecord::of(home, store)?;
     if record.op().is_none_or(|held| held.id() != id) {
+        // A late clear or handoff rollback must leave the new owner alone.
+        // A forward step needs proof that its recovery marker was written.
+        if op.is_some_and(|next| next.id() == id) {
+            return Err(refused("Conflict", format!("Store {store} changed owner")));
+        }
         return Ok(());
     }
     match op {

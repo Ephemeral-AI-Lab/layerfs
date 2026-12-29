@@ -19,6 +19,7 @@ async function main(): Promise<void> {
   await lfs.branch.merge("shop/api", "main", "agent", { into: "merged", message: "merge" });
   await lfs.commit.list("shop/api", "agent", { at: "32ab9e01", limit: 50, cursor: "b3A6MQ" });
   await lfs.commit.get("shop/api", "32ab9e01", { branch: "main", detail: true });
+  await lfs.commit.get("shop/api", { attempt: "0123456789abcdef0123456789abcdef", detail: true });
   await lfs.commit.diff("shop/api", "agent", { from: "main", path: "/README.md", with: ["patch"] });
   await layerfs.home.get({ with: ["platforms", "tree"] });
   await lfs.store.get("shop", { with: ["live", "stats"], log_tag: "run-1" });

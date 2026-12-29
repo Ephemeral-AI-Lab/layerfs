@@ -9,8 +9,9 @@
 //! before its first listed pair do not follow how far the cursor is.
 use crate::support;
 
-use layerfs_content::compare::{BindingHints, ChangeWalk, Memo, Pair, Plan, TreeTable};
+use layerfs_content::compare::{BindingHints, ChangeWalk, Memo, Pair, Plan};
 use layerfs_content::filesystem::name::path::PathName;
+use layerfs_content::filesystem::tree::entries::TreeTable;
 use layerfs_content::filesystem::FilesystemResources;
 use layerfs_content::{AuthenticatedObjects, ContentResult, ObjectId};
 use std::cell::Cell;
@@ -219,6 +220,24 @@ fn changed_trees(count: usize, rename: bool) -> (Counting, TreeTable, TreeTable,
         .unwrap()
         .unwrap();
     (reader, left, right, plan)
+}
+
+#[test]
+fn long_renames_keep_the_first_name_beyond_each_byte_window() {
+    let (reader, left, right, plan) = changed_trees(257, true);
+    let memo = Memo::new(&reader);
+    let mut walk = ChangeWalk::planned_page(&memo, &left, &right, &plan, None, 256).unwrap();
+    let folder = walk.next_pair().unwrap().unwrap();
+    walk.enter(&folder).unwrap();
+    for prefix in ['a', 'z'] {
+        for index in 0..257 {
+            let (path, before, after) = walk.next_pair().unwrap().unwrap();
+            assert_eq!(path, format!("/wide/{}", file_name(prefix, index)));
+            assert_eq!(before.is_some(), prefix == 'a');
+            assert_eq!(after.is_some(), prefix == 'z');
+        }
+    }
+    assert!(walk.next_pair().unwrap().is_none());
 }
 
 #[test]

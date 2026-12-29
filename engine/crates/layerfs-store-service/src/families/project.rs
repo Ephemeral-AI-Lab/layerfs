@@ -6,7 +6,7 @@ use crate::{
     store::{PortError, Store},
     StoreService,
 };
-use layerfs_content::compare::TreeTable;
+use layerfs_content::filesystem::tree::entries::TreeTable;
 use layerfs_content::filesystem::FilesystemRootId;
 use layerfs_history::{
     CommitHistoryRequest, HistoryError, LayerStackRecord, NodeId, PathRemovalKind,

@@ -3,10 +3,9 @@
 use super::{start, status};
 use crate::platform::adapter::{refused, Adapter};
 use crate::platform::error::MachineError;
-use crate::setup::forward::shared;
 use crate::setup::guest::Guest;
 use crate::setup::probe::native_missing;
-use crate::setup::spec::{Bundle, Forward, NameLimit, Running, Spec, Tools};
+use crate::setup::spec::{Bundle, NameLimit, Running, Spec, Tools};
 use crate::setup::Status;
 use crate::table::profile::HostOs;
 use crate::table::reach::Loopback;
@@ -48,9 +47,5 @@ impl Adapter for Host {
     }
     fn loopback(&self, _spec: &Spec) -> Loopback {
         Loopback::Shared
-    }
-    /// The daemon is on this host's loopback: its port is used as it is.
-    fn forward(&self, _spec: &Spec, guest_port: u16) -> Result<Forward, MachineError> {
-        Ok(shared(guest_port))
     }
 }

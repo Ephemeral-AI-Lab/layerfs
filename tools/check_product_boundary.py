@@ -626,6 +626,135 @@ def crate_name(path):
     return None
 
 
+# Existing sites keep their own policy. A new site needs a reason beside its path.
+SHARED_PARTS = (
+    (
+        "flock",
+        re.compile(r"\bflock\s*\("),
+        "layerfs_home::lock::flock",
+        {
+            "control/crates/layerfs-home/src/lock/flock.rs",
+        },
+    ),
+    (
+        "AuthenticatedObjects",
+        re.compile(r"\bimpl\b[^{};]*\bAuthenticatedObjects\s+for\b"),
+        "an existing object reader",
+        {
+            "core/crates/layerfs-content/src/compare/memo.rs",
+            "core/crates/layerfs-content/src/compare/named.rs",
+            "core/crates/layerfs-content/src/compare/tree.rs",
+            "core/crates/layerfs-content/src/filesystem/objects.rs",
+            "core/crates/layerfs-content/src/merge/pages.rs",
+            "core/crates/layerfs-content/src/verify/window.rs",
+            "core/crates/layerfs-storage/src/read/provider.rs",
+            "core/crates/layerfs-storage/src/save/provider.rs",
+            "engine/crates/layerfs-persistence/src/diagnostic/reader.rs",
+            "engine/crates/layerfs-store-service/src/families/file/list.rs",
+            "engine/crates/layerfs-store-service/src/filesystem/cache.rs",
+            "engine/crates/layerfs-store-service/src/filesystem/versions.rs",
+            "engine/crates/layerfs-store-service/src/store/ports.rs",
+            "engine/crates/layerfs-store-service/src/workspace/commit/captured.rs",
+            "engine/crates/layerfs-store-service/src/workspace/commit/pipeline.rs",
+            "engine/crates/layerfs-vfs/src/base/fetch.rs",
+        },
+    ),
+    (
+        "sleep",
+        re.compile(r"\bthread\s*::\s*sleep\b"),
+        "layerfs_os::process::wait for child and process deadlines",
+        {
+            "api/crates/layerfs-api/src/worker/fault.rs",
+            "api/crates/layerfs-api/src/worker/serve.rs",
+            "control/crates/layerfs-home/src/lock/entity.rs",
+            "control/crates/layerfs-home/src/lock/home.rs",
+            "control/crates/layerfs-machine/src/lifecycle/host.rs",
+            "control/crates/layerfs-machine/src/route/host/client.rs",
+            "control/crates/layerfs-machine/src/setup/tool.rs",
+            "control/crates/layerfs-machine/src/setup/worker.rs",
+            "control/crates/layerfs-sandbox/src/backend/namespaces/instance/create.rs",
+            "control/crates/layerfs-sandbox/src/backend/namespaces/instance/handle.rs",
+            "control/crates/layerfs-sandbox/src/backend/namespaces/network/lock.rs",
+            "control/crates/layerfs-sandbox/src/backend/process/instance/groups.rs",
+            "control/crates/layerfs-sandbox/src/bin/layerfs-sandbox-helper/init.rs",
+            "control/crates/layerfs-sandbox/src/image/copy/lock.rs",
+            "control/crates/layerfs-sandbox/src/route/daemon/channel/pool.rs",
+            "control/crates/layerfs-sandbox/src/runtime/stop.rs",
+            "control/crates/layerfs-sandbox/src/spawn/listener.rs",
+            "control/crates/layerfs-store/src/admin/host_worker/server.rs",
+            "control/crates/layerfs-store/src/admin/maintenance/upgrade.rs",
+            "control/crates/layerfs-store/src/admin/open/close.rs",
+            "control/crates/layerfs-store/src/admin/stage.rs",
+            "control/crates/layerfs-store/src/data/project/record/discovery.rs",
+            "engine/crates/layerfs-daemon/src/application/connection/workers.rs",
+            "engine/crates/layerfs-daemon/src/application/startup/idle.rs",
+            "engine/crates/layerfs-fuse/src/fusermount.rs",
+            "engine/crates/layerfs-nfs/src/server.rs",
+            "engine/crates/layerfs-os/src/network.rs",
+            "engine/crates/layerfs-os/src/process/retained.rs",
+            "engine/crates/layerfs-os/src/process/wait.rs",
+            "engine/crates/layerfs-persistence/src/backend/fault.rs",
+            "engine/crates/layerfs-persistence/src/backend/postgresql/compact/cleanup.rs",
+            "engine/crates/layerfs-persistence/src/backend/postgresql/session/publication.rs",
+            "engine/crates/layerfs-persistence/src/backend/postgresql/upgrade/run.rs",
+            "engine/crates/layerfs-persistence/src/backend/sqlite/compact/build.rs",
+            "engine/crates/layerfs-persistence/src/backend/sqlite/upgrade/run.rs",
+            "engine/crates/layerfs-store-service/src/workspace/commit/live.rs",
+        },
+    ),
+    (
+        "now_ms",
+        re.compile(r"\bfn\s+now_ms\b"),
+        "layerfs_os::clock::now_ms",
+        {
+            "engine/crates/layerfs-os/src/clock.rs",
+        },
+    ),
+    (
+        "/proc/self/ns/pid",
+        re.compile(r'"/proc/self/ns/pid"'),
+        "layerfs_os::process::pid_namespace",
+        {
+            "engine/crates/layerfs-os/src/process/namespace.rs",
+        },
+    ),
+    (
+        "/dev/urandom",
+        re.compile(r'"/dev/urandom"'),
+        "layerfs_os::random::fill",
+        {
+            "engine/crates/layerfs-os/src/random.rs",
+        },
+    ),
+    (
+        "hex",
+        re.compile(r"\bfn\s+hex\s*\(\s*bytes\s*:\s*&\s*\[u8\]"),
+        "layerfs_content::object::hex::hex",
+        {
+            "core/crates/layerfs-content/src/object/hex.rs",
+        },
+    ),
+)
+
+
+def shared_part_violations(path, source):
+    """Reject a listed spelling in a new product file, skipping Rust comments."""
+    for word, pattern, alternative, homes in SHARED_PARTS:
+        if word not in source or path.as_posix() in homes:
+            continue
+        match = pattern.search(source)
+        if not match:
+            continue
+        # Only tokenize candidate files. Comments and quoted examples do not count.
+        _, offsets = rust_tokens(source, paths=True)
+        starts = set(offsets)
+        for hit in pattern.finditer(source):
+            if hit.start() in starts:
+                line = source.count("\n", 0, hit.start()) + 1
+                yield line, f"use {alternative} or document why this file needs its own implementation"
+                break
+
+
 def unsafe_violations(path, source):
     """Enforce each crate's documented unsafe boundary."""
     found = []
@@ -787,7 +916,7 @@ def block_comment_end(source, start):
     return len(source)
 
 
-def rust_tokens(source):
+def rust_tokens(source, *, paths=False):
     """`([token, …], [offset, …])` of Rust code with comments, strings, characters, lifetimes and
     numbers left out: identifiers (a raw one without `r#`) and punctuation, each at the offset
     where it starts."""
@@ -806,7 +935,7 @@ def rust_tokens(source):
         elif kind == "comment":
             if text.startswith("/*") and "/*" in text[2:]:
                 position = block_comment_end(source, match.start())
-        elif kind in ("ident", "punct"):
+        elif kind in ("ident", "punct") or (paths and kind == "string" and text.startswith('"/')):
             tokens.append(text.removeprefix("r#"))
             offsets.append(match.start())
     return tokens, offsets
@@ -1641,6 +1770,7 @@ def violations(path, source):
             found.append(
                 (source.count("\n", 0, match.start()) + 1, "engine access under encoding/ or pack/; use source seam")
             )
+    found.extend(shared_part_violations(path, source))
     found.extend(unsafe_violations(path, source))
     found.extend(component_violations(path, source))
     return found

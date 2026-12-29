@@ -12,8 +12,9 @@ use super::{
 };
 use crate::lookup::{self as args, invalid, Answer, Arg};
 use layerfs_content::{
-    compare::{memo::Memo, EntryFacts},
+    compare::memo::Memo,
     filesystem::name::path::PathName,
+    filesystem::tree::entries::EntryFacts,
     filesystem::tree::{
         attribute::{read_portable, AttributeReadWork},
         directory::read::{list_after, DirectoryReadWork},
@@ -248,8 +249,10 @@ pub fn list(
         let mut taken = Vec::new();
         for (name, serial) in &page.entries {
             if seen.is_some_and(|seen| {
-                seen.hidden(&layerfs_content::compare::tree::join(path, name))
-                    .is_some()
+                seen.hidden(&layerfs_content::filesystem::tree::entries::join(
+                    path, name,
+                ))
+                .is_some()
             }) {
                 continue;
             }
@@ -259,7 +262,7 @@ pub fn list(
             }
             // Charged as answered, the type at its longest name, with the
             // cursor (`nextAfterName`) it would end the page with.
-            let joined = layerfs_content::compare::tree::join(path, name);
+            let joined = layerfs_content::filesystem::tree::entries::join(path, name);
             let cost = facts::value_bytes(&SdkValue::map([
                 ("name", SdkValue::text(name.as_str())),
                 ("path", SdkValue::text(&joined)),
@@ -659,7 +662,8 @@ impl Page<'_> {
                         }
                     },
                 );
-                if result.is_ok() && count > 0 {
+                if count > 0 && (result.is_ok() || matches!(&result, Err(e) if e.code == "Binary"))
+                {
                     let mut item = vec![("path", SdkValue::text(&file))];
                     if options.count {
                         item.push(("count", SdkValue::Int(count)));

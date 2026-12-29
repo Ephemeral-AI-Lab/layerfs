@@ -41,12 +41,6 @@ impl Overlay {
             Ok(source)
         })
     }
-    /// Bounded observation of original custody after a lost completion. Missing
-    /// is absence, never authority to replay an acquisition or infer its fence.
-    pub fn retained_base_source(&self, owner: u64) -> OverlayResult<Option<BaseSource>> {
-        let installed = self.state()?.installed;
-        self.base_source_by_owner(owner, installed, 0)
-    }
     fn base_source_by_owner(
         &self,
         owner: u64,
@@ -116,7 +110,7 @@ impl Overlay {
     pub(crate) fn release_class(&self, source: BaseSource) -> OverlayResult<()> {
         if source.class != 0 && source.class != 4 {
             return Err(OverlayError::Invalid(
-                "file read source requires file-read release",
+                "a visit source has no owner to release",
             ));
         }
         Ok(())

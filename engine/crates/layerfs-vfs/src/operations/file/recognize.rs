@@ -159,6 +159,10 @@ impl WriteRun {
     /// allowance: one identity, and the end of one chunk.
     pub const CARRY_BYTES: usize =
         std::mem::size_of::<Carry>() + std::mem::size_of::<Back>() + MAXIMUM_CHUNK_BYTES;
+    /// Whether this pass left a chunk for a later write to complete.
+    pub fn carries(&self) -> bool {
+        self.carry.is_some() || self.back.is_some()
+    }
     /// Records the publication of the write of `[offset, end)` that this run
     /// examined last: the bytes a carried chunk left in that write are the
     /// stored ones from `revision`. Any other write records nothing.

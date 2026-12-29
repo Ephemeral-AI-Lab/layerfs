@@ -14,22 +14,46 @@ A project is always `<store>/<project>`. Its record is
 `store/<store>/project/<project>/record.json`: name, creation time, a
 PostgreSQL project's LayerStack and a sqlite project's manifest
 ([`project.rs`](../../../../control/crates/layerfs-store/src/data/project/record/project.rs)).
-`project.list` and `get` read these records, by Store then name
-([`run.rs`](../../../../control/crates/layerfs-store/src/data/project/init/run.rs)).
+`project.list` and `get` read live names and identities from the Store,
+including those missing from the home index. Only a matching record supplies
+the creation time and manifests. Missing local SQLite manifests leave a
+discoverable project `broken` `unresolved` without destructive advice.
+Neither call rewrites a missing index. If a Store is blocked, its known
+entries still show the blocker. Without either a local record or a readable
+listing, `get` retains the public `NotFound` result. That result alone is
+insufficient evidence for deletion.
 Canonical construction is the engine's
 [Project Init](../../engine/project-init/README.md); this page is where it
 runs and how the folder gets there.
 
-## Completeness (`record.rs`)
+## Completeness and recovery
 
 A local sqlite project's record is usable only when its `manifest` decodes,
 and `ready` only when its `installed` manifest is present and decodes
-(`ProjectRecord::complete` and `ready`). `project.get`/`project.list`, the
-home tree and `project doctor`'s `project.record` take that one decision: a
-record that exists but cannot be used is `broken` `failed`, fixed by
-`layerfs project delete <store>/<project>`, which retires it in its Store. A PostgreSQL
-record (its `stack` is the identity) and a sqlite record placed on a worker
-are exempt: the worker writes and reads that record on its machine.
+(`ProjectRecord::complete` and `ready`). A failed manifest check names
+the field and the error. It cannot establish that the project is gone.
+`project.get` and `project.list` report an unusable local manifest as
+`broken` with reason `failed` and no delete suggestion. `project doctor`
+reports the same problem under `project.manifest`. The first mount
+can rebuild an incomplete record from the local Store. If repair cannot
+match the recorded Stack, the original manifest error carries no delete
+suggestion either.
+
+[Project matching](../../../../control/crates/layerfs-store/src/data/project/status/live.rs)
+uses the recorded Stack ID when available, otherwise the name. While an
+operation is pending, a different Stack cannot supply the record's Commit
+or size. A fresh local delete can retire that Stack by name.
+
+[Project state](../../../../control/crates/layerfs-store/src/data/project/status/state.rs)
+gives a running or unresolved operation precedence over the Store's
+block. An interrupted Init never suggests deletion. Its recorded phase
+can be stale by the time the Store answers, and a worker can publish
+after the caller exits. A later write can settle the Init against the
+Store. A pending delete keeps its own recovery command.
+
+A PostgreSQL record (its `stack` is the identity) and a sqlite record
+placed on a worker are exempt from the local manifest check. The worker
+writes and reads its record on its machine.
 
 ## Leftover entries (`project delete`)
 
@@ -70,17 +94,24 @@ lock, is never taken for one; a symlink, a file and an entry on record
 | Time limit | default 1 hour (`timeout` in ms) | same, `INIT_TIMEOUT_MS` |
 | Progress | `{phase, done, total}`: `check`, `send` (bytes, worker route only), `install`, `record` | same |
 | Lease | this process holds the Store's lease for the whole Init, on every route | same |
-| Lost answer | `Unknown`; the home gains no record (`project list` does not show it; the Store may hold it) | same |
+| Lost answer | `Unknown`; a later listing can find the committed project even without a home record | same |
 | Stop on the worker route | read after the send and again before the Init request is sent: `Stopped { phase: send \| install, committed: false }`, the sent copy is discarded (recorded `init_staged` if the discard is not certain) and the home entry goes. A copy neither discarded nor recorded (or an entry that cannot be removed) still answers `Stopped`, with that failure beside it (`; settling its entry failed too: …`, `detail.settle { code, message }`), and keeps the entry, its `op` uncertain and no longer this process's, for another process's call to settle (`stopped_with`, the mark by `settle_init`; when even the mark cannot be written, the `op` stays this process's until it ends; layerfs-project#373 B7, review 1). An Init already sent is never cancelled: it runs to its answer | [`run.rs`](../../../../control/crates/layerfs-store/src/data/project/init/run.rs) |
 | PostgreSQL | the schema's URL is the call's and never stored | [`postgresql.rs`](../../../../control/crates/layerfs-store/src/data/project/init/postgresql.rs) |
 
+A repeated Init from the same folder reads one named snapshot of `main`.
+It answers `unchanged` only for the Stack in the caller's record. A stale
+record or missing Branch cannot authorize a fork or adopt a new Stack.
+The worker handles this check in the read-only mode of `project.settle`,
+leaving its discovery record alone.
+
 A dead Init `op` is settled by the next write or maintenance call through
 the settle core ([`record/settle.rs`](../../../../control/crates/layerfs-store/src/data/project/record/settle.rs)
-`settle_project`): the Store's list is read once with no lock held (forking
-`main` if it is missing, and discarding the Init's staged copy once the
-Store holds the project: forward work the decision does before any lock,
-safe to repeat; it writes no record), and the entry is completed or removed under the
-home's lock only if it did not change meanwhile, else `Conflict`. A worker
+`settle_project`). Only a torn Init without a recorded Stack can complete
+a legacy publication missing `main`. The fork uses the Stack ID and the
+result must still name that Stack. An incomplete SQLite record without an
+operation can recover manifests only for its own Stack with a published
+`main`. The caller completes or removes the entry under the home lock only
+if the record is unchanged, otherwise it returns `Conflict`. A worker
 Init whose host caller died but which still reads its copy holds it: the
 worker's `project.settle` answers `held`, and the settle refuses `Busy` and
 keeps the `op` and the copy. The copy of an Init that did not reach the Store
@@ -145,8 +176,9 @@ process, SQLite behind a worker
 | Destination refusals | `InvalidInput`, `Exists`, `NotEmpty`, `NotFound` (parent), `NotDirectory` | same |
 | Staging | hidden sibling `.layerfs-export-<id>`, tracked with `flock`, owner identity and `(dev, ino)` under `store/<store>/export-staging/<id>.json` (its file created and locked under the folder's own lock, which a sweep takes before touching a `.tmp-<id>`; the folder is never removed while exports may use it); removed on drop (including 0555 folders) unless committed by the one rename, or swept on the next `project.export` or Store maintenance call when killed | same |
 | Strict apply | a folder or file already there is `Conflict` (including `A` and `a` on a case-insensitive host), never merged; every folder on a record's way must already be a real directory | [`staged.rs`](../../../../control/crates/layerfs-store/src/data/project/init/staged.rs) `write_exported` |
-| Build times | compare files by path and bytes against the supplied immutable snapshot in bounded directory windows. Only emitted regular-file and symlink mtime records change: equal entries keep the comparison time, while additions and changes use the caller's clock. | [`export/walk.rs`](../../../../control/crates/layerfs-store/src/data/project/export/walk.rs) |
-| Bounds | part at most 2 MiB; file piece at most 256 KiB; directory entries read 64 at a time | [`export/walk.rs`](../../../../control/crates/layerfs-store/src/data/project/export/walk.rs) |
+| Export paths | A single path buffer follows the depth-first walk. Open directories keep end offsets. Visibility checks use the full path and records use the suffix below the selected folder. | [`export/walk.rs`](../../../../control/crates/layerfs-store/src/data/project/export/walk.rs) |
+| Build times | compare files by path and bytes against the supplied immutable snapshot in bounded directory windows. Equal directory roots reuse the inode numbers in the window. Each snapshot supplies its own inode values. Changed directories reuse the number buffer for matching names. Only emitted regular-file and symlink mtime records change: equal entries keep the comparison time, while additions and changes use the caller's clock. | [`export/walk.rs`](../../../../control/crates/layerfs-store/src/data/project/export/walk.rs) |
+| Bounds | part at most 2 MiB; file piece at most 256 KiB; directory entries read 64 at a time. For a single file the stream consumes the authenticated file root already opened for the progress total. Tree exports read each entry in traversal order. | [`export/walk.rs`](../../../../control/crates/layerfs-store/src/data/project/export/walk.rs) |
 | Progress | `prepare`, `export`, `finalize`, at most every 200 ms | [`export/writer.rs`](../../../../control/crates/layerfs-store/src/data/project/export/writer.rs) |
 
 ## Delete (`delete/`)
@@ -164,6 +196,25 @@ refused `Busy` while a Sandbox of the project is recorded
 ([`run.rs`](../../../../control/crates/layerfs-store/src/data/project/init/run.rs),
 [`run.rs`](../../../../control/crates/layerfs-store/src/data/project/delete/run.rs),
 [`data/project/with_users.rs`](../../../../control/crates/layerfs-store/src/data/project/with_users.rs)).
+
+The caller attempts one release for a failed admission, even if the worker
+lost the reply. It uses the operation stored in the pending receipt and
+keeps that receipt for an explicit retry.
+
+A delete retry without a home entry pins its exact receipt under the home lock.
+A changed receipt or recreated entry refuses admission. Entry cleanup rechecks
+the receipt and unlinks it under the same lock as the home entry.
+A fresh delete with a live name but no home record or only a name in the
+record refuses `Unresolved`. Even a dead Init requires a recorded
+Stack identity or a matching delete receipt before retiring a live Stack.
+So does a local listing whose Stack conflicts with the record. The caller
+cannot infer the intended identity from the current name alone. A confirmed
+marker leaves a `marked` receipt until entry cleanup succeeds, then unlinks
+it directly. A legacy `done` receipt finishes local cleanup without another
+Store call. Repeating a completed delete with no entry or live name answers
+`NotFound`. Without a matching index, reimporting a live name answers
+`Exists`. A retry with a matching record and the same folder can return
+the existing commit unchanged.
 
 A record the Store does not list is cleared by the same call: when the
 Store answers `NoSuchProject` and its own list, read once more, does not

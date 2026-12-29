@@ -31,6 +31,58 @@ fn old_copy(dir: &Path) -> std::path::PathBuf {
     small_step::old_copy(dir, SQLITE_FIXTURES[0])
 }
 
+/// Closing a raw descriptor must not release the upgrade's POSIX locks.
+#[test]
+fn format_read_preserves_upgrade_lock() {
+    const PROBE: &str = "LAYERFS_TEST_UPGRADE_PROBE";
+    if let Some(path) = std::env::var_os(PROBE) {
+        let db =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        db.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let err = db
+            .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .unwrap_err();
+        assert_eq!(
+            err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        return;
+    }
+    let temp = Temp::new("format-upgrade-lock");
+    let path = old_copy(temp.path());
+    let alias = temp.path().join("alias");
+    std::fs::hard_link(&path, &alias).unwrap();
+    let other = Temp::new("independent-format");
+    let independent = old_copy(other.path());
+    let locked = || {
+        assert!(std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("format_read_preserves_upgrade_lock")
+            .env(PROBE, &path)
+            .status()
+            .unwrap()
+            .success());
+    };
+    let request = UpgradeRequest {
+        cancel: &AtomicBool::new(false),
+        failpoint: None,
+    };
+    let mut checked = false;
+    small_step::upgrade(&path, &request, &mut |phase| {
+        if phase == "convert" {
+            locked();
+            let evidence = sqlite_format(&path);
+            assert!(matches!(sqlite_format(&alias), Err(UpgradeError::Busy(_))));
+            sqlite_format(&independent).unwrap();
+            locked();
+            assert!(matches!(evidence, Err(UpgradeError::Busy(_))));
+            checked = true;
+        }
+    })
+    .unwrap();
+    assert!(checked);
+    sqlite_format(&path).unwrap();
+}
+
 /// The upgrade through the small step.
 fn run(
     path: &Path,

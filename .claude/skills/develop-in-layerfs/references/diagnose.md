@@ -56,8 +56,8 @@ skill ([your build](../SKILL.md#your-build)).
 | `Exists` | the name is taken: choose another name, or unmount your old Workspace of that name |
 | `InUse` | something holds it: commit or unmount the Workspaces the message lists, if they are yours |
 | `Busy` | another operation runs on it (a command in the mount, another call): wait for it, or `workspace cancel` your own command. A `file` write refused `Busy` (`BusyOp`) while another agent publishes is safe to run again after a few seconds |
-| `Dirty` | uncommitted changes stand in the way: commit, or unmount with `--discard` |
-| `Conflict` | from `branch merge`: [resolve the merge](work.md#resolve-a-conflict). From `workspace commit`: unmount `--discard`, mount again, redo the step ([work](work.md#resolve-a-conflict)). From a `file` write: the path exists (`--create`), changed since `--unchanged-since` (a new file time counts), or the head is not `--expected` when the call starts, or a Commit that landed while it ran changed the same lines; read the file again and redo the change. Never `--force` |
+| `Dirty` | uncommitted changes stand in the way: commit, or unmount |
+| `Conflict` | from `branch merge`: [resolve the merge](work.md#resolve-a-conflict). From `workspace commit`: unmount, mount again, redo the step ([work](work.md#resolve-a-conflict)). From a `file` write: the path exists (`--create`), changed since `--unchanged-since` (a new file time counts), or the head is not `--expected` when the call starts, or a Commit that landed while it ran changed the same lines; read the file again and redo the change. Never `--force` |
 | `Capacity` | a limit: the Workspaces a daemon holds (default 16), or disk; free one |
 | `Unsupported` | not possible on this machine or platform: read `detail`, use another machine |
 | `Unavailable` | a machine, worker or server cannot be reached: start it, or fix its address |
@@ -81,12 +81,12 @@ Patch refusals from `file apply --patch` ([format](cli.md#files-and-history)):
 | A Sandbox lost after a machine restart | mounts and `exec` fail; `sandbox doctor` says it has no record | one agent recreates it: `sandbox get <sandbox> --detail` for its machine and image, `sandbox remove <sandbox>`, `sandbox create <sandbox> --machine <machine> --image <image>`; every agent mounts again under the same names; caches in `$HOME` are gone |
 | Mounts closed by a machine restart | a mount gone from `workspace list`; `exec` fails; unmount answers `NotFound`, or `Busy` naming `machine.start` while it restarts; `sandbox doctor` is `ok` | wait for `machine.start` to finish, then mount again under the same names (under a second); its uncommitted work is lost, so commit often; a recreated Sandbox has an empty `$HOME`, so `mkdir -p` your `$HOME/<task>/` again and keep nothing there you can't rebuild |
 | A Store not reachable from a machine | `store get` is `blocked`; calls are `Unavailable` | `machine start <machine>`; a PostgreSQL URL the machine's VM can reach (no `localhost`); `store attach <store> --machine <machine> --dry-run` |
-| Unmount refused `Busy` | a command still runs in the mount, or a process it left running (a server started with `&`) | `workspace cancel <ws>`, then unmount; `--force` only on your own mount, last. Next time stop it in the same command ([work](work.md#run-commands)) |
+| Unmount pending | the daemon still holds cleanup or a detach was refused | check the exact Workspace and retry only a confirmed refusal. Look up an uncertain Commit by its attempt key |
 | A mount does not show an edit | the edit is on the Branch, not yet in the mount | `workspace commit <ws> -m sync`, or mount again |
 | A build rebuilds everything, or uses stale output | wrong mount name; merge times: a gate runs far fewer tests than the last full run (64 of 2031) | the same mount names and flags as the last build; the freshness step ([work](work.md#freshness)) |
 | A tool missing | `command not found` | [the Sandbox's image](setup.md#3-the-sandboxs-image-and-environment) |
 | A test killed | exit 137 in a large run | cap its parallelism from free memory ([work](work.md#test)) |
-| Slow commits | `workspace commit` takes long | the mount holds too much: prune first, `--discard` throwaway output |
+| Slow commits | `workspace commit` takes long | the mount holds too much: prune first, unmount to drop throwaway output |
 | Disk full | `Capacity`; `machine stats <machine> --with space` near full | unmount your Workspaces (an overlay keeps its peak size until unmount); delete caches in your own Sandbox's `$HOME`; tell the user what takes the space. Removing images, Branches or compaction is the user's call |
 | `publish` refused `Conflict` | `main` gained a publication | [deliver again](deliver.md#when-delivery-fails); never `--force` |
 | `branch remove` says mounts are active, but `workspace list` has none | a lost Sandbox left a holder | report it to the user; the repair (`store repair-mount-holders <project> <branch> preview`, then `settle`/`release --op <hex>`) is an operator's |

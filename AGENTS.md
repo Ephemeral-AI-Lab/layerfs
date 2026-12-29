@@ -10,7 +10,15 @@ supersessions govern; a closed handoff or historical receipt is not a new
 assignment. Earlier wording of these guides is in the
 [archived guide history](docs/research/history/agents-guides/README.md).
 
+Before adding a helper, check [shared parts](docs/architecture/shared-parts.md) and explain any second copy.
+
 ## Rules you must not break
+
+People and agents must use a LayerFS Branch for each task and a Sandbox
+Workspace for builds and tests. Never create or use Git worktrees, separate
+development clones or editable source copies. Edits there bypass LayerFS
+history and the evidence for the pull request. Use Git for upstream sync
+and delivery only. This also applies to documentation changes.
 
 | Rule | Where |
 | --- | --- |
@@ -278,8 +286,7 @@ workers in [Workers and reach](docs/architecture/control/machines/workers-and-re
 **Keep task Branches as the record** (owner, 2026-12-06). When developing
 inside LayerFS, do not remove finished task, probe, measurement or build
 Branches and do not run `store compact`, unless the owner asks. Clean up
-what is not a record: unmount Workspaces (`--discard` for throwaway build
-output), and remove your own containers, volumes and other scratch
+what is not a record: commit intended changes before unmounting your Workspaces, and remove your own containers, volumes and other scratch
 resources. Keep every Branch, plumbing included (`sync-`, `-pub`, `push-`, `pr-`,
 `check-`, probes): Branches are the record for later audit and analysis, and
 keeping one costs no space (a removed one stays in the Store until
@@ -390,8 +397,8 @@ The workflow's §5 keeps the cache-credit failure these rules came from.
   ([intake](docs/policy/code-review.md#issue-intake-and-planning)); it never
   runs contributed code. Verify the changed scope with the
   [product checks](engine/AGENTS.md#checks-and-completion) and report checks
-  and gaps. [tools/ci_tests.py](tools/ci_tests.py) remains a local
-  test-selection helper and
+  and gaps. [tools/run_tests.py](tools/run_tests.py) runs the
+  [three test tiers](docs/develop/test-speed.md#1-three-tiers) locally and
   [tools/ci/test_store_ext4.sh](tools/ci/test_store_ext4.sh) a local Store
   harness. The retired pre-push gate (removed 2026-12-28) stays retired;
   restore no equivalent wrapper. An empty guard scan proves no implementation.

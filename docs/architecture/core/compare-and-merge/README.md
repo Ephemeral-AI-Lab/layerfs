@@ -51,11 +51,11 @@ Both modules work on checked immutable roots and open no database
 | `fs.diff_files` | `line_diff`, `same_file_bytes` | `Equal`, `Text` lines or a binary verdict | same |
 | `file.blame` | `match_lines_with_exactness` | line origins and comparison coverage | [`text/blame.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/text/blame.rs) |
 | `branch.merge` | `unit_changes`, `decide_units`, `revert_units`, `merge_roots`, `stamp_branch_merge` | merged root with destination-relative file and folder times, or `Conflict` and nothing created | [`history/branch.rs`](../../../../engine/crates/layerfs-store-service/src/history/branch.rs), [`history/merge_units.rs`](../../../../engine/crates/layerfs-store-service/src/history/merge_units.rs) |
+| Commit onto a moved head | `merge_roots`, `stamp_workspace_merge`, `MarkedFiles`, `root_changes` | merged root, each file with new content at [the merge's time](merge.md#workspace-commit-merge-times); a conflicted root is installed with markers | [`commit/merge.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/merge.rs) |
 
 The same timestamp pass prepares Layer publication roots. Full Store verification
 qualifies a differing Layer root against its source Commit by allowing only
 file and symlink mtime changes ([`branch_time.rs`](../../../../core/crates/layerfs-content/src/merge/branch_time.rs)).
-| Commit onto a moved head | `merge_roots`, `stamp_workspace_merge`, `MarkedFiles`, `root_changes` | merged root, each file with new content at [the merge's time](merge.md#workspace-commit-merge-times); a conflicted root is installed with markers | [`commit/merge.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/merge.rs) |
 
 A conflict is decided, not left open: text files get marker blocks, binary,
 too-large or type conflicts keep one side, and each path is listed with a `ConflictKind`.
@@ -80,8 +80,8 @@ cover is not installed at all, clean or conflicted (`LiveConflict`,
 | --- | --- | --- |
 | `difference::<F>` | every differing key in key order; counts `pages_read`, `pages_shared`, `rows_compared` | [`pages.rs`](../../../../core/crates/layerfs-content/src/compare/pages.rs) |
 | `Difference::seek` | skips every key below a key without reading it: pages wholly before it are dropped, a page opened later keeps only rows at or after it | same |
-| `TreeTable::open` | one root decoded once: its `FilesystemRoot` and inode table | [`tree.rs`](../../../../core/crates/layerfs-content/src/compare/tree.rs) |
-| `inode_changes` / `inode_differences` | inodes whose value differs, ignoring / including reference count and metadata form | same |
+| `TreeTable::open` | one root decoded once: its `FilesystemRoot` and inode table | [`entries.rs`](../../../../core/crates/layerfs-content/src/filesystem/tree/entries.rs) |
+| `inode_changes` / `inode_differences` | inodes whose value differs, ignoring / including reference count and metadata form | [`tree.rs`](../../../../core/crates/layerfs-content/src/compare/tree.rs) |
 | `binding_changes`, `new_bindings` | names whose binding differs; bindings only `right` holds | same |
 | `ChangedDirectories`, `directory_bindings`, `listing_changes` | the directories whose listing an inode difference shows changed; their new bindings, or every rebound name, 128 directories a window with both root pages of a window read in one demand (#810) | same |
 | `root_changes` | Returns a bounded list of `Added`, `Removed` and `Modified` paths with a `truncated` flag. A retained directory's own portable metadata change is reported at its path independently of child bindings. A hard-linked file appears at its first breadth-first path. | same |
@@ -146,7 +146,7 @@ Paths are not stored in the tree, so a changed inode must be named.
 
 | Way | Used when | Gives up when | Source |
 | --- | --- | --- | --- |
-| `locate` | no hints, or hints could not name every inode | `limit` directories listed (breadth first); unnamed serials are absent | [`tree.rs`](../../../../core/crates/layerfs-content/src/compare/tree.rs) |
+| `locate` | no hints, or hints could not name every inode | `limit` directories listed (breadth first); unnamed serials are absent | [`entries.rs`](../../../../core/crates/layerfs-content/src/filesystem/tree/entries.rs) |
 | `name_from_hints` | caller passes `BindingHints` (the engine's history catalog) | fewer checked bindings than `namespace_ref_count`, depth 4,096, or more than 1,024 paths per inode | [`named.rs`](../../../../core/crates/layerfs-content/src/compare/named.rs) |
 
 The breadth-first walk reads each directory in one traversal of its pages and
@@ -197,8 +197,10 @@ whole, with as many bindings as its `namespace_ref_count`, or not at all
 `Plan::together` checks up to `CHECKED_NAMES` (1,024) recorded names at a time
 ([`climb.rs`](../../../../core/crates/layerfs-content/src/compare/climb.rs)):
 one descent of both inode tables for their folders, then one of the folders'
-listings, a demand for each level. The reads of a plan follow the depth of
-the tree and its changed pages, not the changed names (layerfs-project#448).
+listings, a demand for each level. Both this check and read-ahead borrow
+the names in each directory demand from the current window. The reads of
+a plan follow the depth of the tree and its changed pages, not the changed
+names (layerfs-project#448).
 `Plan::make` gives the same plan and checks one name after another; the merge
 uses it. In both, a page that fails is the plan's failure.
 

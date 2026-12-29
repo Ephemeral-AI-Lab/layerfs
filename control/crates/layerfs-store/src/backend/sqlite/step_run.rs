@@ -7,22 +7,25 @@
 //! read, replace or delete the file close this process's open copy first
 //! (a worker keeps a Store open after its calls); a call running on it is
 //! `InUse`.
+use super::copy::{self, fingerprint, require};
 use super::step_request::{StepFrame, StoreStep};
 use crate::admin::status::get::hex_text;
 use crate::backup::bucket::pieces;
 use crate::backup::copy::heads::heads;
 use layerfs_home::disk::paths;
+use layerfs_home::lock::entity::{self, EntityLock};
 use layerfs_home::reply::outcome::{failed, refused, stopped, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 /// The largest piece one `read` returns.
 pub const CHUNK: u64 = 8 << 20;
 
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+pub(super) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
     PathBuf::from(name)
@@ -122,8 +125,8 @@ pub fn run_observed_stoppable(
 ) -> Outcome {
     let store = frame.store.as_str();
     layerfs_home::names::StoreName::parse(store)?;
-    let _step_lock = takes_step_lock(&frame.step)
-        .then(|| take_step_lock(root, store))
+    let _step_lock = step_wait(&frame.step)
+        .map(|wait| take_step_lock(root, store, wait))
         .transpose()?;
     let file = paths::store_file(root, store);
     let incoming = with_suffix(&file, ".incoming");
@@ -135,6 +138,7 @@ pub fn run_observed_stoppable(
             | StoreStep::Stage
             | StoreStep::Install
             | StoreStep::Retire
+            | StoreStep::PrepareRemove
             | StoreStep::Remove
     ) {
         crate::admin::maintenance::compact::refuse_while_running(&file, store)?;
@@ -144,22 +148,38 @@ pub fn run_observed_stoppable(
     // on it, so an open copy (a call may have reopened it since the
     // snapshot) is closed first, as for the steps that replace the file
     // (#776 S7).
-    if matches!(
+    let _users = if matches!(
         frame.step,
         StoreStep::Snapshot
             | StoreStep::Install
             | StoreStep::Retire
+            | StoreStep::PrepareRemove
             | StoreStep::Remove
             | StoreStep::Read { staged: false, .. }
     ) {
         crate::admin::open::close::close(&file)?;
-    }
+        let users = crate::admin::open::lease::users_lock(root, store, true)?;
+        // Older workers publish only PID leases. Check those before a
+        // destructive step or snapshot, outside the piece transfer loop.
+        if !matches!(frame.step, StoreStep::Read { .. })
+            && !crate::admin::open::lease::read_holders(root, store)?
+                .0
+                .is_empty()
+        {
+            return Err(refused("InUse", format!("Store {store} has live users")));
+        }
+        Some(users)
+    } else {
+        None
+    };
+    let locked = || &_step_lock.as_ref().expect("copy step lock").1;
     match &frame.step {
         // whether the file is here, its size with its write-ahead log and
         // any partial incoming copy, and the free bytes where it is (or
         // would be)
         StoreStep::Stat => Ok(SdkValue::map([
             ("exists", SdkValue::Bool(file.is_file())),
+            ("guarded_copy", SdkValue::Bool(true)),
             (
                 "free",
                 SdkValue::Int(free(&file)?.min(i64::MAX as u64) as i64),
@@ -205,7 +225,10 @@ pub fn run_observed_stoppable(
         StoreStep::Heads => Ok(SdkValue::map([(
             "heads",
             match file.is_file() {
-                true => hex_text(&heads(&file).map_err(|why| refused("Failed", why))?),
+                true => {
+                    let _guard = crate::admin::open::lease::probe(root, store)?;
+                    hex_text(&heads(&file).map_err(|why| refused("Failed", why))?)
+                }
                 false => SdkValue::Null,
             },
         )])),
@@ -224,6 +247,10 @@ pub fn run_observed_stoppable(
                     format!("no Store file {}", file.display()),
                 ));
             }
+            let owner = frame.owner()?;
+            if copy::exists(&incoming)? {
+                return Err(refused("Conflict", "staging beside the source Store"));
+            }
             checkpoint_leftover_wal(&file, frame)?;
             if length(&with_suffix(&file, "-wal"))? > 0 {
                 return Err(refused(
@@ -234,7 +261,18 @@ pub fn run_observed_stoppable(
                     ),
                 ));
             }
-            digest(&file, "snapshot", stop, Some(progress))
+            copy::binding(&file, frame)?;
+            let proof = fingerprint(&file, owner, "snapshot")?;
+            let result = digest(&file, "snapshot", stop, Some(progress))?;
+            // Reading heads can update shared memory. Require the same
+            // database and an empty WAL, then bind the final sidecars.
+            if proof != fingerprint(&file, owner, "snapshot")?
+                || length(&with_suffix(&file, "-wal"))? > 0
+            {
+                return Err(refused("Conflict", "Store changed during snapshot"));
+            }
+            locked().remember(&fingerprint(&file, owner, "copy")?)?;
+            Ok(result)
         }
         // a consistent snapshot of the live Store for a backup, staged
         // beside it; `{ bytes, sha256, heads, sqlite }`
@@ -299,6 +337,9 @@ pub fn run_observed_stoppable(
             } else {
                 file.clone()
             };
+            if !staged {
+                require(locked(), &fingerprint(&file, frame.owner()?, "copy")?)?;
+            }
             let mut handle = std::fs::File::open(&source).map_err(failed)?;
             handle.seek(SeekFrom::Start(offset)).map_err(failed)?;
             let mut bytes = Vec::with_capacity(len as usize);
@@ -306,7 +347,7 @@ pub fn run_observed_stoppable(
             Ok(SdkValue::map([("bytes", SdkValue::Bytes(bytes))]))
         }
         // send: the transfer's own staging file, written in order; offset 0
-        // starts it again
+        // creates a new file and cannot truncate another operation
         StoreStep::Write { offset, bytes } => {
             let offset = *offset;
             if file.exists() {
@@ -315,22 +356,50 @@ pub fn run_observed_stoppable(
                     format!("a Store file is already at {}", file.display()),
                 ));
             }
-            layerfs_home::disk::private_dir(&paths::store_dir(root, store))?;
+            let owner = frame.owner()?;
+            if file.parent().unwrap().is_symlink() {
+                return Err(refused("Conflict", "linked Store directory"));
+            }
+            let previous = if offset == 0 {
+                layerfs_home::disk::private_dir(&paths::store_dir(root, store))?;
+                None
+            } else {
+                let proof = fingerprint(&file, owner, "incoming")?;
+                require(locked(), &proof)?;
+                Some(proof)
+            };
             let mut handle = std::fs::OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(offset == 0)
+                .create_new(offset == 0)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .mode(0o600)
                 .open(&incoming)
                 .map_err(failed)?;
-            if handle.metadata().map_err(failed)?.len() != offset {
+            let meta = handle.metadata().map_err(failed)?;
+            if meta.len() != offset {
                 return Err(refused(
                     "Failed",
                     "the staged copy is not the length this piece follows",
                 ));
             }
-            handle.seek(SeekFrom::Start(offset)).map_err(failed)?;
-            handle.write_all(bytes).map_err(failed)?;
+            // Prove the descriptor we append to. A replacement at the path
+            // during write must never acquire this operation's proof.
+            let stable = meta.created().is_ok_and(|t| t >= std::time::UNIX_EPOCH);
+            let proof = copy::incoming(&file, owner, meta)?;
+            if let Some(previous) = previous {
+                if previous != proof {
+                    return Err(refused("Conflict", "staging changed while opening"));
+                }
+                handle.seek(SeekFrom::Start(offset)).map_err(failed)?;
+            }
+            let written = handle.write_all(bytes);
+            if !stable {
+                let meta = handle.metadata().map_err(failed)?;
+                locked().remember(&copy::incoming(&file, owner, meta)?)?;
+            } else if offset == 0 {
+                locked().remember(&proof)?;
+            }
+            written.map_err(failed)?;
             Ok(SdkValue::map([(
                 "bytes",
                 SdkValue::Int((offset + bytes.len() as u64) as i64),
@@ -342,6 +411,10 @@ pub fn run_observed_stoppable(
             sha256,
             heads,
         } => {
+            let owner = frame.owner()?;
+            let proof = fingerprint(&file, owner, "incoming")?;
+            require(locked(), &proof)?;
+            let verified = fingerprint(&file, owner, "verified")?;
             let got = digest(&incoming, "verify", stop, Some(progress))?;
             let text = |t: &Option<String>| t.as_deref().map(SdkValue::text);
             let expected = [
@@ -357,6 +430,19 @@ pub fn run_observed_stoppable(
                     ));
                 }
             }
+            let renamed = copy::installation(
+                &incoming,
+                owner,
+                got.get_text("sha256")
+                    .ok_or_else(|| refused("Failed", "missing verified digest"))?,
+            )?;
+            if verified != fingerprint(&file, owner, "verified")? {
+                return Err(refused("Conflict", "staging changed during verification"));
+            }
+            locked().prepare_change(&verified)?;
+            crate::admin::stage::stage!("store.move", "ProofPrepared", false);
+            locked().finish_change(&verified)?;
+            locked().prepare_change(&renamed)?;
             Ok(got)
         }
         // install: rename the verified copy into place, never over a Store
@@ -367,9 +453,24 @@ pub fn run_observed_stoppable(
                     format!("a Store file is already at {}", file.display()),
                 ));
             }
-            std::fs::set_permissions(&incoming, std::fs::Permissions::from_mode(0o600))
-                .map_err(failed)?;
+            let owner = frame.owner()?;
+            require(locked(), &fingerprint(&file, owner, "verified")?)?;
+            copy::bare(&file)?;
+            #[cfg(target_os = "linux")]
+            nix::fcntl::renameat2(
+                nix::fcntl::AT_FDCWD,
+                &incoming,
+                nix::fcntl::AT_FDCWD,
+                &file,
+                nix::fcntl::RenameFlags::RENAME_NOREPLACE,
+            )
+            .map_err(failed)?;
+            #[cfg(not(target_os = "linux"))]
             std::fs::rename(&incoming, &file).map_err(failed)?;
+            crate::admin::stage::stage!("store.move", "CopyRenamed", false);
+            fingerprint(&file, owner, "copy")
+                .and_then(|proof| locked().finish_change(&proof))
+                .map_err(|r| refused("Unknown", r.message))?;
             Ok(SdkValue::map([(
                 "installed",
                 SdkValue::text(file.display().to_string()),
@@ -378,17 +479,24 @@ pub fn run_observed_stoppable(
         // retire: a copy the record does not name (the source's, after the
         // record names the target, or what an ended transfer left), with
         // any partial copy; the Store's folder and records stay
-        StoreStep::Retire => {
-            for path in [
-                file.clone(),
-                with_suffix(&file, "-wal"),
-                with_suffix(&file, "-shm"),
-                incoming,
-            ] {
-                match std::fs::remove_file(&path) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(failed(e)),
-                    _ => {}
+        StoreStep::PrepareRemove => {
+            let owner = frame.owner()?;
+            if copy::exists(&file)? {
+                if copy::exists(&incoming)? {
+                    return Err(refused("Conflict", "unexpected staged copy"));
                 }
+                copy::binding(&file, frame)?;
+                locked().remember(&fingerprint(&file, owner, "copy")?)?;
+            }
+            Ok(SdkValue::Null)
+        }
+        StoreStep::Retire => {
+            copy::check_delete(&file, locked(), frame.owner()?)?;
+            if copy::exists(&file)? {
+                copy::remove_sidecars(&file, locked(), frame.owner()?)?;
+                std::fs::remove_file(&file).map_err(failed)?;
+            } else if copy::exists(&incoming)? {
+                std::fs::remove_file(&incoming).map_err(failed)?;
             }
             Ok(SdkValue::map([("retired", SdkValue::Bool(true))]))
         }
@@ -398,9 +506,16 @@ pub fn run_observed_stoppable(
         // one, is removed, never followed.
         StoreStep::Remove => {
             let dir = paths::store_dir(root, store);
-            let existed = std::fs::symlink_metadata(&dir).is_ok();
-            if existed {
-                std::fs::remove_dir_all(&dir).map_err(failed)?;
+            let existed = copy::exists(&dir)?;
+            copy::check_delete(&file, locked(), frame.owner()?)?;
+            if copy::exists(&file)? {
+                copy::remove_sidecars(&file, locked(), frame.owner()?)?;
+                super::remove::empty_record_last(&dir, &file).map_err(failed)?;
+            } else if existed {
+                if copy::exists(&incoming)? {
+                    std::fs::remove_file(&incoming).map_err(failed)?;
+                }
+                std::fs::remove_dir(&dir).map_err(failed)?;
             }
             if let Some((path, lock)) = _step_lock {
                 lock.remove(&path)?;
@@ -413,37 +528,79 @@ pub fn run_observed_stoppable(
             let record = frame.store_record.as_ref().ok_or_else(|| {
                 refused("InvalidInput", "a Store entries step carries its record")
             })?;
-            crate::data::project::record::restored::write_entries(root, store, record, &file)
+            let entries = || {
+                crate::data::project::record::restored::write_entries(root, store, record, &file)
+            };
+            let Some(owner) = record.get_text("placement") else {
+                return entries();
+            };
+            let check = || require(locked(), &fingerprint(&file, owner, "copy")?);
+            check()?;
+            let answer = entries().unwrap_or_else(|error| {
+                SdkValue::map([("repair_error", SdkValue::text(error.message))])
+            });
+            check()?;
+            Ok(layerfs_home::disk::with_field(
+                answer,
+                "installed_by",
+                SdkValue::text(owner),
+            ))
         }
     }
 }
 
-fn takes_step_lock(step: &StoreStep) -> bool {
+fn step_wait(step: &StoreStep) -> Option<Duration> {
     match step {
-        StoreStep::Stat | StoreStep::Heads | StoreStep::CompactOp | StoreStep::Read { .. } => false,
-        StoreStep::Create
-        | StoreStep::Snapshot
-        | StoreStep::Stage
+        StoreStep::Stat | StoreStep::Heads | StoreStep::CompactOp => None,
+        StoreStep::Read { staged: true, .. } => None,
+        // An unstaged read closes a raw descriptor on the live SQLite file.
+        StoreStep::Read { staged: false, .. } | StoreStep::Create | StoreStep::Snapshot => {
+            Some(Duration::ZERO)
+        }
+        StoreStep::Stage
         | StoreStep::Unstage
         | StoreStep::Write { .. }
         | StoreStep::Verify { .. }
         | StoreStep::Install
         | StoreStep::Retire
+        | StoreStep::PrepareRemove
         | StoreStep::Remove
-        | StoreStep::Entries => true,
+        | StoreStep::Entries => Some(entity::WAIT),
     }
 }
 
-fn take_step_lock(
+pub(crate) fn take_step_lock(
     root: &Path,
     store: &str,
-) -> Result<(PathBuf, layerfs_home::lock::entity::EntityLock), SdkRefusal> {
+    wait: Duration,
+) -> Result<(PathBuf, EntityLock), SdkRefusal> {
     let path = paths::store_steps_lock(root, store);
     if let Some(parent) = path.parent() {
         layerfs_home::disk::private_dir(parent)?;
     }
     let held = format!("another Store {store} step held its lock");
-    let lock =
-        layerfs_home::lock::entity::take_current(&path, layerfs_home::lock::entity::WAIT, &held)?;
+    if let Some(lock) = entity::try_current(&path, true)? {
+        return Ok((path, lock));
+    }
+    if wait.is_zero() {
+        return Err(refused("Busy", format!("Store {store} has a running step")));
+    }
+    // Never queue behind a worker converting or replacing this Store.
+    // A step-only holder can still finish its bounded transfer handoff.
+    drop(crate::admin::open::lease::probe(root, store)?);
+    let lock = entity::take_current(&path, wait, &held)?;
     Ok((path, lock))
+}
+
+/// A partial local copy can coexist with an unrelated database. Check and
+/// discard only staging. A legacy name alone never authorizes a delete.
+pub(crate) fn discard_partial(home: &Path, store: &str, owner: &str) -> Result<(), SdkRefusal> {
+    let (_, lock) = take_step_lock(home, store, entity::WAIT)?;
+    let file = paths::store_file(home, store);
+    let incoming = with_suffix(&file, ".incoming");
+    if copy::exists(&incoming)? {
+        copy::check_partial(&file, &lock, owner)?;
+        std::fs::remove_file(&incoming).map_err(failed)?;
+    }
+    Ok(())
 }

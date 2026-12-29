@@ -79,7 +79,7 @@ fn sandbox_one(home: &Path) {
     write_record(
         &paths::sandbox_record(home, "one"),
         &SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("name", t("one")),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("id", t("one")),

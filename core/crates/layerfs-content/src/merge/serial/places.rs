@@ -7,9 +7,9 @@ use std::collections::BTreeSet;
 use super::names::{Listing, Mode, PathSlot};
 use super::settle::Place;
 use super::walk::{built, is_directory, listing, Ctx};
-use crate::compare::tree::{join, list_directory, locate};
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::name::path::PathName;
+use crate::filesystem::tree::entries::{join, list_directory, locate};
 use crate::merge::decide::entries::{BASE, THEIRS};
 use crate::merge::plan::rows::ChangeWriter;
 use crate::merge::plan::spill::{
@@ -82,15 +82,14 @@ impl Ctx<'_, '_> {
             let named =
                 crate::compare::name_from_hints(self.reader, hints, &tree, &wanted, naming)?;
             path = match named {
-                Some(named) => named.get(&serial).cloned(),
+                Some(mut named) => named.remove(&serial),
                 None if folder => None,
                 None => self.unmoved(side, serial)?,
             };
         }
         if path.is_none() {
             self.hinted = false;
-            let named = locate(self.reader, &tree, &wanted, usize::MAX)?;
-            path = named.get(&serial).cloned();
+            path = locate(self.reader, &tree, &wanted, usize::MAX)?.remove(&serial);
         }
         let path = path.ok_or(ContentError::InvalidRecord("merge serial without a path"))?;
         self.named_path(side, serial, &path)?;

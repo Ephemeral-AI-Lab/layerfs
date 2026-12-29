@@ -132,7 +132,7 @@ fn stopped_by(harness: &Harness, token: WorkspaceToken) -> Option<String> {
     rows.iter()
         .find(|row| row.get_text("workspace") == Some(&id))
         .expect("the Workspace's row")
-        .get_text("stopped")
+        .get_text("broken")
         .map(str::to_owned)
 }
 
@@ -149,6 +149,8 @@ fn brief(value: &impl Debug, max: usize) -> String {
 
 #[test]
 fn concurrent_remove_dir_all_of_a_hardlink_tree_keeps_the_mount_serving() {
+    // Reclaim by a test beside this one slows the import past its deadline.
+    let _kept = crate::reclaim::kept();
     let fixture = installed::Fixture::built("remove-dir-all", |source| {
         pnpm_tree(source);
         crate::model::Model::host(source).1

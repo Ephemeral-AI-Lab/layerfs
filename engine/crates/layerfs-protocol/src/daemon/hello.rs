@@ -3,6 +3,30 @@ use crate::{
     provision::install::ControlError,
     wire::{Reader, Writer},
 };
+/// The answer in this build's protocol to a first control record of another
+/// version. The previous client recognizes an unreadable answer as another
+/// build. It treats a refusal in its own format as temporary and EOF as busy.
+pub fn version_refusal(bytes: &[u8]) -> Option<Vec<u8>> {
+    use crate::daemon::{Answer, ControlCode, ControlRefusal, Reply};
+    let rest = bytes.strip_prefix(b"LFSC")?;
+    if bytes.starts_with(crate::daemon::request::MAGIC) {
+        return None;
+    }
+    let id = u64::from_be_bytes(rest.get(1..9)?.try_into().ok()?);
+    let refusal = ControlRefusal {
+        code: ControlCode::Failed,
+        phase: "hello:version".into(),
+        moved: None,
+        published: None,
+        detail: "this daemon runs another LayerFS build, whose control protocol differs".into(),
+    };
+    Answer {
+        id,
+        reply: Reply::Refused(refusal),
+    }
+    .encode()
+    .ok()
+}
 pub(crate) fn put_request(out: &mut Writer, request: &HelloRequest) -> Result<(), ControlError> {
     if request.expected_instance == Some([0; 32]) {
         return Err(ControlError("daemon incarnation"));

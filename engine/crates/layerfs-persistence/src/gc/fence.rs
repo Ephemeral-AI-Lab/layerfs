@@ -36,7 +36,7 @@ const READ: &str = "gc_epoch_read";
 const SHARE: &str = "gc_epoch_share";
 
 /// The epoch one writer observed when its write transaction opened.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) struct Fence {
     stack: LayerStackId,
     epoch: i64,
@@ -66,10 +66,6 @@ pub(crate) fn ask_open(stack: LayerStackId) -> Asked {
 }
 
 impl Fence {
-    /// The project epoch observed when this fence opened.
-    pub(crate) fn epoch(&self) -> i64 {
-        self.epoch
-    }
     /// [`Self::confirm`]'s read, for [`Transaction::ahead`].
     pub(crate) fn ask_confirm(&self) -> Asked {
         (SHARE, params![self.stack.as_slice()])

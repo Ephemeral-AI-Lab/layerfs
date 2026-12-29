@@ -6,10 +6,9 @@
 use crate::support;
 
 use layerfs_content::{
-    compare::{memo::Memo, EntryFacts},
-    filesystem::tree::directory::decode_directory_page,
-    object::inode_leaf::InodeKind,
-    AuthenticatedObjects, ContentResult, ObjectId,
+    compare::memo::Memo, filesystem::tree::directory::decode_directory_page,
+    filesystem::tree::entries::EntryFacts, object::inode_leaf::InodeKind, AuthenticatedObjects,
+    ContentResult, ObjectId,
 };
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_store_service::{
@@ -101,6 +100,100 @@ fn walk(fixture: &Fixture, path: &str, names: usize) -> Vec<(usize, bool)> {
     walk::walk_excluding(memo, &snap, path, entry, None, true, |_| false, visit).unwrap();
     assert_eq!(met.len(), names, "{path}");
     met
+}
+
+#[test]
+fn exclusions_leave_later_siblings_after_an_inclusive_resume() {
+    let fixture = Fixture::new("walk-excluded-resume", |source| {
+        folder(source, "a", 2, 1) + folder(source, "b", 1, 1) + folder(source, "c", 1, 1)
+    });
+    let store = &fixture.service.store;
+    let stack = lookup::project(store, "installed").unwrap();
+    let (reader, snap) = root::open(store, &stack, "main").unwrap();
+    for wide in [false, true] {
+        let memo = Memo::new(&*reader);
+        let entry = root::existing(&memo, &snap, "/").unwrap();
+        let mut paths = Vec::new();
+        walk::walk_excluding_after(
+            memo,
+            &snap,
+            "/",
+            entry,
+            None,
+            wide,
+            Some("/a/0"),
+            true,
+            |path| matches!(path, "/a/0" | "/b"),
+            |path, _| {
+                paths.push(path.to_owned());
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(paths, ["/a/1", "/c", "/c/0"]);
+    }
+    drop(reader);
+    fixture.cleanup();
+}
+
+/// A fresh search skips an excluded subtree. A cursor inside it still has to
+/// resolve its components before the walk continues at the next sibling.
+#[test]
+fn nested_resume_preserves_lookup_failures_under_an_exclusion() {
+    use layerfs_content::ContentError;
+
+    struct Missing<'a>(&'a dyn AuthenticatedObjects, ObjectId);
+    impl AuthenticatedObjects for Missing<'_> {
+        fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+            if ids.contains(&self.1) {
+                return Err(ContentError::MissingObject);
+            }
+            self.0.read_canonical_batch(ids)
+        }
+    }
+
+    let fixture = Fixture::new("walk-nested-resume", |source| {
+        1 + folder(source, "a/nested", 2, 1) + folder(source, "b", 1, 1)
+    });
+    let store = &fixture.service.store;
+    let stack = lookup::project(store, "installed").unwrap();
+    let (reader, snap) = root::open(store, &stack, "main").unwrap();
+    let nested = root::existing(&*reader, &snap, "/a/nested").unwrap();
+    let missing = Missing(&*reader, nested.value.content_root);
+    for wide in [false, true] {
+        let search = |pages: &dyn AuthenticatedObjects, after: Option<&str>, inclusive| {
+            let memo = Memo::new(pages);
+            let entry = root::existing(&memo, &snap, "/").unwrap();
+            let mut paths = Vec::new();
+            walk::walk_excluding_after(
+                memo,
+                &snap,
+                "/",
+                entry,
+                None,
+                wide,
+                after,
+                inclusive,
+                |path| path == "/a" || path.starts_with("/a/"),
+                |path, _| {
+                    paths.push(path.to_owned());
+                    Ok(true)
+                },
+            )?;
+            Ok::<_, layerfs_protocol::sdk::SdkRefusal>(paths)
+        };
+        assert_eq!(search(&missing, None, false).unwrap(), ["/b", "/b/0"]);
+        for inclusive in [false, true] {
+            let after = Some("/a/nested/0");
+            assert_eq!(search(&*reader, after, inclusive).unwrap(), ["/b", "/b/0"]);
+            assert_eq!(
+                search(&missing, after, inclusive).unwrap_err(),
+                lookup::content(ContentError::MissingObject)
+            );
+        }
+    }
+    drop(reader);
+    fixture.cleanup();
 }
 
 /// The levels of pages below the root page of the folder at `path`.

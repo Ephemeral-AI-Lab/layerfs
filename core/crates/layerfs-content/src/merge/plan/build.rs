@@ -14,9 +14,10 @@ use layerfs_telemetry::timer::{Active, TimingScope};
 
 use super::rows::{PlanCounts, PlanRows};
 use super::spill::{single, Spill, ASSIGNED, FRESH, VALUE};
-use crate::compare::tree::{same_value, EntryFacts};
+use crate::compare::tree::same_value;
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::construction::operation::update_filesystem_streamed_backed;
+use crate::filesystem::tree::entries::EntryFacts;
 use crate::filesystem::{FilesystemObjects, FilesystemRootId};
 use crate::merge::decide::entries::Resolver;
 use crate::object::inode_leaf::{
@@ -91,7 +92,7 @@ impl<'s, 'r> Plan<'s, 'r> {
 pub(crate) fn finish(
     objects: &mut FilesystemObjects<'_>,
     base: FilesystemRootId,
-    tree: crate::compare::TreeTable,
+    tree: crate::filesystem::tree::entries::TreeTable,
     mut plan: Plan<'_, '_>,
     timing: &TimingScope<'_, Active>,
 ) -> ContentResult<FilesystemRootId> {
@@ -160,8 +161,7 @@ impl Plan<'_, '_> {
             };
             after = Some(*last);
             for key in keys {
-                self.spill
-                    .replace(FRESH, key, Vec::new(), rank.to_be_bytes().to_vec())?;
+                self.spill.set_rank(key, rank)?;
                 rank += 1;
             }
         }

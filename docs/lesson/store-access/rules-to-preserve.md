@@ -77,9 +77,16 @@ Constraints; [one database, one writer](../../../AGENTS.md#where-calls-run).
   kept "the one connection and producer": batching rides the existing writer or
   Workspace reader connection through `Session::pipeline`
   (`.../backend/postgresql/session/pipeline.rs`).
-- **If bent.** A binding hint block's `seq` is `max(seq) + 1`, so two Commits
-  would collide outside the lane; hints stay a lane write
+- **If bent.** A write moved off the lane meets other writers on its rows, so
+  every one of them must take those rows in one order: a digest call is
+  ordered by `(digest, length)` before it is cut, and its statement orders
+  its rows too
   ([Commit round trips](../../architecture/engine/store/postgresql.md#commit-round-trips)).
+  Moving a Commit's lane writes off the row leaves its lane connection the
+  one that waits while the writer idles: a writer the server closed in that
+  wait is seen before the hold is returned, or the Commit's first nested
+  write fails in `Publish` and its outcome stays unknown
+  ([`lane.rs`](../../../engine/crates/layerfs-persistence/src/backend/postgresql/lane.rs)).
 
 ### 4. One writer, short lane holds
 

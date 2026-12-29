@@ -7,6 +7,7 @@
 
 use super::super::params;
 use super::super::statement::transaction::{Asked, Transaction};
+use crate::gc::fence::Fence;
 use layerfs_history::error::{
     HistoryError, HistoryResult, HolderKind, HolderState, Missing, NameHolder, NameSource,
     NameTakenState,
@@ -18,6 +19,7 @@ use layerfs_history::records::{
     BranchRecord, BranchSnapshot, ForkRequest, ForkSource, Page, PageResult,
 };
 use layerfs_history::{ContextTarget, NamedSnapshot, NodeRecord, ReadContext};
+use std::ops::ControlFlow;
 
 use super::super::statement::rows::{
     branch_row, branch_row_at, cell, commit_row, layer_row, many, one, sql, stack_row, unsigned,
@@ -538,7 +540,7 @@ pub(crate) fn ask_written(id: BranchId, fence: &crate::gc::fence::Fence) -> [Ask
 }
 
 /// What [`fork`] reads, in its order. The selected Commit's lineage row is
-/// checked and cached for [`super::super::lineage::ancestry::is_ancestor`];
+/// checked even when forking at the head. The first-parent walk reuses it;
 /// when the Commit is its source Branch's head, no second lineage read runs.
 fn fork_reads(request: &ForkRequest) -> Vec<Asked> {
     use super::{commit::ask_commit, layerstack::ask_layer, layerstack::ask_stack};
@@ -558,23 +560,12 @@ fn fork_reads(request: &ForkRequest) -> Vec<Asked> {
     reads
 }
 
-/// Result of one [`fork`] write attempt.
-pub(crate) enum ForkStep {
-    Done(Box<BranchSnapshot>),
-    /// Fast checks did not settle ancestry; verify full DAG reachability
-    /// outside the writer lane and revalidate this head and epoch.
-    VerifyDag {
-        source_head: CommitId,
-        epoch: i64,
-    },
-}
-
 /// Creates one Branch that shares the selected ancestry.
 pub(crate) fn fork(
     tx: &Transaction<'_>,
     request: &ForkRequest,
-    verified: Option<(CommitId, i64)>,
-) -> HistoryResult<ForkStep> {
+    verified: Option<(CommitId, Fence)>,
+) -> HistoryResult<ControlFlow<BranchSnapshot, (CommitId, Fence)>> {
     // Spec 5: a fork is a write and takes the project epoch fence. The stack
     // is read once to refuse a missing project with `Missing`, the fence
     // opens, and the stack is read again so a removal that committed in the
@@ -621,53 +612,17 @@ pub(crate) fn fork(
             if selected.stack != request.stack {
                 return Err(HistoryError::Integrity("Commit ownership"));
             }
-            let read = tx.remembering();
-            let target = super::super::lineage::records::commit_line(&read, commit)?;
-            let held = if source.head_commit == Some(commit)
-                || source
-                    .head_commit
-                    .is_some_and(|head| verified == Some((head, fence.epoch())))
-            {
-                true
-            } else {
-                let (source_newest, same_run) = match source.head_commit {
-                    Some(head) => {
-                        let line = super::super::lineage::records::commit_line(&read, head)?;
-                        (
-                            line.newest,
-                            line.run == target.run && target.depth <= line.depth,
-                        )
-                    }
-                    None => (
-                        super::super::lineage::records::layer_line(&read, source.base_layer)?
-                            .height,
-                        false,
-                    ),
-                };
-                // Check newest/same-run/absorption before walking first-parent
-                // runs, and offload full DAG merge exploration off the writer lane.
-                if target.newest > source_newest {
-                    false
-                } else if same_run
-                    || super::super::lineage::records::absorbed_height(&read, &target)?
-                        <= source_newest
-                {
-                    true
-                } else if let Some(head) = source.head_commit {
-                    if super::commit::ancestry_contains(&read, Some(head), commit)? {
-                        true
-                    } else {
-                        return Ok(ForkStep::VerifyDag {
-                            source_head: head,
-                            epoch: fence.epoch(),
-                        });
-                    }
-                } else {
-                    false
+            if let Some((head, observed)) = verified {
+                // Consume the announced lineage row even after the off-lane walk.
+                super::super::lineage::records::commit_line(tx, commit)?;
+                if source.head_commit != Some(head) || observed != fence {
+                    return Err(HistoryError::Conflict("fork source"));
                 }
-            };
-            if !held {
-                return Err(HistoryError::NotInHistory("Commit"));
+            } else if !super::super::lineage::ancestry::fork_contains(tx, commit, &source)? {
+                let head = source
+                    .head_commit
+                    .ok_or(HistoryError::NotInHistory("Commit"))?;
+                return Ok(ControlFlow::Continue((head, fence)));
             }
             (selected.base_layer, Some(commit))
         }
@@ -692,5 +647,5 @@ pub(crate) fn fork(
     let snapshot =
         branch_snapshot(tx, request.branch)?.ok_or(HistoryError::Integrity("Branch insertion"))?;
     fence.confirm(tx)?;
-    Ok(ForkStep::Done(Box::new(snapshot)))
+    Ok(ControlFlow::Break(snapshot))
 }

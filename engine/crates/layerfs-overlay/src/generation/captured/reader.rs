@@ -44,11 +44,6 @@ impl Overlay {
             Ok(reader)
         })
     }
-    /// Coherent original custody; absence is not permission to repeat acquisition.
-    pub fn retained_captured_reader(&self, request: u64) -> OverlayResult<Option<CapturedReader>> {
-        self.state()?;
-        Ok(self.open.borrow().captured.retained(integer(request)?))
-    }
     pub(crate) fn check_captured_reader(&self, reader: CapturedReader) -> OverlayResult<()> {
         self.state()?;
         if self

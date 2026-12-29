@@ -37,13 +37,11 @@ fn sent(call: Call, message: Message) -> Sent {
 fn a_frame_keeps_the_untyped_request_s_fields_and_order() {
     let exec = Call::Exec {
         path: Some("/w/1".to_owned()),
-        directory: None,
         command: Some("ls".to_owned()),
         cwd: None,
         env: Vec::new(),
         stdin: None,
         exec_id: None,
-        workspace: None,
         tag: None,
         caller: None,
     };
@@ -61,6 +59,7 @@ fn a_frame_keeps_the_untyped_request_s_fields_and_order() {
         "{frame}"
     );
     let commit = Call::Commit {
+        attempt: None,
         path: Some("w".to_owned()),
         force: Some(true),
         expected: None,
@@ -75,8 +74,30 @@ fn a_frame_keeps_the_untyped_request_s_fields_and_order() {
 }
 
 #[test]
+fn an_identified_commit_cannot_silently_turn_into_an_anonymous_one() {
+    let commit = Call::Commit {
+        path: Some("w".to_owned()),
+        attempt: Some(layerfs_history::CommitAttempt::from_bytes([0xaa; 16])),
+        force: None,
+        expected: None,
+        caller: None,
+        detail: true,
+    };
+    let frame = print(&encode(&sent(commit.clone(), Message::Null)).unwrap());
+    assert!(frame.contains("workspace.commit_attempt"));
+    assert_eq!(decode(&parse(&frame).unwrap()).unwrap().call, commit);
+    for invalid in ["", "0", &"gg".repeat(16), &"a".repeat(33)] {
+        let bad = frame.replace(&"aa".repeat(16), invalid);
+        assert!(decode(&parse(&bad).unwrap()).is_err());
+    }
+    let old = frame.replace("workspace.commit_attempt", "workspace.commit");
+    assert!(decode(&parse(&old).unwrap()).is_err());
+}
+
+#[test]
 fn a_commit_frame_names_detail_only_when_asked() {
     let commit = |detail| Call::Commit {
+        attempt: None,
         path: Some("w".to_owned()),
         force: None,
         expected: None,
@@ -184,13 +205,11 @@ fn a_frame_reads_back_to_its_request() {
         },
         Call::Exec {
             path: Some("/w".to_owned()),
-            directory: Some("/w".to_owned()),
             command: Some("true".to_owned()),
             cwd: Some("src".to_owned()),
             env: vec!["A=1".to_owned()],
             stdin: Some(b"in\n".to_vec()),
             exec_id: Some("e1".to_owned()),
-            workspace: Some("ab".repeat(32)),
             tag: Some("dsh:s1".to_owned()),
             caller: Some("dsh_root_task".to_owned()),
         },
@@ -198,9 +217,9 @@ fn a_frame_reads_back_to_its_request() {
             path: Some("w2".to_owned()),
             exec_id: Some("e1".to_owned()),
             grace_ms: Some(250),
-            workspace: None,
         },
         Call::Commit {
+            attempt: None,
             path: Some("/w".to_owned()),
             force: None,
             expected: Some("ab".repeat(33)),
@@ -209,8 +228,6 @@ fn a_frame_reads_back_to_its_request() {
         },
         Call::Unmount {
             path: Some("/w".to_owned()),
-            discard: Some(false),
-            force: Some(true),
         },
         Call::Status {
             path: Some("w2".to_owned()),
@@ -258,6 +275,7 @@ fn a_frame_naming_no_host_operation_is_refused() {
 #[test]
 fn a_message_that_is_not_text_is_refused_before_it_is_sent() {
     let commit = Call::Commit {
+        attempt: None,
         path: Some("w".to_owned()),
         force: None,
         expected: None,
@@ -446,13 +464,11 @@ fn a_worker_refuses_a_scoped_call_outside_its_scope() {
         [
             Call::Exec {
                 path: path.clone(),
-                directory: None,
                 command: Some("true".to_owned()),
                 cwd: None,
                 env: Vec::new(),
                 stdin: None,
                 exec_id: None,
-                workspace: None,
                 tag: None,
                 caller: None,
             },
@@ -460,20 +476,16 @@ fn a_worker_refuses_a_scoped_call_outside_its_scope() {
                 path: path.clone(),
                 exec_id: None,
                 grace_ms: None,
-                workspace: None,
             },
             Call::Commit {
+                attempt: None,
                 path: path.clone(),
                 force: None,
                 expected: None,
                 caller: None,
                 detail: false,
             },
-            Call::Unmount {
-                path: path.clone(),
-                discard: None,
-                force: None,
-            },
+            Call::Unmount { path: path.clone() },
             Call::Status {
                 path,
                 under: None,
@@ -533,4 +545,11 @@ fn a_worker_refuses_a_scoped_call_outside_its_scope() {
         );
     }
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn legacy_machine_unmount_does_not_authorize_destruction() {
+    use layerfs_sandbox::route::machine::Op;
+    assert_eq!(Op::parse("workspace.unmount"), None);
+    assert_eq!(Op::parse("workspace.destroy"), Some(Op::Unmount));
 }

@@ -394,22 +394,18 @@ fn reaped_slot_readmits_and_the_old_ticket_finishes_stale() {
     assert_eq!(slots.counts().pool_vacant, 1);
 }
 
-/// The recovery operation set: close (`Unmount`), workspace status
-/// (`Status`) and the operator read model — and nothing else (#547 slice 3).
+/// Recovery admits status, ticketed teardown and the operator read model.
 #[test]
 fn recovery_request_admits_only_the_recovery_set() {
     use layerfs_history::WorkspaceId;
-    use layerfs_protocol::daemon::UnmountControl;
     use layerfs_protocol::sdk::SdkCall;
     let token = layerfs_protocol::daemon::WorkspaceToken {
         workspace: WorkspaceId::from_authority([1; 32]).unwrap(),
         namespace: 0,
     };
     assert!(recovery_request(&Request::Status(token)));
-    assert!(recovery_request(&Request::Unmount(UnmountControl {
-        token,
-        discard: false,
-    })));
+    assert!(recovery_request(&Request::RevokeForUnmount(token)));
+    assert!(recovery_request(&Request::DetachRevoked(token, 1)));
     assert!(recovery_request(&Request::Sdk(SdkCall {
         method: layerfs_protocol::daemon::OPERATION.to_owned(),
         args: layerfs_protocol::sdk::SdkValue::Null,

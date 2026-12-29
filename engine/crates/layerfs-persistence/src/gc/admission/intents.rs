@@ -58,7 +58,6 @@ pub(super) use layerfs_history::records::{
     GcReconcile, GcScopeKind, PathRemovalKind, PathRemovalOutcome, PathRemovalRequest,
 };
 pub(super) use layerfs_history::{Liveness, MAXIMUM_AUDIT_PAGE};
-pub(super) use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(super) use super::advisory::{session_lock, session_unlock, session_unlock_op};
 pub(crate) use super::authority::{liveness, reconcile_machine, release, release_done};
@@ -98,22 +97,9 @@ pub(super) fn postgres(provider: &HistoryProvider) -> bool {
     matches!(provider.engine, Engine::Postgres(_))
 }
 
-pub(super) fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
-        })
-}
+pub(super) use layerfs_os::clock::now_ms;
 
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
+pub(crate) use layerfs_content::object::hex::hex;
 
 fn kind_of(text: &str) -> HistoryResult<GcIntentKind> {
     Ok(match text {
@@ -245,18 +231,7 @@ pub(super) fn conflict(intent: &GcIntent) -> OpConflict {
 
 /// This process's PID-namespace inode, when the platform names one. A pid
 /// is only meaningful inside the namespace that wrote it.
-pub(crate) fn current_namespace() -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        let target = std::fs::read_link("/proc/self/ns/pid").ok()?;
-        let text = target.to_str()?;
-        text.strip_prefix("pid:[")?.strip_suffix(']')?.parse().ok()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
-}
+pub(crate) use layerfs_os::process::pid_namespace as current_namespace;
 
 /// This boot's id, read as the intent writers read it.
 fn current_boot() -> Option<u128> {

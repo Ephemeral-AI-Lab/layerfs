@@ -12,6 +12,7 @@
 #![cfg(target_os = "linux")]
 use crate::installed;
 use crate::mounted;
+use crate::reclaim::kept;
 use layerfs_persistence::SqlWork;
 use layerfs_store_service::store::open::{open_store_observed, OpenedStore};
 use mounted::Harness;
@@ -116,6 +117,7 @@ fn read_mounted(
 
 #[test]
 fn a_mounted_sequential_read_reads_ahead_on_sqlite() {
+    let _kept = kept();
     let big = random(BIG);
     let fixture = installed::Fixture::built("sequential-read", |source| {
         std::fs::write(source.join("rand"), &big).unwrap();
@@ -141,6 +143,7 @@ fn a_mounted_sequential_read_reads_ahead_on_sqlite() {
 
 #[test]
 fn a_mounted_sequential_read_reads_ahead_on_postgresql() {
+    let _kept = kept();
     use layerfs_history::{
         BranchId, ForkRequest, ForkSource, HistoryCatalog, HistoryCatalogConfig, HistoryName,
         LayerStackId,

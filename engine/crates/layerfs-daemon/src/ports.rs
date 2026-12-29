@@ -284,16 +284,18 @@ impl RequestServices for FilesystemPort {
         if let Err(fenced) = self.fenced(true) {
             return ready(Err(fenced));
         }
-        // The bytes of an examined write, for the chunk it may have carried.
-        // An appending write was not examined.
+        // Equal ranges can belong to different writes. Only the pass that
+        // installed the current slot may mark its chunks as published.
         let written = match &request.input {
             KernelInput::Write {
                 position: Position::At(offset),
                 data,
                 cached: false,
-            } if data.len() >= RECOGNIZE_BYTES => {
-                Some((request.serial, (*offset, offset + data.len() as u64)))
-            }
+            } => data.carry_token().and_then(|token| {
+                offset
+                    .checked_add(data.len() as u64)
+                    .map(|end| (request.serial, (*offset, end), token))
+            }),
             _ => None,
         };
         let visit = self
@@ -310,11 +312,11 @@ impl RequestServices for FilesystemPort {
             },
             true,
         );
-        if let (Some((serial, range)), Ok(reply)) = (written, &reply) {
+        if let (Some((serial, range, token)), Ok(reply)) = (written, &reply) {
             if let Ok(JobOutcome::Applied { publication, .. }) = &reply.get().result {
                 let route = self.0.workspace().route();
                 let slots = self.0.recognizer();
-                slots.published(route, serial, range, publication.revision());
+                slots.published(route, serial, range, token, publication.revision());
             }
         }
         ready(reply)
@@ -352,10 +354,15 @@ impl RequestServices for FilesystemPort {
                     }
                 };
             }
-            slots.put(route, serial, run, &work);
-            Ok(match outcome {
+            let carried = matches!(outcome, Recognition::Decided(_)) && run.carries();
+            let stamp = slots.put(route, serial, run, &work);
+            let data = match outcome {
                 Recognition::Decided(Some(claims)) => data.claimed(claims),
                 _ => data,
+            };
+            Ok(match stamp.filter(|_| carried) {
+                Some(token) => data.carried(token),
+                None => data,
             })
         })
     }

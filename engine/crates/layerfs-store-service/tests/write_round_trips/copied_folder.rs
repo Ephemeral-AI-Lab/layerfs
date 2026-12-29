@@ -116,6 +116,37 @@ fn postgresql_thirty_files_are_copied_without_a_trip_each() {
         trips.push([work[2].round_trips, work[2].connects]);
         opened.stop();
     }
+    // Read the original folder from main after the work Branch has moved.
+    // Include all three session groups, even the control reader used by at.
+    let opened = store.open_sized("at", SDK_CACHE_BYTES);
+    let before = opened.work();
+    opened
+        .call(
+            "file.cp",
+            vec![
+                branch(),
+                ("from", t("/many")),
+                ("to", t("/historical")),
+                ("at", t("main")),
+            ],
+        )
+        .unwrap();
+    let work = rt::since(&opened.work(), &before);
+    // layerfs-project#469: the reader 12 before, when a stat of a directory
+    // read the kinds of its children.
+    assert_eq!(
+        work.map(|w| w.round_trips),
+        [22, 79, 9],
+        "file.cp --at main"
+    );
+    let read = opened
+        .call("file.read", vec![branch(), path("/historical/29.txt")])
+        .unwrap();
+    assert_eq!(
+        read.get_text("text"),
+        Some("many 29\n".repeat(100).as_str())
+    );
+    opened.stop();
     setup.stop();
     println!("COPIED_FOLDER_TRIPS [trips, connects] (3 files, 30 files) {trips:?}");
     // The larger demand may open more of the pool's readers, which costs a

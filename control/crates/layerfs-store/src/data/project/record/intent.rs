@@ -12,6 +12,7 @@
 //! with the `op` marked uncertain. A delete records its `op` on the record
 //! it deletes: success removes the entry with it, a certain failure drops
 //! the `op`, an uncertain one keeps it marked uncertain.
+use crate::data::project::delete::run::Intent;
 use crate::data::project::init::sqlite::make_entry;
 use crate::data::project::record::project::ProjectRecord;
 use layerfs_home::disk::paths;
@@ -62,12 +63,18 @@ pub fn claim_with(home: &Path, store: &str, name: &str, phase: &str, args: SdkVa
 /// Begins operation `call` (a delete) at `phase` on the record of project
 /// `name` of Store `store`, when there is one: refused `Busy` while
 /// another live process's operation holds it; one whose owner is gone is
-/// replaced (running the delete again is what clears it). Answers whether
-/// a record now holds it.
-pub fn begin(home: &Path, store: &str, name: &str, call: &str, phase: &str) -> Result<bool> {
+/// replaced (running the delete again is what clears it). Returns the record
+/// it claimed, including any interrupted Init. Otherwise pin any retry receipt under this lock.
+pub fn begin(
+    home: &Path,
+    store: &str,
+    name: &str,
+    call: &str,
+    phase: &str,
+) -> Result<(Option<ProjectRecord>, Option<Intent>)> {
     let _lock = home::take(home)?;
     let Some(record) = ProjectRecord::read(home, store, name)? else {
-        return Ok(false);
+        return Ok((None, Intent::read(home, store, name)?));
     };
     if let Some(held) = record.op() {
         if held.standing() == Standing::Running && !held.mine() {
@@ -75,8 +82,8 @@ pub fn begin(home: &Path, store: &str, name: &str, call: &str, phase: &str) -> R
             held.blocks("project", &project, "project get", "project delete")?;
         }
     }
-    holding(record, &Op::begin(call, phase, SdkValue::Null)?).write(home)?;
-    Ok(true)
+    holding(record.clone(), &Op::begin(call, phase, SdkValue::Null)?).write(home)?;
+    Ok((Some(record), None))
 }
 
 /// Moves the operation this process holds on the project to `phase`.
@@ -121,7 +128,8 @@ pub fn end(home: &Path, store: &str, name: &str) -> Result<()> {
 /// Marks the operation this process holds on the project uncertain, and
 /// when `log` appends it to `log/uncertain.jsonl` (an Init through a worker
 /// has logged its copy's line already): its owner's end leaves the project
-/// `broken` `unresolved`, fixed by `project delete`.
+/// `broken` `unresolved`. A later write can settle an interrupted Init
+/// against the Store. A pending delete can be resumed.
 pub fn uncertain(home: &Path, store: &str, name: &str, message: &str, log: bool) -> Result<()> {
     let _lock = home::take(home)?;
     let Some(record) = ProjectRecord::read(home, store, name)? else {

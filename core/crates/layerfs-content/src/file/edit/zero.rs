@@ -117,43 +117,24 @@ impl ZeroEvidence {
                     }
                 }
             }
-            ExtentNode::Branch {
-                children, level, ..
-            } => {
-                let mut before = 0u64;
-                let mut previous_extents = 0u64;
-                for child in children {
-                    let end = child.cumulative_logical_end;
+            ExtentNode::Branch { .. } => {
+                for (before, child) in node.children_from(range.start) {
+                    let end = before + child.bytes;
                     let from = range.start.max(before);
                     let to = range.end.min(end);
-                    if from < to {
-                        let child_summary = NodeSummary {
-                            id: child.child_object_id,
-                            bytes: end
-                                .checked_sub(before)
-                                .ok_or(ContentError::NonCanonicalOrdering)?,
-                            extents: child
-                                .cumulative_extent_end
-                                .checked_sub(previous_extents)
-                                .ok_or(ContentError::NonCanonicalOrdering)?,
-                            level: level
-                                .checked_sub(1)
-                                .ok_or(ContentError::MappingDepthExceeded)?,
-                        };
-                        if !self.mapping(
+                    if from < to
+                        && !self.mapping(
                             reader,
                             pages,
-                            child_summary,
+                            child,
                             from - before..to - before,
                             false,
                             scope,
-                        )? {
-                            return Ok(false);
-                        }
+                        )?
+                    {
+                        return Ok(false);
                     }
-                    before = end;
-                    previous_extents = child.cumulative_extent_end;
-                    if before >= range.end {
+                    if end >= range.end {
                         break;
                     }
                 }

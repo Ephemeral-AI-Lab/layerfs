@@ -19,8 +19,8 @@ use crate::lifetime::{self, Launched};
 use layerfs_history::{BranchId, WorkspaceId};
 use layerfs_protocol::{
     daemon::{
-        Answer, Call, CapacityModel, DaemonPhase, HelloRequest, Reply, Request, UnmountControl,
-        WorkspaceToken, OPERATION,
+        Answer, Call, CapacityModel, DaemonPhase, HelloRequest, Reply, Request, WorkspaceToken,
+        OPERATION,
     },
     duplex::{self, ChannelError, Connection},
     sdk::{SdkCall, SdkValue},
@@ -251,11 +251,14 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         if let Some(directory) = &self.mounted {
-            let unmount = Request::Unmount(UnmountControl {
-                token: self.token,
-                discard: true,
-            });
-            if !matches!(call(&mut self.operator, unmount), Ok(Reply::Unmounted(_))) {
+            let closed = matches!(
+                call(&mut self.operator, Request::RevokeForUnmount(self.token)),
+                Ok(Reply::Revoked(token, ticket)) if matches!(
+                    call(&mut self.operator, Request::DetachRevoked(token, ticket)),
+                    Ok(Reply::ForceUnmounted(_) | Reply::UnmountPending(_, _))
+                )
+            );
+            if !closed {
                 forced(directory);
             }
         }
@@ -377,15 +380,15 @@ fn accept_failed(descriptors: u64) -> bool {
     assert_eq!(model.admission.reserved_vacant, 1);
     if let Some(directory) = &session.mounted {
         content_unchanged(directory);
+        let Reply::Revoked(token, ticket) = answer(
+            &mut session.operator,
+            Request::RevokeForUnmount(session.token),
+        ) else {
+            panic!("revocation failed");
+        };
         assert!(matches!(
-            answer(
-                &mut session.operator,
-                Request::Unmount(UnmountControl {
-                    token: session.token,
-                    discard: true
-                })
-            ),
-            Reply::Unmounted(_)
+            answer(&mut session.operator, Request::DetachRevoked(token, ticket)),
+            Reply::ForceUnmounted(_) | Reply::UnmountPending(_, _)
         ));
         session.mounted = None;
     }

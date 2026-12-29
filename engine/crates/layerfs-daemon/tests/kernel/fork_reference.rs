@@ -1,11 +1,10 @@
 //! F-046: a process forked by another thread of the test process copies the
 //! whole descriptor table. Until that child's exec closes its close-on-exec
 //! copies, a mount file this thread had open still references the mount, and
-//! the plain unmount gets the kernel's reversible EBUSY with no product fault.
+//! forced teardown retains the aborted connection until the copy closes.
 #![cfg(target_os = "linux")]
 use crate::mutating;
 use layerfs_daemon::workspace::Failure;
-use layerfs_protocol::daemon::{ControlCode, MountPhase};
 use mutating::{harness, quiet, unmounted};
 use nix::libc;
 use std::{
@@ -54,7 +53,7 @@ fn descriptors(pid: libc::pid_t) -> Vec<String> {
 }
 
 #[test]
-fn a_descriptor_copied_by_another_threads_fork_keeps_the_plain_unmount_busy() {
+fn a_descriptor_copied_by_another_threads_fork_keeps_detach_busy() {
     let (f, h) = harness("-f046");
     let ready = h.mount(3);
     let root = Path::new(&ready.directory);
@@ -98,21 +97,19 @@ fn a_descriptor_copied_by_another_threads_fork_keeps_the_plain_unmount_busy() {
     quiet(&h, ready.token);
 
     // The test's own thread holds nothing: the copy alone keeps it busy.
-    match h.try_unmount(ready.token) {
-        Err(Failure::Kernel(failure)) => {
-            assert_eq!(
-                (failure.code, failure.phase),
-                (ControlCode::Busy, "unmount:kernel")
-            );
-            println!("F046_REPRODUCED child={child} copies={copies:?} failure={failure:?}");
-        }
-        other => panic!("expected the kernel's Busy: {other:?}"),
-    }
-    let kernel = h.status(ready.token).kernel.unwrap();
-    assert_eq!(kernel.phase, MountPhase::Ready);
-    assert!(!kernel.detached);
-
-    // Once the child's exec closes the copy, the same mount unmounts normally.
+    let Err(Failure::Retained(custody)) = h.try_unmount(ready.token) else {
+        panic!("the copied descriptor must prevent detach");
+    };
+    assert_eq!(
+        custody.stage,
+        layerfs_protocol::daemon::TeardownStage::Detach
+    );
+    assert_eq!(
+        custody.forced.unwrap().detach,
+        layerfs_protocol::daemon::DetachDisposition::Busy
+    );
+    assert!(!custody.detached);
+    // The child's exec closes the copy, allowing the retained detach to finish.
     drop(release_write);
     assert!(spawner.join().unwrap().success());
     let receipt = unmounted(&h, &ready);

@@ -1,6 +1,6 @@
 //! `sandbox.create`: the name claimed under the home lock with the create's
 //! `op` intent (#536 §7.1), the Sandbox's environment started on its
-//! machine (records layout 4: bound to no project, no daemon yet), and its
+//! machine (records layout 5: bound to no project, no daemon yet), and its
 //! result recorded with the intent dropped in one write. Its progress is
 //! the image copy's phases when it names an image, then `start`.
 use super::super::record::{self, SandboxRecord};
@@ -80,18 +80,17 @@ pub fn create(
         home,
         events,
         request,
-        crate::route::machine::dispatch::unclosing,
+        crate::route::machine::dispatch::unclosing_held,
     )
 }
 
-/// [`create`], whose start runs through `local` on a machine whose calls
-/// run in this process (`crate::route::machine::dispatch::unclosing` in [`create`]; a test may
-/// stand in for the Sandbox's own side there).
+/// [`create`] with a native start runner that reuses the caller's turn.
+/// Tests can stand in for the Sandbox's own side here.
 pub fn create_on(
     home: &Path,
     events: &mut Events<'_>,
     request: &CreateRequest,
-    local: crate::route::machine::send::Local,
+    local_held: crate::route::machine::send::LocalHeld,
 ) -> Result<Created, SdkRefusal> {
     let name = request.name.as_str();
     layerfs_home::names::SandboxName::parse(name)?;
@@ -108,7 +107,13 @@ pub fn create_on(
              `layerfs workspace mount <project> <branch> --host` mounts in with no create",
         ));
     }
-    started_on(home, events, request, local)
+    started_on(
+        home,
+        events,
+        request,
+        crate::route::machine::dispatch::unclosing,
+        local_held,
+    )
 }
 
 /// The built-in host environment's record and environment, made once on
@@ -140,7 +145,13 @@ pub fn ensure_host(
         name: name.to_owned(),
         ..CreateRequest::default()
     };
-    match started_on(home, events, &request, local) {
+    match started_on(
+        home,
+        events,
+        &request,
+        local,
+        crate::route::machine::dispatch::unclosing_held,
+    ) {
         Err(refusal) if refusal.code == "Exists" => Ok(()),
         started => started.map(drop),
     }
@@ -152,6 +163,7 @@ fn started_on(
     events: &mut Events<'_>,
     request: &CreateRequest,
     local: crate::route::machine::send::Local,
+    local_held: crate::route::machine::send::LocalHeld,
 ) -> Result<Created, SdkRefusal> {
     let home = home.to_path_buf();
     let name = request.name.as_str();
@@ -173,6 +185,7 @@ fn started_on(
     #[cfg(feature = "machine")]
     layerfs_machine::settle_dead(&home, machine)?;
     let dir = paths::sandbox_dir(&home, name);
+    let turn = record::discovery::guard(&dir)?;
     let (record, op, prior) = prepare_claim(&home, &dir, machine, request, local)?;
     // a worker keeps its own record of the Sandbox: it is sent the machine
     // and generation minted here, which the mounts it places then carry
@@ -188,15 +201,72 @@ fn started_on(
         project: None,
         scope: None,
     };
-    let started =
-        on_machine(&home, events, &record, asked, local).map(|value| Started::read(&value));
+    let started = crate::route::machine::send::on_machine_guarded(
+        &home,
+        events,
+        &record,
+        asked,
+        local,
+        Some(local_held),
+        &turn,
+    )
+    .map(|value| Started::read(&value));
     let _lock = layerfs_home::lock::home::take(&home)?;
     let sandbox = record::lock(&home, name)?;
-    // read again: on `native` the Sandbox's own side added to the record
-    let record = SandboxRecord::read(&home, name)?.unwrap_or(record);
+    // Read again: on `native` the Sandbox's own side added to the record.
+    // Once a new runtime started, a missing caller record or a failed final
+    // write is not permission to leave that runtime orphaned.
+    let current = match SandboxRecord::read(&home, name) {
+        Ok(current) => current,
+        Err(refusal) => {
+            if matches!(&started, Ok(started) if !started.existing) {
+                close_started(&home, events, &record, local, local_held, &turn)?;
+            }
+            return Err(refusal);
+        }
+    };
     match started {
-        Ok(started) => finish_started(&home, events, request, machine, record, prior, started),
+        Ok(started) => {
+            let existing = started.existing;
+            let Some(record) = current else {
+                if !existing {
+                    close_started(&home, events, &record, local, local_held, &turn)?;
+                }
+                return Err(refused(
+                    "NoSuchSandbox",
+                    match existing {
+                        true => format!("Sandbox {name}'s caller record was deleted after its existing runtime answered; that runtime was left running"),
+                        false => format!("Sandbox {name}'s caller record was deleted after it started; its new runtime was closed"),
+                    },
+                ));
+            };
+            match finish_started(
+                &home,
+                events,
+                request,
+                machine,
+                record.clone(),
+                prior,
+                started,
+            ) {
+                Ok(created) => Ok(created),
+                Err(refusal) if existing => Err(refusal),
+                Err(refusal) => {
+                    match close_started(&home, events, &record, local, local_held, &turn) {
+                        Ok(()) => Err(refusal),
+                        Err(close) => Err(SdkRefusal {
+                            message: format!(
+                                "{}; closing the runtime it started also failed: {}",
+                                refusal.message, close.message
+                            ),
+                            ..refusal
+                        }),
+                    }
+                }
+            }
+        }
         Err(refusal) if refusal.code == "Stopped" => {
+            let record = current.unwrap_or(record);
             let phase = refusal.detail.get_text("phase").unwrap_or("start");
             record
                 .with_last_op(&op.at(phase), "stopped", disk::now_ms())
@@ -204,14 +274,17 @@ fn started_on(
             Err(refusal)
         }
         // its outcome is not known: the intent stays, unowned and uncertain,
-        // so it settles on rerun or another write
+        // so it settles on rerun or another write. No close is attempted: an
+        // uncertain start is not proof that a runtime exists or does not.
         Err(refusal) if refusal.code == "Unknown" => {
+            let record = current.unwrap_or(record);
             let op = op.as_uncertain().unowned();
             record.with_op(&op).write(&home)?;
             op.log_uncertain(&home, "sandbox", name, &refusal.message);
             Err(refusal)
         }
         Err(refusal) => {
+            let record = current.unwrap_or(record);
             if let Some(prior) = prior {
                 if refusal.code == "Exists" {
                     match &prior.op {
@@ -242,6 +315,32 @@ fn started_on(
             Err(doctor_fix(refusal, machine))
         }
     }
+}
+
+/// Closes a newly started runtime whose caller could not commit its record.
+/// This is one guarded, forced close, never a retry: an uncertain close keeps
+/// its refusal and the original finalization error names both failures.
+fn close_started(
+    home: &Path,
+    events: &mut Events<'_>,
+    record: &SandboxRecord,
+    local: crate::route::machine::send::Local,
+    local_held: crate::route::machine::send::LocalHeld,
+    turn: &layerfs_store::data::project::record::discovery::Guard,
+) -> Result<(), SdkRefusal> {
+    crate::route::machine::send::on_machine_guarded(
+        home,
+        events,
+        record,
+        Call::Close {
+            force: true,
+            held: None,
+        },
+        local,
+        Some(local_held),
+        turn,
+    )
+    .map(drop)
 }
 
 struct PriorCreate {
@@ -522,7 +621,7 @@ fn doctor_fix(refusal: SdkRefusal, machine: &str) -> SdkRefusal {
 }
 
 /// Whether a daemon of the Store of `target` may run on `machine`, the
-/// machine of the Sandbox a mount names (records layout 4: checked by the
+/// machine of the Sandbox a mount names (records layout 5: checked by the
 /// mount that would start it, before any effect). Where a Sandbox of this
 /// Store's kind may run is the support table's answer, word for word (#535
 /// §7.3); a PostgreSQL Store's daemon runs only on a machine attached to it

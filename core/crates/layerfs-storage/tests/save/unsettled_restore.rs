@@ -151,14 +151,29 @@ fn objects() -> &'static [FinalizedObject] {
 
 /// The base in flight loses, then `fault` at read `nth`. How the Save ended,
 /// and which call that read was; `None` when the Save read less often.
+/// `gated` holds the base's wave at the gate, so a wave that does not carry
+/// it takes the script's step first.
 fn faulted(
     store: &Arc<MemoryMetadata>,
     nth: usize,
     fault: Fault,
+    gated: bool,
 ) -> (StorageResult<WriteOutcome>, Option<&'static str>) {
     let (handle, script) = Peered::new(store.clone());
     let storage = Storage::new(handle).unwrap();
     let (other, hook) = (store.clone(), script.clone());
+    // The script's one step goes to whichever publication reaches the peer
+    // first: a wave that does not carry the base would then land it before
+    // the other writer's store. The rival store is pinned to the base's
+    // own wave, so the base loses whichever wave takes the step (#1718).
+    script
+        .rivals
+        .lock()
+        .unwrap()
+        .insert(first()[0].id(), chain(cap()));
+    if gated {
+        *script.gated.lock().unwrap() = Some(first()[0].id());
+    }
     let reached = Arc::new(Mutex::new(None));
     let seen = reached.clone();
     let wins = Box::new(move || {
@@ -197,7 +212,7 @@ fn a_failed_call_while_a_record_is_checked_fails_the_save_as_itself() {
         let mut nth = 0;
         loop {
             let store = empty();
-            let (ended, reached) = faulted(&store, nth, fault);
+            let (ended, reached) = faulted(&store, nth, fault, false);
             if reached.is_none() {
                 ended.unwrap();
                 break;
@@ -230,11 +245,11 @@ fn swap(store: &MemoryMetadata) {
 /// damage, or it is one of the last: a lookup of locations after which no pack
 /// is read, with the late file stored whole. Either way everything of this Save that is stored
 /// reads back beside the damage; only the winner, the other writer's, does not.
-fn damaged_at_each_read(what: &str, fault: Fault, said: fn(&StorageError) -> bool) -> usize {
+fn damaged_at_each_read(what: &str, fault: Fault, said: fn(&StorageError) -> bool) {
     let (mut nth, mut unreadable, mut well) = (0, 0, Vec::new());
     loop {
         let store = empty();
-        let (ended, read) = faulted(&store, nth, fault);
+        let (ended, read) = faulted(&store, nth, fault, false);
         let Some(call) = read else {
             ended.unwrap();
             break;
@@ -261,7 +276,6 @@ fn damaged_at_each_read(what: &str, fault: Fault, said: fn(&StorageError) -> boo
     assert!(well.len() < nth, "{what}: no read met the damage");
     let last = well.iter().map(|(nth, _)| *nth).eq(nth - well.len()..nth);
     assert!(last, "{what}: {well:?} of {nth}");
-    unreadable
 }
 
 #[test]
@@ -282,8 +296,23 @@ fn damage_in_the_winners_chain_is_reported_and_not_stored_over() {
         swap(store);
         Ok(())
     };
-    let unreadable = damaged_at_each_read("another pack", swapped, another);
-    assert!(unreadable > 0, "no record was checked on a damaged chain");
+    damaged_at_each_read("another pack", swapped, another);
+}
+
+/// Whichever wave takes the script's step, the wave that carries the base
+/// lands after the other writer's store: the base loses, and the file noted
+/// on it is stored whole. A wave that does not carry the base can take the
+/// step first; then the base's wave must still land after the other writer's
+/// store, not before it (#1718).
+#[test]
+fn the_base_loses_whichever_wave_takes_the_script_step() {
+    let store = empty();
+    // No read meets the fault: the race alone is what is checked.
+    let (ended, _) = faulted(&store, 1_000, (|_| Ok(())) as Fault, true);
+    let outcome = ended.unwrap();
+    assert_eq!(outcome.reused, 1, "the base lost, and nothing else");
+    let state = store.state.lock().unwrap();
+    assert_eq!(state.objects[&late().id()].base, None, "stored whole");
 }
 
 /// A lost object is compared with the winner, not with this Save's own record

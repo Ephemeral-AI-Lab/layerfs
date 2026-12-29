@@ -7,6 +7,35 @@ use super::{
     provider::HistoryProvider,
 };
 use layerfs_history::*;
+
+impl HistoryProvider {
+    /// Publish a project's genesis and its first Branch in one transaction.
+    /// A failed fork must leave neither the stack name nor the genesis visible.
+    pub fn initialize_project(
+        &self,
+        request: &StackInitialization,
+        branch: BranchId,
+        name: HistoryName,
+    ) -> HistoryResult<(LayerStackRecord, BranchSnapshot)> {
+        self.write(|tx| {
+            let stack = layerstack::initialize_layerstack(tx, request)?;
+            let first = branch::fork(
+                tx,
+                &ForkRequest {
+                    stack: stack.id,
+                    branch,
+                    name,
+                    source: ForkSource::Layer(stack.head_layer),
+                },
+                None,
+            )?
+            .break_value()
+            .ok_or(HistoryError::Integrity("genesis fork"))?;
+            Ok((stack, first))
+        })
+    }
+}
+
 impl HistoryCatalog for HistoryProvider {
     fn query_authenticator(&self, payload: &[u8]) -> HistoryResult<[u8; 32]> {
         layerfs_history::catalog::query::authenticate_query(
@@ -23,7 +52,7 @@ impl HistoryCatalog for HistoryProvider {
         HistoryProvider::record_init(self, totals)
     }
     fn record_bindings(&self, rows: &[BindingHint]) -> HistoryResult<()> {
-        self.write(|tx| hints::record(tx, rows))
+        self.write_admit(|tx| hints::record(tx, rows))
     }
     fn record_overflow_bindings(&self, rows: &[BindingHint]) -> HistoryResult<()> {
         if let crate::backend::Engine::Postgres(session) = &self.engine {
@@ -172,7 +201,7 @@ impl HistoryCatalog for HistoryProvider {
         if rows.iter().all(|row| row.length < self.digest_floor) {
             return Ok(());
         }
-        self.write(|tx| super::index::digests::record(tx, rows, self.digest_floor))
+        self.write_admit(|tx| super::index::digests::record(tx, rows, self.digest_floor))
     }
     fn file_roots(&self, contents: &[([u8; 32], u64)]) -> HistoryResult<Vec<Option<[u8; 32]>>> {
         super::index::digests::roots(self, contents)
@@ -389,32 +418,23 @@ impl HistoryCatalog for HistoryProvider {
     }
 
     fn fork(&self, request: &ForkRequest) -> HistoryResult<BranchSnapshot> {
-        let mut verified = None;
-        for attempt in 0..4 {
-            match self.write(|tx| branch::fork(tx, request, verified))? {
-                branch::ForkStep::Done(snapshot) => return Ok(*snapshot),
-                branch::ForkStep::VerifyDag { source_head, epoch } => {
-                    if attempt == 3 {
-                        return Err(HistoryError::Conflict("fork source"));
-                    }
-                    let ForkSource::Commit { commit, .. } = request.source else {
-                        return Err(HistoryError::Integrity("fork source"));
-                    };
-                    let held = self.read(|tx| {
-                        ancestry::is_ancestor(
-                            &tx.remembering(),
-                            NodeId::Commit(commit),
-                            NodeId::Commit(source_head),
-                        )
-                    })?;
-                    if !held {
-                        return Err(HistoryError::NotInHistory("Commit"));
-                    }
-                    verified = Some((source_head, epoch));
-                }
-            }
+        let proof = match self.write(|tx| branch::fork(tx, request, None))? {
+            std::ops::ControlFlow::Break(snapshot) => return Ok(snapshot),
+            std::ops::ControlFlow::Continue(proof) => proof,
+        };
+        let ForkSource::Commit { commit, .. } = request.source else {
+            return Err(HistoryError::Integrity("fork source"));
+        };
+        // The first transaction wrote no Branch. Check merge ancestry once
+        // outside the writer lane, then insert only against the same source.
+        if !self.is_ancestor(NodeId::Commit(commit), NodeId::Commit(proof.0))? {
+            return Err(HistoryError::NotInHistory("Commit"));
         }
-        Err(HistoryError::Conflict("fork source"))
+        self.write(|tx| {
+            branch::fork(tx, request, Some(proof))?
+                .break_value()
+                .ok_or(HistoryError::Integrity("fork proof"))
+        })
     }
 
     fn mark_stack_deleted(&self, stack: LayerStackId, deleted_ms: i64) -> HistoryResult<()> {

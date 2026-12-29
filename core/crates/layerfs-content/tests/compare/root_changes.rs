@@ -160,8 +160,8 @@ fn directory_metadata_compares_portable_values_across_encodings() {
 
 #[test]
 fn locate_first_name_pays_only_for_one_names_window_at_both_widths() {
-    use layerfs_content::compare::{locate, TreeTable};
     use layerfs_content::filesystem::tree::directory::read::{list_after, DirectoryReadWork};
+    use layerfs_content::filesystem::tree::entries::{locate, TreeTable};
     use layerfs_content::filesystem::tree::pages::DirectoryRoot;
     for width in [513, 2049] {
         let mut shape = Shape::new();
@@ -192,7 +192,7 @@ fn locate_first_name_pays_only_for_one_names_window_at_both_widths() {
 
 #[test]
 fn locate_keeps_the_breadth_first_representative_and_directory_budget() {
-    use layerfs_content::compare::{locate, TreeTable};
+    use layerfs_content::filesystem::tree::entries::{locate, TreeTable};
     let mut shape = Shape::new();
     let a = shape.dir(ROOT, "a");
     let b = shape.dir(ROOT, "b");
@@ -211,7 +211,7 @@ fn locate_keeps_the_breadth_first_representative_and_directory_budget() {
 
 #[test]
 fn locate_descends_into_a_directory_on_either_side_of_a_full_kind_group() {
-    use layerfs_content::compare::{locate, TreeTable};
+    use layerfs_content::filesystem::tree::entries::{locate, TreeTable};
     // 4,096 children share one child-kind lookup.
     for files in [4095, 4096, 4097] {
         let mut shape = Shape::new();

@@ -280,22 +280,34 @@ fn busy_missing_dependency_and_read_failure_leave_no_stage_or_local_data_loss() 
 
 #[test]
 fn known_publication_survives_an_unattempted_local_install() {
-    let (f, store, owner) = setup("commit-install-refusal");
+    let f = support::Fixture::new(8, "commit-install-refusal");
+    let owner = Owner::start(
+        &f.directory.join("overlay.sqlite"),
+        ProfileConfig::default(),
+        OwnerConfig::default(),
+    )
+    .unwrap();
+    let stop = Arc::new(std::sync::Mutex::new(None::<Owner>));
+    let terminal = stop.clone();
+    let (store, _handles) = observed_store(
+        &f,
+        history_boundary::Boundary::AfterPublication(Box::new(move || {
+            terminal.lock().unwrap().take().unwrap().stop().unwrap();
+        })),
+    );
     let workspace = bind(&store, &owner, &f, 1);
+    *stop.lock().unwrap() = Some(owner);
     let original = workspace.snapshot().unwrap();
     write(&workspace, &bytes(b'D'));
-    let mut owner = Some(owner);
     let failed = workspace
         .commit(|save, _, snapshot| {
-            let root = construct(save, snapshot, &bytes(b'D'), store.policy().construction())?;
-            owner.take().unwrap().stop().unwrap();
-            Ok(root)
+            construct(save, snapshot, &bytes(b'D'), store.policy().construction())
         })
         .unwrap_err();
     assert_eq!(failed.phase, CommitPhase::Install);
     assert!(matches!(
         &failed.error,
-        CommitError::Owner(layerfs_store_service::OwnerError::Unattempted { .. })
+        CommitError::Context("mount revoked")
     ));
     assert!(matches!(
         failed.published,
@@ -765,201 +777,12 @@ fn unknown_publication(
         CommitError::History(HistoryError::UnknownOutcome)
     ));
     assert!(!failed.locally_settled && failed.published.is_none());
-    assert!(workspace.has_retained(), "custody kept for its resolution");
+    let broken = workspace.broken().expect("terminal mount");
+    let attempt = failed.intent.as_ref().unwrap().meta.attempt.unwrap();
+    assert!(broken.contains(&layerfs_protocol::sdk::hex(attempt.as_slice())));
+    assert!(broken.contains("Unpublished edits may be lost"));
     assert_eq!(workspace.snapshot().unwrap(), original);
     (f, store, owner, workspace, failed)
-}
-
-/// Finding #5: the head shows the Commit whose acknowledgement was lost, so
-/// its one resolution installs it and releases the custody; the next Commit
-/// is admitted and publishes.
-#[test]
-fn a_lost_acknowledgement_is_resolved_by_installing_the_commit() {
-    let (f, store, owner, workspace, failed) = unknown_publication(
-        "resolve-landed",
-        history_boundary::Boundary::LostAcknowledgement,
-        &bytes(b'R'),
-    );
-    // Until then the original intent and capture are kept, no other Commit is
-    // admitted, and a second reader seeing the Commit resolves nothing.
-    assert!(failed.capture.is_some() && failed.prepared.is_some() && failed.local_error.is_none());
-    let candidate = failed.intent.as_ref().unwrap().candidate_root;
-    let original = workspace.snapshot().unwrap();
-    assert!(matches!(
-        workspace
-            .commit(|_, _, _| unreachable!())
-            .unwrap_err()
-            .error,
-        CommitError::InFlight
-    ));
-    use layerfs_history::HistoryCatalog;
-    let observer = layerfs_persistence::SqliteHandles::open_read_only(
-        f.config.clone(),
-        support::BINDING,
-        support::CURSOR,
-    )
-    .unwrap();
-    let observed = observer.history.branch_snapshot(f.branch).unwrap().unwrap();
-    assert_eq!(observed.effective_root, candidate);
-    drop(observer);
-    assert_eq!(workspace.snapshot().unwrap(), original);
-    let resolved = workspace.resolve_retained().unwrap().expect("retained");
-    let Some(CommitOutcome::Committed { record, displaced }) = resolved.outcome else {
-        panic!("{resolved:?}");
-    };
-    assert_eq!((record.root, displaced), (candidate, None));
-    let bound = workspace.snapshot().unwrap();
-    assert_eq!(bound.branch.head_commit, Some(record.id));
-    assert_eq!(bound.effective_root, candidate);
-    assert!(!workspace.has_retained());
-    assert_eq!(read(&workspace), bytes(b'R'));
-    // The record is used once: nothing is left to resolve.
-    assert!(workspace.resolve_retained().unwrap().is_none());
-    write(&workspace, &bytes(b'S'));
-    let later = workspace
-        .commit(|save, _, snapshot| {
-            construct(save, snapshot, &bytes(b'S'), store.policy().construction())
-        })
-        .unwrap();
-    let Some(CommitOutcome::Committed { record: next, .. }) = &later.history else {
-        panic!("{:?}", later.history);
-    };
-    assert_eq!(
-        next.parent,
-        Some(record.id),
-        "published over the resolved Commit"
-    );
-    drop((later, failed));
-    close(&owner, &workspace);
-    owner.stop().unwrap();
-    drop(store);
-    f.cleanup();
-}
-
-/// The head is still the one the Commit was published against: nothing was
-/// published, so the capture folds back, the change stays and the next
-/// Commit publishes it.
-#[test]
-fn a_lost_request_is_resolved_by_folding_the_capture_back() {
-    let (f, store, owner, workspace, failed) = unknown_publication(
-        "resolve-lost",
-        history_boundary::Boundary::LostRequest,
-        &bytes(b'T'),
-    );
-    let original = failed.binding.clone().unwrap();
-    let resolved = workspace.resolve_retained().unwrap().expect("retained");
-    assert!(resolved.outcome.is_none() && resolved.replaced.is_none());
-    assert_eq!(workspace.snapshot().unwrap(), original);
-    assert_eq!(read(&workspace), bytes(b'T'));
-    let later = workspace
-        .commit(|save, _, snapshot| {
-            construct(save, snapshot, &bytes(b'T'), store.policy().construction())
-        })
-        .unwrap();
-    assert!(matches!(
-        later.history,
-        Some(CommitOutcome::Committed { .. })
-    ));
-    drop((later, failed));
-    close(&owner, &workspace);
-    owner.stop().unwrap();
-    drop(store);
-    f.cleanup();
-}
-
-/// Another Commit moved the head after the lost request. Its first-parent
-/// chain reaches the head this Commit was published against through no Commit
-/// of ours, so nothing was published (#776 R1): the capture folds back, the
-/// custody is released and the next Commit merges over the landed one. Until
-/// #776 the attempt left the custody with no record, refusing every Commit.
-#[test]
-fn a_lost_request_under_a_moved_head_folds_back() {
-    let (f, store, owner, workspace, failed) = unknown_publication(
-        "resolve-moved",
-        history_boundary::Boundary::LostRequest,
-        &bytes(b'U'),
-    );
-    let original = failed.binding.clone().unwrap();
-    let other = bind(&store, &owner, &f, 2);
-    write(&other, &bytes(b'V'));
-    let landed = other
-        .commit(|save, _, snapshot| {
-            construct(save, snapshot, &bytes(b'V'), store.policy().construction())
-        })
-        .unwrap();
-    let Some(CommitOutcome::Committed { record: theirs, .. }) = &landed.history else {
-        panic!("{:?}", landed.history);
-    };
-    let resolved = workspace.resolve_retained().unwrap().expect("retained");
-    assert!(resolved.outcome.is_none(), "{resolved:?}");
-    assert!(!workspace.has_retained());
-    assert_eq!(workspace.snapshot().unwrap(), original);
-    assert_eq!(read(&workspace), bytes(b'U'));
-    // The next Commit is admitted again: it no longer meets `InFlight` and
-    // constructs from the binding the capture folded back to.
-    let reached = Cell::new(None);
-    let later = workspace.commit(|_, _, snapshot| {
-        reached.set(Some(snapshot.branch.head_commit));
-        Ok(FilesystemRootId(snapshot.effective_root))
-    });
-    if let Err(failure) = &later {
-        assert!(
-            !matches!(failure.error, CommitError::InFlight),
-            "{failure:?}"
-        );
-    }
-    assert_eq!(
-        reached.get(),
-        Some(original.branch.head_commit),
-        "{later:?}"
-    );
-    assert_ne!(original.branch.head_commit, Some(theirs.id));
-    drop((later, landed, failed));
-    close(&owner, &other);
-    close(&owner, &workspace);
-    owner.stop().unwrap();
-    drop(store);
-    f.cleanup();
-}
-
-/// The acknowledgement was lost and another Workspace then committed over our
-/// Commit: the head is theirs, and our Commit is its first parent, so the
-/// publication is proven and installed (#776 R1).
-#[test]
-fn a_lost_acknowledgement_under_a_later_commit_is_installed() {
-    let (f, store, owner, workspace, failed) = unknown_publication(
-        "resolve-under",
-        history_boundary::Boundary::LostAcknowledgement,
-        &bytes(b'W'),
-    );
-    let candidate = failed.intent.as_ref().unwrap().candidate_root;
-    let other = bind(&store, &owner, &f, 2);
-    write(&other, &bytes(b'X'));
-    let landed = other
-        .commit(|save, _, snapshot| {
-            construct(save, snapshot, &bytes(b'X'), store.policy().construction())
-        })
-        .unwrap();
-    let resolved = workspace.resolve_retained().unwrap().expect("retained");
-    let Some(CommitOutcome::Committed { record, .. }) = resolved.outcome else {
-        panic!("{resolved:?}");
-    };
-    assert_eq!(record.root, candidate);
-    let Some(CommitOutcome::Committed { record: theirs, .. }) = &landed.history else {
-        panic!("{:?}", landed.history);
-    };
-    assert_eq!(theirs.parent, Some(record.id), "theirs landed over ours");
-    assert_eq!(
-        workspace.snapshot().unwrap().branch.head_commit,
-        Some(record.id)
-    );
-    assert!(!workspace.has_retained());
-    drop((landed, failed));
-    close(&owner, &other);
-    close(&owner, &workspace);
-    owner.stop().unwrap();
-    drop(store);
-    f.cleanup();
 }
 
 /// Forced over `original`'s head through the Store's history, displacing
@@ -991,55 +814,82 @@ fn force_over(store: &Store, original: &BranchSnapshot) -> CommitOutcome {
     forced
 }
 
-/// The request was lost, another Workspace committed, and a forced Commit
-/// then displaced theirs. No Commit carries our attempt while the Branch
-/// exists, so nothing was published (#776 R1): the capture folds back, the
-/// custody is released and the next Commit is admitted. Before the attempt
-/// the first-parent walk could not follow the forced Commit, so the custody
-/// stayed and every later Commit was refused until a force unmount.
-#[test]
-fn a_lost_request_under_a_forced_commit_folds_back() {
-    let (f, store, owner, workspace, failed) = unknown_publication(
-        "resolve-forced-lost",
-        history_boundary::Boundary::LostRequest,
-        &bytes(b'Y'),
-    );
-    let original = failed.binding.clone().unwrap();
+/// A lookup may find the lost publication even when another writer or
+/// force has displaced it. A miss cannot make this Workspace writable.
+fn lost_reply(landed: bool, moved: bool, forced: bool) {
+    let boundary = if landed {
+        history_boundary::Boundary::LostAcknowledgement
+    } else {
+        history_boundary::Boundary::LostRequest
+    };
+    let (f, store, owner, workspace, failed) =
+        unknown_publication("terminal-commit", boundary, &bytes(b'R'));
+    assert!(failed.capture.is_some() && failed.prepared.is_some() && failed.local_error.is_none());
+    let original = failed.binding.as_ref().unwrap();
+    let intent = failed.intent.as_ref().unwrap();
+    let attempt = intent.meta.attempt.unwrap();
     let other = bind(&store, &owner, &f, 2);
-    write(&other, &bytes(b'Z'));
-    let landed = other
-        .commit(|save, _, snapshot| {
-            construct(save, snapshot, &bytes(b'Z'), store.policy().construction())
-        })
-        .unwrap();
-    let forced = force_over(&store, &original);
-    let resolved = workspace.resolve_retained().unwrap().expect("retained");
-    assert!(
-        resolved.outcome.is_none() && resolved.replaced.is_none(),
-        "{resolved:?}"
-    );
-    assert!(!workspace.has_retained());
-    assert_eq!(workspace.snapshot().unwrap(), original);
-    assert_eq!(read(&workspace), bytes(b'Y'));
-    // The next Commit is admitted again: it no longer meets `InFlight` and
-    // constructs from the binding the capture folded back to.
-    let reached = Cell::new(None);
-    let later = workspace.commit(|_, _, snapshot| {
-        reached.set(Some(snapshot.branch.head_commit));
-        Ok(FilesystemRootId(snapshot.effective_root))
-    });
-    if let Err(failure) = &later {
-        assert!(
-            !matches!(failure.error, CommitError::InFlight),
-            "{failure:?}"
+    assert!(other.broken().is_none(), "sibling mount must survive");
+    if landed {
+        assert_eq!(read(&other), bytes(b'R'));
+    }
+    let parent = other.snapshot().unwrap().branch.head_commit;
+    if moved {
+        write(&other, &bytes(b'X'));
+        let next = other
+            .commit(|save, _, snapshot| {
+                construct(save, snapshot, &bytes(b'X'), store.policy().construction())
+            })
+            .unwrap();
+        let Some(CommitOutcome::Committed { record, .. }) = next.history else {
+            panic!("sibling did not commit");
+        };
+        assert_eq!(record.parent, parent);
+        if forced {
+            let CommitOutcome::Committed {
+                record: head,
+                displaced,
+            } = force_over(&store, original)
+            else {
+                panic!("force did not commit");
+            };
+            assert_eq!(displaced, Some(record.id));
+            assert_eq!(head.parent, original.branch.head_commit);
+        }
+    }
+    use layerfs_history::HistoryCatalog;
+    let observer = layerfs_persistence::SqliteHandles::open_read_only(
+        f.config.clone(),
+        support::BINDING,
+        support::CURSOR,
+    )
+    .unwrap();
+    let before = observer.history.branch_snapshot(f.branch).unwrap().unwrap();
+    let found = observer.history.commit_by_attempt(attempt).unwrap();
+    assert_eq!(found.is_some(), landed);
+    if let Some(record) = found {
+        assert_eq!(record.root, intent.candidate_root);
+        assert_eq!(record.meta.branch, Some(f.branch));
+        assert_eq!(record.meta.displaced, None);
+        assert_eq!(parent, Some(record.id));
+    } else {
+        assert_eq!(parent, original.branch.head_commit);
+    }
+    for _ in 0..2 {
+        assert!(matches!(
+            workspace
+                .commit(|_, _, _| unreachable!())
+                .unwrap_err()
+                .error,
+            CommitError::InFlight
+        ));
+        assert_eq!(workspace.snapshot().unwrap(), *original);
+        assert_eq!(
+            observer.history.branch_snapshot(f.branch).unwrap().unwrap(),
+            before
         );
     }
-    assert_eq!(
-        reached.get(),
-        Some(original.branch.head_commit),
-        "{later:?}"
-    );
-    drop((later, landed, forced, failed));
+    drop(observer);
     close(&owner, &other);
     close(&owner, &workspace);
     owner.stop().unwrap();
@@ -1047,69 +897,38 @@ fn a_lost_request_under_a_forced_commit_folds_back() {
     f.cleanup();
 }
 
-/// The acknowledgement was lost, another Workspace committed over our
-/// Commit, and a forced Commit over the head we published against then
-/// displaced theirs: our Commit is reachable only through the displaced
-/// edge. Its attempt finds it, so the publication is proven and installed
-/// (#776 R1); the first-parent walk before the attempt left it undetermined.
 #[test]
-fn a_lost_acknowledgement_under_a_forced_commit_is_installed() {
-    let (f, store, owner, workspace, failed) = unknown_publication(
-        "resolve-forced-landed",
-        history_boundary::Boundary::LostAcknowledgement,
-        &bytes(b'Q'),
-    );
-    let original = failed.binding.clone().unwrap();
-    let candidate = failed.intent.as_ref().unwrap().candidate_root;
-    let other = bind(&store, &owner, &f, 2);
-    write(&other, &bytes(b'P'));
-    let landed = other
-        .commit(|save, _, snapshot| {
-            construct(save, snapshot, &bytes(b'P'), store.policy().construction())
-        })
-        .unwrap();
-    let Some(CommitOutcome::Committed { record: theirs, .. }) = &landed.history else {
-        panic!("{:?}", landed.history);
-    };
-    let forced = force_over(&store, &original);
-    let CommitOutcome::Committed {
-        record: head,
-        displaced,
-    } = &forced
-    else {
-        panic!("{forced:?}");
-    };
-    assert_eq!(
-        *displaced,
-        Some(theirs.id),
-        "the forced Commit displaced theirs"
-    );
-    assert_eq!(head.parent, original.branch.head_commit);
-    let resolved = workspace.resolve_retained().unwrap().expect("retained");
-    let Some(CommitOutcome::Committed { record, .. }) = resolved.outcome else {
-        panic!("{resolved:?}");
-    };
-    assert_eq!(record.root, candidate);
-    assert_eq!(theirs.parent, Some(record.id), "theirs landed over ours");
-    assert_eq!(
-        workspace.snapshot().unwrap().branch.head_commit,
-        Some(record.id)
-    );
-    assert!(!workspace.has_retained());
-    assert_eq!(read(&workspace), bytes(b'Q'));
-    drop((landed, forced, failed));
-    close(&owner, &other);
-    close(&owner, &workspace);
-    owner.stop().unwrap();
-    drop(store);
-    f.cleanup();
+fn a_lost_acknowledgement_has_no_second_install() {
+    lost_reply(true, false, false);
 }
 
-/// The product Commit keeps its captured reader and operation owner with an
-/// unknown outcome; the resolution releases them with the custody, and the
-/// next product Commit is admitted.
 #[test]
-fn resolving_a_product_commit_releases_its_captured_owners() {
+fn a_lost_request_does_not_reopen_admission() {
+    lost_reply(false, false, false);
+}
+
+#[test]
+fn a_lost_acknowledgement_under_a_later_commit_stays_visible() {
+    lost_reply(true, true, false);
+}
+
+#[test]
+fn a_lost_request_under_a_later_commit_stays_unknown() {
+    lost_reply(false, true, false);
+}
+
+#[test]
+fn a_lost_acknowledgement_under_a_forced_commit_stays_visible() {
+    lost_reply(true, true, true);
+}
+
+#[test]
+fn a_lost_request_under_a_forced_commit_stays_unknown() {
+    lost_reply(false, true, true);
+}
+
+#[test]
+fn a_product_commit_keeps_its_known_record_and_refuses_reentry() {
     let f = support::Fixture::new(8, "resolve-captured");
     let (store, _handles) = observed_store(&f, history_boundary::Boundary::LostAcknowledgement);
     let owner = Owner::start(
@@ -1126,19 +945,29 @@ fn resolving_a_product_commit_releases_its_captured_owners() {
         .namespace
         .as_ref()
         .is_some_and(|held| held.retained()));
-    let resolved = workspace.resolve_retained().unwrap().expect("retained");
+    assert!(workspace.broken().is_some());
+    let attempt = failed.intent.as_ref().unwrap().meta.attempt.unwrap();
+    use layerfs_history::HistoryCatalog;
+    let observer = layerfs_persistence::SqliteHandles::open_read_only(
+        f.config.clone(),
+        support::BINDING,
+        support::CURSOR,
+    )
+    .unwrap();
+    assert!(observer
+        .history
+        .commit_by_attempt(attempt)
+        .unwrap()
+        .is_some());
+    drop(observer);
     assert!(matches!(
-        resolved.outcome,
-        Some(CommitOutcome::Committed { .. })
+        workspace
+            .commit_captured(&Default::default())
+            .unwrap_err()
+            .error,
+        CommitError::InFlight
     ));
-    assert_eq!(read(&workspace), bytes(b'W'));
-    write(&workspace, &bytes(b'X'));
-    let later = workspace.commit_captured(&Default::default()).unwrap();
-    assert!(matches!(
-        later.history,
-        Some(CommitOutcome::Committed { .. })
-    ));
-    drop((later, failed));
+    drop(failed);
     close(&owner, &workspace);
     owner.stop().unwrap();
     drop(store);

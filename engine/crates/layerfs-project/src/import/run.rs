@@ -108,22 +108,41 @@ pub fn init_observed(
     timer: &TimingScope<'_, Active>,
     counters: Arc<InitCounters>,
 ) -> ProjectResult<Initialized> {
-    let user = CommandUser::default();
-    init_observed_stoppable(store, catalog, request, user, None, timer, counters)
+    import(
+        store,
+        catalog,
+        request,
+        ImportControl::default(),
+        timer,
+        counters,
+        |stack| {
+            catalog
+                .initialize_layerstack(stack)
+                .map(|record| (record, ()))
+        },
+    )
+    .map(|(initialized, ())| initialized)
 }
 
-/// [`init_observed`] for mounts that show every file as `user`'s, checking
-/// `stop` between phases and per 8 MiB file chunk.
 #[cfg(unix)]
-pub fn init_observed_stoppable(
+#[derive(Default)]
+pub(crate) struct ImportControl {
+    pub user: CommandUser,
+    pub stop: Option<Arc<AtomicBool>>,
+}
+
+/// The namespace-only port publishes a stack. Store Init also publishes its
+/// first Branch in that transaction, before releasing the shared admission.
+#[cfg(unix)]
+pub(crate) fn import<T>(
     store: &Storage,
     catalog: &dyn HistoryCatalog,
     request: InitRequest<'_>,
-    user: CommandUser,
-    stop: Option<Arc<AtomicBool>>,
+    ImportControl { user, stop }: ImportControl,
     timer: &TimingScope<'_, Active>,
     counters: Arc<InitCounters>,
-) -> ProjectResult<Initialized> {
+    publish: impl FnOnce(&StackInitialization) -> layerfs_history::HistoryResult<(LayerStackRecord, T)>,
+) -> ProjectResult<(Initialized, T)> {
     use std::os::unix::fs::MetadataExt;
     if stop
         .as_ref()
@@ -237,29 +256,31 @@ pub fn init_observed_stoppable(
             other => other,
         })
     })?;
-    let stack = timer.child("history.initialize_layerstack").run(|_| {
-        catalog
-            .initialize_layerstack(&StackInitialization {
-                stack: request.stack,
-                name: request.name,
-                scope: scope.object(),
-                profile: profile_id(),
-                genesis_root: root,
-                logical,
-            })
-            .map_err(|error| ProjectError::History(error.with_unknown(unknown.clone())))
+    let (stack, first) = timer.child("history.initialize_layerstack").run(|_| {
+        publish(&StackInitialization {
+            stack: request.stack,
+            name: request.name,
+            scope: scope.object(),
+            profile: profile_id(),
+            genesis_root: root,
+            logical,
+        })
+        .map_err(|error| ProjectError::History(error.with_unknown(unknown.clone())))
     })?;
     admission
         .release()
         .map_err(|error| ProjectError::History(error.with_unknown(unknown)))?;
-    Ok(Initialized {
-        stack,
-        root,
-        root_serial,
-        entries,
-        diagnostics: store.diagnostics(),
-        namespace_work: progress.work,
-    })
+    Ok((
+        Initialized {
+            stack,
+            root,
+            root_serial,
+            entries,
+            diagnostics: store.diagnostics(),
+            namespace_work: progress.work,
+        },
+        first,
+    ))
 }
 
 /// Scans with attributes, constructs each file once, consumes serials and
@@ -377,25 +398,9 @@ fn owner_tokens(op: [u8; 16]) -> (String, String) {
             .unwrap_or(0);
         let boot = layerfs_os::process::boot()
             .map_or_else(|_| "unknown".to_owned(), |boot| format!("{boot:032x}"));
-        let namespace = {
-            #[cfg(target_os = "linux")]
-            {
-                std::fs::read_link("/proc/self/ns/pid")
-                    .ok()
-                    .and_then(|target| target.to_str().map(str::to_owned))
-                    .and_then(|text| {
-                        text.strip_prefix("pid:[")
-                            .and_then(|body| body.strip_suffix(']'))
-                            .and_then(|body| body.parse::<u64>().ok())
-                    })
-                    .map(|inode| format!("@ns:{inode}"))
-                    .unwrap_or_default()
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                String::new()
-            }
-        };
+        let namespace = layerfs_os::process::pid_namespace()
+            .map(|inode| format!("@ns:{inode}"))
+            .unwrap_or_default();
         (
             format!("pid:{pid}@{start}{namespace}"),
             format!("boot:{boot}:op:{suffix}"),
