@@ -434,14 +434,26 @@ pub(crate) fn destroy_daemon(
         }
         Ok(meta) if meta.is_file() => {
             let value = daemon_record(directory, store)?;
-            let busy = |why: SdkRefusal| {
-                crate::lifecycle::serve::unreadable_daemon(id, store, value.pid(), &why)
-            };
-            let owner = crate::record::reopen::recorded_daemon(host, id, &value).map_err(busy)?;
-            Some(match owner.for_close().map_err(busy)? {
-                Some(live) => (live, Some(grace)),
-                None => (owner.stopped(), None),
-            })
+            // A host record with only process identity can prove death
+            // without identifying a run tree. As for a missing host record,
+            // clear its stale Workspaces without deleting a run or Store row.
+            if crate::record::built_ins::is_host(id)
+                && value.directory().is_none()
+                && value.to_record().get("directory").is_none()
+                && crate::record::discovery::process_gone(&value)
+            {
+                None
+            } else {
+                let busy = |why: SdkRefusal| {
+                    crate::lifecycle::serve::unreadable_daemon(id, store, value.pid(), &why)
+                };
+                let owner =
+                    crate::record::reopen::recorded_daemon(host, id, &value).map_err(busy)?;
+                Some(match owner.for_close().map_err(busy)? {
+                    Some(live) => (live, Some(grace)),
+                    None => (owner.stopped(), None),
+                })
+            }
         }
         _ => {
             return Err(refused(

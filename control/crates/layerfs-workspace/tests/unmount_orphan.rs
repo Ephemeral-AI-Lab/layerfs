@@ -194,18 +194,26 @@ fn an_unmount_closes_the_workspace_it_names_of_two_stores_in_one_folder() {
     assert_eq!(unmount(&home, "old").unwrap_err().code, "Failed");
     assert_eq!(left(&home), ["agent", "new", "old", "peer"]);
     let (start, boot) = layerfs_home::record::process::me().unwrap();
-    for store in ["shop", "other"] {
+    let save = |store: &str, recorded_start: u64| {
         let file = discovery::daemon_dir(&directory, store).join("record.json");
         layerfs_home::record::file::write_record(
             &file,
             &SdkValue::map([
                 ("store", SdkValue::text(store)),
                 ("pid", SdkValue::Int(i64::from(std::process::id()))),
-                ("start", SdkValue::text((start + 1).to_string())),
+                ("start", SdkValue::text(recorded_start.to_string())),
                 ("boot", SdkValue::text(format!("{boot:032x}"))),
             ]),
         )
         .unwrap();
+    };
+    save("shop", start);
+    let refused =
+        layerfs_sandbox::lifecycle::serve::reclaim_daemon(&host(&home), "shop").unwrap_err();
+    assert_eq!(refused.code, "Busy");
+    assert_eq!(left(&home), ["agent", "new", "old", "peer"]);
+    for store in ["shop", "other"] {
+        save(store, start + 1);
     }
     let answer = unmount(&home, "old").unwrap();
     assert_eq!(answer.get_text("kind"), Some("Unmounted"), "{answer:?}");
