@@ -1,3 +1,4 @@
+mod assignment;
 mod binding_hint_blocks;
 mod file_lengths;
 mod merge_records;
