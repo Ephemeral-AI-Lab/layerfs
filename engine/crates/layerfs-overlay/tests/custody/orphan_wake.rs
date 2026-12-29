@@ -1,7 +1,8 @@
-//! An orphan parked behind a captured generation is woken when nothing awaits
-//! that generation any more: not by a capture that settles while a captured
-//! reader still holds it, and then by the reader's last release. The layer a
-//! forgotten file leaves in a captured generation waits and wakes the same way.
+//! An orphan whose layer is in a captured generation waits, queued, until
+//! nothing awaits that generation any more: no step runs while a capture is
+//! unsettled or a captured reader holds it, and the queue drains after the
+//! last of the two ends. Nothing is parked and nothing is woken. The layer a
+//! forgotten file leaves in a captured generation waits the same way.
 use crate::support::fixture as payload_support;
 
 use layerfs_overlay::*;
@@ -22,15 +23,11 @@ fn idle(db: &Overlay) -> bool {
     }
     false
 }
-/// Parked and ready maintenance items now.
-fn waiting(db: &Overlay) -> (u64, u64) {
+/// Queued maintenance items now. Every one is ready: none is parked.
+fn waiting(db: &Overlay) -> u64 {
     let counts = db.resources().unwrap().counts;
-    (
-        counts
-            .maintenance_targets
-            .saturating_sub(counts.ready_targets),
-        counts.ready_targets,
-    )
+    assert_eq!(counts.ready_targets, counts.maintenance_targets);
+    counts.maintenance_targets
 }
 /// A file written in the generation a capture seals, and that capture. A
 /// reader holds the generation when `hold`.
@@ -81,7 +78,7 @@ fn settle_while_held(
     let (reader, open) = (reader.unwrap(), unlink(&db, &file, true).unwrap());
     kernel_close_open_file(&db, open).unwrap();
     assert!(idle(&db), "close parks the sealed layer cleanup");
-    assert_eq!(waiting(&db), (1, 0));
+    assert_eq!(waiting(&db), 1);
 
     settle(&db, capture);
     let ends = idle(&db);
@@ -99,8 +96,7 @@ fn settle_while_held(
         "{label} while the reader holds the generation: the drain does not end"
     );
     assert_eq!(
-        held,
-        (settled_parked, 0),
+        held, settled_parked,
         "{label}: the sealed layer cleanup stays parked"
     );
     assert_eq!(
@@ -116,8 +112,7 @@ fn settle_while_held(
         "{label}: the reader's release ends in an idle engine"
     );
     assert_eq!(
-        after_release,
-        (0, 0),
+        after_release, 0,
         "{label}: the release woke the parked cleanup"
     );
     assert_eq!(
@@ -171,12 +166,11 @@ fn a_released_reader_does_not_wake_an_orphan_while_the_capture_still_awaits_its_
     let end = db.resources().unwrap();
 
     assert!(ends, "a release before the install: the drain does not end");
-    assert_eq!(before, (1, 0), "the cleanup stays parked until the install");
+    assert_eq!(before, 1, "the cleanup stays parked until the install");
     assert_eq!(cells, 1, "the sealed payload waits for the install");
     assert!(installed);
     assert_eq!(
-        after,
-        (0, 0),
+        after, 0,
         "the install woke it, nothing else held the generation"
     );
     assert_eq!(
@@ -197,7 +191,7 @@ fn install_wakes_an_orphan_that_only_the_capture_held_back() {
     let (file, capture, _) = sealed(&db, false);
     let open = unlink(&db, &file, true).unwrap();
     kernel_close_open_file(&db, open).unwrap();
-    let parked = idle(&db) && waiting(&db) == (1, 0);
+    let parked = idle(&db) && waiting(&db) == 1;
     let cells = db.resources().unwrap().counts.payload_cells;
 
     db.install(capture, [166; 32]).unwrap();
@@ -209,8 +203,7 @@ fn install_wakes_an_orphan_that_only_the_capture_held_back() {
     assert_eq!(cells, 1);
     assert!(installed);
     assert_eq!(
-        after,
-        (0, 0),
+        after, 0,
         "no reader holds the generation: the install woke it"
     );
     assert_eq!(

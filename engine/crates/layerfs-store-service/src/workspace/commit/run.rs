@@ -252,6 +252,14 @@ impl BoundWorkspace {
                     .map_err(CommitError::Owner)
             })?;
             retained.capture = Some(capture);
+            // No maintenance step runs from here to this call's end, so none
+            // drops a row the capture reads. A captured construction holds
+            // its own until its readers are released (`captured.rs`).
+            let _sweep_hold = self
+                .job(|job_client: &crate::OwnerClient, job_route| {
+                    job_client.hold_capture(job_route)
+                })
+                .map_err(CommitError::Owner)?;
             if capture.base_root != local.to_bytes() || original_base.identity().0 != local {
                 return Err(CommitError::Context(
                     "capture differs from bound history root",

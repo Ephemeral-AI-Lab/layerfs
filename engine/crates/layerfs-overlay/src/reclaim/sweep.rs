@@ -66,7 +66,6 @@ impl SweepState {
 enum Progress {
     Done,
     More,
-    Parked,
 }
 
 /// The payload cells a file of this size has at most.
@@ -119,20 +118,13 @@ impl Overlay {
             None => Ok(0),
         }
     }
-    fn save_sweep(
-        &self,
-        serial: i64,
-        target: i64,
-        state: &SweepState,
-        ready: bool,
-    ) -> OverlayResult<()> {
+    fn save_sweep(&self, serial: i64, target: i64, state: &SweepState) -> OverlayResult<()> {
         self.execute(
             StatementKind::Reclaim,
-            "INSERT INTO cleanup_task(kind,resource,target,phase,cursor,aux,bound,name,ready)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,X'',?8)
+            "INSERT INTO cleanup_task(kind,resource,target,phase,cursor,aux,bound,name)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,X'')
             ON CONFLICT(kind,resource,target) DO UPDATE SET phase=excluded.phase,
-            cursor=excluded.cursor,aux=excluded.aux,bound=excluded.bound,
-            ready=excluded.ready",
+            cursor=excluded.cursor,aux=excluded.aux,bound=excluded.bound",
             &[
                 &SWEEP,
                 &serial,
@@ -141,23 +133,20 @@ impl Overlay {
                 &state.cursor,
                 &state.aux,
                 &state.bound,
-                &i64::from(ready),
             ],
             64,
         )?;
-        if ready {
-            self.maintenance_ready.set(true);
-        }
+        self.maintenance_ready.set(true);
         Ok(())
     }
     pub(crate) fn enqueue_remove_layer(&self, serial: i64, gen: i64) -> OverlayResult<()> {
         let phase = REMOVE_CELLS;
         self.execute(
             StatementKind::Reclaim,
-            "INSERT INTO cleanup_task(kind,resource,target,phase,cursor,aux,bound,name,ready)
-            VALUES(?1,?2,?3,?4,0,-1,0,X'',1)
+            "INSERT INTO cleanup_task(kind,resource,target,phase,cursor,aux,bound,name)
+            VALUES(?1,?2,?3,?4,0,-1,0,X'')
             ON CONFLICT(kind,resource,target) DO UPDATE SET phase=?4,cursor=0,aux=-1,
-            bound=0,ready=1 WHERE cleanup_task.phase<?4",
+            bound=0 WHERE cleanup_task.phase<?4",
             &[&SWEEP, &serial, &gen, &phase],
             48,
         )?;
@@ -173,16 +162,9 @@ impl Overlay {
             |r| r.get::<_, i64>(0),
         )
     }
-    fn queue_release_layer(&self, serial: i64, gen: i64) -> OverlayResult<()> {
-        if gen > 0 && self.generation_awaited(gen)? {
-            self.save_sweep(serial, gen, &SweepState::remove(), false)
-        } else {
-            self.enqueue_remove_layer(serial, gen)
-        }
-    }
     pub(crate) fn enqueue_orphan_release(&self, serial: i64, orphan: &Orphan) -> OverlayResult<()> {
         for gen in self.release_layers(serial, orphan)? {
-            self.queue_release_layer(serial, gen)?;
+            self.enqueue_remove_layer(serial, gen)?;
         }
         self.drop_orphan(serial)
     }
@@ -195,11 +177,11 @@ impl Overlay {
     ) -> OverlayResult<()> {
         self.execute(
             StatementKind::Reclaim,
-            "INSERT INTO cleanup_task(kind,resource,target,phase,cursor,aux,bound,name,ready)
-            VALUES(?1,?2,?3,?4,?5,-1,?6,X'',1)
+            "INSERT INTO cleanup_task(kind,resource,target,phase,cursor,aux,bound,name)
+            VALUES(?1,?2,?3,?4,?5,-1,?6,X'')
             ON CONFLICT(kind,resource,target) DO UPDATE SET
             phase=?4,cursor=min(cleanup_task.cursor,excluded.cursor),aux=-1,
-            bound=min(cleanup_task.bound,excluded.bound),ready=1
+            bound=min(cleanup_task.bound,excluded.bound)
             WHERE cleanup_task.phase<?7",
             &[
                 &SWEEP,
@@ -254,18 +236,16 @@ impl Overlay {
         let layers = self.release_layers(serial, &orphan)?;
         let mut totals = (0_u64, 0_u64);
         for gen in layers {
-            if gen > 0 && self.generation_awaited(gen)? {
-                self.save_sweep(serial, gen, &SweepState::remove(), false)?;
-                continue;
-            }
-            if page.rows == 0 {
+            // A layer that is still a Commit's input waits in the queue, which
+            // takes no step while that input is out.
+            if page.rows == 0 || (gen > 0 && self.generation_awaited(gen)?) {
                 self.enqueue_remove_layer(serial, gen)?;
                 continue;
             }
             let mut state = SweepState::remove();
             let done = self.sweep_layer_stages(serial, gen, &mut state, page, &mut totals)?;
             if !done {
-                self.save_sweep(serial, gen, &state, true)?;
+                self.save_sweep(serial, gen, &state)?;
             }
         }
         self.drop_orphan(serial)
@@ -582,9 +562,6 @@ impl Overlay {
         totals: &mut (u64, u64),
     ) -> OverlayResult<Progress> {
         let (serial, gen) = (item.resource, item.target);
-        if gen > 0 && self.generation_awaited(gen)? {
-            return Ok(Progress::Parked);
-        }
         let done = self.sweep_layer_stages(serial, gen, state, page, totals)?;
         Ok(if done { Progress::Done } else { Progress::More })
     }
@@ -614,11 +591,7 @@ impl Overlay {
                 Ok((totals.0, totals.1, true))
             }
             Progress::More => {
-                self.save_sweep(item.resource, item.target, &state, true)?;
-                Ok((totals.0, totals.1, false))
-            }
-            Progress::Parked => {
-                self.save_sweep(item.resource, item.target, &state, false)?;
+                self.save_sweep(item.resource, item.target, &state)?;
                 Ok((totals.0, totals.1, false))
             }
         }

@@ -106,6 +106,10 @@ pub struct CapturedConstruction {
     pub release_error: Option<OwnerError>,
     /// Both threads' hand-over walls of the pipeline, once it ran.
     pub handoff: CommitHandoff,
+    /// The Commit's hold on the Workspace's maintenance from its capture
+    /// while a captured owner here is not known released: no step drops a
+    /// row the reader reads, whatever happens to the mount meanwhile.
+    pub(crate) maintenance: Option<crate::MaintenanceHold>,
 }
 /// Hand-off call walls between the construct producer thread and the Save
 /// thread during one pipelined Commit. The two threads' walls overlap each

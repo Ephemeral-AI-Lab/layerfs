@@ -5,15 +5,18 @@ pub(crate) const FOLD: i64 = 1;
 pub(crate) const RETIRE: i64 = 2;
 pub(crate) const OPERATION_RECORD: i64 = 3;
 pub(crate) const SWEEP: i64 = 4;
-pub(crate) const WAKE_GENERATION: i64 = 5;
-/// The next ready item after the one served last, or the first of all when
-/// none follows it. The second part runs only when the first gave no row.
+// These four are every maintenance kind, the only values the schema's
+// `cleanup_task.kind` CHECK admits (`kinds` below). No item waits on a
+// Commit's input: no step runs while one is out (`Overlay::maintain`), so
+// none is ever parked and none is woken.
+/// The next item after the one served last, or the first of all when none
+/// follows it, in key order. The second part runs only when the first gave
+/// no row.
 const READY: &str = "SELECT * FROM (SELECT kind,resource,target,phase,cursor,aux,bound,name
-    FROM cleanup_task INDEXED BY cleanup_task_ready
-    WHERE ready=1 AND (kind,resource,target)>(?1,?2,?3) ORDER BY kind,resource,target LIMIT 1)
+    FROM cleanup_task WHERE (kind,resource,target)>(?1,?2,?3)
+    ORDER BY kind,resource,target LIMIT 1)
     UNION ALL SELECT * FROM (SELECT kind,resource,target,phase,cursor,aux,bound,name
-    FROM cleanup_task INDEXED BY cleanup_task_ready
-    WHERE ready=1 ORDER BY kind,resource,target LIMIT 1) LIMIT 1";
+    FROM cleanup_task ORDER BY kind,resource,target LIMIT 1) LIMIT 1";
 /// What a step of an orphan or of a layer's retirement may still drop:
 /// stored payload, and rows of any kind. The statements select one whole
 /// page; a caller that has spent part of it drops fewer.
@@ -159,24 +162,23 @@ impl Overlay {
         )?;
         Ok(())
     }
-    pub(crate) fn hold_item(&self, item: &Item) -> OverlayResult<()> {
-        self.execute(
-            StatementKind::Reclaim,
-            "UPDATE cleanup_task SET ready=0
-            WHERE kind=?1 AND resource=?2 AND target=?3",
-            &[&item.kind, &item.resource, &item.target],
-            32,
-        )?;
-        Ok(())
+    /// Whether generation `gen` is still a Commit's input: a capture has not
+    /// settled it, or a captured reader holds it.
+    pub(crate) fn generation_awaited(&self, gen: i64) -> OverlayResult<bool> {
+        Ok(self.state()?.captured.is_some_and(|g| g.0 == gen)
+            || self
+                .open
+                .borrow()
+                .captured_generations
+                .rows
+                .contains_key(&gen))
     }
-    pub(crate) fn generation_held(&self, generation: i64) -> OverlayResult<bool> {
-        self.available()?;
-        Ok(self
-            .open
-            .borrow()
-            .captured_generations
-            .rows
-            .contains_key(&generation))
+    /// Whether no step may run now: a Commit's input is out, an unsettled
+    /// capture or a captured reader. The owner holds maintenance over the
+    /// same span (`MaintenanceHold`); this keeps a direct caller as safe.
+    fn maintenance_paused(&self) -> OverlayResult<bool> {
+        Ok(self.state()?.captured.is_some()
+            || !self.open.borrow().captured_generations.rows.is_empty())
     }
     /// One weighted live-state maintenance turn. It never waits, processes a
     /// whole payload, retries a failure or scans a held population. The daemon
@@ -184,6 +186,12 @@ impl Overlay {
     pub fn maintain(&self, after: MaintenanceCursor) -> OverlayResult<Option<MaintenanceStep>> {
         self.available()?;
         if !self.maintenance_ready.get() && !self.releases_waiting() {
+            return Ok(None);
+        }
+        // Nothing is lost: what is queued stays ready for the first turn
+        // after the pause. Waiting releases still run: they drop only rows
+        // no capture reads, and queue the layers one still does.
+        if !self.releases_waiting() && self.maintenance_paused()? {
             return Ok(None);
         }
         self.atomic_cleanup(|| {
@@ -214,20 +222,13 @@ impl Overlay {
                 self.forget_touched()?;
                 return Ok(None);
             };
-            let (rows, bytes, done) =
-                if matches!(item.kind, FOLD | RETIRE) && self.generation_held(item.target)? {
-                    self.hold_item(&item)?;
-                    (0, 0, false)
-                } else {
-                    match item.kind {
-                        FOLD => self.fold_namespace(&item)?,
-                        RETIRE => self.retire_generation(&item)?,
-                        OPERATION_RECORD => self.clean_operation_record(&item)?,
-                        SWEEP => self.maintain_sweep(&item, PAGE)?,
-                        WAKE_GENERATION => self.wake_generation_step(&item)?,
-                        _ => return Err(OverlayError::Invalid("maintenance kind")),
-                    }
-                };
+            let (rows, bytes, done) = match item.kind {
+                FOLD => self.fold_namespace(&item)?,
+                RETIRE => self.retire_generation(&item)?,
+                OPERATION_RECORD => self.clean_operation_record(&item)?,
+                SWEEP => self.maintain_sweep(&item, PAGE)?,
+                _ => return Err(OverlayError::Invalid("maintenance kind")),
+            };
             Ok(Some(MaintenanceStep {
                 cursor: item.key(),
                 work: ReclaimStep {
@@ -238,31 +239,26 @@ impl Overlay {
             }))
         })
     }
-    /// Makes ready what waited for `gen`, once nothing awaits it: the job that
-    /// settles its capture and the last reader's release both call this, and
-    /// the later of the two wakes.
-    pub(crate) fn wake_generation(&self, gen: i64) -> OverlayResult<()> {
-        if gen != 0 && !self.generation_awaited(gen)? {
-            let waiting = self.query(
-                StatementKind::Reclaim,
-                "SELECT 1 FROM cleanup_task INDEXED BY cleanup_task_generation
-                WHERE ready=0 AND target=?1 LIMIT 1",
-                &[&gen],
-                8,
-                |r| r.get::<_, i64>(0),
-            )?;
-            if !waiting.is_empty() {
-                self.execute(
-                    StatementKind::Reclaim,
-                    "INSERT INTO cleanup_task(kind,resource,target,ready,phase,cursor,aux,bound,name)
-                    VALUES(?1,0,?2,1,0,0,-1,0,X'')
-                    ON CONFLICT(kind,resource,target) DO UPDATE SET ready=1,cursor=0,aux=-1",
-                    &[&WAKE_GENERATION, &gen],
-                    16,
-                )?;
-                self.maintenance_ready.set(true);
-            }
-        }
-        Ok(())
+}
+
+#[cfg(test)]
+mod kinds {
+    use super::{FOLD, OPERATION_RECORD, RETIRE, SWEEP};
+
+    /// The fixed list of maintenance kinds. A fifth kind (a parked or waking
+    /// state) must not come back, in the constants or in the schema.
+    #[test]
+    fn exactly_four_kinds_and_no_parked_state() {
+        assert_eq!([FOLD, RETIRE, OPERATION_RECORD, SWEEP], [1, 2, 3, 4]);
+        let schema = include_str!("../../sql/schema.sql");
+        let table = schema
+            .split("CREATE TABLE cleanup_task (")
+            .nth(1)
+            .and_then(|rest| rest.split(") STRICT").next())
+            .expect("cleanup_task table");
+        assert!(table.contains("CHECK(kind BETWEEN 1 AND 4)"), "{table}");
+        assert!(!table.contains("ready"), "{table}");
+        assert!(!schema.contains("cleanup_task_ready"));
+        assert!(!schema.contains("cleanup_task_generation"));
     }
 }

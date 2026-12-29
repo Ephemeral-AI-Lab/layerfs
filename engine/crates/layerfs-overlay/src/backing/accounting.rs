@@ -22,6 +22,8 @@ pub struct StoredCounts {
     /// Pending reply tickets, held in the engine's memory.
     pub reply_tickets: u64,
     pub maintenance_targets: u64,
+    /// The queued targets a step may take: every one, since none is parked
+    /// (a Commit's input pauses the whole queue instead).
     pub ready_targets: u64,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -47,7 +49,7 @@ const COUNTS: &str = "SELECT
     ?3,
     ?4,
     (SELECT count(*) FROM cleanup_task),
-    (SELECT coalesce(sum(ready),0) FROM cleanup_task),
+    (SELECT count(*) FROM cleanup_task),
     (SELECT count(*) FROM fs_data_ref),
     (SELECT count(*) FROM fs_digest),
     (SELECT count(*) FROM fs_predecessor)";

@@ -39,9 +39,11 @@ pub struct Shared {
     /// is refused with it, and only a terminal close ends the Workspace. Set
     /// under the lock, read without it.
     pub broken: OnceLock<Arc<OwnerError>>,
-    /// Live maintenance holds (`hold.rs`): while any is taken, no step of
-    /// queued maintenance runs. Outside the lock, so a hold lands while the
-    /// reclaim thread keeps retaking it and stops it at its next step.
+    /// Live maintenance holds (`hold.rs`) in the bits below [`DEFERRED`],
+    /// and the [`DEFERRED`] and [`RETIRED`] marks: while any hold is taken or
+    /// the connection is retired, no step of queued maintenance runs.
+    /// Outside the lock, so a hold or a retirement lands while the reclaim
+    /// thread keeps retaking it and stops it at its next step.
     pub held: AtomicU32,
     /// Foreground jobs and reply attempts waiting for the lock: the reclaim
     /// thread takes no step while any waits (`reclaim::step::turn`).
@@ -51,22 +53,24 @@ pub struct Shared {
     pub parked: AtomicBool,
     /// The Workspace is in the reclaim thread's queue.
     pub queued: AtomicBool,
-    /// The connection is closing: never queued again.
-    pub retired: AtomicBool,
-    /// A deferred job readied maintenance (a Commit's release, a terminal
-    /// close): no step runs until a later job, reply attempt, `reclaim` or
-    /// an ending hold hands the queue over. An observation does not.
-    pub deferred: AtomicBool,
     pub reclaimer: Arc<Reclaimer>,
 }
+/// The mark of [`Shared::held`] a deferred job leaves when it readied
+/// maintenance (a Commit's release, a terminal close): no step runs until a
+/// later job, reply attempt, `reclaim` or an ending terminal hold hands the
+/// queue over. An observation does not. A mutation short of room still runs
+/// the queue (`reclaim::step::make_room`).
+pub const DEFERRED: u32 = 1 << 30;
+/// The mark of [`Shared::held`] that retires the connection: it is closing
+/// or its publication is revoked, and it is never queued again. Set without
+/// the lock, so terminal suppression never waits for a job or a step.
+pub const RETIRED: u32 = 1 << 31;
 impl Shared {
     pub fn new(namespace: i64, reclaimer: Arc<Reclaimer>) -> Self {
         Self {
             namespace,
             parked: AtomicBool::new(false),
             queued: AtomicBool::new(false),
-            retired: AtomicBool::new(false),
-            deferred: AtomicBool::new(false),
             reclaimer,
             route: OnceLock::new(),
             state: Mutex::new(State {
@@ -197,8 +201,33 @@ impl Shared {
     }
     /// Gives the reclaim thread the queue, what a deferred job left included.
     pub fn hand_over(self: &Arc<Self>) {
-        self.deferred.store(false, Ordering::Release);
+        self.defer(false);
         self.hand_back(true);
+    }
+    /// Leaves what a deferred job readied queued, or ends that.
+    pub fn defer(&self, deferred: bool) {
+        if deferred {
+            self.held.fetch_or(DEFERRED, Ordering::AcqRel);
+        } else if self.held.load(Ordering::Acquire) & DEFERRED != 0 {
+            self.held.fetch_and(!DEFERRED, Ordering::AcqRel);
+        }
+    }
+    /// Whether no step may run for a hold or a retirement. What a deferred
+    /// job left does not count.
+    pub fn maintenance_held(&self) -> bool {
+        self.held.load(Ordering::Acquire) & !DEFERRED != 0
+    }
+    /// Whether a step may not run now, for any of the marks.
+    pub fn maintenance_deferred(&self) -> bool {
+        self.held.load(Ordering::Acquire) != 0
+    }
+    /// The connection is closing or revoked: no step and no Mutation,
+    /// Source or readiness job runs again.
+    pub fn retired(&self) -> bool {
+        self.held.load(Ordering::SeqCst) & RETIRED != 0
+    }
+    pub fn retire(&self) {
+        self.held.fetch_or(RETIRED, Ordering::SeqCst);
     }
 }
 pub fn elapsed(start: Instant) -> u64 {

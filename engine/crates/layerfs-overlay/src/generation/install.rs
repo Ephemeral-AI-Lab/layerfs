@@ -25,9 +25,7 @@ impl Overlay {
                 state.captured_revision = None;
                 Ok(())
             })?;
-            self.enqueue(crate::reclaim::RETIRE, 0, capture.generation.0)?;
-            self.wake_generation(capture.generation.0)?;
-            Ok(())
+            self.enqueue(crate::reclaim::RETIRE, 0, capture.generation.0)
         })
     }
     /// Readiness before the one known-install attempt. The daemon fences later

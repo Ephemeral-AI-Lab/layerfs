@@ -141,13 +141,16 @@ impl BoundWorkspace {
             self.commit_admitted(
                 |save, capture, _| {
                     let mut slot = held.borrow_mut();
+                    let construction = slot.insert(CapturedConstruction::default());
+                    construction.maintenance = Some(
+                        self.job(|job_client: &crate::OwnerClient, job_route| {
+                            job_client.hold_capture(job_route)
+                        })
+                        .map_err(CommitError::Owner)?,
+                    );
                     let mut staged = self.store.cache.constructed().ok();
-                    let root = self.construct_captured(
-                        save,
-                        capture,
-                        slot.insert(CapturedConstruction::default()),
-                        staged.as_mut(),
-                    )?;
+                    let root =
+                        self.construct_captured(save, capture, construction, staged.as_mut())?;
                     *constructed.borrow_mut() = staged.map(Arc::new);
                     Ok(root)
                 },
@@ -375,8 +378,16 @@ impl BoundWorkspace {
     /// then the operation owner. A release that is refused or fails stops the
     /// sequence; what it did not release stays named in the receipt. A done
     /// release's receipt is dropped at once. Neither release hands over the
-    /// reclamation it readies: that follows the answer (`reclaim`).
+    /// reclamation it readies: that follows the answer (`reclaim`). The
+    /// Commit's maintenance hold ends once both are released, and stays with
+    /// the custody of an owner that is not.
     pub(super) fn release_captured(&self, held: &mut CapturedConstruction) {
+        self.release_owners(held);
+        if !held.retained() {
+            held.maintenance = None;
+        }
+    }
+    fn release_owners(&self, held: &mut CapturedConstruction) {
         held.custody = None;
         if let Some(reader) = held.reader {
             if !self.released(

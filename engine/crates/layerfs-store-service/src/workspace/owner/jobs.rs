@@ -426,7 +426,7 @@ impl OwnerClient {
     /// A capture waiting for that step must be allowed to give up instead.
     pub(crate) fn retire_maintenance(&self) {
         if let Ok(shared) = self.connection() {
-            shared.retired.store(true, Ordering::SeqCst);
+            shared.retire();
             shared.changed.notify_all();
         }
     }
@@ -442,8 +442,7 @@ impl OwnerClient {
         )
     }
     pub(crate) fn retired(&self) -> bool {
-        self.connection()
-            .map_or(true, |shared| shared.retired.load(Ordering::SeqCst))
+        self.connection().map_or(true, |shared| shared.retired())
     }
     pub(crate) fn cleanup_may_block(&self) -> bool {
         let Ok(shared) = self.connection() else {
@@ -502,7 +501,7 @@ impl OwnerClient {
             .map_err(OwnerError::Overlay);
         let needs_maintenance = db.maintenance_pending();
         let disposals = db.take_open_disposals();
-        shared.deferred.store(false, Ordering::Release);
+        shared.defer(false);
         state.work.reply_attempts = state.work.reply_attempts.saturating_add(1);
         state.work.reply_hold_ns = state.work.reply_hold_ns.saturating_add(elapsed(start));
         let backing = match &result {
@@ -655,7 +654,7 @@ impl<'a> Admitted<'a> {
                 shared.leave(state);
                 return Err(cause);
             }
-            if class != ServiceClass::General && shared.retired.load(Ordering::SeqCst) {
+            if class != ServiceClass::General && shared.retired() {
                 shared.leave(state);
                 return Err(OwnerError::Stopped);
             }
@@ -687,7 +686,7 @@ impl<'a> Admitted<'a> {
             };
             // This is the admission point for the exact local install. Check
             // after readiness, including the fast path that never slept.
-            if ready.is_some() && shared.retired.load(Ordering::SeqCst) {
+            if ready.is_some() && shared.retired() {
                 state.front(ready, &mut fronted, false);
                 shared.leave(state);
                 return Err(OwnerError::Stopped);
@@ -798,7 +797,7 @@ impl<'a> Admitted<'a> {
         // take its next step.
         let hand = queue == Queue::Hand;
         if queue != Queue::Leave {
-            shared.deferred.store(!hand, Ordering::Release);
+            shared.defer(!hand);
         }
         // A mutation is charged against the queue it leaves behind, and helps
         // with it only once the reclaim thread has fallen far behind.

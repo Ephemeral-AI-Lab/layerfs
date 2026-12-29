@@ -45,9 +45,9 @@ impl Reclaimer {
     /// closing or held Workspace is not queued.
     pub fn signal(&self, shared: &Arc<Shared>) {
         let mut queue = self.queue();
+        // `held` with any mark: held, deferred or retired.
         if queue.stopping
-            || shared.retired.load(Ordering::Acquire)
-            || shared.held.load(Ordering::Acquire) != 0
+            || shared.maintenance_deferred()
             || shared.queued.swap(true, Ordering::AcqRel)
         {
             return;
@@ -66,7 +66,7 @@ impl Reclaimer {
     /// reference to it. Waits at most for the step in progress. The caller
     /// holds no Workspace lock.
     pub fn forget(&self, shared: &Shared) {
-        shared.retired.store(true, Ordering::Release);
+        shared.retire();
         let mut queue = self.queue();
         queue
             .ready

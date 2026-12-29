@@ -1153,3 +1153,87 @@ fn retiring_a_held_connection_leaves_other_routes_available() {
     other.close().unwrap();
     fixture.cleanup();
 }
+
+/// The (steps, rows) of one Workspace's maintenance: an observation, which
+/// hands nothing over.
+fn steps(fixture: &support::Fixture, workspace: &BoundWorkspace) -> (u64, u64) {
+    let work = own(fixture, workspace);
+    (work.maintenance_jobs, work.maintenance_rows)
+}
+
+/// A Commit with a sweep queued ahead of it, whose constructor hands the
+/// queue over the ways the daemon can (a terminal hold ends, `reclaim`)
+/// and, with `revoke`, revokes the mount as a forced unmount does before it
+/// detaches. Returns the steps seen before the constructor, inside it once
+/// the reclaim thread had time for its turns, and the Commit's failure.
+fn swept_during_commit(
+    fixture: &support::Fixture,
+    workspace: &BoundWorkspace,
+    revoke: bool,
+) -> ((u64, u64), (u64, u64), Box<CommitFailure>) {
+    let route = workspace.route();
+    let hold = fixture.owner.client().hold_maintenance(route).unwrap();
+    churn(workspace, 9800, "swept.bin");
+    let before = steps(fixture, workspace);
+    let mut inside = None;
+    let failure = workspace
+        .commit(|_, _, _| {
+            if revoke {
+                workspace.revoke_publication();
+            }
+            drop(hold);
+            workspace.reclaim().unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            inside = Some(steps(fixture, workspace));
+            Err(CommitError::Context("held"))
+        })
+        .expect_err("the constructor failed");
+    (before, inside.expect("constructed"), failure)
+}
+
+/// From its capture to its answer a Commit holds the Workspace's queued
+/// maintenance: no step runs, not even one that would find nothing to do,
+/// though the queue is handed over meanwhile. After the answer it drains.
+#[test]
+fn a_commit_holds_every_maintenance_step_from_its_capture_to_its_answer() {
+    std::env::set_var("TMPDIR", env!("CARGO_TARGET_TMPDIR"));
+    let fixture = fixture("commit-sweep-hold");
+    let workspace = bound(&fixture, 74);
+    let (before, inside, failure) = swept_during_commit(&fixture, &workspace, false);
+    assert!(failure.locally_settled, "{failure:?}");
+    assert_eq!(inside, before, "a step ran while the Commit was out");
+    workspace.reclaim().unwrap();
+    until("the sweep runs after the Commit", || {
+        steps(&fixture, &workspace).1 - before.1 >= SMALL as u64 * ROWS
+    });
+    drained(&workspace);
+    assert!(fixture
+        .owner
+        .client()
+        .maintenance_failure()
+        .unwrap()
+        .is_none());
+    workspace.close().unwrap();
+    fixture.cleanup();
+}
+
+/// A forced unmount revokes the mount while the Commit runs, before it
+/// detaches: that ends nothing the Commit holds. No step runs while it is
+/// out, nor after its answer on the revoked mount, and close deletes the
+/// queue with the file.
+#[test]
+fn a_forced_revocation_during_a_commit_runs_no_step_of_its_queue() {
+    std::env::set_var("TMPDIR", env!("CARGO_TARGET_TMPDIR"));
+    let fixture = fixture("commit-sweep-revoked");
+    let workspace = bound(&fixture, 75);
+    let (before, inside, failure) = swept_during_commit(&fixture, &workspace, true);
+    assert!(!failure.locally_settled, "{failure:?}");
+    assert_eq!(inside, before, "a step ran while the Commit was out");
+    let _ = workspace.reclaim();
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(steps(&fixture, &workspace), before);
+    let _ = workspace.close();
+    drop(workspace);
+    assert_eq!(maintenance(&fixture).1, before.1);
+    fixture.cleanup();
+}

@@ -1,5 +1,12 @@
-//! A terminal unmount's hold on a Workspace's queued maintenance (#679), and
-//! a merged Commit's hold on its mutations.
+//! A terminal unmount's hold on a Workspace's queued maintenance (#679), a
+//! Commit's hold on it from its capture to the release of its last captured
+//! reader (#469 Step 9), and a merged Commit's hold on its mutations.
+//!
+//! A Commit's hold keeps every step off the rows its capture and its
+//! readers read, whatever else the Workspace does meanwhile: a forced
+//! unmount that revokes or detaches it does not end the hold, which goes
+//! only with the Commit's custody of its captured owners. Dropping it hands
+//! nothing over that the Commit's releases left for after its answer.
 //!
 //! The reclamation a Commit leaves queued drops rows of the Workspace's own
 //! overlay file, which terminal close deletes as a whole. While a hold is
@@ -7,7 +14,7 @@
 //! unmount pays only for its own work. Dropping the last hold runs nothing on
 //! its thread; it hands the queue back to the reclaim thread, so a Workspace
 //! that stays bound (a refused unmount) still reclaims while idle.
-use super::super::state::Shared;
+use super::super::state::{Shared, DEFERRED};
 use crate::{OwnerClient, OwnerError};
 use layerfs_overlay::OverlayError;
 use layerfs_vfs::Route;
@@ -16,16 +23,27 @@ use std::sync::{Arc, Weak};
 
 /// Held while it lives. It keeps no connection alive: a Workspace retired
 /// meanwhile is released as it would be without it.
+#[derive(Debug)]
 #[must_use = "the hold ends when it is dropped"]
 pub struct MaintenanceHold {
     shared: Weak<Shared>,
+    /// A terminal hold's end hands the whole queue over; a Commit's leaves
+    /// what its deferred releases readied for `reclaim`.
+    hands_over: bool,
 }
 impl OwnerClient {
     /// Holds the queued maintenance of the Workspace at `route` until the
     /// returned hold is dropped. Holds count, so concurrent ones nest.
     pub fn hold_maintenance(&self, route: Route) -> Result<MaintenanceHold, OwnerError> {
+        self.hold(route, true)
+    }
+    /// A Commit's hold, taken once its capture is admitted.
+    pub(crate) fn hold_capture(&self, route: Route) -> Result<MaintenanceHold, OwnerError> {
+        self.hold(route, false)
+    }
+    fn hold(&self, route: Route, hands_over: bool) -> Result<MaintenanceHold, OwnerError> {
         if let Some(pool) = self.roster() {
-            return pool.client(route.namespace())?.hold_maintenance(route);
+            return pool.client(route.namespace())?.hold(route, hands_over);
         }
         let shared = self.connection()?;
         if shared.route.get() != Some(&route) {
@@ -36,6 +54,7 @@ impl OwnerClient {
         shared.held.fetch_add(1, Ordering::AcqRel);
         Ok(MaintenanceHold {
             shared: Arc::downgrade(shared),
+            hands_over,
         })
     }
 }
@@ -84,8 +103,13 @@ impl Drop for MutationHold {
 impl Drop for MaintenanceHold {
     fn drop(&mut self) {
         if let Some(shared) = self.shared.upgrade() {
-            if shared.held.fetch_sub(1, Ordering::AcqRel) == 1 {
-                shared.hand_over();
+            // The last hold ends: the marks above the count stay.
+            if shared.held.fetch_sub(1, Ordering::AcqRel) & (DEFERRED - 1) == 1 {
+                if self.hands_over {
+                    shared.hand_over();
+                } else {
+                    shared.hand_back(true);
+                }
             }
         }
     }
