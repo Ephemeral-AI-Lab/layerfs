@@ -1,11 +1,6 @@
-//! The O(1) admission flag `propose_with_admission` carries for a mapped entry
-//! (one this Save already admitted) must answer exactly what the slot scan it
-//! replaced, `Candidates::admitted_before_save`, answers. Before this fix the
-//! mapped path answered `true` unconditionally; the scan measured the proposal's
-//! own slot and could answer `false`. These tests drive the ring through the
-//! admitted-winner class the selection code reaches when two similar whole files
-//! land in one Save ("an Init of many similar files", #88), and compare the flag
-//! against the scan rather than asserting a hand-picked boolean.
+//! A mapped winner names its original proposal. Its admission flag must
+//! reflect the live ring even after that proposal has been evicted.
+//! Only an unmapped direct hit can use the age of the matching slot.
 use layerfs_content::ObjectId;
 use layerfs_storage::{
     encoding::delta::candidates::Candidates,
@@ -83,7 +78,7 @@ fn mapped_flag_equals_the_scan_for_an_earlier_save_proposal() {
     );
 
     // A winner W of this Save is stored against the proposal and admitted; `admit`
-    // records the proposal's insertion number.
+    // records the proposal's identity.
     let winner = id(2);
     let winner_sig = sig([10, 20, 111, 121, 131, 141, 151, 161]);
     ring.admit(winner, winner_sig, proposal);
@@ -167,5 +162,26 @@ fn mapped_flag_stays_equal_to_the_scan_while_the_save_runs() {
 
     // The loop above already drove the mapped flag against the scan through a
     // busy Save; the this-Save proposal above is refused by both. Together these
-    // pin the invariant that the O(1) flag equals the slot scan it replaced.
+    // check mapped admission against current ring membership.
+}
+
+#[test]
+fn mapped_winner_outlives_its_evicted_proposal() {
+    let store = RingStore(RefCell::new(Vec::new()));
+    let proposal = id(1);
+    let mut ring = loaded_ring(&store, &[(proposal, sig([1, 2, 3, 4, 5, 6, 7, 8]))]);
+    let winner = sig([11, 12, 13, 14, 15, 16, 17, 18]);
+    ring.admit(id(2), winner, proposal);
+    assert_eq!(
+        ring.propose_with_admission(id(9), &winner),
+        Some((proposal, true))
+    );
+    for _ in 0..SLOTS - 1 {
+        ring.insert(id(7), sig([31, 32, 33, 34, 35, 36, 37, 38]));
+    }
+    assert!(!ring.admitted_before_save(proposal));
+    assert_eq!(
+        ring.propose_with_admission(id(9), &winner),
+        Some((proposal, false))
+    );
 }

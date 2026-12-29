@@ -22,27 +22,21 @@ from statistics import median
 # ---- THE CASE -------------------------------------------------------------
 CASE = "save_declared_preflight"
 GOAL = "time_ms"  # time_ms, cpu_ms, peak_memory_mb, idle_memory_mb or disk_kb
-SIZES = {"small": 1000, "large": 6000, "opposite": 1}
+SIZES = {"small": 100, "large": 1000, "opposite": 101}
 ITEM = "file"  # what SIZES counts
 
 
 def setup(data, size):
-    """Not measured: a base project of `size` files, one commit each."""
+    """The opposite case creates new files without declared predecessors."""
+    if size == SIZES["opposite"]:
+        (data / "seed.txt").write_text("base")
+        return
     for i in range(size):
         (data / f"f{i}.txt").write_text(f"file {i}\n")
 
 
 def step(layerfs, mount, size):
-    """Measured: edit every file, then re-save through the mount.
-
-    Editing first gives each file a declared predecessor that resolves to a
-    stored object, so the Save's preflight (declared_acquired) runs for every
-    whole-file object before the ring is asked, the case the review named for
-    an edited file with an eligible predecessor. Both builds save the same
-    bytes, so the answer is the saved tree's digest. For the predecessors-absent
-    case, run the same script against a project whose files are re-saved
-    unchanged: drop the edit loop and the Save still runs the preflight before
-    the ring, paying the probes and computing the signature."""
+    """Edit existing files or create new files, then commit the same bytes."""
     for i in range(size):
         (mount / f"f{i}.txt").write_text(f"file {i} edited\n")
     layerfs("workspace", "commit", "host:w", "-m", "save")
