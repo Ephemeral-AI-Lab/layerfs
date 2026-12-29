@@ -17,26 +17,15 @@
 //! starting a zstd decoder costs more than decoding the small file it reads,
 //! so a burst of concurrent reads leaves its initialized decoders idle for
 //! the next burst rather than tearing them down. It is bounded by
-//! `min(processors, READ_POOL_CAP)` idle decoders: a read burst wider than a
-//! handful of small files at once is rare, and the cap keeps idle memory at
-//! most [`DECODE_WORKSPACE_BYTES`] times [`READ_POOL_CAP`] (8 MiB at the
-//! default) on every machine, instead of growing with the CPU count to 256
-//! MiB on a 256-CPU host. On a host with fewer than [`READ_POOL_CAP`] CPUs the
-//! bound is simply the CPU count. A burst wider than the bound rebuilds its
-//! extra decoders on the next burst; that is the rare case the cap trades
-//! away. At [`DECODE_WORKSPACE_BYTES`] (1 MiB) per region the pool holds at
-//! most 8 MiB idle, resident only after a burst that wide ran.
+//! `min(processors, READ_POOL_CAP)` idle decoders. At 1 MiB per decoder,
+//! this adds at most 7 MiB over the previous single idle workspace.
+//! Wider bursts must rebuild the extra decoders.
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-/// The upper bound on read decoders a pool keeps idle across gaps, applied as
-/// `min(processors, READ_POOL_CAP)`. A read burst wider than this is rare;
-/// capping here keeps idle memory at most 8 MiB (at the default region size)
-/// instead of growing with the CPU count.
+/// Maximum number of idle read decoders, further limited by CPU count.
 pub const READ_POOL_CAP: usize = 8;
 
-/// CPUs this process may use, asked once for the Save pools: on Linux each
-/// question reads the scheduler's affinity and the cgroup's limits from
-/// files. The read pool does not use it; its cap is the fixed [`READ_POOL_CAP`].
+/// Cache the CPU count for both policies to avoid repeated affinity and cgroup queries.
 static PROCESSORS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
 /// Retention policy for an idle [`RegionPool`].
@@ -90,11 +79,11 @@ impl<R> RegionPool<R> {
     where
         R: RegionRetention,
     {
+        let processors =
+            *PROCESSORS.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from));
         let mut regions = self.regions();
         regions.lent = regions.lent.saturating_sub(1);
         regions.idle.extend(region);
-        let processors =
-            *PROCESSORS.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from));
         let bound = if R::KEEP_UP_TO_CAP {
             // a read decoder pool: keep up to min(processors, READ_POOL_CAP)
             // idle decoders, so idle memory stays at most READ_POOL_CAP
@@ -107,6 +96,7 @@ impl<R> RegionPool<R> {
         };
         let keep = bound.min(regions.idle.len());
         let surplus = regions.idle.split_off(keep);
+        drop(regions);
         drop(surplus);
     }
 

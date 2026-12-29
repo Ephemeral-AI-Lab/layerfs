@@ -49,7 +49,7 @@ fn a_borrower_without_a_region_still_ends_its_borrow() {
 }
 
 /// A read burst wider than the bound leaves the bound idle, not the whole
-/// burst and not one: the pool keeps `min(processors, READ_POOL_CAP)` decoders
+/// burst: the pool keeps `min(processors, READ_POOL_CAP)` decoders
 /// across the idle gap (the cap on a wide host, the CPU count on a narrow
 /// one), and the next burst reuses them without reinitialization.
 #[test]
@@ -62,13 +62,9 @@ fn read_decoders_survive_quiescence_up_to_the_cap() {
         .compress(profile, &raw)
         .unwrap();
     let pool = RegionPool::<DecompressionWorkspace>::new();
-    // On a one-processor machine a serial read never lends two at once, so
-    // this would not exercise concurrency; require a second CPU.
+    // These borrowers overlap even on one CPU. In that case exactly one
+    // initialized decoder must survive and be reused.
     let processors = std::thread::available_parallelism().map_or(1, usize::from);
-    assert!(
-        processors >= 2,
-        "needs >=2 CPUs to exercise a concurrent burst"
-    );
     // A burst wider than the cap, so the pool keeps the bound, not the width.
     // The bound is min(processors, READ_POOL_CAP): the cap on a wide host, the
     // CPU count on a narrow one, so the assertion holds on any machine.
