@@ -17,8 +17,7 @@ impl Service {
                     if value.retirement.is_none()
                         && value.activity() != layerfs_protocol::daemon::Activity::Closing
                         && value
-                            .kernel
-                            .block()
+                            .mount_status()
                             .ready
                             .as_ref()
                             .is_some_and(|ready| ready.directory == directory) =>
@@ -82,13 +81,8 @@ impl Service {
         let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
         let binding = bound(&entries, token)?;
         Ok(match &binding.kernel {
-            Kernel::Ready(attached) => Some(attached.session.observer()),
-            Kernel::Leaving(leaving) => Some(leaving.observer.clone()),
-            Kernel::Unattached
-            | Kernel::Attaching
-            | Kernel::Exported(_)
-            | Kernel::ExportLeaving(_)
-            | Kernel::ExportKept(_) => None,
+            Kernel::Ready(attached) => Some(attached.observer.clone()),
+            Kernel::Unattached | Kernel::Exported(_) => None,
         })
     }
 }
@@ -118,7 +112,6 @@ pub(crate) fn reply_token(reply: &Reply) -> Option<WorkspaceToken> {
         | Reply::UnmountedWithCommit(token, _) => Some(*token),
         Reply::Status(value) | Reply::Located(value) => Some(value.token),
         Reply::Ready(value) => Some(value.token),
-        Reply::Retained(value) => Some(value.token),
         Reply::ForceUnmounted(value) => Some(value.token),
         _ => None,
     }

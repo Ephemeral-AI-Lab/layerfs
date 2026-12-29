@@ -11,7 +11,6 @@ use support::fixture::{
 };
 
 const KIND_SWEEP: i64 = 4;
-const KIND_WAKE_GENERATION: i64 = 5;
 const ORPHAN_DOMAIN: i64 = -1;
 const TURNS: usize = 2000;
 
@@ -24,7 +23,6 @@ struct TaskRow {
     cursor: i64,
     aux: i64,
     bound: i64,
-    ready: i64,
 }
 
 fn db_path(temp: &Temp) -> std::path::PathBuf {
@@ -38,7 +36,7 @@ fn open_ro(path: &Path) -> Connection {
 fn read_tasks(conn: &Connection) -> Vec<TaskRow> {
     let mut stmt = conn
         .prepare(
-            "SELECT kind, resource, target, phase, cursor, aux, bound, ready
+            "SELECT kind, resource, target, phase, cursor, aux, bound
              FROM cleanup_task ORDER BY kind, resource, target",
         )
         .unwrap();
@@ -51,7 +49,6 @@ fn read_tasks(conn: &Connection) -> Vec<TaskRow> {
             cursor: r.get(4)?,
             aux: r.get(5)?,
             bound: r.get(6)?,
-            ready: r.get(7)?,
         })
     })
     .unwrap()
@@ -207,18 +204,18 @@ fn setup_unlinked_open_file(
 }
 
 #[test]
-fn schema_is_v41_with_five_cleanup_kinds_and_bound_column() {
+fn schema_is_v42_with_four_cleanup_kinds_and_bound_column() {
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([1; 32]).unwrap();
-    assert_eq!(db.profile().schema_version, 41);
+    assert_eq!(db.profile().schema_version, 42);
     db.close_database().unwrap();
 
     let conn = open_ro(&db_path(&temp));
     let user_version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(user_version, 41);
+    assert_eq!(user_version, 42);
 
     let columns: Vec<String> = conn
         .prepare("PRAGMA table_info(cleanup_task)")
@@ -232,6 +229,7 @@ fn schema_is_v41_with_five_cleanup_kinds_and_bound_column() {
         "cleanup_task columns missing bound: {columns:?}"
     );
 
+    assert!(!columns.iter().any(|c| c == "ready"));
     let ddl: String = conn
         .query_row(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='cleanup_task'",
@@ -240,21 +238,21 @@ fn schema_is_v41_with_five_cleanup_kinds_and_bound_column() {
         )
         .unwrap();
     assert!(
-        ddl.contains("BETWEEN 1 AND 5"),
+        ddl.contains("BETWEEN 1 AND 4"),
         "unexpected cleanup_task CHECK constraint: {ddl}"
     );
 
     let mem = Connection::open_in_memory().unwrap();
     mem.execute_batch(&ddl).unwrap();
-    for kind in 1..=5_i64 {
+    for kind in 1..=4_i64 {
         mem.execute(
-            "INSERT INTO cleanup_task(kind,resource,target,phase,cursor,aux,bound,name,ready)
-             VALUES(?1,1,0,0,-1,-1,0,X'',1)",
+            "INSERT INTO cleanup_task(kind,resource,target,phase,cursor,aux,bound,name)
+             VALUES(?1,1,0,0,-1,-1,0,X'')",
             [kind],
         )
         .unwrap();
     }
-    for invalid in [0_i64, 6, 7, 8, 9, 12] {
+    for invalid in [0_i64, 5, 7, 8, 9, 12] {
         assert!(
             mem.execute(
                 "INSERT INTO cleanup_task(kind,resource,target) VALUES(?1,1,1)",
@@ -457,9 +455,7 @@ fn unified_sweep_covers_hidden_shrink_and_layer_removal_within_bounds() {
         2,
         "expected one unified SWEEP per shrunk file: {tasks:?}"
     );
-    assert!(tasks
-        .iter()
-        .all(|t| t.kind == KIND_SWEEP && t.ready == 1 && t.phase == 0));
+    assert!(tasks.iter().all(|t| t.kind == KIND_SWEEP && t.phase == 0));
     let piece_task = tasks.iter().find(|t| t.resource == pieces_serial).unwrap();
     assert_eq!(piece_task.bound, 10 * 4096);
     let cell_task = tasks.iter().find(|t| t.resource == 8).unwrap();
@@ -489,7 +485,7 @@ fn unified_sweep_covers_hidden_shrink_and_layer_removal_within_bounds() {
     assert!(
         remove_tasks
             .iter()
-            .all(|t| t.kind == KIND_SWEEP && t.ready == 1 && t.phase >= 3),
+            .all(|t| t.kind == KIND_SWEEP && t.phase >= 3),
         "expected unified layer-remove SWEEP tasks: {remove_tasks:?}"
     );
     drop(conn);
@@ -513,8 +509,8 @@ fn unified_sweep_covers_hidden_shrink_and_layer_removal_within_bounds() {
 }
 
 #[test]
-fn captured_generation_parks_sweep_and_wakes_via_wake_generation() {
-    let park_scenario = |db: &Overlay, seed: u8| {
+fn capture_and_readers_hold_the_queue_without_wake_items() {
+    let hold_scenario = |db: &Overlay, seed: u8| {
         db.open_workspace([seed; 32]).unwrap();
         let source = db.acquire_base_source(1).unwrap();
         let mut file = File::new(db, source, 7, Vec::new());
@@ -539,31 +535,30 @@ fn captured_generation_parks_sweep_and_wakes_via_wake_generation() {
     };
 
     // Snapshot immediately after closing the handle while capture and reader await gen 1.
-    let parked_snap = Temp::new();
-    let db = parked_snap.db();
-    let (_cap, _reader) = park_scenario(&db, 11);
+    let held_snap = Temp::new();
+    let db = held_snap.db();
+    let (_cap, _reader) = hold_scenario(&db, 11);
     db.close_database().unwrap();
-    let conn = open_ro(&db_path(&parked_snap));
+    let conn = open_ro(&db_path(&held_snap));
     assert_eq!(
         read_tasks(&conn),
-        vec![TaskRow {
+        [-1, 1, 2].map(|target| TaskRow {
             kind: KIND_SWEEP,
             resource: 7,
-            target: 1,
+            target,
             phase: 3,
             cursor: 0,
             aux: -1,
-            bound: 0,
-            ready: 0,
-        }]
+            bound: 0
+        })
     );
     assert_eq!(read_data_gens(&conn, 7), vec![1]);
     drop(conn);
 
-    // Snapshot right after releasing the reader following install: WAKE_GENERATION (kind=5) queued.
+    // Install enqueues retirement. Reader release needs no task of its own.
     let wake_snap = Temp::new();
     let db = wake_snap.db();
-    let (capture, reader) = park_scenario(&db, 12);
+    let (capture, reader) = hold_scenario(&db, 12);
     db.install(capture, [13; 32]).unwrap();
     maintain_all(&db);
     assert_eq!(db.resources().unwrap().counts.payload_cells, 1);
@@ -575,17 +570,17 @@ fn captured_generation_parks_sweep_and_wakes_via_wake_generation() {
     db.close_database().unwrap();
     let conn = open_ro(&db_path(&wake_snap));
     let tasks = read_tasks(&conn);
-    assert!(
-        tasks.iter().any(|t| {
-            t.kind == KIND_WAKE_GENERATION && t.resource == 0 && t.target == 1 && t.ready == 1
-        }),
-        "expected WAKE_GENERATION(kind=5, target=1, ready=1), got {tasks:?}"
-    );
-    assert!(
+    assert_eq!(
         tasks
             .iter()
-            .any(|t| t.kind == KIND_SWEEP && t.resource == 7 && t.target == 1 && t.ready == 0),
-        "expected parked SWEEP before wake runs, got {tasks:?}"
+            .map(|t| (t.kind, t.resource, t.target))
+            .collect::<Vec<_>>(),
+        [
+            (2, 0, 1),
+            (KIND_SWEEP, 7, -1),
+            (KIND_SWEEP, 7, 1),
+            (KIND_SWEEP, 7, 2)
+        ]
     );
     drop(conn);
 
@@ -593,7 +588,7 @@ fn captured_generation_parks_sweep_and_wakes_via_wake_generation() {
     for (seed, fail_capture) in [(14, false), (15, true)] {
         let temp = Temp::new();
         let db = temp.db();
-        let (capture, reader) = park_scenario(&db, seed);
+        let (capture, reader) = hold_scenario(&db, seed);
         if fail_capture {
             db.resolve_failed_capture(capture).unwrap();
         } else {
@@ -622,7 +617,7 @@ fn captured_generation_parks_sweep_and_wakes_via_wake_generation() {
 
     let rev = Temp::new();
     let db = rev.db();
-    let (capture, reader) = park_scenario(&db, 16);
+    let (capture, reader) = hold_scenario(&db, 16);
     db.release_captured_reader(reader).unwrap();
     maintain_all(&db);
     assert_eq!(db.resources().unwrap().counts.payload_cells, 1);
@@ -717,20 +712,11 @@ fn disk_full_preserves_custody_and_recovers_sweep_after_space_returns() {
         file.expect
     );
 
-    // Explicit maintenance frees pages held by queued dummy removals.
-    maintain_all(&db);
-    assert!(
-        db.pages().unwrap().1 > 0,
-        "expected freed pages after sweep"
-    );
-
-    // Subsequent explicit close succeeds and parks SWEEP behind the held generation.
-    kernel_close_open_file(&db, open).unwrap();
-    assert_eq!(db.resources().unwrap().open.orphan_files, 0);
-    assert_eq!(db.resources().unwrap().open.generation_waits, 0);
+    // Even a full disk cannot trigger a sweep behind a reader.
+    assert_eq!(maintain_all(&db), 0);
     db.release_base_source(source).unwrap();
     db.install(capture, [22; 32]).unwrap();
-    maintain_all(&db);
+    assert_eq!(maintain_all(&db), 0);
     assert_eq!(
         db.read_captured(reader, ORPHAN, 0, 131_072)
             .unwrap()
@@ -739,6 +725,13 @@ fn disk_full_preserves_custody_and_recovers_sweep_after_space_returns() {
         file.expect
     );
     db.release_captured_reader(reader).unwrap();
+    maintain_all(&db);
+    assert!(
+        db.pages().unwrap().1 > 0,
+        "expected freed pages after sweep"
+    );
+    assert_eq!(read_full_view(&db, open), file.expect);
+    kernel_close_open_file(&db, open).unwrap();
     maintain_all(&db);
     let end = db.resources().unwrap();
     assert_eq!(
@@ -842,5 +835,44 @@ fn s4_generation_waits_stays_zero_and_open_requires_live_mount() {
     db.release_captured_reader(reader).unwrap();
     maintain_all(&db);
     assert_eq!(db.resources().unwrap().open.generation_waits, 0);
+    assert_eq!(db.resources().unwrap().counts.maintenance_targets, 0);
+}
+
+#[test]
+fn a_reader_of_an_older_generation_holds_the_entire_queue() {
+    let temp = Temp::new();
+    let db = temp.db();
+    db.open_workspace([45; 32]).unwrap();
+    let source = db.acquire_base_source(1).unwrap();
+    File::new(&db, source, 7, Vec::new()).write(0, b"sealed bytes");
+    db.release_base_source(source).unwrap();
+    let first = db.capture().unwrap();
+    let reader = db.acquire_captured_reader(first, 1).unwrap();
+    db.install(first, [46; 32]).unwrap();
+
+    let source = db.acquire_base_source(2).unwrap();
+    let mut unrelated = File::new(&db, source, 8, Vec::new());
+    for cell in 0..64_u64 {
+        unrelated.write(cell * 4096, &pattern(4096, cell as u8));
+    }
+    unrelated.resize(0);
+    db.release_base_source(source).unwrap();
+    let second = db.capture().unwrap();
+    let later = db.acquire_captured_reader(second, 2).unwrap();
+    db.resolve_failed_capture(second).unwrap();
+    db.release_captured_reader(later).unwrap();
+
+    let held = db.resources().unwrap().counts;
+    assert_eq!((held.maintenance_targets, held.ready_targets), (3, 0));
+    assert_eq!(maintain_all(&db), 0);
+    assert_eq!(db.resources().unwrap().counts, held);
+    assert!(!db.capture_ready().unwrap());
+    assert_eq!(
+        db.read_captured(reader, 7, 0, 32).unwrap().unwrap().data,
+        b"sealed bytes"
+    );
+    db.release_captured_reader(reader).unwrap();
+    assert!(maintain_all(&db) > 0);
+    assert!(db.capture_ready().unwrap());
     assert_eq!(db.resources().unwrap().counts.maintenance_targets, 0);
 }

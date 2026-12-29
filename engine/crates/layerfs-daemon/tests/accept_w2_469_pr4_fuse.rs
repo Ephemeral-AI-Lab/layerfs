@@ -181,9 +181,6 @@ fn force_unmount_with_held_cwd_or_descriptor_is_one_shot_without_residue() {
                 }
                 other => deviations.push(format!("{mode}: unexpected reply {other:?}")),
             },
-            Err(Failure::Retained(custody)) => {
-                deviations.push(format!("{mode}: terminal unmount retained {custody:?}"));
-            }
             Err(other) => deviations.push(format!("{mode}: terminal unmount failed {other:?}")),
         }
         if mount_entry(&directory).is_some() {

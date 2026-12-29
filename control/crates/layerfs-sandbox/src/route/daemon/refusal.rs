@@ -4,7 +4,6 @@
 //! answer values (mounted, status, Commit, unmount) are the workspace
 //! crate's (`machine/values.rs`).
 use crate::{OperationCause, OperationFailure};
-use layerfs_protocol::daemon::TeardownStage;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 
 /// A daemon control refusal with its stable code, when the failure is one.
@@ -37,51 +36,6 @@ pub fn refusal(failure: &OperationFailure) -> Option<SdkRefusal> {
                 answer = layerfs_home::reply::outcome::with_next(answer, "published", id);
             }
             Some(answer)
-        }
-        // A terminal step the daemon stopped after effects. Its stage is the
-        // one fact a later `force` is judged by, so it travels in the detail
-        // the machine writes into `workspace/<id>.unmount`; a failure without
-        // such an answer (a send or connect failure, or a refusal before any
-        // effect) has no stage.
-        // A forced teardown's abort and detach dispositions travel too: a
-        // detach that did not happen (refused `EBUSY`, #538, or failed,
-        // #1230) is the one custody a later unmount or force may ask again.
-        // The advice names a later `--force` only when the daemon said it
-        // admits one (`force_admitted`, #1242): the same facts can describe a
-        // custody it keeps until it exits (a FUSE detach that failed, an NFS
-        // client unmount killed at its deadline, a teardown that panicked).
-        // The message ends with the custody's own words (what `umount`
-        // printed, for an NFS client unmount): the record keeps no other copy.
-        OperationCause::Retained(custody) => {
-            let mut detail = vec![
-                ("stage", SdkValue::text(stage_text(custody.stage))),
-                ("detached", SdkValue::Bool(custody.detached)),
-            ];
-            let text = |value: &dyn std::fmt::Debug| SdkValue::text(format!("{value:?}"));
-            if let Some(facts) = &custody.forced {
-                detail.push(("abort", text(&facts.abort)));
-                detail.push(("detach", text(&facts.detach)));
-            }
-            let admitted = custody.force_admitted && custody.stage == TeardownStage::Detach;
-            detail.push(("retryable", SdkValue::Bool(admitted)));
-            let advice = if admitted {
-                "the mount is still held; once the cause is gone, unmount again to finish detaching it".to_owned()
-            } else {
-                format!(
-                    "teardown custody retained at {}; do not resend",
-                    stage_text(custody.stage)
-                )
-            };
-            Some(SdkRefusal {
-                code: "Failed".to_owned(),
-                message: match custody.detail.trim() {
-                    "" => advice,
-                    cause => format!("{advice}: {cause}"),
-                },
-                detail: SdkValue::Map(
-                    detail.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
-                ),
-            })
         }
         // The daemon's SDK refusal of the two control requests it may
         // refuse so (a writeback attach it cannot serve is `Unsupported`, a
@@ -220,19 +174,4 @@ pub(crate) fn unreadable_hello() -> SdkRefusal {
         layerfs_home::reply::outcome::refused("Failed", said),
         "layerfs home doctor",
     )
-}
-
-/// A retained teardown stage as the machine's unmount record writes it.
-pub(crate) fn stage_text(stage: TeardownStage) -> &'static str {
-    match stage {
-        TeardownStage::Detach => "Detach",
-        TeardownStage::Join => "Join",
-        TeardownStage::Owner => "Owner",
-        TeardownStage::Requests => "Requests",
-        TeardownStage::Lane => "Lane",
-        TeardownStage::Revoke => "Revoke",
-        TeardownStage::Close => "Close",
-        TeardownStage::Registry => "Registry",
-        TeardownStage::Abort => "Abort",
-    }
 }

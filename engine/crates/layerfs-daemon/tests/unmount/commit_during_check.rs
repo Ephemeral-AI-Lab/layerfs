@@ -302,14 +302,14 @@ fn unknown_commit_cannot_be_repaired_by_another_control_call() {
     }
 }
 
-/// A completed helper refusal leaves the export in custody. The real Store
+/// A completed helper refusal leaves the export in the entry. The real Store
 /// answers the Commit after that refusal, before a fresh detach ticket.
 #[cfg(target_os = "linux")]
 #[test]
 fn publication_before_retry_revoke_survives_nfs_detach() {
     use crate::history_gate::{gated, Point};
-    use layerfs_daemon::workspace::{ExportServing, ExportServingConfig, Failure, Helper, Mounter};
-    use layerfs_protocol::daemon::{CommitKnowledge, DetachDisposition};
+    use layerfs_daemon::workspace::{ExportServing, ExportServingConfig, Helper, Mounter};
+    use layerfs_protocol::daemon::{CommitKnowledge, ControlCode, DetachDisposition};
     use std::time::{Duration, Instant};
 
     let fixture = installed::Fixture::new(1, "nfs-retry");
@@ -367,12 +367,12 @@ fn publication_before_retry_revoke_survives_nfs_detach() {
             })));
         });
         assert!(hold.entered(Duration::from_secs(5)));
-        let Err(Failure::Retained(kept)) = service.unmount(token) else {
+        let Err(refused) = service.unmount(token) else {
             panic!("expected a refused first detach");
         };
-        let facts = kept.forced.unwrap();
-        assert_eq!(facts.commit, CommitKnowledge::Unknown);
-        assert_eq!(facts.detach, DetachDisposition::Busy);
+        let refused = refused.wire();
+        assert_eq!(refused.phase, "unmount:still_mounted", "{refused:?}");
+        assert_eq!(refused.code, ControlCode::Failed, "{refused:?}");
         assert!(!hold.expired() && !worker.is_finished());
         hold.release();
         worker.join().unwrap();

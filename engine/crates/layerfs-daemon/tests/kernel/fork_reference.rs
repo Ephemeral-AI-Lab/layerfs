@@ -99,9 +99,7 @@ fn a_descriptor_copied_by_another_threads_fork_does_not_block_detach() {
     assert!(copies.contains(&held), "child {child} holds {copies:?}");
     quiet(&h, ready.token);
 
-    // Under #1774 single-path abort + lazy detach, the forked child's copied
-    // descriptor does not block unmount: detach succeeds immediately without
-    // returning `Failure::Retained` or `DetachDisposition::Busy`.
+    // The child's copied descriptor must not block lazy detach.
     let done = h.try_unmount(ready.token).unwrap_or_else(|error| {
         panic!("copied fork descriptor must not block lazy detach: {error:?}")
     });

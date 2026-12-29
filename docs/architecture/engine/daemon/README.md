@@ -173,7 +173,7 @@ The first row that holds decides:
 | `Uncertain` (4) | `Retained` after an install whose outcome is unknown (`RefusalKind::Unknown`) | `InstallFailure::refusal` |
 | `Stale` (5) | `ControlReady`, and a control operation of this daemon met `StaleStore` (including nested Workspace and owner errors, a failed observation retained with a successful reply, or an SDK refusal coded `StaleStore`). Kept until the daemon ends: its session never moves to the Store's new generation | `SessionFacts::note` in `control_operation` |
 | `Quarantined` (3) | `ControlReady`, and a Store read session holds the cause of an outcome it could not settle, or the read set is poisoned (`Store::read_work`: `quarantined`, `poisoned`) | [`bind/readers.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/readers.rs) |
-| `Uncertain` (4) | `ControlReady`, and a bound Workspace is `Uncertain` while its kernel is not `Attaching` or `Retained` (a Commit or close whose Store outcome is unknown keeps custody), or the registry is poisoned | `Service::store_custody_uncertain` ([`status/doctor.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/doctor.rs)) |
+| `Uncertain` (4) | `ControlReady`, and a bound Workspace is `Uncertain` outside `Attaching` with no Workspace failure (a Commit or close whose Store outcome is unknown keeps custody), or the registry is poisoned | `Service::store_custody_uncertain` ([`status/doctor.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/doctor.rs)) |
 | `Open` (2) | `ControlReady` otherwise | |
 | `Unknown` (0) | never sent by this daemon; what a host reads from an older daemon | [`hello.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/hello.rs) |
 
@@ -302,7 +302,7 @@ before the Durable sync branches in `install.rs` can run.
 | Platform | FUSE serving on Linux only; macOS serves NFS only | [`startup/serving.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/serving.rs) |
 | Store kinds | SQLite and PostgreSQL, both always built | [`Cargo.toml`](../../../../engine/crates/layerfs-daemon/Cargo.toml) |
 
-Per-call failures (refusal codes, `TeardownStage`, forced facts) are in [Control calls](control-calls.md).
+Per-call failures (refusal codes, phases, forced facts) are in [Control calls](control-calls.md).
 
 ## Demonstration
 
@@ -323,7 +323,7 @@ Per-call failures (refusal codes, `TeardownStage`, forced facts) are in [Control
 ## Failed FUSE attachment
 
 If detach fails during Attach, the revoked binding keeps its session and
-target reservation. Status reports Stopping without a Ready receipt. A later
+target reservation. Status reports Unmounting without a Ready receipt. Only the detached bit confirms detach. A later
 terminal unmount (`RevokeForUnmount` + `DetachRevoked`) for that token can
 detach the original mount. If detach succeeded but a worker remains, the
 registry waits for it before revoking the kernel owner and closing the binding.

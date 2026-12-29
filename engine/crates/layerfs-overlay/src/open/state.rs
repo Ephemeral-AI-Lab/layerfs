@@ -125,7 +125,6 @@ pub(crate) struct OpenState {
     pub directories: OwnerTable<(u64, u64), DirectoryState>,
     pub operations: OwnerTable<i64, OperationOwner>,
     pub captured: OwnerTable<i64, CapturedReader>,
-    pub captured_generations: JournalMap<i64, u64>,
     pub sources: JournalMap<(u64, i64), BaseSource>,
     pub cookies: BTreeMap<u64, CookieStore>,
     pub cookie_undo: Vec<CookieUndo>,
@@ -148,7 +147,6 @@ impl OpenState {
         self.directories.commit();
         self.operations.commit();
         self.captured.commit();
-        self.captured_generations.commit();
         self.sources.commit();
         self.commit_cookies();
     }
@@ -168,7 +166,6 @@ impl OpenState {
         self.directories.rollback();
         self.operations.rollback();
         self.captured.rollback();
-        self.captured_generations.rollback();
         self.sources.rollback();
         self.rollback_cookies();
     }

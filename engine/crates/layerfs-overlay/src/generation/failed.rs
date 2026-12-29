@@ -22,15 +22,16 @@ impl Overlay {
                 state.captured_revision = None;
                 Ok(())
             })?;
-            self.wake_generation(capture.generation.0)?;
             self.enqueue(FOLD, 0, capture.generation.0)
         })
     }
     pub(crate) fn fold_namespace(&self, item: &Item) -> OverlayResult<(u64, u64, bool)> {
         let state = self.state()?;
+        // No later capture can need a fold after terminal close. Leave its
+        // rows for file disposal and let other releases finish normally.
         if state.closed {
-            self.hold_item(item)?;
-            return Ok((0, 0, false));
+            self.finish_item(item)?;
+            return Ok((0, 0, true));
         }
         if state.consolidating != Some(Generation(item.target)) {
             return Err(OverlayError::Stale);

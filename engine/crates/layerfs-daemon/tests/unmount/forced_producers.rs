@@ -60,7 +60,7 @@ use layerfs_overlay::CleanupState;
 use layerfs_persistence::{PostgresHandles, PostgresSelection, SqliteHandles, StoreSelection};
 use layerfs_protocol::daemon::{
     AbortDisposition, Activity, CommitKnowledge, ControlCode, DetachDisposition, ForcedCleanup,
-    ForcedOutcome, MountWork, Reply, Request, TeardownCustody, WorkspaceToken,
+    ForcedOutcome, MountWork, Reply, Request, WorkspaceToken,
 };
 use layerfs_storage::{port::PackPersistence, ReservationBlocks, Storage};
 use model::{assert_same, Flat, Model};
@@ -396,14 +396,7 @@ fn serves(mount: &Path, readme: &[u8], what: &str) -> Result<(), String> {
         other => Err(format!("{SERVED}: {other:?}")),
     }
 }
-/// What one forced unmount ended as.
-enum Ended {
-    Unmounted(Box<ForcedOutcome>, Box<Success>),
-    /// Stopped after an effect; the registry keeps the exact owner.
-    Retained(Box<TeardownCustody>),
-}
-/// One forced terminal unmount, attempted once.
-fn force(harness: &Harness, token: WorkspaceToken) -> Ended {
+fn forced(name: &str, harness: &Harness, token: WorkspaceToken) -> (ForcedOutcome, Box<Success>) {
     let revoked = harness
         .service
         .execute_control(&Request::RevokeForUnmount(token))
@@ -419,23 +412,13 @@ fn force(harness: &Harness, token: WorkspaceToken) -> Ended {
         Ok(done) => match &done.reply {
             Reply::ForceUnmounted(closed) => {
                 assert_eq!(closed.token, token);
-                Ended::Unmounted(Box::new(closed.outcome.clone()), Box::new(done))
+                let outcome = closed.outcome.clone();
+                println!("{name} outcome={outcome:?}");
+                (outcome, Box::new(done))
             }
             other => panic!("forced unmount replied {other:?}"),
         },
-        Err(Failure::Retained(custody)) => Ended::Retained(custody),
         Err(other) => panic!("forced unmount: {}", brief(&other)),
-    }
-}
-/// A forced unmount that must complete; its receipt is printed.
-fn forced(name: &str, harness: &Harness, token: WorkspaceToken) -> (ForcedOutcome, Box<Success>) {
-    match force(harness, token) {
-        Ended::Unmounted(outcome, done) => {
-            println!("{name} outcome={outcome:?}");
-
-            (*outcome, done)
-        }
-        Ended::Retained(custody) => panic!("{name}: the forced unmount stopped: {custody:?}"),
     }
 }
 /// The abort was written, the one detach succeeded and the drain is whole.

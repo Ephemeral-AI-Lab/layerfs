@@ -19,8 +19,10 @@
 //! - Status asks for a Drain to expose client writes. Destructive unmount
 //!   asks the forced helper to detach, then stops the export (every connection joined,
 //!   every reference and descriptor given back), revokes the engine mount
-//!   and runs the one logical Close. A step that is not established keeps
-//!   the export and its engine mount in the entry, as FUSE custody is kept.
+//!   and runs the one logical Close. The entry keeps its `Kernel::Exported`
+//!   until then: a detach that is not established leaves it there, revoked
+//!   and serving (every call fails), and answers `unmount:still_mounted`,
+//!   as the FUSE route keeps its session.
 //!   A successful helper must leave the mount absent from the host table.
 //!   A helper that failed or ran out of time is judged by the host's mount
 //!   table, never by the mount itself: only a mount Attach saw listed there,
@@ -28,28 +30,32 @@
 //!   (`export_helper::listed`, `Helper::lazy`).
 //!   A helper that outlives its KILL goes to the retained queue, whose one
 //!   background thread polls it (no call waits for it).
-pub(crate) use super::custody::{ExportGuard, ExportKept, ExportLeaving, Exported};
+//! - A call that panics fences its export (`layerfs_nfs::Server::fenced`):
+//!   the Workspace is broken and its publication revoked, and every other
+//!   Workspace of the daemon serves on.
+pub(crate) use super::custody::Exported;
 use super::{
     super::{
         kernel::{Kernel, MountPoint},
-        registry::{bound_mut, idle},
+        registry::bound_mut,
+        teardown::forced::STILL_MOUNTED,
         Failure, Service, Success,
     },
     helper::{export_path, listed, mounted_under, Address, Helpers, Ran},
 };
 use crate::workspace::registry::Work;
-use layerfs_nfs::{ExportConfig, Released, Server};
+use layerfs_nfs::{ExportConfig, Server};
 use layerfs_overlay::KernelMount;
 use layerfs_protocol::daemon::{
-    AbortDisposition, ControlCode, DetachDisposition, ForcedFacts, MountPhase, MountReceipt,
-    MountStatus, MountWork, ReadyMount, Reply, TeardownStage, WorkspaceToken,
-    MOUNT_DIRECTORY_LIMIT,
+    AbortDisposition, CommitKnowledge, ControlCode, DetachDisposition, ForcedFacts, MountPhase,
+    MountReceipt, MountStatus, MountWork, ReadyMount, Reply, WorkspaceToken, MOUNT_DIRECTORY_LIMIT,
 };
 use layerfs_store_service::store::BoundWorkspace;
 use std::{
     net::{IpAddr, Ipv4Addr, TcpListener},
     path::PathBuf,
     sync::Arc,
+    time::Duration,
 };
 
 /// Largest write and read the export negotiates: FSINFO's `wtmax`/`rtmax`
@@ -59,6 +65,9 @@ use std::{
 const WINDOW: u32 = layerfs_nfs::TRANSFER_WINDOW;
 pub use super::helper::{Helper, HELPER_WAIT, REAP_WAIT};
 
+/// How long a detached export's unmount waits for its threads before the
+/// rest of its teardown moves to the background (`layerfs-retire`).
+pub const DRAIN_WAIT: Duration = Duration::from_secs(5);
 /// Stale inodes one install refreshes through the mount point at most.
 pub const REFRESHED: usize = 4096;
 /// `0` turns the post-install refresh off (see [`Service::installed_export`]).
@@ -177,6 +186,9 @@ pub struct ExportServingConfig {
     /// skips the window, so a test reaches the retained path at once with a
     /// bounded wait. Production value [`REAP_WAIT`].
     pub reap_wait: std::time::Duration,
+    /// How long a detached unmount waits for the export's threads inline
+    /// ([`layerfs_nfs::Server::try_shutdown`]). Production value [`DRAIN_WAIT`].
+    pub drain_wait: Duration,
     /// Test hook, `None` in production: a file read line by line in place of
     /// the host's mount table, so a test states which mounts exist without
     /// mounting anything.
@@ -200,6 +212,7 @@ impl ExportServingConfig {
             lookups_held: layerfs_nfs::kernel::LOOKUPS_HELD,
             helper_wait: HELPER_WAIT,
             reap_wait: REAP_WAIT,
+            drain_wait: DRAIN_WAIT,
             mount_table: None,
             spill_root: mounts.join(".appledouble"),
             mounts,
@@ -263,7 +276,6 @@ impl ExportServing {
 }
 /// The maintained counters of a serving export.
 pub(super) fn work(server: &Server) -> MountWork {
-    let held = server.held();
     let served = server.counters().iter().map(|count| count.calls).sum();
     MountWork {
         loops_configured: 1,
@@ -271,38 +283,28 @@ pub(super) fn work(server: &Server) -> MountWork {
         loops_exited: u16::from(server.exited()),
         loops_joined: u16::from(server.joined()),
         active: 0,
-        retained: u32::try_from(held.retained).unwrap_or(u32::MAX),
+        retained: u32::try_from(server.retained()).unwrap_or(u32::MAX),
         completed: served,
         served,
         inline: 0,
         refused: 0,
         terminal: 0,
-        forget_units: held.collected,
+        forget_units: server.collected(),
     }
 }
-/// The status block of an export-owning entry.
-pub(crate) fn block(kernel: &Kernel) -> Option<MountStatus> {
-    Some(match kernel {
-        Kernel::Exported(exported) => MountStatus {
-            phase: MountPhase::Ready,
-            ready: Some(exported.ready.clone()),
-            detached: false,
-            work: Some(work(&exported.server)),
+/// Only a confirmed detach starts shutdown. The accept thread may still be waking.
+pub(crate) fn block(exported: &Exported) -> MountStatus {
+    let draining = exported.server.stopping();
+    MountStatus {
+        phase: if draining {
+            MountPhase::Unmounting
+        } else {
+            MountPhase::Ready
         },
-        Kernel::ExportLeaving(leaving) => MountStatus {
-            phase: leaving.phase,
-            ready: Some(leaving.ready.clone()),
-            detached: leaving.phase == MountPhase::Draining,
-            work: Some(leaving.work),
-        },
-        Kernel::ExportKept(kept) => MountStatus {
-            phase: MountPhase::Retained,
-            ready: kept.ready.clone(),
-            detached: matches!(kept.stage, TeardownStage::Revoke | TeardownStage::Close),
-            work: kept.work,
-        },
-        _ => return None,
-    })
+        ready: Some(exported.ready.clone()),
+        detached: draining,
+        work: Some(work(&exported.server)),
+    }
 }
 fn receipt(token: WorkspaceToken, directory: String, mount: KernelMount, port: u16) -> ReadyMount {
     ReadyMount {
@@ -328,23 +330,10 @@ fn receipt(token: WorkspaceToken, directory: String, mount: KernelMount, port: u
         },
     }
 }
-pub(super) fn kernel_failure(
-    code: ControlCode,
-    phase: &'static str,
-    detail: impl Into<String>,
-) -> Failure {
-    Failure::Kernel(Box::new(super::super::receipts::KernelFailure {
-        code,
-        phase,
-        detail: detail.into(),
-        evidence: None,
-    }))
-}
 /// Where a failed export Attach leaves the entry.
 enum Stop {
     Unattached(Failure),
-    Unknown(Failure),
-    Retained(Box<ExportKept>),
+    Broken(Kernel, Failure),
 }
 impl Service {
     /// Attach over NFS: Ready is acknowledged only after the export serves
@@ -355,57 +344,26 @@ impl Service {
         token: WorkspaceToken,
         (name, target): (Option<&str>, Option<&str>),
     ) -> Result<Success, Failure> {
-        let workspace = self.admit_export(token)?;
+        let workspace = self.admit_attach(token, false)?;
         self.guard_custody(token, || {
             #[cfg(feature = "daemon-fault")]
             crate::workspace::fault::hit(crate::workspace::fault::FaultPoint::AttachMount);
             match self.export_admitted(serving, (token, name, target), &workspace) {
                 Ok(exported) => {
                     let reply = Reply::Ready(Box::new(exported.ready.clone()));
-                    self.settle(token, Kernel::Exported(Box::new(exported)), Work::Idle);
+                    self.settle(token, Kernel::Exported(Arc::new(exported)), Work::Idle);
                     Ok(Success::reply(reply))
                 }
                 Err(Stop::Unattached(failure)) => {
                     self.settle(token, Kernel::Unattached, Work::Idle);
                     Err(failure)
                 }
-                Err(Stop::Unknown(failure)) => {
-                    self.settle(token, Kernel::Attaching, Work::Broken { local: false });
+                Err(Stop::Broken(kernel, failure)) => {
+                    self.settle(token, kernel, Work::Broken { local: false });
                     Err(failure)
-                }
-                Err(Stop::Retained(kept)) => {
-                    let custody = kept.custody(token);
-                    self.settle(
-                        token,
-                        Kernel::ExportKept(kept),
-                        Work::Broken { local: false },
-                    );
-                    Err(Failure::Retained(Box::new(custody)))
                 }
             }
         })
-    }
-    fn admit_export(&self, token: WorkspaceToken) -> Result<Arc<BoundWorkspace>, Failure> {
-        let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
-        let value = bound_mut(&mut entries, token)?;
-        if let Kernel::ExportKept(kept) = &value.kernel {
-            return Err(Failure::Retained(Box::new(kept.custody(token))));
-        }
-        if let Some(cause) = value.broken() {
-            return Err(super::super::registry::broken(cause));
-        }
-        idle(value)?;
-        if !matches!(value.kernel, Kernel::Unattached) {
-            return Err(kernel_failure(
-                ControlCode::Invalid,
-                "attach:admission",
-                "Workspace already owns a kernel connection",
-            ));
-        }
-        value.kernel = Kernel::Attaching;
-        value.enter(Work::Mount);
-        value.epoch = value.epoch.saturating_add(1);
-        Ok(value.workspace.clone())
     }
     fn export_admitted(
         &self,
@@ -430,7 +388,7 @@ impl Service {
             .filter(|text| text.len() <= MOUNT_DIRECTORY_LIMIT)
             .map(str::to_owned)
         else {
-            return Err(Stop::Unattached(kernel_failure(
+            return Err(Stop::Unattached(Failure::kernel(
                 ControlCode::Invalid,
                 "attach:directory",
                 "mount directory exceeds the control record bound",
@@ -438,7 +396,7 @@ impl Service {
         };
         let unknown = |failure: Failure| {
             if failure.uncertain() {
-                Stop::Unknown(failure)
+                Stop::Broken(Kernel::Unattached, failure)
             } else {
                 Stop::Unattached(failure)
             }
@@ -468,7 +426,7 @@ impl Service {
             .then(|| std::fs::create_dir(&directory))
             .transpose()
         {
-            return Err(Stop::Unattached(kernel_failure(
+            return Err(Stop::Unattached(Failure::kernel(
                 ControlCode::Failed,
                 "attach:directory",
                 format!("mount directory {text}: {error}"),
@@ -483,15 +441,26 @@ impl Service {
                 return Err(unknown(failure));
             }
         };
+        // A call that panics fences the export; revoking the publication
+        // wakes a Commit parked behind a ticket that call retained.
+        let fenced = Arc::downgrade(workspace);
         let started = export_path().and_then(|path| {
+            let services = crate::Mounted(workspace.clone());
+            #[cfg(feature = "daemon-fault")]
+            let services = crate::workspace::fault::Export(services);
             Server::start(
                 TcpListener::bind((config.listen, 0))?,
-                Arc::new(crate::Mounted(workspace.clone())),
+                Arc::new(services),
                 mount,
                 ExportConfig {
                     refuse_apple_double: config.refuse_apple_double,
                     lookups_held: config.lookups_held,
                     companion_spill_dir: Some(serving.companion_spill_dir(token)),
+                    on_fence: Some(Arc::new(move || {
+                        if let Some(workspace) = fenced.upgrade() {
+                            workspace.revoke_publication();
+                        }
+                    })),
                     ..ExportConfig::writable(path, config.command_uid, config.command_gid)
                 },
             )
@@ -503,54 +472,43 @@ impl Service {
                 return Err(self.unwind_export(
                     workspace,
                     mount,
-                    None,
-                    kernel_failure(ControlCode::Failed, "attach:export", error.to_string()),
+                    Failure::kernel(ControlCode::Failed, "attach:export", error.to_string()),
                 ));
             }
         };
         let port = server.local_addr().port();
-        match (serving.helpers).run(&config.mounter.mount, &Address::of(&server), &text) {
-            Ran::Done => {}
-            Ran::Interrupted(detail, _) => {
-                // The mount helper may have reached the kernel before its
-                // deadline. Keep the export alive and do not revoke/delete
-                // through a possibly mounted directory.
-                return Err(Stop::Retained(Box::new(ExportKept {
-                    ready: None,
-                    stage: TeardownStage::Detach,
-                    detail,
-                    work: Some(work(&server)),
-                    exported: Some(Box::new(Exported {
-                        server: Arc::new(server),
-                        mount,
-                        ready: receipt(token, text, mount, port),
-                        tracked: false,
-                        adopted,
-                    })),
-                    evidence: Box::new(()),
-                    forced: None,
-                    helper_ended: false,
-                })));
+        let mut exported = Exported {
+            server,
+            mount,
+            ready: receipt(token, text, mount, port),
+            tracked: None,
+            adopted,
+        };
+        let directory_text = &exported.ready.directory;
+        let address = Address::of(&exported.server);
+        match serving
+            .helpers
+            .run(&config.mounter.mount, &address, directory_text)
+        {
+            Ran::Done => {
+                exported.tracked = Some(serving.is_mounted(directory_text).unwrap_or(false));
+                Ok(exported)
             }
+            Ran::Interrupted(detail, _) => Err(Stop::Broken(
+                Kernel::Exported(Arc::new(exported)),
+                Failure::kernel(ControlCode::Unknown, "attach:mount", detail),
+            )),
             Ran::Busy(detail) | Ran::Failed(detail) | Ran::Signaled(detail) => {
-                let released = server.stop();
+                exported.server.stop();
                 remove(&directory);
                 drop(std::fs::remove_dir(serving.spill_root()));
-                return Err(self.unwind_export(
+                Err(self.unwind_export(
                     workspace,
                     mount,
-                    Some(released),
-                    kernel_failure(ControlCode::Failed, "attach:mount", detail),
-                ));
+                    Failure::kernel(ControlCode::Failed, "attach:mount", detail),
+                ))
             }
         }
-        Ok(Exported {
-            server: Arc::new(server),
-            mount,
-            ready: receipt(token, text.clone(), mount, port),
-            tracked: serving.is_mounted(&text).unwrap_or(false),
-            adopted,
-        })
     }
     /// No client mount and no export of this attempt remains: revoke its
     /// engine mount so the entry returns to Unattached.
@@ -558,21 +516,22 @@ impl Service {
         &self,
         workspace: &BoundWorkspace,
         mount: KernelMount,
-        released: Option<Released>,
         failure: Failure,
     ) -> Stop {
         match self.revoke_kernel(workspace, mount) {
             Ok(()) => Stop::Unattached(failure),
-            Err(revoke) => Stop::Retained(Box::new(ExportKept {
-                ready: None,
-                stage: TeardownStage::Revoke,
-                detail: revoke.wire().detail,
-                work: None,
-                exported: None,
-                evidence: Box::new((failure, mount, released, revoke)),
-                forced: None,
-                helper_ended: false,
-            })),
+            Err(revoke) => Stop::Broken(
+                Kernel::Unattached,
+                Failure::kernel(
+                    ControlCode::Unknown,
+                    "attach:revoke",
+                    format!(
+                        "{}; then the engine mount's revoke failed: {}",
+                        failure.wire().detail,
+                        revoke.wire().detail
+                    ),
+                ),
+            ),
         }
     }
     /// After a Commit installed another root: the export's descriptors of the
@@ -590,17 +549,12 @@ impl Service {
         shown: layerfs_content::ObjectId,
         installed: layerfs_content::ObjectId,
     ) -> Result<bool, Failure> {
-        let (server, directory) = {
-            let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
-            match &super::super::registry::bound(&entries, token)?.kernel {
-                Kernel::Exported(exported) => {
-                    (exported.server.clone(), exported.ready.directory.clone())
-                }
-                _ => return Ok(false),
-            }
+        let Some(exported) = self.export_for(token, false)? else {
+            return Ok(false);
         };
+        let server = &exported.server;
         server.installed().map_err(|failure| {
-            kernel_failure(
+            Failure::kernel(
                 ControlCode::Failed,
                 "commit:invalidate",
                 failure.to_string(),
@@ -626,7 +580,7 @@ impl Service {
         });
         let paths = server.refresh(stale);
         if !paths.is_empty() {
-            let root = PathBuf::from(directory);
+            let root = PathBuf::from(&exported.ready.directory);
             let refresher = server.refresher();
             let _ = std::thread::Builder::new()
                 .name("layerfs-nfs-refresh".into())
@@ -655,7 +609,7 @@ impl Service {
                 // second attempt against the same client mount.
                 Err(error) => Ran::Interrupted(format!("cannot verify detach: {error}"), true),
             },
-            _ if exported.tracked
+            _ if exported.tracked == Some(true)
                 && ran.ended()
                 && !helper.lazy()
                 && matches!(serving.is_mounted(directory), Ok(false)) =>
@@ -665,59 +619,21 @@ impl Service {
             _ => ran,
         }
     }
-    /// After the client mount is gone: stop the export, revoke the engine
-    /// mount, remove the directory and leave the entry Unattached for Close.
+    /// After the client mount is gone: finish shutdown or reuse its cached result,
+    /// revoke the engine mount, remove the directory and leave the entry
+    /// Unattached for Close. A failed revoke leaves the stopped export in
+    /// the entry and its failure in the retirement.
     fn teardown_export(
         &self,
         token: WorkspaceToken,
         workspace: &BoundWorkspace,
-        exported: Exported,
-        forced: Option<ForcedFacts>,
+        exported: &Exported,
     ) -> Result<MountWork, Failure> {
-        self.export_phase(token, MountPhase::Draining, Some(work(&exported.server)));
-        let Exported {
-            server,
-            mount,
-            ready,
-            tracked,
-            adopted,
-        } = exported;
-        let (released, stopped) = match Arc::try_unwrap(server) {
-            Ok(mut server) => (server.shutdown(), work(&server)),
-            Err(server) => {
-                return Err(self.keep_export(
-                    token,
-                    TeardownStage::Requests,
-                    "export still shared by a running control step".into(),
-                    Exported {
-                        server,
-                        mount,
-                        ready,
-                        tracked,
-                        adopted,
-                    },
-                    forced,
-                    false,
-                ))
-            }
-        };
-        if let Err(failure) = self.revoke_kernel(workspace, mount) {
-            return Err(self.settle_kept(
-                token,
-                ExportKept {
-                    ready: Some(ready),
-                    stage: TeardownStage::Revoke,
-                    detail: failure.wire().detail,
-                    work: None,
-                    exported: None,
-                    evidence: Box::new((failure, mount, released)),
-                    forced,
-                    helper_ended: false,
-                },
-            ));
-        }
-        if !adopted {
-            drop(std::fs::remove_dir(&ready.directory));
+        let released = exported.server.shutdown();
+        let stopped = work(&exported.server);
+        self.revoke_kernel(workspace, exported.mount)?;
+        if !exported.adopted {
+            drop(std::fs::remove_dir(&exported.ready.directory));
         }
         if let Some(serving) = self.export.as_ref() {
             drop(std::fs::remove_dir(serving.spill_root()));
@@ -734,130 +650,88 @@ impl Service {
             .ok();
         Ok(stopped)
     }
-    fn export_phase(&self, token: WorkspaceToken, phase: MountPhase, work: Option<MountWork>) {
-        if let Ok(mut entries) = self.entries.lock() {
-            if let Ok(binding) = bound_mut(&mut entries, token) {
-                if let Kernel::ExportLeaving(leaving) = &mut binding.kernel {
-                    leaving.phase = phase;
-                    if let Some(work) = work {
-                        leaving.work = work;
-                    }
-                }
-            }
-        }
-    }
-    /// Describes retained export custody for an operator. Observation only.
-    pub fn retained_export(&self, token: WorkspaceToken) -> Result<Option<String>, Failure> {
-        if let Some(serving) = &self.export {
-            serving.helpers.reap();
-        }
-        let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
-        Ok(match &bound_mut(&mut entries, token)?.kernel {
-            Kernel::ExportKept(kept) => Some(format!("{kept:?}")),
-            _ => None,
-        })
-    }
     /// Forced terminal unmount of an export-owning entry: the same
     /// before-effect guard as FUSE, one forced client unmount, then the
-    /// normal teardown and Close.
+    /// normal teardown and Close. The entry keeps its export throughout; this
+    /// works on a clone, so a refusal or an unwind leaves nothing to restore.
     pub(crate) fn force_export(
         &self,
         token: WorkspaceToken,
         inline: bool,
         ticket: u64,
     ) -> Result<Success, Failure> {
-        let (workspace, exported, commit, fenced) = {
+        let (workspace, exported, commit) = {
             let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
             let value = bound_mut(&mut entries, token)?;
             let commit = value.check_detach(ticket)?;
-            let fenced = match &value.kernel {
-                Kernel::ExportKept(kept) => kept.forced.as_ref().expect("restartable").fenced,
-                _ => 0,
+            let Kernel::Exported(exported) = &value.kernel else {
+                return Err(Failure::kernel(
+                    ControlCode::Invalid,
+                    "unmount:admission",
+                    "Workspace owns no export",
+                ));
             };
-            let exported = take(&mut value.kernel, MountPhase::Stopping)?;
-            value.revoke();
-            (value.workspace.clone(), exported, commit, fenced)
+            let exported = exported.clone();
+            value.revoke().retry = None;
+            (value.workspace.clone(), exported, commit)
         };
         self.guard_custody(token, || {
-            let mut facts = ForcedFacts {
-                abort: AbortDisposition::Written,
-                detach: DetachDisposition::NotAttempted,
-                commit,
-                fenced,
-            };
-            let panic_facts = ForcedFacts {
-                detach: DetachDisposition::Failed,
-                ..facts.clone()
-            };
-            let mut export_guard = ExportGuard::new(self, token, exported, Some(panic_facts));
-            let ran = self.detach_helper(export_guard.exported());
-            let helper_ended = ran.answered();
-            match ran {
-                Ran::Done => {}
-                other => {
-                    let (detach, detail) = match other {
-                        Ran::Busy(detail) => (DetachDisposition::Busy, detail),
-                        Ran::Failed(detail)
-                        | Ran::Signaled(detail)
-                        | Ran::Interrupted(detail, _) => (DetachDisposition::Failed, detail),
-                        Ran::Done => unreachable!(),
-                    };
-                    facts.detach = detach;
-                    let exported = export_guard.disarm();
-                    return Err(self.keep_export(
-                        token,
-                        TeardownStage::Detach,
-                        format!("forced client unmount: {detail}"),
-                        exported,
-                        Some(facts),
-                        helper_ended,
-                    ));
-                }
+            let ran = self.detach_helper(&exported);
+            if !matches!(ran, Ran::Done) {
+                exported.server.revoke();
+                return Err(self.still_mounted(token, commit, ran));
             }
-            facts.detach = DetachDisposition::Detached;
-            let exported = export_guard.disarm();
+            let facts = ForcedFacts {
+                abort: AbortDisposition::Written,
+                detach: DetachDisposition::Detached,
+                commit,
+                fenced: 0,
+            };
             let pending = Success::detached(token, &facts, work(&exported.server));
-            self.after_detach(token, inline, pending, move |service| {
-                let stopped =
-                    service.teardown_export(token, &workspace, exported, Some(facts.clone()))?;
+            // Bounded here; what is still running is joined by the teardown,
+            // on the retirement thread when this one does not wait for it.
+            let wait = if inline {
+                self.export
+                    .as_ref()
+                    .map_or(DRAIN_WAIT, |s| s.config.drain_wait)
+            } else {
+                Duration::ZERO
+            };
+            let drained = exported.server.try_shutdown(wait).is_some();
+            self.after_detach(token, inline && drained, pending, move |service| {
+                let stopped = service.teardown_export(token, &workspace, &exported)?;
                 service.close_forced(token, &workspace, None, facts, stopped)
             })
         })
     }
-}
-/// Terminal admission over an export-owning entry; the entry observes the
-/// export as leaving until the operation settles it.
-pub(crate) fn take(kernel: &mut Kernel, phase: MountPhase) -> Result<Exported, Failure> {
-    let exported = match kernel {
-        Kernel::Exported(_) => match std::mem::replace(kernel, Kernel::Unattached) {
-            Kernel::Exported(exported) => *exported,
-            _ => unreachable!("checked export"),
-        },
-        Kernel::ExportKept(kept) if phase == MountPhase::Stopping && kept.restartable() => {
-            match std::mem::replace(kernel, Kernel::Unattached) {
-                Kernel::ExportKept(mut kept) => *kept.exported.take().expect("retained export"),
-                _ => unreachable!("checked retained export"),
+    /// A forced client unmount that did not establish detach: the entry
+    /// keeps its export, revoked (every call fails) and broken. Only a helper
+    /// that answered with its own exit status may be asked again, by a later
+    /// ticket of this generation (#538, #1230); one killed at its deadline or
+    /// ended by a signal may still be unmounting, so its outcome is unknown
+    /// and it is never resent (#1242).
+    fn still_mounted(&self, token: WorkspaceToken, commit: CommitKnowledge, ran: Ran) -> Failure {
+        let retry = ran.answered();
+        let detail = match ran {
+            Ran::Busy(detail)
+            | Ran::Failed(detail)
+            | Ran::Signaled(detail)
+            | Ran::Interrupted(detail, _) => format!("forced client unmount: {detail}"),
+            Ran::Done => unreachable!("a detach that was established"),
+        };
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(value) = bound_mut(&mut entries, token) {
+            if let Some(retired) = value.retirement.as_mut().filter(|_| retry) {
+                retired.retry = Some(commit);
             }
+            value.enter(Work::Broken { local: false });
+            value.epoch = value.epoch.saturating_add(1);
         }
-        Kernel::ExportLeaving(_) => {
-            return Err(kernel_failure(
-                ControlCode::Busy,
-                "unmount:admission",
-                "terminal unmount already admitted",
-            ))
-        }
-        _ => {
-            return Err(kernel_failure(
-                ControlCode::Invalid,
-                "unmount:admission",
-                "Workspace owns no export",
-            ))
-        }
-    };
-    *kernel = Kernel::ExportLeaving(Box::new(ExportLeaving {
-        ready: exported.ready.clone(),
-        phase,
-        work: work(&exported.server),
-    }));
-    Ok(exported)
+        let code = if retry {
+            ControlCode::Failed
+        } else {
+            ControlCode::Unknown
+        };
+        Failure::kernel(code, STILL_MOUNTED, detail)
+    }
 }

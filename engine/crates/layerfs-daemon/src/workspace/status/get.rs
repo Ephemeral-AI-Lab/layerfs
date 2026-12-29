@@ -68,7 +68,7 @@ impl Service {
                 value.epoch,
                 value.published.clone(),
                 // Copied with the control fields: maintained counters only.
-                (self.kernel.is_some() || self.export.is_some()).then(|| value.kernel.block()),
+                (self.kernel.is_some() || self.export.is_some()).then(|| value.mount_status()),
                 value
                     .broken()
                     .or_else(|| match value.activity() {

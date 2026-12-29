@@ -70,8 +70,6 @@ pub struct KernelSession {
     pub(super) owned_directory: Option<File>,
     /// Who removes the kernel mount: every detach of this session uses it.
     pub(super) mounting: Mounting,
-    /// The one removal attempt after a known detach, including its original error.
-    pub(super) removed: Option<io::Result<()>>,
     pub(super) queue: MountRequests,
     /// The mount's fence, kept so its count outlives the request owner's release.
     pub(super) fence: Fence,
@@ -87,7 +85,6 @@ pub struct KernelSession {
     pub(super) monitor: Option<SessionMonitor>,
     pub(super) owner: Option<JoinHandle<SessionOutcome>>,
     pub(super) watcher: Option<JoinHandle<()>>,
-    pub(super) outcome: Option<SessionOutcome>,
     pub(super) detached: Arc<AtomicBool>,
     pub(super) drain_wait: Duration,
     /// Kernel cache invalidation for this connection, once it is serving.
@@ -218,13 +215,17 @@ pub struct SessionObserver {
     aborted: Arc<OnceLock<AbortWrite>>,
 }
 impl SessionObserver {
+    /// Panic recovery must not take session locks.
+    pub fn is_detached(&self) -> bool {
+        self.detached.load(Ordering::Acquire)
+    }
     /// Why the mount stopped ([`MountRequests::stopped_by`]).
     pub fn stopped_by(&self) -> Option<String> {
         self.queue.stopped_by()
     }
     pub fn facts(&self) -> SessionFacts {
         let loops = self.monitor.as_ref().map(SessionMonitor::snapshot);
-        let detached = self.detached.load(Ordering::Acquire);
+        let detached = self.is_detached();
         SessionFacts {
             mount: self.mount,
             loops,
@@ -252,7 +253,6 @@ impl fmt::Debug for KernelSession {
         f.debug_struct("KernelSession")
             .field("mount", &self.mount)
             .field("directory", &self.directory)
-            .field("removed", &self.removed)
             .field("facts", &self.facts())
             .field("owner_joined", &self.owner.is_none())
             .finish_non_exhaustive()
@@ -271,31 +271,19 @@ pub enum AttachPhase {
     Receipt,
     Abort,
 }
-/// What remains of a failed attach after its one owned disposal attempt.
-#[derive(Debug)]
-pub enum AttachRemainder {
-    /// No mount, loop, request owner or directory of this attempt remains.
-    Disposed(Option<Box<Drained>>),
-    /// A directory removal or request-owner release before any mount effect failed.
-    Unmounted {
-        directory: Option<io::Error>,
-        lane: Option<DispatchError>,
-    },
-    /// Lazy detach left this product's mount in `/proc/self/mountinfo`.
-    StillMounted(Box<StillMounted>),
-    /// The `fusermount3` helper answered no device and a mount it may have
-    /// made is not known gone (see the cause); no connection of this
-    /// attempt exists to detach, and its directory is kept.
-    Helper { lane: Option<DispatchError> },
-}
+/// Exactly the result of the same forced unmount used after a successful attach.
+pub type Teardown = Result<Box<Drained>, Box<StillMounted>>;
 /// Original failing boundary; a later attach is a new operation, never a replay.
 #[derive(Debug)]
 pub struct AttachFailure {
     pub phase: AttachPhase,
     pub cause: io::Error,
-    /// True once the mount call returned success.
-    pub mounted: bool,
-    pub remainder: AttachRemainder,
+    /// Present only after the mount call returned a device.
+    pub teardown: Option<Teardown>,
+    /// Before a session exists the helper may leave an unverified mount.
+    pub helper_unsettled: bool,
+    pub lane_error: Option<DispatchError>,
+    pub directory_error: Option<io::Error>,
 }
 impl fmt::Display for AttachFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
