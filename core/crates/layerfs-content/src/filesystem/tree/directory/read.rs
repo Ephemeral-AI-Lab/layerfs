@@ -151,11 +151,34 @@ pub fn lookup_many(
     names: &[PathName],
     work: &mut DirectoryReadWork,
 ) -> ContentResult<Vec<Option<u64>>> {
-    if names.is_empty() {
+    lookup_by(reader, root, names.len(), |i| &names[i], work)
+}
+
+impl ListingPage {
+    /// Resolve the listed names in another directory, in listing order.
+    pub fn lookup_in(
+        &self,
+        reader: &dyn AuthenticatedObjects,
+        root: DirectoryRoot,
+        work: &mut DirectoryReadWork,
+    ) -> ContentResult<Vec<Option<u64>>> {
+        let entries = &self.entries;
+        lookup_by(reader, root, entries.len(), |i| &entries[i].0, work)
+    }
+}
+
+fn lookup_by<'n>(
+    reader: &dyn AuthenticatedObjects,
+    root: DirectoryRoot,
+    count: usize,
+    name: impl Fn(usize) -> &'n PathName,
+    work: &mut DirectoryReadWork,
+) -> ContentResult<Vec<Option<u64>>> {
+    if count == 0 {
         return Ok(Vec::new());
     }
-    let roots = vec![(Binding::new(root.0), (0..names.len()).collect())];
-    descend(reader, roots, names.len(), |index| &names[index], work)
+    let roots = vec![(Binding::new(root.0), (0..count).collect())];
+    descend(reader, roots, count, name, work)
 }
 
 /// Resolves names of several directories: answer `i` is `demands[i].1` in the
@@ -166,6 +189,15 @@ pub fn lookup_many(
 pub fn lookup_directories(
     reader: &dyn AuthenticatedObjects,
     demands: &[(DirectoryRoot, PathName)],
+    work: &mut DirectoryReadWork,
+) -> ContentResult<Vec<Option<u64>>> {
+    lookup_names(reader, demands, work)
+}
+
+/// A demand may borrow the name its caller already holds for the wave.
+pub(crate) fn lookup_names<N: std::borrow::Borrow<PathName>>(
+    reader: &dyn AuthenticatedObjects,
+    demands: &[(DirectoryRoot, N)],
     work: &mut DirectoryReadWork,
 ) -> ContentResult<Vec<Option<u64>>> {
     let mut roots: BTreeMap<ObjectId, Vec<usize>> = BTreeMap::new();
@@ -180,7 +212,7 @@ pub fn lookup_directories(
         reader,
         roots,
         demands.len(),
-        |index| &demands[index].1,
+        |index| demands[index].1.borrow(),
         work,
     )
 }

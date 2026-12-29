@@ -480,6 +480,9 @@ impl<'a> Walker<'a> {
     fn upcoming(&self, count: usize, excluded: &dyn Fn(&str) -> bool) -> Vec<(u64, ObjectId)> {
         let mut folders = Vec::new();
         for frame in self.stack.iter().rev() {
+            if frame.pending.len() == 0 {
+                continue;
+            }
             let mut open = vec![(frame.path.clone(), frame.pending.as_slice().iter())];
             while let Some((path, children)) = open.last_mut() {
                 if folders.len() == count {
