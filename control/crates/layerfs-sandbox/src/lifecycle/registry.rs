@@ -146,6 +146,16 @@ pub fn sandbox(host: &Host) -> Result<Arc<SandboxState>, SdkRefusal> {
     daemon(host, &host.store)
 }
 
+/// State for one recovery call. Do not cache a cold reopen before its
+/// caller authenticates, or wait for a pooled connection or mount scan.
+pub fn recovery(host: &Host) -> Result<Arc<SandboxState>, SdkRefusal> {
+    let directory = crate::record::discovery::sandbox_dir(host)?;
+    match known(&(directory, host.store.clone()))? {
+        Some(state) => Ok(state),
+        None => crate::record::discovery::reopen_with_pool(host, &host.store, None),
+    }
+}
+
 /// The daemon of Store `store` in the Sandbox `host` names ([`sandbox`]).
 pub fn daemon(host: &Host, store: &str) -> Result<Arc<SandboxState>, SdkRefusal> {
     daemon_within(

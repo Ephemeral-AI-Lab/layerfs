@@ -83,6 +83,8 @@ under-declared source is refused
 ([`input/check.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/input/check.rs)).
 A receive path can hold rows in a charged file spool of fixed 32-byte slots
 ([`input/spool.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/input/spool.rs)).
+Each spool cursor tracks its own slot index. One binary search returns both the
+slot and its position in the run, including the rank of a fresh serial.
 On the resident route more than `ordering_bytes / 16` rows is
 `ObjectLimitExceeded`.
 

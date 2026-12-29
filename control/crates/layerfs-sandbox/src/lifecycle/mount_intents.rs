@@ -125,7 +125,10 @@ pub fn end(open: Result<&OpenArgs, &str>, bound: &[Bound]) -> Vec<SdkValue> {
     let mut resolved = Vec::new();
     for workspace in bound {
         let Some((id, branch)) = &workspace.bound else {
-            left.push(not_ended(&workspace.path, "nothing records its Workspace id"));
+            left.push(not_ended(
+                &workspace.path,
+                "nothing records its Workspace id",
+            ));
             continue;
         };
         let branch = match branch {
@@ -159,11 +162,7 @@ pub fn end(open: Result<&OpenArgs, &str>, bound: &[Bound]) -> Vec<SdkValue> {
         Err(why) => Err(why.to_owned()),
     };
     if let Err(why) = ended {
-        left.extend(
-            resolved
-                .iter()
-                .map(|(path, _, _)| not_ended(path, &why)),
-        );
+        left.extend(resolved.iter().map(|(path, _, _)| not_ended(path, &why)));
     }
     left
 }
@@ -177,7 +176,10 @@ pub fn discard_home(home: &Path, record: &SandboxRecord) -> Vec<SdkValue> {
     let records = match crate::record::discovery::workspaces(&directory) {
         Ok(records) => records,
         Err(refusal) => {
-            return vec![not_ended(&directory.display().to_string(), &refusal.message)];
+            return vec![not_ended(
+                &directory.display().to_string(),
+                &refusal.message,
+            )];
         }
     };
     let mut by_store = std::collections::BTreeMap::<String, Vec<Bound>>::new();
@@ -210,7 +212,6 @@ fn not_ended(path: &str, why: &str) -> SdkValue {
          Branch and `layerfs store compact` are refused while it remains"
     ))
 }
-
 
 /// The field of a close's answer that hands its caller the mount intents
 /// its side could not end for want of a PostgreSQL Store URL it can dial.
@@ -295,7 +296,10 @@ pub fn end_handed(home: &Path, record: &SandboxRecord, answer: SdkValue) -> SdkV
             .or_else(|| fallback.clone())
             .filter(|store| allowed.iter().any(|known| known == store))
         else {
-            more.push(not_ended(&workspace.path, "its Store is not recorded for this Sandbox"));
+            more.push(not_ended(
+                &workspace.path,
+                "its Store is not recorded for this Sandbox",
+            ));
             continue;
         };
         if workspace.bound.is_none() {

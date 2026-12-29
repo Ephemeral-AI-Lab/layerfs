@@ -24,9 +24,8 @@
 //! size between the held check and the install; so the install's own owner
 //! job, the one that swaps the root kernel lookups see, checks the kernel's
 //! references again first. A reference found there refuses the install
-//! `LiveConflict`: after a publication the Commit is published and the
-//! Workspace not advanced, and its retained custody installs it at a later
-//! Commit once the kernel no longer references the file (`resolve.rs`).
+//! `LiveConflict`: a definite refusal after publication preserves the local
+//! root and saves our candidate as the next merge base (see `settle.rs`).
 use crate::store::{BoundWorkspace, CommitError};
 use crate::{MutationHold, OwnerError};
 use layerfs_content::{

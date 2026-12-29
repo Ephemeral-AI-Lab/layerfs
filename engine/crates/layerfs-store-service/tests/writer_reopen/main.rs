@@ -11,10 +11,8 @@ mod lost_backend;
 mod one_call;
 mod orphan_release;
 mod races;
-mod reader_resolve;
 mod release;
 mod reopen;
-mod resolve_sweep;
 #[allow(dead_code)]
 #[path = "../support/verify/reopen_rig.rs"]
 mod testerwr;

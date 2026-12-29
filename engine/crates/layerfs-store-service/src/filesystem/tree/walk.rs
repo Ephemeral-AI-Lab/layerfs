@@ -98,12 +98,11 @@ pub fn leading(pattern: &str) -> Option<String> {
 /// True when some path below the folder `path` can start with `folders`.
 fn agrees(folders: &str, path: &str) -> bool {
     let path = path.trim_start_matches('/');
-    let below = if path.is_empty() {
-        String::new()
-    } else {
-        format!("{path}/")
-    };
-    folders.starts_with(&below) || below.starts_with(folders)
+    path.is_empty()
+        || path.starts_with(folders)
+        || folders
+            .strip_prefix(path)
+            .is_some_and(|s| s.starts_with('/'))
 }
 
 pub struct Walker<'a> {
@@ -144,9 +143,22 @@ impl<'a> Walker<'a> {
         path: &str,
         after: Option<&str>,
     ) -> Result<Self, SdkRefusal> {
-        let mut walker = Self::new(reader, snap, path)?;
+        Self::new(reader, snap, path)?.resume(after, false)
+    }
+
+    /// Keep the strict cursor scope check even when the start is a file.
+    pub(crate) fn resume(
+        mut self,
+        after: Option<&str>,
+        inclusive: bool,
+    ) -> Result<Self, SdkRefusal> {
         let Some(after) = after else {
-            return Ok(walker);
+            return Ok(self);
+        };
+        let path = match (&self.top, self.stack.first()) {
+            (Some((path, _)), _) => path.as_str(),
+            (_, Some(frame)) => frame.path.as_str(),
+            _ => return Ok(self),
         };
         let rest = if path == "/" {
             after.strip_prefix('/')
@@ -156,28 +168,38 @@ impl<'a> Walker<'a> {
             after.strip_prefix(path).and_then(|s| s.strip_prefix('/'))
         }
         .ok_or_else(|| args::invalid("resume path is outside the query path"))?;
-        if walker.top.is_some() {
-            walker.top = None;
-            return Ok(walker);
+        if let Some((ref top_path, _)) = self.top {
+            if !inclusive || top_path != after {
+                self.top = None;
+            }
+            return Ok(self);
         }
-        let mut current = path.to_owned();
-        for component in rest.split('/').filter(|s| !s.is_empty()) {
+        let mut components = rest.split('/').filter(|s| !s.is_empty()).peekable();
+        while let Some(component) = components.next() {
             let name =
                 PathName::new(component).map_err(|_| args::invalid("invalid resume component"))?;
-            let Some(frame) = walker.stack.last_mut() else {
+            let Some(frame) = self.stack.last_mut() else {
                 break;
             };
-            frame.after = Some(name.clone());
-            current = layerfs_content::filesystem::tree::entries::join(&current, &name);
-            let entry = root::find(&walker.memo, &snap.tree, &current)?;
-            match entry {
-                Some(entry) if entry.value.kind == InodeKind::Directory => {
-                    walker.stack.push(Frame::new(current.clone(), entry));
+            let current = layerfs_content::filesystem::tree::entries::join(&frame.path, &name);
+            let parent = DirectoryRoot(frame.entry.value.content_root);
+            let child = root::child(&self.memo, &self.snap.tree, parent, &name)?;
+            frame.after = Some(name);
+            let Some(entry) = child else {
+                break;
+            };
+            if entry.value.kind != InodeKind::Directory {
+                if inclusive && components.peek().is_none() {
+                    self.top = Some((current, entry));
                 }
-                _ => break,
+                break;
             }
+            if self.within.as_deref().is_some_and(|w| !agrees(w, &current)) {
+                break;
+            }
+            self.stack.push(Frame::new(current, entry));
         }
-        Ok(walker)
+        Ok(self)
     }
 
     /// A walk that descends only into folders that agree with `within`. Its
@@ -257,61 +279,12 @@ impl<'a> Walker<'a> {
         inclusive: bool,
     ) -> Result<Self, SdkRefusal> {
         let mut walker = Self::from_entry(memo, snap, path, entry, within);
-        let Some(after) = after else {
-            return Ok(walker);
-        };
-        if let Some((ref top_path, _)) = walker.top {
-            if !inclusive || top_path != after {
-                walker.top = None;
-            }
-            return Ok(walker);
+        // Search may resume past a top-level file. Strict diff cursors
+        // still validate scope in resume before skipping that file.
+        if walker.top.is_some() && after.is_some_and(|cursor| cursor != path) {
+            walker.top = None;
         }
-        let Some(start_path) = walker.stack.first().map(|frame| frame.path.clone()) else {
-            return Ok(walker);
-        };
-        let rest = if start_path == "/" {
-            after.strip_prefix('/')
-        } else if after == start_path {
-            Some("")
-        } else {
-            after
-                .strip_prefix(&start_path)
-                .and_then(|s| s.strip_prefix('/'))
-        }
-        .ok_or_else(|| args::invalid("resume path is outside the query path"))?;
-        let components: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
-        let last_idx = components.len().saturating_sub(1);
-        let mut current = start_path;
-        for (idx, component) in components.iter().enumerate() {
-            let name =
-                PathName::new(component).map_err(|_| args::invalid("invalid resume component"))?;
-            let Some(frame) = walker.stack.last_mut() else {
-                break;
-            };
-            frame.after = Some(name.clone());
-            current = layerfs_content::filesystem::tree::entries::join(&current, &name);
-            let found = root::find(&walker.memo, &snap.tree, &current)?;
-            if idx == last_idx && inclusive {
-                if let Some(entry) = found {
-                    if entry.value.kind != InodeKind::Directory {
-                        walker.top = Some((current, entry));
-                    } else if walker.within.as_deref().is_none_or(|w| agrees(w, &current)) {
-                        walker.stack.push(Frame::new(current, entry));
-                    }
-                }
-                break;
-            }
-            match found {
-                Some(entry)
-                    if entry.value.kind == InodeKind::Directory
-                        && walker.within.as_deref().is_none_or(|w| agrees(w, &current)) =>
-                {
-                    walker.stack.push(Frame::new(current.clone(), entry));
-                }
-                _ => break,
-            }
-        }
-        Ok(walker)
+        walker.resume(after, inclusive)
     }
 
     /// Does not descend into the folder `path`, the entry [`Self::next`]
@@ -507,6 +480,9 @@ impl<'a> Walker<'a> {
     fn upcoming(&self, count: usize, excluded: &dyn Fn(&str) -> bool) -> Vec<(u64, ObjectId)> {
         let mut folders = Vec::new();
         for frame in self.stack.iter().rev() {
+            if frame.pending.len() == 0 {
+                continue;
+            }
             let mut open = vec![(frame.path.clone(), frame.pending.as_slice().iter())];
             while let Some((path, children)) = open.last_mut() {
                 if folders.len() == count {

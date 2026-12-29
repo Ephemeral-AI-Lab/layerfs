@@ -82,15 +82,14 @@ impl Ctx<'_, '_> {
             let named =
                 crate::compare::name_from_hints(self.reader, hints, &tree, &wanted, naming)?;
             path = match named {
-                Some(named) => named.get(&serial).cloned(),
+                Some(mut named) => named.remove(&serial),
                 None if folder => None,
                 None => self.unmoved(side, serial)?,
             };
         }
         if path.is_none() {
             self.hinted = false;
-            let named = locate(self.reader, &tree, &wanted, usize::MAX)?;
-            path = named.get(&serial).cloned();
+            path = locate(self.reader, &tree, &wanted, usize::MAX)?.remove(&serial);
         }
         let path = path.ok_or(ContentError::InvalidRecord("merge serial without a path"))?;
         self.named_path(side, serial, &path)?;

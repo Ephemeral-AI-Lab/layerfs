@@ -1,6 +1,9 @@
 //! Whole-Sandbox destruction from persisted records, with real SQLite Stores
 //! and deterministic process kills at the test-only lifecycle socket gates.
-#![cfg(all(any(target_os = "linux", target_os = "macos"), feature = "sandbox-fault"))]
+#![cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    feature = "sandbox-fault"
+))]
 
 use layerfs_history::records::{GcIntent, GcScopeKind};
 use layerfs_history::{
@@ -34,9 +37,8 @@ fn t(s: &str) -> SdkValue {
 }
 
 fn root(tag: &str) -> PathBuf {
-    let base = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    // The Cargo target can be a FUSE mount, unsuitable for SQLite locks.
+    let base = std::env::temp_dir();
     base.join(format!("lfs-destroy-{tag}-{}", std::process::id()))
 }
 
@@ -111,9 +113,7 @@ fn fixture(tag: &str) -> Fixture {
                 SdkValue::List(
                     STORES
                         .into_iter()
-                        .map(|store| {
-                            SdkValue::map([("store", t(store)), ("state", t("started"))])
-                        })
+                        .map(|store| SdkValue::map([("store", t(store)), ("state", t("started"))]))
                         .collect(),
                 ),
             ),
@@ -185,7 +185,10 @@ fn fixture(tag: &str) -> Fixture {
             id,
             None,
             ("app", store),
-            ("b1", folder.join("workspaces").join(store).to_str().unwrap()),
+            (
+                "b1",
+                folder.join("workspaces").join(store).to_str().unwrap(),
+            ),
             1,
         )
         .write(&file)
@@ -248,7 +251,10 @@ fn whole_sandbox_destroy_ends_dead_daemons_records_in_two_stores() {
     for store in STORES {
         let record = StoreRecord::read(&f.home, store).unwrap().unwrap();
         let open = OpenArgs::of_record(&f.home, store, &record).unwrap();
-        with_service(&open, |service| lookup::project(&service.store, "app").map(drop)).unwrap();
+        with_service(&open, |service| {
+            lookup::project(&service.store, "app").map(drop)
+        })
+        .unwrap();
     }
 }
 
@@ -266,7 +272,10 @@ fn caller_redo_from_home_records_is_binding_scoped_and_idempotent() {
     for store in STORES {
         let record = StoreRecord::read(&f.home, store).unwrap().unwrap();
         let open = OpenArgs::of_record(&f.home, store, &record).unwrap();
-        with_service(&open, |service| lookup::project(&service.store, "app").map(drop)).unwrap();
+        with_service(&open, |service| {
+            lookup::project(&service.store, "app").map(drop)
+        })
+        .unwrap();
     }
 }
 
@@ -333,17 +342,14 @@ fn records_only_sends_no_signal_and_discards_no_store_row() {
     write_record(&record_path, &record).unwrap();
     let host = host(&f.home);
     let turn = layerfs_sandbox::record::discovery::guard(&f.folder).unwrap();
-    let answer = layerfs_sandbox::lifecycle::serve::close_held(
-        &host,
-        true,
-        &[],
-        &NoDrain,
-        &f.folder,
-        &turn,
-    )
-    .unwrap();
+    let answer =
+        layerfs_sandbox::lifecycle::serve::close_held(&host, true, &[], &NoDrain, &f.folder, &turn)
+            .unwrap();
     assert_eq!(answer.get_text("kind"), Some("Forgotten"));
-    assert!(daemon.try_wait().unwrap().is_none(), "records-only signalled it");
+    assert!(
+        daemon.try_wait().unwrap().is_none(),
+        "records-only signalled it"
+    );
     daemon.kill().unwrap();
     daemon.wait().unwrap();
     assert!(f.runs[0].exists() && f.runs[1].exists());
@@ -374,6 +380,7 @@ fn destroy_converges_after_a_kill_at_each_stage() {
         "destroy:StoreDiscarded",
         "destroy:AfterDiscard",
         "destroy:BeforeRecordsDeletion",
+        "destroy:RecordDeleted",
         "destroy:AfterRecordsDeletion",
     ] {
         let tag = point.rsplit(':').next().unwrap();
@@ -382,7 +389,11 @@ fn destroy_converges_after_a_kill_at_each_stage() {
         let _ = std::fs::remove_file(&socket);
         let listener = UnixListener::bind(&socket).unwrap();
         let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "destroy::destroy_fault_child", "--test-threads=1"])
+            .args([
+                "--exact",
+                "destroy::destroy_fault_child",
+                "--test-threads=1",
+            ])
             .env("LAYERFS_DESTROY_TEST_ROOT", &f.home)
             .env("LAYERFS_STAGE_GATE", &socket)
             .env("LAYERFS_STAGE_POINT", point)
@@ -393,10 +404,13 @@ fn destroy_converges_after_a_kill_at_each_stage() {
             .unwrap();
         let (stream, _) = listener.accept().unwrap();
         let mut announced = String::new();
-        BufReader::new(stream).read_line(&mut announced).unwrap();
+        // Keep the peer open until SIGKILL. EOF would release the gate.
+        BufReader::new(&stream).read_line(&mut announced).unwrap();
         assert_eq!(announced.trim(), point);
         child.kill().unwrap();
-        child.wait().unwrap();
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(child.wait().unwrap().signal(), Some(9), "{point}");
+        drop(stream);
         std::fs::remove_file(&socket).unwrap();
 
         if point == "destroy:Validated" {
@@ -404,11 +418,23 @@ fn destroy_converges_after_a_kill_at_each_stage() {
             assert_eq!(intents(&f.home, "shop").len(), 1);
             assert_eq!(intents(&f.home, "docs").len(), 1);
         }
-        if point != "destroy:AfterRecordsDeletion" {
+        if point == "destroy:RecordDeleted" {
+            assert_eq!(std::fs::read_dir(&f.folder).unwrap().count(), 1);
+            assert!(layerfs_sandbox::lifecycle::destroy::in_progress(&f.folder).unwrap());
+            let answer =
+                layerfs_sandbox::lifecycle::force_remove::close(&host(&f.home), &[]).unwrap();
+            assert_eq!(answer.get_text("kind"), Some("Closed"), "{answer:?}");
+        } else if point != "destroy:AfterRecordsDeletion" {
             destroy_root(&f.home);
         }
-        assert!(intents(&f.home, "shop").is_empty(), "{point}: shop row left");
-        assert!(intents(&f.home, "docs").is_empty(), "{point}: docs row left");
+        assert!(
+            intents(&f.home, "shop").is_empty(),
+            "{point}: shop row left"
+        );
+        assert!(
+            intents(&f.home, "docs").is_empty(),
+            "{point}: docs row left"
+        );
         assert!(!f.folder.exists(), "{point}: record folder left");
     }
 }

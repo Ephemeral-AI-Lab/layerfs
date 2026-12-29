@@ -116,6 +116,24 @@ pub fn saved(store: &Arc<Store>, stack: &LayerStackRecord, id: NodeId) -> Result
     found.ok_or_else(|| no_commit(&args::node_text(id)))
 }
 
+/// The attempt index is Store-wide. Check the project before exposing a row.
+pub fn attempt(store: &Arc<Store>, stack: &LayerStackRecord, key: &str) -> Result<Saved> {
+    let attempt = layerfs_protocol::sdk::commit_attempt(key)
+        .ok_or_else(|| invalid("attempt must be 32 hex characters"))?;
+    let record = store
+        .published(|history| history.commit_by_attempt(attempt))
+        .map_err(args::published)?
+        .filter(|record| record.stack == stack.id)
+        .ok_or_else(|| {
+            refuse(
+                "NoSuchCommit",
+                "no Commit visible for this attempt in this project yet",
+                SdkValue::Null,
+            )
+        })?;
+    Ok(Saved::Commit(Box::new(record)))
+}
+
 /// The value of one hex digit.
 fn digit(c: u8) -> Option<u8> {
     match c {

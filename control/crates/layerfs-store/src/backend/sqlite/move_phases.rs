@@ -26,6 +26,7 @@ use layerfs_home::record::intent::{self as op, Op};
 use layerfs_home::reply::events::Events;
 use layerfs_home::reply::outcome::shell_word;
 use layerfs_home::reply::outcome::{refused, stopped, with_fix, Outcome};
+use layerfs_home::reply::values::take_field;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -449,8 +450,8 @@ fn entries_after_install(home: &Path, target: &mut Executor, name: &str, call: &
     match write_entries(home, target, name) {
         Ok(answer) => {
             let left = match answer.get("left") {
-                Some(SdkValue::List(left)) => left.clone(),
-                _ => Vec::new(),
+                Some(SdkValue::List(left)) => left.as_slice(),
+                _ => &[],
             };
             for item in left {
                 let project = item.get_text("project");
@@ -558,7 +559,7 @@ fn phases(
         if events.stopped() {
             return Err(stop_here("send", false, from));
         }
-        let piece = at(
+        let mut piece = at(
             "send",
             step_on(
                 &home,
@@ -574,8 +575,8 @@ fn phases(
         if events.stopped() {
             return Err(stop_here("send", false, from));
         }
-        let bytes = match piece.get("bytes") {
-            Some(SdkValue::Bytes(bytes)) => bytes.clone(),
+        let bytes = match take_field(&mut piece, "bytes") {
+            Some(SdkValue::Bytes(bytes)) => bytes,
             _ => Vec::new(),
         };
         if bytes.is_empty() && offset > 0 {

@@ -92,8 +92,7 @@ impl DirectoryRow<'_> {
         };
         Ok(Box::new(CheckedChanges {
             source,
-            expected: self.header.change_rows,
-            seen: 0,
+            remaining: self.header.change_rows,
             previous: None,
             ended: false,
         }))
@@ -133,8 +132,7 @@ impl DirectoryRow<'_> {
 
 struct CheckedChanges<'a> {
     source: Box<dyn DirectoryChangeSource + 'a>,
-    expected: u64,
-    seen: u64,
+    remaining: u64,
     previous: Option<PathName>,
     ended: bool,
 }
@@ -149,12 +147,12 @@ impl Iterator for CheckedChanges<'_> {
             Err(error) => Err(error),
             Ok(None) => {
                 self.ended = true;
-                return (self.seen != self.expected).then_some(Err(ContentError::InvalidRecord(
+                return (self.remaining != 0).then_some(Err(ContentError::InvalidRecord(
                     "directory change row count",
                 )));
             }
             Ok(Some((name, binding))) => {
-                if self.seen >= self.expected {
+                if self.remaining == 0 {
                     Err(ContentError::InvalidRecord("directory change row count"))
                 } else if self
                     .previous
@@ -165,7 +163,7 @@ impl Iterator for CheckedChanges<'_> {
                 } else if binding.is_some_and(|serial| !super::serial_in_range(serial)) {
                     Err(ContentError::InvalidRecord("inode serial"))
                 } else {
-                    self.seen += 1;
+                    self.remaining -= 1;
                     self.previous = Some(name.clone());
                     Ok((name, binding))
                 }

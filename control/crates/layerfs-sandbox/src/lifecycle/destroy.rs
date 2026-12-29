@@ -117,7 +117,10 @@ fn validate(host: &Host, id: &str, directory: &Path) -> Result<Validated, SdkRef
             let record = crate::record::WorkspaceRecord::read(&file)?.ok_or_else(|| {
                 refused(
                     "InvalidInput",
-                    format!("Workspace record {} disappeared during validation", file.display()),
+                    format!(
+                        "Workspace record {} disappeared during validation",
+                        file.display()
+                    ),
                 )
             })?;
             let path = layerfs_home::reply::values::required(record.path(), "path")?.to_owned();
@@ -166,112 +169,133 @@ pub fn destroy(
 
     let mut runtime_stopped = false;
     let result = (|| {
-    let grace = match runtime {
-        Runtime::Stop(grace) => {
-            if let Some(mut owner) =
-                crate::record::reopen::recorded(host, id, &validated.environment)?.for_stop()?
-            {
-                owner
-                    .stop(grace)
-                    .map_err(crate::route::daemon::refusal::wire)?;
+        let grace = match runtime {
+            Runtime::Stop(grace) => {
+                if let Some(mut owner) =
+                    crate::record::reopen::recorded(host, id, &validated.environment)?.for_stop()?
+                {
+                    owner
+                        .stop(grace)
+                        .map_err(crate::route::daemon::refusal::wire)?;
+                }
+                runtime_stopped = true;
+                grace
             }
-            runtime_stopped = true;
-            grace
-        }
-        Runtime::Gone { .. } => {
-            runtime_stopped = true;
-            5
-        }
-    };
-    stage("destroy:AfterKill");
-    for (_, record) in &validated.daemons {
-        let recorded = || crate::record::reopen::recorded_daemon(host, id, record);
-        let mut owner = match recorded()?.for_stop()? {
-            Some(mut live) => {
-                live.stop(grace)
-                    .map_err(crate::route::daemon::refusal::wire)?;
-                live
+            Runtime::Gone { .. } => {
+                runtime_stopped = true;
+                5
             }
-            None => recorded()?.stopped(),
         };
-        owner
-            .delete()
-            .map_err(crate::route::daemon::refusal::wire)?;
-    }
-    // A resumed attempt already deleted the environment record; its run tree
-    // and private root are still removed by `close_run` below.
-    let delete_environment =
-        !validated.resume && !matches!(runtime, Runtime::Gone { stopped: false });
-    if delete_environment {
-        if let Some(mut owner) =
-            crate::record::reopen::recorded(host, id, &validated.environment)?.stopped()
-        {
+        stage("destroy:AfterKill");
+        for (_, record) in &validated.daemons {
+            let recorded = || crate::record::reopen::recorded_daemon(host, id, record);
+            let mut owner = match recorded()?.for_stop()? {
+                Some(mut live) => {
+                    live.stop(grace)
+                        .map_err(crate::route::daemon::refusal::wire)?;
+                    live
+                }
+                None => recorded()?.stopped(),
+            };
             owner
                 .delete()
                 .map_err(crate::route::daemon::refusal::wire)?;
         }
-    }
-    // Also covers a runtime found gone without Delete and a partially deleted
-    // private root. Ownership markers keep unrelated Sandboxes untouched.
-    crate::record::sweep::close_run(&host.home, directory, &validated.environment);
-    stage("destroy:AfterRunDeletion");
-
-    let mut left = Vec::new();
-    let mut ending = Vec::new();
-    for (store, bound) in validated.bound {
-        if bound.is_empty() {
-            continue;
+        // A resumed attempt already deleted the environment record; its run tree
+        // and private root are still removed by `close_run` below.
+        let delete_environment =
+            !validated.resume && !matches!(runtime, Runtime::Gone { stopped: false });
+        if delete_environment {
+            if let Some(mut owner) =
+                crate::record::reopen::recorded(host, id, &validated.environment)?.stopped()
+            {
+                owner
+                    .delete()
+                    .map_err(crate::route::daemon::refusal::wire)?;
+            }
         }
-        let selected = host.select(&store, "");
-        let pg = selected
-            .as_ref()
-            .ok()
-            .and_then(|selected| selected.store_record.as_ref())
-            .is_some_and(|record| record.kind().ok() == Some(StoreKind::Postgresql));
-        match (selected, pg) {
-            (Ok(selected), true) if selected.postgresql.is_none() => {
-                let why = "no URL of the PostgreSQL Store this machine can dial was resolved";
-                let (handed, unbound): (Vec<_>, Vec<_>) = bound.into_iter().partition(|workspace| {
-                    matches!(workspace.bound, Some((_, _)))
-                });
-                left.extend(crate::lifecycle::mount_intents::end(Err(why), &unbound));
-                if !handed.is_empty() {
-                    ending.push((store, handed));
+        // Also covers a runtime found gone without Delete and a partially deleted
+        // private root. Ownership markers keep unrelated Sandboxes untouched.
+        crate::record::sweep::close_run(&host.home, directory, &validated.environment);
+        stage("destroy:AfterRunDeletion");
+
+        let mut left = Vec::new();
+        let mut ending = Vec::new();
+        for (store, bound) in validated.bound {
+            if bound.is_empty() {
+                continue;
+            }
+            let selected = host.select(&store, "");
+            let pg = selected
+                .as_ref()
+                .ok()
+                .and_then(|selected| selected.store_record.as_ref())
+                .is_some_and(|record| record.kind().ok() == Some(StoreKind::Postgresql));
+            match (selected, pg) {
+                (Ok(selected), true) if selected.postgresql.is_none() => {
+                    let why = "no URL of the PostgreSQL Store this machine can dial was resolved";
+                    let (handed, unbound): (Vec<_>, Vec<_>) = bound
+                        .into_iter()
+                        .partition(|workspace| matches!(workspace.bound, Some((_, _))));
+                    left.extend(crate::lifecycle::mount_intents::end(Err(why), &unbound));
+                    if !handed.is_empty() {
+                        ending.push((store, handed));
+                    }
                 }
-            }
-            (Ok(selected), _) => {
-                left.extend(crate::lifecycle::mount_intents::end(
-                    Ok(&selected.open_args()),
+                (Ok(selected), _) => {
+                    left.extend(crate::lifecycle::mount_intents::end(
+                        Ok(&selected.open_args()),
+                        &bound,
+                    ));
+                }
+                (Err(refusal), _) => left.extend(crate::lifecycle::mount_intents::end(
+                    Err(refusal.message.as_str()),
                     &bound,
-                ));
+                )),
             }
-            (Err(refusal), _) => left.extend(crate::lifecycle::mount_intents::end(
-                Err(refusal.message.as_str()),
-                &bound,
-            )),
+            stage("destroy:StoreDiscarded");
         }
-        stage("destroy:StoreDiscarded");
-    }
-    stage("destroy:AfterDiscard");
+        stage("destroy:AfterDiscard");
 
-    let unretired = match crate::record::SandboxRecord::read(&host.home, id) {
-        Ok(Some(record)) => crate::record::retire(&host.home, &record).err(),
-        Ok(None) => None,
-        Err(refusal) => Some(refusal),
-    }
-    .map(|refusal| crate::lifecycle::serve::not_retired(id, &refusal.message));
-    left.extend(unretired);
-    crate::lifecycle::create::unmounted(directory)?;
-    crate::lifecycle::registry::forget(directory)?;
-    stage("destroy:BeforeRecordsDeletion");
-    match std::fs::remove_dir_all(directory) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(failed(error)),
-    }
-    layerfs_home::record::generation::moved_above(directory);
-    stage("destroy:AfterRecordsDeletion");
-    Ok(Destroyed { left, ending })
+        let unretired = match crate::record::SandboxRecord::read(&host.home, id) {
+            Ok(Some(record)) => crate::record::retire(&host.home, &record).err(),
+            Ok(None) => None,
+            Err(refusal) => Some(refusal),
+        }
+        .map(|refusal| crate::lifecycle::serve::not_retired(id, &refusal.message));
+        left.extend(unretired);
+        crate::lifecycle::create::unmounted(directory)?;
+        crate::lifecycle::registry::forget(directory)?;
+        stage("destroy:BeforeRecordsDeletion");
+        // Keep the public name resolvable until all payloads are gone.
+        // Recursive deletion alone gives no ordering guarantee.
+        let resume = marker(directory);
+        let record = directory.join("record.json");
+        for entry in std::fs::read_dir(directory).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
+            let path = entry.path();
+            if path == resume || path == record {
+                continue;
+            }
+            if entry.file_type().map_err(failed)?.is_dir() {
+                std::fs::remove_dir_all(&path).map_err(failed)?;
+            } else {
+                std::fs::remove_file(&path).map_err(failed)?;
+            }
+        }
+        if !validated.resume {
+            std::fs::remove_file(record).map_err(failed)?;
+            stage("destroy:RecordDeleted");
+        }
+        std::fs::remove_file(resume).map_err(failed)?;
+        match std::fs::remove_dir(directory) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(failed(error)),
+        }
+        layerfs_home::record::generation::moved_above(directory);
+        stage("destroy:AfterRecordsDeletion");
+        Ok(Destroyed { left, ending })
     })();
     result.map_err(|mut refusal: SdkRefusal| {
         if runtime_stopped {
@@ -303,12 +327,15 @@ pub fn records_only(directory: &Path) -> Result<(), SdkRefusal> {
 /// Failed environment start before a complete record exists: the same kill and
 /// delete primitive, with no records or Store rows to process.
 pub fn abandon(mut sandbox: Box<crate::Sandbox>) -> Result<(), String> {
-    sandbox.stop(1).and_then(|()| sandbox.delete()).map_err(|error| {
-        format!(
-            "its runtime {} could not be stopped and removed: {error}",
-            sandbox.identity()
-        )
-    })
+    sandbox
+        .stop(1)
+        .and_then(|()| sandbox.delete())
+        .map_err(|error| {
+            format!(
+                "its runtime {} could not be stopped and removed: {error}",
+                sandbox.identity()
+            )
+        })
 }
 
 /// Reaches a deterministic fault point only in the test-only build.
@@ -335,8 +362,7 @@ pub mod gate {
         let Some(path) = std::env::var_os(GATE_ENV) else {
             return;
         };
-        if !std::env::var(POINT_ENV)
-            .is_ok_and(|named| named.split(',').any(|named| named == point))
+        if !std::env::var(POINT_ENV).is_ok_and(|named| named.split(',').any(|named| named == point))
         {
             return;
         }

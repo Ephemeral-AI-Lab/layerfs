@@ -107,6 +107,15 @@ pub const READ: Budget = Budget {
     answer: Duration::from_secs(8),
 };
 
+/// [`READ`], its answer waited for as long as a test shortens it to with
+/// `LAYERFS_TEST_WORKER_READ_MS` (hidden, for tests only).
+pub fn read_budget() -> Budget {
+    Budget {
+        answer: layerfs_machine::test_wait("LAYERFS_TEST_WORKER_READ_MS", READ.answer),
+        ..READ
+    }
+}
+
 /// [`on_machine`] for a call that only reads (layerfs-project#179 A):
 /// where it runs while a machine operation holds the machine's intent too,
 /// since a start that is failing is when its worker's log is wanted. A

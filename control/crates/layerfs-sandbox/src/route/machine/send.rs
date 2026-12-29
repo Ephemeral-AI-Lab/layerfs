@@ -696,7 +696,11 @@ fn in_scope(root: &Path, sandbox: Option<&str>, call: &Call, scope: &WorkspaceSc
     };
     let name = layerfs_home::names::SandboxName::parse(sandbox)?;
     let directory = paths::sandbox_dir(root, &name);
-    match crate::record::discovery::workspace_at(&directory, path)? {
+    let record = match call {
+        Call::Unmount { .. } => crate::record::unmount_guard::subject(&directory, path)?,
+        _ => crate::record::discovery::workspace_at(&directory, path)?,
+    };
+    match record {
         Some(found) if scope.holds(&found) => Ok(()),
         _ => Err(out()),
     }

@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use layerfs_content::compare::{AcrossWork, DirectoryMemo, PathAcross, PathAnswer};
 use layerfs_content::filesystem::tree::directory::read::{lookup_counted, DirectoryReadWork};
-use layerfs_content::filesystem::tree::entries::{EntryFacts, TreeTable};
+use layerfs_content::filesystem::tree::entries::{list_directory, EntryFacts, TreeTable};
 use layerfs_content::filesystem::tree::inode::read::{
     lookup_many, lookup_tables, visit_many, InodeReadWork,
 };
@@ -442,6 +442,16 @@ fn tables_of_several_versions_answer_as_each_table_alone() {
     let reader = Counting::new(&store);
     let mut work = InodeReadWork::default();
     let found = lookup_tables(&reader, &demands, 128, &mut work).unwrap();
+    let narrow = Counting::new(&store);
+    let mut narrow_work = InodeReadWork::default();
+    assert_eq!(
+        lookup_tables(&narrow, &demands, 2, &mut narrow_work).unwrap(),
+        found
+    );
+    assert_eq!(narrow.largest.get(), 2);
+    assert_eq!(narrow_work.pages_read, work.pages_read);
+    assert_eq!(narrow_work.demands, work.demands);
+    assert!(narrow_work.read_waves > work.read_waves);
     for ((table, serial), value) in demands.iter().zip(&found) {
         let alone =
             lookup_many(&store, *table, &[*serial], &mut InodeReadWork::default()).unwrap()[0];
@@ -771,5 +781,134 @@ fn random_histories_answer_as_each_version_walked_alone() {
             memo.len()
         );
         assert!(history.roots.len() > 30, "too many refused versions");
+    }
+}
+
+#[test]
+fn listing_skips_an_overlapping_name_at_the_window_boundary() {
+    use layerfs_content::filesystem::tree::directory::{encode_directory_page, DirectoryPage};
+    use layerfs_content::ObjectRole;
+
+    fn overlapping(leaves: &[(u64, u64)]) -> Vec<u64> {
+        let mut store = TreeStore::new();
+        let mut children = Vec::new();
+        let mut count = 0;
+        for &(offset, width) in leaves {
+            let entries = (0..width)
+                .map(|i| {
+                    let name = name_of(&format!("f{:04}", offset + i));
+                    (name, count + i + 2)
+                })
+                .collect::<Vec<_>>();
+            count += width;
+            let maximum = entries.last().unwrap().0.clone();
+            let leaf = encode_directory_page(&DirectoryPage::Leaf { entries }).unwrap();
+            children.push((maximum, store.insert(ObjectRole::DirectoryLeaf, leaf)));
+        }
+        let branch = encode_directory_page(&DirectoryPage::Branch {
+            level: 1,
+            subtree_count: count,
+            subtree_bytes: count * (2 + 5 + 8),
+            children,
+        })
+        .unwrap();
+        let root = store.insert(ObjectRole::DirectoryBranch, branch);
+        let mut listed = Vec::new();
+        list_directory(&store, root, |_, serial| {
+            listed.push(serial);
+            Ok(true)
+        })
+        .unwrap();
+        let mut after = None;
+        let mut sought = Vec::new();
+        loop {
+            let page = layerfs_content::filesystem::tree::directory::read::list_after(
+                &store,
+                DirectoryRoot(root),
+                after.as_ref(),
+                256,
+                256 * 300,
+                &mut DirectoryReadWork::default(),
+            )
+            .unwrap();
+            sought.extend(page.entries.into_iter().map(|(_, serial)| serial));
+            after = page.continuation;
+            if after.is_none() {
+                break;
+            }
+        }
+        assert_eq!(listed, sought);
+        listed
+    }
+
+    // The second leaf starts with the last name of the first window.
+    let expected = (2..258).chain(259..514).collect::<Vec<_>>();
+    assert_eq!(overlapping(&[(0, 256), (255, 256)]), expected);
+
+    // The first window ends at f0128 in the second leaf. Seeking after
+    // f0128 revisits f0129..f0254 in the first leaf, then the second.
+    let expected = (2..258).chain(131..257).chain(258..512).collect::<Vec<_>>();
+    assert_eq!(overlapping(&[(0, 255), (128, 255)]), expected);
+
+    // An overlap first appears after a clean window transition.
+    overlapping(&[(0, 255), (255, 255), (255, 256)]);
+}
+
+#[test]
+fn listing_keeps_its_position_across_callback_windows() {
+    let mut shape = Shape::new();
+    let serials: Vec<_> = (0..1025)
+        .map(|i| shape.file(ROOT, &format!("f{i:04}")))
+        .collect();
+    let tree = shape.build();
+    let table = TreeTable::open(&tree.store, tree.root).unwrap();
+    let root = table
+        .value(&tree.store, ROOT)
+        .unwrap()
+        .unwrap()
+        .content_root;
+    let reader = Counting::new(&tree.store);
+    let mut listed = Vec::new();
+    list_directory(&reader, root, |_, child| {
+        listed.push(child);
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(listed, serials);
+    let single = Counting::new(&tree.store);
+    layerfs_content::filesystem::tree::directory::read::visit_after_bytes(
+        &single,
+        DirectoryRoot(root),
+        None,
+        &mut DirectoryReadWork::default(),
+        |_, _| Ok(true),
+    )
+    .unwrap();
+    assert_eq!(reader.demands.get(), single.demands.get());
+    let probe = Counting::new(&tree.store);
+    layerfs_content::filesystem::tree::directory::read::list_after(
+        &probe,
+        DirectoryRoot(root),
+        None,
+        256,
+        256 * 300,
+        &mut DirectoryReadWork::default(),
+    )
+    .unwrap();
+    let first = Counting::new(&tree.store);
+    list_directory(&first, root, |_, _| {
+        assert_eq!(first.demands.get(), probe.demands.get());
+        Ok(false)
+    })
+    .unwrap();
+    assert_eq!(first.demands.get(), probe.demands.get());
+    for stop in [1, 255, 256, 257, 1024, 1025] {
+        listed.clear();
+        list_directory(&tree.store, root, |_, child| {
+            listed.push(child);
+            Ok(listed.len() < stop)
+        })
+        .unwrap();
+        assert_eq!(listed, serials[..stop]);
     }
 }

@@ -12,8 +12,7 @@
 //!   by the external catalog wrapper of `support/history_boundary.rs`.
 //! - F3: external catalog boundary scope; not a kernel SQLite I/O failure. The
 //!   wrapper performs the real publication and reports an unknown outcome;
-//!   the next Commit request's one resolution finds that Commit as the head
-//!   and installs it (finding #5).
+//!   the mount is broken and a later request cannot settle that outcome.
 //! - F4: external catalog boundary scope. The wrapper performs the real
 //!   publication and then reserves every free admission registration of the
 //!   local owner through its public `submit_when_available`, submitting
@@ -775,7 +774,7 @@ impl Case {
         Some(record)
     }
     /// Normal terminal unmount; true when the product unmounted.
-    fn unmount(&mut self) -> bool {
+    fn unmount(&mut self, unknown: bool) -> bool {
         let name = self.name;
         let token = self.token();
         let directory = self.ready.directory.clone();
@@ -786,7 +785,17 @@ impl Case {
                 let gone = mount_entry(&directory).is_none() && !Path::new(&directory).exists();
                 expect!(
                     self.checks,
-                    done.reply == Reply::Unmounted(token) && receipt.contains("Drained") && gone,
+                    done.reply
+                        == if unknown {
+                            Reply::UnmountedWithCommit(
+                                token,
+                                layerfs_protocol::daemon::CommitKnowledge::Unknown,
+                            )
+                        } else {
+                            Reply::Unmounted(token)
+                        }
+                        && receipt.contains("Drained")
+                        && gone,
                     "{name}: normal unmount: reply={:?} mount_gone={gone} receipt={}",
                     done.reply,
                     brief(&receipt)
@@ -866,7 +875,7 @@ impl Case {
         let parent = self.bound.binding.branch.head_commit;
         let later = self.later_exact(&mount, parent);
 
-        let unmounted = self.unmount();
+        let unmounted = self.unmount(false);
         let directory = self.ready.directory.clone();
         if mount_entry(&directory).is_some() {
             let done = Process::new("umount").arg(&directory).output().unwrap();
@@ -895,15 +904,9 @@ impl Case {
         drop(mounted);
         checks.done(name);
     }
-    /// An unknown publication outcome whose Commit did land (finding #5):
-    /// custody stays after the failure (`Uncertain`, both owners kept) and
-    /// the mount keeps serving; the next Commit request runs the one
-    /// resolution, which reads the head, finds exactly this Commit and
-    /// installs it, so that Commit is admitted, publishes over it (no second
-    /// publication of the same changes) and is exact; unmount is normal.
-    fn resolved_tail(mut self, left: Left, failure: Box<CommitFailure>) {
+    /// Verify the landed root independently of the broken mount.
+    fn unknown_tail(mut self, left: Left, failure: Box<CommitFailure>) {
         let name = self.name;
-        let mount = root(&self.ready).to_path_buf();
         expect!(
             self.checks,
             left.original,
@@ -936,28 +939,22 @@ impl Case {
             status.activity == Activity::Uncertain
                 && status.published.is_none()
                 && status.binding == self.bound.binding
-                && captured == Some(left.capture.generation.number()),
+                && status.broken.is_some()
+                && status.local_failure.is_some()
+                && captured.is_none(),
             "{name}: registry after the failure: activity={:?} published={:?} captured={captured:?}",
             status.activity,
             status.published
         );
-        let after = still_serving(&mount, &self.before, name);
-        println!(
-            "{name} MOUNT same_view_after_failure=true new_write_served=true paths={}",
-            after.len()
-        );
-
-        // A discarding unmount of this default mount is refused for the
-        // custody before any effect; the machine's unmount record relies on
-        // this code and phase to send the next call.
-        let refused = self.fx.harness.try_unmount(self.token());
+        let refused = self.commit();
         expect!(
             self.checks,
-            matches!(&refused, Err(Failure::Custody(refusal))
-                if refusal.code == ControlCode::Unknown && refusal.phase == "admission"),
-            "{name}: discard over retained custody: {}",
+            matches!(&refused, Err(Failure::Kernel(error))
+                if error.code == ControlCode::Failed && error.phase == "workspace:broken"),
+            "{name}: later Commit must refuse without repair: {}",
             brief(&refused)
         );
+        assert_eq!(self.status().epoch, status.epoch);
 
         // An independent session: the Branch head is one Commit of the
         // candidate root, published once, over the bound head.
@@ -991,32 +988,7 @@ impl Case {
             &format!("{name}: the landed candidate, fresh bind"),
         );
 
-        // The next Commit request resolves the custody and is admitted: it
-        // publishes the write made since, over the landed Commit, and
-        // installs exactly the tree the mount shows.
-        let head = landed.map(|record| record.id);
-        let later = self.later_exact(&mount, head);
-        expect!(
-            self.checks,
-            later
-                .as_ref()
-                .is_some_and(|record| record.root != candidate),
-            "{name}: the later Commit carries the write made after the failure: {later:?}"
-        );
-        passed(
-            &bash_in(
-                COMMAND,
-                &mount,
-                "set -euo pipefail; cat README.md target/debug/app > /dev/null",
-            ),
-            "reads after the resolution",
-        );
-        println!(
-            "{name} RESOLVED landed={head:?} later_parent=landed later_root_differs={} mount_served_throughout=true",
-            later.as_ref().is_some_and(|record| record.root != candidate)
-        );
-
-        let unmounted = self.unmount();
+        let unmounted = self.unmount(true);
         let directory = self.ready.directory.clone();
         if mount_entry(&directory).is_some() {
             let done = Process::new("umount").arg(&directory).output().unwrap();
@@ -1094,10 +1066,9 @@ fn f2_store_busy_at_publication_is_settled_and_releases_both_owners() {
 
 /// F3. Lost History acknowledgement. External catalog boundary scope; not a
 /// kernel SQLite I/O failure: the wrapper performs the real publication and
-/// then reports an unknown outcome. Custody stays until the next Commit
-/// request, whose one resolution finds the landed Commit and installs it.
+/// then reports an unknown outcome. Only a fresh observer sees the publication.
 #[test]
-fn f3_unknown_history_outcome_is_resolved_by_the_next_commit_and_the_mount_still_serves() {
+fn f3_unknown_history_outcome_stops_the_mount_without_later_repair() {
     let mut case = Case::start(
         "F3",
         "external catalog boundary scope; not a kernel SQLite I/O failure (support/history_boundary.rs Boundary::LostAcknowledgement: real publication, then UnknownOutcome)",
@@ -1115,7 +1086,7 @@ fn f3_unknown_history_outcome_is_resolved_by_the_next_commit_and_the_mount_still
         left.phase,
         left.published
     );
-    case.resolved_tail(left, failure);
+    case.unknown_tail(left, failure);
 }
 
 /// F5. A definite failure inside the producer: real Store Busy. A change

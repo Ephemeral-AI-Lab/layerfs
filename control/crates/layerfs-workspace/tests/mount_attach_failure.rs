@@ -1,6 +1,6 @@
 //! A mount whose attach the daemon refused (#1342). The Workspace the call
 //! just bound was never mounted and holds no work. When the daemon's
-//! refusal is definite, the call sends one discarding `Unmount` for it and
+//! refusal is definite, the call sends one revoke and detach for it and
 //! answers `Failed` in the daemon's words: nothing stays bound that no
 //! Workspace handle names. When that unmount is refused too, or the attach's
 //! outcome is not known (`Unknown`, custody the daemon kept), nothing more
@@ -56,7 +56,7 @@ enum Attach {
     Full,
 }
 
-/// How the stand-in answers the follow-up discarding `Unmount`.
+/// How the stand-in answers the follow-up revoke and detach.
 #[derive(Clone, Copy)]
 enum Release {
     Ok,
@@ -67,7 +67,7 @@ enum Release {
 }
 
 /// The requests the stand-in was sent, in order, Hello and Status left out:
-/// `MountNamed <id>`, `AttachWith`, `Unmount(discard=<bool>) <id>`.
+/// `MountNamed <id>`, `AttachWith`, `Release <id>`.
 type Sent = Arc<Mutex<Vec<String>>>;
 
 fn id(workspace: &WorkspaceId) -> String {
@@ -160,14 +160,12 @@ fn serve(stream: TcpStream, attach: Attach, release: Release, seen: &Sent) {
                     Attach::Drop | Attach::Unbound(_) | Attach::Full => break,
                 }
             }
-            Request::Unmount(control) => {
-                seen.lock().unwrap().push(format!(
-                    "Unmount(discard={}) {}",
-                    control.discard,
-                    id(&control.token.workspace)
-                ));
+            Request::ReleaseUnattached(token) => {
+                seen.lock()
+                    .unwrap()
+                    .push(format!("Release {}", id(&token.workspace)));
                 match release {
-                    Release::Ok => Reply::Unmounted(control.token),
+                    Release::Ok => Reply::Unmounted(token),
                     Release::Absent => {
                         refused(ControlCode::Missing, "admission", "Workspace absent")
                     }
@@ -436,7 +434,7 @@ fn a_refused_attach_releases_the_workspace_the_mount_just_bound() {
             [
                 format!("MountNamed {id}"),
                 "AttachWith".to_owned(),
-                format!("Unmount(discard=true) {id}")
+                format!("Release {id}")
             ],
             "{tag}"
         );
@@ -487,7 +485,7 @@ fn a_refused_release_names_the_workspace_that_stays_bound() {
             [
                 format!("MountNamed {id}"),
                 "AttachWith".to_owned(),
-                format!("Unmount(discard=true) {id}")
+                format!("Release {id}")
             ],
             "{tag}"
         );

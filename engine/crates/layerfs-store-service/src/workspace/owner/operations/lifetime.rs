@@ -9,9 +9,7 @@ impl OwnerClient {
         route: Route,
         request: u64,
     ) -> Result<layerfs_overlay::OperationOwner, OwnerError> {
-        self.call(route, ServiceClass::General, None, move |db| {
-            db.acquire_operation(request)
-        })
+        self.serving(route, move |db| db.acquire_operation(request))
     }
     pub fn release_operation(&self, route: Route, owner: OperationOwner) -> Result<(), OwnerError> {
         self.call(route, ServiceClass::General, None, move |db| {

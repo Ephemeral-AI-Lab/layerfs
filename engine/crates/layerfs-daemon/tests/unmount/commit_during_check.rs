@@ -38,6 +38,14 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
 
 /// The Store over `fixture`, its control reader behind `gate`.
 fn gated_store(fixture: &installed::Fixture, gate: &Arc<Gate>) -> Arc<Store> {
+    store_with_history(fixture, gate, |writer| Arc::new(writer.history))
+}
+
+fn store_with_history(
+    fixture: &installed::Fixture,
+    gate: &Arc<Gate>,
+    history: impl FnOnce(SqliteHandles) -> Arc<dyn layerfs_history::HistoryCatalog>,
+) -> Arc<Store> {
     let config = fixture.config.clone();
     let read = move || {
         SqliteHandles::open_read_only(config.clone(), installed::BINDING, installed::CURSOR)
@@ -60,8 +68,8 @@ fn gated_store(fixture: &installed::Fixture, gate: &Arc<Gate>) -> Arc<Store> {
     .unwrap();
     Arc::new(
         Store::new(
-            writer.storage,
-            Arc::new(writer.history),
+            writer.storage.clone(),
+            history(writer),
             control,
             Arc::new(move |_| {
                 let read = read();
@@ -122,6 +130,75 @@ fn edit(service: &Service, token: WorkspaceToken, request: u64, byte: u8) {
         .overlay()
         .release_base_source(route, source)
         .unwrap();
+}
+
+#[test]
+fn stale_terminal_requests_cannot_discard_the_replacement_generation() {
+    use layerfs_daemon::workspace::Failure;
+    use layerfs_protocol::daemon::ControlCode;
+
+    let fixture = installed::Fixture::new(1, "stale-terminal");
+    let store = gated_store(&fixture, &Gate::new());
+    let owner = Owner::start(
+        &fixture.directory.join("overlay.sqlite"),
+        layerfs_overlay::ProfileConfig::default(),
+        OwnerConfig::default(),
+    )
+    .unwrap();
+    let service = Service::new(store.clone(), &owner);
+    let bind = || {
+        let done = service
+            .execute_control(&Request::Mount {
+                workspace: WorkspaceId::from_authority([91; 32]).unwrap(),
+                branch: fixture.branch,
+            })
+            .unwrap();
+        let Reply::Bound { token, .. } = done.reply else {
+            panic!("unexpected binding: {:?}", done.reply);
+        };
+        token
+    };
+    let force = |token| Request::ForceUnmount {
+        token,
+        relinquish_unknown: false,
+    };
+    let discard = |token| {
+        Request::Unmount(UnmountControl {
+            token,
+            discard: true,
+        })
+    };
+    let old = bind();
+    edit(&service, old, 1, b'a');
+    service.execute_control(&force(old)).unwrap();
+    let new = bind();
+    assert_eq!(new.workspace, old.workspace);
+    assert_ne!(new.namespace, old.namespace);
+    edit(&service, new, 2, b'b');
+    let stale_commit = Request::Commit(CommitControl {
+        caller: None,
+        token: old,
+        force: true,
+        message: None,
+        expected: None,
+    });
+    for stale in [force(old), discard(old), stale_commit] {
+        assert!(matches!(
+            service.execute_control(&stale),
+            Err(Failure::Rejected(ControlCode::Invalid, _))
+        ));
+        let check = Request::Unmount(UnmountControl {
+            token: new,
+            discard: false,
+        });
+        let reply = service.execute_control(&check).unwrap().reply;
+        assert!(matches!(reply, Reply::Dirty(report) if report.paths == [format!("/{FILE}")]));
+    }
+    service.execute_control(&discard(new)).unwrap();
+    drop(service);
+    owner.stop().unwrap();
+    drop(store);
+    fixture.cleanup();
 }
 
 #[test]
@@ -192,4 +269,106 @@ fn a_commit_refused_during_the_dirty_check_keeps_its_changes_mounted() {
     owner.stop().unwrap();
     drop(store);
     fixture.cleanup();
+}
+
+/// A lost request and a lost reply look identical to this daemon. Observe
+/// the Store independently after both refused operations and after discard.
+#[cfg(target_os = "linux")]
+#[test]
+fn unknown_commit_cannot_be_repaired_by_another_control_call() {
+    use crate::forced_producers::history_boundary::{Boundary, ObservedHistory};
+    use layerfs_daemon::workspace::Failure;
+    use layerfs_history::HistoryCatalog;
+    use layerfs_protocol::daemon::Activity;
+    for (boundary, landed) in [
+        (Boundary::LostRequest, false),
+        (Boundary::LostAcknowledgement, true),
+    ] {
+        let fixture = installed::Fixture::new(1, "unknown-terminal");
+        let store = store_with_history(&fixture, &Gate::new(), |writer| {
+            Arc::new(ObservedHistory {
+                handles: Arc::new(writer),
+                database: fixture.config.path.clone(),
+                boundary,
+                once: true.into(),
+            })
+        });
+        let owner = Owner::start(
+            &fixture.directory.join("overlay.sqlite"),
+            layerfs_overlay::ProfileConfig::default(),
+            OwnerConfig::default(),
+        )
+        .unwrap();
+        let service = Service::new(store.clone(), &owner);
+        let mounted = service
+            .execute_control(&Request::Mount {
+                workspace: WorkspaceId::from_authority([92; 32]).unwrap(),
+                branch: fixture.branch,
+            })
+            .unwrap();
+        let Reply::Bound { token, binding } = mounted.reply else {
+            panic!("bind failed");
+        };
+        edit(&service, token, 1, b'x');
+        let commit = Request::Commit(CommitControl {
+            caller: None,
+            token,
+            force: false,
+            message: None,
+            expected: None,
+        });
+        let Err(Failure::Commit(failed)) = service.execute_control(&commit) else {
+            panic!("expected lost outcome");
+        };
+        assert!(failed.uncertain() && failed.published.is_none());
+        let candidate = failed.intent.as_ref().unwrap().candidate_root;
+        drop(failed);
+        let status = || {
+            let Reply::Status(value) = service
+                .execute_control(&Request::Status(token))
+                .unwrap()
+                .reply
+            else {
+                panic!("no status");
+            };
+            value
+        };
+        let before = status();
+        assert_eq!(before.activity, Activity::Uncertain);
+        assert!(before.broken.is_some() && before.published.is_none());
+        let unmount = |discard| Request::Unmount(UnmountControl { token, discard });
+        for request in [commit, unmount(false)] {
+            assert!(matches!(
+                service.execute_control(&request),
+                Err(Failure::Kernel(k)) if k.phase == "workspace:broken"
+            ));
+            assert_eq!(status().epoch, before.epoch);
+        }
+        service.execute_control(&unmount(true)).unwrap();
+        let observer = SqliteHandles::open_read_only(
+            fixture.config.clone(),
+            installed::BINDING,
+            installed::CURSOR,
+        )
+        .unwrap();
+        let head = observer
+            .history
+            .branch_snapshot(fixture.branch)
+            .unwrap()
+            .unwrap();
+        assert_ne!(candidate, binding.effective_root);
+        assert_eq!(
+            head.effective_root,
+            if landed {
+                candidate
+            } else {
+                binding.effective_root
+            }
+        );
+        drop(observer);
+        drop(service);
+        owner.stop().unwrap();
+        drop(store);
+        fixture.cleanup();
+    }
 }

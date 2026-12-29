@@ -140,7 +140,7 @@ pub(super) fn run_cancellable(
         "store.reach" => layerfs_store::admin::with_users::reach_in_worker(&args),
         // one Store call, on the Store file under this worker's root (2.0)
         "store.call" => {
-            let call = layerfs_store::admin::route::call::CallFrame::decode(&args)?;
+            let call = layerfs_store::admin::route::call::CallFrame::decode_owned(args)?;
             let store = call.store.as_str();
             layerfs_home::names::StoreName::parse(store)?;
             let file = layerfs_home::disk::paths::store_file(root, store);
@@ -241,7 +241,8 @@ pub(super) fn run_cancellable(
         // one step of a Store move, remove or create, or a live read's, on
         // this machine
         "store.file" => {
-            let frame = layerfs_store::backend::sqlite::step_request::StepFrame::decode(&args)?;
+            let frame =
+                layerfs_store::backend::sqlite::step_request::StepFrame::decode_owned(args)?;
             // a hashing step (snapshot, verify) reports its bytes as events
             // the caller passes on (#536 §10b); once one cannot be written
             // the step still ends, and nothing more is written (#177)

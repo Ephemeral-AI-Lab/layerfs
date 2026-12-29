@@ -46,8 +46,11 @@ pub fn discard(
                     && intent.workspace == Some(*workspace)
             });
             for intent in left {
-                layerfs_store_service::history::gc_admission::release_or_mark(catalog, &intent.op_id)
-                    .map_err(failed)?;
+                layerfs_store_service::history::gc_admission::release_or_mark(
+                    catalog,
+                    &intent.op_id,
+                )
+                .map_err(failed)?;
                 ended += 1;
             }
         }

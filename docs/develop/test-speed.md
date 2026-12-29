@@ -15,7 +15,7 @@ apply, and the covering checks still run once at final identity.
 | --- | --- | --- | --- |
 | **quick** | the tests of the parts you changed, each under 0.5 s, and about 30 basic checks of the whole product | after each edit | yes |
 | **default** | every test but the load tests, mounts too | once, on the final version | yes |
-| **load** | tests that need heavy load or a fast machine: many callers at once, limits on time and memory | before a release, or when asked | no |
+| **load** | tests that need heavy load or a fast machine: many callers at once, limits on time and memory; and long measurements that check nothing | before a release, or when asked | no |
 
 One command builds and runs a tier, and says at the end what it did not run:
 
@@ -91,6 +91,16 @@ There is no CI: whoever merges runs the default tier first.
 
 If a loop selection misses something, the final run catches it at the cost of
 one more loop. That is cheaper than a full run after every fix.
+
+### When a test cannot install its listener
+
+If `unmount_stalled` or a thread admission test reports `EBUSY` while
+installing a seccomp filter, check where the test runs. Linux allows one
+notification listener per filter chain. A privileged container can inherit
+one from its host. `Seccomp_filters` in `/proc/self/status` counts filters,
+not listeners. Run the unchanged tests in an isolated Linux VM with a fresh
+kernel and the same mount prerequisites. A failed filter setup leaves the
+operation under test unverified.
 
 ### What holds a merge
 

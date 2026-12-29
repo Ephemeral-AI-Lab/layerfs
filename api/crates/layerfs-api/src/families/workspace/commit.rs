@@ -1,7 +1,7 @@
 //! `workspace.commit`: commit a Workspace's changes to its Branch.
 use crate::dispatch::guard::scope::{bound_workspaces, Rule};
 use crate::dispatch::table::Kind::{Bool, Name, Text};
-use crate::dispatch::table::{a, call, opt, Call, MESSAGE};
+use crate::dispatch::table::{a, call, opt, phase, Call, MESSAGE, PROGRESS};
 use crate::dispatch::{Context, Form, Policy};
 use layerfs_home::reply::outcome::Outcome;
 use layerfs_protocol::sdk::SdkValue;
@@ -17,6 +17,7 @@ const FORM: Form = Form::of(
         "overwritten",
         "overwritten_count",
         "displaced",
+        "warning",
     ],
     &[
         "commit",
@@ -32,6 +33,7 @@ const FORM: Form = Form::of(
         "created_at",
         "merged_from",
         "displaced",
+        "warning",
         "timings",
     ],
 )
@@ -45,12 +47,15 @@ pub(crate) const CALL: Call = call(
     &[
         MESSAGE,
         opt("expected", Name).commit_id(),
+        opt("attempt", Name),
         opt("force", Bool),
+        PROGRESS,
     ],
     "commit a Workspace's changes to its Branch",
     run,
 )
 .form(&FORM)
+.phases(&[phase("commit")])
 .agent()
 .scoped(Rule::Workspace)
 .policy(Policy::Workspace("workspace"))
@@ -67,6 +72,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         },
         force: args.get("force").map(|_| args.get_bool("force")),
         expected: args.get_text("expected").map(str::to_owned),
+        attempt: args.get_text("attempt").map(str::to_owned),
         caller: args.get_text(crate::dispatch::CALLER).map(str::to_owned),
         detail: context.detail(),
         scope: bound_workspaces(args),
