@@ -16,7 +16,7 @@ use crate::data::project::record::{
     discovery,
     intent::{self, INIT},
     project::ProjectRecord,
-    restored::{complete, projects_in_diagnostic, sqlite_rebuilt_from_found, Restored},
+    restored::{complete, main_in_diagnostic},
 };
 use layerfs_history::{
     BranchId, BranchSnapshot, ForkRequest, ForkSource, HistoryError, HistoryName, LayerStackId,
@@ -237,26 +237,12 @@ fn store_truth(
         let store = record.name();
         let identity = identity_in(record)?;
         let file = paths::store_file(home, store);
-        let (found, sqlite) = projects_in_diagnostic(&file, &identity)?;
-        let item = found
-            .iter()
-            .find(|f| f.name == name && f.stack == truth.stack)
-            .filter(|f| {
-                f.main
-                    .as_ref()
-                    .is_some_and(|m| m.stack == snap.branch.stack)
-            })
+        let (main, restored) = main_in_diagnostic(&file, identity, name)?
+            .filter(|(main, _)| main.stack == snap.branch.stack)
             .ok_or_else(|| refused("Conflict", "project changed during Init repair"))?;
-        let restored = Restored {
-            identity,
-            file,
-            sqlite,
-        };
-        let rebuilt = sqlite_rebuilt_from_found(store, &restored, item, None)?
-            .ok_or_else(|| refused("Conflict", "missing main during Init repair"))?;
-        truth.created = rebuilt.created().and_then(sdk_int);
-        truth.manifest = rebuilt.field("manifest").cloned();
-        truth.installed = rebuilt.field("installed").cloned();
+        let (manifest, installed) = main.manifests(store, name, &restored)?;
+        truth.manifest = Some(manifest);
+        truth.installed = Some(installed);
     }
     Ok(Truth::Ready(truth))
 }

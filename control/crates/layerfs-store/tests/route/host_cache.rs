@@ -79,6 +79,12 @@ fn a_warm_hit_checks_the_current_fence_and_binding() {
     assert_eq!(stats(&home.0, "shop").unwrap_err().code, "Unavailable");
     home.update("shop", |r| r.with("binding", binding));
 
+    let cursor = original.field("cursor").unwrap().clone();
+    home.update("shop", |r| r.without("cursor"));
+    assert_eq!(stats(&home.0, "shop").unwrap_err().code, "Unavailable");
+    home.update("shop", |r| r.with("cursor", cursor));
+    stats(&home.0, "shop").unwrap();
+
     let fence = Op::begin("store.compact", "worker-close", SdkValue::Null).unwrap();
     let id = fence.id().to_owned();
     home.update("shop", |r| r.with(FIELD, fence.to_record().clone()));
@@ -198,10 +204,7 @@ fn the_seventeenth_store_evicts_the_least_recent_idle_owner() {
     assert!(layerfs_store::admin::open::lease::held_here(&home.0, "s16"));
 }
 
-#[test]
-fn a_host_read_leaves_an_independent_writers_wal_to_its_owner() {
-    let home = Home::new("foreign-wal");
-    home.create("shop");
+fn writer_with_wal(home: &Home) -> SqliteHandles {
     let record = StoreRecord::of(&home.0, "shop").unwrap();
     let identity = identity::identity_in(&record).unwrap();
     // Keep the separate writable connection live across the host close.
@@ -227,6 +230,15 @@ fn a_host_read_leaves_an_independent_writers_wal_to_its_owner() {
     .0
     .unwrap();
     save.finish().unwrap();
+    writer
+}
+
+#[test]
+fn a_host_read_leaves_an_independent_writers_wal_to_its_owner() {
+    let home = Home::new("foreign-wal");
+    home.create("shop");
+    let record = StoreRecord::of(&home.0, "shop").unwrap();
+    let writer = writer_with_wal(&home);
     let wal = home.entry("shop").with_file_name("store.sqlite-wal");
     let wal_bytes = std::fs::read(&wal).unwrap();
     assert!(!wal_bytes.is_empty());
@@ -242,7 +254,6 @@ fn a_host_read_leaves_an_independent_writers_wal_to_its_owner() {
     assert_eq!(report.checkpoint.unwrap(), None);
     assert_eq!(report.wal_remaining, Some(true));
     assert_eq!(std::fs::read(wal).unwrap(), wal_bytes);
-    drop(storage);
     drop(writer);
 }
 
@@ -261,6 +272,42 @@ fn host_close_reports_lease_unlink_failure_without_a_release_acknowledgment() {
     }
     assert!(lease.is_dir());
     assert_eq!(host::host_store_count(&home.0), 0);
+}
+
+#[test]
+fn host_close_cannot_acknowledge_a_lease_held_by_a_second_user() {
+    let home = Home::new("shared-release");
+    home.create("shop");
+    stats(&home.0, "shop").unwrap();
+    let other = layerfs_store::admin::open::lease::hold(&home.0, "shop").unwrap();
+    let failure = host::close_host(&home.0, "shop", |_| Ok(())).err().unwrap();
+    assert_eq!(failure.code, "InUse");
+    let lease = paths::lease_dir(&home.0, "shop").join(std::process::id().to_string());
+    assert!(lease.is_file());
+    other.release().unwrap();
+    assert!(!lease.exists());
+}
+
+#[test]
+fn an_idle_checkpoint_borrows_the_service_until_close() {
+    let home = Home::new("checkpoint");
+    home.create("shop");
+    let record = StoreRecord::of(&home.0, "shop").unwrap();
+    let args = OpenArgs::of_record(&home.0, "shop", &record).unwrap();
+    let lease = layerfs_store::admin::open::lease::hold(&home.0, "shop").unwrap();
+    let file = cache::hold(&args, Some(lease)).unwrap();
+    drop(args);
+    let _writer = writer_with_wal(&home);
+    let checkpoint = layerfs_store::admin::open::checkpoint::released(&file);
+    assert_eq!(checkpoint, Some(true));
+    assert!(layerfs_store::admin::open::lease::held_here(
+        &home.0, "shop"
+    ));
+    let report = close::close_report(&file).unwrap();
+    assert_eq!(report.checkpoint.unwrap(), checkpoint);
+    assert!(!layerfs_store::admin::open::lease::held_here(
+        &home.0, "shop"
+    ));
 }
 
 fn accept(listener: &TcpListener) -> TcpStream {

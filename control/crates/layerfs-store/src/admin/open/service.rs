@@ -463,11 +463,10 @@ pub(crate) fn open_postgres_write(args: &OpenArgs) -> Result<(StoreService, Priv
 }
 
 /// One more client of the Store a call names, opening it first.
-pub(crate) fn acquire(args: &OpenArgs, owner: Route) -> Result<(), SdkRefusal> {
-    let store = args.store_path()?;
+pub(super) fn acquire(store: &Path, args: &OpenArgs, owner: Route) -> Result<(), SdkRefusal> {
     let pending = loop {
         let mut stores = lock(&STORES)?;
-        match stores.get_mut(&store) {
+        match stores.get_mut(store) {
             Some(Slot::Ready(opened)) => {
                 owner.check(opened)?;
                 opened.clients += 1;
@@ -480,23 +479,23 @@ pub(crate) fn acquire(args: &OpenArgs, owner: Route) -> Result<(), SdkRefusal> {
             }
             None => {
                 let pending = Arc::new(Completion::new());
-                stores.insert(store.clone(), Slot::Opening(pending.clone()));
+                stores.insert(store.to_path_buf(), Slot::Opening(pending.clone()));
                 break pending;
             }
         }
     };
     transition(
-        || open(&store, args, owner),
+        || open(store, args, owner),
         |result| {
             let mut stores = lock(&STORES)?;
             pending.finish(match result {
                 Ok(mut opened) => {
                     opened.clients = 1;
-                    *stores.get_mut(&store).expect("open reserved") = Slot::Ready(opened);
+                    *stores.get_mut(store).expect("open reserved") = Slot::Ready(opened);
                     Ok(())
                 }
                 Err(refusal) => {
-                    stores.remove(&store);
+                    stores.remove(store);
                     Err(refusal)
                 }
             })
@@ -509,12 +508,11 @@ pub(crate) fn acquire(args: &OpenArgs, owner: Route) -> Result<(), SdkRefusal> {
 /// returns, and the service closes when it is dropped then: its idle
 /// producer handle's kept ordinals are returned here, and only a handle
 /// that running call gives back later is dropped without that release.
-pub(crate) fn release(args: &OpenArgs, owner: Route) -> Result<(), SdkRefusal> {
-    let store = args.store_path()?;
+pub(super) fn release(store: &Path, owner: Route) -> Result<(), SdkRefusal> {
     let pending = Arc::new(Completion::new());
     let opened = {
         let mut stores = lock(&STORES)?;
-        let Some(Slot::Ready(opened)) = stores.get_mut(&store) else {
+        let Some(Slot::Ready(opened)) = stores.get_mut(store) else {
             return Err(refused("InvalidInput", "this process holds no such Store"));
         };
         owner.check(opened)?;
@@ -523,7 +521,7 @@ pub(crate) fn release(args: &OpenArgs, owner: Route) -> Result<(), SdkRefusal> {
             return Ok(());
         }
         let Some(Slot::Ready(opened)) =
-            stores.insert(store.clone(), Slot::Closing(pending.clone()))
+            stores.insert(store.to_path_buf(), Slot::Closing(pending.clone()))
         else {
             unreachable!("ready while locked");
         };
@@ -532,7 +530,7 @@ pub(crate) fn release(args: &OpenArgs, owner: Route) -> Result<(), SdkRefusal> {
     transition(
         || close_service(opened),
         |result| {
-            lock(&STORES)?.remove(&store);
+            lock(&STORES)?.remove(store);
             pending.finish(result)
         },
     )
@@ -559,9 +557,12 @@ fn close_service(opened: Opened) -> Result<(), SdkRefusal> {
 
 /// The open service of the Store a call names.
 pub(crate) fn service(args: &OpenArgs, owner: Route) -> Result<Arc<StoreService>, SdkRefusal> {
-    let store = args.store_path()?;
+    service_at(&args.store_path()?, owner)
+}
+
+pub(super) fn service_at(store: &Path, owner: Route) -> Result<Arc<StoreService>, SdkRefusal> {
     let stores = lock(&STORES)?;
-    let Some(Slot::Ready(opened)) = stores.get(&store) else {
+    let Some(Slot::Ready(opened)) = stores.get(store) else {
         return Err(refused(
             "InvalidInput",
             "the client has not opened its Store",
@@ -578,11 +579,12 @@ pub fn with_service<T>(
     args: &OpenArgs,
     work: impl FnOnce(&Arc<StoreService>) -> Result<T, SdkRefusal>,
 ) -> Result<T, SdkRefusal> {
-    acquire(args, Route::Direct)?;
+    let path = args.store_path()?;
+    acquire(&path, args, Route::Direct)?;
     transition(
-        || service(args, Route::Direct).and_then(|service| work(&service)),
+        || service_at(&path, Route::Direct).and_then(|service| work(&service)),
         |result| {
-            let released = release(args, Route::Direct);
+            let released = release(&path, Route::Direct);
             let value = result?;
             released?;
             Ok(value)

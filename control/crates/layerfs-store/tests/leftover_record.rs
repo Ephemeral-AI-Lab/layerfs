@@ -164,7 +164,7 @@ fn visible_leftovers_surfaces_recorded_stale_pull_and_legacy_entries_without_dup
                 ("to", SdkValue::text(host)),
             ]),
         ),
-        ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+        ("owner", SdkValue::map([("pid", SdkValue::Int(99_999_999))])),
         ("started", SdkValue::Int(1)),
         ("updated", SdkValue::Int(1)),
         ("uncertain", SdkValue::Bool(false)),
@@ -272,7 +272,7 @@ mod q78_settle_attempt_and_last_op {
             ("name", SdkValue::text(name)),
             ("phase", SdkValue::text(phase)),
             ("args", layerfs_home::reply::values::map_of(args)),
-            ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+            ("owner", SdkValue::map([("pid", SdkValue::Int(99_999_999))])),
             ("started", SdkValue::Int(1)),
             ("updated", SdkValue::Int(1)),
             ("uncertain", SdkValue::Bool(uncertain)),
@@ -307,6 +307,46 @@ mod q78_settle_attempt_and_last_op {
             ("op", op),
         ]);
         write_entity(&paths::store_record(home, "shop"), &raw).unwrap();
+    }
+
+    #[test]
+    fn malformed_operation_cannot_be_replaced_by_maintenance() {
+        let op = backup_op(intent::BACKUP, "snapshot", true, None);
+        for malformed in [
+            SdkValue::text("invalid"),
+            disk::with_field(op.clone(), "id", SdkValue::Null),
+            disk::with_field(op.clone(), "owner", SdkValue::text("invalid")),
+            disk::with_field(
+                op.clone(),
+                "owner",
+                SdkValue::map([("pid", SdkValue::Null)]),
+            ),
+            disk::with_field(
+                op.clone(),
+                "owner",
+                SdkValue::map([("pid", SdkValue::Int(0))]),
+            ),
+            disk::with_field(
+                op.clone(),
+                "owner",
+                SdkValue::map([("pid", SdkValue::Int(i64::from(i32::MAX) + 1))]),
+            ),
+            disk::with_field(op, "uncertain", SdkValue::Int(1)),
+        ] {
+            let home = new_home("malformed-op");
+            write_store_with_op(&home, malformed);
+            let before = StoreRecord::of(&home, "shop").unwrap();
+            let read = settle_dead(&home, "shop").unwrap().unwrap();
+            assert_eq!(read.to_record(), before.to_record());
+            let args = SdkValue::Null;
+            let mark = intent::mark(&home, "shop", intent::COMPACT, "mark", args.clone());
+            assert!(mark.unwrap().is_none());
+            let begin = intent::begin(&home, "shop", intent::REMOVE, "check", args);
+            assert_eq!(begin.unwrap_err().code, "InvalidInput");
+            let after = StoreRecord::of(&home, "shop").unwrap();
+            assert_eq!(after.to_record(), before.to_record());
+            std::fs::remove_dir_all(home).unwrap();
+        }
     }
 
     #[test]
@@ -591,7 +631,7 @@ mod settle_core {
             ("name", SdkValue::text(name)),
             ("phase", SdkValue::text(phase)),
             ("args", args),
-            ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+            ("owner", SdkValue::map([("pid", SdkValue::Int(99_999_999))])),
             ("started", SdkValue::Int(1)),
             ("updated", SdkValue::Int(1)),
             ("uncertain", SdkValue::Bool(false)),
@@ -609,6 +649,30 @@ mod settle_core {
         }
         let fields = fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
         write_entity(&paths::store_record(home, "shop"), &SdkValue::Map(fields)).unwrap();
+    }
+
+    #[test]
+    fn a_missing_move_endpoint_proves_neither_outcome() {
+        for args in [
+            SdkValue::Null,
+            SdkValue::map([("from", SdkValue::text(HOST_MACHINE))]),
+            SdkValue::map([("to", SdkValue::text("box"))]),
+        ] {
+            let home = new_home("incomplete-move");
+            store(
+                &home,
+                HOST_MACHINE,
+                Some(dead(intent::MOVE, "install", args)),
+            );
+            let before = StoreRecord::of(&home, "shop").unwrap();
+            let after = settle_dead(&home, "shop").unwrap().unwrap();
+            assert_eq!(after.to_record(), before.to_record());
+            assert_eq!(
+                StoreRecord::of(&home, "shop").unwrap().to_record(),
+                before.to_record()
+            );
+            std::fs::remove_dir_all(home).unwrap();
+        }
     }
 
     #[test]
@@ -663,6 +727,36 @@ mod settle_core {
         let saved = settle_dead(&home, "shop").unwrap().unwrap();
         assert!(saved.op().is_none());
         assert!(leftovers(&saved).is_empty());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_legacy_retirement_hint_cannot_become_a_cleanup_operation_id() {
+        let home = new_home("legacy-retire");
+        let route = SdkValue::map([
+            ("from", SdkValue::text("box")),
+            ("to", SdkValue::text(HOST_MACHINE)),
+            ("retired", SdkValue::Bool(false)),
+        ]);
+        store(
+            &home,
+            HOST_MACHINE,
+            Some(dead(intent::MOVE, "retire", route.clone())),
+        );
+        let record = StoreRecord::of(&home, "shop")
+            .unwrap()
+            .with("last_transfer", route.clone());
+        record.write(&home).unwrap();
+        let saved = settle_dead(&home, "shop").unwrap().unwrap();
+        assert!(saved.op().is_none());
+        assert_eq!(saved.field("last_transfer"), Some(&route));
+        assert!(leftovers(&saved).is_empty());
+        for view in [record, saved] {
+            let visible = layerfs_store::admin::record::settle::visible(&view);
+            assert_eq!(visible.len(), 1);
+            assert_eq!(visible[0].on, "box");
+            assert!(visible[0].by.is_none());
+        }
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -1391,7 +1485,7 @@ mod b5_restore_settle_live_project {
             ("name", SdkValue::text(intent::RESTORE)),
             ("phase", SdkValue::text("install")),
             ("args", args),
-            ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+            ("owner", SdkValue::map([("pid", SdkValue::Int(99_999_999))])),
             ("started", SdkValue::Int(1)),
             ("updated", SdkValue::Int(1)),
             ("uncertain", SdkValue::Bool(true)),

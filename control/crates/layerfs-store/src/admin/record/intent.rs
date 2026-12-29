@@ -256,7 +256,7 @@ pub fn mark(
     };
     let _store = store::lock(home, store)?;
     let record = StoreRecord::of(home, store)?;
-    if record.op().is_some() {
+    if record.has_intent() {
         return Ok(None);
     }
     record
@@ -285,8 +285,19 @@ pub fn advance_stop(
     if op.phase() == phase {
         return Ok(());
     }
-    let next = op.clone().at(phase);
-    replace_stop(home, store, op.id(), Some(&next), stop)?;
+    let mut next = op.clone().at(phase);
+    let moving = op.name() == MOVE;
+    if moving && phase == "install" {
+        next = next.as_uncertain();
+    }
+    replace_if(
+        home,
+        store,
+        op.id(),
+        Some(&next),
+        stop,
+        moving.then_some(op),
+    )?;
     *op = next;
     Ok(())
 }
@@ -379,8 +390,25 @@ pub(crate) fn end_refusal(
     uncertain: bool,
     extra: impl FnOnce(StoreRecord, &Op) -> StoreRecord,
 ) -> Result<()> {
+    end_refusal_at(home, store, op, None, refusal, uncertain, extra)
+}
+
+/// A move or remove can fail between recorded phases. Compare the actual
+/// marker under lock before recording the phase the caller reached.
+pub(crate) fn end_refusal_at(
+    home: &Path,
+    store: &str,
+    written: &Op,
+    phase: Option<&str>,
+    refusal: &SdkRefusal,
+    uncertain: bool,
+    extra: impl FnOnce(StoreRecord, &Op) -> StoreRecord,
+) -> Result<()> {
+    let expected = phase.map(|_| written);
+    let reached = phase.map(|p| written.clone().at(p));
+    let op = reached.as_ref().unwrap_or(written);
     if uncertain {
-        return leave(home, store, op, &refusal.message);
+        return leave_if(home, store, op, &refusal.message, expected);
     }
     let stopped = (refusal.code == "Stopped").then(|| {
         let phase = refusal
@@ -393,6 +421,9 @@ pub(crate) fn end_refusal(
         let _store = store::lock(home, store)?;
         let record = StoreRecord::of(home, store)?;
         if record.op().is_none_or(|held| held.id() != op.id()) {
+            return Ok(());
+        }
+        if expected.is_some_and(|held| record.field(intent::FIELD) != Some(held.to_record())) {
             return Ok(());
         }
         let target = stopped.as_ref().unwrap_or(op);
@@ -418,7 +449,7 @@ pub(crate) fn clear_last_op(home: &Path, store: &str, call: &str) -> Result<()> 
     }
     let _store = store::lock(home, store)?;
     let record = StoreRecord::of(home, store)?;
-    if record.op().is_some() {
+    if record.has_intent() {
         return Ok(());
     }
     let cleared = record.clone().clear_last_op_for(call);
@@ -438,8 +469,12 @@ pub(crate) fn clear_last_op(home: &Path, store: &str, call: &str) -> Result<()> 
 /// was not written, and the failure is answered as [`unended`] for the
 /// caller to carry beside its own answer (B6).
 pub fn leave(home: &Path, store: &str, op: &Op, message: &str) -> Result<()> {
+    leave_if(home, store, op, message, None)
+}
+
+fn leave_if(home: &Path, store: &str, op: &Op, message: &str, expected: Option<&Op>) -> Result<()> {
     let left = op.clone().as_uncertain().unowned();
-    let written = replace(home, store, op.id(), Some(&left));
+    let written = replace_if(home, store, op.id(), Some(&left), None, expected);
     match &written {
         Ok(()) => left.log_uncertain(home, "store", store, message),
         Err(cause) => left.log_uncertain(
@@ -474,9 +509,22 @@ pub fn replace_stop(
     op: Option<&Op>,
     stop: Option<&AtomicBool>,
 ) -> Result<()> {
+    replace_if(home, store, id, op, stop, None)
+}
+
+fn replace_if(
+    home: &Path,
+    store: &str,
+    id: &str,
+    op: Option<&Op>,
+    stop: Option<&AtomicBool>,
+    expected: Option<&Op>,
+) -> Result<()> {
     let _lock = store::lock_stoppable(home, store, stop)?;
     let record = StoreRecord::of(home, store)?;
-    if record.op().is_none_or(|held| held.id() != id) {
+    if record.op().is_none_or(|held| held.id() != id)
+        || expected.is_some_and(|held| record.field(intent::FIELD) != Some(held.to_record()))
+    {
         // A late clear or handoff rollback must leave the new owner alone.
         // A forward step needs proof that its recovery marker was written.
         if op.is_some_and(|next| next.id() == id) {

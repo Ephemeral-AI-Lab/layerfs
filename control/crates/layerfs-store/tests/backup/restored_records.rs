@@ -343,6 +343,29 @@ fn repair_project_completes_an_incomplete_record_from_sqlite_store() {
         Some("Failed".to_owned())
     );
 
+    // The name alone cannot repair a different Stack, even with a valid main.
+    let record = ProjectRecord::read(&home, STORE, PROJECT).unwrap().unwrap();
+    let other = LayerStackId::from_authority([33; 16]);
+    let stale = ProjectRecord::found(
+        STORE,
+        PROJECT,
+        SdkValue::text(layerfs_protocol::sdk::hex(other.as_slice())),
+    );
+    stale.write(&home).unwrap();
+    let path = paths::project_record(&home, STORE, PROJECT);
+    let before = std::fs::read(&path).unwrap();
+    let skipped = layerfs_store::data::project::record::restored::repair_project(
+        &home,
+        STORE,
+        PROJECT,
+        layerfs_store::admin::record::identity::identity_in(&store_record).unwrap(),
+        &paths::store_file(&home, STORE),
+    )
+    .unwrap();
+    assert!(skipped.is_none());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    record.write(&home).unwrap();
+
     let id = layerfs_store::admin::record::identity::identity_in(&store_record).unwrap();
     let repaired = layerfs_store::data::project::record::restored::repair_project(
         &home,

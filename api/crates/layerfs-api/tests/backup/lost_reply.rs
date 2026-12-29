@@ -158,6 +158,165 @@ impl Drop for FakeUploadS3 {
     }
 }
 
+fn connected(home: &std::path::Path, drop_put_replies: usize) -> FakeUploadS3 {
+    let s3 = FakeUploadS3::start(drop_put_replies);
+    write_record(
+        &paths::bucket_record(home, "b1"),
+        &SdkValue::map([
+            ("name", t("b1")),
+            ("provider", t("minio")),
+            ("endpoint", t(&s3.endpoint)),
+            ("bucket", t("bucket")),
+            ("prefix", t("prefix")),
+            ("region", t("us-east-1")),
+            ("access_key", t("k")),
+        ]),
+    )
+    .unwrap();
+    layerfs_api::home::secrets::save_secret(
+        home,
+        "bucket",
+        "b1",
+        &SdkValue::map([("secret", t("s3cret"))]),
+    )
+    .unwrap();
+    s3
+}
+
+#[test]
+fn worker_snapshot_changed_at_hash_is_never_announced_or_uploaded() {
+    let home = tempdir("staged");
+    let guest = tempdir("worker");
+    home::open(&home).unwrap();
+    let s3 = connected(&home, 0);
+    write_record(
+        &paths::machine_record(&home, "box"),
+        &SdkValue::map([
+            ("name", t("box")),
+            ("platform", t("lima")),
+            ("vm_name", t("layerfs-test-box")),
+        ]),
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let root = guest.clone();
+    std::thread::spawn(move || layerfs_api::worker::serve(listener, "k".to_owned(), root));
+    write_record(
+        &paths::worker_record(&home, "box"),
+        &SdkValue::map([("address", t(&address)), ("secret", t("k"))]),
+    )
+    .unwrap();
+    let root = Some(crate::root::root_of(&home));
+    layerfs_api::call(
+        root,
+        "store.create",
+        SdkValue::map([("name", t("shop")), ("machine", t("box"))]),
+        &mut |_| {},
+    )
+    .unwrap();
+
+    let args = SdkValue::map([("store", t("shop")), ("bucket", t("b1"))]);
+    let staging = paths::store_dir(&home, "shop").join("backup.staging");
+    let source = paths::store_dir(&guest, "shop").join("store.sqlite.backup");
+    let mut sending = false;
+    let mut changed = false;
+    let error = layerfs_api::call(root, "backup.create", args.clone(), &mut |event| {
+        let phase = event.get("progress").and_then(|p| p.get_text("phase"));
+        if phase == Some("send") {
+            assert!(source.is_file());
+            sending = true;
+        }
+        if !changed && phase == Some("hash") {
+            assert!(sending);
+            // The transfer waits for the progress callback before reading the file.
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&staging)
+                .unwrap();
+            file.write_all(b"X").unwrap();
+            changed = true;
+        }
+    })
+    .unwrap_err();
+    assert!(changed);
+    assert_eq!(error.code, "Failed");
+    assert_eq!(
+        error.message,
+        "the staged copy is not the snapshot the worker made"
+    );
+    assert_eq!(s3.puts.load(Ordering::SeqCst), 0);
+    assert!(!staging.exists() && !source.exists());
+    let record = home::read_record(&paths::store_record(&home, "shop"))
+        .unwrap()
+        .unwrap();
+    assert!(record.get("op").is_none());
+    let link = record.get("backups").unwrap().get("b1").unwrap();
+    assert!(link.get("sending").is_none() && link.get("last").is_none());
+    let mut announced = false;
+    layerfs_api::call(root, "backup.create", args.clone(), &mut |event| {
+        if event.get("progress").and_then(|p| p.get_text("phase")) == Some("upload") {
+            let record = home::read_record(&paths::store_record(&home, "shop"))
+                .unwrap()
+                .unwrap();
+            let link = record.get("backups").unwrap().get("b1").unwrap();
+            assert!(staging.is_file());
+            let marker = link.get("sending").unwrap();
+            assert_eq!(marker.get_text("file"), Some("shop"));
+            assert_eq!(marker.get_text("sha256").unwrap().len(), 64);
+            assert!(marker.get("at").is_none() && marker.get("bytes").is_none());
+            assert!(record.get("op").unwrap().get_bool("uncertain"));
+            announced = true;
+        }
+    })
+    .unwrap();
+    assert!(announced);
+    assert!(!staging.exists() && !source.exists());
+    let again = layerfs_api::call(root, "backup.create", args, &mut |_| {}).unwrap();
+    assert_eq!(again.get("unchanged"), Some(&SdkValue::Bool(true)));
+    assert_eq!(s3.puts.load(Ordering::SeqCst), 1);
+    for dir in [home, guest] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn a_lost_put_reply_keeps_only_the_target_and_digest_until_explicit_create() {
+    let home = tempdir("compact-marker");
+    home::open(&home).unwrap();
+    let s3 = connected(&home, 1);
+    let root = Some(crate::root::root_of(&home));
+    let args = SdkValue::map([
+        ("store", t("shop")),
+        ("bucket", t("b1")),
+        ("file", t("copy")),
+    ]);
+    let create = || layerfs_api::call(root, "backup.create", args.clone(), &mut |_| {});
+    layerfs_api::call(
+        root,
+        "store.create",
+        SdkValue::map([("name", t("shop"))]),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(create().unwrap_err().code, "Unknown");
+    assert_eq!(s3.puts.load(Ordering::SeqCst), 1);
+    let record = home::read_record(&paths::store_record(&home, "shop"))
+        .unwrap()
+        .unwrap();
+    let link = record.get("backups").unwrap().get("b1").unwrap();
+    assert!(link.get("last").is_none());
+    let marker = link.get("sending").unwrap();
+    assert_eq!(marker.get_text("file"), Some("copy"));
+    assert_eq!(marker.get_text("sha256").unwrap().len(), 64);
+    assert!(marker.get("at").is_none() && marker.get("bytes").is_none());
+    assert_eq!(create().unwrap().get_text("file"), Some("copy"));
+    assert_eq!(s3.puts.load(Ordering::SeqCst), 2);
+    assert!(create().unwrap().get_bool("unchanged"));
+    assert_eq!(s3.puts.load(Ordering::SeqCst), 2);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 #[test]
 fn backup_create_lost_reply_after_upload_returns_unknown_and_settles() {
     let home = tempdir("home");
@@ -186,27 +345,7 @@ fn backup_create_lost_reply_after_upload_returns_unknown_and_settles() {
     .unwrap();
     let heads = branch_heads(&home, "shop/api");
 
-    let s3 = FakeUploadS3::start(1);
-    write_record(
-        &paths::bucket_record(&home, "b1"),
-        &SdkValue::map([
-            ("name", t("b1")),
-            ("provider", t("minio")),
-            ("endpoint", t(&s3.endpoint)),
-            ("bucket", t("bucket")),
-            ("prefix", t("prefix")),
-            ("region", t("us-east-1")),
-            ("access_key", t("k")),
-        ]),
-    )
-    .unwrap();
-    layerfs_api::home::secrets::save_secret(
-        &home,
-        "bucket",
-        "b1",
-        &SdkValue::map([("secret", t("s3cret"))]),
-    )
-    .unwrap();
+    let s3 = connected(&home, 1);
 
     let lost = call(
         "backup.create",

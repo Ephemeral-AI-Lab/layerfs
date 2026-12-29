@@ -37,12 +37,16 @@ the field and the error. It cannot establish that the project is gone.
 reports the same problem under `project.manifest`. The first mount
 can rebuild an incomplete record from the local Store. If repair cannot
 match the recorded Stack, the original manifest error carries no delete
-suggestion either.
+suggestion either. Init recovery and first-mount repair read the named
+`main` snapshot directly from a read-only SQLite handle. They verify the
+Store binding and the recorded Stack, then recheck the home entry under
+the home lock, including owner liveness, before replacing it. Only a whole-Store rebuild needs the
+catalog of all projects.
 
 [Project matching](../../../../control/crates/layerfs-store/src/data/project/status/live.rs)
 uses the recorded Stack ID when available, otherwise the name. While an
 operation is pending, a different Stack cannot supply the record's Commit
-or size. A fresh local delete can retire that Stack by name.
+or size. A fresh local delete requires a matching recorded identity.
 
 [Project state](../../../../control/crates/layerfs-store/src/data/project/status/state.rs)
 gives a running or unresolved operation precedence over the Store's
@@ -215,6 +219,12 @@ refused `Busy` while a Sandbox of the project is recorded
 [`run.rs`](../../../../control/crates/layerfs-store/src/data/project/delete/run.rs),
 [`data/project/with_users.rs`](../../../../control/crates/layerfs-store/src/data/project/with_users.rs)).
 
+The live delete claim omits empty arguments and the default false
+`uncertain` flag. Older home readers already supply both defaults. The
+owner still blocks a second caller. A lost answer explicitly sets
+`uncertain` and releases the owner. A saved Init remains in the arguments
+so a failed delete can restore its claim and staging address.
+
 The caller attempts one release for a failed admission, even if the worker
 lost the reply. It uses the operation stored in the pending receipt and
 keeps that receipt for an explicit retry.
@@ -251,8 +261,8 @@ hold the record's stack id (or its name, for a record without one), the
 home entry is removed and the call answers as a delete; a list that cannot
 be read leaves the entry and the refusal. An Init through a machine's
 worker whose outcome is not known leaves a record with no stack id: the
-delete reads the Store's list once in that worker, retires the Stack it
-names there, then removes the entry; a project the list does not hold only
+delete reads the Store's list once in that worker. A live name without a
+matching receipt is `Unresolved`. A project the list does not hold only
 loses its entry, and a lost answer is `Unknown` with the entry kept
 ([`delete/remote.rs`](../../../../control/crates/layerfs-store/src/data/project/delete/remote.rs)
 `listed_on_worker`).

@@ -472,7 +472,7 @@ fn a_postgresql_upgrade_stopped_or_killed_in_convert_settles() {
                 ("name", t("store.upgrade")),
                 ("phase", t("convert")),
                 ("args", SdkValue::Null),
-                ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+                ("owner", SdkValue::map([("pid", SdkValue::Int(99_999_999))])),
                 ("started", SdkValue::Int(1)),
                 ("updated", SdkValue::Int(1)),
                 ("uncertain", SdkValue::Bool(false)),

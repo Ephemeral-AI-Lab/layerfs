@@ -514,7 +514,7 @@ fn successful_calls_clear_only_same_call_last_op() {
                     ("file", SdkValue::text("localshop")),
                 ]),
             ),
-            ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+            ("owner", SdkValue::map([("pid", SdkValue::Int(99_999_999))])),
             ("started", SdkValue::Int(1)),
             ("updated", SdkValue::Int(1)),
             ("uncertain", SdkValue::Bool(false)),

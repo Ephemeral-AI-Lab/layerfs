@@ -211,8 +211,11 @@ fn recover(
     if reach == Reach::Calls && read.store_ref().is_ok() {
         read.admit_machine(home)?;
     }
-    let Some(op) = read.op() else {
-        return Ok(Some(read));
+    let op = match read.maintenance_op() {
+        Ok(Some(op)) => op,
+        Ok(None) => return Ok(Some(read)),
+        Err(_) if reach == Reach::Records => return Ok(Some(read)),
+        Err(error) => return Err(error),
     };
     let close = op.phase() == intent::WORKER_CLOSE;
     if op.owner_alive() {
