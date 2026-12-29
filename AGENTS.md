@@ -14,6 +14,12 @@ Before adding a helper, check [shared parts](docs/architecture/shared-parts.md) 
 
 ## Rules you must not break
 
+People and agents must use a LayerFS Branch for each task and a Sandbox
+Workspace for builds and tests. Never create or use Git worktrees, separate
+development clones or editable source copies. Edits there bypass LayerFS
+history and the evidence for the pull request. Use Git for upstream sync
+and delivery only. This also applies to documentation changes.
+
 | Rule | Where |
 | --- | --- |
 | Normal / WAL / synchronous=NORMAL is the only SQLite Store profile (Disposable removed 2026-11-23); Durable execution is `NOT_RUN` | [Persistence profile](#active-persistence-profile--owner-direction-2026-11-17) |

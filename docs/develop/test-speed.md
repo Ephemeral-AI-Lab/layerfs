@@ -159,7 +159,7 @@ By change kind:
 | Test only | the changed tests |
 | Tooling (`tools/`, generators) | the owning `tools/test_*.py` and the generators' `--check` |
 | Spec or `calls.json` | spec rebuild with no diff, generators `--check`, contract and calls_table targets |
-| Docs only | links, anchors, status banner, claims; say why Rust checks do not apply |
+| Docs only | links, anchors, status banner, claims; run `python3 tools/sync_skill_formats.py --check` by hand when `skills/`, `.agents/skills/` or `.claude/skills/` changes; say why Rust checks do not apply |
 
 ## 3. Run a variant only when the diff reaches it
 
@@ -226,10 +226,10 @@ By change kind:
 
 - **One warm target for the whole round.** Inside LayerFS, mount the warm
   build of `main` and keep it mounted from the first round to the last
-  ([Rust example](../../skills/develop-in-layerfs/examples/rust-layerfs.md));
-  in a git checkout, keep its one `target/`. Never start a fresh target per
-  commit compared (main, parent, head): build them one after another in the
-  same target, which recompiles only what differs.
+  ([Rust example](../../skills/develop-in-layerfs/examples/rust-layerfs.md)).
+  Compare main, parent and head in sequence using the same target so only
+  changed inputs rebuild. Use LayerFS Branches for isolation. Never create
+  or use Git worktrees, which bypass the task Branch.
 - **On Docker Desktop, removing a volume frees guest space, not host space.**
   Its VM disk does not shrink, so releasing a warm target volume mid-round does
   not help host free space. Release one mid-round only for Docker guest headroom.

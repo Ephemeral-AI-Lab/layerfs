@@ -170,8 +170,9 @@ contribution is developed inside LayerFS with it: the project, the task
 Branch, `file` edits, builds and tests with `workspace exec`, delivery.
 This skill only adds what a contribution needs around that work and never
 repeats it. Without develop-in-layerfs, stop and install it: never edit a
-host checkout instead. The one exception is a change to
-[documentation only](types/docs.md).
+host checkout instead. The [documentation-only exemptions](types/docs.md)
+cover evidence and review. The same Branch workflow and ban on Git worktrees
+apply to people and agents for every change.
 
 ## Words
 
