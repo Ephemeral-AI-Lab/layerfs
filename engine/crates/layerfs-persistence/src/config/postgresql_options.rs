@@ -60,8 +60,9 @@ pub struct PostgresSelection {
     pub schema: String,
     /// `synchronous_commit` of every write transaction.
     pub synchronous_commit: SynchronousCommit,
-    /// `lock_timeout` while a write waits for the publication lane, in
-    /// milliseconds; a wait that reaches it fails `Busy`, never retried.
+    /// `lock_timeout` while a write waits for the publication lane or an
+    /// off-lane row lock (file digests, binding hints), in milliseconds; a
+    /// wait that reaches it fails `Busy`, never retried.
     pub lock_timeout_ms: u32,
     /// What an open checks; see [`PostgresCheck`].
     pub check: PostgresCheck,

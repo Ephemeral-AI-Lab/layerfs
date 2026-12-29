@@ -38,12 +38,12 @@ pub(crate) enum Mode {
     /// A second statement is refused before it is sent.
     Statement,
     /// A write that never waits for the lane row: a mount's GC registration
-    /// (#768), a reservation and a plain publication (#389). `READ
-    /// COMMITTED` with `synchronous_commit` and `lock_timeout`, fenced in its
-    /// `BEGIN` batch like every transaction. Its rows are its own (reserved
-    /// pack ids, `gc_intent`) or kept one per id by schema 7's unique
-    /// `object_id` key, and a registration's conflicts are excluded by the
-    /// advisory keys taken before it.
+    /// (#768, whose conflicts the advisory keys taken before it exclude), a
+    /// reservation, a plain publication (#389), binding hints and file digests.
+    /// `READ COMMITTED` with `synchronous_commit` and `lock_timeout`, fenced in
+    /// `BEGIN` like every transaction. Its rows are its own (reserved pack ids,
+    /// `gc_intent`), one per id by schema 7's unique `object_id` key, or shared
+    /// `file_digest` rows, taken by every statement in `(digest, length)` order.
     Admit,
     /// Exactly one statement on its own (autocommit) that may write, sent as
     /// written: no generation column is joined around it, because its text

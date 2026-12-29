@@ -152,6 +152,19 @@ impl Session {
             session: self.clone(),
             _thread: PhantomData,
         };
+        {
+            // A nested write can neither run on nor reopen a writer the server
+            // closed while the lane connection waited for the row. Refusing
+            // here, with nothing sent, keeps a Commit in `Finish` instead of an
+            // unknown outcome from its first nested write in `Publish`.
+            let mut state = self.state.lock().map_err(|_| BackendError::Unknown)?;
+            if !state.client.alive() {
+                state.quarantine();
+                drop(state);
+                drop(hold);
+                return Err(BackendError::Unknown);
+            }
+        }
         Ok((hold, unmoved))
     }
 }

@@ -23,7 +23,7 @@ impl HistoryCatalog for HistoryProvider {
         HistoryProvider::record_init(self, totals)
     }
     fn record_bindings(&self, rows: &[BindingHint]) -> HistoryResult<()> {
-        self.write(|tx| hints::record(tx, rows))
+        self.write_admit(|tx| hints::record(tx, rows))
     }
     fn record_overflow_bindings(&self, rows: &[BindingHint]) -> HistoryResult<()> {
         if let crate::backend::Engine::Postgres(session) = &self.engine {
@@ -172,7 +172,7 @@ impl HistoryCatalog for HistoryProvider {
         if rows.iter().all(|row| row.length < self.digest_floor) {
             return Ok(());
         }
-        self.write(|tx| super::index::digests::record(tx, rows, self.digest_floor))
+        self.write_admit(|tx| super::index::digests::record(tx, rows, self.digest_floor))
     }
     fn file_roots(&self, contents: &[([u8; 32], u64)]) -> HistoryResult<Vec<Option<[u8; 32]>>> {
         super::index::digests::roots(self, contents)
