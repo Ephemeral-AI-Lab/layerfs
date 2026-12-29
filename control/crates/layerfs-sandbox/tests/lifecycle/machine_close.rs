@@ -370,3 +370,53 @@ fn worker_start_leaves_an_outdated_record_untouched() {
     child.wait().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn a_machine_close_skips_a_sandbox_with_a_live_operation() {
+    let home = new_root("busy");
+    started_on(&home, "dev", "busy", &[]);
+    let dir = paths::sandbox_dir(&home, "busy");
+    let turn = layerfs_sandbox::record::discovery::guard(&dir).unwrap();
+    let mut sink = |_| {};
+    let mut events = layerfs_home::reply::events::Events::new(&mut sink);
+    let close = layerfs_sandbox::users::MACHINE.related().close_on;
+    for reach in [Reach::Ended, Reach::Worker, Reach::Native, Reach::Lost] {
+        let closed = close(&home, "dev", reach, &mut events).unwrap();
+        assert!(closed.closed.is_empty());
+        assert_eq!(closed.left.is_empty(), reach == Reach::Lost);
+        assert!(paths::sandbox_record(&home, "busy").is_file());
+    }
+    drop(turn);
+    assert_eq!(
+        close(&home, "dev", Reach::Ended, &mut events)
+            .unwrap()
+            .closed,
+        ["busy"]
+    );
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn an_unusable_lock_does_not_abort_other_machine_closes() {
+    let home = new_root("bad-lock");
+    let stale = paths::sandbox_dir(&home, &"x".repeat(255));
+    std::fs::create_dir_all(&stale).unwrap();
+    for (machine, name) in [("dev", "blocked"), ("other", "unrelated")] {
+        started_on(&home, machine, name, &[]);
+        let dir = paths::sandbox_dir(&home, name);
+        std::fs::create_dir(layerfs_sandbox::record::discovery::turn_path(&dir)).unwrap();
+    }
+    started_on(&home, "dev", "ready", &[]);
+    let mut sink = |_| {};
+    let mut events = layerfs_home::reply::events::Events::new(&mut sink);
+    let close = layerfs_sandbox::users::MACHINE.related().close_on;
+    let closed = close(&home, "dev", Reach::Ended, &mut events).unwrap();
+    assert_eq!(closed.closed, ["ready"]);
+    assert_eq!(closed.left.len(), 1, "{closed:?}");
+    assert!(closed.left[0].contains("blocked"));
+    assert!(stale.is_dir());
+    for name in ["blocked", "unrelated"] {
+        assert!(paths::sandbox_record(&home, name).is_file());
+    }
+    let _ = std::fs::remove_dir_all(home);
+}
