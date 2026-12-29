@@ -141,7 +141,9 @@ The CLI refuses a wrong command line itself, with exit 2, before any call
      |                                           detail names it
      v  its process gone, later calls on the entity:
  "Unresolved"  --> show: sandbox get | project get
-                   clear: sandbox remove | project delete
+                   interrupted Init: a later write settles it against the Store
+                   pending delete: resume with project delete
+                   sandbox: sandbox remove
  (dead store, sandbox & machine ops settle to last_op on next write)
 ```
 

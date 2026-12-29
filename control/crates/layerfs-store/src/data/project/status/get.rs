@@ -97,6 +97,8 @@ pub(super) fn answer(
     let Some(entry) = entry else {
         return Ok(None);
     };
+    // A pending operation belongs to the recorded Stack, even if the name was reused.
+    let listed = listed.filter(|item| entry.stack_id().is_none_or(|stack| stack == item.stack));
     Ok(state::derive(home, record, name, &entry, block, said)
         .map(|state| row(&entry, record, &state, listed, stats)))
 }

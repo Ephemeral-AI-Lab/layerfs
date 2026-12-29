@@ -26,16 +26,34 @@ Canonical construction is the engine's
 [Project Init](../../engine/project-init/README.md); this page is where it
 runs and how the folder gets there.
 
-## Completeness (`record.rs`)
+## Completeness and recovery
 
 A local sqlite project's record is usable only when its `manifest` decodes,
 and `ready` only when its `installed` manifest is present and decodes
-(`ProjectRecord::complete` and `ready`). `project.get`/`project.list`, the
-home tree and `project doctor`'s `project.record` take that one decision: a
-record that exists but cannot be used is `broken` `failed`, fixed by
-`layerfs project delete <store>/<project>`, which retires it in its Store. A PostgreSQL
-record (its `stack` is the identity) and a sqlite record placed on a worker
-are exempt: the worker writes and reads that record on its machine.
+(`ProjectRecord::complete` and `ready`). A failed manifest check names
+the field and the error. It cannot establish that the project is gone.
+`project.get` and `project.list` report an unusable local manifest as
+`broken` with reason `failed` and no delete suggestion. `project doctor`
+reports the same problem under `project.manifest`. The first mount
+can rebuild an incomplete record from the local Store. If repair cannot
+match the recorded Stack, the original manifest error carries no delete
+suggestion either.
+
+[Project matching](../../../../control/crates/layerfs-store/src/data/project/status/live.rs)
+uses the recorded Stack ID when available, otherwise the name. While an
+operation is pending, a different Stack cannot supply the record's Commit
+or size. A fresh local delete can retire that Stack by name.
+
+[Project state](../../../../control/crates/layerfs-store/src/data/project/status/state.rs)
+gives a running or unresolved operation precedence over the Store's
+block. An interrupted Init never suggests deletion. Its recorded phase
+can be stale by the time the Store answers, and a worker can publish
+after the caller exits. A later write can settle the Init against the
+Store. A pending delete keeps its own recovery command.
+
+A PostgreSQL record (its `stack` is the identity) and a sqlite record
+placed on a worker are exempt from the local manifest check. The worker
+writes and reads its record on its machine.
 
 ## Leftover entries (`project delete`)
 
