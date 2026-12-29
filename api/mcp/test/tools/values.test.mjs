@@ -6,7 +6,7 @@
 // argument kept as BigInt; a non-safe JSON number is refused, never rounded.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { table } from "@layerfs/node";
 import { call, connect, value, workspace } from "../helpers.mjs";
@@ -122,6 +122,83 @@ test("a decimal string reaches a real call and a non-safe JSON number is refused
       call(server.client, "project_list", { limit: 9223372036854775807 }),
       (error) => error.code === -32602 && /safe integer/.test(error.message),
     );
+  } finally {
+    await server.close();
+    box.remove();
+  }
+});
+
+test("required options are rejected when missing or null, while empty text, arrays and omitted optionals pass", () => {
+  const entry = (family, name) => table.find((spec) => spec.family === family && spec.call === name);
+  const cases = [
+    ["file", "edit", "old_string", { project: "shop/api", branch: "dev", path: "/a.txt", new_string: "b" }],
+    ["file", "edit", "new_string", { project: "shop/api", branch: "dev", path: "/a.txt", old_string: "a" }],
+    ["store", "attach", "machine", { store: "pg" }],
+    ["store", "detach", "machine", { store: "pg" }],
+    ["backup", "connect", "access_key", { name: "r2", url: "https://example.invalid/b", secret_key: "sk" }],
+    ["backup", "connect", "secret_key", { name: "r2", url: "https://example.invalid/b", access_key: "ak" }],
+  ];
+  for (const [family, name, missing, base] of cases) {
+    const spec = entry(family, name);
+    for (const given of [base, { ...base, [missing]: null }]) {
+      assert.throws(
+        () => readArguments(spec, given),
+        (error) => error instanceof InvalidArguments && error.message === `${family}.${name}: required option "${missing}" is missing`,
+      );
+    }
+  }
+  assert.deepEqual(
+    readArguments(entry("file", "edit"), { project: "shop/api", branch: "dev", path: "/a.txt", old_string: "a", new_string: "", replace_all: null }),
+    { positionals: ["shop/api", "dev", "/a.txt"], options: { old_string: "a", new_string: "" } },
+  );
+  assert.deepEqual(
+    readArguments(entry("file", "edit"), { project: "shop/api", branch: "dev", path: "/a.txt", old_string: ["a", "b"], new_string: ["", "d"] }),
+    { positionals: ["shop/api", "dev", "/a.txt"], options: { old_string: ["a", "b"], new_string: ["", "d"] } },
+  );
+  assert.deepEqual(
+    readArguments(entry("store", "attach"), { store: "pg", machine: "macos-host", dry_run: null }),
+    { positionals: ["pg"], options: { machine: "macos-host" } },
+  );
+  assert.deepEqual(
+    readArguments(entry("backup", "connect"), { name: "r2", url: "https://example.invalid/b", access_key: "ak", secret_key: "" }),
+    { positionals: ["r2", "https://example.invalid/b"], options: { access_key: "ak", secret_key: "" } },
+  );
+});
+
+test("missing required options fail with -32602 over MCP without calling LayerFS", async () => {
+  const box = workspace("required-options", { "a.txt": "hello\n" });
+  const server = await connect({ root: box.root, profile: "admin" });
+  try {
+    const run = async (name, args) => value((await call(server.client, name, args)).result);
+    await run("store_create", { name: "shop" });
+    await run("project_init", { project: "shop/api", folder: box.source });
+    await run("branch_fork", { project: "shop/api", name: "feat", from: "main" });
+
+    const logPath = join(box.home, "trace", "calls.jsonl");
+    const readLog = () => (existsSync(logPath) ? readFileSync(logPath, "utf8") : "");
+    const before = readLog();
+    if (process.env.LAYERFS_LOGS !== "0") {
+      const logged = before.trim().split("\n").map((line) => JSON.parse(line).argv.slice(0, 2).join("."));
+      assert.deepEqual(logged, ["store.create", "project.init", "branch.fork"]);
+    }
+
+    for (const [tool, args, message] of [
+      ["file_edit", { project: "shop/api", branch: "feat", path: "/a.txt", new_string: "b" }, 'file.edit: required option "old_string" is missing'],
+      ["file_edit", { project: "shop/api", branch: "feat", path: "/a.txt", old_string: "hello", new_string: null }, 'file.edit: required option "new_string" is missing'],
+      ["store_attach", { store: "shop" }, 'store.attach: required option "machine" is missing'],
+      ["store_detach", { store: "shop" }, 'store.detach: required option "machine" is missing'],
+      ["backup_connect", { name: "r2", url: "https://example.invalid/b", access_key: "ak" }, 'backup.connect: required option "secret_key" is missing'],
+    ]) {
+      await assert.rejects(
+        call(server.client, tool, args),
+        (error) => error.code === -32602 && error.message.includes(message),
+      );
+    }
+    assert.equal(readLog(), before, "refused -32602 calls must not execute LayerFS or append to trace/calls.jsonl");
+
+    await run("file_edit", { project: "shop/api", branch: "feat", path: "/a.txt", old_string: "hello", new_string: "" });
+    const after = await run("file_read", { project: "shop/api", branch: "feat", path: "/a.txt" });
+    assert.equal(after.text, "\n");
   } finally {
     await server.close();
     box.remove();
