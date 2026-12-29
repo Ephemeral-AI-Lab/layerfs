@@ -1,3 +1,4 @@
+mod cheap_1750;
 mod daemon_build;
 mod dead_daemon;
 mod failure_words;

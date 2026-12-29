@@ -75,7 +75,7 @@ pub(crate) fn end_reclaimed(host: &Host, store: &str, bound: &[Bound]) -> Vec<Bo
     }
 }
 
-enum ReclaimOpen {
+pub(crate) enum ReclaimOpen {
     Open(OpenArgs),
     HandBack,
     Skip,
@@ -90,7 +90,7 @@ enum ReclaimOpen {
 /// resolved URL returns `HandBack` (`reclaim_daemon` discards it so
 /// `forget_gone` does no PostgreSQL I/O under locks, while
 /// `reclaim_daemon_handed` returns it for caller-side cleanup).
-fn opened(host: &Host, store: &str) -> ReclaimOpen {
+pub(crate) fn opened(host: &Host, store: &str) -> ReclaimOpen {
     if store == host.store && host.store_path.is_none() {
         let Ok(Some(record)) =
             layerfs_store::admin::record::store::StoreRecord::read(&host.home, store)
@@ -371,5 +371,52 @@ pub fn remedy(home: &Path, record: &SandboxRecord, store: &str) -> String {
                  kernel, after which {adopts}"
             )
         }
+    }
+}
+
+/// One Workspace binding a removal path hands to [`discard`]: the Store its
+/// mount intent lives in, and its path, id and Branch as [`Bound`].
+pub struct Binding {
+    /// The Store the mount intent lives in.
+    pub store: String,
+    /// The Workspace's path, id and Branch.
+    pub bound: Bound,
+}
+
+/// What [`discard`] could not end, and what it hands back.
+pub struct Discarded {
+    /// Sentences for rows this side could not end.
+    pub left: Vec<SdkValue>,
+    /// Rows a PostgreSQL Store this side cannot dial, in the [`HANDED`]
+    /// field's shape, for the caller's Store side to end.
+    pub handed: Option<SdkValue>,
+}
+
+/// The mount intents of `bindings`, discarded once each, grouped by Store so
+/// one Store opens once across its bindings (#1750). Each intent [`end`]
+/// could not end is a `left` sentence; each one whose Store this side cannot
+/// dial comes back in the [`HANDED`] field's shape for the caller's Store
+/// side to end. This is the grouping and dispatch layer the removal paths
+/// share, moved out of the hand-written loop a forced close already wrote.
+pub fn discard(host: &Host, bindings: &[Binding]) -> Discarded {
+    let mut groups: std::collections::BTreeMap<String, Vec<Bound>> = Default::default();
+    for binding in bindings {
+        groups
+            .entry(binding.store.clone())
+            .or_default()
+            .push(binding.bound.clone());
+    }
+    let mut left = Vec::new();
+    let mut handed_back = Vec::new();
+    for (store, of_store) in groups {
+        match opened(host, &store) {
+            ReclaimOpen::Open(open) => left.extend(end(Ok(&open), &of_store)),
+            ReclaimOpen::HandBack => handed_back.extend(of_store),
+            ReclaimOpen::Skip => {}
+        }
+    }
+    Discarded {
+        left,
+        handed: (!handed_back.is_empty()).then(|| handed(&handed_back)),
     }
 }
