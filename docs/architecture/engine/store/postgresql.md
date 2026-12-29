@@ -2011,11 +2011,11 @@ statements in [`sql/postgresql/fused`](../../../../engine/crates/layerfs-persist
     lock_timeout; set_config('layerfs.attempt', <nonce>, true);
     generation fence 1/(catalog_incarnation = G)             simple text
  2  pack bodies, INSERT ... FROM unnest                      only with packs
- 3  attempt check; Store key shared + per-Branch advisory key simple text
- 4  the Branch at the expected head and base (branch_snapshot filters), its
+ 3  the binding hint blocks via binding_hint_seq             only with hints
+ 4  attempt check; Store key shared + per-Branch advisory key simple text
+ 5  the Branch at the expected head and base (branch_snapshot filters), its
     root as expected, project_epoch.epoch kept in layerfs.epoch
- 5  the publication's rows (publish_rows, checked)           only with rows
- 6  the binding hint blocks                                  only with hints
+ 6  the publication's rows (publish_rows, checked)           only with rows
  7  the next serial and the Commit insert with its attempt, one statement
  8  the lineage, the parent's line read in SQL
  9  the Branch advance, exactly one row
@@ -2035,18 +2035,18 @@ first refusal decides:
 | Request | Refusal | Outcome |
 | --- | --- | --- |
 | 1 | `22012` (generation moved) | `StaleStore` |
-| 3 | `55P03`, `40P01` (lock wait) | `Busy` |
-| 4 | `22012` (Branch moved, absent or retired; root differs) | race |
-| 4 | `22P02` (the Workspace's own label is not live) | `Conflict("holder label is gone")` |
-| 4 | `22003` (no `project_epoch` row) | `Conflict("project epoch")` |
-| 5 | `22012` (an object already stored: a lost identity) | race |
-| 5 | `22003` (a value block or signature refused) | `Integrity` |
+| 4, 6 | `55P03`, `40P01` (lock wait) | `Busy` |
+| 5 | `22P02` (the Workspace's own label is not live) | `Conflict("holder label is gone")` |
+| 5 | `22012` (Branch moved, absent or retired; root differs) | race |
+| 5 | `22003` (no `project_epoch` row) | `Conflict("project epoch")` |
+| 6 | `22012` (an object already stored: a lost identity) | race |
+| 6 | `22003` (a value block or signature refused) | `Integrity` |
 | 7 | `22012` (the Commit identity exists) | race |
 | 8, 9 | `22012` (no parent line; the Branch moved) | race |
 | 10 | `22012` (the epoch moved or its row went) | `Conflict("project epoch")` |
 | any | another SQLSTATE with a definite rule (`rows::sqlstate`) | that refusal |
 | any | a request the client never sent (unencodable, or after one that was), the pipeline's `ROLLBACK` of what it sent acknowledged | that client refusal, definite |
-| 4, 5, 7, 8, 9 | `22012`, then a later reply of the message lost (the session quarantined) | `Conflict("fused race refusal on a lost session")`, definite, no fallback |
+| 5, 6, 7, 8, 9 | `22012`, then a later reply of the message lost (the session quarantined) | `Conflict("fused race refusal on a lost session")`, definite, no fallback |
 | any | a SQLSTATE without one, `25P02` first, no reply, or an unsent request whose `ROLLBACK` failed | `UnknownOutcome`, session quarantined |
 
 The outcome is decided while the session's turn and lock are still held
@@ -2093,7 +2093,7 @@ A `COMMIT` the backend made is then found by the attempt
 The fence statement holds `AccessShareLock` on `history_meta` until
 `COMMIT`; the Store advisory key (shared) and per-Branch advisory key are taken by the transaction itself,
 on the writer connection (the held-lane connection is not used); the epoch
-is read under the lane at step 4 and re-checked `FOR SHARE` last. A race
+is read under the lane at step 5 and re-checked `FOR SHARE` last. A race
 (`Fused::Race`) wrote nothing: the Store service publishes the held tail
 and the hints on their own and continues on the separate path in the same
 call, once, from its head read. The tail and hints are written in phase
@@ -2155,11 +2155,11 @@ Behaviour that differs from the separate path:
   a race here, and the separate path then makes the Commit at a new time;
   SQLite's fused transaction runs `commit_branch`, which reuses the verified
   row.
-- A retired or missing bound Branch is a race here (step 4), after which the
+- A retired or missing bound Branch is a race here (step 5), after which the
   separate path's head read answers `Context("bound Branch is absent")`;
   SQLite answers `Missing(Branch)` from `commit_branch`. Neither is reachable
   while the Workspace's mount registration holds the Branch.
-- Step 4 does not check the LayerStack's profile and scope as
+- Step 5 does not check the LayerStack's profile and scope as
   `commit_branch` does: the request's profile and scope come from a real
   Branch snapshot, so a mismatch is not reachable from a Workspace Commit.
 - `Store::fused_counts` counts as a fallback every `Fused::Race`, including
@@ -2196,9 +2196,9 @@ transaction come from the held batch. This is the owner's decision; it
 gives up a defence in depth (a Store read-back that would catch a
 publication that stored other bytes than were built), not a known defect.
 A fused Commit known published whose Save then fails to settle its held
-batch locally (`PreparedTail::acknowledged`) keeps its custody as a failed
-install after a known publication does (phase `Install`): the next Commit's
-resolution installs it.
+batch locally (`PreparedTail::acknowledged`) fails before install and breaks
+the binding; it does not fold back, and no later Commit or unmount reads an old
+request or installs its root (`workspace/commit/fused.rs`, [Commit: terminal disposition](../commit/README.md#terminal-disposition)).
 
 The fused transaction and a held lane assume one writable server, as the
 lane barrier does. Writable sessions and `store.connect` refuse multi-host

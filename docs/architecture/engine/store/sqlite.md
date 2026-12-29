@@ -26,8 +26,8 @@ The SQLite backend of the [Store](README.md): one WAL file every opener shares t
 
 | Config at creation | Values | Source |
 | --- | --- | --- |
-| `sqlite_pack_layout` | `Monolithic` (`user_version` 56): whole `pack.body`; `GroupRows` (57): `control` row plus one `pack_unit` row per group; `GroupRowsIndexed` (58): adds index `pack_unit_mapping` | [`postgresql_options.rs`](../../../../engine/crates/layerfs-persistence/src/config/postgresql_options.rs), [`objects_units.sql`](../../../../engine/crates/layerfs-persistence/sql/sqlite/schema/objects_units.sql) |
-| `sqlite_acquisition` | `Absent` (+0) or `Tables` (+6, versions 62–64, created with `auto_vacuum=INCREMENTAL`) | [`postgresql_options.rs`](../../../../engine/crates/layerfs-persistence/src/config/postgresql_options.rs), [`schema/acquisition.sql`](../../../../engine/crates/layerfs-persistence/sql/sqlite/schema/acquisition.sql) |
+| `sqlite_pack_layout` | `Monolithic` (`user_version` 96): whole `pack.body`; `GroupRows` (97): `control` row plus one `pack_unit` row per group; `GroupRowsIndexed` (98): adds index `pack_unit_mapping` | [`postgresql_options.rs`](../../../../engine/crates/layerfs-persistence/src/config/postgresql_options.rs), [`objects_units.sql`](../../../../engine/crates/layerfs-persistence/sql/sqlite/schema/objects_units.sql) |
+| `sqlite_acquisition` | `Absent` (+0) or `Tables` (+6, versions 102–104, created with `auto_vacuum=INCREMENTAL`) | [`postgresql_options.rs`](../../../../engine/crates/layerfs-persistence/src/config/postgresql_options.rs), [`schema/acquisition.sql`](../../../../engine/crates/layerfs-persistence/sql/sqlite/schema/acquisition.sql) |
 | `sqlite_profile` | `Normal`, the only profile a Store opens with (see [Store](README.md)) | [`profile.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/session/profile.rs) |
 
 Every table is `STRICT`; history keys are `WITHOUT ROWID` blobs whose first
@@ -542,7 +542,7 @@ what holds `heads.rs` to that filter.
 
 ## Objects
 
-On layouts 37 and 38 a pack is a `control` row plus one `pack_unit` row per
+On `GroupRows` and `GroupRowsIndexed` (`user_version` 97–98, or 103–104 with acquisition tables) a pack is a `control` row plus one `pack_unit` row per
 group, so a selected group is read without the rest of the pack. Publication
 writes the pack (or its control and unit rows), `object_location ... ON
 CONFLICT DO NOTHING RETURNING`, `store_totals` when bytes were added (the

@@ -105,16 +105,17 @@ legacy `~/.layerfs`, used as it is until it moves;
 
 ## Opening a home
 
-This build converts nothing and knows no older layout (owner, 2026-11-19:
+This build converts no 1.x or earlier incompatible layout (owner, 2026-11-19:
 "cut and cleanup old incompatible aggressively, no lfs, and fallback to old
 2.0 or 1.x", and of the conversion code, "just drop it. we will never need
-it").
+it"); compatible layout 3 and 4 homes adopt layout 5 in place as below.
 
 ```text
  open(home)
    worker root? ----------------------> answer the caller's home id; no write
    detect(home)  (reads only)
-     Current(3) ----------------------> use the home
+     Current(5) ----------------------> use the home
+     Current(3, 4) -------------------> check compatibility; adopt layout 5
      WorkerRoot ----------------------> Unsupported, fix `unset LAYERFS_ROOT`;
                                         nothing written, never moved or initialized
      DataWithoutMarker --------------> Unsupported, fix
@@ -511,7 +512,7 @@ call's internal parts, commands outside the call table (`help`,
 `--version`, `worker`), usage errors or a call whose entry
 is `quiet` (`home.get`, `home.log`, `home.clear_log`, `home.move`, `sandbox.log`,
 `machine.log`, and the monitoring reads `sandbox.files`, `machine.files`
-and `machine.stats`). The six doctors are table calls and log a line. `LAYERFS_LOGS=0` turns the log off for the process; it is
+and `machine.stats`). The seven doctors are table calls and log a line. `LAYERFS_LOGS=0` turns the log off for the process; it is
 independent of `LAYERFS_TRACE`.
 
 ## Invariants
@@ -556,7 +557,7 @@ independent of `LAYERFS_TRACE`.
 
 | Test or example | Command | Platform | Shows |
 | --- | --- | --- | --- |
-| `layerfs-inspect/tests/doctor/home_layout.rs` | `cargo +1.85.1 test --locked -p layerfs-inspect --test doctor home_layout` | macOS, Linux | an empty or missing home (a lone `layerfs.lock` and the temporary included) gets a layout and id; a stray file with no `layerfs.json`, and a `layerfs.json` of layout 1, 2 or 4, is `Foreign`, refused with the fix and left byte-identical; a broken `layerfs.json` is `Failed`; a home's data with no marker is `DataWithoutMarker` only with a record that decodes (folder names alone are `Foreign`), refused with `layerfs home init --adopt`, and `--adopt` writes a 32-hex marker while every data byte stays the same; a machine record's whole `home_id` is written exactly and different ones are refused; for older records the longest agreed prefix is kept, disagreeing or undecodable records are refused, and a current home is untouched (c6) |
+| `layerfs-inspect/tests/doctor/home_layout.rs` | `cargo +1.85.1 test --locked -p layerfs-inspect --test doctor home_layout` | macOS, Linux | an empty or missing home (a lone `layerfs.lock` and the temporary included) gets a layout and id; a stray file with no `layerfs.json`, and a `layerfs.json` of layout 1, 2 or 6, or unparsable JSON, is `Foreign`, refused with the fix and left byte-identical (while layout 4 adopts layout 5 under its existing id); an OS read error on `layerfs.json` is `Failed`; a home's data with no marker is `DataWithoutMarker` only with a record that decodes (folder names alone are `Foreign`), refused with `layerfs home init --adopt`, and `--adopt` writes a 32-hex marker while every data byte stays the same; a machine record's whole `home_id` is written exactly and different ones are refused; for older records the longest agreed prefix is kept, disagreeing or undecodable records are refused, and a current home is untouched (c6) |
 | `layerfs-home/tests/records/op_intent.rs` | `cargo +1.85.1 test --locked -p layerfs-home --test records op_intent` | macOS, Linux | `Busy`, `Unresolved` and stale intents; the per-entity lock |
 | `layerfs-home/tests/records/typed_names.rs` | `cargo +1.85.1 test --locked -p layerfs-home --test records typed_names` | macOS, Linux | each name kind's refusals and texts |
 | `layerfs-sandbox/tests/users/typed_records.rs` | `cargo +1.85.1 test --locked -p layerfs-sandbox --test users typed_records` | macOS, Linux | typed records answer their stable shape and read past `"v"` |

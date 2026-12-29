@@ -57,7 +57,7 @@ worker frame keeps them, and `refusal::value` lifts them out.
 | `Unavailable` | `Denied`, `Unauthorized`, `StaleSandbox`, `StaleStore`, `Timeout` |
 | `Failed` | `UnknownMethod`, and any code neither list names |
 
-`Busy`, `Unresolved`, `Dirty` and `Unknown` hold only themselves. The table below lists the codes as they are raised.
+`Busy`, `Unresolved`, `Dirty`, `Unknown` and `Stopped` hold only themselves. The table below lists the codes as they are raised.
 
 | Code | Meaning | Raised in (examples) |
 | --- | --- | --- |

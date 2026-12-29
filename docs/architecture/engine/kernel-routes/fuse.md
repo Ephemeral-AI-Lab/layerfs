@@ -403,12 +403,10 @@ The drain opens every linked file the
 mount holds open through a writable handle by a name the kernel itself gave
 it, checks it, `fsync`s and closes it. A writeback mount records, for each
 regular file the kernel references, every `(parent, name)` it received the
-file under (LOOKUP, a READDIRPLUS entry's own name, CREATE, MKNOD, LINK),
+file under (LOOKUP, CREATE, MKNOD, LINK; FUSE refuses READDIRPLUS with `ENOSYS`),
 moves the name on a rename, removes it on an unlink or a rename over it
 (only that name of a hard-linked file) and drops them all on FORGET (overlay
-`kernel/names.rs`); directories keep their retained parents. `ls -l` and
-`find` list through READDIRPLUS, so the kernel references the listed files
-without a LOOKUP, and their names are recorded there. One name uses a compact
+`kernel/names.rs`); directories keep their retained parents. One name uses a compact
 packed allocation. Multiple aliases use an ordered set keyed by parent and
 raw name, with per-alias edits recorded in the undo journal. Removing all but
 one alias returns the entry to the compact representation. A binding change finds
@@ -478,24 +476,16 @@ swaps the root kernel lookups see, checks the references again: one found
 there to a regular file (a symlink, directory or special file is never
 refused; a writeback mount records a name for exactly the regular files the
 kernel references, so the job knows the kind without a read) refuses the
-install. After the publication that is `LiveConflict` with the Commit
-published and the Workspace not advanced (`LocalFailure`). Its next Commit
-resolves it once, after a drain
-(so a still-open late descriptor's dirty pages are rows it sees) and with the
-same release first. If only kernel references still block it, the install waits:
-the request is refused with that `LiveConflict` again (`Busy`, publication
-known), and rows written meanwhile over files the merge did not change stay
-valid on the merged root. If rows written since the capture overlap what the
-merge changed (a late writer's bytes), the custody is settled instead: the
-capture folds back onto the old base and the Commit continues as an
-ordinary merged Commit with the Branch head that holds the publication. Its
-merge base is the capture's own candidate root, not the old base: the
-publication already holds the capture's changes, so only the rows written
-since and what the head gained since are merged, and another Workspace's
-later delete or revert of the capture's change is kept. An overlap becomes
-the usual content `Conflict` (both sides kept) or a `LiveConflict` while
-referenced, and no byte is dropped. Unmount of a writeback
-mount needs no resolution: it ends the Workspace and the publication stays
-in the Branch.
+install. After publication, an install refusal is handled inside that same original
+Commit call: if installation definitely failed before changing local state and
+release completes cleanly, the capture folds back onto the old base, the
+Workspace returns to `Idle` (`Committed` with `folded: true`, and `merged`
+when merged), and the captured candidate becomes the next merge base so a later Commit merges only later rows
+and later Branch changes while preserving another Workspace's delete or revert
+of the capture's change. If local settlement or release cannot complete safely,
+the Workspace becomes Broken (which can surface as `LocalFailure`). No later
+Commit or writeback unmount reads an old request or installs its root: unmount
+ends the Workspace and the publication stays in the Branch
+([Commit: terminal disposition](../commit/README.md#terminal-disposition)).
 Proofs:
 [`tests/writeback`](../../../../engine/crates/layerfs-daemon/tests/writeback/main.rs).

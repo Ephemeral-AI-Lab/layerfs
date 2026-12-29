@@ -33,9 +33,9 @@ against the built table.
       | runs Sandboxes                        | holds projects
       v                                       v
  +---------------------------+          +-------------------------------+
- | sandbox  create (project, |<---------| project  init <store>/<name>  |
- |          machine) remove  |  of one  |          list get delete      |
- +---------------------------+  project +-------------------------------+
+ | sandbox  create (machine) |          | project  init <store>/<name>  |
+ |          list get remove  |          |          list get delete      |
+ +---------------------------+          +-------------------------------+
       | mounts Branches                       | has history
       v                                       v
  +---------------------------+  commits +-------------------------------+
@@ -84,7 +84,7 @@ progress, the refusals the call names with their `fix`, and its MCP profile
 | a PostgreSQL Store | a database and its login | [`store.connect`](store.md#storeconnect); [`store.attach`](store.md#storeattach) for each machine that runs its Sandboxes, the host machine too |
 | a project | a Store | [`project.init`](project.md#projectinit) |
 | a Branch to work on | a project (`main` is its published line) | [`branch.fork`](branch.md#branchfork) |
-| a Sandbox | a project and a machine | [`sandbox.create`](sandbox.md#sandboxcreate) |
+| a Sandbox | a machine (bound to no project; mounts start per-Store daemons) | [`sandbox.create`](sandbox.md#sandboxcreate) |
 | a Workspace | a running Sandbox and a Branch other than `main` | [`workspace.mount`](workspace.md#workspacemount) |
 | a Commit | a Workspace, or a Branch for a `file` write | [`workspace.commit`](workspace.md#workspacecommit), [`file.write`](file.md#filewrite) |
 | a new `main` head | a Branch with a Commit | [`branch.publish`](branch.md#branchpublish) |

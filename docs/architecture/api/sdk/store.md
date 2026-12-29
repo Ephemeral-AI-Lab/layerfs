@@ -45,6 +45,7 @@ The `store` calls: list and read Stores, create a sqlite Store, connect a Postgr
 | [`store.upgrade`](#storeupgrade) | both | `{ outcome }` | `admin` |
 | [`store.doctor`](#storedoctor) | both | the doctor report | `admin` |
 | [`store.verify`](#storeverify) | both | the data audit report | `admin` |
+| [`store.tree`](#storetree) | both | the Store and its projects | `admin` |
 
 A sqlite Store is opened with the Normal profile (WAL,
 `synchronous=NORMAL`), the only SQLite Store profile; its record carries the
@@ -82,7 +83,7 @@ not refuse reads. This is the one records-only derivation `store list`,
 Every Store, from the home's records.
 
 ```text
-CLI     layerfs store list [--machine M] [--with stats]
+CLI     layerfs store list [--machine M] [--with stats,format]
 Node    await layerfs.store.list({ machine, with })
 ```
 
@@ -101,6 +102,7 @@ Node    await layerfs.store.list({ machine, with })
 | `items[].backups[]` short | `bucket` |
 | `items[].backups[]` long | `bucket, file, sha256, heads_sha256, last, attempt` |
 | `--with stats` | adds `size` |
+| `--with format` | adds `format` |
 | call | writes one call-log line; MCP `admin` |
 
 Reads every `store/*/record.json`; a machine's state is derived once for

@@ -76,7 +76,8 @@ line comes from the call table in `layerfs-api` (`Argv`), above inspect.
 | 1 | `--fail-on` is not `never` and the root's rollup reaches that status |
 | 2 | wrong command line (`project doctor --full`, `backup doctor --full` included) |
 | 125 | refused or failed (`NotFound` for a node not in the home) |
-| 130 or 143 | a second SIGINT or SIGTERM, respectively, stopped the call |
+| 3 | a second SIGINT or SIGTERM ended the CLI before the full answer was written (outcome unknown; owner decision I2) |
+| 130 | stopped with a `Stopped` refusal (on the first SIGINT or SIGTERM, a running doctor normally returns a partial report with `not_checked` / `cancelled`, exiting 0 or 1 per `--fail-on`) |
 
 | `--fail-on` | Exits 1 when the rollup is |
 | --- | --- |
