@@ -1,5 +1,6 @@
 mod daemon_build;
 mod dead_daemon;
+mod destroy;
 mod failure_words;
 mod half_created;
 mod handed_intents;
