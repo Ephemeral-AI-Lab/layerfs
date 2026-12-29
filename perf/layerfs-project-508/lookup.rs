@@ -82,6 +82,8 @@ fn main() {
         .map(|v| v.parse::<usize>().unwrap());
     let n = args.next().unwrap();
     let clients = args.next().unwrap();
+    let waves = args.next().unwrap_or(32);
+    assert!(matches!(waves, 32 | 640) && args.next().is_none());
     let s = fixture(n);
     let (q, expected): (Vec<_>, Vec<_>) = (0..1024)
         .map(|j| {
@@ -103,10 +105,10 @@ fn main() {
         for _ in 0..clients {
             handles.push(scope.spawn(|| {
                 let tree = TreeTable::from_root(s.value);
-                let mut times = Vec::with_capacity(32);
+                let mut times = Vec::with_capacity(waves);
                 ready.wait();
                 go.wait();
-                for _ in 0..32 {
+                for _ in 0..waves {
                     let now = Instant::now();
                     let found = tree.lookups(&s.store, &q).unwrap();
                     times.push(now.elapsed().as_micros());
@@ -154,6 +156,14 @@ fn main() {
         counts.ids.get(),
         counts.bytes.get()
     );
+    // Preserve worker-major order. No instrumentation inside the timed loop.
+    if waves == 640 {
+        for us in samples {
+            print!("{us} ");
+        }
+        println!();
+        return;
+    }
     samples.sort_unstable();
     println!(
         "{} {} {}",

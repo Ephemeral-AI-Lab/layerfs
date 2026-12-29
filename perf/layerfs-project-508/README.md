@@ -89,3 +89,56 @@ Median wall time fell in every cell. At 100k with 16 clients, p99 rose
 give sparse tail samples. In particular the single-client p99 is the maximum.
 Hold any no-regression claim pending independent balanced blocks, higher
 sample counts and end-to-end storage measurements.
+
+## Investigating the 100k / 16-client tail
+
+Use the same build commands with this version of the probe and driver.
+For the [focused results](tail.csv), the common workspace and B used
+6f1b44e1eb5054ab1842dc773e9a7ac0b437ad63. A alone restored Content
+from 1092508 as above. Neither the crate nor the fixture changed between
+the earlier B and this B. Same CPU set, toolchain, allocator and provider.
+
+```bash
+python3 -B "$HERE/screen.py" --tail "$OUT/A/probe" "$OUT/B/probe" "$OUT/tail.csv"
+(cd "$HERE" && python3 -B -m unittest test_screen)
+```
+
+The normal screen still visits nine cells. The focused run uses just the
+100,000-entry directory and 16 clients. It keeps all 640 waves per client
+in the primary percentiles, including the simultaneous start. A process
+contributes 10,240 wave times. Only the process pairs are independent
+comparisons. The driver writes each raw probe line next to the CSV as
+`<output>.<trial>.<pair>.<arm>`. After the root and six counters come 16
+consecutive groups of 640 microsecond durations in worker creation order.
+The CSV keeps all 12 process summaries. The timing loop has no new probes.
+Longer sample buffers and joins make wall time and memory comparable
+within this run only.
+
+The original 512 observations place nearest-rank p99 at the sixth slowest
+wave. Sixteen workers each have a first request. The old file lost their
+positions, so we cannot identify the original six. In the new run:
+
+- `prefix_p99_us` pools each worker's first 32 waves. This reconstructs
+  the short window inside a longer run, with no extra barrier.
+- `prefix_hits` counts times at or above this threshold, including ties.
+  `prefix_first_hits` counts how many came from wave zero. Those first
+  requests accounted for 30 of 36 hits in A/A and 31 of 36 in A/B.
+- `first_p50_us` and `first_max_us` describe the 16 first requests.
+  `prefix_later_p99_us` and `later_p99_us` exclude only the first wave
+  per worker from their respective windows, for diagnosis.
+
+| Median paired ratio, second slot / first | A/A | A/B |
+|---|---:|---:|
+| First 32 waves p99 | 0.9627 | 1.0270 |
+| Waves 2-32 p99 | 0.7702 | 1.0409 |
+| All 640 waves p99 | 0.8007 | 0.9773 |
+| Waves 2-640 p99 | 0.7893 | 0.9667 |
+| Wall time | 0.9202 | 0.9288 |
+| Peak RSS | 1.0045 | 0.9599 |
+
+The all-wave A/B p99 ratios were 0.9600, 1.0162 and 0.9773. The same-build
+ratios ranged from 0.7978 to 2.2577. The short window is sensitive to
+startup, but the shorter window without first waves also rose. No single
+cause or sustained regression is established. All answers and roots
+matched. Each untimed audit wave read 269 IDs and 1,099,028 bytes in six
+batches. These measurements do not establish parity or a product speedup.
