@@ -187,6 +187,9 @@ pub struct CompactRequest {
     /// callers leave it `None`.
     #[doc(hidden)]
     pub before_settle_hook: Option<fn(&Path)>,
+    /// Opt-in pair rewrite experiment, never set by the public CLI.
+    #[doc(hidden)]
+    pub experimental_pair_rewrite: bool,
     /// Per-call cooperative stop flag checked between phases and batches.
     pub stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }

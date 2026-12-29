@@ -121,6 +121,7 @@ pub struct Rewritten {
 /// What a rebuild's repack step did, for the report and the verification.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Repacked {
+    pub(crate) pair_removed: Option<super::pair::Removed>,
     /// How many packs were written again; `scratch.rewritten` lists them.
     pub(crate) rewritten: u64,
     /// Their stored bytes in the sealed Store.
