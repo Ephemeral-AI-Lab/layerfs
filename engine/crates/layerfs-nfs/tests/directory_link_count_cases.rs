@@ -17,6 +17,8 @@ const IDENTITY: Identity = Identity {
     uid: 501,
     gid: 20,
     fsid: 9,
+    #[cfg(windows)]
+    hide_write_bits: false,
 };
 
 fn stat(serial: u64, kind: InodeKind, namespace_refs: u64) -> ViewStat {

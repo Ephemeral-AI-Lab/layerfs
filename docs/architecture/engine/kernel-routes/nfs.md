@@ -27,10 +27,13 @@ companions or supplying a spill directory returns `Unsupported`, even for a
 read-only export. The server never takes custody of that directory.
 
 From the root, first build the test targets with
-`cargo +1.85.1 test --locked --workspace --test nfs_host --test export --test apple_double --no-run`.
+`cargo +1.85.1 test --locked --workspace --test nfs_host --test export --test apple_double --test directory_link_count_cases --no-run`.
 Run the same selection without `--no-run` within the repository test
 timeout. On Windows these targets check the export policy, wire format,
-handles and AppleDouble codec without a Store. The Unix integration
+handles, directory link counts and the AppleDouble codec without a Store.
+The [attribute tests](../../../../engine/crates/layerfs-nfs/tests/directory_link_count_cases.rs)
+check the live root, removed directories and exact hard-link counts both
+directly and on the wire. The Unix integration
 fixtures stay in their original targets. The two Store examples exit with
 an explanation on other hosts.
 
