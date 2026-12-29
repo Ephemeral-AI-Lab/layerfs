@@ -215,11 +215,28 @@ PostgreSQL the release of the last operation empties the acquisition tables
 Init opens the Store with the Normal profile (WAL, `synchronous=NORMAL`). Durable
 execution is `NOT_RUN — disabled by owner until explicit reauthorization`.
 
-On Windows [adding a host tree](../../../../engine/crates/layerfs-project/src/store/live.rs)
-to a live Store returns an explicit unsupported result or an already
-requested stop. It supplies no initialized project. The private Windows
-NFS test seeds a Branch directly to exercise an existing PostgreSQL Store.
-This fixture does not qualify a Windows project import.
+### Native Windows empty project
+
+On Windows the [live Store entry](../../../../engine/crates/layerfs-project/src/store/live.rs)
+can initialize one [empty directory](../../../../engine/crates/layerfs-project/src/import/windows.rs)
+in an existing Normal Store on private local NTFS. The source is a separate
+directory on that disk, outside the Store directory. Its owner keeps it
+stable. Pin each directory without following reparse points and verify
+emptiness and modification time before opening SQLite and again before
+publishing. Reject any child, including ignored or hidden entries, and a
+pre-epoch timestamp. Windows uses the observed modification time and
+portable mode 0755 for this root. No host ACL is copied.
+
+This path needs no file jobs, directory entries or acquisition rows. Check
+for the acquisition schema and refuse a foreign operation without removing
+anything. Register the same Init intent, reserve one serial, emit the
+canonical empty directory, inode table and filesystem root to one Save,
+then use the common binding, genesis and main Branch steps. Stop, deadline,
+lost publication and post-genesis failure remain distinct. An unsupported
+source does not create an empty project in its place. Direct sealed-tree
+import and Windows PostgreSQL import remain unsupported. The private
+Windows NFS fixtures can also seed a test project directly. They do not
+qualify public provisioning.
 
 ## Limits and failures
 

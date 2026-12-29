@@ -3,6 +3,7 @@ use layerfs_content::filesystem::limits::MAXIMUM_NAME_BYTES;
 use layerfs_content::{ContentError, PathName};
 use layerfs_history::HistoryError;
 use layerfs_storage::port::acquisition::{AcquisitionError, AcquisitionWork, Owner};
+#[cfg(unix)]
 use layerfs_storage::port::PersistenceError;
 use layerfs_storage::StorageError;
 use std::{fmt, io, path::PathBuf};
@@ -184,7 +185,7 @@ fn storage_unknown(error: &StorageError) -> bool {
 pub(crate) fn content(error: ContentError) -> ProjectError {
     ProjectError::Content(error)
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn storage(error: StorageError) -> ProjectError {
     ProjectError::Storage(error)
 }

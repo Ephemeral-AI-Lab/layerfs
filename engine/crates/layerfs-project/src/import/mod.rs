@@ -20,5 +20,7 @@ pub(crate) mod scan;
 pub(crate) mod sha1;
 #[cfg(unix)]
 pub(crate) mod source;
+#[cfg(windows)]
+pub(crate) mod windows;
 
 pub use command_user::CommandUser;

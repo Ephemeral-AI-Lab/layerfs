@@ -49,6 +49,7 @@ pub struct CreateRequest {
 #[derive(Debug)]
 pub struct AddRequest {
     /// Complete source directory, with no Git-ignore filtering.
+    /// Windows currently accepts only a separate, empty local directory.
     pub source: PathBuf,
     /// The live Store: a SQLite file with the explicit Normal profile,
     /// or a PostgreSQL schema ([`StoreSelection::Postgres`]).
@@ -141,7 +142,7 @@ pub(crate) fn add(
 
 /// A host without the import metadata contract must refuse before opening
 /// a live Store, registering acquisition or inspecting the source.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn add_with_stop(
     request: AddRequest,
     stop: Option<Arc<AtomicBool>>,
@@ -163,7 +164,7 @@ pub(crate) fn add_with_stop(
     }))
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn add_with_stop(
     request: AddRequest,
     stop: Option<Arc<AtomicBool>>,
@@ -179,6 +180,10 @@ pub(crate) fn add_with_stop(
             return Err(InitError::History(HistoryError::Stopped));
         }
         normal_profile(&request.store)?;
+        #[cfg(unix)]
+        let source = request.commands;
+        #[cfg(windows)]
+        let source = crate::import::windows::Empty::open(&request).map_err(InitError::Project)?;
         let handles = Opened::writable(&request.store, &request.binding, request.cursor_key)?;
         let history = handles.history();
         // A held name (live, retired or deleted) is refused before the folder
@@ -194,6 +199,20 @@ pub(crate) fn add_with_stop(
         {
             return Err(InitError::NameTaken(Box::new(state)));
         }
+        #[cfg(windows)]
+        {
+            // A new session has no operation of its own. An entry in this
+            // bounded page might be live. Refuse without claiming or
+            // discarding it. This also refuses a pre-acquisition schema.
+            if !handles
+                .acquisition()
+                .abandoned(None, 1)
+                .map_err(|e| refused_acquisition(ProjectError::Acquisition(e)))?
+                .is_empty()
+            {
+                return Err(InitError::Busy);
+            }
+        }
         let storage = Storage::new(handles.storage()).map_err(InitError::Storage)?;
         let imported = crate::import::run::init_observed_stoppable(
             &storage,
@@ -206,7 +225,7 @@ pub(crate) fn add_with_stop(
                 scope_seed: request.scope_seed,
                 deadline: request.deadline,
             },
-            request.commands,
+            source,
             stop,
             timer,
             Arc::clone(&counters),

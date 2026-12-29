@@ -46,15 +46,22 @@ fn valid_leaf(leaf: &str) -> bool {
         }))
 }
 
-fn local(path: &Path) -> io::Result<String> {
+fn disk_path(path: &Path) -> io::Result<String> {
     let name = path.to_str().ok_or_else(invalid)?.replace('/', "\\");
     let b = name.as_bytes();
     if b.len() <= 3
         || !b[0].is_ascii_alphabetic()
         || &b[1..3] != b":\\"
         || !name[3..].split('\\').all(valid_leaf)
-        || !native::fixed(b[0])
     {
+        return Err(invalid());
+    }
+    Ok(name)
+}
+
+fn local(path: &Path) -> io::Result<String> {
+    let name = disk_path(path)?;
+    if !native::fixed(name.as_bytes()[0]) {
         return Err(invalid());
     }
     Ok(name)
@@ -187,6 +194,30 @@ pub struct Store {
 }
 
 impl Store {
+    /// Pin a simple directory on the same disk as this Store during Init.
+    /// This is a read-only directory walk. Only the Store undergoes the
+    /// native volume, owner and database handle checks.
+    pub fn pin_init_source(&self, path: &Path) -> io::Result<Vec<File>> {
+        use std::os::windows::fs::MetadataExt;
+        let name = disk_path(path)?;
+        let store = disk_path(&self.path)?;
+        if !name[..3].eq_ignore_ascii_case(&store[..3]) {
+            return Err(invalid());
+        }
+        let mut handles = Vec::new();
+        let mut current = PathBuf::from(&name[..3]);
+        for part in name[3..].split('\\') {
+            current.push(part);
+            let file = open_handle(&current, true, false, false)?;
+            let attrs = file.metadata()?;
+            if !attrs.is_dir() || attrs.file_attributes() & 0x400 != 0 {
+                return Err(invalid());
+            }
+            handles.push(file);
+        }
+        Ok(handles)
+    }
+
     /// Check the directory before opening the main file without delete sharing.
     pub fn open(path: &Path) -> io::Result<Self> {
         let parent = Directory::parent(path)?;

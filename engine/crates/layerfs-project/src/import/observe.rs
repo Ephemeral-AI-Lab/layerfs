@@ -75,6 +75,7 @@ impl InitCounters {
         self.entries.fetch_add(1, Relaxed);
     }
     /// One more regular-file identity constructed, of `len` bytes.
+    #[cfg(unix)]
     pub(crate) fn built(&self, len: u64) {
         self.files.fetch_add(1, Relaxed);
         self.bytes.fetch_add(len, Relaxed);

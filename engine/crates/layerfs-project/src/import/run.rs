@@ -1,26 +1,30 @@
 //! Scan, construct/save, consume inode identities and publish one genesis stack.
 use crate::import::observe::InitCounters;
 #[cfg(unix)]
-use crate::import::observe::InitStep;
-#[cfg(unix)]
 use crate::{
     backing::Backing,
-    error::{acquisition, storage},
+    error::acquisition,
     files,
     import::git_index::{CommandUser, GitIndexes},
     namespace::{self, ImportProgress},
     scan,
 };
+#[cfg(any(unix, windows))]
+use crate::{error::storage, import::observe::InitStep};
 use crate::{ProjectError, ProjectResult};
 #[cfg(unix)]
-use layerfs_content::filesystem::{profile_id, scope_for_seed, FilesystemObjects};
+use layerfs_content::filesystem::FilesystemObjects;
+#[cfg(any(unix, windows))]
+use layerfs_content::filesystem::{profile_id, scope_for_seed};
 use layerfs_content::ObjectId;
 use layerfs_history::records::GcScopeKind;
+#[cfg(unix)]
+use layerfs_history::ReserveRequest;
+#[cfg(any(unix, windows))]
+use layerfs_history::StackInitialization;
 use layerfs_history::{
     HistoryCatalog, HistoryName, LayerStackId, LayerStackRecord, UnknownOutcomeState,
 };
-#[cfg(unix)]
-use layerfs_history::{ReserveRequest, StackInitialization};
 use layerfs_storage::port::acquisition::Acquisition;
 #[cfg(unix)]
 use layerfs_storage::port::acquisition::Begin;
@@ -114,16 +118,18 @@ pub fn init_observed(
 
 /// [`init_observed`] for mounts that show every file as `user`'s, checking
 /// `stop` between phases and per 8 MiB file chunk.
-#[cfg(unix)]
-pub fn init_observed_stoppable(
+#[cfg(any(unix, windows))]
+pub(crate) fn init_observed_stoppable(
     store: &Storage,
     catalog: &dyn HistoryCatalog,
     request: InitRequest<'_>,
-    user: CommandUser,
+    #[cfg(unix)] user: CommandUser,
+    #[cfg(windows)] empty: super::windows::Empty,
     stop: Option<Arc<AtomicBool>>,
     timer: &TimingScope<'_, Active>,
     counters: Arc<InitCounters>,
 ) -> ProjectResult<Initialized> {
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
     if stop
         .as_ref()
@@ -165,59 +171,66 @@ pub fn init_observed_stoppable(
         released: false,
     };
     counters.step(InitStep::Scan);
-    let mut progress = ImportProgress::observed_with_stop(request.deadline, stop, counters);
-    progress.tick()?;
-    let source = scan::check_root(request.source)?;
-    let placement = request.acquisition.placement();
-    if let Some(placement) = &placement {
-        super::source::outside_source(&source, placement)?;
-    }
-    let beside = placement.unwrap_or_else(std::env::temp_dir);
-    let indexes = GitIndexes::new(request.source, user, beside);
     let scope = scope_for_seed(request.scope_seed);
-    let mut stack = [0; 16];
-    stack.copy_from_slice(&request.stack.to_bytes()[1..]);
-    let begun = request.acquisition.begin(&Begin {
-        source_device: source.dev(),
-        source_inode: source.ino(),
-        stack,
-        scope: scope.object(),
-    });
-    let backing = Backing::new(request.acquisition, begun.map_err(acquisition)?);
-    let acquired = acquire(
-        store,
-        catalog,
-        &request,
-        op,
-        &source,
-        &backing,
-        indexes,
-        &mut progress,
-        timer,
-    );
-    let (root, root_serial, entries, logical, save) = match acquired {
-        Ok(value) => value,
-        Err(error) => return Err(backing.settle(error, &mut progress.work)),
+    #[cfg(windows)]
+    let (root, root_serial, entries, logical, namespace_work) =
+        empty.build(store, catalog, &request, op, stop.as_deref(), &counters)?;
+    #[cfg(unix)]
+    let (root, root_serial, entries, logical, namespace_work) = {
+        let mut progress = ImportProgress::observed_with_stop(request.deadline, stop, counters);
+        progress.tick()?;
+        let source = scan::check_root(request.source)?;
+        let placement = request.acquisition.placement();
+        if let Some(placement) = &placement {
+            super::source::outside_source(&source, placement)?;
+        }
+        let beside = placement.unwrap_or_else(std::env::temp_dir);
+        let indexes = GitIndexes::new(request.source, user, beside);
+        let mut stack = [0; 16];
+        stack.copy_from_slice(&request.stack.to_bytes()[1..]);
+        let begun = request.acquisition.begin(&Begin {
+            source_device: source.dev(),
+            source_inode: source.ino(),
+            stack,
+            scope: scope.object(),
+        });
+        let backing = Backing::new(request.acquisition, begun.map_err(acquisition)?);
+        let acquired = acquire(
+            store,
+            catalog,
+            &request,
+            op,
+            &source,
+            &backing,
+            indexes,
+            &mut progress,
+            timer,
+        );
+        let (root, root_serial, entries, logical, save) = match acquired {
+            Ok(value) => value,
+            Err(error) => return Err(backing.settle(error, &mut progress.work)),
+        };
+        progress.counters.step(InitStep::Publish);
+        // Nothing final exists until the working rows and their record are gone.
+        timer
+            .child("history.discard_acquisition")
+            .run(|_| backing.finish(&mut progress.work))
+            .map_err(|cleanup| cleanup.after(None))?;
+        progress.tick()?;
+        timer
+            .child("history.finish_tree_save")
+            .run(|_| save.finish().map_err(storage))?;
+        progress.tick()?;
+        // The logical bytes the file construction summed from the scan: each
+        // regular identity's length once per path, as `logical_size` counts the
+        // built root (#818 I1), without reading the roots back.
+        let logical = u64::try_from(logical).map_err(|_| {
+            ProjectError::Content(layerfs_content::ContentError::InvalidRecord(
+                "logical byte overflow",
+            ))
+        })?;
+        (root, root_serial, entries, logical, progress.work)
     };
-    progress.counters.step(InitStep::Publish);
-    // Nothing final exists until the working rows and their record are gone.
-    timer
-        .child("history.discard_acquisition")
-        .run(|_| backing.finish(&mut progress.work))
-        .map_err(|cleanup| cleanup.after(None))?;
-    progress.tick()?;
-    timer
-        .child("history.finish_tree_save")
-        .run(|_| save.finish().map_err(storage))?;
-    progress.tick()?;
-    // The logical bytes the file construction summed from the scan: each
-    // regular identity's length once per path, as `logical_size` counts the
-    // built root (#818 I1), without reading the roots back.
-    let logical = u64::try_from(logical).map_err(|_| {
-        ProjectError::Content(layerfs_content::ContentError::InvalidRecord(
-            "logical byte overflow",
-        ))
-    })?;
     let reader = store.reader().map_err(storage)?;
     // The binding hints, the publication and the release below run after
     // `request.name` moves into the Stack; name the project and operation now
@@ -258,7 +271,7 @@ pub fn init_observed_stoppable(
         root_serial,
         entries,
         diagnostics: store.diagnostics(),
-        namespace_work: progress.work,
+        namespace_work,
     })
 }
 
