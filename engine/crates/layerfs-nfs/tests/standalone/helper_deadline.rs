@@ -953,6 +953,83 @@ fn runs(count: &Path) -> usize {
     fs::read_to_string(count).map_or(0, |text| text.lines().count())
 }
 
+/// An exit status of zero alone must never release the only export.
+#[test]
+fn successful_helpers_need_mount_table_confirmation() {
+    let base = base("zero-exit");
+    drop(fs::remove_dir_all(&base));
+    fs::create_dir_all(base.join("src")).unwrap();
+    fs::create_dir_all(base.join("mounts")).unwrap();
+    fs::write(base.join("src/file"), b"fixture").unwrap();
+    let table = base.join("mount.table");
+    let rig = rig::Rig::new(
+        &base.join("src"),
+        &base.join("work"),
+        Duration::from_secs(5),
+    );
+    let mut config = ExportServingConfig::new(
+        base.join("mounts"),
+        501,
+        20,
+        Mounter {
+            mount: Helper(vec![
+                "sh".into(),
+                "-c".into(),
+                "echo \"$1\" > \"$2\"".into(),
+                "mount".into(),
+                "{dir}".into(),
+                table.display().to_string(),
+            ]),
+            unmount: Helper::words("true").unwrap(),
+            force: Helper::words("true").unwrap(),
+            flush: None,
+        },
+    );
+    config.mount_table = Some(table.clone());
+    let service = rig.service(Arc::new(ExportServing::start(config)));
+    let (token, directory) = attached(&service, rig.branch, 44);
+    assert_eq!(fs::read_to_string(&table).unwrap().trim(), directory);
+
+    // Neither ordinary nor forced teardown may close a still-listed export.
+    let refused = service
+        .execute_control(&Request::Unmount(UnmountControl {
+            token,
+            discard: true,
+        }))
+        .unwrap_err();
+    assert!(matches!(refused, Failure::Retained(ref kept)
+        if !kept.detached && kept.stage == TeardownStage::Detach && kept.forced.is_none()));
+    assert!(
+        matches!(force(&service, token), Err(Failure::Retained(ref kept))
+        if !kept.detached && kept.force_admitted && kept.detail.contains("still mounted"))
+    );
+    assert_eq!(service.workspaces(), Some(1));
+    assert!(Path::new(&directory).is_dir());
+
+    // An explicit retry can complete once the table confirms removal.
+    fs::write(&table, b"").unwrap();
+    assert!(matches!(
+        force(&service, token),
+        Ok(Reply::ForceUnmounted(_))
+    ));
+    assert!(!Path::new(&directory).exists());
+    assert_eq!(service.workspaces(), Some(0));
+
+    // A table read error after a zero exit leaves the original export held.
+    let (token, directory) = attached(&service, rig.branch, 45);
+    fs::remove_file(&table).unwrap();
+    fs::create_dir(&table).unwrap();
+    assert!(
+        matches!(force(&service, token), Err(Failure::Retained(ref kept))
+        if !kept.detached && !kept.force_admitted && kept.detail.contains("cannot verify detach"))
+    );
+    assert_eq!(service.workspaces(), Some(1));
+    assert!(Path::new(&directory).is_dir());
+    drop(service);
+    drop(rig);
+    fs::remove_dir_all(base).unwrap();
+}
+
 /// A forced client unmount that fails without `busy` while the host still
 /// lists the mount (macOS `umount -f` that cannot reach the mount point,
 /// #1230) keeps `Retained(Detach)` with `detach: Failed` and what the helper

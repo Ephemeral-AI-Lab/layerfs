@@ -14,12 +14,14 @@ impl Service {
             .values()
             .find_map(|entry| match entry {
                 super::super::registry::Entry::Bound(value)
-                    if value
-                        .kernel
-                        .block()
-                        .ready
-                        .as_ref()
-                        .is_some_and(|ready| ready.directory == directory) =>
+                    if value.retirement.is_none()
+                        && value.activity != layerfs_protocol::daemon::Activity::Closing
+                        && value
+                            .kernel
+                            .block()
+                            .ready
+                            .as_ref()
+                            .is_some_and(|ready| ready.directory == directory) =>
                 {
                     Some(value.workspace.clone())
                 }
@@ -31,29 +33,22 @@ impl Service {
             ))
     }
 
-    /// The activity of the Workspace mounted at `directory`, the phase its
-    /// admitted operation is in (empty when none runs) and when the
-    /// activity began, in ms since the epoch; `None` when no Workspace is
-    /// mounted there. It travels in the operator's changed-path answer, not
-    /// in the Status record, whose bytes stay readable by other builds.
+    /// Sample only the generation selected for this call. A replacement
+    /// at the same path must never supply the old generation's activity.
     pub(crate) fn operator_activity(
         &self,
-        directory: &str,
+        workspace: &Arc<crate::store::BoundWorkspace>,
     ) -> Option<(layerfs_protocol::daemon::Activity, &'static str, i64)> {
         let entries = self.entries.lock().ok()?;
-        entries.values().find_map(|entry| match entry {
-            super::super::registry::Entry::Bound(value)
-                if value
-                    .kernel
-                    .block()
-                    .ready
-                    .as_ref()
-                    .is_some_and(|ready| ready.directory == directory) =>
-            {
-                Some((value.activity, value.phase, value.since_ms))
-            }
-            _ => None,
-        })
+        let super::super::registry::Entry::Bound(value) = entries.get(&workspace.identity())?
+        else {
+            return None;
+        };
+        Arc::ptr_eq(&value.workspace, workspace).then_some((
+            value.activity,
+            value.phase,
+            value.since_ms,
+        ))
     }
 
     pub(crate) fn observed_store(&self) -> Arc<crate::store::Store> {
@@ -64,7 +59,15 @@ impl Service {
         token: WorkspaceToken,
     ) -> Result<crate::OwnerClient, Failure> {
         let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
-        let workspace = &bound(&entries, token)?.workspace;
+        let binding = bound(&entries, token)?;
+        if binding.retirement.is_some() {
+            return Err(Failure::Rejected(
+                layerfs_protocol::daemon::ControlCode::Missing,
+                "Workspace revoked",
+            ));
+        }
+        let workspace = binding.workspace.clone();
+        drop(entries);
         workspace
             .operation()
             .map(|operation| operation.overlay().clone())
@@ -81,7 +84,6 @@ impl Service {
         Ok(match &binding.kernel {
             Kernel::Ready(attached) => Some(attached.session.observer()),
             Kernel::Leaving(leaving) => Some(leaving.observer.clone()),
-            Kernel::Retained(kept) => kept.observer.clone(),
             Kernel::Unattached
             | Kernel::Attaching
             | Kernel::Exported(_)

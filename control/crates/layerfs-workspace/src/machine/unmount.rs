@@ -176,7 +176,7 @@ fn unmount_inner(
                     && value.get_text("code") == Some("Unknown") =>
             {
                 // Lost detach reply: the daemon still owns the original
-                // receipt. No new abort, detach or command settlement.
+                // receipt. No new abort or detach.
                 staged = value.get_text("attempt");
                 release_only = staged.is_some();
             }
@@ -232,8 +232,8 @@ fn unmount_inner(
     let mut attempt = unmount_guard::begin(&state, token, path, true)?;
     drop(guard);
     // The reserved slot serves one operation per connection. Release it
-    // while stopping the command groups. Only a positive acknowledgement
-    // permits signalling; an unanswered revocation is safe to re-request
+    // between revocation and detach. Only a positive acknowledgement
+    // permits detach. An unanswered revocation is safe to re-request
     // explicitly for this token, never to infer from a path or timeout.
     let ticket = if release_only {
         None
@@ -258,20 +258,6 @@ fn unmount_inner(
             }
         })
     };
-    let commands = if release_only {
-        Ok(())
-    } else {
-        layerfs_sandbox::exec::settle::settle_until(
-            &state.directory,
-            &state.id,
-            Some(&wsid),
-            // Reserve at least a second of a fresh budget for the detach
-            // connection. Settlement shares the remainder across all groups.
-            deadline - std::time::Duration::from_secs(1),
-        )
-    };
-    // A failed command kill cannot undo revocation. Still try detach
-    // within the budget, and keep cleanup ownership if a group survives.
     let mut detach_recorded = false;
     let mut sent = false;
     let mut unanswered = false;
@@ -345,6 +331,27 @@ fn unmount_inner(
         layerfs_sandbox::record::unmount_guard::finish(
             &attempt, path, &outcome, unanswered, detached,
         )
+    };
+    // Revocation alone does not prove that the daemon attempted detach.
+    // Never signal a replacement generation, or infer detach from a timeout.
+    let attempted = sent
+        && (outcome.is_ok()
+            || detached
+            || outcome.as_ref().is_err_and(|error| {
+                matches!(
+                    error.detail.get_text("phase"),
+                    Some("force:detached" | "unmount:still_mounted")
+                ) || error.detail.get_text("stage") == Some("Detach")
+            }));
+    let commands = if attempted {
+        layerfs_sandbox::exec::settle::settle_until(
+            &state.directory,
+            &state.id,
+            Some(&wsid),
+            deadline,
+        )
+    } else {
+        Ok(())
     };
     if let Err(error) = commands {
         if publication.is_ok() && (outcome.is_ok() || detached || matches!(publication, Ok(true))) {

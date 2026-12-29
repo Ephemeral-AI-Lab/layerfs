@@ -70,31 +70,30 @@ issue(rev) -> pending     reply sent or lost
 
 ```text
 last unlink (nlink 0) of serial s
-  nothing holds s ----------------> queue SERIAL_RETIRE(s, active)
+  nothing holds s ----------------> queue SWEEP remove(s, active)
   lookup only holds s, deferred count < 4,096:
     orphans[s] = Orphan{root, top=active, floor=installed, deferred=Some(inode)}
-    no fs_inode(-1) row, no ORPHAN item
+    no fs_inode(-1) row, no queue item
     the unlinking job also tells what the file has beside its tombstone:
       nothing    FORGET removes the orphan in memory (no txn)
       cells      one DELETE for the cells, with those of its neighbours
-      unknown    finish_release looks, as below
-    open / write / SETATTR / migration: materialize fs_inode(-1) first
+      unknown    release sweeps it, as below
+    open / write / SETATTR: materialize fs_inode(-1) first
   descriptor holds s, or deferred count >= 4,096:
     orphans[s] = Orphan{root, top=active, floor=installed, deferred=None}
     insert fs_inode(s, generation -1)  (metadata and size, no byte copy)
-    descriptor holds it -> queue ORPHAN(s)
-ORPHAN steps (held)   move one page of the newest lower layer into
-                      generation -1, or release that layer
-last reference goes   finish_release: up to one step's page inline,
-                      the rest queued; rows deleted at the end
+  later writes, shrinks and metadata changes go to generation -1
+last reference goes:
+  inline one bounded SWEEP page; the rest and any awaited layer are queued
+  SWEEP removes generation -1 and each retained layer in (floor, top]
 ```
 
 | Rule | Source |
 | --- | --- |
-| An orphan reads at most three layers: its own domain plus at most two retained lower layers, over its own base root | [`orphan.rs`](../../../../engine/crates/layerfs-overlay/src/custody/orphan.rs) |
-| Orphans survive any number of installs and failed captures; their work does not depend on Commit count | [`reclaim/orphan.rs`](../../../../engine/crates/layerfs-overlay/src/reclaim/orphan.rs) |
-| A layer that an unsettled capture or a captured reader still holds parks the orphan that reads it and the retirement of that layer: a Commit acquires its reader some jobs after it sealed the capture. Settling the capture or the last release, whichever is later, wakes the orphan and the retirement | [`source_wait.rs`](../../../../engine/crates/layerfs-overlay/src/reclaim/source_wait.rs) |
-| Lookup-only unlinks defer `fs_inode (generation = -1)` in a separate payload index capped at 4,096 inodes per Workspace. Removed payloads count against the cap until the job settles their undo entries, and queue marking shares the same payload with undo. Opens, writes, metadata mutations and migration materialize the row. Lookup-only READLINK composes from the deferred inode and the retained lower layers without mutating SQLite. The unlinking job keeps with the deferred inode what the file has beside its tombstone (`Left`): nothing, only cells within its size, or not established (an earlier generation in view, a shrink that left rows, pieces). Nothing writes to a deferred orphan, so while no Commit moved the generations FORGET releases the first in memory and drops the cells of the second with one statement for files of consecutive serials, without a read. The releases of files that have rows and are smaller than a page wait for each other and run in one job, as one page of work: the FORGET that would fill the page runs them, or the next maintenance step, or a mutation short of space. What waits is less than one page (14 cells) per Workspace, and is lost with the overlay file at unmount. Overflow writes the orphan row, with no cleanup item before an open or release. | [`orphan.rs`](../../../../engine/crates/layerfs-overlay/src/custody/orphan.rs), [`reclaim/orphan.rs`](../../../../engine/crates/layerfs-overlay/src/reclaim/orphan.rs), [`reclaim/forgotten.rs`](../../../../engine/crates/layerfs-overlay/src/reclaim/forgotten.rs), [`state.rs`](../../../../engine/crates/layerfs-overlay/src/open/state.rs) |
+| An orphan reads at most three layers: its own domain and at most two retained lower generations, over its own base root | [`orphan.rs`](../../../../engine/crates/layerfs-overlay/src/custody/orphan.rs) |
+| Rows written before the unlink stay in their original generations until the release sweep; no background copy moves them while a holder remains. Installs and failed captures leave rows an orphan holds, so an orphan survives any number of Commits and failures without work tied to Commit count | [`custody/orphan.rs`](../../../../engine/crates/layerfs-overlay/src/custody/orphan.rs), [`reclaim/sweep.rs`](../../../../engine/crates/layerfs-overlay/src/reclaim/sweep.rs) |
+| A layer whose generation an unsettled capture or a captured reader still holds parks its SWEEP removal ready=0. Settling the capture or the last reader release, whichever is later, wakes the parked removal | [`source_wait.rs`](../../../../engine/crates/layerfs-overlay/src/reclaim/source_wait.rs), [`reclaim/sweep.rs`](../../../../engine/crates/layerfs-overlay/src/reclaim/sweep.rs) |
+| Lookup-only unlinks defer `fs_inode (generation = -1)` in a separate payload index capped at 4,096 inodes per Workspace. Removed payloads count against the cap until the job settles their undo entries. Opens, writes and metadata mutations materialize the row. Lookup-only READLINK composes from the deferred inode and the retained lower layers without mutating SQLite. The unlinking job keeps with the deferred inode what the file has beside its tombstone (`Left`): nothing, only cells within its size, or not established (an earlier generation in view, a shrink that left rows, pieces). Nothing writes to a deferred orphan, so while no Commit moved the generations FORGET releases the first in memory and drops the cells of the second with one statement for files of consecutive serials, without a read. The releases of files that have rows and are smaller than a page wait for each other and run in one job, as one page of work: the FORGET that would fill the page runs them, or the next maintenance step, or a mutation short of space. What waits is less than one page (14 cells) per Workspace, and is lost with the overlay file at unmount. Overflow writes the orphan row, with no cleanup item before a release. | [`orphan.rs`](../../../../engine/crates/layerfs-overlay/src/custody/orphan.rs), [`reclaim/sweep.rs`](../../../../engine/crates/layerfs-overlay/src/reclaim/sweep.rs), [`reclaim/forgotten.rs`](../../../../engine/crates/layerfs-overlay/src/reclaim/forgotten.rs), [`state.rs`](../../../../engine/crates/layerfs-overlay/src/open/state.rs) |
 | The `orphan_seen` hint false means no orphan row exists, so inode reads stop probing generation `-1` | [`orphan.rs`](../../../../engine/crates/layerfs-overlay/src/custody/orphan.rs) |
 | The `overlay_write_seen()` diagnostic tells whether any path is marked as touched ([Overlay](README.md), Untouched paths). It is false on a fresh overlay, after a rolled-back first write and after the last row was reclaimed. | [`connection.rs`](../../../../engine/crates/layerfs-overlay/src/backing/connection.rs) |
 
@@ -103,22 +102,17 @@ last reference goes   finish_release: up to one step's page inline,
 | `kind` | Name | Queued by | One step does |
 | --- | --- | --- | --- |
 | 1 | `FOLD` | `resolve_failed_capture` | Moves a page of a failed capture's rows into the active generation |
-| 2 | `ORPHAN` | Last unlink under a holder; holder release | One orphan migration or release step |
-| 3 | `RETIRE` | `install` | Drops a page of a retired generation: its cells, steps, names, inode rows and pieces, one table after the other in key order, each table's part with one statement. Rows an orphan reads stay for its own release. What the first page of a table leaves goes whole if it can (below) |
-| 4 | `STALE` | Shrink that discards more than a page | Deletes a page of stale cells beyond the boundary, from the last one down; up to 64 cells written since are passed in the same step. A file written again from its start so meets the cleanup once |
-| 5 | `STEPS` | The same, if it superseded more than one staircase row | Deletes dominated staircase rows |
-| 6 | `OPERATION_RECORD` | `release_operation` | Deletes one envelope of an operation's records with one statement; the last one ends the item. What the first envelope leaves goes whole if it can (below) |
-| 7 | `SERIAL_RETIRE` | Unlink of an unheld file; a layer an orphan released | Retires one serial's layer |
-| 8 | `WAKE_ORPHAN` | A capture settled, or a generation wake | Makes up to 64 orphans parked on that layer ready |
-| 9 | `WAKE_GENERATION` | A settled capture or the last captured-reader release, whichever is later, unless the generation's few items are all ready | Makes parked generation items ready |
-| 12 | `STALE_PIECES` | Shrink of a referenced layer | Deletes a page of pieces the shrink hid |
+| 2 | `RETIRE` | `install` | Drops a page of a retired generation: its cells, steps, names, inode rows and pieces, one table after the other in key order, each table's part with one statement. Rows an orphan reads stay for its own release. What the first page of a table leaves goes whole if it can (below) |
+| 3 | `OPERATION_RECORD` | `release_operation` | Deletes one envelope of an operation's records with one statement; the last one ends the item. What the first envelope leaves goes whole if it can (below) |
+| 4 | `SWEEP` | Unlink of an unheld file; the last release of an orphan; a shrink that discards more than a page | One bounded page of one file: full layer removal (cells, pieces, staircase rows, then a removable inode row) or the rows a shrink hid (cells, pieces, dominated steps), sharing the page across stages |
+| 5 | `WAKE_GENERATION` | A settled capture or the last captured-reader release, whichever is later, when an item for that generation is parked | Makes up to 64 parked items of that generation ready |
 
-The schema allows kinds 1 to 12; source uses no 10 or 11. A `FOLD` or
-`RETIRE` item whose generation a captured reader holds is set `ready = 0`
-instead of run, and so is a `SERIAL_RETIRE` item whose generation is captured
-or held. Source: [`ready.rs`](../../../../engine/crates/layerfs-overlay/src/reclaim/ready.rs),
+The schema allows kinds 1 to 5, and source uses each one. A `FOLD`, `RETIRE`
+or `SWEEP` item whose generation a capture or captured reader still holds is
+set `ready = 0` instead of run; a settled capture and the last release wake it.
+Source: [`ready.rs`](../../../../engine/crates/layerfs-overlay/src/reclaim/ready.rs),
+[`sweep.rs`](../../../../engine/crates/layerfs-overlay/src/reclaim/sweep.rs),
 [`garbage.rs`](../../../../engine/crates/layerfs-overlay/src/reclaim/garbage.rs),
-[`pieces.rs`](../../../../engine/crates/layerfs-overlay/src/reclaim/pieces.rs),
 [`operation_record.rs`](../../../../engine/crates/layerfs-overlay/src/reclaim/operation_record.rs).
 
 No call drains the queue. Each roster has one thread, `layerfs-reclaim`,
@@ -151,7 +145,7 @@ may be ready. A mutation on a nearly full device runs the queue first (Space bel
 | `maintenance_ready` hint | False is exact; true may be a false positive the next turn clears | [`connection.rs`](../../../../engine/crates/layerfs-overlay/src/backing/connection.rs) |
 | A step fails | Breaks that Workspace (`Shared.broken`): no more steps, and every later job of it is refused; no other Workspace or mount is. Both `guarded_step` (`step::turn`, `step::assist`) and `make_room` (`step_locked`) run `catch_unwind` while holding `Shared.state` so the lock is never observed poisoned: a panic inside `db.maintain` closes the connection via `retain_panic`, while a panic elsewhere in `step` breaks the Workspace (preserving `db` so terminal close still unlinks the overlay file) and wakes `Shared.changed`. Terminal close deletes the file with the rows | [`step.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/reclaim/step.rs), [`jobs.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/jobs.rs), [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
 | A step refused for lack of space | It was rolled back as a whole, so the queue is what it was. It is kept as `no_space_maintenance` (the Workspace is not broken): no step runs, a capture still folding back is refused with it (`OwnerError::MaintenanceStopped`), and the next capture of that Workspace clears it (`ask_again`) and hands the queue to the reclaim thread as usual: with room again the fold goes on and the Commit with it; refused again, the step is retained again and ends that capture. One attempt per Commit, none between Commits. Never for an engine that has broken since, or while an unmount holds the queue | [`step.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/reclaim/step.rs) |
-| Inline release | A job that drops an orphan's last reference may finish one step's page itself. FORGETs of small files collect their releases into one such page | [`reclaim/orphan.rs`](../../../../engine/crates/layerfs-overlay/src/reclaim/orphan.rs) |
+| Inline release | A job that drops an orphan's last reference may finish one step's page itself. FORGETs of small files collect their releases into one such page | [`reclaim/sweep.rs`](../../../../engine/crates/layerfs-overlay/src/reclaim/sweep.rs), [`reclaim/forgotten.rs`](../../../../engine/crates/layerfs-overlay/src/reclaim/forgotten.rs) |
 | What a call pays | Nothing that grows with the queue while the device has room. Before this rule the job that found work queued ran all of it before returning, so the first create after a large Commit, or a truncate or unlink of a large file, waited for one step per 32 KiB | [`jobs.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/jobs.rs) |
 | The bound under load | While work is due, a mutation adds the payload bytes it wrote (at least 4 KiB) to `owed`, and every step, whoever runs it, subtracts the bytes it dropped, at least 4 KiB for each row; a step that leaves no work clears `owed`. Past `OWED_LIMIT` = 8 MiB the mutation runs steps itself, at most `HELP_STEPS` = 16 (512 KiB of dense rows, twice the largest write). So writing adds at most about 8 MiB of unmatched work on top of the queue it found, even with the thread never scheduled; nothing is owed while nothing is due | [`step.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/reclaim/step.rs) |
 | Thread cost | One thread for all Workspaces of a roster, round-robin one step at a time. With nothing queued it waits on the condition variable: no timer, no polling | [`drainer.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/reclaim/drainer.rs) |

@@ -599,7 +599,11 @@ pub fn retryable(value: &SdkValue) -> bool {
 pub fn admits(value: &SdkValue, force: bool) -> bool {
     let revoking = value.get_int("v") == Some(VERSION)
         && value.get_text("state") == Some("Retained")
-        && value.get_bool("revoking");
+        && (value.get_bool("revoking")
+            || value
+                .get("detail")
+                .and_then(|detail| detail.get_text("phase"))
+                == Some("unmount:still_mounted"));
     retryable(value) || (force && (forceable(value) || revoking))
 }
 

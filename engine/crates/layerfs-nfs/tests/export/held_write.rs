@@ -320,3 +320,51 @@ fn nothing_is_asked_for_beside_a_running_commit() {
         assert!(matches!(committed, Reply::Committed(_)), "{committed:?}");
     });
 }
+
+/// Keep the Commit's client flush waiting past a successful forced detach.
+/// The original generation must remain charged until the Commit gives up.
+#[test]
+fn force_detaches_before_a_commits_nfs_flush_returns() {
+    use layerfs_protocol::daemon::{CommitKnowledge, DetachDisposition, ForcedCleanup};
+
+    let served = Served::new("force-flush", asking);
+    let token = served.token;
+    served.write_back();
+    let service = served.service();
+    std::thread::scope(|scope| {
+        let call = scope.spawn(|| {
+            service.execute_control(&Request::Commit(CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            }))
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !served.base.join("asked").exists() {
+            assert!(!call.is_finished() && Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let revoke = service
+            .execute_control(&Request::RevokeForUnmount(token))
+            .unwrap();
+        assert_eq!(revoke.reply, Reply::Revoked(token, 1));
+        let detached = service
+            .execute_control(&Request::DetachRevoked(token, 1))
+            .unwrap();
+        let Reply::ForceUnmounted(done) = detached.reply else {
+            panic!("expected confirmed NFS detach");
+        };
+        assert_eq!(done.outcome.facts.detach, DetachDisposition::Detached);
+        assert_eq!(done.outcome.facts.commit, CommitKnowledge::Unknown);
+        assert_eq!(done.outcome.cleanup, ForcedCleanup::Held);
+        assert!(fs::read(served.base.join("table")).unwrap().is_empty());
+        assert!(!call.is_finished());
+        assert_eq!(service.workspaces(), Some(1));
+        assert!(service.operation(token).is_err());
+        fs::write(served.base.join("done"), b"").unwrap();
+        assert!(call.join().unwrap().is_err());
+        assert_eq!(service.workspaces(), Some(0));
+    });
+}

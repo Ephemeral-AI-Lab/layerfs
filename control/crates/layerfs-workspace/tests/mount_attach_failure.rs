@@ -622,3 +622,35 @@ fn a_mount_refused_for_capacity_was_placed() {
         std::fs::remove_dir_all(home).unwrap();
     }
 }
+
+#[test]
+fn a_failed_attach_with_a_live_mount_keeps_the_exact_cleanup_record() {
+    let (home, sent, answer) = mount(
+        "still-mounted",
+        "s1",
+        Attach::Refused(
+            ControlCode::Unknown,
+            "unmount:still_mounted",
+            ATTACH_REFUSED,
+        ),
+        Release::Ok,
+    );
+    let (calls, id) = asked(&sent);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    let error = answer.unwrap_err();
+    let dir = paths::sandbox_dir(&home, "s1");
+    let rows = layerfs_sandbox::record::discovery::workspaces(&dir).unwrap();
+    assert_eq!(rows.len(), 1, "{error:?}");
+    assert_eq!(rows[0].1.id(), Some(id.as_str()));
+    assert_eq!(rows[0].1.path(), home.join("checkout").to_str());
+    let witness = layerfs_sandbox::record::unmount_guard::find_in(&dir, rows[0].1.path().unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(layerfs_sandbox::record::unmount_guard::admits(
+        &witness, true
+    ));
+    assert!(!layerfs_sandbox::record::unmount_guard::admits(
+        &witness, false
+    ));
+    std::fs::remove_dir_all(home).unwrap();
+}

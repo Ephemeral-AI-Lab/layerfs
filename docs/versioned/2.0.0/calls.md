@@ -1006,9 +1006,8 @@ alias: `sandbox.close` (now `remove`) and `logs.sandbox` (now `log`); the
   answers, the others' refusals kept in their `daemons` rows; when none
   answers, the first refusal decides: a machine that says the Sandbox does
   not run is `broken` `lost`; a daemon that admits no control connection
-  is `broken` `not_answering`, its `message` carrying the refusal's counts
-  (`(Capacity on daemon_control_slot: 0 pool and 1 reserved slots vacant,
-  3 failures retained)`); a daemon that does not admit the read in the
+  is `broken` `not_answering`, its `message` naming the refusal
+  (`(Capacity on daemon_control_slot)`); a daemon that does not admit the read in the
   bound, and a machine or forward that does not answer, is `unknown`, with
   `observed_at` (when its state was last known) and why in `message`. The record is written only when that
   changes its `reason` (which moves the home's `generation`); when it was
@@ -1198,7 +1197,7 @@ $ layerfs workspace mount shop/api agent --sandbox tests
 $ layerfs sandbox get tests
 {"state":"ready","workspaces":[{"workspace":"tests:agent","branch":"agent"}]}
 $ layerfs sandbox get tests --with stats
-{"state":"ready","workspaces":[{"workspace":"tests:agent","branch":"agent"}],"stats":{"usage_reason":"host_process","daemon_capacity":{"admission":{"pool_vacant":7,"pool_running":1,"reserved_vacant":1,"reserved_running":0},"retained":{"limit":64,"ttl_ms":3600000,"count":0,"dropped":0,"recorded":0}},"workspaces":[{"workspace":"tests:agent","overlay_bytes":77824,"usage_reason":"host_process"}]}}
+{"state":"ready","workspaces":[{"workspace":"tests:agent","branch":"agent"}],"stats":{"usage_reason":"host_process","daemon_capacity":{"open":1,"limit":32},"workspaces":[{"workspace":"tests:agent","overlay_bytes":77824,"usage_reason":"host_process"}]}}
 $ layerfs sandbox log tests --limit 2
 {"items":[{"text":"LAYERFS_DAEMON_LISTEN 127.0.0.1:64603"}]}
 $ layerfs sandbox files tests

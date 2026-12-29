@@ -19,7 +19,7 @@ use layerfs_history::{BranchId, WorkspaceId};
 use layerfs_protocol::{
     daemon::{
         Answer, Call, CommitControl, ControlCode, DaemonPhase, HelloRequest, ReadyMount, Reply,
-        Request, UnmountControl, WorkspaceToken,
+        Request, WorkspaceToken,
     },
     duplex::{self, Connection},
     provision::daemon_setup::{DaemonLimits, DaemonSetup},
@@ -293,11 +293,12 @@ impl Control {
         }
     }
     fn unmount(&mut self, token: WorkspaceToken) {
-        match self.call(Request::Unmount(UnmountControl {
-            token,
-            discard: true,
-        })) {
-            Reply::Unmounted(_) => {}
+        let Reply::Revoked(revoked, ticket) = self.call(Request::RevokeForUnmount(token)) else {
+            panic!("expected revocation of {token:?}");
+        };
+        assert_eq!(revoked, token);
+        match self.call(Request::DetachRevoked(token, ticket)) {
+            Reply::ForceUnmounted(done) => assert_eq!(done.token, token),
             other => panic!("{other:?}"),
         }
     }
@@ -397,9 +398,8 @@ fn a_user_daemon_mounts_in_its_home_with_writeback() {
     deadline_ok(started);
 }
 
-/// A non-empty target is refused before any mount; forced unmount works
-/// when the abort control is bound (the shared fusectl tree), else it is
-/// refused before any effect and a normal unmount still detaches.
+/// A non-empty target is refused. A subsequent mount detaches even
+/// when the user cannot bind the shared abort control.
 #[test]
 fn a_user_daemon_refuses_a_full_target_and_forces_when_it_can() {
     let started = Instant::now();
@@ -425,16 +425,7 @@ fn a_user_daemon_refuses_a_full_target_and_forces_when_it_can() {
     if Uid::effective().is_root() {
         assert!(ready.receipt.abort_bound, "{:?}", ready.receipt);
     }
-    let forced = control.call(Request::ForceUnmount {
-        token,
-        relinquish_unknown: false,
-    });
-    if ready.receipt.abort_bound {
-        assert!(matches!(forced, Reply::ForceUnmounted(_)), "{forced:?}");
-    } else {
-        assert!(matches!(forced, Reply::Refused(_)), "{forced:?}");
-        control.unmount(token);
-    }
+    control.unmount(token);
     assert!(row(&point).is_none());
     deadline_ok(started);
 }
@@ -608,7 +599,10 @@ fn helper_refusal(label: &str, script: &str, expected: &[&str]) {
     let target = fs::canonicalize(&target).unwrap();
     assert!(row(&target).is_none(), "{:?}", row(&target));
     assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
-    control.unmount(token);
+    assert_eq!(
+        control.call(Request::ReleaseUnattached(token)),
+        Reply::Unmounted(token)
+    );
     deadline_ok(started);
 }
 

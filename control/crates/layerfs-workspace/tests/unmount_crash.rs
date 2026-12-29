@@ -59,6 +59,7 @@ struct Mode {
     recovery: bool,
     full: bool,
     held: bool,
+    still_mounted: bool,
     missing: bool,
     unattached: bool,
     /// Answer Status with a mount that stopped on a retained kernel request.
@@ -307,6 +308,8 @@ fn serve(stream: TcpStream, mode: Arc<Mutex<Mode>>, seen: Sent) {
                     }
                     mode.lock().unwrap().missing = true;
                     return;
+                } else if state.still_mounted {
+                    Reply::Refused(refused(ControlCode::Failed, "unmount:still_mounted"))
                 } else if state.held {
                     use layerfs_protocol::daemon::{
                         AbortDisposition, CommitKnowledge, DetachDisposition, ForcedFacts,
@@ -842,10 +845,13 @@ fn force_reply_lost_and_token_still_ready_requires_a_witness() {
         .unwrap()
         .unwrap()
         .cancel
-        .is_some());
+        .is_none());
     cleanup(&home);
     assert_eq!(calls, ["revoke", "force", "status"]);
-    assert_ne!(original, now, "revocation precedes a lost detach reply");
+    assert_eq!(
+        original, now,
+        "a lost reply alone cannot confirm a detach attempt"
+    );
     assert!(witness, "Ready does not fence the lost request {result:?}");
 }
 
@@ -1109,5 +1115,31 @@ fn crash_after_json_unlink_leaves_a_reclaimable_receipt() {
     assert!(!file.exists());
     assert!(!file.with_extension("unmount-lock").exists());
     assert!(sent.lock().unwrap().is_empty());
+    cleanup(&home);
+}
+
+#[test]
+fn failed_lazy_detach_allows_a_second_force_only_for_the_original_mount() {
+    let (home, sent, mode, record) = mounted("lazy-detach");
+    let cmd = command(&home);
+    mode.lock().unwrap().still_mounted = true;
+    let error = unmount(&home).unwrap_err();
+    assert_eq!(
+        error.detail.get_text("phase"),
+        Some("unmount:still_mounted")
+    );
+    assert!(layerfs_sandbox::record::exec::read(&cmd)
+        .unwrap()
+        .unwrap()
+        .cancel
+        .is_some());
+    assert!(record.exists() && json_path(&home).exists());
+    mode.lock().unwrap().complete = true;
+    unmount(&home).unwrap();
+    assert_eq!(
+        *sent.lock().unwrap(),
+        ["revoke", "force", "revoke", "force"]
+    );
+    assert!(!json_path(&home).exists());
     cleanup(&home);
 }

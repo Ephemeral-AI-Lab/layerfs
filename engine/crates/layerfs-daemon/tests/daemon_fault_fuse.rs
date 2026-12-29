@@ -14,10 +14,9 @@ mod installed;
 mod mounted;
 
 use layerfs_daemon::workspace::fault::{arm, FaultPoint};
-use layerfs_daemon::workspace::Failure;
 use layerfs_protocol::daemon::{
-    Activity, CommitControl, CommitKnowledge, ControlCode, DetachDisposition, MountPhase, Reply,
-    Request, TeardownStage, UnmountControl,
+    Activity, CommitControl, CommitKnowledge, DetachDisposition, MountPhase, Reply, Request,
+    UnmountControl,
 };
 use std::path::Path;
 use std::sync::Mutex;
@@ -80,24 +79,15 @@ fn mounted_fuse_commit_publish_panic_allows_force_unmount_and_removes_overlay() 
     assert_eq!(state.activity, Activity::Uncertain);
     assert!(state.published.is_none());
 
-    let refused = harness
+    // #469: ForceUnmount never refuses with `force:custody`; it unmounts directly
+    // and preserves `CommitKnowledge::Unknown` in its receipt.
+    let forced = harness
         .service
         .execute_control(&Request::ForceUnmount {
             token,
             relinquish_unknown: false,
         })
-        .expect_err("mounted Uncertain requires relinquish_unknown");
-    assert!(
-        matches!(&refused, layerfs_daemon::workspace::Failure::Kernel(k) if k.code == ControlCode::Unknown)
-    );
-
-    let forced = harness
-        .service
-        .execute_control(&Request::ForceUnmount {
-            token,
-            relinquish_unknown: true,
-        })
-        .expect("mounted ForceUnmount with relinquish_unknown must succeed after Commit panic");
+        .expect("mounted ForceUnmount must succeed after Commit panic without force:custody");
     let Reply::ForceUnmounted(done) = forced.reply else {
         panic!("unexpected force reply: {:?}", forced.reply);
     };
@@ -243,56 +233,22 @@ fn mounted_fuse_teardown_panic_retains_session_and_allows_force_unmount() {
         panic!("unexpected status reply: {:?}", status.reply);
     };
     assert_eq!(state.activity, Activity::Uncertain);
-    let kernel = state.kernel.expect("retained FUSE session status");
-    assert_eq!(kernel.phase, MountPhase::Retained);
+    let kernel = state.kernel.expect("restored FUSE session status");
+    assert_eq!(kernel.phase, MountPhase::Ready);
     assert!(
         !kernel.detached,
         "pre-detach teardown panic must keep detached=false"
     );
-    let retained = harness
-        .service
-        .retained_kernel(token)
-        .unwrap()
-        .expect("KernelSession owner must stay retained");
-    assert!(
-        retained.contains("KernelSession"),
-        "expected live KernelSession inside retained custody, got: {retained}"
-    );
 
-    let repeated = harness
-        .service
-        .execute_control(&Request::Unmount(UnmountControl {
-            token,
-            discard: true,
-        }))
-        .expect_err("second Unmount must return retained Detach custody");
-    assert!(
-        matches!(
-            &repeated,
-            Failure::Retained(custody) if custody.stage == TeardownStage::Detach && !custody.detached
-        ),
-        "expected Detach retained custody with detached=false, got: {repeated:?}"
-    );
-
-    let refused = harness
+    // ForceUnmount immediately aborts, lazily detaches, revokes and closes
+    // without entering a Retained state or refusing force:custody.
+    let forced = harness
         .service
         .execute_control(&Request::ForceUnmount {
             token,
             relinquish_unknown: false,
         })
-        .expect_err("Uncertain pre-detach FUSE panic still requires relinquish_unknown");
-    assert!(
-        matches!(&refused, Failure::Kernel(k) if k.code == ControlCode::Unknown),
-        "expected ControlCode::Unknown, got: {refused:?}"
-    );
-
-    let forced = harness
-        .service
-        .execute_control(&Request::ForceUnmount {
-            token,
-            relinquish_unknown: true,
-        })
-        .expect("ForceUnmount must abort, detach, revoke, and close retained FUSE session");
+        .expect("ForceUnmount must abort, detach, revoke, and close restored FUSE session");
     let Reply::ForceUnmounted(done) = forced.reply else {
         panic!("unexpected force reply: {:?}", forced.reply);
     };
@@ -306,5 +262,54 @@ fn mounted_fuse_teardown_panic_retains_session_and_allows_force_unmount() {
         !overlay.exists(),
         "overlay file must be deleted after ForceUnmount"
     );
+    harness.stop();
+}
+
+#[test]
+fn failed_attach_keeps_only_the_original_session_for_force() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("TMPDIR", env!("CARGO_TARGET_TMPDIR"));
+    let fixture = installed::Fixture::new(1, "daemon-fault-attach-held");
+    let store = layerfs_daemon::bootstrap::open_store(
+        fixture.config.clone(),
+        installed::BINDING,
+        installed::CURSOR,
+        4,
+        2 * 1024 * 1024,
+        layerfs_storage::ReservationBlocks::default(),
+    )
+    .unwrap();
+    let harness = mounted::Harness::new(store, &fixture.directory, fixture.branch);
+    let token = harness.bind(15);
+    fusectl::mount();
+    let _guard = arm(FaultPoint::AttachStillMounted);
+    let Err(failure) = harness.try_attach(token) else {
+        panic!("injected attach succeeded");
+    };
+    assert_eq!(failure.wire().phase, "unmount:still_mounted");
+    assert!(harness.try_attach(token).is_err());
+    let status = harness
+        .service
+        .execute_control(&Request::Status(token))
+        .unwrap();
+    let Reply::Status(state) = status.reply else {
+        panic!("expected status");
+    };
+    let kernel = state.kernel.unwrap();
+    assert_eq!(kernel.phase, MountPhase::Stopping);
+    assert!(kernel.ready.is_none());
+    assert!(!kernel.detached);
+    let forced = harness
+        .service
+        .execute_control(&Request::ForceUnmount {
+            token,
+            relinquish_unknown: false,
+        })
+        .unwrap();
+    let Reply::ForceUnmounted(done) = forced.reply else {
+        panic!("expected forced detach");
+    };
+    assert_eq!(done.outcome.facts.detach, DetachDisposition::Detached);
+    assert!(matches!(done.outcome.facts.commit, CommitKnowledge::Absent));
     harness.stop();
 }

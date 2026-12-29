@@ -1,9 +1,7 @@
 //! Linux mount profile, first-party mount controls and negotiation facts.
 //!
-//! First-party device, direct mount, one plain detach and one abort write;
-//! or, for an ordinary user (host mode), one `fusermount3` mount and one
-//! plain `fusermount3 -u` ([`Mounting::User`]). Never a lazy path. Also the
-//! one control-filesystem mount a daemon makes when its container has none.
+//! Covers direct mount, plain/lazy detach, `fusermount3`, `/proc/self/mountinfo`
+//! verification, and `fusectl` abort controls.
 use fuser::{InitFlags, KernelConfig, Version};
 use nix::{
     errno::Errno,
@@ -124,17 +122,35 @@ pub(crate) fn detach(mounting: Mounting, target: &Path) -> Result<(), Errno> {
         Mounting::User => crate::fusermount::unmount(target),
     }
 }
-/// Reads the topmost entry mounted at exactly this path. It issues no request
-/// to the filesystem being described.
-pub(crate) fn mount_entry(target: &Path) -> io::Result<MountEntry> {
+/// Exactly one lazy detach attempt for forced teardown: `umount2(MNT_DETACH)`
+/// for direct mounts and bounded `fusermount3 -uz` for user mounts. Single
+/// attempt; never retried.
+pub(crate) fn detach_lazy(mounting: Mounting, target: &Path) -> Result<(), Errno> {
+    match mounting {
+        Mounting::Direct => umount2(target, MntFlags::MNT_DETACH),
+        Mounting::User => crate::fusermount::unmount_lazy(target),
+    }
+}
+/// Only a successful scan can establish that no mount is present. In
+/// particular ENOENT opening procfs does not establish a detached mount.
+pub(crate) fn mounted_at(target: &Path) -> io::Result<Option<MountEntry>> {
+    scan_mounts(Path::new(MOUNT_TABLE), target)
+}
+
+fn scan_mounts(table: &Path, target: &Path) -> io::Result<Option<MountEntry>> {
     let mut found = None;
-    for line in BufReader::new(File::open(MOUNT_TABLE)?).split(b'\n') {
+    for line in BufReader::new(File::open(table)?).split(b'\n') {
         let line = line?;
         if let Some(entry) = parse(&line, target) {
             found = Some(entry);
         }
     }
-    found.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "kernel mount table entry"))
+    Ok(found)
+}
+
+pub(crate) fn mount_entry(target: &Path) -> io::Result<MountEntry> {
+    mounted_at(target)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "kernel mount table entry"))
 }
 /// Bound to this exact connection at attach. Absence is reported, and forced
 /// teardown later refuses before effects rather than reopening a guessed path.
@@ -326,4 +342,21 @@ pub(crate) fn negotiate(config: &mut KernelConfig, writeback: bool) -> io::Resul
         congestion_threshold: background,
         page_size,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_mount_table_does_not_prove_detach() {
+        let target = Path::new("/layerfs-no-mount-here");
+        assert_eq!(
+            scan_mounts(Path::new("/proc/self/no-such-mount-table"), target)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(mounted_at(target).unwrap(), None);
+    }
 }

@@ -833,10 +833,6 @@ fn stopped(
         ),
         Err(failure) => println!("MOUNT STOPPED unmount refused: {failure:?}"),
     }
-    match rig.harness.service.retained_kernel(ready.token) {
-        Ok(kept) => println!("MOUNT STOPPED retained owner: {kept:?}"),
-        Err(failure) => println!("MOUNT STOPPED retained owner unavailable: {failure:?}"),
-    }
     panic!("{when}: the live mount stopped serving: {error}");
 }
 /// The numbered files of a tree: exactly the files 1 to k of the layout, each

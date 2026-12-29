@@ -50,18 +50,6 @@ impl Service {
     /// Refuses uncommitted changes with their paths unless `discard`.
     pub(crate) fn unmount(&self, control: UnmountControl) -> Result<Success, Failure> {
         let token = control.token;
-        // A forced detach the kernel refused `EBUSY` is asked again before
-        // the retained custody would answer: its holder may be gone (#538).
-        #[cfg(target_os = "linux")]
-        if let Some(retry) = self.take_retryable(token, None)? {
-            let mut custody = CustodyGuard::arm(self, token);
-            let _hold = self.hold_maintenance(token);
-            let outcome = self
-                .retry_detach(token, retry)
-                .and_then(|retried| self.unmount_retried(token, retried));
-            custody.disarm();
-            return outcome;
-        }
         if !control.discard {
             // A broken Workspace has lost its changes: only a discarding or
             // forced unmount ends it.
@@ -157,10 +145,6 @@ impl Service {
         if let Kernel::ExportKept(kept) = &value.kernel {
             return Err(Failure::Retained(Box::new(kept.custody(token))));
         }
-        #[cfg(target_os = "linux")]
-        if let Kernel::Retained(kept) = &value.kernel {
-            return Err(Failure::Retained(Box::new(kept.custody(token))));
-        }
         // A discard also ends a broken Workspace over the Commit custody it
         // kept: its local changes are lost, and the publication, if any,
         // stays in the Branch.
@@ -253,25 +237,7 @@ impl Service {
         detached: bool,
         commit: &CommitKnowledge,
     ) -> Result<Receipt, Failure> {
-        #[cfg(target_os = "linux")]
-        let mut kernel_guard = kernel.map(|drained| {
-            super::kernel_detach::DrainedGuard::new(
-                self,
-                token,
-                layerfs_protocol::daemon::TeardownStage::Close,
-                drained,
-                forced.as_ref(),
-                commit,
-            )
-        });
-        let result = workspace.close();
-        #[cfg(target_os = "linux")]
-        let kernel = kernel_guard
-            .as_mut()
-            .map(super::kernel_detach::DrainedGuard::disarm);
-        #[cfg(target_os = "linux")]
-        drop(kernel_guard);
-        match result {
+        match workspace.close() {
             Ok(()) => Ok(kernel),
             Err(error) => {
                 let failure = match error {
@@ -338,27 +304,17 @@ impl Service {
         &self,
         token: WorkspaceToken,
         failure: Failure,
-        kernel: Receipt,
-        forced: Option<ForcedFacts>,
+        _kernel: Receipt,
+        _forced: Option<ForcedFacts>,
         detached: bool,
         commit: &CommitKnowledge,
     ) -> Failure {
-        #[cfg(target_os = "linux")]
-        if kernel.is_some() {
-            let detail = super::kernel_detach::commit_detail(commit, failure.wire().detail);
-            return self.retain(
-                token,
-                layerfs_protocol::daemon::TeardownStage::Close,
-                detail,
-                None,
-                Box::new((failure, kernel)),
-                forced,
-            );
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = (kernel, forced);
         if let Ok(mut entries) = self.entries.lock() {
             if let Ok(binding) = bound_mut(&mut entries, token) {
+                if detached {
+                    binding.kernel = Kernel::Unattached;
+                    binding.target = None;
+                }
                 // A failure releasing the mount says nothing about the
                 // earlier Commit. A retry must report the original outcome.
                 if let Some(retired) = &mut binding.retirement {

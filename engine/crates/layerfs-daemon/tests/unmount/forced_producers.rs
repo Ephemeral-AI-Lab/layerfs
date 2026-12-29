@@ -671,7 +671,12 @@ fn detach_while_a_commit_is_held(name: &'static str, label: &str, point: Option<
     let during = fx.harness.status(token);
     assert_eq!(during.activity, Activity::Committing);
     serves(&mount, &readme, "during the hold").unwrap();
+    assert!(matches!(
+        fx.harness.try_unmount(token),
+        Err(Failure::Rejected(ControlCode::Busy, _))
+    ));
     let (outcome, done) = forced(name, &fx.harness, token);
+    assert_eq!(fx.harness.service.workspaces(), Some(1));
     assert!(!hold.expired() && !running.is_finished());
     assert!(completed(&outcome, &done));
     assert_eq!(outcome.cleanup, ForcedCleanup::Held);

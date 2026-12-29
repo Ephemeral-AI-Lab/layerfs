@@ -44,7 +44,7 @@ runtime owns command launch, streams, exit status and cancel
         v                                             -> output Spool
  layerfs-daemon on 127.0.0.1:<port>
         ^
-        | daemon/: Controls pool (<= 6 per process), one exchange each
+        | daemon/: Controls pool (<= 6 open, <= 1 idle per process), one exchange each
  Workspace calls: mount, commit, unmount, status
 ```
 
@@ -122,7 +122,7 @@ home's call log (`trace/calls.jsonl`).
 | Binds | Only `Namespaces` binds; `Process` refuses a non-empty list `Unsupported`. | `launch_with_binds` ([`backend/dispatch.rs`](../../../../control/crates/layerfs-sandbox/src/backend/dispatch.rs)) |
 | Namespaces host | Root, user namespaces blocked, cgroup v2 with `cgroup.kill`, `/dev/fuse`, a runtime root that can hold an overlay upper, the helper executable; else `Unsupported`. | [`linux/host_checks.rs`](../../../../control/crates/layerfs-sandbox/src/backend/namespaces/linux/host_checks.rs), [`namespaces/provider.rs`](../../../../control/crates/layerfs-sandbox/src/backend/namespaces/provider.rs) |
 | Workspaces per Sandbox | 16 (`WORKSPACES`); a mount into a full one is `Capacity`. | [`serve.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/serve.rs) |
-| Control connections | 6 per process (`CONNECTIONS`) of the daemon's 8; a refused open holds the process to the connections it has for 2 s (`RECOVER`); no free one in 60 s is `Busy`, "nothing was attempted". | [`channel/pool.rs`](../../../../control/crates/layerfs-sandbox/src/route/daemon/channel/pool.rs) |
+| Control connections | Up to 6 concurrent per process (`CONNECTIONS`) and at most 1 kept idle (`MAX_IDLE`) of the daemon's 32 (`DAEMON_CONNECTIONS`); a refused open holds the process to the connections it has for 2 s (`RECOVER`); no free one in 60 s is `Busy`, "nothing was attempted". | [`channel/pool.rs`](../../../../control/crates/layerfs-sandbox/src/route/daemon/channel/pool.rs), [`serve.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/serve.rs) |
 | Lost daemon reply | `Unavailable` with `outcome: "unknown"`, `retryable: false`. | `refusal` ([`daemon/refusal.rs`](../../../../control/crates/layerfs-sandbox/src/route/daemon/refusal.rs)) |
 | Exec id | 1 to 64 of `A-Za-z0-9._-`, not starting with `.` or `-`, else `InvalidInput`; a live duplicate is `Exists`. | [`exec/id.rs`](../../../../control/crates/layerfs-sandbox/src/exec/id.rs), [`record/exec.rs`](../../../../control/crates/layerfs-sandbox/src/record/exec.rs) |
 | Exec output | 1 MiB per stream inline, then spooled to a file; no total cap while the root runs. After the root exits, stdout and stderr drain for at most 200 ms (`POST_EXIT_DRAIN`); still-open pipes close (`output_held: true`) and later output is not returned. | [`output.rs`](../../../../control/crates/layerfs-sandbox/src/exec/output.rs), [`streams.rs`](../../../../control/crates/layerfs-sandbox/src/spawn/streams.rs) |

@@ -149,6 +149,25 @@ impl MountRequests {
         }
         Ok(())
     }
+    /// Records an external terminal stop reason (such as a forced abort whose
+    /// lazy detach left the mount in `/proc/self/mountinfo`) so `stopped_by()`
+    /// reports the connection broken rather than healthy.
+    pub fn mark_stopped(&self, reason: impl Into<String>) -> Result<(), DispatchError> {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .map_err(|_| DispatchError::Failed)?;
+        if state.failures.is_empty() {
+            state.retain(Failure::Request(Box::new(std::io::Error::other(
+                reason.into(),
+            ))));
+        } else {
+            state.terminal = true;
+        }
+        self.shared.changed.notify_all();
+        Ok(())
+    }
     /// Waits until no request is active or `deadline` elapses.
     ///
     /// Before receiving stops, this observes an idle point and new requests
