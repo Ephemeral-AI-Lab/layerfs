@@ -8,17 +8,12 @@ mod list;
 mod restore;
 mod test_write;
 
-use crate::dispatch::Calls;
-
-/// Its calls, in the order help lists them.
-pub(crate) fn calls() -> Calls {
-    &[
-        connect::CALL,
-        disconnect::CALL,
-        list::CALL,
-        create::CALL,
-        restore::CALL,
-        doctor::CALL,
-        test_write::CALL,
-    ]
+calls! {
+    connect::CALL => Direct, Immediate;
+    disconnect::CALL => Direct, Immediate;
+    list::CALL => Direct, Immediate;
+    create::CALL => Direct, Cooperative;
+    restore::CALL => Direct, Cooperative;
+    doctor::CALL => Direct, Cancellable;
+    test_write::CALL => Direct, Cancellable;
 }

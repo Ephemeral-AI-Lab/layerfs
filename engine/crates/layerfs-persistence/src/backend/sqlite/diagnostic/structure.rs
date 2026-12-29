@@ -6,7 +6,7 @@ use crate::backend::{
 use crate::diagnostic::{emit, Observation, Options, Outcome};
 use layerfs_storage::port::PersistenceError;
 use rusqlite::{Error, ErrorCode};
-use std::{path::Path, time::Duration};
+use std::path::Path;
 
 /// Audits SQLite structure without assuming a supported LayerFS schema.
 /// Used after a diagnostic handle open fails: only engine-confirmed structural
@@ -27,90 +27,64 @@ pub fn sqlite_structure(
     if let Some(writer) = writer {
         writer.release().map_err(|_| BackendError::Unknown)?;
     }
-    let interrupt = connection.get_interrupt_handle();
-    let checked = std::thread::scope(|scope| {
-        let (done, ended) = std::sync::mpsc::channel::<()>();
-        // admitted before the SQL runs: without the watcher no deadline or
-        // cancel could cut the check, so a thread the OS refuses is Capacity
-        let watcher = if options.deadline.is_some() || options.cancelled.is_some() {
-            Some(
-                std::thread::Builder::new()
-                    .name("layerfs-sql-check-watch".into())
-                    .spawn_scoped(scope, move || loop {
-                        if options.check().is_err() {
-                            interrupt.interrupt();
-                            break;
-                        }
-                        let wait = options
-                            .deadline
-                            .map_or(Duration::from_millis(20), |deadline| {
-                                deadline
-                                    .saturating_duration_since(std::time::Instant::now())
-                                    .min(Duration::from_millis(20))
-                            });
-                        match ended.recv_timeout(wait) {
-                            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                        }
-                    })
-                    .map_err(|_| BackendError::Capacity)?,
-            )
+    let check = || {
+        options.check()?;
+        connection.execute_batch("PRAGMA query_only=ON; PRAGMA cache_size=-2048; PRAGMA mmap_size=0; PRAGMA temp_store=FILE; BEGIN;")
+            .map_err(|error| classify(error, observer))?;
+        let sql = if options.quick {
+            "PRAGMA quick_check(100)"
         } else {
-            None
+            "PRAGMA integrity_check(100)"
         };
-        let result = (|| {
+        let mut statement = connection
+            .prepare(sql)
+            .map_err(|error| classify(error, observer))?;
+        let mut result = statement
+            .query([])
+            .map_err(|error| classify(error, observer))?;
+        let mut failures = 0;
+        let mut checked = 0;
+        while let Some(row) = result.next().map_err(|error| classify(error, observer))? {
             options.check()?;
-            connection.execute_batch("PRAGMA query_only=ON; PRAGMA cache_size=-2048; PRAGMA mmap_size=0; PRAGMA temp_store=FILE; BEGIN;")
-                .map_err(|error| classify(error, observer))?;
-            let sql = if options.quick {
-                "PRAGMA quick_check(100)"
-            } else {
-                "PRAGMA integrity_check(100)"
-            };
-            let mut statement = connection
-                .prepare(sql)
-                .map_err(|error| classify(error, observer))?;
-            let mut result = statement
-                .query([])
-                .map_err(|error| classify(error, observer))?;
-            let mut failures = 0;
-            let mut checked = 0;
-            while let Some(row) = result.next().map_err(|error| classify(error, observer))? {
-                options.check()?;
-                checked += 1;
-                let message: String = row.get(0).map_err(|error| classify(error, observer))?;
-                if message != "ok" {
-                    failures += 1;
-                    emit(observer, "store.database.structure", Outcome::Fail, format!("supplemental physical observation: {message}; original logical snapshot unverified"));
-                }
+            checked += 1;
+            let message: String = row.get(0).map_err(|error| classify(error, observer))?;
+            if message != "ok" {
+                failures += 1;
+                emit(observer, "store.database.structure", Outcome::Fail, format!("supplemental physical observation: {message}; original logical snapshot unverified"));
             }
-            options.check()?;
-            if checked == 0 {
-                emit(
-                    observer,
-                    "store.database.structure.coverage",
-                    Outcome::Unknown,
-                    "supplemental SQLite structural probe returned no evidence",
-                );
-            } else if failures == 0 {
-                emit(observer,"store.database.structure",Outcome::Pass,"supplemental separate read-only SQLite structural check completed; original logical snapshot/schema/authority/data coverage remain unverified");
-            } else if failures >= 100 {
-                emit(
-                    observer,
-                    "store.database.structure.coverage",
-                    Outcome::Unknown,
-                    "SQLite structural findings reached limit 100; additional damage may exist",
-                );
-            }
-            Ok::<(), PersistenceError>(())
-        })();
-        drop(done);
-        if watcher.is_some_and(|thread| thread.join().is_err()) {
-            return Err(PersistenceError::Uncertain);
         }
         options.check()?;
-        result
-    });
+        if checked == 0 {
+            emit(
+                observer,
+                "store.database.structure.coverage",
+                Outcome::Unknown,
+                "supplemental SQLite structural probe returned no evidence",
+            );
+        } else if failures == 0 {
+            emit(observer,"store.database.structure",Outcome::Pass,"supplemental separate read-only SQLite structural check completed; original logical snapshot/schema/authority/data coverage remain unverified");
+        } else if failures >= 100 {
+            emit(
+                observer,
+                "store.database.structure.coverage",
+                Outcome::Unknown,
+                "SQLite structural findings reached limit 100; additional damage may exist",
+            );
+        }
+        Ok::<(), PersistenceError>(())
+    };
+    let checked = options
+        .watch_sqlite(
+            "layerfs-sql-check-watch",
+            connection.get_interrupt_handle(),
+            BackendError::Unknown,
+            check,
+        )
+        .map_err(PersistenceError::from)
+        .and_then(|result| {
+            options.check()?;
+            result
+        });
     if closes {
         close_under_lane(connection, path);
     }

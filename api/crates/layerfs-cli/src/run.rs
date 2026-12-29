@@ -182,10 +182,9 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
     };
     // Install the mask before the call starts any thread.
     let doctor = is_doctor(call);
-    let write_test = call.name() == "backup.test_write";
     let verify = matches!(call.name().as_str(), "store.verify" | "project.verify");
     let stop = layerfs_api::Stop::new();
-    if layerfs_api::is_stoppable(&call.name()) || doctor || verify || write_test {
+    if call.handles_stop() {
         if let Err(error) = crate::signals::stop_on_signal(&stop) {
             let refusal = layerfs_api::refusal::public(layerfs_protocol::sdk::SdkRefusal {
                 code: "Failed".to_owned(),

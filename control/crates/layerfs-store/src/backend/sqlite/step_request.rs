@@ -3,7 +3,9 @@
 //! frame it travels in to a worker, `{ op, args: { store, store_record?,
 //! ... } }`, encoded by the caller and decoded once in the worker.
 use layerfs_home::reply::outcome::refused;
+use layerfs_home::reply::values::take_field;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use std::borrow::Cow;
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
@@ -125,44 +127,46 @@ impl StepFrame {
 
     /// The `store.file` frame.
     pub fn encode(&self) -> SdkValue {
+        self.clone().into_encoded()
+    }
+
+    /// Encode a consumed step, moving the write chunk into the frame.
+    pub fn into_encoded(self) -> SdkValue {
+        let op = self.step.name();
         let int = |n: u64| SdkValue::Int(n as i64);
-        let mut fields = vec![("store", SdkValue::text(&self.store))];
-        if let Some(record) = &self.store_record {
-            fields.push(("store_record", record.clone()));
+        let mut fields = vec![("store", SdkValue::text(self.store))];
+        if let Some(record) = self.store_record {
+            fields.push(("store_record", record));
         }
-        match &self.step {
+        match self.step {
             StoreStep::Read {
                 offset,
                 len,
                 staged,
             } => {
-                fields.extend([("offset", int(*offset)), ("len", int(*len))]);
-                if *staged {
+                fields.extend([("offset", int(offset)), ("len", int(len))]);
+                if staged {
                     fields.push(("staged", SdkValue::Bool(true)));
                 }
             }
             StoreStep::Write { offset, bytes } => {
-                fields.extend([
-                    ("offset", int(*offset)),
-                    ("bytes", SdkValue::Bytes(bytes.clone())),
-                ]);
+                fields.extend([("offset", int(offset)), ("bytes", SdkValue::Bytes(bytes))]);
             }
             StoreStep::Verify {
                 bytes,
                 sha256,
                 heads,
             } => {
-                let text = |t: &Option<String>| t.as_deref().map(SdkValue::text);
                 fields.extend([
                     ("bytes", bytes.map(SdkValue::Int).unwrap_or_default()),
-                    ("sha256", text(sha256).unwrap_or_default()),
-                    ("heads", text(heads).unwrap_or_default()),
+                    ("sha256", SdkValue::opt_text(sha256)),
+                    ("heads", SdkValue::opt_text(heads)),
                 ]);
             }
             _ => {}
         }
         SdkValue::map([
-            ("op", SdkValue::text(self.step.name())),
+            ("op", SdkValue::text(op)),
             ("args", layerfs_home::reply::values::map_of(fields)),
         ])
     }
@@ -171,14 +175,23 @@ impl StepFrame {
     /// refused it: no step name, no Store, a bad Store name, an unknown
     /// step, then each step's arguments.
     pub fn decode(frame: &SdkValue) -> Result<Self> {
-        let op = frame
-            .get_text("op")
-            .ok_or_else(|| refused("InvalidInput", "Store step name"))?;
         let args = frame.get("args").unwrap_or(&SdkValue::Null);
+        Self::from_args(frame.get_text("op"), Cow::Borrowed(args))
+    }
+
+    /// Decode the worker's received frame without copying its write chunk.
+    pub fn decode_owned(mut frame: SdkValue) -> Result<Self> {
+        let args = take_field(&mut frame, "args").unwrap_or_default();
+        Self::from_args(frame.get_text("op"), Cow::Owned(args))
+    }
+
+    fn from_args(op: Option<&str>, mut args: Cow<'_, SdkValue>) -> Result<Self> {
+        let op = op.ok_or_else(|| refused("InvalidInput", "Store step name"))?;
         let store = args
             .get_text("store")
             .ok_or_else(|| refused("InvalidInput", "a Store step names its Store"))?;
         layerfs_home::names::StoreName::parse(store)?;
+        let store = store.to_owned();
         let step = match op {
             "stat" => StoreStep::Stat,
             "create" => StoreStep::Create,
@@ -188,19 +201,23 @@ impl StepFrame {
             "stage" => StoreStep::Stage,
             "unstage" => StoreStep::Unstage,
             "read" => StoreStep::Read {
-                offset: int(args, "offset")?,
-                len: int(args, "len")?,
+                offset: int(&args, "offset")?,
+                len: int(&args, "len")?,
                 staged: matches!(args.get("staged"), Some(SdkValue::Bool(true))),
             },
             "write" => {
-                let offset = int(args, "offset")?;
-                let Some(SdkValue::Bytes(bytes)) = args.get("bytes") else {
+                let offset = int(&args, "offset")?;
+                let bytes = match &mut args {
+                    Cow::Borrowed(args) => args
+                        .get("bytes")
+                        .filter(|value| matches!(value, SdkValue::Bytes(_)))
+                        .cloned(),
+                    Cow::Owned(args) => take_field(args, "bytes"),
+                };
+                let Some(SdkValue::Bytes(bytes)) = bytes else {
                     return Err(refused("InvalidInput", "`bytes` must be bytes"));
                 };
-                StoreStep::Write {
-                    offset,
-                    bytes: bytes.clone(),
-                }
+                StoreStep::Write { offset, bytes }
             }
             "verify" => StoreStep::Verify {
                 bytes: args.get_int("bytes"),
@@ -214,7 +231,7 @@ impl StepFrame {
             _ => return Err(refused("InvalidInput", format!("no Store step {op}"))),
         };
         Ok(Self {
-            store: store.to_owned(),
+            store,
             store_record: args.get("store_record").cloned(),
             step,
         })

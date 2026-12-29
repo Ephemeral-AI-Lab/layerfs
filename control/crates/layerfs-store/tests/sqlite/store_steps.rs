@@ -14,7 +14,29 @@ fn frame(op: &str, args: Vec<(&str, SdkValue)>) -> SdkValue {
 }
 
 fn refusal(value: &SdkValue) -> String {
-    StepFrame::decode(value).unwrap_err().message
+    let message = StepFrame::decode(value).unwrap_err().message;
+    assert_eq!(
+        StepFrame::decode_owned(value.clone()).unwrap_err().message,
+        message
+    );
+    message
+}
+
+#[test]
+fn owned_write_step_keeps_the_same_chunk_through_encoding_and_decoding() {
+    let bytes = vec![1, 2, 3];
+    let address = bytes.as_ptr();
+    let frame = StepFrame::on("s", StoreStep::Write { offset: 4, bytes });
+    let expected = frame.encode();
+    let encoded = frame.into_encoded();
+    assert_eq!(encoded, expected);
+    let step = StepFrame::decode_owned(encoded).unwrap().step;
+    let StoreStep::Write { offset, bytes } = step else {
+        panic!("expected write");
+    };
+    assert_eq!(offset, 4);
+    assert_eq!(bytes, [1, 2, 3]);
+    assert_eq!(bytes.as_ptr(), address);
 }
 
 #[test]

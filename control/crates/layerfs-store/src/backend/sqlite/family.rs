@@ -30,6 +30,7 @@ use layerfs_home::record::intent::{self as op, Op};
 use layerfs_home::reply::events::{Events, PhaseUpdate};
 use layerfs_home::reply::outcome::{refused, stopped, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
@@ -38,15 +39,21 @@ type Result<T> = std::result::Result<T, SdkRefusal>;
 /// One step on the machine that holds a Store's file: in this process, or
 /// its worker's `store.file` frame.
 pub fn step(home: &Path, executor: &mut Executor, frame: &StepFrame) -> Outcome {
+    dispatch_step(home, executor, Cow::Borrowed(frame))
+}
+
+fn dispatch_step(home: &Path, executor: &mut Executor, frame: Cow<'_, StepFrame>) -> Outcome {
     match executor {
-        Executor::Local => crate::backend::sqlite::step_run::run(home, frame),
-        Executor::Worker(worker) => worker.call("store.file", frame.encode(), &mut |_| {}),
+        Executor::Local => crate::backend::sqlite::step_run::run(home, &frame),
+        Executor::Worker(worker) => {
+            worker.call("store.file", frame.into_owned().into_encoded(), &mut |_| {})
+        }
     }
 }
 
 /// [`step`] `step` on Store `name`.
 pub fn step_on(home: &Path, executor: &mut Executor, name: &str, step: StoreStep) -> Outcome {
-    self::step(home, executor, &StepFrame::on(name, step))
+    dispatch_step(home, executor, Cow::Owned(StepFrame::on(name, step)))
 }
 
 /// [`step`], passing on the events a worker sends and reporting a local
