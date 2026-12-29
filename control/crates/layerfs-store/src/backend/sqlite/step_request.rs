@@ -63,6 +63,8 @@ pub enum StoreStep {
     Retire,
     /// Deletes the Store's whole directory on the machine.
     Remove,
+    /// Check the binding before issuing a one-operation removal fingerprint.
+    PrepareRemove,
     /// Writes the project entries a worker keeps beside the Store, rebuilt
     /// from the Store file it holds, by the record sent with the step:
     /// after a move installs the file there, and in the repair a move to
@@ -96,9 +98,10 @@ impl StoreStep {
             Self::Read { .. } => "read",
             Self::Write { .. } => "write",
             Self::Verify { .. } => "verify",
-            Self::Install => "install",
+            Self::Install => "install-copy",
             Self::Retire => "retire",
-            Self::Remove => "remove",
+            Self::Remove => "remove-copy",
+            Self::PrepareRemove => "prepare-remove",
             Self::Entries => "entries",
         }
     }
@@ -125,6 +128,24 @@ impl StepFrame {
         }
     }
 
+    /// Bind this step to the original move or explicit removal.
+    pub fn placement(mut self, id: &str) -> Self {
+        self.store_record = Some(layerfs_home::disk::with_field(
+            self.store_record.unwrap_or_default(),
+            "placement",
+            SdkValue::text(id),
+        ));
+        self
+    }
+
+    pub(super) fn owner(&self) -> Result<&str> {
+        self.store_record
+            .as_ref()
+            .and_then(|r| r.get_text("placement"))
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| refused("Conflict", "missing Store copy identity"))
+    }
+
     /// The `store.file` frame.
     pub fn encode(&self) -> SdkValue {
         self.clone().into_encoded()
@@ -132,7 +153,10 @@ impl StepFrame {
 
     /// Encode a consumed step, moving the write chunk into the frame.
     pub fn into_encoded(self) -> SdkValue {
-        let op = self.step.name();
+        let op = match self.step {
+            StoreStep::Write { .. } if self.owner().is_ok() => "write-copy",
+            _ => self.step.name(),
+        };
         let int = |n: u64| SdkValue::Int(n as i64);
         let mut fields = vec![("store", SdkValue::text(self.store))];
         if let Some(record) = self.store_record {
@@ -205,7 +229,7 @@ impl StepFrame {
                 len: int(&args, "len")?,
                 staged: matches!(args.get("staged"), Some(SdkValue::Bool(true))),
             },
-            "write" => {
+            "write" | "write-copy" => {
                 let offset = int(&args, "offset")?;
                 let bytes = match &mut args {
                     Cow::Borrowed(args) => args
@@ -224,9 +248,10 @@ impl StepFrame {
                 sha256: args.get_text("sha256").map(str::to_owned),
                 heads: args.get_text("heads").map(str::to_owned),
             },
-            "install" => StoreStep::Install,
-            "retire" => StoreStep::Retire,
-            "remove" => StoreStep::Remove,
+            // Different verbs prevent older workers ignoring a guard. Retire is local.
+            "install-copy" => StoreStep::Install,
+            "prepare-remove" => StoreStep::PrepareRemove,
+            "remove-copy" => StoreStep::Remove,
             "entries" => StoreStep::Entries,
             _ => return Err(refused("InvalidInput", format!("no Store step {op}"))),
         };

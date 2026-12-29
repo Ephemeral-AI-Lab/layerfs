@@ -158,7 +158,7 @@ mod storage_boundary {
             let Some(writer) = self
                 .armed
                 .swap(false, Ordering::SeqCst)
-                .then(|| HeldWriter::acquire(&self.database))
+                .then(|| HeldWriter::acquire_with_lane(&self.database, true))
             else {
                 return self.inner.publish(batch);
             };

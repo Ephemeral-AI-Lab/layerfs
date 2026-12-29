@@ -328,6 +328,12 @@ fn reach(home: &Path, name: &str, from: &str, to: &str) -> Result<(Executor, Exe
     }
     let held = step_on(home, &mut source, name, StoreStep::Stat)?;
     let there = step_on(home, &mut target, name, StoreStep::Stat)?;
+    if !held.get_bool("guarded_copy") || !there.get_bool("guarded_copy") {
+        return Err(refused(
+            "Unsupported",
+            "the worker cannot protect a Store copy",
+        ));
+    }
     if matches!(there.get("exists"), Some(SdkValue::Bool(true))) {
         return Err(refused(
             "Exists",
@@ -429,47 +435,42 @@ fn repair_line(home: &Path, call: &str, name: &str, project: Option<&str>, why: 
 /// the file it holds ([`restored::write_entries`]).
 ///
 /// [`restored::write_entries`]: crate::data::project::record::restored::write_entries
-fn write_entries(home: &Path, executor: &mut Executor, name: &str) -> Result<SdkValue> {
+fn write_entries(
+    home: &Path,
+    executor: &mut Executor,
+    name: &str,
+    owner: Option<&str>,
+) -> Result<()> {
     let record = StoreRecord::of(home, name)?.to_record().clone();
     let frame = StepFrame {
         store: name.to_owned(),
         store_record: Some(record),
         step: StoreStep::Entries,
     };
-    step(home, executor, &frame)
-}
-
-/// Writes the project entries a worker keeps beside Store `name` once its
-/// file is installed there: a Sandbox on that machine and the doctor's
-/// `project.manifest` read them, and only `project init` wrote them before.
-/// Best effort, as [`complete_records`]: the Store is installed already, so
-/// an entry not written does not fail the move; each project left, or the
-/// whole step, is a line of `log/repair.jsonl`, and a `store move` to the
-/// same machine writes them later.
-fn entries_after_install(home: &Path, target: &mut Executor, name: &str, call: &str) {
-    match write_entries(home, target, name) {
-        Ok(answer) => {
-            let left = match answer.get("left") {
-                Some(SdkValue::List(left)) => left.as_slice(),
-                _ => &[],
-            };
-            for item in left {
-                let project = item.get_text("project");
-                let why = item.get_text("message").unwrap_or("not written");
-                repair_line(home, call, name, project, why);
+    let answer = match owner {
+        None => step(home, executor, &frame)?,
+        Some(id) => {
+            let answer = step(home, executor, &frame.placement(id))?;
+            if answer.get_text("installed_by") != Some(id) {
+                return Err(refused(
+                    "Unknown",
+                    "target did not confirm the installed copy",
+                ));
             }
+            answer
         }
-        Err(refusal) => repair_line(
-            home,
-            call,
-            name,
-            None,
-            &format!(
-                "project entries not written on the target: {}",
-                refusal.message
-            ),
-        ),
+    };
+    if let Some(why) = answer.get_text("repair_error") {
+        repair_line(home, intent::MOVE, name, None, why);
     }
+    if let Some(SdkValue::List(left)) = answer.get("left") {
+        for item in left {
+            let project = item.get_text("project");
+            let why = item.get_text("message").unwrap_or("not written");
+            repair_line(home, intent::MOVE, name, project, why);
+        }
+    }
+    Ok(())
 }
 
 /// A move to the machine Store `name` is already on writes the project
@@ -489,14 +490,7 @@ fn entries_where_held(home: &Path, name: &str) -> Result<()> {
             machine = shell_word(&machine)
         );
         worker.ready().map_err(|refusal| with_fix(refusal, start))?;
-        let answer = write_entries(home, &mut executor, name)?;
-        if let Some(SdkValue::List(left)) = answer.get("left") {
-            for item in left {
-                let project = item.get_text("project");
-                let why = item.get_text("message").unwrap_or("not written");
-                repair_line(home, intent::MOVE, name, project, why);
-            }
-        }
+        write_entries(home, &mut executor, name, None)?;
     }
     Ok(())
 }
@@ -530,7 +524,7 @@ fn phases(
     let store_record = at("snapshot", StoreRecord::of(&home, name))?
         .to_record()
         .clone();
-    enter(&home, events, op, name, "snapshot", from, None)?;
+    progress(events, "snapshot", None);
     if events.stopped() {
         return Err(stop_here("snapshot", false, from));
     }
@@ -547,7 +541,8 @@ fn phases(
                 store: name.to_owned(),
                 store_record: Some(store_record),
                 step: StoreStep::Snapshot,
-            },
+            }
+            .placement(op.id()),
         ),
     )?;
     let total = snapshot.get_int("bytes").unwrap_or(0) as u64;
@@ -561,15 +556,18 @@ fn phases(
         }
         let mut piece = at(
             "send",
-            step_on(
+            step(
                 &home,
                 source,
-                name,
-                StoreStep::Read {
-                    offset,
-                    len: CHUNK,
-                    staged: false,
-                },
+                &StepFrame::on(
+                    name,
+                    StoreStep::Read {
+                        offset,
+                        len: CHUNK,
+                        staged: false,
+                    },
+                )
+                .placement(op.id()),
             ),
         )?;
         if events.stopped() {
@@ -585,7 +583,13 @@ fn phases(
         let len = bytes.len() as u64;
         at(
             "send",
-            step_on(&home, target, name, StoreStep::Write { offset, bytes }),
+            super::family::dispatch_step(
+                &home,
+                target,
+                std::borrow::Cow::Owned(
+                    StepFrame::on(name, StoreStep::Write { offset, bytes }).placement(op.id()),
+                ),
+            ),
         )?;
         offset += len;
         progress(events, "send", Some((offset, total)));
@@ -593,13 +597,13 @@ fn phases(
         if events.stopped() {
             return Err(stop_here("send", false, from));
         }
-        if len < CHUNK {
+        if offset == total || len < CHUNK {
             break;
         }
     }
     stage!("store.move", "AfterSend", events.stopped());
     // verify, install
-    enter(&home, events, op, name, "verify", from, None)?;
+    progress(events, "verify", None);
     if events.stopped() {
         return Err(stop_here("verify", false, from));
     }
@@ -618,7 +622,7 @@ fn phases(
             events,
             "verify",
             target,
-            &StepFrame::on(name, digest),
+            &StepFrame::on(name, digest).placement(op.id()),
         ),
     )?;
     stage!("store.move", "AfterVerify", events.stopped());
@@ -640,7 +644,7 @@ fn phases(
             events,
             "install",
             target,
-            &StepFrame::on(name, StoreStep::Install),
+            &StepFrame::on(name, StoreStep::Install).placement(op.id()),
         ),
     )?;
     stage!("store.move", "AfterInstall", events.stopped());
@@ -648,12 +652,12 @@ fn phases(
     // that the source's copy is not yet retired and keeps `op`, certain, at
     // retire while it is: a retire that does not finish leaves a Store in
     // use on `to` and a copy the next move deletes first
-    enter(&home, events, op, name, "record", from, None)?;
+    progress(events, "record", None);
+    if events.stopped() {
+        return Err(stop_here("record", false, from));
+    }
     if matches!(source, Executor::Local) || matches!(target, Executor::Local) {
         complete_records(&home, name, op.name());
-    }
-    if matches!(target, Executor::Worker(_)) {
-        entries_after_install(&home, target, name, op.name());
     }
     let last = SdkValue::map([
         ("call", SdkValue::text(op.name())),
@@ -669,6 +673,19 @@ fn phases(
         ("retired", SdkValue::Bool(false)),
     ]);
     stage!("store.move", "BeforeRecord", events.stopped());
+    let installed = match target {
+        Executor::Local => {
+            let (_, lock) = at(
+                "record",
+                super::step_run::take_step_lock(&home, name, std::time::Duration::ZERO),
+            )?;
+            Some(lock)
+        }
+        Executor::Worker(_) => {
+            at("record", write_entries(&home, target, name, Some(op.id())))?;
+            None
+        }
+    };
     *op = op.clone().at("retire");
     let retiring = with_field(op.to_record().clone(), "uncertain", SdkValue::Bool(false));
     at(
@@ -685,7 +702,15 @@ fn phases(
             if events.stopped() {
                 return Err(stopped(Some("record"), false, Some(from)));
             }
-            let record = StoreRecord::of(&home, name)?.with("machine", SdkValue::text(to));
+            let record = StoreRecord::of(&home, name)?;
+            if record.machine()? != from || record.op().is_none_or(|held| held.id() != op.id()) {
+                return Err(refused("Busy", format!("Store {name} changed during move")));
+            }
+            if let Some(lock) = &installed {
+                let file = disk::paths::store_file(&home, name);
+                super::copy::require(lock, &super::copy::fingerprint(&file, op.id(), "copy")?)?;
+            }
+            let record = record.with("machine", SdkValue::text(to));
             let record = record.with("last_transfer", last.clone());
             let record = settle::add_leftover(
                 record,
@@ -699,6 +724,7 @@ fn phases(
             record.with(op::FIELD, retiring.clone()).write(&home)
         })(),
     )?;
+    drop(installed);
     stage!("store.move", "AfterRecord", events.stopped());
     // retire the source's copy: the file in this process's home, on a
     // machine whose calls run here (its folder holds the home's records), or the Store's whole folder under a worker's root,
@@ -706,6 +732,10 @@ fn phases(
     progress(events, "retire", None);
     if events.stopped() {
         return Err(stop_here("retire", true, to));
+    }
+    let now = at("retire", StoreRecord::of(&home, name))?;
+    if at("retire", now.machine())? != to || now.op().is_none_or(|held| held.id() != op.id()) {
+        return Err(("retire", refused("Conflict", "move authority changed")));
     }
     let retire = match source {
         Executor::Local => StoreStep::Retire,
@@ -720,7 +750,7 @@ fn phases(
             events,
             "retire",
             source,
-            &StepFrame::on(name, retire),
+            &StepFrame::on(name, retire).placement(op.id()),
         ),
     )?;
     stage!("store.move", "AfterRetire", events.stopped());

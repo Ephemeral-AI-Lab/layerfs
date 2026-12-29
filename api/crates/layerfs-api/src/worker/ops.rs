@@ -146,7 +146,7 @@ pub(super) fn run_cancellable(
             let file = layerfs_home::disk::paths::store_file(root, store);
             // the worker holds the Store's lease under its root while it
             // keeps the Store open
-            let lease = layerfs_store::admin::open::lease::hold_locked(root, store)?;
+            let lease = layerfs_store::admin::open::lease::hold_worker(root, store)?;
             let open = layerfs_store::admin::open::args::OpenArgs {
                 home: Some(root.to_path_buf()),
                 store_path: Some(file.display().to_string()),
@@ -183,15 +183,12 @@ pub(super) fn run_cancellable(
                 .get_text("incarnation")
                 .ok_or_else(|| refused("InvalidInput", "a Store reconcile names its incarnation"))?
                 .to_owned();
-            let file = layerfs_home::disk::paths::store_file(root, &store);
-            let open = layerfs_store::admin::open::args::OpenArgs {
-                home: Some(root.to_path_buf()),
-                store: Some(store),
-                project: None,
-                store_path: Some(file.display().to_string()),
-                store_record: args.get("store_record").cloned(),
-                postgresql: None,
-            };
+            let _lease = layerfs_store::admin::open::lease::hold_worker(root, &store)?;
+            let open = layerfs_store::admin::open::args::OpenArgs::in_root(
+                root,
+                &store,
+                args.get("store_record").cloned(),
+            );
             let place = layerfs_store_service::history::gc_admission::decode_place_view(
                 args.get("place_view"),
             );
@@ -222,15 +219,12 @@ pub(super) fn run_cancellable(
             layerfs_home::names::StoreName::parse(&store)?;
             let request =
                 layerfs_store::admin::maintenance::repair_mount_holders::Repair::read(&args)?;
-            let file = layerfs_home::disk::paths::store_file(root, &store);
-            let open = layerfs_store::admin::open::args::OpenArgs {
-                home: Some(root.to_path_buf()),
-                store: Some(store),
-                project: None,
-                store_path: Some(file.display().to_string()),
-                store_record: args.get("store_record").cloned(),
-                postgresql: None,
-            };
+            let _lease = layerfs_store::admin::open::lease::hold_worker(root, &store)?;
+            let open = layerfs_store::admin::open::args::OpenArgs::in_root(
+                root,
+                &store,
+                args.get("store_record").cloned(),
+            );
             let place = layerfs_store_service::history::gc_admission::decode_place_view(
                 args.get("place_view"),
             );

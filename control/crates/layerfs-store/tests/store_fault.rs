@@ -107,6 +107,193 @@ fn create_local_store(home: &Path, name: &str) -> bool {
     }
 }
 
+/// Run one real step in a child and stop it at the filesystem boundary,
+/// before it can replace the pending proof or unwind its lock guards.
+fn kill_copy_step(home: &Path, point: &str) {
+    use std::io::ErrorKind;
+    use std::os::unix::net::UnixListener;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    let path = home.join("gate");
+    let gate = UnixListener::bind(&path).unwrap();
+    gate.set_nonblocking(true).unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "interrupted_copy_cleanup_requires_the_original_files",
+        ])
+        .env("LAYERFS_STAGE_GATE", &path)
+        .env("LAYERFS_STAGE_POINT", point)
+        .env("COPY_STEP_HOME", home)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let stream = loop {
+        match gate.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                assert!(child.try_wait().unwrap().is_none(), "child exited early");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("missing {point}: {e}");
+            }
+        }
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let result = reader.read_line(&mut line);
+    child.kill().unwrap();
+    assert_eq!(child.wait().unwrap().signal(), Some(9));
+    result.unwrap();
+    assert_eq!(line.trim(), point);
+}
+
+fn copy_step_child() {
+    use layerfs_store::backend::sqlite::step_request::{StepFrame, StoreStep};
+    let Some(home) = std::env::var_os("COPY_STEP_HOME") else {
+        return;
+    };
+    let frame = match std::env::var("LAYERFS_STAGE_POINT").unwrap().as_str() {
+        "store.move:ProofPrepared" => {
+            let home = Path::new(&home);
+            let mut snapshot = StepFrame::on("src", StoreStep::Snapshot);
+            snapshot.store_record = Some(StoreRecord::of(home, "src").unwrap().to_record().clone());
+            let info =
+                layerfs_store::backend::sqlite::step_run::run(home, &snapshot.placement("move"))
+                    .unwrap();
+            StepFrame::on(
+                "dst",
+                StoreStep::Verify {
+                    bytes: Some(
+                        std::fs::metadata(paths::store_file(home, "src"))
+                            .unwrap()
+                            .len() as i64,
+                    ),
+                    sha256: info.get_text("sha256").map(str::to_owned),
+                    heads: info.get_text("heads").map(str::to_owned),
+                },
+            )
+            .placement("move")
+        }
+        "store.move:CopyRenamed" => StepFrame::on("dst", StoreStep::Install).placement("move"),
+        "store.move:SidecarRemoved" => StepFrame::on("src", StoreStep::Retire).placement("retire"),
+        other => panic!("unexpected step {other}"),
+    };
+    let answer = layerfs_store::backend::sqlite::step_run::run(Path::new(&home), &frame);
+    panic!("step ended before the kill: {answer:?}");
+}
+
+#[test]
+fn interrupted_copy_cleanup_requires_the_original_files() {
+    copy_step_child();
+    use layerfs_store::backend::sqlite::step_request::{StepFrame, StoreStep};
+    use layerfs_store::backend::sqlite::step_run::run;
+    use std::fs;
+
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (replace, verifying) in [(false, false), (true, false), (false, true)] {
+        let Some(temp) = TempHome::new("rename") else {
+            return;
+        };
+        let home = temp.path();
+        if !create_local_store(home, "src") {
+            return;
+        }
+        let source = paths::store_file(home, "src");
+        let target = paths::store_file(home, "dst");
+        let mut snapshot = StepFrame::on("src", StoreStep::Snapshot);
+        snapshot.store_record = Some(StoreRecord::of(home, "src").unwrap().to_record().clone());
+        let info = run(home, &snapshot.placement("move")).unwrap();
+        let step = |op| run(home, &StepFrame::on("dst", op).placement("move"));
+        let bytes = fs::read(&source).unwrap();
+        let len = bytes.len() as i64;
+        step(StoreStep::Write { offset: 0, bytes }).unwrap();
+        if verifying {
+            kill_copy_step(home, "store.move:ProofPrepared");
+            let incoming = target.with_extension("sqlite.incoming");
+            assert!(incoming.exists() && !target.exists());
+            // Also model a short overwrite of the first slot.
+            let lock = paths::store_steps_lock(home, "dst");
+            let mut proof = fs::read(&lock).unwrap();
+            assert_eq!(proof.len(), 64);
+            proof[..16].fill(0);
+            fs::write(lock, proof).unwrap();
+            step(StoreStep::Retire).unwrap();
+            assert!(!incoming.exists() && source.exists());
+            continue;
+        }
+        step(StoreStep::Verify {
+            bytes: Some(len),
+            sha256: info.get_text("sha256").map(str::to_owned),
+            heads: info.get_text("heads").map(str::to_owned),
+        })
+        .unwrap();
+        kill_copy_step(home, "store.move:CopyRenamed");
+        assert!(target.is_file());
+        if replace {
+            fs::rename(&target, target.with_extension("saved")).unwrap();
+            fs::copy(&source, &target).unwrap();
+            assert_eq!(step(StoreStep::Retire).unwrap_err().code, "Conflict");
+            assert_eq!(fs::read(&target).unwrap(), fs::read(&source).unwrap());
+        } else {
+            step(StoreStep::Retire).unwrap();
+            assert!(!target.exists());
+        }
+        assert!(source.exists());
+    }
+}
+
+#[test]
+fn interrupted_retirement_checks_every_remaining_sidecar() {
+    use layerfs_store::backend::sqlite::step_request::{StepFrame, StoreStep};
+    use layerfs_store::backend::sqlite::step_run::run;
+    use std::fs;
+
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for replace in [false, true] {
+        let Some(temp) = TempHome::new("unlink") else {
+            return;
+        };
+        let home = temp.path();
+        if !create_local_store(home, "src") {
+            return;
+        }
+        let file = paths::store_file(home, "src");
+        let wal = file.with_extension("sqlite-wal");
+        let shm = file.with_extension("sqlite-shm");
+        fs::write(&wal, []).unwrap();
+        fs::write(&shm, []).unwrap();
+        let mut prepare = StepFrame::on("src", StoreStep::PrepareRemove);
+        prepare.store_record = Some(StoreRecord::of(home, "src").unwrap().to_record().clone());
+        run(home, &prepare.placement("retire")).unwrap();
+        let retire = || {
+            run(
+                home,
+                &StepFrame::on("src", StoreStep::Retire).placement("retire"),
+            )
+        };
+        kill_copy_step(home, "store.move:SidecarRemoved");
+        assert!(!wal.exists() && file.exists() && shm.exists());
+        if replace {
+            fs::write(&shm, b"foreign").unwrap();
+            assert_eq!(retire().unwrap_err().code, "Conflict");
+            assert_eq!(fs::read(&shm).unwrap(), b"foreign");
+            assert!(file.exists());
+        } else {
+            retire().unwrap();
+            assert!(!file.exists() && !shm.exists());
+        }
+    }
+}
+
 #[test]
 fn reaper_survives_tick_panic_and_closes_later_idle_stores() {
     let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -209,6 +396,12 @@ fn worker_upgrade_panic_stops_watcher_and_leaves_unresolved() {
                                 )]),
                             )]);
                             let _ = write_frame(&mut stream, &progress);
+                        } else if req.get_text("op") == Some("store.format") {
+                            let section = SdkValue::map([
+                                ("status", SdkValue::text("outdated")),
+                                ("guarded", SdkValue::Bool(true)),
+                            ]);
+                            let _ = write_frame(&mut stream, &SdkValue::map([("value", section)]));
                         } else if req.get_text("op") == Some("store.cancel") {
                             // Hold CANCEL_OP open without replying so a blocking
                             // scoped watcher would hang when the main call unwinds.
@@ -348,18 +541,14 @@ fn worker_upgrade_panic_stops_watcher_and_leaves_unresolved() {
         cancel_count.load(Ordering::Acquire) >= 2,
         "watcher must still dispatch store.cancel when cancel and panic race"
     );
-    stop.store(true, Ordering::Release);
-    let _ = server.join();
-
-    // Case 2's op is the one left: the sink panic came after the worker's first
-    // phase, so it is unowned and `Unresolved`. A dead op refuses nothing, and a
-    // read of the record never makes it `busy`.
+    // The previous run was settled from its format before dispatching
+    // case 3. Its successor is now unresolved and does not block leases.
     let after = StoreRecord::of(home, "shop").unwrap();
     let held = after
         .op()
         .expect("the sink panic after the worker began leaves the upgrade's op");
     assert_eq!(held.name(), "store.upgrade");
-    assert_eq!(held.phase(), "check");
+    assert_eq!(held.phase(), "commit");
     assert_eq!(held.standing(), Standing::Unresolved);
     assert!(held.uncertain(), "{held:?}");
     assert!(after.unblocked().is_ok(), "a dead op refuses no lease");
@@ -371,17 +560,23 @@ fn worker_upgrade_panic_stops_watcher_and_leaves_unresolved() {
     let id = held.id().to_owned();
     assert!(!id.is_empty(), "the unresolved op has an id");
 
-    // The next call that takes the record for an operation is not refused and
-    // settles that op into `last_op`, naming its call and the phase it died in.
+    // A lease cannot read the worker's format. Keep the evidence until
+    // the next write can establish that the database is still outdated.
     let lease = lease::hold(home, "shop").expect("a dead op refuses no lease");
     drop(lease);
+    let kept = StoreRecord::of(home, "shop").unwrap();
+    assert_eq!(kept.op().unwrap().id(), id);
+    use layerfs_store::admin::record::leftovers::{clean, Caller};
+    clean(home, "shop", Caller::before(TestUsers.related()), None).unwrap();
+    stop.store(true, Ordering::Release);
+    let _ = server.join();
     let settled = StoreRecord::of(home, "shop").unwrap();
     assert!(settled.op().is_none(), "{:?}", settled.op());
     let last = settled
         .field(layerfs_store::admin::record::store::LAST_OP)
         .expect("the dead upgrade settles into last_op");
     assert_eq!(last.get_text("name"), Some("store.upgrade"));
-    assert_eq!(last.get_text("phase"), Some("check"));
+    assert_eq!(last.get_text("phase"), Some("commit"));
     assert_eq!(last.get_text("outcome"), Some("stopped"));
     let at = last.get_int("at").expect("last_op records when it settled");
     assert!(
@@ -689,9 +884,11 @@ fn backup_create_and_restore_transfer_panics_end_intents() {
         Some((id.clone(), "upload".to_owned())),
         "a read does not settle the dead op"
     );
-    // Taking a lease is the next call that takes the record for an operation.
     let lease = lease::hold(home, "shop").expect("a dead op refuses no lease");
     drop(lease);
+    let pending = StoreRecord::of(home, "shop").unwrap();
+    assert_eq!(pending.to_record(), unread.to_record());
+    layerfs_store::admin::record::settle::settle_dead(home, "shop").unwrap();
     let settled = StoreRecord::of(home, "shop").unwrap();
     assert!(settled.op().is_none(), "{:?}", settled.op());
     let last = settled

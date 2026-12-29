@@ -37,14 +37,16 @@ pub(crate) fn settle(record: &StoreRecord, op: &Op) -> settle::Decided {
     }
     let mut left = Vec::new();
     if op.phase() != "check" && op.args().get("unstaged") != Some(&SdkValue::Bool(true)) {
-        if let Ok(machine) = record.machine() {
-            left.push(settle::Leftover {
-                kind: settle::Kind::BackupStaged,
-                on: machine,
-                by: op.id().to_owned(),
-                at: now_ms(),
-            });
-        }
+        let machine = match op.args().get_text("staged_on") {
+            Some(on) => on.to_owned(),
+            None => record.machine()?,
+        };
+        left.push(settle::Leftover {
+            kind: settle::Kind::BackupStaged,
+            on: machine,
+            by: op.id().to_owned(),
+            at: now_ms(),
+        });
     }
     Ok(Decision::Before(settle::Settled {
         record: settled,
@@ -82,8 +84,14 @@ pub(crate) fn sending_stoppable(
 ) -> Result<()> {
     let _store = store::lock_stoppable(home, store, stop)?;
     let found = StoreRecord::of(home, store)?;
-    if found.op().is_none_or(|held| held.id() != op.id()) {
-        return Ok(());
+    if !found
+        .op()
+        .is_some_and(|held| held.id() == op.id() && held.mine())
+    {
+        return Err(layerfs_home::reply::outcome::refused(
+            "Conflict",
+            format!("Store {store} no longer holds this backup"),
+        ));
     }
     let link = StoreLink::with_sending(found.link(bucket), file, bytes, sha256);
     found

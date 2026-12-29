@@ -310,7 +310,7 @@ pub fn in_worker(
     let branch = request.branch.as_deref().unwrap_or(MAIN);
     validate_branch_arg(branch)?;
     let path = export_path(request.path.as_deref())?;
-    let _lease = lease::hold_locked(&root, store)?;
+    let _lease = lease::hold_worker(&root, store)?;
     let open = OpenArgs::in_root(&root, store, request.store_record.clone()).with_project(project);
     crate::admin::open::service::with_service(&open, |service| {
         let build = request

@@ -7,6 +7,32 @@ use super::{
     provider::HistoryProvider,
 };
 use layerfs_history::*;
+
+impl HistoryProvider {
+    /// Publish a project's genesis and its first Branch in one transaction.
+    /// A failed fork must leave neither the stack name nor the genesis visible.
+    pub fn initialize_project(
+        &self,
+        request: &StackInitialization,
+        branch: BranchId,
+        name: HistoryName,
+    ) -> HistoryResult<(LayerStackRecord, BranchSnapshot)> {
+        self.write(|tx| {
+            let stack = layerstack::initialize_layerstack(tx, request)?;
+            let first = branch::fork(
+                tx,
+                &ForkRequest {
+                    stack: stack.id,
+                    branch,
+                    name,
+                    source: ForkSource::Layer(stack.head_layer),
+                },
+            )?;
+            Ok((stack, first))
+        })
+    }
+}
+
 impl HistoryCatalog for HistoryProvider {
     fn query_authenticator(&self, payload: &[u8]) -> HistoryResult<[u8; 32]> {
         layerfs_history::catalog::query::authenticate_query(

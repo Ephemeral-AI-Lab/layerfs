@@ -269,9 +269,6 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
             name, None,
         ));
     }
-    if let Ok(project_ref) = layerfs_home::names::ProjectRef::parse(project) {
-        layerfs_store::admin::record::settle::settle_dead(&home, project_ref.store.as_str())?;
-    }
     let (store, dial_revision, k, added, _host_mount) = {
         let _lock = layerfs_home::lock::home::take(&home)?;
         // a stopped host machine takes no mount of any Store; a stop from

@@ -701,7 +701,14 @@ them](README.md#a-store-written-before-layerfs-200).
 The run below stays for the next step; the crate's tests take it through
 a small step of their own
 ([`tests/support/small_step.rs`](../../../../engine/crates/layerfs-persistence/tests/support/small_step.rs)).
-It opens one raw connection (DEFENSIVE off, `busy_timeout=0`), sets
+A raw format probe and an upgrade in one process must not overlap on the
+same file. Closing a second descriptor releases POSIX locks held by the
+process on that inode. Both paths register the device and inode before
+opening the file and return `Busy` on conflict. The registry mutex protects
+only registration and removal. Concurrent probes and other Stores proceed
+independently. Normal workspace execution and Commit do not use this registry.
+
+The upgrade opens one raw connection (DEFENSIVE off, `busy_timeout=0`), sets
 `locking_mode=EXCLUSIVE` before the first read, then the Normal profile's
 `synchronous=NORMAL`, `checkpoint_fullfsync=1` and `wal_autocheckpoint=0`.
 
