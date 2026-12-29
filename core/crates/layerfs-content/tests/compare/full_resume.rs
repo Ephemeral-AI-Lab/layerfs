@@ -223,6 +223,24 @@ fn changed_trees(count: usize, rename: bool) -> (Counting, TreeTable, TreeTable,
 }
 
 #[test]
+fn long_renames_keep_the_first_name_beyond_each_byte_window() {
+    let (reader, left, right, plan) = changed_trees(257, true);
+    let memo = Memo::new(&reader);
+    let mut walk = ChangeWalk::planned_page(&memo, &left, &right, &plan, None, 256).unwrap();
+    let folder = walk.next_pair().unwrap().unwrap();
+    walk.enter(&folder).unwrap();
+    for prefix in ['a', 'z'] {
+        for index in 0..257 {
+            let (path, before, after) = walk.next_pair().unwrap().unwrap();
+            assert_eq!(path, format!("/wide/{}", file_name(prefix, index)));
+            assert_eq!(before.is_some(), prefix == 'a');
+            assert_eq!(after.is_some(), prefix == 'z');
+        }
+    }
+    assert!(walk.next_pair().unwrap().is_none());
+}
+
+#[test]
 fn one_item_planned_pages_seek_and_only_prepare_their_window() {
     for rename in [false, true] {
         for width in [64, 512] {

@@ -108,13 +108,11 @@ fn a_marker_under_a_live_mount_is_refused_and_materializes_after_it_closes() {
     // path still has to materialize a marker written before the Workspace
     // binds, which the second Workspace below commits through.
     let fixture = Fixture::new("t55-workspace", |source| {
-        fs::write(
-            source.join("a"),
-            "a
-",
-        )
-        .unwrap();
-        1
+        fs::write(source.join("a"), "a\n").unwrap();
+        fs::create_dir(source.join("nested")).unwrap();
+        fs::write(source.join("nested/longer-than-an-inline-name"), "x").unwrap();
+        fs::write(source.join("nested/kept"), "kept").unwrap();
+        4
     });
     fixture.fork("work");
     fixture.workspace_commit("work", &[Change::Create("/w", b"w")], 31, || {
@@ -135,10 +133,13 @@ fn a_marker_under_a_live_mount_is_refused_and_materializes_after_it_closes() {
         );
     });
     remove(&fixture, "/a");
+    remove(&fixture, "/nested/longer-than-an-inline-name");
     // A Workspace bound after the marker materializes the whiteout into its
     // overlay: a Commit of a change elsewhere must not resurrect /a.
     fixture.workspace_commit("work", &[Change::Create("/v", b"v")], 33, || {});
     absent(&fixture, "work", "/a");
+    absent(&fixture, "work", "/nested/longer-than-an-inline-name");
+    assert_eq!(visible(&fixture, "work", "/nested/kept"), "kept");
     assert_eq!(visible(&fixture, "work", "/w"), "w");
     assert_eq!(visible(&fixture, "work", "/v"), "v");
     let listed = fixture.call(

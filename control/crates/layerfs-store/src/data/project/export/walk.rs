@@ -8,7 +8,7 @@ use layerfs_content::filesystem::{
     name::{path::PathName, symlink::SymlinkTarget},
     tree::{
         attribute::{read_portable, AttributeReadWork, PortableMetadata},
-        directory::read::{list_after, lookup_many, DirectoryReadWork},
+        directory::read::{list_after, lookup as lookup_name, lookup_many, DirectoryReadWork},
         pages::DirectoryRoot,
     },
     FilesystemRootId,
@@ -237,16 +237,8 @@ fn entry_at(
         let text = std::str::from_utf8(component)
             .map_err(|_| refused("InvalidInput", "`path` must be valid UTF-8"))?;
         let name = PathName::new(text).map_err(lookup::content)?;
-        let serial = lookup_many(
-            reader,
-            DirectoryRoot(value.content_root),
-            &[name],
-            &mut DirectoryReadWork::default(),
-        )
-        .map_err(lookup::content)?
-        .into_iter()
-        .next()
-        .flatten();
+        let serial = lookup_name(reader, DirectoryRoot(value.content_root), &name)
+            .map_err(lookup::content)?;
         let Some(serial) = serial else {
             return Ok(None);
         };
@@ -288,20 +280,28 @@ impl Comparison {
         prior: InodeValue,
         current: InodeValue,
         bindings: &[(PathName, u64)],
+        mut found: Vec<u64>,
     ) -> Result<Vec<Option<InodeValue>>> {
-        let serials = if prior.content_root == current.content_root {
-            bindings.iter().map(|(_, serial)| Some(*serial)).collect()
-        } else {
-            let names: Vec<_> = bindings.iter().map(|(name, _)| name.clone()).collect();
-            lookup_many(
-                reader,
-                DirectoryRoot(prior.content_root),
-                &names,
-                &mut DirectoryReadWork::default(),
-            )
-            .map_err(lookup::content)?
-        };
-        let found: Vec<_> = serials.iter().flatten().copied().collect();
+        // Equal bindings share serials, not inode values. Read the prior
+        // table and check the entire window before emitting any entry.
+        if prior.content_root == current.content_root {
+            let values = self.tree.values(reader, &found).map_err(lookup::content)?;
+            if values.iter().any(Option::is_none) {
+                return Err(lookup::failed("missing comparison inode"));
+            }
+            return Ok(values);
+        }
+        let names: Vec<_> = bindings.iter().map(|(name, _)| name.clone()).collect();
+        let serials = lookup_many(
+            reader,
+            DirectoryRoot(prior.content_root),
+            &names,
+            &mut DirectoryReadWork::default(),
+        )
+        .map_err(lookup::content)?;
+        drop(names);
+        found.clear();
+        found.extend(serials.iter().flatten().copied());
         let mut values = self
             .tree
             .values(reader, &found)
@@ -402,7 +402,7 @@ pub(super) fn stream_snapshot(
                 .map_err(lookup::content)?;
             let prior = match (&pinned.comparison, frame.prior) {
                 (Some(comparison), Some(directory)) => {
-                    comparison.children(&memo, directory, frame.value, &page.entries)?
+                    comparison.children(&memo, directory, frame.value, &page.entries, serials)?
                 }
                 _ => Vec::new(),
             };

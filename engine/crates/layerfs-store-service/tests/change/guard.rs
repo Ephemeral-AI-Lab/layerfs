@@ -228,6 +228,18 @@ fn unchanged_since_compares_everything_under_a_folder_it_removes_or_moves() {
         let refusal = refused(&fixture, method, fields);
         assert_eq!(conflicts(&refusal), ["/dir"], "{method}");
     }
+    // Duplicate guard paths must keep the deep check even when a shallow
+    // change of the same name comes first.
+    let changes = SdkValue::List(vec![
+        SdkValue::map([
+            ("op", t("chmod")),
+            ("path", t("/dir")),
+            ("mode", SdkValue::Int(0o750)),
+        ]),
+        SdkValue::map([("op", t("mv")), ("from", t("/dir")), ("to", t("/moved"))]),
+    ]);
+    let refusal = refused(&fixture, "file.apply", vec![("changes", changes), guard()]);
+    assert_eq!(conflicts(&refusal), ["/dir"]);
     // a folder whose children are unchanged moves
     fixture.call(
         "file.mv",
