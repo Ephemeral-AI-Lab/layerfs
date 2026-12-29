@@ -8,7 +8,7 @@
 //! settled. A lost reply keeps the marker unowned (`uncertain: true`), and
 //! a crash leaves the same; read-only calls read `ready` (compaction
 //! artifacts are the engine’s responsibility), while the next call that takes the
-//! record for an operation (or `store.compact`) settles it into `last_op`. The marker refuses
+//! record for an operation (or `store.compact`) checks the engine's evidence. The marker refuses
 //! nothing: the Store's own admission decides what runs beside a
 //! compaction, as before.
 //!
@@ -29,7 +29,7 @@ use crate::admin::open::lease;
 use crate::admin::record::identity;
 use crate::admin::record::identity::Kind;
 use crate::admin::record::intent;
-use crate::admin::record::settle::{self, Settled};
+use crate::admin::record::settle;
 use crate::admin::record::store::{self, StoreRecord, StoreRef};
 use crate::admin::route::executor::{self, Executor};
 use crate::backend::postgresql;
@@ -120,10 +120,9 @@ impl<'a> Marker<'a> {
     /// kept when a live process's operation is on the Store, or when the
     /// record cannot be written: the run goes on either way, the failure
     /// kept for its end.
-    fn begin(home: &'a Path, store: &'a str) -> Self {
-        crate::admin::stage::stage!("store.compact", "BeforeMarker", false);
+    fn begin_locked(home: &'a Path, store: &'a str, record: &StoreRecord) -> Self {
         let mut marker = Marker::of(home, store, None);
-        let marked = intent::mark(home, store, intent::COMPACT, "mark", SdkValue::Null);
+        let marked = intent::mark_locked(home, record, intent::COMPACT, "mark", SdkValue::Null);
         marker.op = marker.note(marked).flatten();
         marker
     }
@@ -196,20 +195,26 @@ impl<'a> Marker<'a> {
 /// Read the engine's status for liveness and phase. Only the engine
 /// adopts the interrupted rebuild and accounts for its artifacts. A
 /// records-only maintenance probe leaves remote evidence untouched.
-pub(crate) fn settle(home: &Path, record: &StoreRecord, op: &Op, reach: Reach) -> settle::Decided {
+pub(crate) fn recover(
+    home: &Path,
+    record: &StoreRecord,
+    op: &Op,
+    reach: Reach,
+) -> Result<Decision<StoreRecord>, SdkRefusal> {
     let store = record.name();
-    let settled = |phase: Option<&str>| {
-        let record = match phase {
-            Some(phase) => record.clone().with(
-                layerfs_home::record::intent::FIELD,
-                op.clone().at(phase).to_record().clone(),
-            ),
-            None => record.clone().without(layerfs_home::record::intent::FIELD),
-        };
-        Ok(Decision::Before(Settled {
-            record,
-            left: Vec::new(),
-        }))
+    let settled = || {
+        // Home and engine IDs are independent. The engine may already
+        // describe another home's run. Only trust this caller's progress.
+        if op.uncertain() && op.phase() == "mark" {
+            return Ok(Decision::After(
+                record.clone().without(layerfs_home::record::intent::FIELD),
+            ));
+        }
+        Ok(Decision::Before(record.clone().settle_op_as(
+            op,
+            "stopped",
+            layerfs_home::disk::now_ms(),
+        )))
     };
     let cannot = |why: &str| Ok(Decision::CannotTell(settle::busy(store, op, why)));
     let running = || {
@@ -238,7 +243,10 @@ pub(crate) fn settle(home: &Path, record: &StoreRecord, op: &Op, reach: Reach) -
                 .filter(|phase| layerfs_persistence::SQLITE_COMPACT_PHASES.contains(phase));
             match status.get_text("state") {
                 Some("busy") => running(),
-                _ => settled(phase),
+                Some("unresolved") if phase.is_some() => settled(),
+                Some("idle") => settled(),
+                None if status == SdkValue::Null => settled(),
+                _ => cannot("its worker returned an unrecognized compaction status"),
             }
         }
         StoreRef::Postgres { .. } => {
@@ -246,19 +254,11 @@ pub(crate) fn settle(home: &Path, record: &StoreRecord, op: &Op, reach: Reach) -
                 return cannot("its run is read on its PostgreSQL server");
             }
             let url = crate::admin::record::store::url(record)?;
-            match layerfs_persistence::postgresql_compact_status(&url, postgresql::connect::SCHEMA)
-            {
-                Ok(None) => settled(None),
-                Ok(Some(pg_op)) => {
-                    let status = pg_op.status();
-                    let phase = layerfs_persistence::POSTGRES_COMPACT_PHASES
-                        .contains(&status.phase.as_str())
-                        .then_some(status.phase.as_str());
-                    match status.state {
-                        "busy" => running(),
-                        _ => settled(phase),
-                    }
-                }
+            let schema = super::upgrade::postgresql_schema(record)?;
+            match layerfs_persistence::postgresql_compact_status(&url, &schema) {
+                Ok(None) => settled(),
+                Ok(Some(pg_op)) if pg_op.status().state == "busy" => running(),
+                Ok(Some(_)) => settled(),
                 // the server's own error, never `Busy` (N10)
                 Err(error) => Ok(Decision::CannotTell(unanswered(store, op, &error))),
             }
@@ -340,44 +340,30 @@ pub fn compact_with(
     crate::data::project::export::sweep_dead_staging(&home, store, None);
     crate::data::project::record::settle::settle_store_projects(&home, store)
         .inspect_err(note_refusal)?;
-    // Dead Store `op`s settle into `last_op` rather than refusing `Unresolved`;
+    // Dead Store operations are checked against the engine before admission;
     // a live conflict refuses `Busy`, and `note_refusal` only records bounded
     // refusal metrics without altering what is returned.
-    let (_lease, record, fenced) = prepare_compaction(&home, store, Some(&stop_flag))
+    let (_lease, record, marker) = prepare_compaction(&home, store, Some(&stop_flag))
         .map_err(map_stop)
         .inspect_err(note_refusal)?;
-    let planned = match record.store_ref()? {
-        StoreRef::Postgres { .. } => return compact_postgresql(&record, &home, events, store),
-        reference @ StoreRef::Sqlite { .. } => executor::plan(&home, reference),
-    };
-    let executor = match (planned, &fenced) {
-        (Ok(executor), _) => executor,
-        (Err(refusal), None) => return Err(refusal),
-        (Err(refusal), Some(op)) => {
-            let restored = intent::clear(&home, store, op).map_err(|cause| {
-                op.end_in_process();
-                intent::unended(store, op, &cause)
-            });
-            return Err(intent::with_settle(refusal, restored));
-        }
-    };
-    // The marker is this home's, whichever machine runs the rebuild: it is
-    // written here, beside the caller's record, never under a worker's root.
-    let marker = match fenced {
-        Some(op) => Marker::of(&home, store, Some(op)),
-        None => Marker::begin(&home, store),
+    let executor = match record.store_ref()? {
+        StoreRef::Postgres { .. } => return compact_postgresql(&record, marker, events, store),
+        reference @ StoreRef::Sqlite { .. } => match executor::plan(&home, reference) {
+            Ok(executor) => executor,
+            Err(refusal) => return marker.end(Residue::Keep, Err(refusal)),
+        },
     };
     let (outcome, residue) = match executor {
         Executor::Local => {
             let outcome = compact_sqlite(&home, events, (store, IN_THIS_PROCESS), &record);
             let residue = if outcome.is_ok() {
                 Residue::Keep
-            } else if layerfs_persistence::compact_op_status(&paths::store_file(&home, store))
-                .is_some()
-            {
-                Residue::Unresolved
             } else {
-                Residue::Clean
+                let file = paths::store_file(&home, store);
+                match layerfs_persistence::checked_compact_op_status(&file) {
+                    Ok(None) => Residue::Clean,
+                    Ok(Some(_)) | Err(_) => Residue::Unresolved,
+                }
             };
             (outcome, residue)
         }
@@ -415,13 +401,14 @@ pub fn compact_with(
 
 /// Pin the record and fence local cache admission in the same transaction.
 /// A live host cache releases its exact lease behind the exclusive close phase.
-fn prepare_compaction(
-    home: &Path,
-    name: &str,
+fn prepare_compaction<'a>(
+    home: &'a Path,
+    name: &'a str,
     stop: Option<&AtomicBool>,
-) -> Result<(lease::Lease, StoreRecord, Option<Op>), SdkRefusal> {
+) -> Result<(lease::Lease, StoreRecord, Marker<'a>), SdkRefusal> {
     let initial = StoreRecord::of(home, name)?;
     let worker = handoff::observe(home, &initial);
+    crate::admin::stage::stage!("store.compact", "BeforeMarker", false);
     let (lease, record, op, close_worker) = {
         let _store = store::lock_stoppable(home, name, stop)?;
         let record = StoreRecord::of(home, name)?;
@@ -429,7 +416,9 @@ fn prepare_compaction(
         record.unblocked()?;
         handoff::check_fence(&record)?;
         if !handoff::local(home, &record)? {
-            return Ok((lease::claim_unblocked_locked(home, name)?, record, None));
+            let lease = lease::claim_unblocked_locked(home, name)?;
+            let marker = Marker::begin_locked(home, name, &record);
+            return Ok((lease, record, marker));
         }
         record.require_settled()?;
         let verified = Worker::holder(worker.as_ref(), home, name, &record)?;
@@ -468,7 +457,7 @@ fn prepare_compaction(
         (lease, record, op, close_worker)
     };
     handoff::finish_stoppable(home, name, &op, close_worker, None, stop)?;
-    Ok((lease, record, Some(op)))
+    Ok((lease, record, Marker::of(home, name, Some(op))))
 }
 
 /// The worker operation that compacts a sqlite Store on its machine.
@@ -486,13 +475,14 @@ pub fn owner_alive(op: &layerfs_persistence::CompactOpStatus) -> bool {
 
 /// The run `<store>.compact-op` beside Store file `file` records, as
 /// [`crate::admin::maintenance::compact_report::compact_status`] projects it (`state` `busy` while it is
-/// live on this machine, else `unresolved`); `None` when there is none. It
+/// live on this machine, else `unresolved`); null when there is none. It
 /// reads that record only, never the Store or an artifact.
-pub fn recorded_run(file: &Path) -> Option<SdkValue> {
-    let op = layerfs_persistence::compact_op_status(file)?;
-    Some(crate::admin::maintenance::compact_report::compact_status(
-        &op.status(owner_alive(&op)),
-    ))
+pub fn recorded_run(file: &Path) -> Outcome {
+    let op = layerfs_persistence::checked_compact_op_status(file)
+        .map_err(|error| refused("Failed", format!("cannot read compaction marker: {error}")))?;
+    Ok(op.map_or(SdkValue::Null, |op| {
+        super::compact_report::compact_status(&op.status(owner_alive(&op)))
+    }))
 }
 
 /// Refuses `Busy` while `<store>.compact-op` beside Store file `file`
@@ -701,24 +691,24 @@ fn compact_sqlite(
 /// The PostgreSQL engine is always built beside SQLite (#726).
 fn compact_postgresql(
     record: &StoreRecord,
-    home: &Path,
+    mut marker: Marker<'_>,
     events: &mut Events<'_>,
     store: &str,
 ) -> Outcome {
-    let url = crate::admin::record::store::url(record)?;
-    let id = identity::identity_in(record)?;
+    let setup = store::url(record).and_then(|url| Ok((url, identity::identity_in(record)?)));
+    let (url, id) = match setup {
+        Ok(setup) => setup,
+        Err(error) => return marker.end(Residue::Keep, Err(error)),
+    };
     let Kind::Postgresql {
         schema,
         synchronous_commit,
     } = &id.kind
     else {
-        return Err(refused(
-            "Failed",
-            format!("Store {store} is not a PostgreSQL Store"),
-        ));
+        let error = refused("Failed", format!("Store {store} is not a PostgreSQL Store"));
+        return marker.end(Residue::Keep, Err(error));
     };
     let selection = postgresql::open::selection(&url, schema, synchronous_commit);
-    let mut marker = Marker::begin(home, store);
     if events.stopped() {
         let refusal = stopped(Some("mark"), false, None);
         return marker.end(Residue::Keep, Err(refusal));

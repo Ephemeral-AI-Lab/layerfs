@@ -459,6 +459,115 @@ fn killed_worker_releases_file_protection_without_lease_cleanup() {
 }
 
 #[test]
+fn caller_death_during_worker_maintenance_does_not_release_the_file() {
+    use layerfs_home::lock::entity;
+    use layerfs_store::admin::maintenance::compact;
+    use layerfs_store::backend::sqlite::step_request::{StepFrame, StoreStep};
+    use layerfs_store::backend::sqlite::step_run;
+    use std::io::{BufRead, BufReader, Read};
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    const ROLE: &str = "LAYERFS_TEST_MAINTENANCE_ROLE";
+    const HOME: &str = "LAYERFS_TEST_MAINTENANCE_HOME";
+    const WAIT: Duration = Duration::from_secs(15);
+    if let Ok(role) = std::env::var(ROLE) {
+        let home = PathBuf::from(std::env::var_os(HOME).unwrap());
+        if role != "worker" {
+            let _lease = layerfs_store::admin::open::lease::hold(&home, "shop").unwrap();
+            println!("CALL {role}");
+            let _ = std::io::stdin().read(&mut [0]);
+            return;
+        }
+        let root = home.with_file_name("data");
+        let mut pipe = std::io::stdin().lock();
+        let op = pipe
+            .by_ref()
+            .lines()
+            .find_map(|line| line.unwrap().strip_prefix("CALL ").map(str::to_owned))
+            .unwrap();
+        let args = SdkValue::map([
+            ("store", t("shop")),
+            ("store_record", store_record(&home)),
+            ("op", t("op-guard")),
+        ]);
+        let mut progress = |_| {
+            println!("IN_PROGRESS");
+            // The caller's last descriptor closes only when it is killed.
+            assert_eq!(pipe.read(&mut [0]).unwrap(), 0);
+            println!("CALLER_GONE");
+            std::thread::park_timeout(WAIT);
+            Err(layerfs_home::reply::outcome::refused(
+                "Unknown",
+                "caller gone",
+            ))
+        };
+        let answer = match op.as_str() {
+            "upgrade" => layerfs_store::upgrade::in_worker(&root, &args, &mut progress),
+            "compact" => compact::in_worker(&root, &args, &mut progress),
+            _ => unreachable!(),
+        };
+        panic!("worker exited before kill: {answer:?}");
+    }
+
+    for op in ["upgrade", "compact"] {
+        let fixture = placed(op, |_, _| {});
+        let root = &fixture.root;
+        let start = |role, stdin| {
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "caller_death_during_worker_maintenance_does_not_release_the_file",
+                    "--nocapture",
+                ])
+                .env(ROLE, role)
+                .env(HOME, &fixture.home)
+                .stdin(stdin)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let mut caller = start(op, Stdio::piped());
+        let mut worker = start("worker", caller.stdout.take().unwrap().into());
+        let stdout = worker.stdout.take().unwrap();
+        let (send, ready) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let line = line.unwrap();
+                if line == "IN_PROGRESS" || line == "CALLER_GONE" {
+                    send.send(line).unwrap();
+                }
+            }
+        });
+        assert_eq!(ready.recv_timeout(WAIT).unwrap(), "IN_PROGRESS");
+        caller.kill().unwrap();
+        caller.wait().unwrap();
+        assert_eq!(ready.recv_timeout(WAIT).unwrap(), "CALLER_GONE");
+        let path = root.join("store/.shop.users.lock");
+        let exclusive = || entity::try_current(&path, true).unwrap();
+        assert!(exclusive().is_none(), "{op}");
+        let lease = paths::lease_dir(root, "shop").join(worker.id().to_string());
+        std::fs::remove_file(lease).unwrap();
+        let results = [StoreStep::Retire, StoreStep::Remove].map(|step| {
+            let frame = StepFrame::on("shop", step);
+            step_run::run(root, &frame)
+        });
+        worker.kill().unwrap();
+        worker.wait().unwrap();
+        for result in results {
+            // A live compaction may refuse the step before the users lock.
+            let refusal = result.unwrap_err();
+            assert!(
+                matches!(refusal.code.as_str(), "Busy" | "InUse"),
+                "{op}: {refusal:?}"
+            );
+        }
+        assert!(exclusive().is_some(), "{op}");
+        fixture.remove();
+    }
+}
+
+#[test]
 fn guest_upgrade_and_live_file_steps_exclude_each_other_even_if_progress_is_lost() {
     use layerfs_home::lock::entity;
     use layerfs_store::backend::sqlite::step_request::{StepFrame, StoreStep};

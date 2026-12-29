@@ -226,6 +226,7 @@ layerfs-persistence	history	fused_commit::postgresql_lost_backend_without_start_
 layerfs-persistence	history	sent_ahead::postgresql_a_connection_cut_at_any_message_is_an_unknown_outcome	30.6
 layerfs-persistence	history	sent_ahead::postgresql_answers_a_script_as_sqlite	8.0
 layerfs-persistence	history	sent_ahead::postgresql_round_trips_of_a_relation	0.9
+layerfs-persistence	metadata	assignment::backed_assignments_reuse_links_across_the_record_boundary	4.5
 layerfs-persistence	postgresql	alone_message::a_block_cut_at_every_message	5.4
 layerfs-persistence	postgresql	alone_message::a_return_cut_at_every_message	5.3
 layerfs-persistence	postgresql	alone_message::writers_at_the_same_time_get_ids_of_their_own	0.6

@@ -1,4 +1,7 @@
-//! Store leases (H §7.8): every process that uses a Store holds
+//! Store users (H §7.8): a local opener, native cache or guest worker
+//! holds a shared lock outside the replaceable Store directory until
+//! the last close. Maintenance tries the same lock exclusively, once.
+//! For mixed builds every opener also holds
 //! `store/<name>/open/<pid>`: the process that opens it (a PostgreSQL
 //! Store's too), or, for a Store behind a worker, the host process that
 //! sends it calls. A lease is taken under the Store's lock (#536 §8) after
@@ -24,8 +27,14 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// One shared path per process lease, with the worker guard if acquired.
-static HELD: Mutex<BTreeMap<Arc<Path>, Option<EntityLock>>> = Mutex::new(BTreeMap::new());
+/// The guard lives in the registry through the final PID file unlink.
+/// An exclusive operation must never admit a reader via the same PID.
+struct Holder {
+    _users: Option<EntityLock>,
+    shared: bool,
+}
+
+static HELD: Mutex<BTreeMap<Arc<Path>, Holder>> = Mutex::new(BTreeMap::new());
 const HOST_WORKER: &str = "host-worker";
 
 /// One use of a Store's lease; the last drop in this process removes it.
@@ -100,21 +109,37 @@ pub(crate) fn claim_unblocked_locked(home: &Path, store: &str) -> Result<Lease, 
     hold_locked(home, store)
 }
 
-/// Holds Store `store`'s lease under `root` with no record check: the
-/// caller holds the Store's lock, or is a worker under its own root.
+/// Shared lifetime of an opener already admitted under the Store lock.
 pub fn hold_locked(root: &Path, store: &str) -> Result<Lease, SdkRefusal> {
-    hold_role_locked(root, store, None, false)
+    hold_role_locked(root, store, Role::Reader)
+}
+
+/// The caller has closed its cache and checked legacy leases under lock.
+pub(crate) fn hold_exclusive_locked(root: &Path, store: &str) -> Result<Lease, SdkRefusal> {
+    hold_role_locked(root, store, Role::Exclusive)
+}
+
+/// For coordinators whose actual file steps acquire the exclusive lock
+/// on the machine touching the file, or a worker already holding it.
+pub(crate) fn hold_step_locked(root: &Path, store: &str) -> Result<Lease, SdkRefusal> {
+    hold_role_locked(root, store, Role::Step)
 }
 
 /// A worker has no host record lock. Keep protection through the last
 /// cached use, including after the caller disappears.
 pub fn hold_worker(root: &Path, store: &str) -> Result<Lease, SdkRefusal> {
-    hold_role_locked(root, store, None, true)
+    hold_locked(root, store)
 }
 
 /// Pin an existing Store for a diagnostic without claiming a PID lease.
 pub fn probe(root: &Path, store: &str) -> Result<EntityLock, SdkRefusal> {
     users_lock(root, store, false)
+}
+
+/// After checking legacy leases under the Store lock, keep the kernel
+/// guard until the Store directory or login record has been removed.
+pub(crate) fn exclude_locked(root: &Path, store: &str) -> Result<EntityLock, SdkRefusal> {
+    users_lock(root, store, true)
 }
 
 /// One gate for conversion and live SQLite file steps. Only a raw piece
@@ -167,34 +192,41 @@ fn users_lock(root: &Path, store: &str, exclusive: bool) -> Result<EntityLock, S
 
 /// Acquires a native worker cache lease while holding the Store record lock.
 pub(crate) fn hold_host_locked(root: &Path, store: &str) -> Result<Lease, SdkRefusal> {
-    hold_role_locked(root, store, Some(HOST_WORKER), false)
+    hold_role_locked(root, store, Role::HostWorker)
 }
 
-fn hold_role_locked(
-    root: &Path,
-    store: &str,
-    role: Option<&str>,
-    worker: bool,
-) -> Result<Lease, SdkRefusal> {
+enum Role {
+    Reader,
+    HostWorker,
+    Exclusive,
+    Step,
+}
+
+fn hold_role_locked(root: &Path, store: &str, role: Role) -> Result<Lease, SdkRefusal> {
     let dir = paths::lease_dir(root, store);
     let path = dir.join(std::process::id().to_string());
     let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((existing, users)) = held.get_key_value(path.as_path()) {
-        let path = existing.clone();
-        if worker && users.is_none() {
-            held.insert(path.clone(), Some(users_lock(root, store, false)?));
+    let shared = matches!(role, Role::Reader | Role::HostWorker);
+    if let Some((existing, holder)) = held.get_key_value(path.as_path()) {
+        if !shared || !holder.shared {
+            return Err(refused("InUse", format!("Store {store} is in use here")));
         }
-        return Ok(Lease { path: Some(path) });
+        return Ok(Lease {
+            path: Some(existing.clone()),
+        });
     }
-    let users = worker.then(|| users_lock(root, store, false)).transpose()?;
+    let users = match role {
+        Role::Step => None,
+        _ => Some(users_lock(root, store, !shared)?),
+    };
     disk::private_dir(&dir)?;
     let mut text = disk::now_ms().to_string();
     if let Some((start, boot)) = me() {
         text.push_str(&format!(" {start} {boot:032x}"));
     }
-    if let Some(role) = role {
+    if matches!(role, Role::HostWorker) {
         text.push(' ');
-        text.push_str(role);
+        text.push_str(HOST_WORKER);
     }
     text.push('\n');
     if let Err(error) = std::fs::write(&path, text) {
@@ -203,7 +235,13 @@ fn hold_role_locked(
         return Err(failed(error));
     }
     let path: Arc<Path> = path.into();
-    held.insert(path.clone(), users);
+    held.insert(
+        path.clone(),
+        Holder {
+            _users: users,
+            shared,
+        },
+    );
     Ok(Lease { path: Some(path) })
 }
 

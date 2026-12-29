@@ -725,6 +725,7 @@ pub(crate) fn forget_unread(
     }
     now.require_settled()?;
     (related.store_idle)(home, name)?;
+    let _users = crate::admin::open::lease::exclude_locked(home, name)?;
     std::fs::remove_file(paths::store_record(home, name)).map_err(failed)?;
     let projects = paths::store_dir(home, name).join("project");
     match std::fs::remove_dir_all(projects) {

@@ -294,7 +294,9 @@ fn exercise(arm: Arm) {
         "s",
         &SettledExpect {
             call: "store.compact",
-            phase: Some("mark"),
+            // The home marker is identical on both sides of the swap.
+            // Neither the record nor store.get can claim a stopped phase.
+            phase: None,
             committed: arm.installed,
             machine: Some(HOST_MACHINE),
             retired: None,

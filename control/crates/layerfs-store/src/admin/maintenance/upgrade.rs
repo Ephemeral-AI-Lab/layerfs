@@ -26,7 +26,7 @@ use crate::admin::host_worker::handoff;
 use crate::admin::open::lease;
 use crate::admin::record::intent;
 use crate::admin::record::leftovers::{self, Caller, Kinds, When};
-use crate::admin::record::settle::{Decided, Kind, Settled};
+use crate::admin::record::settle::Kind;
 use crate::admin::record::store::{StoreRecord, StoreRef};
 use crate::admin::route::executor::{self, Executor, Worker};
 use crate::backend::sqlite::family;
@@ -100,8 +100,9 @@ pub fn upgrade_with(
     let stop_flag = events.stop().share();
     let planned = StoreRecord::of(home, store)?;
     planned.admit_machine(home)?;
-    let postgres = matches!(planned.store_ref()?, StoreRef::Postgres { .. });
-    if let Executor::Worker(mut worker) = executor::plan(home, planned.store_ref()?)? {
+    let reference = planned.store_ref()?;
+    let postgres = matches!(reference, StoreRef::Postgres { .. });
+    if let Executor::Worker(mut worker) = executor::plan(home, reference)? {
         worker.ready()?;
     }
     // a staged Init copy goes after the run, on the upgraded Store
@@ -111,8 +112,6 @@ pub fn upgrade_with(
     };
     leftovers::clean(home, store, caller, Some(&stop_flag))
         .map_err(|r| stop_as(planned.sqlite_machine(), r))?;
-    let seen = StoreRecord::of(home, store)?;
-    let where_machine = seen.sqlite_machine().map(str::to_owned);
     crate::admin::stage::stage!("store.upgrade", "BeforeAdmission", events.stopped());
     let op = Op::begin(intent::UPGRADE, "check", SdkValue::Null)?;
     // the record as re-read under the locks decides everything after:
@@ -126,10 +125,19 @@ pub fn upgrade_with(
     };
     let (record, worker) = if postgres {
         (
-            crate::backend::postgresql::family::begin(home, store, &op, related, check)?,
+            crate::backend::postgresql::family::begin(
+                home,
+                store,
+                &op,
+                related,
+                Some(&stop_flag),
+                check,
+            )
+            .map_err(|r| stop_as(None, r))?,
             None,
         )
     } else {
+        let seen = StoreRecord::of(home, store)?;
         let worker = handoff::observe(home, &seen);
         family::begin_maintenance_stoppable(
             home,
@@ -140,10 +148,10 @@ pub fn upgrade_with(
             Some(&stop_flag),
             check,
         )
-        .map_err(|r| stop_as(where_machine.as_deref(), r))?
+        .map_err(|r| stop_as(seen.sqlite_machine(), r))?
     };
     drop(planned);
-    drop(seen);
+    let where_machine = record.sqlite_machine();
     handoff::finish_stoppable(
         home,
         store,
@@ -152,7 +160,7 @@ pub fn upgrade_with(
         Some(related),
         Some(&stop_flag),
     )
-    .map_err(|r| stop_as(where_machine.as_deref(), r))?;
+    .map_err(|r| stop_as(where_machine, r))?;
     let mut run = Run {
         home,
         store,
@@ -167,16 +175,17 @@ pub fn upgrade_with(
         }
         let _lease = match store_ref {
             StoreRef::Postgres { .. } => {
-                crate::backend::postgresql::family::settle(home, &record, related)?
+                crate::backend::postgresql::family::settle(home, &record, related, Some(&stop_flag))
+                    .map_err(|r| stop_as(None, r))?
             }
             StoreRef::Sqlite { .. } => {
                 family::settle_stoppable(home, store, related, &run.op, Some(&stop_flag))
-                    .map_err(|r| stop_as(where_machine.as_deref(), r))?
+                    .map_err(|r| stop_as(where_machine, r))?
             }
         };
         let gate = if postgres { "convert" } else { "commit" };
         intent::advance_stop(home, store, &mut run.op, gate, Some(&stop_flag))
-            .map_err(|r| stop_as(where_machine.as_deref(), r))?;
+            .map_err(|r| stop_as(where_machine, r))?;
         match (store_ref, executor) {
             (StoreRef::Postgres { .. }, _) => {
                 let url = crate::admin::record::store::url(&record)?;
@@ -192,11 +201,8 @@ pub fn upgrade_with(
             (StoreRef::Sqlite { .. }, Executor::Local) => {
                 // the file here: a compaction live beside it is `Busy`; a
                 // worker checks the file under its own root
-                crate::admin::maintenance::compact::refuse_while_running(
-                    &paths::store_file(home, store),
-                    store,
-                )?;
                 let path = paths::store_file(home, store);
+                crate::admin::maintenance::compact::refuse_while_running(&path, store)?;
                 let request = UpgradeRequest {
                     cancel: &stop_flag,
                     failpoint: crash_failpoint(),
@@ -385,13 +391,25 @@ impl Run<'_> {
 /// F3). The header of a Store here is read on every reach; one on a
 /// worker or a PostgreSQL server is read only by a write call
 /// ([`Reach::Calls`]), and one it cannot reach keeps the `op` (S3).
-pub(crate) fn settle(home: &Path, record: &StoreRecord, op: &Op, reach: Reach) -> Decided {
+pub(crate) fn recover(
+    home: &Path,
+    record: &StoreRecord,
+    op: &Op,
+    reach: Reach,
+) -> Result<Decision<StoreRecord>> {
     let store = record.name();
+    let before = || {
+        Ok(Decision::Before(record.clone().settle_op_as(
+            op,
+            "stopped",
+            layerfs_home::disk::now_ms(),
+        )))
+    };
     let by = |status: FormatStatus| match status {
-        FormatStatus::Current | FormatStatus::Newer => Ok(Decision::After(Settled::kept(record))),
-        FormatStatus::Outdated | FormatStatus::Unsupported => {
-            Ok(Decision::Before(Settled::kept(record)))
+        FormatStatus::Current | FormatStatus::Newer => {
+            Ok(Decision::After(record.clone().finish_op(op.name())))
         }
+        FormatStatus::Outdated | FormatStatus::Unsupported => before(),
     };
     let cannot = |why: &str| {
         Ok(Decision::CannotTell(crate::admin::record::settle::busy(
@@ -400,9 +418,7 @@ pub(crate) fn settle(home: &Path, record: &StoreRecord, op: &Op, reach: Reach) -
     };
     let store_ref = record.store_ref()?;
     match store_ref {
-        StoreRef::Postgres { .. } if op.phase() != "convert" => {
-            Ok(Decision::Before(Settled::kept(record)))
-        }
+        StoreRef::Postgres { .. } if op.phase() != "convert" => before(),
         StoreRef::Postgres { .. } if reach == Reach::Records => {
             cannot("its format is read on its PostgreSQL server")
         }
@@ -413,9 +429,7 @@ pub(crate) fn settle(home: &Path, record: &StoreRecord, op: &Op, reach: Reach) -
                 Err(error) => Ok(Decision::CannotTell(refusal(error, "convert", None))),
             }
         }
-        StoreRef::Sqlite { .. } if op.phase() != "commit" => {
-            Ok(Decision::Before(Settled::kept(record)))
-        }
+        StoreRef::Sqlite { .. } if op.phase() != "commit" => before(),
         StoreRef::Sqlite { .. } => match executor::plan(home, store_ref) {
             Ok(Executor::Local) => match sqlite_format(&paths::store_file(home, store)) {
                 Ok(format) => by(format.status),
@@ -673,7 +687,7 @@ pub fn in_worker(
     crate::admin::open::close::close(&file)?;
     let _users = lease::exclusive(root, store, lease::Access::Upgrade(upgrade_receipt(op)))?;
     crate::admin::maintenance::compact::refuse_while_running(&file, store)?;
-    let _lease = lease::hold_locked(root, store)?;
+    let _lease = lease::hold_step_locked(root, store)?;
     let running = Running::register(op)?;
     let mut sink = |event| {
         let _ = events(event);

@@ -170,7 +170,7 @@ pub(crate) fn remove_kind(record: StoreRecord, kind: Kind) -> StoreRecord {
     }
 }
 
-fn decide(home: &Path, record: &StoreRecord, op: &Op, reach: Reach) -> Decided {
+fn decide(record: &StoreRecord, op: &Op) -> Decided {
     if op.phase() == intent::WORKER_CLOSE {
         // The exact worker lease must be checked at publication.
         return Ok(Decision::Before(Settled::kept(record)));
@@ -178,14 +178,20 @@ fn decide(home: &Path, record: &StoreRecord, op: &Op, reach: Reach) -> Decided {
     match op.name() {
         name if intent::is_move(name) => crate::backend::sqlite::move_leftover::settle(record, op),
         intent::REMOVE => Ok(Decision::Before(removed(record, op))),
-        intent::COMPACT => crate::admin::maintenance::compact::settle(home, record, op, reach),
-        intent::UPGRADE => crate::admin::maintenance::upgrade::settle(home, record, op, reach),
         intent::CREATE => Ok(Decision::Before(Settled::kept(record))),
         _ => Ok(Decision::CannotTell(busy(
             record.name(),
             op,
             "this version does not recognize the operation",
         ))),
+    }
+}
+
+fn resolved<T>(decision: Decision<T>, reach: Reach) -> Result<Option<T>> {
+    match decision {
+        Decision::CannotTell(_) if reach == Reach::Records => Ok(None),
+        Decision::CannotTell(error) | Decision::Live(error) => Err(error),
+        Decision::Before(value) | Decision::After(value) => Ok(Some(value)),
     }
 }
 
@@ -220,12 +226,27 @@ fn recover(
     if !close && matches!(op.name(), intent::BACKUP | intent::RESTORE) {
         return crate::backup::jobs::restore_settle::recover(home, read, &op, reach, stop);
     }
-    let decision = decide(home, &read, &op, reach)?;
-    let upgraded = op.name() == intent::UPGRADE && matches!(decision, Decision::After(_));
-    let change = match decision {
-        Decision::CannotTell(_) if reach == Reach::Records => return Ok(Some(read)),
-        Decision::CannotTell(error) | Decision::Live(error) => return Err(error),
-        Decision::Before(change) | Decision::After(change) => change,
+    // Engine maintenance owns its result. Only the locked compare and
+    // publication are shared with the operations that leave copies behind.
+    let next = match op.name() {
+        intent::COMPACT if !close => resolved(
+            crate::admin::maintenance::compact::recover(home, &read, &op, reach)?,
+            reach,
+        )?,
+        intent::UPGRADE if !close => resolved(
+            crate::admin::maintenance::upgrade::recover(home, &read, &op, reach)?,
+            reach,
+        )?,
+        _ => resolved(decide(&read, &op)?, reach)?.map(|change| {
+            let mut record = change.record.settle_op_as(&op, "stopped", disk::now_ms());
+            for item in change.left {
+                record = add_leftover(record, item);
+            }
+            record
+        }),
+    };
+    let Some(record) = next else {
+        return Ok(Some(read));
     };
     let _store = store::lock_stoppable(home, name, stop)?;
     let Some(now) = StoreRecord::read(home, name)? else {
@@ -252,17 +273,6 @@ fn recover(
                 Reach::Calls => Err(error),
             };
         }
-    }
-    let mut record = if upgraded {
-        change.record.finish_op(op.name())
-    } else {
-        let ended = change.record.op().filter(|held| held.id() == op.id());
-        change
-            .record
-            .settle_op_as(ended.as_ref().unwrap_or(&op), "stopped", disk::now_ms())
-    };
-    for item in change.left {
-        record = add_leftover(record, item);
     }
     record.write(home)?;
     Op::clear_ended_in_process(op.id());

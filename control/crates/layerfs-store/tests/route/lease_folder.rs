@@ -117,11 +117,13 @@ fn an_exclusive_operation_runs_in_this_process_once_the_fault_is_repaired() {
     std::fs::remove_file(&folder).unwrap();
     let op = intent::begin(&home.0, "shop", intent::REMOVE, "check", SdkValue::Null).unwrap();
     family::begin(&home.0, "shop", &op, related(), |_| Ok(())).unwrap();
-    match family::settle(&home.0, "shop", related(), &op) {
-        Ok(_lease) => {}
-        Err(refusal) => panic!(
-            "the exclusive operation was refused: {} {}",
-            refusal.code, refusal.message
-        ),
-    }
+    let reader = lease::probe(&home.0, "shop").unwrap();
+    let blocked = family::settle(&home.0, "shop", related(), &op).unwrap_err();
+    assert_eq!(blocked.code, "InUse");
+    drop(reader);
+    let guard = family::settle(&home.0, "shop", related(), &op).unwrap();
+    assert!(!home.lease_file().exists());
+    assert_eq!(lease::probe(&home.0, "shop").unwrap_err().code, "InUse");
+    drop(guard);
+    lease::probe(&home.0, "shop").unwrap();
 }
