@@ -33,6 +33,35 @@ fn run_case_within(
     wait: Duration,
     before: impl FnOnce(),
 ) -> (String, MountPhase) {
+    let mounter = Mounter {
+        mount: Helper::words("true").unwrap(),
+        force: helper,
+        flush: None,
+    };
+    with_binding(label, mounter, wait, |service, token| {
+        service.execute_control(&Request::Attach(token)).unwrap();
+        before();
+        let reply = format!("{:?}", force(service, token));
+        let phase = match service.execute_control(&Request::Status(token)) {
+            Ok(done) => match done.reply {
+                Reply::Status(status) => status.kernel.unwrap().phase,
+                other => panic!("{other:?}"),
+            },
+            Err(_) => MountPhase::Unattached,
+        };
+        (reply, phase)
+    })
+}
+
+fn with_binding<T>(
+    label: &str,
+    mounter: Mounter,
+    wait: Duration,
+    check: impl FnOnce(
+        &layerfs_daemon::workspace::Service,
+        layerfs_protocol::daemon::WorkspaceToken,
+    ) -> T,
+) -> T {
     let base = base(label);
     fs::create_dir_all(base.join("src")).unwrap();
     fs::create_dir_all(base.join("mounts")).unwrap();
@@ -42,16 +71,7 @@ fn run_case_within(
         &base.join("work"),
         Duration::from_secs(5),
     );
-    let mut config = ExportServingConfig::new(
-        base.join("mounts"),
-        501,
-        20,
-        Mounter {
-            mount: Helper::words("true").unwrap(),
-            force: helper,
-            flush: None,
-        },
-    );
+    let mut config = ExportServingConfig::new(base.join("mounts"), 501, 20, mounter);
     assert_eq!(config.helper_wait, HELPER_WAIT, "the default deadline");
     config.helper_wait = wait;
     let service = rig.service(Arc::new(ExportServing::start(config)));
@@ -66,23 +86,53 @@ fn run_case_within(
         Reply::Bound { token, .. } => token,
         other => panic!("{other:?}"),
     };
-    service.execute_control(&Request::Attach(token)).unwrap();
-    before();
-    let reply = format!("{:?}", force(&service, token));
-    let phase = match service.execute_control(&Request::Status(token)) {
-        Ok(done) => match done.reply {
-            Reply::Status(status) => status.kernel.unwrap().phase,
-            other => panic!("{other:?}"),
-        },
-        Err(_) => MountPhase::Unattached,
-    };
+    let result = check(&service, token);
     // No actual kernel mount exists in this fixture. The entry keeps its
     // export until drop.
     drop(service);
     drop(rig);
     fs::remove_dir_all(base).unwrap();
-    (reply, phase)
+    result
 }
+
+#[test]
+fn timed_out_attach_never_claims_ready_or_runs_detach() {
+    let label = "attach-timeout";
+    let marker = base(label).join("detach");
+    let mounter = Mounter {
+        mount: Helper::words("sleep 20").unwrap(),
+        force: Helper(vec!["touch".into(), marker.to_str().unwrap().into()]),
+        flush: None,
+    };
+    with_binding(
+        label,
+        mounter,
+        Duration::from_millis(300),
+        |service, token| {
+            let error = service
+                .execute_control(&Request::Attach(token))
+                .unwrap_err()
+                .wire();
+            assert_eq!(error.code, ControlCode::Unknown);
+            assert_eq!(error.phase, "attach:mount");
+            let Reply::Status(status) = service
+                .execute_control(&Request::Status(token))
+                .unwrap()
+                .reply
+            else {
+                panic!("expected workspace status");
+            };
+            assert!(status.broken.is_some());
+            let kernel = status.kernel.unwrap();
+            assert_eq!(kernel.phase, MountPhase::Attaching);
+            assert!(kernel.ready.is_none() && !kernel.detached);
+            never_asked_again(&force(service, token).unwrap_err());
+            assert!(!marker.exists());
+            assert!(service.export_held(token).is_some());
+        },
+    );
+}
+
 #[test]
 fn exited_helper_does_not_wait_for_a_descendants_pipe_eof() {
     let root = base("pipe-holder");

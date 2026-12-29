@@ -88,7 +88,7 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-fn mount_and_write(fixture: &Fixture, id: u8, writes: usize) -> WorkspaceToken {
+fn bind(fixture: &Fixture, id: u8) -> WorkspaceToken {
     let bound = fixture
         .service
         .execute_control(&Request::Mount {
@@ -102,6 +102,11 @@ fn mount_and_write(fixture: &Fixture, id: u8, writes: usize) -> WorkspaceToken {
     let Reply::Bound { token, .. } = bound.reply else {
         panic!("unexpected mount reply: {:?}", bound.reply);
     };
+    token
+}
+
+fn mount_and_write(fixture: &Fixture, id: u8, writes: usize) -> WorkspaceToken {
+    let token = bind(fixture, id);
     let operation = fixture.service.operation(token).unwrap();
     let route = operation.workspace().route();
     let source = operation
@@ -769,4 +774,53 @@ fn nfs_call_panic_breaks_only_its_workspace() {
     until("both Workspaces closed", || service.workspaces() == Some(0));
     drop(service);
     sdk.cleanup();
+}
+
+#[test]
+fn interrupted_attach_never_becomes_a_clean_unattached_binding() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut fixture = Fixture::new("daemon-fault-attach-unknown");
+    let config = ExportServingConfig::new(
+        fixture.sdk.host.directory.join("mounts"),
+        501,
+        20,
+        Mounter {
+            mount: Helper(vec!["false".into()]),
+            force: Helper(vec!["false".into()]),
+            flush: None,
+        },
+    );
+    fixture.service = Service::with_export(
+        fixture.sdk.service.store.clone(),
+        &fixture.sdk.owner,
+        Arc::new(ExportServing::start(config)),
+    );
+    let token = bind(&fixture, 13);
+    let call = |request| {
+        fixture
+            .service
+            .execute_control(&request)
+            .map(|done| done.reply)
+    };
+    let fault = arm(FaultPoint::AttachMount);
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(Request::Attach(
+            token
+        ))))
+        .is_err()
+    );
+    drop(fault);
+    let Reply::Status(status) = call(Request::Status(token)).unwrap() else {
+        panic!("missing status")
+    };
+    assert_eq!(status.activity, Activity::Uncertain);
+    let mount = status.kernel.unwrap();
+    assert_eq!(mount.phase, layerfs_protocol::daemon::MountPhase::Attaching);
+    assert!(!mount.detached && mount.ready.is_none());
+    assert!(call(Request::Attach(token)).is_err());
+    assert!(call(Request::ReleaseUnattached(token)).is_err());
+    let refusal = call(Request::RevokeForUnmount(token)).unwrap_err().wire();
+    assert_eq!(refusal.code, ControlCode::Unknown);
+    assert_eq!(refusal.phase, "force:admission");
+    fixture.cleanup();
 }

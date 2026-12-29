@@ -387,16 +387,15 @@ impl Service {
         if !binding.writeback {
             return None;
         }
-        match &binding.kernel {
-            #[cfg(target_os = "linux")]
-            super::kernel::Kernel::Ready(attached) => {
-                let invalidator = attached.session.invalidator()?;
-                Some(Arc::new(move |parent, name: &[u8]| {
-                    let _ = invalidator.entry_bytes(parent, name);
-                }))
-            }
-            _ => None,
+        #[cfg(target_os = "linux")]
+        {
+            let invalidator = binding.kernel.session()?.invalidator()?;
+            Some(Arc::new(move |parent, name: &[u8]| {
+                let _ = invalidator.entry_bytes(parent, name);
+            }))
         }
+        #[cfg(not(target_os = "linux"))]
+        None
     }
     /// Whether the bound Workspace is mounted with writeback, and its
     /// Workspace and mount directory while that mount serves.
@@ -406,14 +405,13 @@ impl Service {
         if !binding.writeback {
             return Ok((false, None));
         }
-        let serving = match &binding.kernel {
-            #[cfg(target_os = "linux")]
-            super::kernel::Kernel::Ready(attached) => Some((
-                binding.workspace.clone(),
-                attached.session.directory().to_path_buf(),
-            )),
-            _ => None,
-        };
+        #[cfg(target_os = "linux")]
+        let serving = binding
+            .kernel
+            .session()
+            .map(|session| (binding.workspace.clone(), session.directory().to_path_buf()));
+        #[cfg(not(target_os = "linux"))]
+        let serving = None;
         Ok((true, serving))
     }
     /// Takes the serials the write-out record holds.
@@ -423,11 +421,13 @@ impl Service {
     ) -> Result<(Arc<BoundWorkspace>, Vec<u64>), Failure> {
         let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
         let binding = bound_mut(&mut entries, token)?;
-        let failed = match &binding.kernel {
-            #[cfg(target_os = "linux")]
-            super::kernel::Kernel::Ready(attached) => attached.session.take_writeout_failures(),
-            _ => Vec::new(),
-        };
+        #[cfg(target_os = "linux")]
+        let failed = binding
+            .kernel
+            .session()
+            .map_or_else(Vec::new, |session| session.take_writeout_failures());
+        #[cfg(not(target_os = "linux"))]
+        let failed = Vec::new();
         Ok((binding.workspace.clone(), failed))
     }
     /// One drain `fsync`'s answer. A failed one is recorded at once, so a
@@ -446,16 +446,14 @@ impl Service {
             drained.unflushed.push(serial);
         }
         let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
-        match &bound(&entries, token)?.kernel {
-            #[cfg(target_os = "linux")]
-            super::kernel::Kernel::Ready(attached) => {
-                if answered {
-                    attached.session.writeout_flushed(serial);
-                } else {
-                    attached.session.record_writeout_failure(serial);
-                }
+        let _binding = bound(&entries, token)?;
+        #[cfg(target_os = "linux")]
+        if let Some(session) = _binding.kernel.session() {
+            if answered {
+                session.writeout_flushed(serial);
+            } else {
+                session.record_writeout_failure(serial);
             }
-            _ => {}
         }
         Ok(())
     }
@@ -479,30 +477,26 @@ impl Service {
         named: &[u64],
     ) -> Result<(), Failure> {
         let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
-        match &bound(&entries, token)?.kernel {
-            #[cfg(target_os = "linux")]
-            super::kernel::Kernel::Ready(attached) => {
-                attached.session.settle_writeouts(running, named);
-            }
-            _ => {
-                let _ = (running, named);
-            }
+        let binding = bound(&entries, token)?;
+        #[cfg(target_os = "linux")]
+        if let Some(session) = binding.kernel.session() {
+            session.settle_writeouts(running, named);
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (binding, running, named);
         Ok(())
     }
     /// Those of `serials` that are marked.
     fn early_named(&self, token: WorkspaceToken, serials: &[u64]) -> Result<Vec<u64>, Failure> {
         let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
-        Ok(match &bound(&entries, token)?.kernel {
-            #[cfg(target_os = "linux")]
-            super::kernel::Kernel::Ready(attached) => {
-                attached.session.early_named_writeouts(serials)
-            }
-            _ => {
-                let _ = serials;
-                Vec::new()
-            }
-        })
+        let binding = bound(&entries, token)?;
+        #[cfg(target_os = "linux")]
+        if let Some(session) = binding.kernel.session() {
+            return Ok(session.early_named_writeouts(serials));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (binding, serials);
+        Ok(Vec::new())
     }
     /// Those of `serials` with no name left: a link count of zero, or no
     /// local row and no inode in the base.

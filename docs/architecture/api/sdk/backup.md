@@ -210,8 +210,12 @@ to overwrite a copy this home did not last write there
 A Store unchanged since its link last moved that file (its heads, history
 and the paths its projects hide, are the link's, the rule a restore uses
 to replace a Store) is not sent again when the bucket still holds that copy,
-written by this home with the Store's binding and the link's sha256 and heads. The create stats the
-object once, records no `op`, sends no progress and answers
+written by this home with the Store's binding and the link's sha256, heads
+and logical length. The layout must agree with the provider's limits.
+A whole object's length must match the file. For pieces the object holds
+the bounded manifest. These checks use the metadata from a single stat.
+They cannot detect changed bytes under identical metadata and length.
+The create records no `op`, sends no progress and answers
 `unchanged: true` with `outcome: "unchanged"` and the link's copy
 (#1240). A recorded `sending` or failed transfer (`attempt`) on the link
 requires the full backup path. A Store-wide `last_op` alone does not.
@@ -227,17 +231,30 @@ total}`: `check` (the bucket holds what this home expects), `snapshot`
 bytes), `hash`, `upload` (bytes); at most one byte update per 250 ms, each
 phase's exact last count before the next starts
 ([`jobs/progress.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/progress.rs)).
-The stage is removed afterwards; a staged snapshot or local staging file a
+The upload hash and size must match the staged snapshot on either machine.
+The provider verifies the outgoing buffers against that hash before it
+finishes a PUT, completes a multipart upload or renames a local file.
+For a segmented Store, the initial pass also hashes each piece. The provider
+checks each piece before publishing the manifest, whose body has its own
+digest. A failed replacement can leave numbered pieces from different
+attempts. Downloads still check each piece and the complete Store.
+
+The stage is removed afterwards. A staged snapshot or local staging file a
 failed or killed `backup.create` left past `check` stays in
 the fixed staging slots. The next `backup.create` clears them under
 `backup.lock`. A move sweeps host slots and worker retirement removes
 its folder. Older `backup_staged` entries still name their original machine. Before its first upload request the
 link names the copy it is about to send (`sending`), so a backup killed,
 or whose answer is lost, after its upload replaced the bucket's copy
-leaves that copy known: the next `backup create` replaces it instead of
-refusing `Conflict`. A failure leaves the link as it
-was, apart from a `sending` the create already wrote, and writes what was
-tried to its `attempt`. The long form is `file,
+leaves that copy known. On a later explicit create, the last stat before
+upload can identify the pending copy by digest. A conflicting writer or
+Store binding still prevents replacement. The create records the observed
+copy as `last` alongside its new `sending` in one write. This preserves
+both possible outcomes if the new reply is lost too. The observed time
+is the object's modification time, or null if unknown. A known digest
+from either field permits replacing a legacy copy. Incomplete evidence
+leaves heads and logical size unknown and cannot qualify for unchanged.
+A failed transfer records an `attempt`. The long form is `file,
 size, unchanged, outcome, store, bucket, object, sha256, heads_sha256`.
 
 | Refusal | When |
@@ -246,7 +263,7 @@ size, unchanged, outcome, store, bucket, object, sha256, heads_sha256`.
 | `Busy` | a move or remove runs on the Store, or another backup of it runs in this home |
 | `Exists` | another home wrote the object |
 | `Conflict` | the object is neither the copy this home last moved nor the one an earlier create of this Store began to send, or exists when none was expected; nothing is uploaded |
-| `Failed` | the snapshot, a piece read or the upload failed; the fetched copy's sha256 is not the snapshot's |
+| `Failed` | the snapshot, a piece read or the upload failed; the staged size or digest changed before or during upload |
 | `Stopped` | stopped by the caller (`detail { phase, committed, where }`: `committed: false` before `upload`, or `committed: true` if interrupted on post-upload Store lock wait, settling `op` into `last_op { outcome: "stopped" }` while preserving `sending`; `where` is the Store's machine) |
 | `Unavailable` | the OS refused to start the thread of the transfer (`hash`, `upload`): the transfer did not start, and nothing was uploaded |
 | any code, `detail.committed: true` | the upload committed but the create's end could not be written: `backup <file> is in bucket <bucket> as <object>, but its end was not written: …`, with `detail.file` and `detail.object` (the backup is in the bucket) |

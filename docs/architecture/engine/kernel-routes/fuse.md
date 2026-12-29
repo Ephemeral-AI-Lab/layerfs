@@ -35,13 +35,13 @@ fuse -> workspace, never back.
    Serving     monitor.wait_ready: phase Serving, entered == loops
    Receipt     negotiation and /proc/self/mountinfo row
    Abort       bind the abort control for this connection
- Ok(KernelSession)      any failure -> AttachFailure{phase, remainder}
+ Ok(KernelSession)      any failure -> AttachFailure{phase, cause, teardown, ...}
 ```
 
 | `AttachPhase` | On failure | Source |
 | --- | --- | --- |
 | `Filesystem`, `Directory`, `Device`, `Mount` | Remove the directory it made, stop the request owner | [`attach.rs`](../../../../engine/crates/layerfs-fuse/src/session/attach.rs) |
-| `Handshake`, `Spawn`, `Serving`, `Receipt`, `Abort` | If mount identity capture or receipt verification fails (`keep_unverified`), stop service and return `StillMounted` without attempting a path-based detach; otherwise (`abandon_with`) drop the identity pin, verify mount ownership, and run single-path `force_unmount()` (abort if bound + stop service + lazy detach): `Disposed(Some(Drained))` or `StillMounted(StillMounted)` | [`attach.rs`](../../../../engine/crates/layerfs-fuse/src/session/attach.rs) |
+| `Handshake`, `Spawn`, `Serving`, `Receipt`, `Abort` | Stop service and keep an unverified session without a path-based detach. With identity evidence, use `force_unmount()`. Attach passes the same `Drained` or `StillMounted` receipt to the daemon. Plain and forced detach share one bounded finish. | [`attach.rs`](../../../../engine/crates/layerfs-fuse/src/session/attach.rs) |
 
 | Negotiated value | Value | Source |
 | --- | --- | --- |
@@ -256,13 +256,12 @@ The daemon never edits `/etc/fuse.conf`.
 
 A refusal whose run left nothing (`Refused::settled`) is an ordinary failed
 attach: the entry returns to Unattached. Otherwise a mount may remain at the
-directory: the attach fails with `AttachRemainder::Helper`, the daemon fails
-at `attach:mount` (leaving the entry `Kernel::Attaching` and
-`Activity::Uncertain`, with the directory kept) and nothing is retried. `fusermount3 -u` and `-uz`
-are bounded the same way; a helper past its deadline answers `ETIMEDOUT`. Known
-gap, a documented follow-up: no test reaches the `AttachRemainder::Helper`
-branch (reported with `mounted: false`); the two fake-helper tests cover the
-settled ones.
+directory. The daemon reports `attach:mount` and keeps the target reserved.
+An unsettled helper or a request owner that failed to close blocks a new
+attachment. Neither failure triggers a retry. Both `fusermount3 -u` and
+`-uz` have the same bound. A timeout returns `ETIMEDOUT`. The fake-helper tests cover both settled refusals
+and a lost device followed by a refused detach. The latter keeps the
+binding and makes no second helper call on a new attach request.
 
 fuser 0.18's own `Session::new` can mount through the helper, but it first
 tries mount(2) and falls back on `EPERM`, and it unmounts when the session

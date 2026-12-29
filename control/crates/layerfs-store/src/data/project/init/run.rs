@@ -97,22 +97,26 @@ fn init_answer(
     Ok(SdkValue::Map(fields))
 }
 
-fn created(
+/// Answer from the exact index entry we publish. Another caller can
+/// replace it as soon as the home lock is released.
+fn publish(
     home: &Path,
-    store: &StoreName,
-    name: &str,
     record: &StoreRecord,
+    installing: &ProjectRecord,
+    project: ProjectRecord,
     added: &SdkValue,
+    _events: &Events<'_>,
 ) -> Outcome {
-    let project = ProjectRecord::read(home, store.as_str(), name)?
-        .unwrap_or_else(|| ProjectRecord::from_record(store.as_str(), name, SdkValue::Null));
-    init_answer(
+    let answer = init_answer(
         &project,
         record,
         added.get("layer").cloned().unwrap_or_default(),
         added.get("root").cloned().unwrap_or_default(),
         false,
-    )
+    )?;
+    intent::publish(home, record.name(), installing.name(), installing, project)?;
+    stage!("project.init", "AfterRecord", _events.stopped());
+    Ok(answer)
 }
 
 /// The add of `folder` as project `name` of Store `store` in `home`.
@@ -147,7 +151,6 @@ pub fn init(home: &Path, events: &mut Events<'_>, request: &ProjectInit) -> Outc
             crate::admin::record::store::sqlite_machine(home, request.project.store.as_str());
         return Err(stopped(Some("check"), false, where_machine.as_deref()));
     }
-    let home = home.to_path_buf();
     let (store, name) = (&request.project.store, request.project.project.as_str());
     let folder = request.folder.as_str();
     if !Path::new(folder).is_absolute() {
@@ -163,15 +166,15 @@ pub fn init(home: &Path, events: &mut Events<'_>, request: &ProjectInit) -> Outc
     if !link {
         crate::data::project::init::send::root(Path::new(folder))?;
     }
-    let record = StoreRecord::read(&home, store)?.ok_or_else(|| {
+    let record = StoreRecord::read(home, store)?.ok_or_else(|| {
         refused(
             "NotFound",
             format!("no Store named {store}; `store create {store}` makes one"),
         )
     })?;
     record.unblocked()?;
-    crate::data::project::record::settle::settle_project(&home, store.as_str(), name)?;
-    if let Ok(Some(existing)) = ProjectRecord::read(&home, store.as_str(), name) {
+    crate::data::project::record::settle::settle_project(home, store.as_str(), name)?;
+    if let Ok(Some(existing)) = ProjectRecord::read(home, store.as_str(), name) {
         if existing.op().is_none()
             && existing
                 .field("folder")
@@ -181,10 +184,10 @@ pub fn init(home: &Path, events: &mut Events<'_>, request: &ProjectInit) -> Outc
                 })
                 .is_some_and(|recorded| same_folder(recorded, folder))
         {
-            record.admit_machine(&home)?;
+            record.admit_machine(home)?;
             record.unheld()?;
             if let Some(truth) = crate::data::project::record::settle::ensure_ready_for_init(
-                &home,
+                home,
                 store.as_str(),
                 name,
                 &record,
@@ -197,7 +200,7 @@ pub fn init(home: &Path, events: &mut Events<'_>, request: &ProjectInit) -> Outc
     progress(events, "check", None);
     let timeout = request.timeout.unwrap_or(INIT_TIMEOUT_MS);
     let claim = intent::claim_with(
-        &home,
+        home,
         store.as_str(),
         name,
         "check",
@@ -208,18 +211,18 @@ pub fn init(home: &Path, events: &mut Events<'_>, request: &ProjectInit) -> Outc
     // not know
     let local = matches!(record.store_ref()?, StoreRef::Sqlite { .. })
         && matches!(
-            executor::plan(&home, record.store_ref()?),
+            executor::plan(home, record.store_ref()?),
             Ok(Executor::Local)
         );
     let outcome = route(
-        &home,
+        home,
         events,
         (store, name, &claim),
         folder,
         timeout,
         &record,
     );
-    intent::settle_init(&home, store.as_str(), name, &claim, outcome, local)
+    intent::settle_init(home, store.as_str(), name, &claim, outcome, local)
 }
 
 /// Init's add of `folder` as project `name` of Store `store`, where the
@@ -232,13 +235,12 @@ fn route(
     timeout: i64,
     record: &StoreRecord,
 ) -> Outcome {
-    let home = home.to_path_buf();
     let store_ref = record.store_ref()?;
     if let StoreRef::Postgres { .. } = store_ref {
-        return init_postgresql(&home, events, store, name, folder, timeout, claim);
+        return init_postgresql(home, events, store, name, folder, timeout, claim);
     }
     // Init runs where the Store's calls run (H11)
-    if let Executor::Worker(worker) = executor::plan(&home, store_ref)? {
+    if let Executor::Worker(worker) = executor::plan(home, store_ref)? {
         let call = InitCall {
             claim,
             store,
@@ -247,22 +249,22 @@ fn route(
             folder,
             timeout,
         };
-        return init_on_worker(&home, events, worker, call);
+        return init_on_worker(home, events, worker, call);
     }
     let where_machine = record.sqlite_machine();
-    let (_lease, record) = lease::claim(&home, store)?;
-    let add = project_add(&home, store, name, folder, timeout);
+    let (_lease, record) = lease::claim(home, store)?;
+    let add = project_add(home, store, name, folder, timeout);
     stage!("project.init", "AfterCheck", events.stopped());
     if events.stopped() {
         return Err(stopped(Some("check"), false, where_machine));
     }
     progress(events, "install", None);
     let stack = sqlite::new_stack()?;
-    let installing = intent::install(&home, store.as_str(), name, claim, Some(stack))?;
+    let installing = intent::install(home, store.as_str(), name, claim, Some(stack))?;
     stage!("project.init", "BeforeInstall", events.stopped());
     let stop = events.stop().share();
     let added = events.run_alive("install", || {
-        sqlite::install(&add, Some(stop), Some((stack, claim))).map_err(|r| {
+        sqlite::install(&add, Some(stop), stack, Some(claim)).map_err(|r| {
             if r.code == "Stopped" {
                 stopped(Some("install"), false, where_machine)
             } else {
@@ -284,9 +286,7 @@ fn route(
         .with("installed", installed.clone())
         .without("stack")
         .without(FIELD);
-    intent::publish(&home, store, name, &installing, project)?;
-    stage!("project.init", "AfterRecord", events.stopped());
-    created(&home, store, name, &record, &added)
+    publish(home, &record, &installing, project, &added, events)
 }
 
 /// What one `project.init` into a worker's Store names.
@@ -362,7 +362,6 @@ fn init_on_worker(
     call: InitCall<'_>,
 ) -> Outcome {
     use crate::data::project::init::send;
-    let home = home.to_path_buf();
     let InitCall {
         claim,
         store,
@@ -380,7 +379,7 @@ fn init_on_worker(
             }
         })?;
     let copy = send::Copy {
-        home: &home,
+        home,
         store,
         name,
         machine,
@@ -399,8 +398,9 @@ fn init_on_worker(
         return Err(stopped(Some("check"), false, Some(machine)));
     }
     send::room(&mut worker, &copy, total)?;
+    let stack = sqlite::new_stack()?;
     // the lease is taken under the Store's lock with the record read there
-    let (lease, record) = lease::claim(&home, store)?;
+    let (lease, record) = lease::claim(home, store)?;
     // the copy is named on the Init's `op`, so the call that settles an
     // Init whose owner is gone (`project delete`) removes it (spec v20)
     let left = SdkValue::map([
@@ -408,7 +408,7 @@ fn init_on_worker(
         ("copy", SdkValue::text(&copy.id)),
         ("machine", SdkValue::text(machine)),
     ]);
-    intent::stage(&home, store.as_str(), name, claim, left)?;
+    intent::stage(home, store.as_str(), name, claim, left)?;
     let sent = send::send(events, &worker, &copy, total)?;
     stage!("project.init", "AfterSend", events.stopped());
     if events.stopped() {
@@ -416,6 +416,7 @@ fn init_on_worker(
         return Err(stopped_with("send", machine, ended));
     }
     let request = InitFrame {
+        stack: Some(stack),
         store: store.clone(),
         name: Some(name.to_owned()),
         staged: copy.id.clone(),
@@ -425,7 +426,7 @@ fn init_on_worker(
     }
     .encode();
     progress(events, "install", None);
-    let installing = match intent::install(&home, store.as_str(), name, claim, None) {
+    let installing = match intent::install(home, store.as_str(), name, claim, Some(stack)) {
         Ok(installing) => installing,
         Err(error) => {
             drop(lease);
@@ -441,7 +442,7 @@ fn init_on_worker(
         drop(lease);
         // a copy neither discarded nor recorded keeps its entry
         let ended = discard_sent(&mut worker, &copy, claim)
-            .and_then(|()| intent::abandon(&home, store.as_str(), name, claim));
+            .and_then(|()| intent::abandon(home, store.as_str(), name, claim));
         return Err(stopped_with("install", machine, ended));
     }
     let sent_ms = layerfs_home::disk::now_ms();
@@ -450,7 +451,6 @@ fn init_on_worker(
             let _ = tx.send(PhaseUpdate::Event(event));
         })
     });
-    drop(lease);
     let added = added?.map_err(|refusal| {
         // A lost answer is `Unknown`; name the project it may have
         // initialized (spec §10 A6), whether the transport lost the reply or
@@ -473,7 +473,7 @@ fn init_on_worker(
                 sent_ms,
                 timeout_ms: timeout,
             };
-            send::log_left(&home, &left, &refusal.message);
+            send::log_left(home, &left, &refusal.message);
         }
         refusal
     })?;
@@ -496,7 +496,7 @@ fn init_on_worker(
                 full
             } else {
                 let _ = layerfs_home::disk::log_line(
-                    &home,
+                    home,
                     "repair.jsonl",
                     &SdkValue::map([
                         ("at", SdkValue::Int(layerfs_home::disk::now_ms())),
@@ -516,9 +516,7 @@ fn init_on_worker(
         }
     };
     progress(events, "record", None);
-    intent::publish(&home, store, name, &installing, project)?;
-    stage!("project.init", "AfterRecord", events.stopped());
-    created(&home, store, name, &record, &added)
+    publish(home, &record, &installing, project, &added, events)
 }
 
 /// `project.init` into a PostgreSQL Store (#533 step 10b): the live add
@@ -533,13 +531,12 @@ fn init_postgresql(
     timeout: i64,
     claim: &Op,
 ) -> Outcome {
-    let home = home.to_path_buf();
     // this process uses the Store meanwhile, as a sqlite Init does
-    let (_lease, record) = lease::claim(&home, store)?;
+    let (_lease, record) = lease::claim(home, store)?;
     let add = PgProjectAdd {
         add: ProjectAdd {
             store_record: Some(record.to_record().clone()),
-            ..project_add(&home, store, name, folder, timeout)
+            ..project_add(home, store, name, folder, timeout)
         },
         postgresql: crate::backend::postgresql::connect::selection(&record)?,
     };
@@ -547,23 +544,21 @@ fn init_postgresql(
         return Err(stopped(Some("check"), false, None));
     }
     progress(events, "install", None);
-    let installing = intent::install(&home, store.as_str(), name, claim, None)?;
+    let stack = sqlite::new_stack()?;
+    let installing = intent::install(home, store.as_str(), name, claim, Some(stack))?;
     let stop = events.stop().share();
     let added = events.run_alive("install", || {
-        crate::data::project::init::postgresql::add_project_stoppable(&add, Some(stop)).map_err(
-            |r| {
-                if r.code == "Stopped" {
-                    stopped(Some("install"), false, None)
-                } else {
-                    r
-                }
-            },
-        )
+        crate::data::project::init::postgresql::install(&add, Some(stop), stack).map_err(|r| {
+            if r.code == "Stopped" {
+                stopped(Some("install"), false, None)
+            } else {
+                r
+            }
+        })
     })??;
     let stack = added.get("stack").cloned().unwrap_or_default();
     progress(events, "record", None);
     let project =
         ProjectRecord::initialised(store, name, stack).with("folder", SdkValue::text(folder));
-    intent::publish(&home, store, name, &installing, project)?;
-    created(&home, store, name, &record, &added)
+    publish(home, &record, &installing, project, &added, events)
 }

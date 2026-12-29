@@ -146,6 +146,11 @@ A live competing Store operation keeps its intent and the new compaction
 returns `Busy`. The Store's ordinary admission continues to govern
 independent SDK and Sandbox holders.
 
+For SQLite the engine keeps its own marker locked while the run is active,
+including the gap between installing the file and settling the intent.
+A new marker reports `mark` throughout. Progress events still name each
+step. Old markers retain their original phase and process evidence.
+
 The worker records maintenance and drain close outcomes in
 `log/worker-close.jsonl`, including the checkpoint result and observed WAL
 presence. Valid WAL may remain while another process holds the Store.

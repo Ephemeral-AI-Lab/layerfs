@@ -38,7 +38,7 @@ The daemon starts it and has the host's own NFS client mount it.
 | `Server::start` | Starts the accept thread; one connection serves one call at a time, in arrival order | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 | `ExportConfig` | `path` (what MNT accepts: [Who can reach an export](#who-can-reach-an-export)), `uid`/`gid` shown on every inode, `read_only`, `refuse_apple_double`, `lookups_held`, `companion_spill_dir`, `companion_resident_bytes`, `companions_held`, `on_fence` ([A call that panics](#a-call-that-panics)); `writable(path, uid, gid)` is the default. It has no `Debug`, which would print the path | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 | `Server::stop` | Stop accepting, shut down and join every connection, then `Kernel::release`: descriptors first, then lookup references. The engine mount stays with the caller. The accept thread is woken by a connection of the export's own, for which it keeps one spare descriptor; the wake is repeated until that thread has ended, so a connect that fails for a moment does not leave the stop waiting | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
-| `Server::try_shutdown(wait)` | The same steps through a shared `&Server`, with a hard deadline from `Instant::checked_add` (a wait past the clock's range has none): each wake of the accept thread is bounded by what is left, and a connection thread is joined only once it has ended. At the deadline it answers `None`; what was joined stays joined, the rest stays with the server for a later call, and nothing is released until every thread has ended. Once released, every call answers the same `Released`. Its `Lifecycle` lock (accept thread, spare listener, the `Released`) is held only to read or move them, never across I/O, a sleep or a join; one drain at a time joins threads | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
+| `Server::try_shutdown(wait)` | The accept thread owns the connection list, closes and joins the connections, then releases descriptors and references. The deadline covers the whole wait, including release. A timeout returns `None` without transferring ownership. Shutdown callers share one join result, including after timeout. An overflowing deadline has no limit. | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 | `CONNECTIONS_HELD` | 16 connections at once, counted after the ended ones are forgotten. With all of them taken, a new one takes the place of the oldest that has not named the export: sent MNT or UMNT of its path, or an NFS call on a handle of it. When every one has, the new one is closed as soon as it is accepted, with no thread. The host's client keeps one for NFS, opens a short one for MNT and UMNT, and may leave an old one behind for a moment when it reconnects. When an accept or the copy of a connection's descriptor fails (the process is out of descriptors), the ended connections are forgotten too, and the next accept waits 50 ms | `accept_loop` in [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 | `Kernel` | What a FUSE kernel would hold for a stateless client: one lookup reference per handed-out serial, implicit file and directory descriptors with the facts last published through them, a parent index for `..` | [`references.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/references.rs) |
 | Verifier | One WRITE/COMMIT verifier per export, from the clock and process id under a random key | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
@@ -56,7 +56,7 @@ read-only export answers each changing procedure `NFS3ERR_ROFS`
                           -> fence: Server::fenced = cause (set once), engine Fence::stop,
                              one stderr line, ExportConfig::on_fence once
                           -> reply NFS3ERR_IO with the procedure's failure body
- Tickets::replied panics  -> fence; what it had not released stays unreleased
+ Tickets::replied panics  -> fence and retain the current and later tickets
  any later call           -> NFS3ERR_IO at once, no engine request
                              (SYSTEM_ERR for a call with no status: NULL, MOUNT)
 ```
@@ -426,7 +426,7 @@ or container, where the environment is passed differently.
  Unmount:      revoke admission, attempt forced client unmount
                (umount -f, or umount -f -l on Linux), verify the mount table
                and settle commands of the revoked generation. Stop the server
-               (try_shutdown within drain_wait, the rest on layerfs-retire),
+               (inline waits up to drain_wait, otherwise retirement waits),
                revoke the export and close when safe. Not detached: the entry
                keeps its Exported, revoked; unmount:still_mounted.
 ```

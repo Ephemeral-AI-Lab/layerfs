@@ -256,7 +256,7 @@ fn failed_attach_keeps_only_the_original_session_for_force() {
         panic!("expected status");
     };
     let kernel = state.kernel.unwrap();
-    assert_eq!(kernel.phase, MountPhase::Stopping);
+    assert_eq!(kernel.phase, MountPhase::Unmounting);
     assert!(kernel.ready.is_none());
     assert!(!kernel.detached);
     let forced = harness.service.unmount(token).unwrap();

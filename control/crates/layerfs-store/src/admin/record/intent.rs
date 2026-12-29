@@ -296,7 +296,7 @@ pub fn advance_stop(
         op.id(),
         Some(&next),
         stop,
-        moving.then_some(op),
+        (moving || op.name() == RESTORE).then_some(op),
     )?;
     *op = next;
     Ok(())
@@ -351,6 +351,9 @@ pub(crate) fn finish_as_it_came(
     if record.op().is_none_or(|held| held.id() != op.id()) {
         return Ok(());
     }
+    if op.name() == RESTORE && record.field(intent::FIELD) != Some(op.to_record()) {
+        return Err(refused("Conflict", "restore ownership changed"));
+    }
     extra(record.finish_op(op.name())).write(home)
 }
 
@@ -404,7 +407,7 @@ pub(crate) fn end_refusal_at(
     uncertain: bool,
     extra: impl FnOnce(StoreRecord, &Op) -> StoreRecord,
 ) -> Result<()> {
-    let expected = phase.map(|_| written);
+    let expected = (phase.is_some() || written.name() == RESTORE).then_some(written);
     let reached = phase.map(|p| written.clone().at(p));
     let op = reached.as_ref().unwrap_or(written);
     if uncertain {
@@ -469,7 +472,13 @@ pub(crate) fn clear_last_op(home: &Path, store: &str, call: &str) -> Result<()> 
 /// was not written, and the failure is answered as [`unended`] for the
 /// caller to carry beside its own answer (B6).
 pub fn leave(home: &Path, store: &str, op: &Op, message: &str) -> Result<()> {
-    leave_if(home, store, op, message, None)
+    leave_if(
+        home,
+        store,
+        op,
+        message,
+        (op.name() == RESTORE).then_some(op),
+    )
 }
 
 fn leave_if(home: &Path, store: &str, op: &Op, message: &str, expected: Option<&Op>) -> Result<()> {
@@ -510,6 +519,16 @@ pub fn replace_stop(
     stop: Option<&AtomicBool>,
 ) -> Result<()> {
     replace_if(home, store, id, op, stop, None)
+}
+
+pub(crate) fn replace_held(
+    home: &Path,
+    store: &str,
+    written: &Op,
+    next: &Op,
+    stop: Option<&AtomicBool>,
+) -> Result<()> {
+    replace_if(home, store, written.id(), Some(next), stop, Some(written))
 }
 
 fn replace_if(

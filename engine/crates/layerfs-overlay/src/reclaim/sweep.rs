@@ -62,13 +62,6 @@ impl SweepState {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Progress {
-    Done,
-    More,
-    Parked,
-}
-
 /// The payload cells a file of this size has at most.
 pub(crate) fn file_cells(inode: &crate::Inode) -> usize {
     inode.size.div_ceil(CELL_BYTES as u64) as usize
@@ -119,20 +112,13 @@ impl Overlay {
             None => Ok(0),
         }
     }
-    fn save_sweep(
-        &self,
-        serial: i64,
-        target: i64,
-        state: &SweepState,
-        ready: bool,
-    ) -> OverlayResult<()> {
+    fn save_sweep(&self, serial: i64, target: i64, state: &SweepState) -> OverlayResult<()> {
         self.execute(
             StatementKind::Reclaim,
-            "INSERT INTO cleanup_task(kind,resource,target,phase,cursor,aux,bound,name,ready)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,X'',?8)
+            "INSERT INTO cleanup_task(kind,resource,target,phase,cursor,aux,bound,name)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,X'')
             ON CONFLICT(kind,resource,target) DO UPDATE SET phase=excluded.phase,
-            cursor=excluded.cursor,aux=excluded.aux,bound=excluded.bound,
-            ready=excluded.ready",
+            cursor=excluded.cursor,aux=excluded.aux,bound=excluded.bound",
             &[
                 &SWEEP,
                 &serial,
@@ -141,23 +127,20 @@ impl Overlay {
                 &state.cursor,
                 &state.aux,
                 &state.bound,
-                &i64::from(ready),
             ],
             64,
         )?;
-        if ready {
-            self.maintenance_ready.set(true);
-        }
+        self.maintenance_ready.set(true);
         Ok(())
     }
     pub(crate) fn enqueue_remove_layer(&self, serial: i64, gen: i64) -> OverlayResult<()> {
         let phase = REMOVE_CELLS;
         self.execute(
             StatementKind::Reclaim,
-            "INSERT INTO cleanup_task(kind,resource,target,phase,cursor,aux,bound,name,ready)
-            VALUES(?1,?2,?3,?4,0,-1,0,X'',1)
+            "INSERT INTO cleanup_task(kind,resource,target,phase,cursor,aux,bound,name)
+            VALUES(?1,?2,?3,?4,0,-1,0,X'')
             ON CONFLICT(kind,resource,target) DO UPDATE SET phase=?4,cursor=0,aux=-1,
-            bound=0,ready=1 WHERE cleanup_task.phase<?4",
+            bound=0 WHERE cleanup_task.phase<?4",
             &[&SWEEP, &serial, &gen, &phase],
             48,
         )?;
@@ -173,16 +156,9 @@ impl Overlay {
             |r| r.get::<_, i64>(0),
         )
     }
-    fn queue_release_layer(&self, serial: i64, gen: i64) -> OverlayResult<()> {
-        if gen > 0 && self.generation_awaited(gen)? {
-            self.save_sweep(serial, gen, &SweepState::remove(), false)
-        } else {
-            self.enqueue_remove_layer(serial, gen)
-        }
-    }
     pub(crate) fn enqueue_orphan_release(&self, serial: i64, orphan: &Orphan) -> OverlayResult<()> {
         for gen in self.release_layers(serial, orphan)? {
-            self.queue_release_layer(serial, gen)?;
+            self.enqueue_remove_layer(serial, gen)?;
         }
         self.drop_orphan(serial)
     }
@@ -195,11 +171,11 @@ impl Overlay {
     ) -> OverlayResult<()> {
         self.execute(
             StatementKind::Reclaim,
-            "INSERT INTO cleanup_task(kind,resource,target,phase,cursor,aux,bound,name,ready)
-            VALUES(?1,?2,?3,?4,?5,-1,?6,X'',1)
+            "INSERT INTO cleanup_task(kind,resource,target,phase,cursor,aux,bound,name)
+            VALUES(?1,?2,?3,?4,?5,-1,?6,X'')
             ON CONFLICT(kind,resource,target) DO UPDATE SET
             phase=?4,cursor=min(cleanup_task.cursor,excluded.cursor),aux=-1,
-            bound=min(cleanup_task.bound,excluded.bound),ready=1
+            bound=min(cleanup_task.bound,excluded.bound)
             WHERE cleanup_task.phase<?7",
             &[
                 &SWEEP,
@@ -244,6 +220,9 @@ impl Overlay {
         orphan: Orphan,
         page: &mut Page,
     ) -> OverlayResult<()> {
+        if self.maintenance_held() {
+            return self.enqueue_orphan_release(serial, &orphan);
+        }
         let known = self.known_cells(serial, &orphan)?;
         if let Some(cells) = known.filter(|cells| page.take(*cells)) {
             if cells != 0 {
@@ -254,10 +233,6 @@ impl Overlay {
         let layers = self.release_layers(serial, &orphan)?;
         let mut totals = (0_u64, 0_u64);
         for gen in layers {
-            if gen > 0 && self.generation_awaited(gen)? {
-                self.save_sweep(serial, gen, &SweepState::remove(), false)?;
-                continue;
-            }
             if page.rows == 0 {
                 self.enqueue_remove_layer(serial, gen)?;
                 continue;
@@ -265,7 +240,7 @@ impl Overlay {
             let mut state = SweepState::remove();
             let done = self.sweep_layer_stages(serial, gen, &mut state, page, &mut totals)?;
             if !done {
-                self.save_sweep(serial, gen, &state, true)?;
+                self.save_sweep(serial, gen, &state)?;
             }
         }
         self.drop_orphan(serial)
@@ -449,7 +424,7 @@ impl Overlay {
         state: &mut SweepState,
         page: &mut Page,
         totals: &mut (u64, u64),
-    ) -> OverlayResult<Progress> {
+    ) -> OverlayResult<bool> {
         let (serial, gen) = (item.resource, item.target);
         let layer = self.layers(serial, gen, gen - 1)?.pop();
         loop {
@@ -461,12 +436,12 @@ impl Overlay {
                     totals.1 += bytes;
                     state.aux = below;
                     if !done {
-                        return Ok(Progress::More);
+                        return Ok(false);
                     }
                     state.phase = HIDDEN_PIECES;
                     state.aux = -1;
                     if page.rows == 0 {
-                        return Ok(Progress::More);
+                        return Ok(false);
                     }
                 }
                 HIDDEN_PIECES => {
@@ -475,26 +450,26 @@ impl Overlay {
                     totals.0 += rows;
                     state.aux = below;
                     if !done {
-                        return Ok(Progress::More);
+                        return Ok(false);
                     }
                     state.phase = HIDDEN_STEPS;
                     if page.rows == 0 {
-                        return Ok(Progress::More);
+                        return Ok(false);
                     }
                 }
                 HIDDEN_STEPS => {
                     let most = page.rows.min(PAGE.rows);
                     if most == 0 {
-                        return Ok(Progress::More);
+                        return Ok(false);
                     }
                     let floor = layer.map_or(0, |l| l.height).max(state.cursor);
                     let count = self.drop_layer_steps((serial, gen), floor, most)?;
                     totals.0 += count;
                     page.rows -= count as usize;
                     if count as usize == most {
-                        return Ok(Progress::More);
+                        return Ok(false);
                     }
-                    return Ok(Progress::Done);
+                    return Ok(true);
                 }
                 _ => return Err(OverlayError::Invalid("sweep phase")),
             }
@@ -574,20 +549,6 @@ impl Overlay {
             }
         }
     }
-    fn sweep_remove(
-        &self,
-        item: &Item,
-        state: &mut SweepState,
-        page: &mut Page,
-        totals: &mut (u64, u64),
-    ) -> OverlayResult<Progress> {
-        let (serial, gen) = (item.resource, item.target);
-        if gen > 0 && self.generation_awaited(gen)? {
-            return Ok(Progress::Parked);
-        }
-        let done = self.sweep_layer_stages(serial, gen, state, page, totals)?;
-        Ok(if done { Progress::Done } else { Progress::More })
-    }
     pub(crate) fn maintain_sweep(
         &self,
         item: &Item,
@@ -601,26 +562,24 @@ impl Overlay {
         };
         let mut page = page;
         let mut totals = (0_u64, 0_u64);
-        let progress = if state.phase <= HIDDEN_STEPS {
+        let done = if state.phase <= HIDDEN_STEPS {
             self.sweep_hidden(item, &mut state, &mut page, &mut totals)?
         } else if state.phase >= REMOVE_CELLS && state.phase <= REMOVE_INODE {
-            self.sweep_remove(item, &mut state, &mut page, &mut totals)?
+            self.sweep_layer_stages(
+                item.resource,
+                item.target,
+                &mut state,
+                &mut page,
+                &mut totals,
+            )?
         } else {
             return Err(OverlayError::Invalid("sweep phase"));
         };
-        match progress {
-            Progress::Done => {
-                self.finish_item(item)?;
-                Ok((totals.0, totals.1, true))
-            }
-            Progress::More => {
-                self.save_sweep(item.resource, item.target, &state, true)?;
-                Ok((totals.0, totals.1, false))
-            }
-            Progress::Parked => {
-                self.save_sweep(item.resource, item.target, &state, false)?;
-                Ok((totals.0, totals.1, false))
-            }
+        if done {
+            self.finish_item(item)?;
+        } else {
+            self.save_sweep(item.resource, item.target, &state)?;
         }
+        Ok((totals.0, totals.1, done))
     }
 }

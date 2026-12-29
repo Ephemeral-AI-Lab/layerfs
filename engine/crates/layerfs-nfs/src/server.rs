@@ -3,14 +3,10 @@
 //! Each accepted connection is served by its own thread, one call at a time,
 //! in arrival order. A call's reply is written first; only after that single
 //! send attempt returned are the publication tickets of the mutations it
-//! decided released (see [`crate::kernel::mutation::Tickets`]). A call that
-//! panics, or a release that panics, fences the export for good: the call is
-//! answered `NFS3ERR_IO`, the tickets it decided stay retained, and every
-//! later call is answered `NFS3ERR_IO` at once ([`Server::fenced`]). Stop
-//! closes the listener and every connection, joins their threads and only
-//! then gives back the synthetic kernel's holdings, so no call is running
-//! when references are released; [`Server::try_shutdown`] stops waiting at a
-//! deadline and leaves the rest to a later call.
+//! decided released (see [`crate::kernel::mutation::Tickets`]). A dispatch
+//! panic answers I/O failure. A release panic cannot change a sent reply.
+//! Both fence the export and retain all outstanding tickets. The accept
+//! thread owns cleanup, even after a shutdown caller stops waiting.
 use crate::{
     kernel::{mutation::Tickets, Kernel, Released},
     procedures::{
@@ -208,10 +204,6 @@ struct Shared {
     stopping: AtomicBool,
     exited: AtomicBool,
     joined: AtomicBool,
-    /// Claimed by the one shutdown that is joining threads.
-    draining: AtomicBool,
-    /// In the order they were accepted.
-    connections: Mutex<Vec<Connection>>,
 }
 impl Shared {
     /// Fences the export for good: the engine fence stops (a call waiting on
@@ -222,24 +214,24 @@ impl Shared {
         if self.fenced.set(cause).is_err() {
             return;
         }
-        self.kernel.stop_fence();
-        // Never `eprintln!`, which panics when stderr is gone.
-        drop(io::Write::write_all(&mut io::stderr(), line.as_bytes()));
+        self.kernel.fence.stop();
         if let Some(on_fence) = &self.config.on_fence {
             on_fence();
         }
+        // Revoke before a slow diagnostic, and tolerate a closed stderr.
+        drop(io::Write::write_all(&mut io::stderr(), line.as_bytes()));
     }
 }
 /// The accept thread and the last holdings, under one short lock that no
 /// I/O, sleep or join ever runs under.
 #[derive(Default)]
 struct Lifecycle {
-    accept: Option<JoinHandle<()>>,
+    accept: Option<JoinHandle<Released>>,
     /// The listener once more: a shutdown stops new waits on it, then gives
     /// its descriptor back to connect with, in a process that may have no
     /// other left.
     spare: Option<TcpListener>,
-    released: Option<Released>,
+    released: Option<Result<Released, ()>>,
 }
 /// One accepted connection.
 struct Connection {
@@ -301,13 +293,11 @@ impl Server {
             stopping: AtomicBool::new(false),
             exited: AtomicBool::new(false),
             joined: AtomicBool::new(false),
-            draining: AtomicBool::new(false),
-            connections: Mutex::default(),
         });
         let accepting = shared.clone();
         let accept = thread::Builder::new()
             .name("layerfs-nfs-accept".into())
-            .spawn(move || accept_loop(&listener, &accepting))?;
+            .spawn(move || accept_loop(listener, &accepting))?;
         Ok(Self {
             address,
             shared,
@@ -332,6 +322,13 @@ impl Server {
     /// The synthetic kernel's current holdings.
     pub fn held(&self) -> Released {
         self.shared.kernel.held()
+    }
+    /// Status reads never wait on a descriptor or companion table.
+    pub fn retained(&self) -> usize {
+        self.shared.kernel.retained_count()
+    }
+    pub fn collected(&self) -> u64 {
+        self.shared.kernel.collected.load(Ordering::Relaxed)
     }
     /// Closes the implicit file descriptors no silly name needs, for example
     /// before a Commit; the next READ or WRITE reopens one. Returns how many.
@@ -376,136 +373,101 @@ impl Server {
     pub fn verifier(&self) -> [u8; 8] {
         self.shared.verifier
     }
+    /// A published export only stops after detach has been established.
+    pub fn stopping(&self) -> bool {
+        self.shared.stopping.load(Ordering::Acquire)
+    }
     pub fn exited(&self) -> bool {
         self.shared.exited.load(Ordering::Acquire)
     }
     pub fn joined(&self) -> bool {
         self.shared.joined.load(Ordering::Acquire)
     }
+    /// A refused detach must reject even calls that use only cached data.
+    /// Publication has already been revoked by the owner.
+    pub fn revoke(&self) {
+        self.shared.kernel.fence.stop();
+    }
     /// Why a panic fenced this export, when one did (see the module).
     pub fn fenced(&self) -> Option<String> {
         self.shared.fenced.get().cloned()
     }
-    /// Stops accepting, closes every connection, joins every thread, then
-    /// releases the synthetic kernel's descriptors and references. The engine
-    /// mount itself stays with the caller, who revokes it afterwards.
+    /// Stop accepting, join the connections and release their holdings once.
     pub fn stop(self) -> Released {
         self.shutdown()
     }
-    /// [`Self::try_shutdown`] with no deadline.
     pub fn shutdown(&self) -> Released {
-        self.drain(None).unwrap_or_default()
+        self.drain(None)
+            .expect("unbounded drain")
+            .expect("NFS teardown panicked")
     }
-    /// The same steps as [`Self::stop`], waiting at most `wait` (a wait past
-    /// the clock's range has no deadline). `None` when a thread had not
-    /// ended by then, or another shutdown is joining them: what was joined
-    /// stays joined, the rest stays here for a later call, and nothing is
-    /// released yet. Once released, every call returns the same holdings.
+    /// A timeout leaves the accept thread in charge of the entire drain,
+    /// including any blocking file closes and lookup releases. Every caller
+    /// observes the same result. Even with no time to wait we initiate one
+    /// loopback wake (up to 1 ms). An overflowing deadline waits indefinitely.
     pub fn try_shutdown(&self, wait: Duration) -> Option<Released> {
         self.drain(Instant::now().checked_add(wait))
+            .map(|result| result.expect("NFS teardown panicked"))
     }
     fn lifecycle(&self) -> std::sync::MutexGuard<'_, Lifecycle> {
         self.lifecycle
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
     }
-    fn drain(&self, deadline: Option<Instant>) -> Option<Released> {
-        if (self.shared.draining)
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return None;
-        }
-        let drained = self.drain_claimed(deadline);
-        self.shared.draining.store(false, Ordering::Release);
-        drained
-    }
-    fn drain_claimed(&self, deadline: Option<Instant>) -> Option<Released> {
+    fn drain(&self, deadline: Option<Instant>) -> Option<Result<Released, ()>> {
         self.shared.stopping.store(true, Ordering::Release);
-        // From here an accept that starts returns at once, so it cannot take
-        // the spare descriptor and wait with it; only one already waiting
-        // needs the wake below.
-        let (accept, spare) = {
-            let mut lifecycle = self.lifecycle();
-            if let Some(released) = lifecycle.released {
-                return Some(released);
-            }
-            (lifecycle.accept.take(), lifecycle.spare.take())
-        };
+        // Give a process out of descriptors one back for the wake. Prevent
+        // the listener from entering a new blocking accept with it.
+        let spare = self.lifecycle().spare.take();
         if let Some(spare) = spare {
             drop(spare.set_nonblocking(true));
         }
-        let remaining =
-            || deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
-        // Wake the accept thread until it has ended; it sees the flag and
-        // returns. A connect can fail for a moment (another thread took the
-        // descriptor, no local port is free). This repeats no operation: a
-        // wake is a signal to this server's own thread, carries no request
-        // and changes nothing. No wake outlasts the deadline.
-        if let Some(accept) = accept {
-            while !accept.is_finished() {
-                let wake = remaining().map_or(WAKE, |left| left.min(WAKE));
-                if wake.is_zero() {
-                    self.lifecycle().accept = Some(accept);
-                    return None;
-                }
-                drop(TcpStream::connect_timeout(&self.address, wake));
-                thread::sleep(WAKE_PAUSE);
+        loop {
+            let mut state = self.lifecycle();
+            if let Some(done) = state.released {
+                return Some(done);
             }
-            drop(accept.join());
-        }
-        self.shared.exited.store(true, Ordering::Release);
-        let mut connections = std::mem::take(
-            &mut *self
-                .shared
-                .connections
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()),
-        );
-        for connection in &connections {
-            drop(connection.control.shutdown(Shutdown::Both));
-        }
-        // Without a deadline each thread is joined; with one, only a thread
-        // that has ended, and those still running stay for a later call.
-        while !connections.is_empty() {
-            let (ended, running): (Vec<_>, Vec<_>) = (connections.into_iter())
-                .partition(|connection| deadline.is_none() || connection.thread.is_finished());
-            for connection in ended {
-                drop(connection.thread.join());
+            let wake = !self.exited();
+            if state
+                .accept
+                .as_ref()
+                .is_some_and(|thread| thread.is_finished() || (!wake && deadline.is_none()))
+            {
+                let thread = state.accept.take().expect("checked");
+                drop(state);
+                let result = thread.join().map_err(|_| ());
+                self.lifecycle().released = Some(result);
+                return Some(result);
             }
-            connections = running;
-            if connections.is_empty() {
-                break;
+            drop(state);
+            let left = deadline.map_or(WAKE, |end| end.saturating_duration_since(Instant::now()));
+            // Nonblocking mode prevents the next wait but need not wake an
+            // accept already asleep. A zero-budget caller may be the last.
+            if wake {
+                drop(TcpStream::connect_timeout(
+                    &self.address,
+                    left.clamp(WAKE_PAUSE, WAKE),
+                ));
             }
-            if remaining().is_some_and(|left| left.is_zero()) {
-                (self.shared.connections.lock())
-                    .unwrap_or_else(|poison| poison.into_inner())
-                    .append(&mut connections);
+            if left.is_zero() {
                 return None;
             }
-            thread::sleep(WAKE_PAUSE);
+            thread::sleep(WAKE_PAUSE.min(left));
         }
-        self.shared.joined.store(true, Ordering::Release);
-        let released = self.shared.kernel.release();
-        self.lifecycle().released = Some(released);
-        Some(released)
     }
 }
 impl Drop for Server {
     fn drop(&mut self) {
-        self.shutdown();
+        // Never panic a second time if a shutdown already reported failure.
+        let _ = self.drain(None);
     }
 }
-fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>) {
+fn accept_loop(listener: TcpListener, shared: &Arc<Shared>) -> Released {
+    let mut connections: Vec<Connection> = Vec::new();
     for stream in listener.incoming() {
         if shared.stopping.load(Ordering::Acquire) {
-            shared.exited.store(true, Ordering::Release);
-            return;
+            break;
         }
-        let mut connections = shared
-            .connections
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
         // A closed connection's thread has ended, but its entry still holds a
         // descriptor; forget it, above all when none was left to accept with.
         connections.retain(|connection| !connection.thread.is_finished());
@@ -536,6 +498,16 @@ fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>) {
             });
         }
     }
+    drop(listener);
+    shared.exited.store(true, Ordering::Release);
+    for connection in &connections {
+        drop(connection.control.shutdown(Shutdown::Both));
+    }
+    for connection in connections {
+        drop(connection.thread.join());
+    }
+    shared.joined.store(true, Ordering::Release);
+    shared.kernel.release()
 }
 /// Ends the oldest connection that has not named the export; false when every
 /// one has. Its thread waits for a record or answers a call that reaches no
@@ -600,12 +572,13 @@ fn connection(mut stream: TcpStream, shared: &Shared, standing: &Standing) {
 }
 /// The release of one call's tickets; a release that panics fences the
 /// export, and what it had not released yet stays unreleased.
-fn settle(shared: &Shared, tickets: Tickets) {
+fn settle(shared: &Shared, mut tickets: Tickets) {
     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| tickets.replied(&shared.kernel))) {
         shared.fence(format!(
             "a ticket release panicked: {}",
             panicked(&*payload)
         ));
+        tickets.retain(&shared.kernel);
     }
 }
 /// A panic's message, when it carries one.
@@ -644,7 +617,7 @@ fn answer(shared: &Shared, record: &[u8], tickets: &mut Tickets) -> Option<Vec<u
         Err(Refused::Reply(reply)) => return Some(reply),
         Err(Refused::Undecodable) => return None,
     };
-    if shared.fenced.get().is_some() {
+    if shared.kernel.fence.stopped() {
         return Some(io_failure(&call));
     }
     // A panic is answered as the fenced export answers, after the tickets
@@ -653,8 +626,8 @@ fn answer(shared: &Shared, record: &[u8], tickets: &mut Tickets) -> Option<Vec<u
         dispatch(shared, &call, &mut arguments, tickets)
     }));
     let reply = served.unwrap_or_else(|payload| {
-        std::mem::take(tickets).retain(&shared.kernel);
         shared.fence(format!("a call panicked: {}", panicked(&*payload)));
+        std::mem::take(tickets).retain(&shared.kernel);
         io_failure(&call)
     });
     shared

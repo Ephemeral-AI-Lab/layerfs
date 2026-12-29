@@ -6,36 +6,22 @@
 //! its engine mount revoked; a terminal step works on a clone, so an unmount
 //! that is refused, unknown or unwinds leaves the entry's export exactly where
 //! it was, as the FUSE route keeps its session.
-use super::super::{kernel::Kernel, Service};
+use super::super::{kernel::Kernel, registry::bound, registry::Work, Failure, Service};
 use layerfs_nfs::{Released, Server};
 use layerfs_overlay::KernelMount;
 use layerfs_protocol::daemon::{ReadyMount, WorkspaceToken};
-use std::{fmt, sync::Arc};
+use std::sync::Arc;
 
 /// A serving export and the mount the host client holds of it.
-#[derive(Clone)]
 pub(crate) struct Exported {
-    pub server: Arc<Server>,
+    pub server: Server,
     pub mount: KernelMount,
     pub ready: ReadyMount,
-    pub tracked: bool,
-    /// The mount point was adopted (an explicit target): never removed.
+    /// Whether Attach saw the mount in the host table. None means the
+    /// helper timed out. Keep serving without claiming Ready or detaching.
+    pub tracked: Option<bool>,
+    /// An adopted mount point must never be removed.
     pub adopted: bool,
-    /// The mount helper reported the mount and Ready was answered. False when
-    /// that helper was killed at its deadline: it may have reached the
-    /// kernel, so the export keeps serving and no unmount helper runs
-    /// against it.
-    pub settled: bool,
-}
-impl fmt::Debug for Exported {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Exported")
-            .field("address", &self.server.local_addr())
-            .field("mount", &self.mount)
-            .field("held", &self.server.held())
-            .field("fenced", &self.server.fenced())
-            .finish()
-    }
 }
 
 impl Service {
@@ -47,10 +33,22 @@ impl Service {
     }
     /// The current holdings of a serving export (diagnostics).
     pub fn export_held(&self, token: WorkspaceToken) -> Option<Released> {
-        let entries = self.entries.lock().ok()?;
-        match &super::super::registry::bound(&entries, token).ok()?.kernel {
-            Kernel::Exported(exported) => Some(exported.server.held()),
+        Some(self.export_for(token, false).ok()??.server.held())
+    }
+    /// Observe the export under the registry lock. Flush, diagnostics and
+    /// invalidation use this same generation outside that lock.
+    pub(super) fn export_for(
+        &self,
+        token: WorkspaceToken,
+        idle_only: bool,
+    ) -> Result<Option<Arc<Exported>>, Failure> {
+        let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+        let value = bound(&entries, token)?;
+        Ok(match &value.kernel {
+            Kernel::Exported(exported) if !idle_only || value.work == Work::Idle => {
+                Some(exported.clone())
+            }
             _ => None,
-        }
+        })
     }
 }

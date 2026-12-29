@@ -363,7 +363,9 @@ fn attach_refusals_have_no_effect_and_a_failed_attach_returns_to_unattached() {
             );
 
             let evidence = format!("{:?}", failure.evidence);
-            assert!(evidence.contains("Directory") && evidence.contains("mounted: false"));
+            assert!(evidence.contains("phase: Directory"), "{evidence}");
+            assert!(evidence.contains("teardown: None"), "{evidence}");
+            assert!(evidence.contains("helper_unsettled: false"), "{evidence}");
         }
         other => panic!("{other:?}"),
     }

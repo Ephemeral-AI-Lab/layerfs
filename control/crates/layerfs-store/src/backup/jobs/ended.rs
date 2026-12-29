@@ -4,7 +4,7 @@
 //! the copy it is about to send in the link); a certain failure
 //! drops `op` and writes what was tried to the link's `attempt`
 //! ([`crate::admin::status::get::ATTEMPT`]), which `store.get`'s `backups` section reads;
-//! an `Unknown` one leaves `op` uncertain for `settle` to turn into `last_op`
+//! an `Unknown` one leaves `op` uncertain for explicit transfer recovery
 //! (recording `attempt` and any legacy remote staging) on the next call
 //! that takes the Store's record for an operation, such as the next
 //! `backup create`; a live read observes only (R4).
@@ -14,7 +14,6 @@ use crate::admin::record::store::{self, StoreRecord};
 use crate::backup::copy::link::StoreLink;
 use layerfs_home::disk::{now_ms, with_field};
 use layerfs_home::record::intent::Op;
-use layerfs_home::record::settle::Decision;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -23,10 +22,10 @@ type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// Decides a dead owner's `backup.create` intent from record truth without
 /// byte I/O. Legacy intents can name an earlier staging machine.
-pub(crate) fn settle(record: &StoreRecord, op: &Op) -> settle::Decided {
+pub(super) fn interrupted(record: &StoreRecord, op: &Op) -> StoreRecord {
     let mut settled = record.clone().without(layerfs_home::record::intent::FIELD);
     if op.phase() == "check" && !op.uncertain() {
-        return Ok(Decision::Before(settle::Settled::kept(&settled)));
+        return settled;
     }
     let bucket = op.args().get_text("bucket").map(str::to_owned);
     if let Some((bucket, link)) = bucket.and_then(|b| settled.link(&b).map(|link| (b, link))) {
@@ -35,22 +34,20 @@ pub(crate) fn settle(record: &StoreRecord, op: &Op) -> settle::Decided {
         let link = StoreLink::with_attempt(Some(link), file, intent::word(op.name()), &message);
         settled = settled.with_link(&bucket, &link);
     }
-    let mut left = Vec::new();
     if let Some(on) = op.args().get_text("staged_on").filter(|_| {
         op.phase() != "check" && op.args().get("unstaged") != Some(&SdkValue::Bool(true))
     }) {
-        left.push(settle::Leftover {
-            kind: settle::Kind::BackupStaged,
-            on: on.to_owned(),
-            by: op.id().to_owned(),
-            at: now_ms(),
-        });
+        settled = settle::add_leftover(
+            settled,
+            settle::Leftover {
+                kind: settle::Kind::BackupStaged,
+                on: on.to_owned(),
+                by: op.id().to_owned(),
+                at: now_ms(),
+            },
+        );
     }
-    Ok(Decision::Before(settle::Settled {
-        record: settled,
-        left,
-        projects: None,
-    }))
+    settled
 }
 
 /// The create `op` is about to send the copy of `file` (`bytes`, `sha256`)
@@ -66,7 +63,7 @@ pub fn sending(
     bytes: u64,
     sha256: &[u8; 32],
 ) -> Result<()> {
-    sending_stoppable(home, store, op, (bucket, file), bytes, sha256, None)
+    sending_stoppable(home, store, op, (bucket, file, None), bytes, sha256, None)
 }
 
 /// [`sending`], waking and returning `Stopped` when `stop` is raised while
@@ -75,7 +72,7 @@ pub(crate) fn sending_stoppable(
     home: &Path,
     store: &str,
     op: &Op,
-    (bucket, file): (&str, &str),
+    (bucket, file, observed): (&str, &str, Option<StoreLink>),
     bytes: u64,
     sha256: &[u8; 32],
     stop: Option<&AtomicBool>,
@@ -91,7 +88,22 @@ pub(crate) fn sending_stoppable(
             format!("Store {store} no longer holds this backup"),
         ));
     }
-    let link = StoreLink::with_sending(found.link(bucket), file, bytes, sha256);
+    let mut prior = found.link(bucket);
+    if let Some(copy) = observed {
+        // Carry forward extension fields and the preceding failed attempt.
+        // Only the observed file, heads and last transfer have changed.
+        let mut fields = prior
+            .as_ref()
+            .map(|link| link.to_record().clone())
+            .unwrap_or_default();
+        if let SdkValue::Map(values) = copy.to_record() {
+            for (key, value) in values {
+                fields = with_field(fields, key, value.clone());
+            }
+        }
+        prior = Some(StoreLink::from_record(fields));
+    }
+    let link = StoreLink::with_sending(prior, file, bytes, sha256);
     found
         .with_link(bucket, &link)
         .with(layerfs_home::record::intent::FIELD, op.to_record().clone())

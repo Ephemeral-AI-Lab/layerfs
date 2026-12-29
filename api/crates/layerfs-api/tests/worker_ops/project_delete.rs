@@ -436,6 +436,7 @@ fn admitted_for(stack: LayerStackId) -> SdkValue {
         "value",
         SdkValue::map([
             ("kind", text("Admitted")),
+            ("project", text("app")),
             ("stack_id", text(&hex(&stack.to_bytes()))),
         ]),
     )])
@@ -783,10 +784,21 @@ fn a_fake_workers_pending_retry_settles_the_marker_and_then_finishes_the_entry()
 
 #[test]
 fn a_lost_worker_reply_is_unknown_and_keeps_the_sidecar_for_the_retry() {
+    retry_marker("fake-lost", None);
+}
+
+#[test]
+fn a_malformed_marker_answer_preserves_the_same_pending_admission() {
+    for field in ["project", "stack_id", "cleanup_pending", "retired"] {
+        retry_marker(field, Some(field));
+    }
+}
+
+fn retry_marker(tag: &str, bad_field: Option<&'static str>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let stack = LayerStackId::from_authority([6; 16]);
-    let home = caller_home("fake-lost", &address, stack);
+    let home = caller_home(tag, &address, stack);
     // The first marker attempt loses its answer; the second (the retry)
     // retires the Stack with the sidecar's `deleted_ms`.
     let attempts = Arc::new(AtomicU32::new(0));
@@ -795,7 +807,12 @@ fn a_lost_worker_reply_is_unknown_and_keeps_the_sidecar_for_the_retry() {
         "project.delete.admit" => Some(admitted_for(stack)),
         "project.delete" => {
             if count.fetch_add(1, Ordering::SeqCst) == 0 {
-                None
+                bad_field.map(|field| {
+                    let answer = removed_for(stack, 42, false);
+                    let value = answer.get("value").unwrap().clone();
+                    let value = disk::with_field(value, field, text(&"ae".repeat(16)));
+                    SdkValue::map([("value", value)])
+                })
             } else {
                 Some(removed_for(stack, 42, true))
             }
@@ -816,6 +833,7 @@ fn a_lost_worker_reply_is_unknown_and_keeps_the_sidecar_for_the_retry() {
         layerfs_store::data::project::delete::run::IntentState::Pending
     );
     let op = intent.op.expect("the sidecar names its admission");
+    assert_eq!(refusal.detail.get_text("op"), Some(hex(&op).as_str()));
     assert!(paths::project_dir(&home, "shop", "app").is_dir());
     let requests = seen.lock().unwrap();
     let ops: Vec<&str> = requests.iter().map(op_of).collect();
@@ -948,6 +966,130 @@ fn listed(projects: &[(&str, LayerStackId)]) -> SdkValue {
             ("projects", SdkValue::List(items.collect())),
         ]),
     )])
+}
+
+#[test]
+fn an_old_workers_listing_must_confirm_the_cached_stack_before_a_marker() {
+    for swapped in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let stack = LayerStackId::from_authority([0x78; 16]);
+        let home = caller_home("legacy-admit", &address, stack);
+        let seen = fake_worker(listener, move |request| match op_of(request) {
+            "project.delete.admit" => SdkValue::map([(
+                "value",
+                SdkValue::map([
+                    ("kind", text("Admitted")),
+                    ("stack_id", text(&hex(&stack.to_bytes()))),
+                ]),
+            )]),
+            "project.list" => listed(&[(if swapped { "other" } else { "app" }, stack)]),
+            "project.delete" if !swapped => removed_for(stack, 42, false),
+            "project.delete.release" => released_for(request),
+            other => panic!("unexpected op {other}"),
+        });
+        let result = remove(&home);
+        let requests = seen.lock().unwrap();
+        let mut expected = vec!["project.delete.admit", "project.list"];
+        if swapped {
+            assert_eq!(result.unwrap_err().code, "Unresolved");
+            assert!(paths::project_record(&home, "shop", "app").exists());
+        } else {
+            assert_eq!(result.unwrap().get_text("outcome"), Some("deleted"));
+            expected.push("project.delete");
+        }
+        expected.push("project.delete.release");
+        assert_eq!(requests.iter().map(op_of).collect::<Vec<_>>(), expected);
+        assert_eq!(sent_op(&requests[0]), sent_op(requests.last().unwrap()));
+        drop(requests);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}
+
+#[test]
+fn committed_worker_cleanup_failure_retries_only_the_entry() {
+    use layerfs_store::data::project::delete::run::{Intent, IntentState};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let stack = LayerStackId::from_authority([0x77; 16]);
+    let home = caller_home("defer-entry", &address, stack);
+    let seen = fake_worker(listener, move |request| match op_of(request) {
+        "project.delete.admit" => admitted_for(stack),
+        "project.delete" => {
+            assert!(args_of(request).get_bool("can_defer_cleanup"));
+            let answer = removed_for(stack, 42, false);
+            let value = answer.get("value").unwrap().clone();
+            let value = disk::with_field(value, "cleanup_pending", SdkValue::Bool(true));
+            SdkValue::map([("value", value)])
+        }
+        "project.delete.release" => released_for(request),
+        "project.delete.entry" => entry_removed_for(stack),
+        other => panic!("unexpected op {other}"),
+    });
+    let first = remove(&home).unwrap();
+    assert_eq!(first.get_text("outcome"), Some("deleted"));
+    assert!(first.get_bool("home_entry_kept"));
+    let saved = Intent::read(&home, "shop", "app").unwrap().unwrap();
+    assert_eq!(saved.state, IntentState::Marked);
+    assert_eq!(saved.deleted_ms, 42);
+    assert!(!remove(&home).unwrap().get_bool("home_entry_kept"));
+    assert!(Intent::read(&home, "shop", "app").unwrap().is_none());
+    let requests = seen.lock().unwrap();
+    assert_eq!(
+        requests.iter().map(op_of).collect::<Vec<_>>(),
+        [
+            "project.delete.admit",
+            "project.delete",
+            "project.delete.release",
+            "project.delete.entry"
+        ]
+    );
+    drop(requests);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn a_wrong_release_ack_keeps_the_pinned_admission_for_an_explicit_retry() {
+    use layerfs_store::data::project::delete::run::{Intent, IntentState};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let stack = LayerStackId::from_authority([0x79; 16]);
+    let home = caller_home("wrong-release", &address, stack);
+    let replies = AtomicU32::new(0);
+    let seen = fake_worker(listener, move |request| match op_of(request) {
+        "project.delete.admit" => admitted_for(stack),
+        "project.delete" => removed_for(stack, 42, replies.load(Ordering::SeqCst) != 0),
+        "project.delete.release" => match replies.fetch_add(1, Ordering::SeqCst) + 1 {
+            1 => SdkValue::map([("value", SdkValue::Null)]),
+            2 => SdkValue::map([(
+                "value",
+                SdkValue::map([
+                    ("kind", text("Released")),
+                    ("op_id", text(&"ff".repeat(16))),
+                ]),
+            )]),
+            _ => released_for(request),
+        },
+        other => panic!("unexpected op {other}"),
+    });
+    for _ in 0..2 {
+        let refusal = remove(&home).unwrap_err();
+        assert_eq!(refusal.code, "Unknown");
+        let pending = Intent::read(&home, "shop", "app").unwrap().unwrap();
+        assert_eq!(pending.state, IntentState::Pending);
+        assert_eq!(
+            refusal.detail.get_text("op"),
+            Some(hex(&pending.op.unwrap()).as_str())
+        );
+        assert!(paths::project_record(&home, "shop", "app").exists());
+    }
+    assert_eq!(remove(&home).unwrap().get_text("outcome"), Some("deleted"));
+    assert!(Intent::read(&home, "shop", "app").unwrap().is_none());
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 9);
+    assert!(requests.iter().all(|r| sent_op(r) == sent_op(&requests[0])));
+    drop(requests);
+    std::fs::remove_dir_all(home).unwrap();
 }
 
 #[test]
@@ -1163,6 +1305,7 @@ fn a_project_named_like_its_store_is_added_and_deleted_in_a_worker_root() {
         deleted_ms: None,
         op_id: None,
         pending_retry: None,
+        can_defer_cleanup: false,
         store_record: Some(record.to_record().clone()),
     };
     layerfs_store::data::project::delete::worker::delete_project(&root, &frame)

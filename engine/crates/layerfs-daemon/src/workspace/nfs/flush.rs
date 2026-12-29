@@ -1,10 +1,9 @@
 //! Flush the host NFS client before Commit or on an explicit Drain.
 use super::{
-    super::{kernel::Kernel, registry::bound, Failure, Service},
-    export::{kernel_failure, ExportServing},
+    super::{Failure, Service},
+    export::ExportServing,
     helper::{Address, Helper, Ran},
 };
-use crate::workspace::registry::Work;
 use layerfs_protocol::daemon::{ControlCode, WorkspaceToken};
 use std::path::Path;
 
@@ -15,22 +14,22 @@ impl Service {
     /// lasts as long as the client's write-back.
     pub(crate) fn flush_export(&self, token: WorkspaceToken) -> Result<(), Failure> {
         const PHASE: &str = "commit:flush";
-        let (server, directory) = {
-            let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
-            match &bound(&entries, token)?.kernel {
-                Kernel::Exported(exported) => {
-                    (exported.server.clone(), exported.ready.directory.clone())
-                }
-                _ => return Ok(()),
-            }
+        let Some(exported) = self.export_for(token, false)? else {
+            return Ok(());
         };
+        let server = &exported.server;
         if let Some(serving) = self.export.as_ref() {
             let helper = serving.config.mounter.flush.as_ref();
-            serving.flush(helper, &Address::of(&server), &directory, PHASE)?;
+            serving.flush(
+                helper,
+                &Address::of(server),
+                &exported.ready.directory,
+                PHASE,
+            )?;
         }
         server
             .close_files()
-            .map_err(|failure| kernel_failure(ControlCode::Failed, PHASE, failure.to_string()))?;
+            .map_err(|failure| Failure::kernel(ControlCode::Failed, PHASE, failure.to_string()))?;
         Ok(())
     }
     /// Beside no other operation of the Workspace, the host's NFS client
@@ -46,16 +45,8 @@ impl Service {
         token: WorkspaceToken,
         phase: &'static str,
     ) -> Result<(), Failure> {
-        let (address, directory) = {
-            let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
-            let value = bound(&entries, token)?;
-            match &value.kernel {
-                Kernel::Exported(exported) if value.work == Work::Idle => (
-                    Address::of(&exported.server),
-                    exported.ready.directory.clone(),
-                ),
-                _ => return Ok(()),
-            }
+        let Some(exported) = self.export_for(token, true)? else {
+            return Ok(());
         };
         let Some(serving) = self.export.as_ref() else {
             return Ok(());
@@ -65,7 +56,12 @@ impl Service {
         let own = (serving.config.write_back.as_ref())
             .filter(|helper| (helper.0.first()).is_some_and(|file| Path::new(file).exists()));
         let helper = serving.config.mounter.flush.as_ref().or(own);
-        serving.flush(helper, &address, &directory, phase)
+        serving.flush(
+            helper,
+            &Address::of(&exported.server),
+            &exported.ready.directory,
+            phase,
+        )
     }
 }
 
@@ -89,7 +85,7 @@ impl ExportServing {
                 | Ran::Interrupted(detail, _) => Err(detail),
             },
         };
-        flushed.map_err(|detail| kernel_failure(ControlCode::Failed, phase, detail))
+        flushed.map_err(|detail| Failure::kernel(ControlCode::Failed, phase, detail))
     }
 }
 

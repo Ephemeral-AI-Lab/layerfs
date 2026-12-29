@@ -761,6 +761,15 @@ fn a_backup_whose_end_is_not_written_carries_detail_settle() {
 /// `detail.cleanup`.
 #[test]
 fn an_install_that_cannot_remove_what_it_made_says_so() {
+    rollback_failure(false);
+}
+
+#[test]
+fn rollback_reports_project_cleanup_failure_and_keeps_the_staging_witness() {
+    rollback_failure(true);
+}
+
+fn rollback_failure(projects: bool) {
     let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let Some(temp) = TempHome::new("n4") else {
         return;
@@ -781,6 +790,9 @@ fn an_install_that_cannot_remove_what_it_made_says_so() {
         let (mut stream, _) = listener.accept().unwrap();
         let mut line = [0u8; 64];
         let _ = stream.read(&mut line);
+        if projects {
+            std::fs::create_dir(locked.join("project")).unwrap();
+        }
         // the record cannot be written, nor the link removed
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
         let _ = stream.write_all(b"g");
@@ -808,10 +820,12 @@ fn an_install_that_cannot_remove_what_it_made_says_so() {
         "{refusal:?}"
     );
     let cleanup = refusal.detail.get("cleanup").expect("detail.cleanup");
+    let residue = if projects { "project" } else { "store.sqlite" };
+    assert!(staged.is_file());
     assert!(
         cleanup
             .get_text("message")
-            .is_some_and(|m| m.contains("store.sqlite")),
+            .is_some_and(|m| m.contains(residue)),
         "{refusal:?}"
     );
 }

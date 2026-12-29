@@ -31,8 +31,8 @@ pub use hello::{
     version_refusal, DaemonBuild, DaemonPhase, DaemonStatus, HelloRequest, StoreSession,
 };
 pub use mount::{
-    MountPhase, MountReceipt, MountStatus, MountWork, ReadyMount, TeardownCustody, TeardownStage,
-    MOUNT_DIRECTORY_LIMIT, WRITEBACK_CACHE,
+    MountPhase, MountReceipt, MountStatus, MountWork, ReadyMount, MOUNT_DIRECTORY_LIMIT,
+    WRITEBACK_CACHE,
 };
 pub use request::{checked_mount_name, checked_mount_target, MOUNT_NAME_LIMIT};
 pub use request::{

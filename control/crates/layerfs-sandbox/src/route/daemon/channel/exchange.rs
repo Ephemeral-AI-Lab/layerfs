@@ -268,14 +268,6 @@ fn matches_reply(request: &Request, reply: &Reply) -> bool {
             Request::DetachRevoked(token, _),
             Reply::Unmounted(closed) | Reply::UnmountedWithCommit(closed, _),
         ) => *token == *closed,
-        (
-            Request::Attach(token)
-            | Request::AttachNamed { token, .. }
-            | Request::AttachWith { token, .. }
-            | Request::RevokeForUnmount(token)
-            | Request::DetachRevoked(token, _),
-            Reply::Retained(custody),
-        ) => *token == custody.token,
         (Request::Locate(workspace), Reply::Located(status)) => {
             *workspace == status.token.workspace
         }

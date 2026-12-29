@@ -507,14 +507,9 @@ fn retained_detach(value: &SdkValue) -> bool {
         && value.get_text("code") == Some("Failed")
         && value.get_text("stage") == Some("Detach")
 }
-/// Whether a later unmount may send the record's Workspace to the
-/// daemon again instead of answering the record: a forced teardown whose
-/// abort was written and whose one detach did not happen, either refused
-/// `EBUSY` while a process held the mount (#538) or failed otherwise, as an
-/// NFS client unmount that could not reach its mount point (#1230). The
-/// daemon then asks only for that detach again, and only when it can
-/// (`Kept::retryable`, `ExportKept::restartable` there: a helper still
-/// running never qualifies); its own guard stays the gate.
+/// Interpret a legacy forced-detach refusal. Current daemons use the
+/// unmount phase and a fresh generation-scoped ticket. The daemon still
+/// decides whether another detach is safe.
 pub fn retryable(value: &SdkValue) -> bool {
     let original = value.get("detail");
     let detail = |key| original.and_then(|detail| detail.get_text(key));

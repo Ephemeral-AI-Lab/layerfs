@@ -159,6 +159,52 @@ impl ProjectRecord {
         LayerStackId::from_slice(&self.stack()?).ok()
     }
 
+    /// A modern Init can recover only its own reserved Stack. Old records
+    /// had an explicit uncertainty flag and could lack a Stack entirely.
+    pub(super) fn recoverable_install(&self, op: &Op) -> bool {
+        if !matches!(op.phase(), "install" | "record") {
+            return false;
+        }
+        match self.stack_id() {
+            Some(stack) => self.identifies(stack),
+            None => {
+                ["stack", "manifest", "installed"]
+                    .iter()
+                    .all(|key| self.field(key).is_none())
+                    && matches!(
+                        self.field(layerfs_home::record::intent::FIELD)
+                            .and_then(|op| op.get("uncertain")),
+                        Some(SdkValue::Bool(_))
+                    )
+            }
+        }
+    }
+
+    /// Worker cleanup needs positive evidence. Every identity present must
+    /// agree, even if the discovery reader could use a different field.
+    pub(crate) fn identifies(&self, stack: LayerStackId) -> bool {
+        if let Some(value) = self.field("name") {
+            if !matches!(value, SdkValue::Text(name) if name == self.name()) {
+                return false;
+            }
+        }
+        for field in ["manifest", "installed"] {
+            if self.field(field).is_some()
+                && !matches!(
+                    manifest_field(&self.fields, field),
+                    Ok(Some(m)) if m.stack == stack.to_bytes()
+                )
+            {
+                return false;
+            }
+        }
+        match self.field("stack") {
+            Some(SdkValue::Text(id)) => unhex(id).as_deref() == Some(stack.as_slice()),
+            Some(_) => false,
+            None => self.field("manifest").is_some(),
+        }
+    }
+
     /// This record's project name.
     pub fn name(&self) -> &str {
         &self.name

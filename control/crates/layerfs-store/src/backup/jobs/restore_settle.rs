@@ -1,17 +1,17 @@
-//! How a dead `backup.restore` settles (stopfix J1): the restore's part of
-//! the one settle core, deciding from this machine's own files whether the
-//! install happened (`After`) or not (`Before`).
+//! Interrupted transfers publish only their own link, attempt and project
+//! evidence. No bucket request or installation is replayed.
 use crate::admin::record::intent;
 use crate::admin::record::settle;
 use crate::admin::record::store::StoreRecord;
 use crate::admin::route::executor::{self, Executor};
 use crate::admin::stage::stage;
+use crate::backup::copy::guard::Verified;
 use crate::backup::copy::link::StoreLink;
 use crate::data::project::record::project::ProjectRecord;
 use crate::data::project::record::restored::{self, records, Found, Restored};
 use layerfs_home::disk::paths;
 use layerfs_home::record::intent::Op;
-use layerfs_home::record::settle::Decision;
+use layerfs_home::record::settle::Reach;
 use layerfs_home::reply::outcome::failed;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
@@ -87,12 +87,26 @@ fn settled_link(record: &StoreRecord, bucket: &str, file: &str, op: &Op) -> Opti
     Some(StoreLink::from_record(fields))
 }
 
-/// What a dead restore decided `After` writes into the home's project
-/// entries: the restored Store's projects, read outside every lock. The
-/// entries themselves are read only under the home lock the settle holds
-/// ([`Rebuild::write`]), so nothing read from them before it is written
-/// back (#373 B5).
-pub(crate) struct Rebuild {
+/// Record changes between catalog lookup and publication include a completed
+/// Init, which has already dropped its live claim. Never delete that entry.
+fn entries(home: &Path, store: &str) -> Result<Vec<(String, Option<Verified>)>> {
+    paths::names(&paths::store_dir(home, store).join("project"))
+        .map_err(failed)?
+        .into_iter()
+        .map(|name| {
+            let path = paths::project_record(home, store, &name);
+            let version = match std::fs::symlink_metadata(path) {
+                Ok(meta) => Some(Verified::new(meta)?),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(failed(e)),
+            };
+            Ok((name, version))
+        })
+        .collect()
+}
+
+struct Rebuild {
+    before: Vec<(String, Option<Verified>)>,
     store: String,
     restored: Restored,
     found: Vec<Found>,
@@ -103,7 +117,7 @@ impl Rebuild {
     /// operation in the way: writes the record of each restored project
     /// whose entry is not complete and removes the entries of projects the
     /// restored Store does not hold, as the restore itself does.
-    pub(crate) fn write(&self, home: &Path) -> Result<()> {
+    fn write(&self, home: &Path) -> Result<()> {
         records(home, &self.store, &self.restored, &self.found)?
             .write(home)
             .map(drop)
@@ -114,7 +128,7 @@ impl Rebuild {
     /// naming that operation, so `ended`, the restore's `op`, stays for a
     /// call after it ends (S3); a lease or mount then goes on
     /// (`settle::settle_dead`, #373 review F7).
-    pub(crate) fn refuse_live(&self, home: &Path, ended: &Op) -> Result<()> {
+    fn refuse_live(&self, home: &Path, ended: &Op) -> Result<()> {
         if !installed(&self.restored.file, staged_identity(ended.args()))? {
             return Err(settle::busy(
                 &self.store,
@@ -122,10 +136,16 @@ impl Rebuild {
                 "the installed Store changed",
             ));
         }
-        let entries = paths::store_dir(home, &self.store).join("project");
-        for name in paths::names(&entries).map_err(failed)? {
-            // an entry that does not read is rewritten or removed as before
-            let Ok(Some(entry)) = ProjectRecord::read(home, &self.store, &name) else {
+        let current = entries(home, &self.store)?;
+        if self.before != current {
+            return Err(settle::busy(
+                &self.store,
+                ended,
+                "the project entries changed",
+            ));
+        }
+        for (name, _) in current {
+            let Some(entry) = ProjectRecord::read(home, &self.store, &name)? else {
                 continue;
             };
             let Some(held) = entry.op().filter(Op::owner_alive) else {
@@ -151,26 +171,74 @@ impl Rebuild {
     }
 }
 
-/// Decides a dead owner's `backup.restore` intent by comparing `store.sqlite`'s
-/// `(dev, ino)` against `op.args.staged` (#225 step 2). It reads only this
-/// machine's own files (the installed file's identity, and once installed
-/// its catalog for the project records), outside every lock (D1); the
-/// project entries are read when the decision is written ([`Rebuild`]). A
-/// restore whose Store is not on this machine cannot tell here.
-pub(crate) fn settle(home: &Path, record: &StoreRecord, op: &Op) -> settle::Decided {
+/// Called for a dead transfer only. Compare the whole Store again before
+/// publishing. The worker-close fence remains with the worker lease code.
+pub(crate) fn recover(
+    home: &Path,
+    read: StoreRecord,
+    op: &Op,
+    reach: Reach,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Option<StoreRecord>> {
+    let name = read.name();
+    let restoring = op.name() == intent::RESTORE;
+    let (record, projects) = if restoring {
+        match plan(home, &read, op) {
+            Err(error) if reach == Reach::Records && error.code == "Busy" => return Ok(Some(read)),
+            result => result?,
+        }
+    } else {
+        (super::ended::interrupted(&read, op), None)
+    };
+    let _home = if restoring {
+        Some(layerfs_home::lock::home::take_stoppable(home, stop)?)
+    } else {
+        None
+    };
+    let _store = crate::admin::record::store::lock_stoppable(home, name, stop)?;
+    let Some(now) = StoreRecord::read(home, name)? else {
+        return Ok(None);
+    };
+    if now.op().is_none_or(|other| other.id() != op.id()) {
+        return Ok(Some(now));
+    }
+    if now.to_record() != read.to_record() {
+        return Err(layerfs_home::reply::outcome::refused(
+            "Conflict",
+            "Store changed during transfer recovery",
+        ));
+    }
+    if let Some(projects) = projects {
+        if let Err(error) = projects.refuse_live(home, op) {
+            if reach == Reach::Records && error.code == "Busy" {
+                return Ok(Some(now));
+            }
+            return Err(error);
+        }
+        projects.write(home)?;
+    }
+    let record = record.settle_op_as(op, "stopped", layerfs_home::disk::now_ms());
+    record.write(home)?;
+    Op::clear_ended_in_process(op.id());
+    Ok(Some(record))
+}
+
+/// Only the staged inode proves replacement. Read the catalog outside locks.
+fn plan(home: &Path, record: &StoreRecord, op: &Op) -> Result<(StoreRecord, Option<Rebuild>)> {
     let store_ref = record.store_ref()?;
     let machine = store_ref.machine()?;
     if !matches!(executor::plan(home, store_ref), Ok(Executor::Local)) {
         let why = format!("its Store is on machine {machine}, read only where the restore ran");
-        return Ok(Decision::CannotTell(settle::busy(record.name(), op, &why)));
+        return Err(settle::busy(record.name(), op, &why));
     }
     let Some(bucket) = op.args().get_text("bucket") else {
-        return Ok(Decision::Before(settle::Settled::kept(record)));
+        return Ok((record.clone(), None));
     };
     let file = op.args().get_text("file").unwrap_or_else(|| record.name());
     let destination = paths::store_file(home, record.name());
     let staged = staged_identity(op.args());
     if installed(&destination, staged)? {
+        let before = entries(home, record.name())?;
         let identity = crate::admin::record::identity::identity_in(record)?;
         let (found_projects, found_sqlite) =
             restored::projects_in_diagnostic(&destination, &identity)?;
@@ -179,6 +247,7 @@ pub(crate) fn settle(home: &Path, record: &StoreRecord, op: &Op) -> settle::Deci
             .map(str::to_owned)
             .unwrap_or(found_sqlite);
         let projects = Rebuild {
+            before,
             store: record.name().to_owned(),
             restored: Restored {
                 identity,
@@ -192,20 +261,12 @@ pub(crate) fn settle(home: &Path, record: &StoreRecord, op: &Op) -> settle::Deci
             Some(link) => record.clone().with_link(bucket, &link),
             None => record.clone(),
         };
-        return Ok(Decision::After(settle::Settled {
-            record,
-            left: Vec::new(),
-            projects: Some(projects),
-        }));
+        return Ok((record, Some(projects)));
     }
     // Only an install with a recorded identity can rule out an uncertain rename.
     let stopped = !op.uncertain() || (staged.is_some() && op.phase() == "install");
     let message = super::ended::attempt_message_known(op, stopped);
     let link =
         StoreLink::with_attempt(record.link(bucket), file, intent::word(op.name()), &message);
-    Ok(Decision::Before(settle::Settled {
-        record: record.clone().with_link(bucket, &link),
-        left: Vec::new(),
-        projects: None,
-    }))
+    Ok((record.clone().with_link(bucket, &link), None))
 }

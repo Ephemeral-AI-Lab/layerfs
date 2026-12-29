@@ -708,3 +708,57 @@ fn a_mount_left_by_a_failed_helper_is_detached_once() {
         ],
     );
 }
+
+/// The helper mounted successfully but lost the device, and its one cleanup
+/// attempt failed. The daemon cannot release this binding as unattached.
+#[test]
+fn an_unsettled_helper_keeps_the_binding_and_is_not_replayed() {
+    let (directory, setup) = prepared("unsettled", user());
+    let target = directory.join("places/work");
+    owned(&target, 0o755);
+    let helpers = fake_helper(
+        &directory,
+        r#"#!/usr/bin/python3
+import os, socket, subprocess, sys
+with open(os.path.join(os.path.dirname(__file__), "calls"), "a") as log:
+    print(sys.argv[1], file=log)
+if sys.argv[1] != "-o":
+    sys.exit(1)
+mine, theirs = socket.socketpair()
+subprocess.run(['/usr/bin/fusermount3'] + sys.argv[1:], stdin=theirs,
+               env=dict(os.environ, _FUSE_COMMFD='0'), check=True)
+theirs.close()
+socket.recv_fds(mine, 1, 1)
+"#,
+    );
+    let daemon = start_with(directory, &setup, true, Some(&helpers));
+    let mut control = Control::new(&daemon);
+    let token = control.bind(7);
+    let reply = control.attach(token, false, None, Some(&target));
+    assert!(
+        matches!(&reply, Reply::Refused(refusal)
+        if refusal.code == ControlCode::Failed && refusal.phase == "attach:mount"
+        && refusal.detail.contains("the mount it left remains")),
+        "{reply:?}"
+    );
+    assert_eq!(row(&target).unwrap().1, "layerfs");
+    assert!(matches!(
+        control.call(Request::ReleaseUnattached(token)),
+        Reply::Refused(_)
+    ));
+    assert!(matches!(
+        control.attach(token, false, None, Some(&target)),
+        Reply::Refused(_)
+    ));
+    assert_eq!(
+        fs::read_to_string(helpers.join("calls")).unwrap(),
+        "-o\n-u\n"
+    );
+    assert!(
+        as_user(Command::new("/usr/bin/fusermount3").arg("-u").arg(&target))
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(row(&target).is_none());
+}

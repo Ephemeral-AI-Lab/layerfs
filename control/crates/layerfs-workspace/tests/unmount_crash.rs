@@ -59,7 +59,6 @@ struct Mode {
     lose_revoke: bool,
     recovery: bool,
     full: bool,
-    held: bool,
     still_mounted: bool,
     missing: bool,
     unattached: bool,
@@ -314,25 +313,6 @@ fn serve(stream: TcpStream, mode: Arc<Mutex<Mode>>, seen: Sent) {
                     return;
                 } else if state.still_mounted {
                     Reply::Refused(refused(ControlCode::Failed, "unmount:still_mounted"))
-                } else if state.held {
-                    use layerfs_protocol::daemon::{
-                        AbortDisposition, CommitKnowledge, DetachDisposition, ForcedFacts,
-                        TeardownCustody, TeardownStage,
-                    };
-                    Reply::Retained(Box::new(TeardownCustody {
-                        token: token(),
-                        stage: TeardownStage::Detach,
-                        detached: false,
-                        work: None,
-                        detail: "still held".into(),
-                        forced: Some(ForcedFacts {
-                            abort: AbortDisposition::Written,
-                            detach: DetachDisposition::Busy,
-                            commit: CommitKnowledge::Absent,
-                            fenced: 0,
-                        }),
-                        force_admitted: true,
-                    }))
                 } else if state.retire_failure {
                     mode.lock().unwrap().missing = true;
                     Reply::Refused(refused(ControlCode::Unknown, "force:detached"))
@@ -633,23 +613,6 @@ fn force_reaches_recovery_with_every_local_lease_busy() {
     cleanup(&home);
 }
 
-#[test]
-fn a_written_abort_cancels_the_holder_and_keeps_the_detach_retryable() {
-    let (home, sent, mode, record) = mounted("busy-detach");
-    let command = command(&home);
-    mode.lock().unwrap().held = true;
-    let error = unmount(&home).unwrap_err();
-    assert_eq!(error.detail.get_text("abort"), Some("Written"));
-    let entry = layerfs_sandbox::record::exec::read(&command)
-        .unwrap()
-        .unwrap();
-    assert!(entry.cancel.is_some());
-    assert!(retryable(&records::load(&record).unwrap()));
-    assert!(json_path(&home).exists());
-    assert_eq!(*sent.lock().unwrap(), ["revoke", "force"]);
-    cleanup(&home);
-}
-
 fn cleanup(home: &Path) {
     SANDBOXES
         .lock()
@@ -873,11 +836,14 @@ fn lost_revoke_does_not_signal_until_exact_acknowledgement() {
     assert_eq!(*sent.lock().unwrap(), ["revoke"]);
     assert_eq!(std::fs::read(&command).unwrap(), before);
     *mode.lock().unwrap() = Mode {
-        held: true,
+        still_mounted: true,
         ..Default::default()
     };
     let failure = unmount(&home).unwrap_err();
-    assert_eq!(failure.detail.get_text("detach"), Some("Busy"));
+    assert_eq!(
+        failure.detail.get_text("phase"),
+        Some("unmount:still_mounted")
+    );
     assert_eq!(*sent.lock().unwrap(), ["revoke", "revoke", "force"]);
     assert!(layerfs_sandbox::record::exec::read(&command)
         .unwrap()
@@ -1359,6 +1325,9 @@ fn failed_lazy_detach_allows_a_second_force_only_for_the_original_mount() {
         .cancel
         .is_some());
     assert!(record.exists() && json_path(&home).exists());
+    assert!(layerfs_sandbox::record::unmount_guard::admits(
+        &records::load(&record).unwrap()
+    ));
     mode.lock().unwrap().complete = true;
     unmount(&home).unwrap();
     assert_eq!(

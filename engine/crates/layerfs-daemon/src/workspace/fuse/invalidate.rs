@@ -25,15 +25,15 @@ impl Service {
         }
         #[cfg(target_os = "linux")]
         {
-            use super::super::{kernel::Kernel, registry::bound};
+            use super::super::registry::bound;
             use crate::store::Stale;
             use layerfs_protocol::daemon::ControlCode;
             let invalidator = {
                 let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
-                match &bound(&entries, token)?.kernel {
-                    Kernel::Ready(attached) => attached.session.invalidator(),
-                    _ => None,
-                }
+                bound(&entries, token)?
+                    .kernel
+                    .session()
+                    .and_then(|session| session.invalidator())
             };
             let Some(invalidator) = invalidator else {
                 return Ok(());

@@ -11,8 +11,7 @@ What each control request does inside the daemon, within [Daemon](README.md): th
 The records themselves (tags, replies, value shapes) are defined once in
 [Bridge](../bridge/README.md). `Service::execute_control` runs each request
 once on its connection's worker thread; a refusal is
-`Reply::Refused(ControlRefusal)` and a stop after an effect is
-`Reply::Retained(TeardownCustody)`
+`Reply::Refused(ControlRefusal)`, including after a failed detach
 ([`serve.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/serve.rs)).
 
 | `Request` | Daemon action | Source |
@@ -31,11 +30,10 @@ once on its connection's worker thread; a refusal is
 Service.entries: Mutex<BTreeMap<WorkspaceId, Entry>>
   Entry::Binding                 a Mount in progress (Busy to others)
   Entry::Bound(Binding)
-    kernel:    Unattached | Attaching | Ready | Leaving
-               | Exported                                  (NFS)
+    kernel:    Unattached | Ready (FUSE) | Exported (NFS)
     workspace: Arc<BoundWorkspace>    snapshot: BranchSnapshot
-    activity:  Idle | Committing | Closing | Attaching
-               | Uncertain | LocalFailure
+    work:      Idle | Commit | Mount | Broken
+    retirement: detach result, retry and outstanding cleanup when revoked
     epoch:     +1 on every transition   published: Option<CommitOutcome>
 ```
 
@@ -181,8 +179,8 @@ Public unmount permanently destroys the Workspace and discards uncommitted edits
    remote publication.
 
 Only a staged ticket or confirmed retryable custody permits recovery after a
-lost detach reply. FUSE keeps Closing and a retained NFS export can report
-Uncertain. Unknown Commit knowledge alone never authorizes another detach.
+lost detach reply. Both routes report Unmounting during teardown. Check the
+detached bit independently before treating a target as free. Unknown Commit knowledge alone never authorizes another detach.
 Control compares the persisted witness before adding elapsed time to an
 abandoned call's diagnostics, including for old records without attempt IDs.
 It checks the witness, Workspace token and daemon instance again under
@@ -232,15 +230,16 @@ table even after a zero exit. When the detach cannot be established it keeps
 the export in the entry, revoked, marks the entry `Uncertain` and answers
 `unmount:still_mounted`: `Failed` when a later ticketed unmount of the same
 generation may ask the helper again, `Unknown` when it may not. The helper
-rules below decide which. After a confirmed detach the export's threads are
-joined within `ExportServingConfig::drain_wait` (`DRAIN_WAIT`, 5 s); any still
-running are joined on `layerfs-retire`, which answers `Held` and keeps the
-generation charged (its Store intent included) until they end.
+rules below decide which. After confirmed detach the accept thread closes
+and joins the connections and releases all holdings. An inline call waits
+up to `ExportServingConfig::drain_wait` (five seconds by default). Pending
+cleanup returns `Held`. The running Commit or the retirement worker waits
+for the same completion before releasing the generation and its Store intent.
 
 | `ForcedFacts` field | Values | Meaning |
 | --- | --- | --- |
 | `abort` | `Written`, `Short`, `Failed` | The one abort write |
-| `detach` | `NotAttempted`, `Detached`, `Busy`, `Failed` | Kernel detach evidence independent of local cleanup |
+| `detach` | `Detached` | Kernel detach evidence independent of local cleanup |
 | `commit` | `Absent`, `Published(outcome)`, `Unknown` | Knowledge of this generation’s publication |
 | `fenced` | count | Terminal replies the drain made |
 
@@ -271,27 +270,13 @@ after export shutdown.
 | --- | --- | --- |
 | `Rejected(code, detail)` | `ControlRefusal`, phase `admission` | [`failure.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/failure.rs) |
 | `Kernel(KernelFailure)` | Its code and stable phase (`attach:mount`, `unmount:still_mounted`, `mount:ending` (`Busy`: the daemon decided its idle ending; start another), `workspace:broken` (`Failed`, the detail is the cause; [above](#broken-workspaces)), ...), detail at most 2 048 bytes | [`failure.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/failure.rs), [`receipts.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/receipts.rs) |
-| `Retained(TeardownCustody)` | Kept in the shared contract until it is removed with `TeardownStage` and `Reply::Retained`; neither route produces it (FUSE and NFS answer `unmount:still_mounted`) | [Export](#export) |
 | `History`, `Commit`, `Bind`, `Owner`, `Workspace` | `Busy`, `HeadMoved` (with `MovedState`), `Missing`, `Capacity`, `Invalid`, `Failed` or `Unknown`; a known publication travels in `published` | [`failure.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/failure.rs) |
 | `Poisoned` | `Unknown`, phase `registry` | same |
 | `After { cause, original }` | The original success is kept beside the later failure | [`receipts.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/receipts.rs) |
 
-| `TeardownStage` | First boundary not established |
-| --- | --- |
-| `Detach` 1 | Kernel detach was neither success nor the reversible `Busy` |
-| `Join` 2 | Not every receive loop is known joined |
-| `Owner` 3 | The connection owner or its exit watcher did not return |
-| `Requests` 4 | Request ownership remains |
-| `Lane` 5 | The mount's request owner was not released |
-| `Revoke` 6 | Engine mount revocation refused or unknown |
-| `Close` 7 | Logical Close refused or unknown |
-| `Registry` 8 | The registry could not record the transition |
-| `Abort` 9 | The forced abort write was short or failed |
-
-A failure whose code is `Unknown` (and not `Retained`) is `uncertain()`:
-its connection ends after the reply and the daemon keeps a retained
-failure record ([Daemon](README.md)). The detail text is never parsed to
-infer the category.
+A failure whose code is `Unknown` is `uncertain()`. The worker closes its
+connection after the reply. The daemon classifies failures by code and phase
+and never parses the detail text.
 
 ## Related
 

@@ -165,3 +165,87 @@ fn a_shutdown_with_a_deadline_returns_at_it_and_a_later_one_finishes() {
     assert_eq!(outstanding, 0);
     fs::remove_dir_all(base).unwrap();
 }
+
+#[test]
+fn shutdown_deadline_includes_release_and_concurrent_waiters_share_the_result() {
+    let (base, rig) = fixture("release");
+    let services = faulty(&rig);
+    let server = start(&rig, services.clone(), &Arc::new(AtomicU64::new(0)));
+    let mut nfs = Client::connect(server.local_addr(), UID, GID);
+    let root = nfs.mnt("/");
+    nfs.lookup(&root, b"README.md").unwrap();
+    drop(nfs);
+    assert!(server.held().lookups > 0);
+
+    // No RPC is outstanding. The next engine request gives a lookup back.
+    let (entered, waiting) = mpsc::channel();
+    let (proceed, release) = mpsc::channel();
+    *services.wait.lock().unwrap() = Some((entered, release));
+    let released = std::thread::scope(|scope| {
+        let bounded = scope.spawn(|| server.try_shutdown(Duration::from_millis(200)));
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(server.exited() && server.joined());
+        assert_eq!(bounded.join().unwrap(), None);
+        let (done, replies) = mpsc::channel();
+        let wait = || done.send(server.shutdown()).unwrap();
+        std::thread::scope(|callers| {
+            callers.spawn(wait);
+            callers.spawn(wait);
+            assert_eq!(
+                replies.recv_timeout(Duration::from_millis(100)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+            proceed.send(()).unwrap();
+            let first = replies.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(first.lookups > 0);
+            assert_eq!(replies.recv_timeout(Duration::from_secs(5)).unwrap(), first);
+            assert_eq!(server.try_shutdown(Duration::ZERO), Some(first));
+            first
+        })
+    });
+    let (_, outstanding) = rig.stop(released);
+    assert_eq!(outstanding, 0);
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn revoked_export_refuses_even_a_cached_commit() {
+    let (base, rig) = fixture("revoked");
+    let services = faulty(&rig);
+    let server = start(&rig, services.clone(), &Arc::new(AtomicU64::new(0)));
+    let mut nfs = Client::connect(server.local_addr(), UID, GID);
+    let root = nfs.mnt("/");
+    let (file, _) = nfs.lookup(&root, b"README.md").unwrap();
+    assert_eq!(nfs.read_all(&file, 4096), b"# fixture\n");
+    let before = services.requests.load(Ordering::Acquire);
+    nfs.commit(&file).unwrap();
+    assert_eq!(services.requests.load(Ordering::Acquire), before);
+    server.revoke();
+    assert_eq!(nfs.commit(&file), Err(IO));
+    assert_eq!(services.requests.load(Ordering::Acquire), before);
+    drop(nfs);
+    let (_, outstanding) = rig.stop(server.stop());
+    assert_eq!(outstanding, 0);
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn zero_wait_starts_cleanup_without_a_second_shutdown_or_client() {
+    let (base, rig) = fixture("zero");
+    let server = start(&rig, faulty(&rig), &Arc::new(AtomicU64::new(0)));
+    let mut client = Client::connect(server.local_addr(), UID, GID);
+    let root = client.mnt("/");
+    client.lookup(&root, b"README.md").unwrap();
+    let _ = server.try_shutdown(Duration::ZERO);
+    let start = Instant::now();
+    while !server.joined() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "listener still asleep"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let (_, outstanding) = rig.stop(server.stop());
+    assert_eq!(outstanding, 0);
+    fs::remove_dir_all(base).unwrap();
+}

@@ -46,8 +46,8 @@ pub(crate) struct Retirement {
     pub(crate) failure: Option<String>,
 }
 
-/// The kernel identifies an Attach. Only Commit has subphases. Failure
-/// provenance affects diagnostics, never admission: even a conflict with
+/// Only Commit has subphases. A mount operation is a close once revoked.
+/// Failure provenance affects diagnostics, never admission: even a conflict with
 /// no publication can fail locally while invalidating the mounted view.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Work {
@@ -69,9 +69,8 @@ pub(crate) struct Binding {
     /// The last admitted Attach asked for the kernel writeback cache: its
     /// Commit and status drain first.
     pub writeback: bool,
-    /// A kernel connection or export ever served this binding: until then
-    /// its overlay holds only what its bind wrote.
-    pub attached: bool,
+    /// Set before any Attach effect. Only a proven clean refusal clears it.
+    pub attach_started: bool,
     /// The explicit mount point its attach holds, released when its kernel
     /// is known detached (Unattached) or the binding goes.
     pub target: Option<super::kernel::Reserved>,
@@ -172,7 +171,7 @@ impl Binding {
         match self.work {
             Work::Idle => Activity::Idle,
             Work::Commit(_) => Activity::Committing,
-            Work::Mount if matches!(self.kernel, Kernel::Attaching) => Activity::Attaching,
+            Work::Mount if self.retirement.is_none() => Activity::Attaching,
             Work::Mount => Activity::Closing,
             Work::Broken { local: true } => Activity::LocalFailure,
             Work::Broken { local: false } => Activity::Uncertain,
@@ -182,7 +181,7 @@ impl Binding {
     pub(super) fn phase(&self) -> &'static str {
         match self.work {
             Work::Commit(phase) => phase,
-            Work::Mount if matches!(self.kernel, Kernel::Attaching) => "attach",
+            Work::Mount if self.retirement.is_none() => "attach",
             Work::Mount => "close",
             _ => "",
         }
@@ -347,6 +346,21 @@ impl Service {
     pub(super) fn is_ending(&self) -> bool {
         self.ending.load(Ordering::Acquire)
     }
+    pub(super) fn admit_attach(
+        &self,
+        token: WorkspaceToken,
+        writeback: bool,
+    ) -> Result<Arc<BoundWorkspace>, Failure> {
+        let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+        let value = bound_mut(&mut entries, token)?;
+        attachable(token, value)?;
+        value.attach_started = true;
+        value.writeback = writeback;
+        value.enter(Work::Mount);
+        value.epoch = value.epoch.saturating_add(1);
+        Ok(value.workspace.clone())
+    }
+
     pub(super) fn admit_commit(
         &self,
         token: WorkspaceToken,
@@ -465,7 +479,7 @@ impl Service {
         // reservation while a Commit might still perform path-based I/O.
         // NFS releases it itself after its export has shut down.
         #[cfg(target_os = "linux")]
-        if !inherited && matches!(binding.kernel, Kernel::Leaving(_)) {
+        if !inherited && matches!(&binding.kernel, Kernel::Ready(a) if a.session.is_none()) {
             binding.target = None;
         }
         retired
@@ -543,7 +557,7 @@ impl Service {
             return;
         };
         #[cfg(target_os = "linux")]
-        if matches!(binding.kernel, Kernel::Leaving(_)) {
+        if matches!(&binding.kernel, Kernel::Ready(a) if a.session.is_none()) {
             binding.target = None;
         }
         drop(entries);
@@ -585,7 +599,9 @@ impl Service {
             return;
         };
         #[cfg(target_os = "linux")]
-        if matches!(binding.kernel, Kernel::Leaving(_)) {
+        // A session in the hands of teardown is not evidence of detach.
+        if matches!(&binding.kernel, Kernel::Ready(a) if a.session.is_none() && a.observer.is_detached())
+        {
             binding.kernel = Kernel::Unattached;
             binding.target = None;
         }

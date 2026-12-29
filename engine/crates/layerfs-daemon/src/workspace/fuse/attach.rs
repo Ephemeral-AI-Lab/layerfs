@@ -3,7 +3,7 @@ use super::{
     super::{
         kernel::{Kernel, MountPoint},
         receipts::KernelFailure,
-        registry::{attachable, bound_mut, CustodyGuard},
+        registry::{bound_mut, CustodyGuard},
         Failure, Service, Success,
     },
     dispatcher::{ready, Attached, KernelServing},
@@ -12,7 +12,7 @@ use crate::workspace::registry::Work;
 use layerfs_fuse::{
     attributes::Identity,
     mount::Mounting,
-    session::{AttachPhase, AttachRemainder, KernelSession, SessionConfig},
+    session::{AttachPhase, KernelSession, SessionConfig},
     DispatchError,
 };
 use layerfs_overlay::KernelMount;
@@ -116,12 +116,8 @@ impl Service {
             Err(Stop::Mounted(session, detail)) => {
                 let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
                 let value = bound_mut(&mut entries, token)?;
-                value.revoke();
-                value.retirement.as_mut().expect("revoked").retry = Some(CommitKnowledge::Absent);
-                value.kernel = Kernel::Ready(Box::new(Attached {
-                    session: *session,
-                    ready: None,
-                }));
+                value.revoke().retry = Some(CommitKnowledge::Absent);
+                value.kernel = Kernel::Ready(Box::new(Attached::new(*session, None)));
                 Err(Failure::Kernel(Box::new(KernelFailure {
                     code: ControlCode::Unknown,
                     phase: "unmount:still_mounted",
@@ -130,26 +126,12 @@ impl Service {
                 })))
             }
             Err(Stop::Unknown(failure)) => {
-                self.settle(token, Kernel::Attaching, Work::Broken { local: false });
+                self.settle(token, Kernel::Unattached, Work::Broken { local: false });
                 Err(failure)
             }
         };
         custody.disarm();
         outcome
-    }
-    fn admit_attach(
-        &self,
-        token: WorkspaceToken,
-        writeback: bool,
-    ) -> Result<Arc<BoundWorkspace>, Failure> {
-        let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
-        let value = bound_mut(&mut entries, token)?;
-        attachable(token, value)?;
-        value.kernel = Kernel::Attaching;
-        value.writeback = writeback;
-        value.enter(Work::Mount);
-        value.epoch = value.epoch.saturating_add(1);
-        Ok(value.workspace.clone())
     }
     /// Why this daemon cannot mount with `allow_other` (#1207), read before
     /// any effect: only the `fuse-user` route takes it (a direct mount has
@@ -271,10 +253,7 @@ impl Service {
                     return Err(Stop::Mounted(Box::new(session), "injected refusal".into()));
                 }
                 if let Some(receipt) = ready(token, text, &session) {
-                    return Ok(Attached {
-                        session,
-                        ready: Some(receipt),
-                    });
+                    return Ok(Attached::new(session, Some(receipt)));
                 }
                 session.abandon(
                     layerfs_fuse::session::AttachPhase::Receipt,
@@ -284,7 +263,11 @@ impl Service {
             Err(failure) => failure,
         };
         let detail = failure.to_string();
-        if let AttachRemainder::Disposed(Some(drained)) = &mut failure.remainder {
+        if let Some(Err(still)) = failure.teardown {
+            let detail = format!("{detail}; {still}");
+            return Err(Stop::Mounted(Box::new(still.session), detail));
+        }
+        if let Some(Ok(drained)) = &mut failure.teardown {
             if let Some(pending) = drained.pending.take() {
                 self.defer_drain(token).map_err(Stop::Unknown)?;
                 let workspace = workspace.clone();
@@ -304,25 +287,18 @@ impl Service {
                 )))));
             }
         }
-        match failure.remainder {
-            AttachRemainder::StillMounted(still) => {
-                let detail = format!("{detail}; {still}");
-                return Err(Stop::Mounted(Box::new(still.session), detail));
-            }
-            AttachRemainder::Helper { .. } | AttachRemainder::Unmounted { lane: Some(_), .. } => {
-                return Err(Stop::Unknown(Failure::Kernel(Box::new(failed(
-                    ControlCode::Failed,
-                    "attach:mount",
-                    detail,
-                )))));
-            }
-            AttachRemainder::Unmounted { lane: None, .. } | AttachRemainder::Disposed(_) => {}
+        if failure.helper_unsettled || failure.lane_error.is_some() {
+            return Err(Stop::Unknown(Failure::kernel(
+                ControlCode::Failed,
+                "attach:mount",
+                detail,
+            )));
         }
         let phase = if writeback && layerfs_fuse::mount::writeback_absent(&failure.cause) {
             "attach:writeback"
         } else if failure.phase == AttachPhase::Abort {
             "attach:abort"
-        } else if failure.mounted {
+        } else if failure.teardown.is_some() {
             "attach:session"
         } else {
             "attach:mount"
