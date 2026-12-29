@@ -2,9 +2,12 @@
 //! connection to a native Windows daemon and every confirmed attachment.
 #[path = "windows/authority.rs"]
 mod authority;
+#[path = "windows/session.rs"]
+mod session;
 pub use super::request::{
     default_name, CommitRequest, MountRequest, Mounted, StatusRequest, UnmountRequest,
 };
+pub use session::WindowsNfsSession;
 
 use self::authority::Controller;
 use crate::machine::values;

@@ -114,7 +114,7 @@ use layerfs_sandbox::{internal::Control, WorkspaceApi};
 use std::time::{Duration, Instant};
 
 impl Offered {
-    fn control(&self) -> (Control, WorkspaceToken) {
+    pub(in super::super) fn control(&self) -> (Control, WorkspaceToken) {
         let bytes = |key: &str| -> [u8; 32] {
             unhex(self.receipt.get_text(key).unwrap())
                 .unwrap()

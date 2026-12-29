@@ -35,7 +35,10 @@ struct Offered {
 
 impl Offered {
     fn open(daemon: &Daemon, id: u8, writable: bool) -> Self {
-        let fresh = daemon.fresh(id);
+        Self::with_controller(daemon, id, writable, daemon.fresh(id))
+    }
+
+    fn with_controller<P>(daemon: &Daemon<P>, id: u8, writable: bool, fresh: SdkValue) -> Self {
         let mut args = vec!["mount", "store/windows", "work", "--host"];
         if writable {
             args.push("--writable");
@@ -90,7 +93,7 @@ impl Offered {
         }
     }
 
-    fn status(&self, daemon: &Daemon) -> u64 {
+    fn status<P>(&self, daemon: &Daemon<P>) -> u64 {
         let status = daemon.run(&self.receipt, &["status", &self.ws, "--observe-unc"], None);
         assert_eq!(status.get_text("activity"), Some("Attaching"));
         assert_eq!(status.get_text("commit"), Some(self.head.as_str()));
@@ -111,16 +114,16 @@ impl Offered {
         println!("CHECK CLI Windows and NFS bytes {}", bytes.len());
     }
 
-    fn observe_client(&self, daemon: &Daemon, witness: &str) {
+    fn observe_client<P>(&self, daemon: &Daemon<P>, witness: &str) {
         fixture::wait_for_late_umnt("CLI", &self.root.join(witness), || self.status(daemon));
     }
 
-    fn drain(&self, daemon: &Daemon, witness: &str) {
+    fn drain<P>(&self, daemon: &Daemon<P>, witness: &str) {
         self.observe_client(daemon, witness);
         self.close_verified_export(daemon);
     }
 
-    fn close_verified_export(&self, daemon: &Daemon) {
+    fn close_verified_export<P>(&self, daemon: &Daemon<P>) {
         let closed = daemon.run(
             &self.receipt,
             &["unmount", &self.ws, "--confirm-unc-closed"],
@@ -132,7 +135,7 @@ impl Offered {
         let _udp = UdpSocket::bind((self.host, 111)).unwrap();
     }
 
-    fn end(&self, daemon: &Daemon) {
+    fn end<P>(&self, daemon: &Daemon<P>) {
         let ended = daemon.run(&self.receipt, &["unmount", &self.ws], None);
         assert!(ended.get_bool("unmounted"));
         assert_eq!(ended.get_text("cleanup"), Some("NOT_CLEANED"));
@@ -579,7 +582,7 @@ impl Offered {
             }
         }
     }
-    fn publish(&self, daemon: &Daemon) -> String {
+    fn publish<P>(&self, daemon: &Daemon<P>) -> String {
         let answer = daemon.run(&self.receipt, &["commit", &self.ws], None);
         assert_eq!(answer.get_text("outcome"), Some("committed"));
         let head = answer.get_text("commit").unwrap();
@@ -587,7 +590,7 @@ impl Offered {
         println!("CHECK CLI committed {head}");
         head.to_owned()
     }
-    fn backing(&self, daemon: &Daemon) -> PathBuf {
+    fn backing<P>(&self, daemon: &Daemon<P>) -> PathBuf {
         daemon.state.join(format!(
             "{}.sqlite",
             self.receipt.get_int("namespace").unwrap()

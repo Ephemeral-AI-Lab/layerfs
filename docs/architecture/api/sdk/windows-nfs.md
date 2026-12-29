@@ -48,16 +48,35 @@ host tree or manage remote Stores.
 Use a non-elevated process on a trusted test host with Windows Client for NFS
 enabled. Supply a [private home](../../control/home/README.md#windows-record-checks),
 a separate state directory, a PostgreSQL or installed private NTFS SQLite
-Normal Store and an existing project with a task Branch. The controller supplies a fresh authenticated
-[daemon setup](../../engine/daemon/control-calls.md#windows-direct-nfs)
-on a private input pipe to `layerfs-service.exe --windows-nfs-stdin`.
-Ship the [foreground entry](../../engine/daemon/README.md#windows-foreground-startup)
-beside `layerfs.exe`. The controller starts it once and owns both pipes.
-It reads the loopback listener and obtains the process instance with an
-authenticated Hello. The local creation calls above prepare the project.
-The controller still owns service launch and shutdown.
-[The test controller](../../../../api/crates/layerfs-api/tests/windows_workspace/controller.rs)
-shows the exchange. Its fixed test data is unsuitable for deployment.
+Normal Store and an existing project with a task Branch.
+
+For the local Store use [`layerfs_api::WindowsNfsSession`](../../../../control/crates/layerfs-workspace/src/route/windows/session.rs).
+Install the [matching service](../../engine/daemon/README.md#windows-foreground-startup)
+beside the Rust caller as well as the CLI. Choose an existing private,
+stable, local NTFS runtime parent disjoint from the home. The caller is
+responsible for its privacy and disk placement. The state directory, its
+sibling with suffix `.guard` and the reserved sibling `unused-mounts` must
+be absent. Use an ordinary absolute drive path with backslash separators.
+
+1. Call `WindowsNfsSession::start(root, "shop/web", state)` once. It checks
+   the installed project, starts the sibling service, supplies a private
+   [setup](../../engine/daemon/control-calls.md#windows-direct-nfs) on stdin
+   and verifies Hello. No key is written to disk by the session.
+2. For each Workspace, reserve a distinct `127.0.x.y` address with both
+   final octets in 1 through 254 and both TCP and UDP port 111 available.
+   `session.controller(address)` creates the initial private map with a
+   fresh Workspace ID. This call makes no network reservation. Serialize
+   the value with `layerfs_api::json::print`. Use the fields described below.
+3. Keep the owner alive. After verified client drains and terminal closes
+   for **all** Workspaces, call `session.finish()` once. This releases
+   the guard and waits up to six seconds for that child to exit, then up to
+   one second for its idle marker. A missing confirmation is unresolved.
+   Dropping the owner never requests unmount or discard. Retain runtime
+   files, including the empty guard, on all outcomes. Use fresh names,
+   authority and discovery addresses for a restart.
+
+The raw foreground protocol is also used by the PostgreSQL fixture.
+The Windows SDK session only accepts local installed projects.
 
 For each call set a caller through `--caller` or `LAYERFS_CALLER`, select
 the same private `LAYERFS_ROOT` and send one UTF-8 JSON object through a pipe
@@ -336,8 +355,15 @@ Use the locked MSVC build with a separate target directory. First run
 `cargo test --locked --workspace --test windows_workspace --test windows_service --test windows_channel --no-run`.
 The default cases check inputs, logs and the short response without a
 Store. For a system case set `LAYERFS_TEST_CLI` and `LAYERFS_TEST_DAEMON`
-to the verified absolute paths of `layerfs.exe` and `layerfs-service.exe` respectively. Privately supply
-`LAYERFS_TEST_POSTGRES_URL` and a fresh private temporary directory.
+to verified absolute paths for `layerfs.exe` and `layerfs-service.exe`.
+Use a fresh private temporary directory and a separate isolated fixture.
+For the two `local_live` cases set `LAYERFS_TEST_NTFS_ROOT` to a fresh
+private NTFS folder. Put the test caller beside the matching service.
+Those cases use the public CLI to create the Store, project and Branch.
+The SDK starts each service. The second case deliberately loses the
+only unmount reply. It keeps the outcome unknown and checks process
+exit and published bytes independently. For a PostgreSQL case
+supply `LAYERFS_TEST_POSTGRES_URL` privately instead.
 Require the default anonymous IDs, then set
 `LAYERFS_TEST_WINDOWS_UNC=default-ids`. Run a single named case with
 `--ignored --exact live::<case> --test-threads=1` inside an owned job with
@@ -346,6 +372,8 @@ a hard timeout below 120 seconds. Never reuse a mutated fixture.
 | Case | Required loopback slots for TCP and UDP port 111 |
 | --- | --- |
 | `cli_unc_commit_restart` | 143, 144 |
+| `local_live::public_store_restart` | 189, 190 |
+| `local_live::missing_terminal_reply` | 191, 192 |
 | `online::two_commits_one_unc` | 177 through 180 |
 | `online::peer_io_during_drain` | 181 through 184 |
 | `online::client_after_merged_install` | 185, 186 |

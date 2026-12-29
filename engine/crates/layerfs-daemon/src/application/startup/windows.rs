@@ -32,12 +32,16 @@ pub fn serve(
     }
     let setup = DaemonSetup::decode(record).map_err(|_| "setup fields")?;
     let store = check(&setup)?;
+    let idle = setup.idle_exit.clone();
     let listener = TcpListener::bind(&setup.listen).map_err(|_| "control bind")?;
     let addr = listener.local_addr().map_err(|_| "control address")?;
     let application =
         Application::start(setup).map_err(|_| "startup failed, retain overlay directory")?;
     // An opened SQLite session now owns its own directory and file pins.
     drop(store);
+    if let Some(idle) = idle {
+        super::idle::watch(&application, idle).map_err(|_| "idle watcher")?;
+    }
     ready(addr).map_err(|_| "startup reply")?;
     application
         .serve(listener)
@@ -48,7 +52,6 @@ fn check(setup: &DaemonSetup) -> Result<Option<Store>, &'static str> {
     if setup.listen != "127.0.0.1:0"
         || setup.route != KernelRoute::Nfs
         || !setup.store.opens_existing()
-        || setup.idle_exit.is_some()
         || setup.limits.serial_low_water >= layerfs_vfs::SERIAL_REFILL
     {
         return Err("expected loopback NFS and an existing Store");
@@ -83,6 +86,15 @@ fn check(setup: &DaemonSetup) -> Result<Option<Store>, &'static str> {
         .is_some()
     {
         return Err("expected a fresh overlay directory");
+    }
+    if let Some(idle) = &setup.idle_exit {
+        if !matches!(setup.store, DaemonStore::Sqlite { .. })
+            || idle.after_ms != 1000
+            || idle.guard != format!("{}.guard", dir.to_str().ok_or("runtime directory")?)
+        {
+            return Err("expected local SDK session guard");
+        }
+        super::idle::windows_guard(&idle.guard, 3).map_err(|_| "unverified SDK session guard")?;
     }
     match &setup.store {
         DaemonStore::Postgres { .. } => Ok(None),

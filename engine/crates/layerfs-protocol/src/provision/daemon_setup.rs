@@ -71,7 +71,9 @@ pub struct IdleExit {
     pub after_ms: u32,
     /// Absolute path of the environment's guard file, which the launcher
     /// holds with an exclusive `flock` across placement and mount. The
-    /// daemon opens it read-only and never creates or writes it.
+    /// daemon opens it read-only and never creates or writes it. The Windows
+    /// SDK holds a writer handle on its empty sibling guard instead. The
+    /// service uses a non-sharing read to confirm its release.
     pub guard: String,
 }
 impl DaemonSetup {

@@ -43,9 +43,9 @@ pub(super) fn address(slot: u8) -> Ipv4Addr {
     Ipv4Addr::new(127, 0, row, column)
 }
 
-pub(super) struct Daemon {
+pub(super) struct Daemon<P = fixture::Process> {
     cli: PathBuf,
-    pub process: fixture::Process,
+    pub process: P,
     pub config: SdkValue,
     pub state: PathBuf,
     pub home: PathBuf,
@@ -135,7 +135,22 @@ impl Daemon {
         id[2] = column - 1;
         with_field(self.config.clone(), "workspace", SdkValue::text(hex(&id)))
     }
-
+}
+impl Daemon<layerfs_api::WindowsNfsSession> {
+    pub fn local(root: &Path, state: PathBuf, id: u8) -> Self {
+        let process = layerfs_api::WindowsNfsSession::start(root, "store/windows", &state)
+            .expect("public Windows NFS session");
+        let config = process.controller(address(id)).unwrap();
+        Self {
+            cli: PathBuf::from(std::env::var_os("LAYERFS_TEST_CLI").unwrap()),
+            process,
+            config,
+            state,
+            home: root.to_owned(),
+        }
+    }
+}
+impl<P> Daemon<P> {
     pub fn run(&self, input: &SdkValue, args: &[&str], error: Option<&str>) -> SdkValue {
         self.command(&self.cli, input, args, error, WAIT)
     }

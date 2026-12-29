@@ -122,6 +122,30 @@ fn a_missing_or_uninstalled_store_does_not_acquire_an_overlay() {
         assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
         assert_eq!(fs::read_dir(&temp).unwrap().count(), 1);
     };
+    let mut pg = fixture::setup("host=127.0.0.1", "never", &state).0;
+    pg.idle_exit = Some(layerfs_protocol::provision::daemon_setup::IdleExit {
+        after_ms: 1000,
+        guard: temp.join("wrong").to_str().unwrap().into(),
+    });
+    assert_eq!(
+        serve(&pg.encode().unwrap(), |_| panic!(
+            "invalid guard started a service"
+        ))
+        .unwrap_err(),
+        "expected local SDK session guard"
+    );
+    let mut absent = make(Some(record.clone()));
+    absent.idle_exit = Some(layerfs_protocol::provision::daemon_setup::IdleExit {
+        after_ms: 1000,
+        guard: temp.join("state.guard").to_str().unwrap().into(),
+    });
+    assert_eq!(
+        serve(&absent.encode().unwrap(), |_| panic!(
+            "missing guard started a service"
+        ))
+        .unwrap_err(),
+        "unverified SDK session guard"
+    );
     check(None, "expected loopback NFS and an existing Store");
     check(Some(record.clone()), "expected an installed SQLite Store");
     record.daemon_sqlite = Some(record.host_sqlite.clone());

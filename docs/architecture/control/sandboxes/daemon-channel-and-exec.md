@@ -112,6 +112,17 @@ the owner. When the daemon reports publication alongside a local failure,
 the Windows caller keeps the publication kind and known Commit ID. Loss of
 the reply leaves the operation uncertain. The channel sends no replacement.
 
+The public [WindowsNfsSession](../../../../control/crates/layerfs-workspace/src/route/windows/session.rs)
+owns one foreground service for an existing local project. It pins the
+packaged service, checks a build marker before writing the setup,
+starts the adjacent executable through private pipes, and verifies its
+authenticated Hello including the digest before offering controller
+inputs. The private runtime and guard have fresh names. The Rust owner
+keeps both the child handle and the guard through the last Workspace
+call. A [guarded idle close](../../engine/daemon/README.md#windows-foreground-startup)
+requires the service's exact marker and exit zero from that process.
+No launch failure or timeout triggers a substitute process or a replay.
+
 The [Windows CLI](../../api/sdk/windows-nfs.md) supplies its
 [authority](../../../../control/crates/layerfs-workspace/src/route/windows/authority.rs)
 over a private input pipe. Each [call](../../../../control/crates/layerfs-workspace/src/route/windows.rs)

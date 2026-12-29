@@ -15,7 +15,12 @@ impl Offered {
         )
     }
 
-    fn online(&mut self, daemon: &Daemon, names: &[&str], message: &str) -> String {
+    pub(super) fn online<P>(
+        &mut self,
+        daemon: &Daemon<P>,
+        names: &[&str],
+        message: &str,
+    ) -> String {
         let answer = daemon.run(
             &self.writers(names),
             &["commit", &self.ws, "--message", message],

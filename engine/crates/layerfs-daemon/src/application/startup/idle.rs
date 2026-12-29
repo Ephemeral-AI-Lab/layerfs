@@ -3,14 +3,16 @@
 //! Once the daemon is ControlReady and its registry holds no Workspace and
 //! no bind in flight, a quiet period of `after_ms` starts; any admission or
 //! departure restarts it. When it passes, the daemon takes its launcher's
-//! environment guard with one non-blocking exclusive `flock`. Not taken, the
-//! period starts again. Taken, the registry is checked once more under the
+//! guard with an exclusive non-blocking flock on Unix or a non-sharing
+//! read handle on Windows. Contention restarts the quiet period. With
+//! ownership established the registry is checked once more under the
 //! startup state's lock; a Workspace that appeared releases the guard and
 //! the period starts again. Otherwise the daemon gives its Store back as a
 //! normal stop does, writes `LAYERFS_DAEMON_IDLE_EXIT` and exits 0 still
 //! holding the guard, which the kernel releases with the process.
 use super::super::Application;
 use layerfs_protocol::{daemon::DaemonPhase, provision::daemon_setup::IdleExit};
+#[cfg(unix)]
 use nix::fcntl::{Flock, FlockArg};
 use std::{
     fs::File,
@@ -35,6 +37,7 @@ pub(super) fn watch(application: &Arc<Application>, idle: IdleExit) -> io::Resul
 
 fn run(application: &Application, idle: &IdleExit) {
     let quiet = Duration::from_millis(u64::from(idle.after_ms));
+    #[cfg(unix)]
     let mut reported = false;
     loop {
         // Not ready yet (or its registry is unreadable): look again later.
@@ -56,6 +59,7 @@ fn run(application: &Application, idle: &IdleExit) {
         if changes.moved(seen, quiet) {
             continue;
         }
+        #[cfg(unix)]
         let guard = match File::open(&idle.guard)
             .map_err(|error| error.to_string())
             .and_then(|file| {
@@ -72,12 +76,41 @@ fn run(application: &Application, idle: &IdleExit) {
                 continue;
             }
         };
+        #[cfg(windows)]
+        let guard = match windows_guard(&idle.guard, 0) {
+            // The owner's open handle is evidence of a live controller.
+            // Its release allows a later quiet interval to qualify.
+            Ok(guard) => guard,
+            Err(e) if e.raw_os_error() == Some(32) => continue,
+            Err(_) => {
+                let _ = writeln!(io::stderr().lock(), "LAYERFS_DAEMON_IDLE_GUARD unverified");
+                return;
+            }
+        };
         if end(application, seen) {
             let _ = writeln!(io::stderr().lock(), "{IDLE_EXIT}");
             std::process::exit(0);
         }
         drop(guard);
     }
+}
+
+/// A read-only, non-following open of the empty SDK guard. The caller
+/// checks the exact sibling path and keeps the runtime private. The
+/// launch check shares with the owner. The end check requires exclusivity.
+#[cfg(windows)]
+pub(super) fn windows_guard(path: &str, share: u32) -> io::Result<File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(share)
+        .custom_flags(0x0020_0000)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() != 0 || meta.file_attributes() & 0x400 != 0 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
 }
 
 fn ready(application: &Application) -> Option<Arc<crate::workspace::Service>> {

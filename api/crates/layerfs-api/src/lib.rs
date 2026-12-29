@@ -39,6 +39,8 @@ pub use dispatch::{
 };
 pub use families::families;
 pub use layerfs_home::names;
+#[cfg(windows)]
+pub use layerfs_workspace::route::send::WindowsNfsSession;
 /// The home (`layerfs-home`) and the Store leases, for the front ends and
 /// their tests.
 pub mod home {

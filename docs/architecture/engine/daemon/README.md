@@ -344,8 +344,26 @@ error before decoding setup or opening a Store. The reader owns no other
 resources and cannot start the daemon. Keep setup keys and database credentials
 out of arguments, environment variables and logs. The entry refuses terminal
 input and other flags. The library's [Windows startup function](../../../../engine/crates/layerfs-daemon/src/application/startup/windows.rs)
-decodes and checks the record before binding. It refuses idle-exit policy,
-FUSE, installer mode and any control address except `127.0.0.1:0`.
+decodes and checks the record before binding. It refuses FUSE, installer
+mode and any control address except `127.0.0.1:0`.
+
+Without `idle_exit` this is the original foreground lifetime. The
+[public Windows session](../../api/sdk/windows-nfs.md#setup-and-authority)
+can opt in for an installed SQLite Store. The only accepted policy uses
+1,000 ms and the empty regular sibling file named by appending `.guard`
+to the state directory path. The controller creates it with a writer
+handle that shares reads only. The service opens it for validation
+without following a reparse point. No caller can supply another guard path.
+
+The shared [idle watcher](../../../../engine/crates/layerfs-daemon/src/application/startup/idle.rs)
+waits for a quiet registry with no Workspace or Bind in progress. On
+Windows it then opens the guard read-only with sharing disabled. A
+sharing violation keeps the service alive. Another error stops the
+watcher with ownership unresolved. An exclusive open allows the same
+registry and admission checks as on Unix under the startup lock. An
+intervening Bind prevents exit. Only a successful idle close emits
+`LAYERFS_DAEMON_IDLE_EXIT` on stderr and exits zero. Closing the owner
+handle never requests a Commit, discard, forced unmount or file deletion.
 
 Supply a new empty folder on local NTFS with access restricted to the
 launcher account and SYSTEM. The setup names `template.sqlite` in it and

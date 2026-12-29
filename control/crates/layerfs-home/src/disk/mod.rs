@@ -4,6 +4,13 @@
 mod capacity;
 #[cfg(windows)]
 pub(crate) mod windows;
+
+/// Validate the whole Windows name and keep its existing parent chain
+/// open without delete sharing. Never create a parent on this path.
+#[cfg(windows)]
+pub fn pin_runtime_parents(path: &std::path::Path) -> std::io::Result<Vec<std::fs::File>> {
+    windows::parents(path, false)
+}
 pub use capacity::{filesystem, filesystem_available, Filesystem};
 pub mod guest;
 pub mod layout;

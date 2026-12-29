@@ -3,7 +3,7 @@
 pub(crate) mod cli;
 #[cfg(unix)]
 pub(crate) mod config;
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, feature = "windows-service")))]
 pub(crate) mod idle;
 pub(crate) mod install;
 pub(crate) mod lifecycle;
