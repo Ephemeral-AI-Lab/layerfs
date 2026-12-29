@@ -644,8 +644,10 @@ fn change(
         }
         result = super::guard::unchanged(&workspace.store, &sides, since, branch, node, changed);
     }
-    mutation.finish()?;
-    result.map(|()| (replaced, preview))
+    // Finish even on a definite refusal. A later release failure must
+    // not replace the first error and its change index, operation and path.
+    result.and(mutation.finish())?;
+    Ok((replaced, preview))
 }
 
 /// A refused change's refusal with the change named in its detail: its

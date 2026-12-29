@@ -31,6 +31,7 @@ type Answer<T> = Result<T, PersistenceError>;
 struct Failing {
     inner: Arc<dyn PackPersistence>,
     fail: Arc<AtomicBool>,
+    content: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl PackPersistence for Failing {
@@ -41,7 +42,18 @@ impl PackPersistence for Failing {
         if self.fail.load(Ordering::SeqCst) {
             return Err(PersistenceError::Busy);
         }
-        self.inner.locate(ids, out)
+        let start = out.len();
+        self.inner.locate(ids, out)?;
+        if let Some(refuse) = &self.content {
+            let payload = out[start..]
+                .iter()
+                .any(|row| row.location.role == layerfs_content::ObjectRole::Chunk);
+            if payload && refuse() {
+                out.truncate(start);
+                return Err(PersistenceError::Busy);
+            }
+        }
+        Ok(())
     }
     fn read_packs(&self, ids: &[i64], out: &mut Vec<PersistedPack>) -> Answer<()> {
         self.inner.read_packs(ids, out)
@@ -126,13 +138,67 @@ impl HistoryCatalog for FailingHistory {
 /// (session 0) fails while the first flag is set. The readers Workspaces
 /// borrow fail only their bind's markers, while the second is.
 fn fixture(label: &str) -> (Fixture, Arc<AtomicBool>, Arc<AtomicBool>) {
+    with_reader(label, None, false)
+}
+
+fn with_reader(
+    label: &str,
+    content: Option<Arc<AtomicUsize>>,
+    break_on_read: bool,
+) -> (Fixture, Arc<AtomicBool>, Arc<AtomicBool>) {
     let mut fixture = Fixture::new(label, |source| {
-        std::fs::write(source.join("a"), "a\n").unwrap();
+        let body = if content.is_some() {
+            preview_file()
+        } else {
+            "a\n".to_owned()
+        };
+        std::fs::write(source.join("a"), body).unwrap();
         1
     });
     fixture.fork("left");
     let fail = Arc::new(AtomicBool::new(false));
     let bind = Arc::new(AtomicBool::new(false));
+    let content = content.map(|count| {
+        let owner = fixture.owner.client();
+        let dir = fixture.host.directory.clone();
+        Arc::new(move || {
+            if count.fetch_add(1, Ordering::SeqCst) != 0 {
+                return false;
+            }
+            if break_on_read {
+                // As in workspace_broken_and_nospace: fail an allocation
+                // observation in this call's only open overlay. Its source
+                // release will now fail too, after the edit was refused.
+                let (ns, file) = std::fs::read_dir(&dir)
+                    .unwrap()
+                    .find_map(|e| {
+                        let path = e.unwrap().path();
+                        let ns = path
+                            .file_name()?
+                            .to_str()?
+                            .strip_suffix(".sqlite")?
+                            .parse::<i64>()
+                            .ok()?;
+                        Some((ns, path))
+                    })
+                    .unwrap();
+                let lookup = layerfs_vfs::Route::new(ns, 1, [1; 32]).unwrap();
+                let client = owner.workspace_client(lookup).unwrap();
+                let route = client.bound_route().unwrap();
+                let link = file.with_extension("second-name");
+                std::fs::hard_link(&file, &link).unwrap();
+                let broken = client.call(
+                    route,
+                    layerfs_store_service::ServiceClass::General,
+                    None,
+                    |db| db.allocation(),
+                );
+                std::fs::remove_file(link).unwrap();
+                assert!(broken.is_err() && client.broken(route).is_some());
+            }
+            true
+        }) as Arc<dyn Fn() -> bool + Send + Sync>
+    });
     let (config, flag, bind_flag) = (fixture.host.config.clone(), fail.clone(), bind.clone());
     let writer =
         SqliteHandles::open_writable(config.clone(), installed::BINDING, installed::CURSOR)
@@ -149,12 +215,13 @@ fn fixture(label: &str) -> (Fixture, Arc<AtomicBool>, Arc<AtomicBool>) {
             },
             bind: bind_flag.clone(),
         });
-        if session != 0 {
+        if session != 0 && content.is_none() {
             return Ok(StoreReader::new(Storage::new(read.storage)?, history));
         }
         let storage = Storage::new(Arc::new(Failing {
             inner: read.storage,
             fail: flag.clone(),
+            content: content.clone(),
         }))?;
         Ok(StoreReader::new(storage, history))
     });
@@ -173,6 +240,59 @@ fn fixture(label: &str) -> (Fixture, Arc<AtomicBool>, Arc<AtomicBool>) {
         .unwrap(),
     );
     (fixture, fail, bind)
+}
+
+// The first chunked length also fits one preview window. Path resolution
+// reads the length from the manifest, leaving the chunks for the edit.
+fn preview_file() -> String {
+    format!("a\n{}", "x".repeat(layerfs_overlay::READ_WINDOW - 2))
+}
+
+/// Fail only the first chunk lookup. Store ports retain this refusal for
+/// the operation. An edit must return it and publish none of the batch.
+#[test]
+fn preview_stops_at_the_first_content_failure() {
+    let t = SdkValue::text;
+    for (method, index, broken) in [
+        ("file.edit", 0, false),
+        ("file.apply", 1, false),
+        ("file.apply", 1, true),
+    ] {
+        let count = Arc::new(AtomicUsize::new(0));
+        let (fixture, _, _) = with_reader(method, Some(count.clone()), broken);
+        let store = &fixture.service.store;
+        let stack = lookup::project(store, "installed").unwrap();
+        let branch = lookup::branch(store, &stack, "left").unwrap();
+        let head = || store.history().branch_snapshot(branch.id).unwrap().unwrap();
+        let before = head();
+        let edit = SdkValue::map([
+            ("op", t("edit")),
+            ("path", t("/a")),
+            ("oldText", t("a")),
+            ("newText", t("b")),
+        ]);
+        let (name, changes) = if index == 0 {
+            ("edits", vec![edit])
+        } else {
+            ("changes", vec![write("/first", "x"), edit])
+        };
+        let fields = vec![
+            ("branch", t("left")),
+            ("showChanges", SdkValue::Bool(true)),
+            (name, SdkValue::List(changes)),
+        ];
+        let answer = fixture.try_call(method, fields);
+        assert_eq!(count.load(Ordering::SeqCst), 1, "{method}: {answer:?}");
+        let refusal = answer.expect_err("the first content read was refused");
+        assert_eq!(refusal.code, "Failed", "{refusal:?}");
+        assert_eq!(refusal.detail.get_int("index"), Some(index), "{refusal:?}");
+        assert_eq!(refusal.detail.get_text("op"), Some("edit"));
+        assert_eq!(refusal.detail.get_text("path"), Some("/a"));
+        assert_eq!(head(), before);
+        let check = fixture.call("file.write", put("left", "/a", preview_file().as_bytes()));
+        assert_eq!(check.get_text("kind"), Some("UpToDate"));
+        fixture.cleanup();
+    }
 }
 
 /// Runs `method` with `fields` on `left` once more than there are call slots,

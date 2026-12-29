@@ -234,6 +234,13 @@ excluding a hidden entry. It keeps its own path for descent through visible
 folders. Copy reuses the returned path for the destination by replacing
 only the source prefix, keeping the slash before the first child.
 
+While a requested preview remains open, only a file larger than the read
+window needs the streaming scan. A read refusal ends the edit immediately.
+An incomplete preview read gives `Failed`. Invalid UTF-8 or a NUL gives
+`Binary`. A failed edit publishes none of its batch. If releasing the
+read source also fails, the first refusal keeps its change index, operation
+and path. A release failure alone still prevents publication.
+
 An ambiguous edit reports up to eight distinct start lines. Counting
 LF through each match end and subtracting the pattern's LF count gives
 the starting line even when a match crosses windows.
