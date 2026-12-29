@@ -703,6 +703,8 @@ dependencies = [
  "layerfs-telemetry",
  "layerfs-vfs",
  "nix",
+ "postgres",
+ "rusqlite",
  "sha2 0.11.0",
 ]
 
