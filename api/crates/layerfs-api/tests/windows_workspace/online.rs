@@ -188,12 +188,85 @@ fn two_commits_one_unc() {
 #[test]
 #[ignore = "needs Windows Client for NFS, four free loopback slots, isolated test Store and matching CLI/service"]
 fn peer_io_during_drain() {
+    let (store, temp, mut first) = session("during");
+    let head = peer_changes(
+        &first,
+        Offered::open(&first, 180, true),
+        Offered::open(&first, 181, true),
+        || Offered::open(&first, 182, false),
+    );
+    first.process.terminate();
+    let mut next = start(&temp, "restart", &store);
+    read_peers(&next, Offered::open(&next, 183, false), &head);
+    next.process.terminate();
+    println!("CHECK independent changes and merged head after service restart");
+}
+
+#[test]
+#[ignore = "public CLI, private NTFS, same Windows SDK owner and four discovery slots"]
+fn public_peer_io_during_drain() {
+    use super::super::local::{new_root, provision};
+    assert_eq!(
+        std::env::var("LAYERFS_TEST_WINDOWS_UNC").as_deref(),
+        Ok("default-ids")
+    );
+    let (root, head) = provision(&new_root());
+    let temp = directory();
+    let (mut service, driver) = Daemon::local(&root, temp.join("first"), 180).separate();
+    let left = Offered::with_controller(&driver, 180, true, driver.config.clone());
+    assert_eq!(left.head, head);
+    let right = Offered::with_controller(
+        &driver,
+        181,
+        true,
+        service.controller(address(181)).unwrap(),
+    );
+    let rows = super::local_live::mounts(&root, &[&left, &right]);
+    assert_ne!(rows[0], rows[1]);
+    let merged = peer_changes(&driver, left, right, || {
+        Offered::with_controller(
+            &driver,
+            182,
+            false,
+            service.controller(address(182)).unwrap(),
+        )
+    });
+    super::local_live::mounts(&root, &[]);
+    service.finish().unwrap();
+    let mut next = Daemon::local(&root, temp.join("restart"), 183);
+    assert_ne!(
+        driver.config.get_text("instance"),
+        next.config.get_text("instance")
+    );
+    read_peers(
+        &next,
+        Offered::with_controller(&next, 183, false, next.config.clone()),
+        &merged,
+    );
+    next.process.finish().unwrap();
+    super::local_live::mounts(&root, &[]);
+    println!("CHECK two distinct GC mount rows and zero after release");
+    println!("CHECK public SDK peer writes, merged head and two confirmed service exits");
+}
+
+fn read_peers<P>(next: &Daemon<P>, read: Offered, head: &str) {
+    assert_eq!(read.head, head);
+    read.check("left.bin", Some(b"one"));
+    read.check("right.bin", Some(b"two"));
+    read.check("during.bin", Some(b"while first prepares"));
+    read.drain(next, "during.bin");
+    read.end(next);
+}
+
+fn peer_changes<P: Sync>(
+    first: &Daemon<P>,
+    left: Offered,
+    mut right: Offered,
+    fresh: impl FnOnce() -> Offered,
+) -> String {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    let (store, temp, mut first) = session("during");
-    let left = Offered::open(&first, 180, true);
-    let mut right = Offered::open(&first, 181, true);
     assert_ne!(left.ws, right.ws);
     assert_ne!(left.host, right.host);
     assert_ne!(
@@ -211,7 +284,7 @@ fn peer_io_during_drain() {
     std::thread::scope(|scope| {
         let (tx, rx) = mpsc::channel();
         let a = &left;
-        let daemon = &first;
+        let daemon = first;
         let waiting = scope.spawn(move || {
             let mut samples = 0;
             fixture::wait_for_late_umnt("CLI peer drain", &a.root.join("left.bin"), || {
@@ -226,19 +299,19 @@ fn peer_io_during_drain() {
         let before = rx.recv_timeout(Duration::from_secs(8)).unwrap();
         right.write("during.bin", b"while first prepares");
         right.check("during.bin", Some(b"while first prepares"));
-        assert_eq!(left.status(&first), before);
+        assert_eq!(left.status(first), before);
         assert!(!waiting.is_finished());
         println!("CHECK peer wrote and read while first waited for later UMNT");
         waiting.join().unwrap();
-        assert!(left.status(&first) > before);
+        assert!(left.status(first) > before);
     });
-    left.close_verified_export(&first);
-    let a = left.publish(&first);
-    left.end(&first);
-    right.status(&first);
+    left.close_verified_export(first);
+    let a = left.publish(first);
+    left.end(first);
+    right.status(first);
     right.check("left.bin", None);
     right.check("right.bin", Some(b"two"));
-    let fresh = Offered::open(&first, 182, false);
+    let fresh = fresh();
     assert_eq!(fresh.head, a);
     fresh.check("left.bin", Some(b"one"));
     fresh.check("right.bin", None);
@@ -252,7 +325,7 @@ fn peer_io_during_drain() {
     assert_eq!(answer.get_text("parent"), Some(a.as_str()));
     right.head = answer.get_text("commit").unwrap().to_owned();
     assert_ne!(right.head, a);
-    right.status(&first);
+    right.status(first);
     println!("CHECK peer Commit merged and installed");
     let mut wire = client::Client::connect((right.host, right.port).into(), ANON, ANON);
     let root = wire.mnt(&format!("/{}", right.share));
@@ -283,23 +356,13 @@ fn peer_io_during_drain() {
     fresh.check("during.bin", None);
     println!("CHECK active peer merged first publication into the same mount");
     std::thread::scope(|scope| {
-        let peer = scope.spawn(|| right.drain(&first, "during.bin"));
-        fresh.drain(&first, "left.bin");
+        let peer = scope.spawn(|| right.drain(first, "during.bin"));
+        fresh.drain(first, "left.bin");
         peer.join().unwrap();
     });
-    right.end(&first);
-    fresh.end(&first);
-    first.process.terminate();
-    let mut next = start(&temp, "restart", &store);
-    let read = Offered::open(&next, 183, false);
-    assert_eq!(read.head, right.head);
-    read.check("left.bin", Some(b"one"));
-    read.check("right.bin", Some(b"two"));
-    read.check("during.bin", Some(b"while first prepares"));
-    read.drain(&next, "during.bin");
-    read.end(&next);
-    next.process.terminate();
-    println!("CHECK independent changes and merged head after service restart");
+    right.end(first);
+    fresh.end(first);
+    right.head
 }
 
 // Diagnostic. Early failures must not strand other active client sessions.

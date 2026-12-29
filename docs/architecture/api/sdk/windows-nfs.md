@@ -393,10 +393,21 @@ The default cases check inputs, logs and the short response without a
 Store. For a system case set `LAYERFS_TEST_CLI` and `LAYERFS_TEST_DAEMON`
 to verified absolute paths for `layerfs.exe` and `layerfs-service.exe`.
 Use a fresh private temporary directory and a separate isolated fixture.
-For the two `local_live` cases set `LAYERFS_TEST_NTFS_ROOT` to a fresh
+For both `local_live` cases and `online::public_peer_io_during_drain` set
+`LAYERFS_TEST_NTFS_ROOT` to a fresh
 private NTFS folder. Put the test caller beside the matching service.
 Those cases use the public CLI to create the Store, project and Branch.
-The SDK starts each service. The second case deliberately loses the
+The SDK starts each service. The local restart checks all eleven
+changing NFSv3 procedures against real handles on a read-only export,
+then verifies the original names, attributes, bytes and Windows refusal
+of a writable open. The peer case exercises two writable
+views on one Branch, a new reader, an installed merge and a restart
+using the same assertions as the prepared Store case.
+The public peer and missing-reply tests inspect actual Branch mount
+registrations from an independent read-only catalog. They check separate
+ownership, stable protection across Busy, Commit and export drain,
+and release after terminal close. They do not request a GC sweep.
+The missing-reply case deliberately loses the
 only unmount reply. It keeps the outcome unknown and checks process
 exit and published bytes independently. For a PostgreSQL case
 supply `LAYERFS_TEST_POSTGRES_URL` privately instead.
@@ -412,6 +423,7 @@ a hard timeout below 120 seconds. Never reuse a mutated fixture.
 | `local_live::missing_terminal_reply` | 191, 192 |
 | `online::two_commits_one_unc` | 177 through 180 |
 | `online::peer_io_during_drain` | 181 through 184 |
+| `online::public_peer_io_during_drain` | 181 through 184 |
 | `online::client_after_merged_install` | 185, 186 |
 | `online::merged_nested_directory_and_attributes` | 187, 188 |
 | `online::outcomes::published_but_client_still_in_use` | 189 through 191 |
@@ -443,7 +455,11 @@ This input belongs to the test harness alone.
 The [mixed-build case](../../../../api/crates/layerfs-api/tests/windows_workspace/upgrade.rs)
 also needs `LAYERFS_TEST_PREVIOUS_CLI` and `LAYERFS_TEST_PREVIOUS_DAEMON`
 pointing to verified earlier native binaries. It uses only fresh copies of
-the two packages. It verifies refusal, continued edits by the old owner,
+the two packages. With the NTFS fixture the earlier CLI provisions the
+Store, project and Branch. After the older owner closes the Workspace
+the test interrupts that process, verifies its exit and starts the
+current public SDK session on the existing home. The PostgreSQL case
+uses the prepared Store. Both verify refusal, continued edits by the old owner,
 normal Workspace closure and readback from the same history after restart.
 This is a compatibility test between experimental builds. There is no
 previous qualified native Windows release.

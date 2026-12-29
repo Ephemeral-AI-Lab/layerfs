@@ -77,6 +77,8 @@ fn public_store_restart() {
     let reader = Offered::with_controller(&second, 189, false, second.config.clone());
     assert_eq!(reader.head, head);
     reader.verify(&bytes);
+    readonly_policy(&reader, &bytes);
+    reader.status(&second);
     reader.drain(&second, "receipt.txt");
     reader.end(&second);
     second.process.finish().unwrap();
@@ -101,6 +103,7 @@ fn missing_terminal_reply() {
     let mut first = Daemon::local(&root, runtime.join("first"), 190);
     let mut writer = Offered::with_controller(&first, 190, true, first.config.clone());
     assert_eq!(writer.head, original);
+    let registration = mounts(&root, &[&writer]);
     let file = "receipt.txt";
     writer.write(file, b"initial");
     let (mut channel, token) = writer.control();
@@ -112,6 +115,7 @@ fn missing_terminal_reply() {
         channel.call(Request::EndSession),
         Ok(Reply::SessionEnded)
     ));
+    assert_eq!(mounts(&root, &[&writer]), registration);
     writer.check(file, Some(b"initial"));
     let data = b"survived forced refusal and missing terminal reply";
     {
@@ -127,7 +131,10 @@ fn missing_terminal_reply() {
     writer.verify(data);
     let head = writer.online(&first, &[file], "one terminal attempt");
     println!("CHECK force refused Busy, same Windows export wrote and committed");
+    assert_eq!(mounts(&root, &[&writer]), registration);
     writer.drain(&first, file);
+    assert_eq!(mounts(&root, &[&writer]), registration);
+    println!("CHECK same GC mount registration after Busy, live Commit and export close");
     let (channel, token) = writer.control();
     let mut connection = channel.into_connection();
     let record = Call {
@@ -144,6 +151,7 @@ fn missing_terminal_reply() {
     println!("CHECK terminal reply missing, outcome unknown, no replay");
     first.process.finish().unwrap();
     assert!(writer.backing(&first).is_file());
+    mounts(&root, &[]);
     println!("CHECK idle exit independently confirmed, NOT_CLEANED overlay retained");
     let mut other = Daemon::local(&root, runtime.join("restart"), 191);
     let reader = Offered::with_controller(&other, 191, false, other.config.clone());
@@ -152,5 +160,135 @@ fn missing_terminal_reply() {
     reader.drain(&other, file);
     reader.end(&other);
     other.process.finish().unwrap();
+    mounts(&root, &[]);
+    println!("CHECK independent catalog reader observed release after both closes");
     println!("CHECK new process read published bytes after lost unmount answer");
+}
+
+// Exercise all changing procedures on an installed read-only Branch,
+// with real handles issued by the server. The terminal unmount above
+// is a second check that no change reached the Workspace.
+fn readonly_policy(reader: &Offered, bytes: &[u8]) {
+    use super::client::{self, Client, How, Set, ROFS};
+    use super::ANON;
+    let mut rpc = Client::connect((reader.host, reader.port).into(), ANON, ANON);
+    for op in [2, 5] {
+        assert_eq!(rpc.call(client::MOUNT, op, &[]), (0, vec![0; 4]));
+    }
+    assert!(matches!(rpc.try_mnt("/not-shared"), Err(client::NOENT)));
+    let parent = rpc.mnt(&format!("/{}", reader.share));
+    let name = b"receipt.txt";
+    let file = rpc.lookup(&parent, name).unwrap().0;
+    let initial = rpc.getattr(&file).unwrap();
+    let original = rpc.getattr(&parent).unwrap();
+    assert_eq!(initial.size, bytes.len() as u64);
+    for (handle, attrs) in [(&parent, &original), (&file, &initial)] {
+        assert_eq!(attrs.mode & 0o222, 0);
+        assert_eq!(rpc.access(handle, 0x3f).unwrap() & 0x1c, 0);
+    }
+    println!("CHECK private read-only share omitted by MOUNT DUMP and EXPORT, no writable ACCESS");
+    let attrs = Set {
+        size: Some(0),
+        ..Set::default()
+    };
+    assert!(matches!(rpc.setattr(&file, attrs, None), Err((ROFS, _))));
+    assert!(matches!(rpc.write(&file, 0, b"blocked"), Err(ROFS)));
+    assert!(matches!(
+        rpc.create(&parent, b"file", How::Guarded(Set::default())),
+        Err(ROFS)
+    ));
+    assert!(matches!(rpc.mkdir(&parent, b"sub", 0o755), Err(ROFS)));
+    assert!(matches!(rpc.symlink(&parent, b"symbolic", name), Err(ROFS)));
+    assert_eq!(rpc.mknod_fifo(&parent, b"fifo"), ROFS);
+    assert!(matches!(rpc.remove(&parent, name), Err(ROFS)));
+    assert!(matches!(rpc.rmdir(&parent, b"sub"), Err(ROFS)));
+    assert!(matches!(
+        rpc.rename(&parent, name, &parent, b"new"),
+        Err(ROFS)
+    ));
+    assert!(matches!(rpc.link(&file, &parent, b"other"), Err(ROFS)));
+    assert!(matches!(rpc.commit(&file), Err(ROFS)));
+    for absent in [
+        b"file".as_slice(),
+        b"sub",
+        b"symbolic",
+        b"fifo",
+        b"new",
+        b"other",
+    ] {
+        assert!(matches!(rpc.lookup(&parent, absent), Err(client::NOENT)));
+    }
+    assert_eq!(rpc.getattr(&file).unwrap(), initial);
+    assert_eq!(rpc.getattr(&parent).unwrap(), original);
+    assert!(rpc.read_all(&file, 8192) == bytes);
+    drop(rpc);
+    println!("CHECK eleven NFSv3 changes refused ROFS, same names, attributes and bytes");
+    let path = reader.root.join("receipt.txt");
+    assert!(std::fs::metadata(&path).unwrap().permissions().readonly());
+    let error = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap_err();
+    assert!(
+        matches!(error.raw_os_error(), Some(5 | 19)),
+        "Windows write open {error}"
+    );
+    assert!(std::fs::read(path).unwrap() == bytes);
+    println!("CHECK Windows Client for NFS refused write-open on read-only mount");
+}
+
+/// Observe the Branch's actual GC registrations through a separate,
+/// read-only catalog session. No sweeping or reclamation is requested.
+pub(super) fn mounts(root: &Path, views: &[&Offered]) -> Vec<[u8; 16]> {
+    use layerfs_history::{GcIntentKind, GcScopeKind, HistoryCatalog, HistoryName, NamedSnapshot};
+    use layerfs_home::{disk, names::ProjectRef};
+    use layerfs_persistence::{PersistenceConfig, SqliteHandles, SqlitePersistenceProfile};
+    use layerfs_protocol::{sdk::hex, DaemonStore};
+    use layerfs_store::backend::sqlite::installed;
+    let home = disk::root::home(Some(root)).unwrap();
+    let project = ProjectRef::parse("store/windows").unwrap();
+    let DaemonStore::Sqlite {
+        locator,
+        install: Some(manifest),
+    } = installed(&home, &project).unwrap()
+    else {
+        panic!("NTFS selection")
+    };
+    let handles = SqliteHandles::open_read_only(
+        PersistenceConfig::sqlite(Path::new(&locator))
+            .with_sqlite_profile(SqlitePersistenceProfile::Normal),
+        &manifest.binding,
+        manifest.cursor_key,
+    )
+    .unwrap();
+    let catalog = &handles.history;
+    let NamedSnapshot::Found(snapshot) = catalog
+        .branch_snapshot_named(
+            &HistoryName::new("windows").unwrap(),
+            &HistoryName::new("work").unwrap(),
+        )
+        .unwrap()
+    else {
+        panic!("task branch")
+    };
+    let scope = snapshot.branch.id.as_slice();
+    let entries = catalog.gc_intents(GcScopeKind::Branch, scope).unwrap();
+    assert_eq!(entries.len(), views.len());
+    views
+        .iter()
+        .map(|view| {
+            let entry = entries
+                .iter()
+                .find(|row| {
+                    row.workspace.is_some_and(|key| {
+                        view.receipt.get_text("workspace") == Some(hex(&key).as_str())
+                    })
+                })
+                .expect("Workspace must own a GC registration");
+            assert_eq!(entry.kind, GcIntentKind::Mount);
+            assert_eq!(entry.scope_id, scope);
+            assert_eq!(entry.scope_kind, GcScopeKind::Branch);
+            entry.op_id
+        })
+        .collect()
 }

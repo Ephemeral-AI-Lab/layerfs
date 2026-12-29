@@ -137,6 +137,27 @@ impl Daemon {
     }
 }
 impl Daemon<layerfs_api::WindowsNfsSession> {
+    // Only the owner controls service lifetime. Worker threads need
+    // the per-call CLI inputs and paths, never the private child.
+    pub fn separate(self) -> (layerfs_api::WindowsNfsSession, Daemon<()>) {
+        let Self {
+            process,
+            cli,
+            config,
+            state,
+            home,
+        } = self;
+        (
+            process,
+            Daemon {
+                process: (),
+                cli,
+                config,
+                state,
+                home,
+            },
+        )
+    }
     pub fn local(root: &Path, state: PathBuf, id: u8) -> Self {
         let process = layerfs_api::WindowsNfsSession::start(root, "store/windows", &state)
             .expect("public Windows NFS session");

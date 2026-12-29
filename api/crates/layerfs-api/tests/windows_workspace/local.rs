@@ -43,6 +43,10 @@ pub(super) fn new_root() -> PathBuf {
 
 fn cli(root: &Path, args: &[&str], expected: Option<&str>) -> SdkValue {
     let exe = PathBuf::from(std::env::var_os("LAYERFS_TEST_CLI").unwrap());
+    cli_with(&exe, root, args, expected)
+}
+
+fn cli_with(exe: &Path, root: &Path, args: &[&str], expected: Option<&str>) -> SdkValue {
     assert!(exe.is_absolute() && exe.is_file());
     let mut process = Command::new(exe)
         .args(args)
@@ -87,6 +91,13 @@ fn cli(root: &Path, args: &[&str], expected: Option<&str>) -> SdkValue {
 }
 
 pub(super) fn provision(temp: &Path) -> (PathBuf, String) {
+    let exe = PathBuf::from(std::env::var_os("LAYERFS_TEST_CLI").unwrap());
+    provision_with(temp, &exe)
+}
+
+pub(super) fn provision_with(temp: &Path, exe: &Path) -> (PathBuf, String) {
+    let cli =
+        |root: &Path, args: &[&str], expected: Option<&str>| cli_with(exe, root, args, expected);
     let root = temp.join("controller");
     let empty = temp.join("source");
     fs::create_dir(&empty).unwrap();
