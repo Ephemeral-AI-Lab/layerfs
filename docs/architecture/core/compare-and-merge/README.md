@@ -51,11 +51,11 @@ Both modules work on checked immutable roots and open no database
 | `fs.diff_files` | `line_diff`, `same_file_bytes` | `Equal`, `Text` lines or a binary verdict | same |
 | `file.blame` | `match_lines_with_exactness` | line origins and comparison coverage | [`text/blame.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/text/blame.rs) |
 | `branch.merge` | `unit_changes`, `decide_units`, `revert_units`, `merge_roots`, `stamp_branch_merge` | merged root with destination-relative file and folder times, or `Conflict` and nothing created | [`history/branch.rs`](../../../../engine/crates/layerfs-store-service/src/history/branch.rs), [`history/merge_units.rs`](../../../../engine/crates/layerfs-store-service/src/history/merge_units.rs) |
+| Commit onto a moved head | `merge_roots`, `stamp_workspace_merge`, `MarkedFiles`, `root_changes` | merged root, each file with new content at [the merge's time](merge.md#workspace-commit-merge-times); a conflicted root is installed with markers | [`commit/merge.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/merge.rs) |
 
 The same timestamp pass prepares Layer publication roots. Full Store verification
 qualifies a differing Layer root against its source Commit by allowing only
 file and symlink mtime changes ([`branch_time.rs`](../../../../core/crates/layerfs-content/src/merge/branch_time.rs)).
-| Commit onto a moved head | `merge_roots`, `stamp_workspace_merge`, `MarkedFiles`, `root_changes` | merged root, each file with new content at [the merge's time](merge.md#workspace-commit-merge-times); a conflicted root is installed with markers | [`commit/merge.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/merge.rs) |
 
 A conflict is decided, not left open: text files get marker blocks, binary,
 too-large or type conflicts keep one side, and each path is listed with a `ConflictKind`.

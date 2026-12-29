@@ -51,10 +51,10 @@ two objects of one read. A Save's regions are kept without a zstd context.
 
 | Record per lane (LE `u32` lengths) | Layout |
 | --- | --- |
-| chunk | `tag | raw_len | [base 32] | frame` |
-| whole file | `tag | [base 32] | frame` (lengths dropped in the pack) |
-| singleton | `tag | raw_len | frame_len | [base 32] | frame` |
-| ordinary | `0 | canonical bytes`, or `1 | program` for program pages |
+| chunk | `tag \| raw_len \| [base 32] \| frame` |
+| whole file | `tag \| [base 32] \| frame` (lengths dropped in the pack) |
+| singleton | `tag \| raw_len \| frame_len \| [base 32] \| frame` |
+| ordinary | `0 \| canonical bytes`, or `1 \| program` for program pages |
 
 `plan_lane` sends a whole-file record to the singleton lane when its compact
 form would not fit a 256 KiB pack.

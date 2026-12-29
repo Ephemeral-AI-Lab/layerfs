@@ -475,7 +475,7 @@ $ layerfs project hide-path shop/api /x.txt
 
 ```text
 layerfs project doctor <store>/<project> [--progress]
-layerfs.project.doctor("store>/<project")
+layerfs.project.doctor("<store>/<project>")
 ```
 
 Check its record, Store listing and manifest.

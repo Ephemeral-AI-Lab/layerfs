@@ -64,8 +64,8 @@ Node    await layerfs.backup.connect(name, url, { access_key, secret_key })
 | --- | --- | --- |
 | `name` | name | the bucket's name in this home |
 | `url` | text | the bucket's address: `r2://...`, or an S3 endpoint `http(s)://<host:port>/<bucket>/<prefix>` |
-| `access_key` option | text | the key's id; required; required |
-| `secret_key` option | content | the key's secret; required; the shell reads it from stdin with --key-stdin; required; shell `--key-stdin` |
+| `access_key` option | text | the key's id; required |
+| `secret_key` option | content | the key's secret; required; the shell reads it from stdin with `--key-stdin` |
 
 | Answer | Keys |
 | --- | --- |

@@ -117,7 +117,7 @@ No step is retried, rebound or re-attached on the caller's behalf.
 | No record yet | A pending mark beside the record path, answered `ended`. The next `Running::start` of that id within 30 s consumes it and the command is ended at spawn; an expired or clock-skewed mark is ignored. Use unique ids. | [`exec/pending.rs`](../../../../control/crates/layerfs-sandbox/src/exec/pending.rs) |
 | Nothing left running | `ended`, no signal. | `runtime/cancel.rs` |
 | Stale record (owner gone) | Ended through its handle with zero grace, removed, logged to `log/exec.jsonl`, by the next start, cancel, unmount or remove that finds it. | `stale` |
-| Unmount or remove with records | Workspace unmount fences new commands and stops command groups with a shared deadline. Sandbox removal has a separate force policy. Keep the cleanup record through settlement. |
+| Unmount or remove with records | Workspace unmount fences new commands and stops command groups with a shared deadline. Sandbox removal has a separate force policy. Keep the cleanup record through settlement. | [`exec/settle.rs`](../../../../control/crates/layerfs-sandbox/src/exec/settle.rs) |
 | Worker not reached | `workspace.cancel` answers `{ outcome: "unknown" }`: nothing is known to have changed. | [`exec/call.rs`](../../../../control/crates/layerfs-workspace/src/exec/call.rs) `cancel_call`, `cancelled` |
 
 Cancel is one explicit attempt: nothing times a command out, retries or
