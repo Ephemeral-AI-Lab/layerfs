@@ -88,13 +88,11 @@ pub fn fork(
     };
     let source = match (node, &named) {
         (NodeId::Layer(layer), _) => ForkSource::Layer(layer),
-        // a Branch's own head is read through that Branch
-        (NodeId::Commit(commit), Named::Branch(branch)) if branch.head_commit == Some(commit) => {
-            ForkSource::Commit {
-                branch: branch.id,
-                commit,
-            }
-        }
+        // a Commit in a named Branch's history is read through that Branch
+        (NodeId::Commit(commit), Named::Branch(branch)) => ForkSource::Commit {
+            branch: branch.id,
+            commit,
+        },
         (NodeId::Commit(commit), _) => {
             let record = args::commit(store, commit)?;
             let branch = record

@@ -486,3 +486,109 @@ fn a_publication_answers_the_message_of_the_commit_it_published() {
     );
     fixture.cleanup();
 }
+
+/// `branch.fork` with a named `from` Branch and `at` Commit resolves through that live
+/// Branch and accepts any Commit in its DAG history: an ancestor whose creating
+/// Branch was removed, a Commit that entered via merge (`second_parent`), and a
+/// Commit absorbed into a published Layer on a Branch with `head_commit == None`.
+#[test]
+fn a_fork_at_a_commit_follows_the_named_branch_history() {
+    let fixture = seeded("history-fork-at-ancestry");
+    let fork_at = |name: &str, from: &str, at: &str| {
+        fixture.try_call(
+            "branch.fork",
+            vec![("name", t(name)), ("from", t(from)), ("at", t(at))],
+        )
+    };
+    let read_text = |branch: &str, path: &str| {
+        fixture
+            .call("file.read", vec![("branch", t(branch)), ("path", t(path))])
+            .get_text("text")
+            .unwrap()
+            .to_owned()
+    };
+
+    // 1. Inherited Commit whose creating Branch (`a`) is removed while live
+    //    Branch `b` moved past it.
+    fixture.fork("a");
+    fixture.apply("a", vec![write("/from_a.txt", "a1\n")]);
+    let c1 = head(&fixture, "a");
+    fixture.call("branch.fork", vec![("name", t("b")), ("from", t("a"))]);
+    fixture.apply("b", vec![write("/from_b.txt", "b1\n")]);
+    fixture.call("branch.remove", vec![("branch", t("a"))]);
+
+    let forked = fork_at("from-removed", "b", &c1).unwrap();
+    assert_eq!(forked.get_text("commit"), Some(c1.as_str()));
+    assert_eq!(read_text("from-removed", "/from_a.txt"), "a1\n");
+    let missing = refused(
+        &fixture,
+        "file.read",
+        vec![("branch", t("from-removed")), ("path", t("/from_b.txt"))],
+    );
+    assert_eq!(missing.code, "NoSuchPath", "{missing:?}");
+
+    // 2. Commit that entered `b` via merge (`second_parent`), both when its
+    //    creating Branch is removed and when its creating Branch moved ahead.
+    fixture.fork("side");
+    fixture.apply("side", vec![write("/side.txt", "s1\n")]);
+    let c_side = head(&fixture, "side");
+    merge(&fixture, vec![("branch", t("b")), ("with", t("side"))]).unwrap();
+    fixture.call("branch.remove", vec![("branch", t("side"))]);
+
+    let forked_merged = fork_at("from-merged", "b", &c_side).unwrap();
+    assert_eq!(forked_merged.get_text("commit"), Some(c_side.as_str()));
+    assert_eq!(read_text("from-merged", "/side.txt"), "s1\n");
+    let missing = refused(
+        &fixture,
+        "file.read",
+        vec![("branch", t("from-merged")), ("path", t("/from_b.txt"))],
+    );
+    assert_eq!(missing.code, "NoSuchPath", "{missing:?}");
+
+    fixture.fork("side2");
+    fixture.apply("side2", vec![write("/side2.txt", "s2\n")]);
+    let c_side2 = head(&fixture, "side2");
+    merge(&fixture, vec![("branch", t("b")), ("with", t("side2"))]).unwrap();
+    fixture.apply("side2", vec![write("/side2-later.txt", "later\n")]);
+
+    let forked_merged_live = fork_at("from-merged-live", "b", &c_side2).unwrap();
+    assert_eq!(
+        forked_merged_live.get_text("commit"),
+        Some(c_side2.as_str())
+    );
+    assert_eq!(read_text("from-merged-live", "/side2.txt"), "s2\n");
+
+    // 3. Commit published into a main Layer, creating Branch removed, child
+    //    forked from main (`head_commit == None`).
+    fixture.fork("pubsrc");
+    fixture.apply("pubsrc", vec![write("/pub.txt", "p1\n")]);
+    let c_pub = head(&fixture, "pubsrc");
+    fixture.call("branch.publish", vec![("branch", t("pubsrc"))]);
+    fixture.call("branch.remove", vec![("branch", t("pubsrc"))]);
+    fixture.fork("pubchild");
+
+    let forked_pub = fork_at("from-published", "pubchild", &c_pub).unwrap();
+    assert_eq!(forked_pub.get_text("commit"), Some(c_pub.as_str()));
+    assert_eq!(read_text("from-published", "/pub.txt"), "p1\n");
+
+    // Guards: an unrelated Commit, a Commit on main, and a removed source
+    // Branch remain refused.
+    fixture.fork("unrelated");
+    fixture.apply("unrelated", vec![write("/u.txt", "u\n")]);
+    let c_unrelated = head(&fixture, "unrelated");
+    assert_eq!(
+        fork_at("bad-unrelated", "b", &c_unrelated)
+            .unwrap_err()
+            .code,
+        "NotInHistory"
+    );
+    assert_eq!(
+        fork_at("bad-main-commit", "main", &c_pub).unwrap_err().code,
+        "NotInHistory"
+    );
+    assert_eq!(
+        fork_at("bad-removed-source", "a", &c1).unwrap_err().code,
+        "NoSuchBranch"
+    );
+    fixture.cleanup();
+}
