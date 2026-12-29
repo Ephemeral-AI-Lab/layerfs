@@ -14,6 +14,7 @@ use layerfs_home::record::intent::{self, Op};
 use layerfs_home::reply::outcome::refused;
 use layerfs_protocol::sdk::SdkRefusal;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
@@ -25,10 +26,11 @@ pub fn begin<T>(
     name: &str,
     op: &Op,
     related: Related,
+    stop: Option<&AtomicBool>,
     check: impl FnOnce(&StoreRecord) -> Result<T>,
 ) -> Result<T> {
-    let lock = layerfs_home::lock::home::take(home_dir)?;
-    let store = store::lock(home_dir, name)?;
+    let lock = layerfs_home::lock::home::take_stoppable(home_dir, stop)?;
+    let store = store::lock_stoppable(home_dir, name, stop)?;
     let record = StoreRecord::of(home_dir, name)?;
     if record.kind()? != StoreKind::Postgresql {
         return Err(refused(
@@ -58,11 +60,16 @@ pub fn begin<T>(
 /// PostgreSQL Store `record` (`InUse` while a call runs on it), then, under
 /// the locks, finds the Store idle once more and answers this process's
 /// lease, taken there.
-pub fn settle(home_dir: &Path, record: &StoreRecord, related: Related) -> Result<lease::Lease> {
+pub fn settle(
+    home_dir: &Path,
+    record: &StoreRecord,
+    related: Related,
+    stop: Option<&AtomicBool>,
+) -> Result<lease::Lease> {
     let name = record.name();
     crate::admin::open::close::close(&record.postgresql_key(home_dir, name))?;
-    let _lock = layerfs_home::lock::home::take(home_dir)?;
-    let _store = store::lock(home_dir, name)?;
+    let _lock = layerfs_home::lock::home::take_stoppable(home_dir, stop)?;
+    let _store = store::lock_stoppable(home_dir, name, stop)?;
     if lease::held_here(home_dir, name) {
         return Err(refused(
             "InUse",
@@ -70,5 +77,5 @@ pub fn settle(home_dir: &Path, record: &StoreRecord, related: Related) -> Result
         ));
     }
     (related.store_idle)(home_dir, name)?;
-    lease::hold_locked(home_dir, name)
+    lease::hold_exclusive_locked(home_dir, name)
 }

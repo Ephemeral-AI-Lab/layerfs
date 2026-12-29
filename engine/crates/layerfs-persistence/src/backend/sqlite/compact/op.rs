@@ -171,7 +171,10 @@ pub(crate) struct RunOp {
 
 impl RunOp {
     pub(crate) fn read(store: &Path) -> Option<Self> {
-        use std::io::Read;
+        Self::read_checked(store).ok().flatten()
+    }
+
+    fn read_checked(store: &Path) -> std::io::Result<Option<Self>> {
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -179,9 +182,20 @@ impl RunOp {
             use std::os::unix::fs::OpenOptionsExt;
             options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
         }
-        let mut file = options.open(op_path(store)).ok()?;
+        let mut file = match options.open(op_path(store)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        use std::io::Read;
         let mut text = String::new();
-        file.read_to_string(&mut text).ok()?;
+        file.read_to_string(&mut text)?;
+        Self::decode(file, &text)
+            .map(Some)
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))
+    }
+
+    fn decode(file: std::fs::File, text: &str) -> Option<Self> {
         let fields: BTreeMap<_, _> = text
             .lines()
             .map(|l| l.split_once('='))
@@ -356,6 +370,13 @@ impl CompactOpStatus {
 #[must_use]
 pub fn compact_op_status(store: &Path) -> Option<CompactOpStatus> {
     RunOp::read(store).map(|op| op.status)
+}
+
+/// Read the same marker as [`compact_op_status`] for recovery. Only a
+/// missing file means absence. Unreadable evidence must not authorize cleanup.
+#[doc(hidden)]
+pub fn checked_compact_op_status(store: &Path) -> std::io::Result<Option<CompactOpStatus>> {
+    Ok(RunOp::read_checked(store)?.map(|op| op.status))
 }
 
 pub(crate) use layerfs_os::clock::now_ms;

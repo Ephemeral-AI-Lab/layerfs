@@ -66,7 +66,11 @@ owner; `blocked` when a sqlite Store's machine is not ready, with
 else `ready`. A dead Store `op` never makes the Store `broken` `unresolved` or
 blocks subsequent calls: the next call that takes the Store's record for an
 operation settles the dead `op` under the Store's lock into `last_op { name, phase, at, outcome: "stopped" }`
-alongside any implied `leftovers`. A later successful completion of the same
+alongside any implied `leftovers`. Engine maintenance uses the published
+format or run marker. An upgrade already at the target format finishes
+without a stopped result. An uncertain compaction still at its
+initial mark leaves the previous `last_op` untouched.
+A later successful completion of the same
 operation clears `last_op` while preserving any `last_op` of another operation. A live exclusive operation (move, remove,
 upgrade, restore) refuses `Busy` for reads; a live compaction or backup does
 not refuse reads. This is the one records-only derivation `store list`,

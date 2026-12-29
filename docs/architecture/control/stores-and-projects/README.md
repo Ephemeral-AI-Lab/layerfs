@@ -163,8 +163,17 @@ worker's PID file under the Store lock. An incomplete identity on a live
 PID still prevents release. Admission checks all holders separately.
 The fence settles only after release or proved death. A new fence discovered during admission blocks
 the call even when its caller died after sending the close. Native and
-guest workers retain their PID files for older readers. The guest users
-lock protects the actual opener after its caller dies.
+guest workers retain their PID files for older readers. Local opens and
+worker caches share one kernel lock per process and Store until final close,
+even if a caller dies or its PID file disappears. The lock file is
+`store/.<name>.users.lock`, outside the folder a removal replaces.
+Maintenance checks old leases under the Store lock. Removal takes the
+exclusive users lock directly, without creating a transient PID file,
+and retains it through local unlink. Upgrade, in-place restore and disconnect
+also take it exclusively. Move steps take it on the machine accessing the
+file. Each acquisition is one nonblocking attempt. PostgreSQL still uses
+database coordination between homes. A lock cannot establish the result of
+a missing worker reply or replace the mixed-version close fence.
 
 ### Leftover cleanup
 
