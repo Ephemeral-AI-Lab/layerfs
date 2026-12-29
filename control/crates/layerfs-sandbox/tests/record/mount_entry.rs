@@ -1,5 +1,5 @@
 //! The daemon entry a mount leaves in its Sandbox's home record (records
-//! layout 4, D6): a daemon that runs is recorded anew when another mount's
+//! layout 5, D6): a daemon that runs is recorded anew when another mount's
 //! refusal dropped the entry it found, and only the mount that added an
 //! entry drops it on its own refusal.
 use layerfs_home::json::{parse, print};
@@ -20,10 +20,7 @@ fn a_running_daemon_whose_entry_went_meanwhile_is_recorded_again() {
     // before placement and dropped it; B's placement started the daemon
     let settled = record("[]").after_mount("shop", 8, (Some(true), false), None);
     let settled = settled.expect("a running daemon with no entry is recorded");
-    assert_eq!(
-        daemons(&settled),
-        r#"[{"store":"shop","workspaces":8}]"#
-    );
+    assert_eq!(daemons(&settled), r#"[{"store":"shop","workspaces":8}]"#);
     assert!(settled.daemon_of("shop").is_some());
 }
 
@@ -50,6 +47,23 @@ fn a_mount_settles_only_the_entry_it_added() {
     assert!(record(entry)
         .after_mount("shop", 4, (None, true), None)
         .is_none());
+}
+
+#[test]
+fn legacy_starting_is_preserved_but_cannot_override_a_confirmed_limit() {
+    let legacy = r#"[{"store":"shop","state":"starting","workspaces":4}]"#;
+    let prior = record(legacy);
+    assert_eq!(daemons(&prior), legacy);
+    assert!(prior
+        .after_mount("shop", 4, (Some(false), true), None)
+        .is_none());
+    let updated = record(legacy)
+        .after_mount("shop", 8, (Some(true), false), None)
+        .unwrap();
+    assert_eq!(
+        daemons(&updated),
+        r#"[{"store":"shop","state":"starting","workspaces":8}]"#
+    );
 }
 
 #[test]

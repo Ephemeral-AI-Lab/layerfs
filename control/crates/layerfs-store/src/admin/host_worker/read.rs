@@ -341,9 +341,9 @@ impl ReadMethod {
             }
             Self::CommitGet => {
                 fields.iter().all(|(name, value)| match name.as_str() {
-                    "commit" | "branch" => matches!(value, SdkValue::Text(_)),
+                    "commit" | "attempt" | "branch" => matches!(value, SdkValue::Text(_)),
                     _ => false,
-                }) && args.get_text("commit").is_some()
+                }) && (args.get_text("commit").is_some() != args.get_text("attempt").is_some())
             }
             Self::CommitList => {
                 fields.iter().all(|(name, value)| match name.as_str() {

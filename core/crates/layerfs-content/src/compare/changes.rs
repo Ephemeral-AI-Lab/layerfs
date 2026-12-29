@@ -123,7 +123,6 @@ impl Planned<'_> {
                 .into_iter()
                 .chain(self.next_changed.as_ref())
                 .min()
-                .cloned()
             else {
                 break;
             };
@@ -135,14 +134,17 @@ impl Planned<'_> {
                 }
             }
             for dirty in self.dirty.iter_mut().flatten() {
-                if dirty.peek().is_some_and(|(next, _)| **next == name) {
+                if dirty.peek().is_some_and(|(next, _)| *next == name) {
                     dirty.next();
                 }
             }
-            if self.next_changed.as_ref() == Some(&name) {
-                self.next_changed = None;
-            }
-            names.push(name);
+            // Only the plan lends its names. Move the delta's owned name
+            // once it fits, including when both sources marked it.
+            names.push(if self.next_changed.as_ref() == Some(name) {
+                self.next_changed.take().expect("matched delta")
+            } else {
+                name.clone()
+            });
         }
         Ok(names)
     }

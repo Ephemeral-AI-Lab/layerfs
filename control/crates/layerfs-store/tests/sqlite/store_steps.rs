@@ -14,7 +14,29 @@ fn frame(op: &str, args: Vec<(&str, SdkValue)>) -> SdkValue {
 }
 
 fn refusal(value: &SdkValue) -> String {
-    StepFrame::decode(value).unwrap_err().message
+    let message = StepFrame::decode(value).unwrap_err().message;
+    assert_eq!(
+        StepFrame::decode_owned(value.clone()).unwrap_err().message,
+        message
+    );
+    message
+}
+
+#[test]
+fn owned_write_step_keeps_the_same_chunk_through_encoding_and_decoding() {
+    let bytes = vec![1, 2, 3];
+    let address = bytes.as_ptr();
+    let frame = StepFrame::on("s", StoreStep::Write { offset: 4, bytes });
+    let expected = frame.encode();
+    let encoded = frame.into_encoded();
+    assert_eq!(encoded, expected);
+    let step = StepFrame::decode_owned(encoded).unwrap().step;
+    let StoreStep::Write { offset, bytes } = step else {
+        panic!("expected write");
+    };
+    assert_eq!(offset, 4);
+    assert_eq!(bytes, [1, 2, 3]);
+    assert_eq!(bytes.as_ptr(), address);
 }
 
 #[test]
@@ -165,6 +187,29 @@ live_heads_digest={}\nreturned={}\n",
     std::fs::write(path, text).unwrap();
 }
 
+#[test]
+fn appends_refuse_a_same_length_replacement() {
+    use layerfs_store::backend::sqlite::step_run;
+    let root = std::env::temp_dir().join(format!("layerfs-append-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let mut path = layerfs_home::disk::paths::store_file(&root, "s").into_os_string();
+    path.push(".incoming");
+    let write = |offset| {
+        let step = StoreStep::Write {
+            offset,
+            bytes: vec![42],
+        };
+        step_run::run(&root, &StepFrame::on("s", step).placement("move"))
+    };
+    write(0).unwrap();
+    write(1).unwrap();
+    std::fs::rename(&path, root.join("original")).unwrap();
+    std::fs::write(&path, b"xy").unwrap();
+    assert_eq!(write(2).unwrap_err().code, "Conflict");
+    assert_eq!(std::fs::read(&path).unwrap(), b"xy");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Plan Part 3 fix 1: after a lost reply the caller's lease is gone, so a
 /// move's or remove's steps on the machine that compacts are refused `Busy`,
 /// naming the run as `op`, while its record names a live run; a returned
@@ -198,7 +243,11 @@ fn a_live_compaction_on_the_machine_refuses_the_steps_that_copy_or_delete_the_fi
     // a read is not held, and a run that returned holds nothing
     assert!(step_run::run(&root, &StepFrame::on("s", StoreStep::Stat)).is_ok());
     compact_record(&file, true);
-    let removed = step_run::run(&root, &StepFrame::on("s", StoreStep::Remove)).unwrap();
-    assert_eq!(removed.get("removed"), Some(&SdkValue::Bool(true)));
+    let removed = step_run::run(&root, &StepFrame::on("s", StoreStep::Remove)).unwrap_err();
+    assert_eq!(removed.code, "Conflict");
+    assert!(file.exists());
+    for legacy in ["install", "remove", "retire"] {
+        assert!(refusal(&frame(legacy, vec![("store", t("s"))])).contains("no Store step"));
+    }
     let _ = std::fs::remove_dir_all(&root);
 }

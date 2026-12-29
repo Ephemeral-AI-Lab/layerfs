@@ -110,8 +110,7 @@ layerfs home log --caller <caller> --by <caller>_agent_ --limit 50    # every pi
   its instructions expect and none of its Workspaces runs a command.
 - **Restart it:** stop it in your harness. Its Workspaces
   (`workspace list --by <caller>_agent_a`) are then the lead's
-  ([safety](../SKILL.md#safety)): `workspace cancel`, then unmount
-  `--discard`; uncommitted work in them is lost. Start a new piece with the
+  ([safety](../SKILL.md#safety)): unmount each Workspace; uncommitted work in them is lost. Start a new piece with the
   same instructions, a new caller (`<caller>_agent_a2`) and the note to
   [resume](../references/work.md#resume-a-task) `<task>-a`: its Commits
   are kept.

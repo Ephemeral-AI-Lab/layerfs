@@ -97,10 +97,10 @@ pub(crate) fn guard(
             return Err(Failure::Retained(Box::new(kept.custody(token))));
         }
     }
-    if matches!(
-        value.activity,
-        Activity::Committing | Activity::Attaching | Activity::Closing
-    ) {
+    if let Some(commit) = value.retirement.as_ref().and_then(|r| r.staged.as_ref()) {
+        return Ok((commit.clone(), None));
+    }
+    if matches!(value.activity, Activity::Attaching | Activity::Closing) {
         return Err(refused(
             ControlCode::Busy,
             ADMISSION,
@@ -114,11 +114,12 @@ pub(crate) fn guard(
     let commit = match (value.activity, &value.published) {
         (Activity::Idle, _) => CommitKnowledge::Absent,
         // A known publication is forced with its original outcome.
-        (Activity::LocalFailure, Some(published)) => {
+        (Activity::Committing | Activity::LocalFailure, Some(published)) => {
             CommitKnowledge::Published(Box::new(published.clone()))
         }
+        (Activity::Committing, _) => CommitKnowledge::Unknown,
         (Activity::Uncertain, _) if relinquish_unknown || broken => CommitKnowledge::Unknown,
-        (Activity::LocalFailure, None) if broken => CommitKnowledge::Unknown,
+        (Activity::LocalFailure, None) if relinquish_unknown || broken => CommitKnowledge::Unknown,
         (Activity::LocalFailure, None) => {
             return Err(refused(
                 ControlCode::Unknown,
@@ -179,41 +180,121 @@ fn connection(kernel: &Kernel) -> Result<bool, Failure> {
     }
 }
 impl Service {
+    /// A refused Attach has no discovery record to own pending cleanup.
+    /// Claim only an idle logical binding and wait for Close before replying.
+    pub(crate) fn release_unattached(&self, token: WorkspaceToken) -> Result<Success, Failure> {
+        let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+        let value = bound_mut(&mut entries, token)?;
+        if !matches!(value.kernel, Kernel::Unattached)
+            || value.activity != Activity::Idle
+            || value.retirement.is_some()
+        {
+            return Err(refused(ControlCode::Busy, ADMISSION, "binding in use"));
+        }
+        let workspace = value.workspace.clone();
+        let commit = value.closing_commit();
+        value.revoke();
+        drop(entries);
+        let mut custody = CustodyGuard::arm(self, token);
+        let result = self.close(token, &workspace, None, None, false, commit);
+        custody.disarm();
+        result
+    }
+
+    /// First exchange of destructive unmount. The machine can now end
+    /// commands holding the mount before it asks for the actual detach.
+    /// Lost replies can be reconciled with the same generation only.
+    pub(crate) fn revoke_for_unmount(&self, token: WorkspaceToken) -> Result<Success, Failure> {
+        let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+        let value = bound_mut(&mut entries, token)?;
+        // A delayed phase two from an earlier connection must never claim
+        // the new attempt. Rotate only an unused ticket or a proven refusal.
+        let previous = value.retirement.as_ref().map_or(0, |r| r.ticket);
+        let ticket = previous
+            .checked_add(1)
+            .ok_or_else(|| refused(ControlCode::Failed, ADMISSION, "detach ticket exhausted"))?;
+        let commit = match &value.retirement {
+            Some(retired) if retired.staged.is_some() => retired.staged.clone().expect("staged"),
+            Some(_) => match &value.kernel {
+                #[cfg(target_os = "linux")]
+                Kernel::Retained(kept) if kept.retryable() => {
+                    kept.forced.as_ref().expect("retryable").commit.clone()
+                }
+                Kernel::ExportKept(kept) if kept.restartable() => {
+                    kept.forced.as_ref().expect("restartable").commit.clone()
+                }
+                _ => {
+                    return Err(refused(
+                        ControlCode::Busy,
+                        ADMISSION,
+                        "detach already admitted",
+                    ))
+                }
+            },
+            None if matches!(value.kernel, Kernel::Unattached) => {
+                if matches!(value.activity, Activity::Attaching | Activity::Closing) {
+                    return Err(refused(
+                        ControlCode::Busy,
+                        ADMISSION,
+                        "Workspace control operation active",
+                    ));
+                }
+                value.closing_commit()
+            }
+            None => guard(value, token, true)?.0,
+        };
+        value.revoke();
+        let retired = value.retirement.as_mut().expect("revoked");
+        retired.ticket = ticket;
+        retired.staged = Some(commit);
+        retired.deferred = true;
+        Ok(Success::reply(layerfs_protocol::daemon::Reply::Revoked(
+            token, ticket,
+        )))
+    }
+
     /// Close a logical binding without inventing abort or detach facts.
     /// An active kernel connection must instead pass the full force guard.
     pub(crate) fn close_unattached(
         &self,
         token: WorkspaceToken,
+        ticket: Option<u64>,
     ) -> Result<Option<Success>, Failure> {
         let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
         let value = bound_mut(&mut entries, token)?;
+        value.check_detach(ticket)?;
+        // A concurrent call for the same generation can observe the
+        // confirmed detach without repeating any kernel or Store effect.
+        if let Some(detached) = value
+            .retirement
+            .as_ref()
+            .and_then(|r| r.detached.as_deref())
+        {
+            return Ok(Some(Success::reply(detached.clone())));
+        }
         if !matches!(value.kernel, Kernel::Unattached) {
             return Ok(None);
         }
-        if matches!(
-            value.activity,
-            Activity::Committing | Activity::Attaching | Activity::Closing
-        ) {
+        let staged = value.retirement.as_ref().and_then(|r| r.staged.clone());
+        if staged.is_none() && matches!(value.activity, Activity::Attaching | Activity::Closing) {
             return Err(refused(
                 ControlCode::Busy,
                 ADMISSION,
                 "Workspace control operation active",
             ));
         }
-        if value.activity != Activity::Idle && value.broken().is_none() {
-            return Err(refused(
-                ControlCode::Unknown,
-                CUSTODY,
-                "original Commit custody retained and not relinquished",
-            ));
-        }
         let workspace = value.workspace.clone();
-        let commit = value.closing_commit();
-        value.enter(Activity::Closing);
-        value.epoch = value.epoch.saturating_add(1);
+        let commit = staged.unwrap_or_else(|| value.closing_commit());
+        value.revoke();
         drop(entries);
         let mut custody = CustodyGuard::arm(self, token);
-        let outcome = self.close(token, &workspace, None, None, false, commit);
+        let pending = Success::reply(layerfs_protocol::daemon::Reply::UnmountPending(
+            token,
+            commit.clone(),
+        ));
+        let outcome = self.after_detach(token, pending, move |service| {
+            service.close(token, &workspace, None, None, false, commit)
+        });
         custody.disarm();
         outcome.map(Some)
     }
@@ -225,11 +306,12 @@ impl Service {
         &self,
         token: WorkspaceToken,
         relinquish_unknown: bool,
+        ticket: Option<u64>,
     ) -> Result<Success, Failure> {
         if self.export.is_some() {
-            return self.force_export(token, relinquish_unknown);
+            return self.force_export(token, relinquish_unknown, ticket);
         }
-        if let Some(done) = self.close_unattached(token)? {
+        if let Some(done) = self.close_unattached(token, ticket)? {
             return Ok(done);
         }
         let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
@@ -246,8 +328,6 @@ impl Service {
 struct Admitted {
     workspace: Arc<BoundWorkspace>,
     attached: Box<Attached>,
-    /// Restored only if the abort is refused before any effect.
-    prior: Activity,
     commit: CommitKnowledge,
     /// The facts a restartable custody handed back: its `commit`/`fenced`.
     carried: Option<ForcedFacts>,
@@ -293,15 +373,16 @@ impl Service {
         &self,
         token: WorkspaceToken,
         relinquish_unknown: bool,
+        ticket: Option<u64>,
     ) -> Result<Success, Failure> {
         if self.export.is_some() {
-            return self.force_export(token, relinquish_unknown);
+            return self.force_export(token, relinquish_unknown, ticket);
         }
-        if let Some(done) = self.close_unattached(token)? {
+        if let Some(done) = self.close_unattached(token, ticket)? {
             return Ok(done);
         }
         // A forced detach the kernel refused `EBUSY`: its holder may be gone.
-        if let Some(retry) = self.take_retryable(token)? {
+        if let Some(retry) = self.take_retryable(token, ticket)? {
             let mut custody = CustodyGuard::arm(self, token);
             let outcome = self
                 .retry_detach(token, retry)
@@ -309,7 +390,7 @@ impl Service {
             custody.disarm();
             return outcome;
         }
-        let admitted = self.admit_force(token, relinquish_unknown)?;
+        let admitted = self.admit_force(token, relinquish_unknown, ticket)?;
         let mut custody = CustodyGuard::arm(self, token);
         let outcome = self.force_admitted(token, admitted);
         custody.disarm();
@@ -321,9 +402,11 @@ impl Service {
         &self,
         token: WorkspaceToken,
         relinquish_unknown: bool,
+        ticket: Option<u64>,
     ) -> Result<Admitted, Failure> {
         let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
         let value = bound_mut(&mut entries, token)?;
+        value.check_detach(ticket)?;
         let (commit, carried) = guard(value, token, relinquish_unknown)?;
         let (attached, stalled) = if matches!(value.kernel, Kernel::Retained(_)) {
             take_retained(&mut value.kernel)
@@ -333,13 +416,10 @@ impl Service {
                 false,
             )
         };
-        let prior = value.activity;
-        value.enter(Activity::Closing);
-        value.epoch = value.epoch.saturating_add(1);
+        value.revoke();
         Ok(Admitted {
             workspace: value.workspace.clone(),
             attached,
-            prior,
             commit,
             carried,
             stalled,
@@ -356,7 +436,6 @@ impl Service {
         let Admitted {
             workspace,
             attached,
-            prior,
             commit,
             carried,
             stalled,
@@ -380,7 +459,7 @@ impl Service {
             ..facts.clone()
         };
         let mut session_guard =
-            super::kernel_detach::SessionGuard::forced(self, token, attached, panic_facts);
+            super::kernel_detach::SessionGuard::forced(self, token, attached, panic_facts.clone());
         let aborted = {
             let session = &mut session_guard.attached_mut().session;
             if stalled {
@@ -405,14 +484,14 @@ impl Service {
                 ));
             }
             Err(refusal) => {
-                // Refused before the write: the same connection returns with
-                // the activity it had.
-                let attached = session_guard.disarm();
-                self.settle(token, Kernel::Ready(attached), prior);
-                return Err(Failure::kernel(
-                    ControlCode::Failed,
-                    CAPABILITY,
-                    format!("abort refused before any effect: {refusal:?}"),
+                let Attached { session, .. } = *session_guard.disarm();
+                return Err(self.retain(
+                    token,
+                    TeardownStage::Abort,
+                    format!("abort refused after revocation: {refusal:?}"),
+                    Some(observer),
+                    Box::new(session),
+                    Some(panic_facts),
                 ));
             }
         };
@@ -540,50 +619,60 @@ impl Service {
             opcodes: drained.opcodes,
             ..observer.facts()
         });
-        let drained = self.revoke(token, &workspace, mount, &observer, drained, &facts)?;
-        let kernel = self.closed(
+        let pending = Success::reply(Reply::ForceUnmounted(Box::new(ForceUnmounted {
             token,
-            &workspace,
-            Some(drained),
-            Some(facts.clone()),
-            true,
-            &facts.commit,
-        )?;
-        // One observation of the closed namespace; a failed one claims no
-        // state. Its completion is read and dropped here.
-        let (cleanup, observation_failure) = match self
-            .owner
-            .observe_cleanup(None, token.namespace, token.workspace.to_bytes())
-            .map_err(Failure::Owner)
-        {
-            Ok(CleanupState::Held) => (ForcedCleanup::Held, None),
-            Ok(CleanupState::Queued) => (ForcedCleanup::Queued, None),
-            Ok(CleanupState::Gone) => (ForcedCleanup::Gone, None),
-            Ok(CleanupState::Live) => (
-                ForcedCleanup::Unobserved,
-                Some(Box::new(Failure::Rejected(
-                    ControlCode::Unknown,
-                    "closed Workspace remains live",
-                ))),
-            ),
-            Err(error) => (ForcedCleanup::Unobserved, Some(Box::new(error))),
-        };
-        self.depart(
-            token,
-            Success {
-                reply: Reply::ForceUnmounted(Box::new(ForceUnmounted {
-                    token,
-                    outcome: ForcedOutcome {
-                        facts,
-                        work,
-                        cleanup,
-                    },
-                })),
-                commit: None,
-                observation_failure,
-                kernel,
+            outcome: ForcedOutcome {
+                facts: facts.clone(),
+                work,
+                cleanup: ForcedCleanup::Held,
             },
-            true,
-        )
+        })));
+        self.after_detach(token, pending, move |service| {
+            let drained = service.revoke(token, &workspace, mount, &observer, drained, &facts)?;
+            let kernel = service.closed(
+                token,
+                &workspace,
+                Some(drained),
+                Some(facts.clone()),
+                true,
+                &facts.commit,
+            )?;
+            // One observation of the closed namespace; a failed one claims no
+            // state. Its completion is read and dropped here.
+            let (cleanup, observation_failure) = match service
+                .owner
+                .observe_cleanup(None, token.namespace, token.workspace.to_bytes())
+                .map_err(Failure::Owner)
+            {
+                Ok(CleanupState::Held) => (ForcedCleanup::Held, None),
+                Ok(CleanupState::Queued) => (ForcedCleanup::Queued, None),
+                Ok(CleanupState::Gone) => (ForcedCleanup::Gone, None),
+                Ok(CleanupState::Live) => (
+                    ForcedCleanup::Unobserved,
+                    Some(Box::new(Failure::Rejected(
+                        ControlCode::Unknown,
+                        "closed Workspace remains live",
+                    ))),
+                ),
+                Err(error) => (ForcedCleanup::Unobserved, Some(Box::new(error))),
+            };
+            service.depart(
+                token,
+                Success {
+                    reply: Reply::ForceUnmounted(Box::new(ForceUnmounted {
+                        token,
+                        outcome: ForcedOutcome {
+                            facts,
+                            work,
+                            cleanup,
+                        },
+                    })),
+                    commit: None,
+                    observation_failure,
+                    kernel,
+                },
+                true,
+            )
+        })
     }
 }

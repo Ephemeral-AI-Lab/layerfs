@@ -227,6 +227,8 @@ It serves until `machine.stop`: it never stops by itself
 | Build check | same protocol and same bundle hash as the bundle this build deploys; a worker outside a sealed bundle is checked by protocol alone | same, `Hello::expected` |
 | Byte values | travel raw in attached frames, never base64; a plain frame's `{"base64": ..}` still reads as bytes | [`guest/frame.rs`](../../../../control/crates/layerfs-machine/src/route/guest/frame.rs) |
 | Oversize frame | `TooLarge` from its length, before its body is read; a malformed attached frame `Failed` | same |
+| Reply ownership | The normal and diagnostic clients move events and results out of the received frame. The normal client reads trace steps before taking the result. SQLite moves pass a read chunk on to the write step without cloning the payload. | [`guest/client.rs`](../../../../control/crates/layerfs-machine/src/route/guest/client.rs), [`guest/diagnostic.rs`](../../../../control/crates/layerfs-machine/src/route/guest/diagnostic.rs) |
+| File input | The dispatcher lends its arguments. The file writer moves the one owned text or byte copy into the Store request. | [`file/write.rs`](../../../../control/crates/layerfs-store/src/data/file/write.rs) |
 | Concurrency | one thread per connection; one request per connection; no cap on connections ([below](#one-connection-never-stops-the-worker)) | [`serve.rs`](../../../../api/crates/layerfs-api/src/worker/serve.rs) |
 | Diagnostic connection | an allowlisted hello and ping (`doctor.sandbox`, `store.diagnose`) under one absolute deadline; never starts a worker. The cancel watcher of a cut `store.diagnose` audit starts before its request goes out: a thread the OS refuses is `Unavailable`, nothing sent | [`guest/diagnostic.rs`](../../../../control/crates/layerfs-machine/src/route/guest/diagnostic.rs) |
 
@@ -503,6 +505,12 @@ is; a streamed one comes in on the write socket. Each runs on a held write
 session, at most 2 write slots per Store and 4 per process, so writes never
 take the session slots or lane threads reads keep
 ([held write sessions](../stores-and-projects/sqlite-and-postgresql.md#held-write-sessions-819-p-b-writes)).
+
+Before choosing a route, the client counts the JSON bytes and decoded cost
+of the envelope with borrowed arguments. Before dialing it checks the actual
+request with a fixed-width generation placeholder. A rejected request uses
+the encoder to preserve the original error ordering. A valid request is
+encoded once, after the authenticated generation replaces the placeholder.
 
 The v1 host request and answer bodies are plain JSON with byte ceilings of
 64 KiB and 1 MiB respectively. Hello and management requests are limited to

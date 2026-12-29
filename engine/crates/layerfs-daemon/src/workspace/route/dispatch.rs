@@ -1,7 +1,7 @@
 //! Explicit control operations with short local admission and original receipts.
 use super::super::{
     receipts::KernelFailure,
-    registry::{bound_mut, Binding, CustodyGuard, Entry},
+    registry::{bound_mut, Binding, CommitGuard, Entry},
     Failure, Service, Success,
 };
 use layerfs_content::filesystem::FilesystemRootId;
@@ -145,20 +145,28 @@ impl Service {
                 self.mount(BindIntent::Named(request), place.clone(), timing)
             }),
             Request::Status(token) => self.status(*token),
-            Request::Commit(control) => self.commit(control.token, |workspace, writeback| {
-                workspace.commit_captured(&CommitOptions {
+            Request::Commit(control) | Request::CommitAttempt(control, _) => self.commit(control.token, |workspace, writeback| {
+                let attempt = match request {
+                    Request::CommitAttempt(_, attempt) => Some(*attempt),
+                    _ => None,
+                };
+                workspace.commit_captured_attempt(&CommitOptions {
                     force: control.force,
                     message: control.message.clone(),
                     caller: control.caller.clone(),
                     expected: control.expected,
                     writeback,
-                })
+                }, attempt)
             }),
             Request::Unmount(control) => self.unmount(*control),
+            Request::ResumeRelease(token) => self.resume_release(*token),
+        Request::ReleaseUnattached(token) => self.release_unattached(*token),
+            Request::RevokeForUnmount(token) => self.revoke_for_unmount(*token),
             Request::ForceUnmount {
                 token,
                 relinquish_unknown,
-            } => self.force_unmount(*token, *relinquish_unknown),
+            } => self.force_unmount(*token, *relinquish_unknown, None),
+            Request::DetachRevoked(token, ticket) => self.force_unmount(*token, true, Some(*ticket)),
             Request::Attach(token) => crate::telemetry::timed("sandbox.mount.attach", |timing| {
                 self.attach(*token, None, (false, false), None, timing)
             }),
@@ -277,6 +285,7 @@ impl Service {
             entries.insert(
                 workspace,
                 Entry::Bound(Box::new(Binding {
+                    retirement: None,
                     kernel: super::super::kernel::Kernel::Unattached,
                     workspace: Arc::new(bound.workspace),
                     snapshot,
@@ -305,21 +314,17 @@ impl Service {
         token: WorkspaceToken,
         run: impl FnOnce(&BoundWorkspace, bool) -> Result<CommitSuccess, Box<CommitFailure>>,
     ) -> Result<Success, Failure> {
-        // Retained custody of an earlier Commit gets its one resolution
-        // first, after a writeback mount's drain; unresolved, it refuses this
-        // Commit as admission would. A failed `fsync` of that drain is in the
-        // write-out record, which refuses this Commit below. A broken
-        // Workspace is refused before any of it.
         self.refuse_broken(token)?;
-        self.drain_for_resolution(token, "commit:drain")?;
-        self.resolve_custody(token)?;
         let workspace = self.admit(token, Activity::Committing)?;
-        let mut custody = CustodyGuard::arm(self, token);
+        let mut custody = CommitGuard {
+            service: self,
+            token,
+            armed: true,
+        };
         // NFS route: what the client buffered is written back first, as a
         // FUSE write has already reached the Workspace when it returned.
         if let Err(failure) = self.flush_export(token) {
-            self.settle_activity(token, Activity::Idle);
-            custody.disarm();
+            self.settle_activity(token, &mut custody);
             return Err(failure);
         }
         // Writeback mount: the kernel's dirty pages are written out first,
@@ -328,8 +333,7 @@ impl Service {
         let writeback = match self.drain_for_commit(token) {
             Ok(writeback) => writeback,
             Err(failure) => {
-                self.settle_activity(token, Activity::Idle);
-                custody.disarm();
+                self.settle_activity(token, &mut custody);
                 return Err(failure);
             }
         };
@@ -343,17 +347,25 @@ impl Service {
         // invalidation or post-run hooks preserves `LocalFailure` + `published`.
         let published = match &result {
             Ok(commit) => commit.history.clone(),
-            Err(failed) if !failed.locally_settled => failed.published.clone(),
-            Err(_) => None,
+            Err(failed) => failed.published.clone(),
         };
+        let snapshot = result.is_ok().then(|| workspace.snapshot());
         if let Some(published) = published {
             if let Ok(mut entries) = self.entries.lock() {
                 if let Ok(binding) = bound_mut(&mut entries, token) {
-                    binding.published = Some(published);
-                    if result.is_ok() {
-                        if let Ok(snapshot) = workspace.snapshot() {
-                            binding.snapshot = snapshot;
+                    // Control may be terminating commands between its two
+                    // exchanges. Preserve an outcome that became known then.
+                    if let Some(retired) = &mut binding.retirement {
+                        if retired.staged.is_some() {
+                            retired.staged =
+                                Some(layerfs_protocol::daemon::CommitKnowledge::Published(
+                                    Box::new(published.clone()),
+                                ));
                         }
+                    }
+                    binding.published = Some(published);
+                    if let Some(Ok(snapshot)) = &snapshot {
+                        binding.snapshot = snapshot.clone();
                     }
                 }
             }
@@ -384,24 +396,34 @@ impl Service {
         let update = (|| {
             let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
             let binding = bound_mut(&mut entries, token)?;
+            if binding.retirement.is_some() {
+                return Ok(());
+            }
             binding.epoch = binding.epoch.saturating_add(1);
             match &result {
                 Ok(commit) => {
-                    binding.snapshot = workspace.snapshot().map_err(Failure::Workspace)?;
-                    binding.enter(if unreleased {
+                    binding.snapshot = snapshot
+                        .expect("successful Commit")
+                        .map_err(Failure::Workspace)?;
+                    binding.enter(if unreleased || invalidated.is_err() {
                         Activity::LocalFailure
                     } else {
                         Activity::Idle
                     });
-                    binding.published = if unreleased {
+                    binding.published = if unreleased || invalidated.is_err() {
                         commit.history.clone()
                     } else {
                         None
                     };
                 }
                 Err(failed) => {
-                    binding.published = failed.published.clone();
-                    binding.enter(if failed.locally_settled && !unreleased {
+                    let settled = failed.locally_settled && !unreleased;
+                    binding.published = if settled {
+                        None
+                    } else {
+                        failed.published.clone()
+                    };
+                    binding.enter(if settled {
                         Activity::Idle
                     } else if failed.published.is_some() {
                         Activity::LocalFailure
@@ -410,11 +432,9 @@ impl Service {
                     });
                 }
             }
+            custody.armed = false;
             Ok(())
         })();
-        if update.is_ok() {
-            custody.disarm();
-        }
         match result {
             Ok(commit) => {
                 let mut success = Success::reply(committed(&commit));
@@ -437,6 +457,23 @@ impl Service {
                     });
                 }
                 Ok(success)
+            }
+            Err(mut failed)
+                if failed.locally_settled
+                    && !unreleased
+                    && update.is_ok()
+                    && failed.published.is_some() =>
+            {
+                let outcome = failed.published.take().expect("checked publication");
+                Ok(Success::reply(match failed.folded_merge {
+                    Some(merge) => Reply::MergeFolded(Box::new(MergedCommit {
+                        outcome,
+                        from: merge.from,
+                        head: merge.head,
+                        lww: merge.lww,
+                    })),
+                    None => Reply::Folded(outcome),
+                }))
             }
             Err(failed) => match (&failed.error, failed.locally_settled, update) {
                 // A definite refusal for unresolved markers is this Commit's
@@ -507,7 +544,8 @@ impl Service {
     pub fn reclaim_after_commit(&self, token: WorkspaceToken) {
         let workspace = match self.entries.lock() {
             Ok(entries) => match super::super::registry::bound(&entries, token) {
-                Ok(binding) => binding.workspace.clone(),
+                Ok(binding) if binding.retirement.is_none() => binding.workspace.clone(),
+                Ok(_) => return,
                 Err(_) => return,
             },
             Err(_) => return,
@@ -517,10 +555,13 @@ impl Service {
     }
     /// Returns an admitted entry to `activity` when its operation stopped
     /// before any effect.
-    fn settle_activity(&self, token: WorkspaceToken, activity: Activity) {
+    fn settle_activity(&self, token: WorkspaceToken, custody: &mut CommitGuard<'_>) {
         if let Ok(mut entries) = self.entries.lock() {
             if let Ok(binding) = bound_mut(&mut entries, token) {
-                binding.enter(activity);
+                if binding.retirement.is_none() {
+                    binding.enter(Activity::Idle);
+                    custody.armed = false;
+                }
                 binding.epoch = binding.epoch.saturating_add(1);
             }
         }
@@ -529,7 +570,9 @@ impl Service {
     fn phase(&self, token: WorkspaceToken, phase: &'static str) {
         if let Ok(mut entries) = self.entries.lock() {
             if let Ok(binding) = bound_mut(&mut entries, token) {
-                binding.phase = phase;
+                if binding.retirement.is_none() {
+                    binding.phase = phase;
+                }
             }
         }
     }

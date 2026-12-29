@@ -32,6 +32,41 @@ two other machines the caller moves the Store to it, then on; each half is
 its own operation; on a host with no such machine every move is
 `Unsupported`
 ([`move_phases.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/move_phases.rs)).
+Host SQLite calls and lease claims read the Store record once under its lock
+on ordinary admission. Only a dead operation needs a separate settlement
+and a fresh locked read, preserving home-before-Store lock order.
+
+Worker calls, repair, reconciliation, project operations and compact share a per-Store users lock
+through the last local lease. Upgrade and live file replacement, deletion
+or raw reads try it exclusively after closing an idle cache. The lock file
+survives Store removal. PID leases remain for older readers and host handoff.
+
+Move uses the existing `store.file` envelope. Stat must report `guarded_copy`
+before transfer. The move supplies its operation ID in `store_record.placement`.
+The destructive wire steps `install-copy` and `remove-copy` have distinct names
+so legacy workers reject them. Use matching builds for maintenance. Old local
+clients sharing the home cannot enforce the new checks.
+
+The existing step lock holds a fingerprint of the operation, copy state,
+directory identity, file identity, size and change time, including the WAL
+and sidecars of an installed copy. Each append checks ownership against the
+open descriptor. A stable birth time permits reuse across appends. Otherwise
+the writer updates the proof from that descriptor after each write. The sender
+stops at the snapshot size even on a full final chunk. Verification
+checks length, digest and heads before authorizing installation. The atomic
+authority write records the source ID in `leftovers[].by`. Retirement after
+restart checks that original ID against the saved fingerprint. Only explicit
+removal of the active worker copy uses `prepare-remove`, which checks its
+catalog and binding. Ambiguous or missing ownership evidence preserves files.
+Move adds no explicit sync. Process recovery does not guarantee persistence
+through power or VM loss.
+
+Live progress and cooperative stops name the exact phase. After process death
+the record reports the last recovery boundary. Snapshot keeps check, verify
+keeps send (partial target), and record keeps install (possible target copy)
+until the authority write also records retire. Older phase names remain readable.
+Advancing to a new recovery boundary requires the same operation ID under
+the Store lock. A delayed cleanup cannot clear a newer owner's operation.
 
 ```text
  check     record unblocked; sides (unchanged when already on machine: on a
@@ -75,16 +110,48 @@ its own operation; on a host with no such machine every move is
 
 Steps run in the caller's process for the host machine and in the machine's worker
 (`store.file`, decoded once into `StepFrame`) for every other machine.
-Paths come from the root and the Store's name only. `Create`, `Snapshot`,
-`Stage`, `Unstage`, `Write`, `Verify`, `Install`, `Retire`, `Remove` and
+Paths come from the root and the Store's name only. Guest `store.upgrade`
+takes the Store's step lock once before closing its cached handle and holds it
+until the engine returns, even if the caller disappears. After checking format
+support, the engine compares the record's binding with the live Store inside
+the upgrade transaction. A delayed request for a replaced Store gets `Busy`
+before settlement, conversion or a current-format success. An unstaged `Read`
+takes the same lock while it opens and closes the live SQLite file. Both
+refuse contention with `Busy`. Reads of a staged backup use a separate file.
+Worker format, heads, schema and verify probes share the users lock for
+an existing file. A worker still converting it refuses these probes with
+`InUse`, leaving a lost upgrade reply unresolved until a later explicit
+check can read the committed format. Recovery also tries the step lock before
+reading the header, covering the interval before engine entry. A peer that
+does not acknowledge this guard leaves the outcome unresolved. Before
+conversion the worker writes the operation fingerprint in the existing
+users lock. An old format is conclusive only after that exact request
+entered and released the lock. A missing receipt keeps the operation
+pending because delivery may still be in flight. Ordinary
+format responses keep their existing shape. No diagnostic takes a PID lease.
+Before publication, the worker confirms the installed copy on the existing
+entries request. Local publication holds the target step lock and compares
+the fingerprint inside the record lock. Lost confirmation retains the source.
+The step lock keeps the original 32-byte proof while a second slot records
+the expected result of rename or a sidecar unlink. After an interrupted
+rename, cleanup checks the verified digest, inode, parent, size and times
+under exclusive admission. After an unlink, every remaining file must match
+the predicted fingerprint. Only a complete second slot permits recovery.
+A successful transition restores the single proof. This covers process
+interruption and makes no guarantee about a machine losing power.
+The lock protects one worker operation at a time. It does not span the gaps
+between move requests. Existing leases and operation records remain in force.
+
+`Create` and `Snapshot` try the step lock once and return `Busy` on contention.
+An active exclusive users lock also refuses competing steps with `InUse`.
+For a step-only handoff, `Stage`, `Unstage`, `Write`, `Verify`, `Install`, `Retire`, `Remove` and
 `Entries` serialize per Store on `store/.<s>.steps.lock` (`120 s` wait, `Unavailable`),
 removed by `Remove` and `store.remove`; a local `Retire` (a source copy in
 this home retired after a move, or a leftover cleaned) keeps it, as it keeps
 the Store's folder and records. `store.remove` takes the step lock with no
 home or Store lock held, before the ones it holds for its `op`, and holds it
-until the Store's folder is gone, so no call waits for the home lock while a
-remove waits for a step; past the wait the remove answers `Busy` with nothing
-changed (the settle of a dead `op`, the init-staged and export-staging
+until the Store's folder is gone. A contended step immediately refuses
+removal with `Busy` (the settle of a dead `op`, the init-staged and export-staging
 cleanup and the restore sweep below run before it, each releasing its locks).
 When the record names a `restore_staging` leftover it sweeps the home's ended
 restore folders first, under the home lock as every sweeper (a restore makes

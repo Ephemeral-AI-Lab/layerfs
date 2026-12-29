@@ -340,6 +340,14 @@ fn reach_held(
         (Op::SandboxClose, Ok(answer)) => Ok(crate::lifecycle::mount_intents::end_handed(
             home, record, answer,
         )),
+        (Op::SandboxClose, Err(mut refusal)) if refusal.detail.get_bool("containerGone") => {
+            refusal.detail = crate::lifecycle::mount_intents::end_handed(
+                home,
+                record,
+                std::mem::take(&mut refusal.detail),
+            );
+            Err(refusal)
+        }
         (Op::Unmount, Ok(answer)) => Ok(crate::lifecycle::mount_intents::end_reclaimed_handed(
             home, record, answer,
         )),
@@ -688,7 +696,11 @@ fn in_scope(root: &Path, sandbox: Option<&str>, call: &Call, scope: &WorkspaceSc
     };
     let name = layerfs_home::names::SandboxName::parse(sandbox)?;
     let directory = paths::sandbox_dir(root, &name);
-    match crate::record::discovery::workspace_at(&directory, path)? {
+    let record = match call {
+        Call::Unmount { .. } => crate::record::unmount_guard::subject(&directory, path)?,
+        _ => crate::record::discovery::workspace_at(&directory, path)?,
+    };
+    match record {
         Some(found) if scope.holds(&found) => Ok(()),
         _ => Err(out()),
     }

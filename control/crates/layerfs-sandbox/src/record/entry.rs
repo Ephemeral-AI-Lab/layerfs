@@ -1,4 +1,4 @@
-//! One daemon a Sandbox's home record names (`daemons`, records layout 4):
+//! One daemon a Sandbox's home record names (`daemons`, records layout 5):
 //! the Store it serves, the Workspaces it holds at most (K, read when it
 //! starts) and, for a PostgreSQL Store whose address or login changed since
 //! it was connected, which one its last mount dialled (`dials`, a token,
@@ -104,8 +104,7 @@ impl DaemonEntry {
 
     /// The entry with its running daemon's Workspaces limit.
     pub fn with_workspaces(mut self, workspaces: u32) -> Self {
-        self.fields
-            .set(Field::Workspaces(i64::from(workspaces)));
+        self.fields.set(Field::Workspaces(i64::from(workspaces)));
         self
     }
 

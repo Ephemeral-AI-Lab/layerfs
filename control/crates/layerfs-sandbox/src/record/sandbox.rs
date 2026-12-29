@@ -48,8 +48,12 @@ pub fn lock(home: &Path, name: &str) -> Result<EntityLock> {
 /// [`lock`] of the Sandbox folder `dir` (on `native` the home's, on a
 /// machine the worker's own), named `name` in its refusal.
 pub fn lock_in(dir: &Path, name: &str) -> Result<EntityLock> {
+    lock_within(dir, name, entity::WAIT)
+}
+
+pub(crate) fn lock_within(dir: &Path, name: &str, wait: std::time::Duration) -> Result<EntityLock> {
     let held = format!("Sandbox {name}'s record was being changed by another process");
-    entity::take(&dir.join("lock"), entity::WAIT, &held)
+    entity::take(&dir.join("lock"), wait, &held)
 }
 
 /// One fresh, ordered Sandbox generation of `home`'s Sandbox `name` on
@@ -435,9 +439,7 @@ impl SandboxRecord {
                 if entry.workspaces() != Some(workspaces)
                     || dials.is_some_and(|now| entry.dials() != Some(now)) =>
             {
-                Some(self.with_daemon_entry(
-                    entry.with_workspaces(workspaces).dialling(dials),
-                ))
+                Some(self.with_daemon_entry(entry.with_workspaces(workspaces).dialling(dials)))
             }
             (Some(true), None) => {
                 let entry = DaemonEntry::new(store, workspaces);

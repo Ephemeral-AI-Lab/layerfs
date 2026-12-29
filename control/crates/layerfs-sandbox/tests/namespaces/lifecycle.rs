@@ -954,7 +954,7 @@ fn a_cancelled_command_and_what_it_started_leave_its_own_group_empty() {
         Cancelled::Ended
     );
     // and goes with the Workspace
-    sandbox.forget_workspace("ws1");
+    sandbox.forget_workspace("ws1").unwrap();
     assert!(!sandbox_group.join("ws-ws1").exists());
     let mut sandbox = Arc::try_unwrap(sandbox).unwrap();
     sandbox.stop(5).unwrap();
@@ -1116,7 +1116,7 @@ fn commands_of_one_workspace_that_overlap_all_run() {
     let left = fs::read_dir(sandbox_group.join("ws-ws1")).unwrap();
     let left = left.filter(|entry| entry.as_ref().unwrap().path().is_dir());
     assert_eq!(left.count(), 0);
-    sandbox.forget_workspace("ws1");
+    sandbox.forget_workspace("ws1").unwrap();
     assert!(!sandbox_group.join("ws-ws1").exists());
     sandbox.stop(5).unwrap();
     sandbox.delete().unwrap();

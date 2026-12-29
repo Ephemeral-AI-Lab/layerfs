@@ -186,6 +186,13 @@ meets: `fs.list { path: "/absent", pageSize: 0 }` is `NoSuchPath`, not
 
 ### File changes
 
+The guest worker takes the first `args` field from the owned `store.call`
+frame. An ordinary single-change method borrows that map, including the
+write payload, and supplies its method kind only when `op` is absent.
+The first supplied `op` keeps precedence. The engine sees a list of one
+parsed result, so a project or Branch refusal can still precede a bad
+change. Streamed writes keep an owned header for the source to yield.
+
 ```text
 files::commit(service, project, branch, changes, message)
   bind     fresh WorkspaceId; private Workspace (never listed or mounted),
@@ -372,6 +379,9 @@ marker read still refuses every change (SPEC D16).
 Whiteout derivation checks marker order once. With many distinct sorted
 markers it looks up slash-boundary ancestors by binary search over earlier
 rows. Smaller, unordered or duplicate input keeps the linear frontier scan.
+For each inherited marker the Commit checks all its components before
+looking them up in the base and then the candidate. The two lookups share
+names only. Each uses its own tree to resolve serials.
 Diff and search share component-order cursor descent. An initial diff reuses
 the resolved entry and starts a walk memo only for visible scopes.
 Guarded writes resolve one marker frontier per path and compare it to both

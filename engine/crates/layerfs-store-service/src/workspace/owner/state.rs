@@ -111,7 +111,7 @@ impl State {
         let count = match ready {
             Some(super::jobs::Readiness::Capture) => &mut self.captures_waiting,
             Some(super::jobs::Readiness::Install(_)) => &mut self.installs_waiting,
-            None => return false,
+            Some(super::jobs::Readiness::Serving) | None => return false,
         };
         match (*fronted, wanted) {
             (false, true) => *count += 1,

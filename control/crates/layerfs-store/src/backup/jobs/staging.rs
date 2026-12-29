@@ -22,7 +22,11 @@ type Result<T> = std::result::Result<T, SdkRefusal>;
 /// whose lock can be taken belongs to a restore that ended without removing
 /// it (killed): the next restore removes it. Its [`STORE_NAME`] file,
 /// written once the lock is held, names the Store it restores.
-pub(super) struct Staging(pub(super) std::path::PathBuf, File);
+pub(super) struct Staging {
+    pub(super) dir: std::path::PathBuf,
+    lock: File,
+    pub(super) preserve: bool,
+}
 
 /// The file of a restore folder that names the Store it restores, so
 /// `store.remove` counts only its own Store's folders ([`sweep_of`]). A
@@ -71,14 +75,20 @@ impl Staging {
             .open(dir.join(STORE_NAME))
             .and_then(|mut file| file.write_all(store.as_bytes()))
             .map_err(failed)?;
-        Ok(Self(dir, lock))
+        Ok(Self {
+            dir,
+            lock,
+            preserve: false,
+        })
     }
 }
 
 impl Drop for Staging {
     fn drop(&mut self) {
-        let _ = remove_folder(&self.0);
-        unlock(&self.1);
+        if !self.preserve {
+            let _ = remove_folder(&self.dir);
+        }
+        unlock(&self.lock);
     }
 }
 
@@ -122,19 +132,18 @@ pub(crate) fn sweep(parent: &Path) -> usize {
 /// no Store from going. (One an earlier build half-removed may still hold
 /// a download; it is swept and logged like any other.)
 pub(crate) fn sweep_of(parent: &Path, store: &str) -> usize {
-    sweep_counting(parent, |dir| named(dir).is_some_and(|name| name == store))
+    sweep_counting(parent, |dir| named(dir).is_ok_and(|name| name == store))
 }
 
 /// The Store restore folder `dir` names, when its [`STORE_NAME`] reads.
-fn named(dir: &Path) -> Option<String> {
+fn named(dir: &Path) -> std::io::Result<String> {
     let mut name = String::new();
     OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(dir.join(STORE_NAME))
-        .and_then(|mut file| file.read_to_string(&mut name))
-        .ok()?;
-    Some(name)
+        .and_then(|mut file| file.read_to_string(&mut name))?;
+    Ok(name)
 }
 
 /// [`sweep`], answering how many ended folders `counts` (read before the
@@ -173,7 +182,8 @@ fn remove_folder(dir: &Path) -> std::result::Result<(), String> {
         Ok(entries) => entries,
         Err(error) => return gone(dir, Err(error)),
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("{}: {error}", dir.display()))?;
         let name = entry.file_name();
         if name == STORE_NAME || name == "lock" {
             continue;
@@ -209,11 +219,11 @@ fn folders(parent: &Path) -> Vec<std::path::PathBuf> {
     };
     entries
         .flatten()
-        .map(|entry| entry.path())
-        .filter(|dir| {
-            dir.file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with(".restore-"))
+        .filter(|entry| {
+            entry.file_name().to_string_lossy().starts_with(".restore-")
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
         })
+        .map(|entry| entry.path())
         .collect()
 }
 
@@ -253,41 +263,47 @@ fn free(dir: &Path, lock: &File) -> Result<bool> {
 fn sweep_orphan_link(home: &Path, parent: &Path, dir: &Path) -> std::result::Result<(), String> {
     use std::os::unix::fs::MetadataExt;
     let staged = dir.join(remote::STORE_FILE);
-    let Ok(staged_meta) = std::fs::symlink_metadata(&staged) else {
-        return Ok(());
+    let staged_meta = match std::fs::symlink_metadata(&staged) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.to_string()),
     };
     if !staged_meta.is_file() || staged_meta.nlink() <= 1 {
         return Ok(());
     }
-    let entries = std::fs::read_dir(parent).map_err(|e| e.to_string())?;
-    for entry in entries.flatten() {
-        if entry.file_name().to_string_lossy().starts_with('.') {
-            continue;
-        }
-        let store_dir = entry.path();
-        if !std::fs::symlink_metadata(&store_dir).is_ok_and(|m| m.is_dir()) {
-            continue;
-        }
-        if store_dir.join("record.json").exists() {
-            continue;
-        }
-        let dest = store_dir.join(remote::STORE_FILE);
-        let Ok(dest_meta) = std::fs::symlink_metadata(&dest) else {
-            continue;
-        };
-        if dest_meta.dev() != staged_meta.dev() || dest_meta.ino() != staged_meta.ino() {
-            continue;
-        }
-        let projects = store_dir.join("project");
-        match std::fs::remove_dir_all(&projects) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("{}: {error}", projects.display())),
-        }
-        std::fs::remove_file(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
-        if let Err(error) = std::fs::remove_dir(&store_dir) {
-            disk::log_swept(home, "restore_staging", &store_dir, &Err(error.to_string()));
-        }
+    // Keep the inode witness until the destination can be checked.
+    let name = named(dir).map_err(|error| format!("{STORE_NAME}: {error}"))?;
+    layerfs_home::names::StoreName::parse(&name).map_err(|error| error.message)?;
+    let store_dir = parent.join(name);
+    match std::fs::symlink_metadata(&store_dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("{}: {error}", store_dir.display())),
+    }
+    match std::fs::symlink_metadata(store_dir.join("record.json")) {
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    let dest = store_dir.join(remote::STORE_FILE);
+    let dest_meta = match std::fs::symlink_metadata(&dest) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    };
+    if dest_meta.dev() != staged_meta.dev() || dest_meta.ino() != staged_meta.ino() {
+        return Ok(());
+    }
+    let projects = store_dir.join("project");
+    match std::fs::remove_dir_all(&projects) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("{}: {error}", projects.display())),
+    }
+    std::fs::remove_file(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    if let Err(error) = std::fs::remove_dir(&store_dir) {
+        disk::log_swept(home, "restore_staging", &store_dir, &Err(error.to_string()));
     }
     Ok(())
 }

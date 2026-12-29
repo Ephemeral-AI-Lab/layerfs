@@ -12,6 +12,8 @@ pub enum Unmounted {
     Closed,
     /// Logical close without a forced kernel receipt, preserving Commit knowledge.
     ClosedWithCommit(CommitKnowledge),
+    /// Logical detach with a worker still holding resources.
+    Pending(CommitKnowledge),
     /// A forced kernel teardown with its full receipt.
     Forced(Box<ForcedOutcome>),
     /// Refused for uncommitted changes; nothing was closed.
@@ -50,6 +52,39 @@ impl WorkspaceApi<'_> {
             reply => Err(OperationFailure::unexpected(request, reply)),
         }
     }
+    /// A failed Attach can only be reported released after a confirmed Close.
+    pub fn release_unattached(
+        &mut self,
+        token: WorkspaceToken,
+    ) -> Result<(), Box<OperationFailure>> {
+        let request = Request::ReleaseUnattached(token);
+        match self.exchange(request.clone())? {
+            Reply::Unmounted(closed) if closed == token => Ok(()),
+            reply => Err(OperationFailure::unexpected(request, reply)),
+        }
+    }
+
+    /// Resume only a definite refusal of the already detached generation.
+    pub fn resume_release(
+        &mut self,
+        token: WorkspaceToken,
+    ) -> Result<Unmounted, Box<OperationFailure>> {
+        self.terminal_reply(Request::ResumeRelease(token), token)
+    }
+
+    /// Close admission for this generation before signalling commands.
+    /// An exact-token repeated revocation cannot repeat an abort or detach.
+    pub fn revoke_for_unmount(
+        &mut self,
+        token: WorkspaceToken,
+    ) -> Result<u64, Box<OperationFailure>> {
+        let request = Request::RevokeForUnmount(token);
+        match self.exchange(request.clone())? {
+            Reply::Revoked(revoked, ticket) if revoked == token => Ok(ticket),
+            reply => Err(OperationFailure::unexpected(request, reply)),
+        }
+    }
+
     /// Requests one explicit forced terminal unmount. `relinquish_unknown` is
     /// required for unknown custody unless the Workspace is broken. Any such
     /// outcome stays unknown. A refusal before any effect is a remote
@@ -64,7 +99,27 @@ impl WorkspaceApi<'_> {
             token,
             relinquish_unknown,
         };
+        self.terminal_reply(request, token)
+    }
+
+    /// A later revocation invalidates every earlier ticket.
+    pub fn detach_revoked(
+        &mut self,
+        token: WorkspaceToken,
+        ticket: u64,
+    ) -> Result<Unmounted, Box<OperationFailure>> {
+        self.terminal_reply(Request::DetachRevoked(token, ticket), token)
+    }
+
+    fn terminal_reply(
+        &mut self,
+        request: Request,
+        token: WorkspaceToken,
+    ) -> Result<Unmounted, Box<OperationFailure>> {
         match self.exchange(request.clone())? {
+            Reply::UnmountPending(closed, commit) if closed == token => {
+                Ok(Unmounted::Pending(commit))
+            }
             Reply::ForceUnmounted(closed) => Ok(Unmounted::Forced(Box::new(closed.outcome))),
             // An entry with no kernel connection is only closed logically
             // (#538): there are no abort/detach facts to report.

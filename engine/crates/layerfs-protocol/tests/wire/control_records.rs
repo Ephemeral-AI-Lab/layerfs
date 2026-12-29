@@ -102,6 +102,16 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
             message: Some("agent".into()),
             expected: None,
         }),
+        Request::CommitAttempt(
+            CommitControl {
+                caller: Some("builder".into()),
+                token,
+                force: true,
+                message: Some("agent".into()),
+                expected: None,
+            },
+            layerfs_history::CommitAttempt::from_bytes([0x3b; 16]),
+        ),
         Request::Status(token),
         Request::Unmount(UnmountControl {
             token,
@@ -300,6 +310,13 @@ fn replies_preserve_scoped_status_conflict_and_known_publication() {
             binding: binding.clone(),
         },
         Reply::Committed(outcome.clone()),
+        Reply::Folded(outcome.clone()),
+        Reply::MergeFolded(Box::new(layerfs_protocol::daemon::MergedCommit {
+            outcome: outcome.clone(),
+            from: None,
+            head: binding.branch.head_commit,
+            lww: Vec::new(),
+        })),
         Reply::Status(Box::new(WorkspaceStatus {
             token,
             binding: binding.clone(),

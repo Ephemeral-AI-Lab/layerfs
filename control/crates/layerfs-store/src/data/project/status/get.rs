@@ -14,8 +14,8 @@ use crate::data::project::status::live;
 use crate::data::project::status::state::{self, Listing};
 use layerfs_home::names::ProjectRef;
 use layerfs_home::reply::outcome::{refused, Outcome};
-use layerfs_home::reply::state::State;
-use layerfs_protocol::sdk::SdkValue;
+use layerfs_home::reply::state::{Reason, State};
+use layerfs_protocol::sdk::{hex, SdkRefusal, SdkValue};
 use std::path::Path;
 
 /// One project's answer: its state with its companions, then `commit`
@@ -61,20 +61,44 @@ pub(super) fn listing(
     Some(live::projects(home, store, record, stats).map_err(|refusal| state::unread(&refusal)))
 }
 
-/// What `live` says of project `name` whose record is `project`.
-pub(super) fn says<'a>(
-    live: &'a Option<std::result::Result<Vec<ListedProject>, &'static str>>,
-    project: &ProjectRecord,
+/// The Store decides which Stack a name denotes. A missing or stale
+/// home index must never donate its creation time, manifests or delete
+/// advice to a different live Stack. Discovery never repairs the index.
+pub(super) fn answer(
+    home: &Path,
+    record: &StoreRecord,
     name: &str,
-) -> Listing<'a> {
-    match live {
-        None => Listing::Skipped,
-        Some(Err(reason)) => Listing::Unread(reason),
-        Some(Ok(live)) => match live::find(project, name, live) {
-            Some(listed) => Listing::Listed(listed),
-            None => Listing::Hidden,
-        },
+    block: Option<&State>,
+    said: Listing<'_>,
+    stats: bool,
+) -> Result<Option<SdkValue>, SdkRefusal> {
+    let store = record.name();
+    let entry = ProjectRecord::read(home, store, name)?;
+    let listed = match said {
+        Listing::Listed(item) => Some(item),
+        _ => None,
+    };
+    if let Some(item) = listed {
+        let stale = |old: &ProjectRecord| {
+            old.op().is_none() && old.stack_id().is_some_and(|stack| stack != item.stack)
+        };
+        if entry.as_ref().is_none_or(stale) {
+            let stack = SdkValue::text(hex(item.stack.as_slice()));
+            let found = ProjectRecord::found(store, name, stack);
+            let unresolved = found.ready(home, record).is_err();
+            let state = if unresolved || state::intent_left(home, store, name) {
+                State::broken(Reason::Unresolved, None)
+            } else {
+                State::Ready
+            };
+            return Ok(Some(row(&found, record, &state, listed, stats)));
+        }
     }
+    let Some(entry) = entry else {
+        return Ok(None);
+    };
+    Ok(state::derive(home, record, name, &entry, block, said)
+        .map(|state| row(&entry, record, &state, listed, stats)))
 }
 
 /// `project.get(project)`: one project, its state and main's head. A
@@ -85,16 +109,16 @@ pub fn get(home: &Path, project: &ProjectRef, machines: Machines) -> Outcome {
     let (store, name) = (project.store.as_str(), project.project.as_str());
     let record = StoreRecord::read(home, store)?
         .ok_or_else(|| refused("NoSuchStore", format!("no Store named {store}")))?;
-    let missing = || refused("NoSuchProject", format!("no project {project}"));
-    let entry = ProjectRecord::read(home, store, name)?.ok_or_else(missing)?;
     let block = state::store_block(home, &record, machines)?;
     let live = listing(home, store, &record, block.as_ref(), false);
-    let said = says(&live, &entry, name);
-    let state = state::derive(home, &record, name, &entry, block.as_ref(), said);
-    let state = state.ok_or_else(missing)?;
-    let listed = match said {
-        Listing::Listed(listed) => Some(listed),
-        _ => None,
+    let said = match &live {
+        None => Listing::Skipped,
+        Some(Err(reason)) => Listing::Unread(reason),
+        Some(Ok(items)) => items
+            .iter()
+            .find(|item| item.name == name)
+            .map_or(Listing::Hidden, Listing::Listed),
     };
-    Ok(row(&entry, &record, &state, listed, false))
+    answer(home, &record, name, block.as_ref(), said, false)?
+        .ok_or_else(|| refused("NoSuchProject", format!("no project {project}")))
 }

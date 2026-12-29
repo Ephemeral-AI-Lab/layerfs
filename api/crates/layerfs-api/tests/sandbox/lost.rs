@@ -87,19 +87,22 @@ fn a_sandbox_killed_behind_controls_back_is_lost_until_removed() {
         ],
     );
 
-    // its daemon's process group, killed behind control's back
+    // The daemon may share a process group. Kill only its recorded PID.
     let daemon = paths::sandbox_dir(&home, "s1").join("daemon/shop/record.json");
     let record = home::read_record(&daemon).unwrap().unwrap();
     let pid = record.get_int("pid").unwrap();
     let killed = std::process::Command::new("kill")
-        .args(["-KILL", &format!("-{pid}"), &pid.to_string()])
+        .args(["-KILL", &pid.to_string()])
         .status()
         .unwrap();
     assert!(killed.success());
     let deadline = Instant::now() + Duration::from_secs(10);
     let got = loop {
         let got = ok(&home, "sandbox.get", &get);
-        if got.get_text("state") != Some("ready") || Instant::now() >= deadline {
+        // SIGKILL can close an in-flight connection before the process exits.
+        // The read is unknown until a later observation can prove death.
+        if !matches!(got.get_text("state"), Some("ready" | "unknown")) || Instant::now() >= deadline
+        {
             break got;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -107,11 +110,13 @@ fn a_sandbox_killed_behind_controls_back_is_lost_until_removed() {
     assert_eq!(got.get_text("state"), Some("broken"), "{got:?}");
     assert_eq!(got.get_text("reason"), Some("lost"), "{got:?}");
     // the records-only list does not retain the live read's lost reason
-    let listed = ok(&home, "sandbox.list", &[]);
+    let listed = ok(&home, "sandbox.list", &[("detail", SdkValue::Bool(true))]);
     let row = listed
         .get("items")
         .and_then(|items| match items {
-            SdkValue::List(items) => items.iter().find(|row| row.get_text("sandbox") == Some("s1")),
+            SdkValue::List(items) => items
+                .iter()
+                .find(|row| row.get_text("sandbox") == Some("s1")),
             _ => None,
         })
         .unwrap_or_else(|| panic!("{listed:?}"));

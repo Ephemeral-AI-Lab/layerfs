@@ -267,9 +267,10 @@ impl Store {
                 admitted: (gc_op.is_some() && self.batched_chain_reads())
                     .then(|| Arc::new(std::sync::atomic::AtomicBool::new(true))),
                 committing: std::sync::atomic::AtomicBool::new(false),
+                pending_release: std::sync::atomic::AtomicBool::new(false),
+                lost_publication: std::sync::atomic::AtomicBool::new(false),
                 producer: Default::default(),
                 pending: std::sync::Mutex::new(None),
-                retained: std::sync::Mutex::new(None),
                 logical: std::sync::Mutex::new(None),
                 removals: std::sync::Mutex::new(None),
                 release: std::sync::Mutex::new(None),

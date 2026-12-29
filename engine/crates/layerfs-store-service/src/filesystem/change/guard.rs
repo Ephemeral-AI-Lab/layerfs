@@ -74,19 +74,19 @@ pub fn since(
 
 /// The paths `change` changes, each with whether everything under it counts
 /// too (a folder removed, moved away or copied onto).
-pub fn changed(change: &Change<'_>, paths: &mut Vec<(String, bool)>) {
+pub fn changed<'a>(change: &'a Change<'_>, mut add: impl FnMut(&'a str, bool)) {
     match change {
         Change::Write { path, .. }
         | Change::Streamed { path, .. }
         | Change::Edit { path, .. }
         | Change::Patch { path, .. }
         | Change::Mkdir { path, .. }
-        | Change::Chmod { path, .. } => paths.push((path.clone(), false)),
-        Change::Rm { path, recursive } => paths.push((path.clone(), *recursive)),
-        Change::Cp { to, .. } => paths.push((to.clone(), true)),
+        | Change::Chmod { path, .. } => add(path, false),
+        Change::Rm { path, recursive } => add(path, *recursive),
+        Change::Cp { to, .. } => add(to, true),
         Change::Mv { from, to } => {
-            paths.push((from.clone(), true));
-            paths.push((to.clone(), true));
+            add(from, true);
+            add(to, true);
         }
     }
 }
@@ -149,12 +149,12 @@ pub fn unchanged(
     since: &Since,
     branch: &str,
     head: NodeId,
-    mut paths: Vec<(String, bool)>,
+    mut paths: Vec<(std::borrow::Cow<'_, str>, bool)>,
 ) -> Result<()> {
     if since.root == sides.head_root || paths.is_empty() {
         return Ok(());
     }
-    paths.sort();
+    paths.sort_unstable();
     // one row per path, deep when any change of it was
     paths.dedup_by(|later, kept| {
         let same = later.0 == kept.0;
@@ -167,18 +167,17 @@ pub fn unchanged(
     let mut differing = Vec::new();
     // Only reuse a parent in the same immutable tree. Resolve each path in
     // order so a later lookup cannot mask an earlier comparison failure.
-    let mut current_parent = None;
-    let mut previous_parent = None;
+    let mut parents = None;
     for (path, deep) in &paths {
         // A single marker frontier governs both snapshots. Still resolve
         // hidden paths so corruption wins over a later comparison failure.
         let frontier = sides.visibility.hidden_at(path, 0);
-        let now = root::find_sibling(sides.reader, sides.head, path, &mut current_parent)?
-            .filter(|_| frontier.is_none_or(|f| f < sides.visibility.serial()));
-        let before = root::find_sibling(sides.reader, &then, path, &mut previous_parent)?
-            .filter(|_| frontier.is_none_or(|f| f < serial));
+        let [now, before] =
+            root::find_siblings(sides.reader, [sides.head, &then], path, &mut parents)?;
+        let now = now.filter(|_| frontier.is_none_or(|f| f < sides.visibility.serial()));
+        let before = before.filter(|_| frontier.is_none_or(|f| f < serial));
         if !same(sides.reader, sides.head, &then, now, before, *deep)? {
-            differing.push(path.as_str());
+            differing.push(path.as_ref());
         }
     }
     if differing.is_empty() {

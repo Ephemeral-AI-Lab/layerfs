@@ -280,8 +280,7 @@ workers in [Workers and reach](docs/architecture/control/machines/workers-and-re
 **Keep task Branches as the record** (owner, 2026-12-06). When developing
 inside LayerFS, do not remove finished task, probe, measurement or build
 Branches and do not run `store compact`, unless the owner asks. Clean up
-what is not a record: unmount Workspaces (`--discard` for throwaway build
-output), and remove your own containers, volumes and other scratch
+what is not a record: commit intended changes before unmounting your Workspaces, and remove your own containers, volumes and other scratch
 resources. Keep every Branch, plumbing included (`sync-`, `-pub`, `push-`, `pr-`,
 `check-`, probes): Branches are the record for later audit and analysis, and
 keeping one costs no space (a removed one stays in the Store until

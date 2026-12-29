@@ -169,12 +169,22 @@ pub(crate) fn ended(home: &Path, name: &str) -> Result<Vec<String>> {
     };
     let _ = crate::lifecycle::registry::forget(&record.dir(home));
     let dir = record.dir(home);
-    let left = crate::record::retire_reported(home, &record);
+    // The provider proved this machine incarnation dead. Finish the same
+    // binding-scoped Store cleanup from the caller's records before its home
+    // folder goes; an already-clean worker reply makes this a no-op.
+    let discarded = crate::lifecycle::mount_intents::discard_home(home, &record);
+    let mut left: Vec<String> = crate::record::retire_reported(home, &record)
+        .into_iter()
+        .collect();
+    left.extend(discarded.into_iter().filter_map(|item| match item {
+        SdkValue::Text(text) => Some(text),
+        _ => None,
+    }));
     if let Some(daemon) = record.daemon() {
         crate::record::sweep::close_run(home, &dir, daemon);
     }
     crate::lifecycle::create::remove_folder(&dir)?;
-    Ok(left.into_iter().collect())
+    Ok(left)
 }
 
 /// Sandbox `name` on a machine whose calls run in this process: its

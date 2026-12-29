@@ -270,8 +270,7 @@ fn found(
         // starting, said nothing of the Sandbox, and neither did one that
         // did not answer the read in its bound (`Unavailable`; a read
         // changes nothing, so its unknown outcome is harmless), nor did a
-        // daemon that gave no answer in time (busy, `place::no_answer`,
-        // one-root §3.4a): as unanswered
+        // daemon that gave no answer in time: as unanswered
         Ok(Err(refusal))
             if refusal.detail.get_bool("retryable")
                 || refusal.detail.get_bool("unanswered")

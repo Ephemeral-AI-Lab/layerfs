@@ -127,6 +127,40 @@ fn sandbox_on(home: &Path, sandbox: &str, project: &str, machine: &str) {
     .unwrap();
 }
 
+#[cfg(feature = "machine")]
+#[test]
+fn connection_checks_leave_pending_maintenance_alone() {
+    let home = tempdir("pending");
+    home::open(&home).unwrap();
+    ok(&home, "machine.list", &[]);
+    let url = "postgresql://127.0.0.1:1/app";
+    let op = SdkValue::map([
+        ("id", t("pending")),
+        ("name", t("store.upgrade")),
+        ("phase", t("check")),
+        ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+        ("args", SdkValue::Null),
+        ("started", SdkValue::Int(1)),
+        ("updated", SdkValue::Int(1)),
+    ]);
+    connected(&home, "pg", url, &[("op", op)], false);
+    let path = paths::store_record(&home, "pg");
+    let before = std::fs::read(&path).unwrap();
+    for (call, arg, value, expected) in [
+        ("store.attach", "machine", "ghost", "NotFound"),
+        ("store.connect", "url", url, "InvalidInput"),
+        ("store.detach", "machine", "ghost", "NotFound"),
+    ] {
+        let mut args = vec![("store", t("pg")), (arg, t(value))];
+        if call != "store.detach" {
+            args.push(("dry_run", SdkValue::Bool(true)));
+        }
+        assert_eq!(refusal(&home, call, &args).code, expected, "{call}");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "{call}");
+    }
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 #[test]
 fn connect_refuses_a_login_in_the_url_and_a_missing_login() {
     let home = tempdir("connect");

@@ -1,8 +1,4 @@
-//! A default (non-writeback) Workspace whose Commit is published and whose
-//! install then fails, followed by a discarding unmount: it must be refused
-//! exactly as at base `1bbcd8b05e` (`teardown/normal.rs` `admit_unmount`
-//! ran `idle`, which refuses `LocalFailure` with `Custody { code: Unknown,
-//! phase: "admission", detail: "original Commit custody retained" }`).
+//! An unsettled install breaks the default mount. Discard can end it.
 //!
 //! There is no install fault hook. The only lever from outside is the
 //! overlay page quota: the install is one overlay transaction (state row,
@@ -64,26 +60,14 @@ fn default_install_failure_then_discard() {
         rig.finish();
         panic!("NOT_REACHED: no default-mount install failure after publication");
     }
-    let mut problems = Vec::new();
-    let discard = bounded_unmount(&rig, a.token, true, "s10 discard");
-    let text = refusal_text(&discard);
-    println!("WB4 s10: discard -> {text}");
-    let base_like = matches!(&discard, Err(Failure::Custody(refusal))
-        if format!("{:?}", refusal.code) == "Unknown"
-            && refusal.phase == "admission"
-            && refusal.published.is_some()
-            && refusal.detail == "original Commit custody retained");
-    if !base_like {
-        problems.push(format!(
-            "discard of a default mount's retained custody: {text}"
-        ));
-    }
+    let status = rig.harness.status(a.token);
+    assert!(status.broken.is_some() && status.published.is_some());
     let normal = bounded_unmount(&rig, a.token, false, "s10 normal");
-    println!("WB4 s10: normal unmount -> {}", refusal_text(&normal));
-    // The next Commit resolves the custody; then the mount can go.
-    let resolved = bounded_commit(&rig, a.token, "s10 resolution");
-    println!("WB4 s10: resolution -> {}", refusal_text(&resolved));
-    let _ = rig.harness.try_unmount(a.token);
+    assert!(matches!(normal, Err(Failure::Kernel(k)) if k.phase == "workspace:broken"));
+    let later = bounded_commit(&rig, a.token, "s10 later");
+    assert!(matches!(later, Err(Failure::Kernel(k)) if k.phase == "workspace:broken"));
+    assert_eq!(rig.harness.status(a.token).epoch, status.epoch);
+    let discard = bounded_unmount(&rig, a.token, true, "s10 discard").unwrap();
+    assert!(matches!(discard.reply, layerfs_protocol::daemon::Reply::Unmounted(t) if t == a.token));
     rig.finish();
-    assert!(problems.is_empty(), "s10: {problems:#?}");
 }

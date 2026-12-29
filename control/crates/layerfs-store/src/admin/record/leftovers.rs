@@ -7,8 +7,8 @@ use crate::admin::record::intent;
 use crate::admin::record::settle::{self, Kind, Leftover};
 use crate::admin::record::store::{self, StoreRecord, LEFTOVERS};
 use crate::admin::route::executor::{self, Executor};
-use crate::backend::sqlite::family::{ended, step_on};
-use crate::backend::sqlite::step_request::StoreStep;
+use crate::backend::sqlite::family::{ended, step, step_on};
+use crate::backend::sqlite::step_request::{StepFrame, StoreStep};
 use crate::Related;
 use layerfs_home::disk::{self, paths, with_field};
 use layerfs_home::record::intent::{self as op, Op, Standing};
@@ -550,7 +550,7 @@ fn changed(store: &str) -> SdkRefusal {
 }
 
 fn still_pending(record: &StoreRecord, item: &Pending) -> bool {
-    (pending_cleanups(record).iter()).any(|p| p.on == item.on && p.kind == item.kind)
+    pending_cleanups(record).contains(item)
 }
 
 /// The ended restores' folders, under the home lock (a restore makes its
@@ -595,6 +595,7 @@ fn copy(
 ) -> Result<()> {
     let current = StoreRecord::of(home, store)?;
     let machine = current.machine()?;
+    let original = item.by.as_deref().ok_or_else(|| changed(store))?;
     // Never delete the copy on the machine the Store record currently names.
     if machine == item.on {
         return Err(refused(
@@ -637,12 +638,19 @@ fn copy(
         }
         now.with(op::FIELD, op.to_record().clone()).write(home)?;
     }
-    let step_result = match (&mut executor, item.kind) {
-        (Executor::Local, Kind::Partial) => remove_local_incoming(home, store),
-        (Executor::Local, _) => step_on(home, &mut executor, store, StoreStep::Retire).map(|_| ()),
-        (Executor::Worker(_), _) => {
-            step_on(home, &mut executor, store, StoreStep::Remove).map(|_| ())
-        }
+    let action = match executor {
+        Executor::Local => StoreStep::Retire,
+        Executor::Worker(_) => StoreStep::Remove,
+    };
+    let step_result = if item.kind == Kind::Partial && matches!(executor, Executor::Local) {
+        crate::backend::sqlite::step_run::discard_partial(home, store, original)
+    } else {
+        step(
+            home,
+            &mut executor,
+            &StepFrame::on(store, action).placement(original),
+        )
+        .map(|_| ())
     };
     if let Err(refusal) = step_result {
         // the end that could not be written goes beside the step's own
@@ -655,9 +663,10 @@ fn copy(
     let written = (|| {
         let _store = store::lock(home, store)?;
         let mut now = StoreRecord::of(home, store)?;
-        if now.op().is_some_and(|cur| cur.id() == op.id()) {
-            now = now.without(op::FIELD);
+        if now.op().is_none_or(|cur| cur.id() != op.id()) || !still_pending(&now, item) {
+            return Err(changed(store));
         }
+        now = now.without(op::FIELD);
         now = remove_pending_entry(now, item);
         if now.text("incoming_on") == Some(item.on.as_str()) {
             now = now.without("incoming_on");
@@ -674,17 +683,6 @@ fn copy(
         op.end_in_process();
         intent::unended(store, &op, &cause)
     })
-}
-
-/// On the host machine, a `Partial` residue only ever owns `store.sqlite.incoming`;
-/// never touch `store.sqlite` itself, which may hold an unrelated file.
-fn remove_local_incoming(home: &Path, store: &str) -> Result<()> {
-    let mut path = paths::store_file(home, store).as_os_str().to_owned();
-    path.push(".incoming");
-    match std::fs::remove_file(Path::new(&path)) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(failed(e)),
-        _ => Ok(()),
-    }
 }
 
 /// Removes local `backup.staging` and runs `StoreStep::Unstage` on `on`
