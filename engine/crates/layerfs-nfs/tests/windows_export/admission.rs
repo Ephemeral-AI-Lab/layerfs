@@ -218,3 +218,126 @@ fn unc_close_can_finish_while_new_idle_peers_displace_old_ones() {
     drop(named);
     fixture.finish();
 }
+
+#[test]
+fn a_panicking_unc_call_fences_one_export_and_cannot_grant_the_client_again() {
+    const IO: u32 = 5;
+    const SYSTEM_ERR: u32 = 5;
+
+    #[derive(Default)]
+    struct PanicOnRequest(AtomicUsize);
+    impl MountServices for PanicOnRequest {
+        fn request(&self, _: &Fence) -> Result<Arc<dyn RequestServices>, ServiceError> {
+            self.0.fetch_add(1, Ordering::AcqRel);
+            panic!("injected Windows NFS request failure")
+        }
+    }
+
+    let fixture = Fixture::open("panic-fence");
+    let services = Arc::new(PanicOnRequest::default());
+    let notified = Arc::new(AtomicUsize::new(0));
+    let count = notified.clone();
+    let mut cfg = config();
+    cfg.windows_client = true;
+    cfg.on_fence = Some(Arc::new(move || {
+        count.fetch_add(1, Ordering::AcqRel);
+    }));
+    let mut server = Server::start_windows_unc(
+        TcpListener::bind(("127.0.0.1", 0)).unwrap(),
+        services.clone(),
+        fixture.mount,
+        cfg,
+    )
+    .unwrap();
+    let other = Fixture::open("panic-neighbour");
+    let neighbour = other.unc();
+    let mut first = Client::connect(server.local_addr(), 501, 20);
+    let root = first.mnt("/work");
+    assert_eq!(first.getattr(&root).map(|_| ()), Err(IO));
+    assert!(server
+        .fenced()
+        .unwrap()
+        .contains("injected Windows NFS request failure"));
+    assert!(!server.serving());
+
+    let mut second = Client::connect(server.local_addr(), 501, 20);
+    assert_eq!(second.getattr(&root).map(|_| ()), Err(IO));
+    assert_eq!(
+        second.call(client::MOUNT, 1, b"\0\0\0\x05/work\0\0\0").0,
+        SYSTEM_ERR
+    );
+    assert_eq!(notified.load(Ordering::Acquire), 1);
+    assert_eq!(services.0.load(Ordering::Acquire), 1);
+    assert_eq!(server.mount_replies(), 1);
+    assert!(server.seal_unc().is_err());
+    assert!(!Client::connect(neighbour.local_addr(), 501, 20)
+        .mnt("/work")
+        .is_empty());
+    assert!(neighbour.serving() && neighbour.fenced().is_none());
+    let released = server.try_shutdown(Duration::from_secs(4)).unwrap();
+    assert!(server.exited() && server.joined());
+    assert_eq!(server.try_shutdown(Duration::ZERO), Some(released));
+    neighbour.stop();
+    fixture.finish();
+    other.finish();
+}
+
+#[test]
+fn a_timed_shutdown_leaves_the_same_release_for_both_callers() {
+    use layerfs_nfs::protocol::{rpc::write_record, xdr::Writer};
+    use std::{
+        net::{TcpStream, UdpSocket},
+        sync::Mutex,
+    };
+
+    const WAIT: Duration = Duration::from_secs(6);
+    struct Park(mpsc::SyncSender<()>, Mutex<mpsc::Receiver<()>>);
+    impl MountServices for Park {
+        fn request(&self, _: &Fence) -> Result<Arc<dyn RequestServices>, ServiceError> {
+            self.0.try_send(()).unwrap();
+            self.1.lock().unwrap().recv_timeout(WAIT).unwrap();
+            Err(io::Error::other("GETATTR ended").into())
+        }
+    }
+
+    let fixture = Fixture::open("shutdown-waiters");
+    let (entered, started) = mpsc::sync_channel(1);
+    let (proceed, go) = mpsc::sync_channel(1);
+    let mut server = Server::start(
+        TcpListener::bind(("127.0.0.1", 0)).unwrap(),
+        Arc::new(Park(entered, Mutex::new(go))),
+        fixture.mount,
+        config(),
+    )
+    .unwrap();
+    let discovery = server.publish_port(0).unwrap();
+    let address = server.local_addr();
+    let root = Client::connect(address, 501, 20).mnt("/work");
+    let mut peer = TcpStream::connect_timeout(&address, WAIT).unwrap();
+    peer.set_write_timeout(Some(WAIT)).unwrap();
+    let mut call = Writer::new();
+    for field in [19, 0, 2, client::NFS, 3, 1, 1, 20, 0, 0, 501, 20, 0, 0, 0] {
+        call.u32(field);
+    }
+    call.opaque(&root);
+    write_record(&mut peer, call.as_bytes()).unwrap();
+    started.recv_timeout(WAIT).unwrap();
+    let server = Arc::new(server);
+    assert_eq!(server.try_shutdown(Duration::ZERO), None);
+    assert!(server.stopping() && !server.joined());
+    let (done, observed) = mpsc::sync_channel(1);
+    let waiter = server.clone();
+    let worker = thread::spawn(move || {
+        done.try_send(waiter.try_shutdown(WAIT)).unwrap();
+    });
+    proceed.try_send(()).unwrap();
+    let released = server.try_shutdown(WAIT).unwrap();
+    assert_eq!(observed.recv_timeout(WAIT).unwrap(), Some(released));
+    worker.join().unwrap();
+    assert_eq!(server.shutdown(), released);
+    assert!(server.exited() && server.joined());
+    assert!(server.fenced().is_none());
+    let _tcp = TcpListener::bind(discovery).unwrap();
+    let _udp = UdpSocket::bind(discovery).unwrap();
+    fixture.finish();
+}

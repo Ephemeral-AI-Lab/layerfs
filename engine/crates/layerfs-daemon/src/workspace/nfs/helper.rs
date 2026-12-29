@@ -25,14 +25,8 @@ const HIDDEN: &str = "<hidden>";
 /// randomness in hexadecimal. This path is what admits a client. The daemon
 /// gives it to the helpers and writes it to no log, record, receipt or error.
 pub(super) fn export_path() -> io::Result<String> {
-    #[cfg(windows)]
-    let bytes = layerfs_protocol::duplex::fresh_nonce()?;
-    #[cfg(not(windows))]
-    let bytes = {
-        let mut bytes = [0; 16];
-        layerfs_os::random::fill(&mut bytes)?;
-        bytes
-    };
+    let mut bytes = [0; 16];
+    layerfs_os::random::fill(&mut bytes)?;
     Ok(format!("/{:032x}", u128::from_ne_bytes(bytes)))
 }
 
@@ -138,6 +132,7 @@ impl Helpers {
             reap_wait,
         })
     }
+    #[cfg(unix)]
     pub fn reap(&self) -> bool {
         self.retained.reap()
     }

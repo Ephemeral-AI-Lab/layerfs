@@ -107,7 +107,7 @@ for each process. See [Windows control](../daemon/control-calls.md#windows-direc
 | `commit_record` | Indexed operation records, value at most 65 536 bytes | same |
 
 All tables are `STRICT`; the file carries `application_id` 1279676210 and
-`user_version` 41, read back at open. No Workspace row exists: the bound
+`user_version` 42, read back at open. No Workspace row exists: the bound
 Workspace's `WorkspaceState` lives in memory.
 
 | Profile setting | Value | Source |

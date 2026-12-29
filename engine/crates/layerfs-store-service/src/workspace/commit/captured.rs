@@ -26,16 +26,14 @@ use std::{cell::RefCell, convert::Infallible, sync::Arc};
 /// A fresh Commit attempt (#776 R1): 16 bytes from the kernel's random
 /// source. A failed read fails the Commit before anything is published.
 pub(super) fn fresh_attempt() -> Result<CommitAttempt, CommitError> {
-    #[cfg(windows)]
-    let bytes = layerfs_protocol::duplex::fresh_nonce()
-        .map_err(|_| CommitError::Context("Commit attempt: Windows OS random source failed"))?;
-    #[cfg(not(windows))]
-    let bytes = {
-        let mut bytes = [0; 16];
-        layerfs_os::random::fill(&mut bytes)
-            .map_err(|_| CommitError::Context("Commit attempt: /dev/urandom read failed"))?;
-        bytes
-    };
+    let mut bytes = [0; 16];
+    layerfs_os::random::fill(&mut bytes).map_err(|_| {
+        CommitError::Context(if cfg!(windows) {
+            "Commit attempt: Windows OS random source failed"
+        } else {
+            "Commit attempt: /dev/urandom read failed"
+        })
+    })?;
     Ok(CommitAttempt::from_bytes(bytes))
 }
 

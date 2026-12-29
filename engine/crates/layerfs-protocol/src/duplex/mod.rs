@@ -14,6 +14,4 @@ pub use ending::{PeerEndFailure, PeerEndPhase};
 pub use error::{ChannelError, ChannelResult};
 pub use handshake::{accept, accept_observed, initiate, initiate_observed, ChannelStart};
 pub use peer::{ChannelWork, VerifiedPeer};
-#[cfg(windows)]
-pub use profile::fresh_nonce;
 pub use profile::{generate_keypair, public_key, Keypair, MAX_PLAINTEXT_BYTES, NOISE};

@@ -20,18 +20,12 @@ pub enum AbortDisposition {
     /// The write returned an error; nothing further was attempted.
     Failed = 3,
 }
-/// Result of the one plain detach that follows a complete local drain.
+/// Wire evidence on completed forced teardown. Tags 1, 3 and 4 are retired.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum DetachDisposition {
-    /// The local drain did not hold, so no detach was attempted.
-    NotAttempted = 1,
     /// Kernel detach is known.
     Detached = 2,
-    /// The kernel kept the aborted mount for an external reference.
-    Busy = 3,
-    /// The detach returned another error; the mount state is not established.
-    Failed = 4,
 }
 /// Commit custody copied at forced admission; never settled by a later read.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -48,7 +42,7 @@ pub enum CommitKnowledge {
 pub struct ForcedFacts {
     /// The abort write.
     pub abort: AbortDisposition,
-    /// The detach attempt.
+    /// Confirmation that the kernel mount was detached.
     pub detach: DetachDisposition,
     /// Commit knowledge at admission.
     pub commit: CommitKnowledge,
@@ -86,7 +80,7 @@ pub struct ForceUnmounted {
     /// What the teardown established.
     pub outcome: ForcedOutcome,
 }
-pub(crate) fn put_facts(out: &mut Writer, value: &ForcedFacts) -> Result<(), ControlError> {
+fn put_facts(out: &mut Writer, value: &ForcedFacts) -> Result<(), ControlError> {
     out.put(&[value.abort as u8, value.detach as u8])?;
     put_knowledge(out, &value.commit)?;
     out.put(&value.fenced.to_be_bytes())
@@ -110,7 +104,7 @@ pub(crate) fn knowledge(input: &mut Reader<'_>) -> Result<CommitKnowledge, Contr
         _ => Err(ControlError("Commit knowledge")),
     }
 }
-pub(crate) fn facts(input: &mut Reader<'_>) -> Result<ForcedFacts, ControlError> {
+fn facts(input: &mut Reader<'_>) -> Result<ForcedFacts, ControlError> {
     let abort = match input.byte()? {
         1 => AbortDisposition::Written,
         2 => AbortDisposition::Short,
@@ -118,10 +112,7 @@ pub(crate) fn facts(input: &mut Reader<'_>) -> Result<ForcedFacts, ControlError>
         _ => return Err(ControlError("abort disposition")),
     };
     let detach = match input.byte()? {
-        1 => DetachDisposition::NotAttempted,
         2 => DetachDisposition::Detached,
-        3 => DetachDisposition::Busy,
-        4 => DetachDisposition::Failed,
         _ => return Err(ControlError("detach disposition")),
     };
     let commit = knowledge(input)?;

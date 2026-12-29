@@ -29,17 +29,19 @@ const ROOM_FLOOR: u64 = 64 << 20;
 /// The connection a step of this Workspace can run on: it serves, no unmount
 /// holds it and no failure stopped it.
 fn serving<'a>(shared: &Shared, state: &'a State) -> Option<&'a Overlay> {
-    let serves = !state.stopping
-        && !shared.retired.load(Ordering::Acquire)
+    let serves = !shared.stopping.load(Ordering::Acquire)
         && shared.broken.get().is_none()
         && state.no_space_maintenance.is_none()
         && shared.held.load(Ordering::Acquire) == 0;
-    state.db.as_deref().filter(|_| serves)
+    state
+        .db
+        .as_deref()
+        .filter(|db| serves && !db.maintenance_held())
 }
 /// Whether a step may run now: work may be ready, and no deferred job left
 /// the queue for later.
 pub fn due(shared: &Shared, state: &State) -> bool {
-    !shared.deferred.load(Ordering::Acquire)
+    shared.runnable.load(Ordering::Acquire)
         && serving(shared, state).is_some_and(Overlay::maintenance_pending)
 }
 /// Before a capture: maintenance that stopped because the disk was full may
@@ -51,7 +53,7 @@ pub fn due(shared: &Shared, state: &State) -> bool {
 /// engine that has broken since, or while an unmount holds the queue and no
 /// step would run. Any other failure broke the Workspace.
 pub fn ask_again(shared: &Shared, state: &mut State) {
-    if !shared.retired.load(Ordering::Acquire)
+    if !shared.stopping.load(Ordering::Acquire)
         && state.no_space_maintenance.is_some()
         && state.db.is_some()
         && shared.held.load(Ordering::Acquire) == 0
@@ -197,33 +199,41 @@ fn guarded_step(
     keep_going
 }
 /// The reclaim thread's turn: one step, unless a caller waits for the lock.
-/// Then it stands aside (`Shared::parked`) until that caller hands the
-/// Workspace back, so it never holds a foreground job behind the queue
-/// (#679). True to queue the Workspace again.
+/// A waiting foreground caller hands the turn back as it leaves. A
+/// deferred release can cancel the handoff before the next turn starts.
 pub fn turn(shared: &Shared) -> bool {
     guarded_step(shared, false, |state| {
-        if !due(shared, state) {
-            return (false, OpenDisposals::default());
-        }
         if shared.waiting.load(Ordering::Acquire) != 0 {
-            shared.parked.store(true, Ordering::Release);
             return (false, OpenDisposals::default());
         }
-        let (progressed, disposals) = step(shared, state);
-        let again = progressed && due(shared, state);
-        (again, disposals)
+        let (progressed, disposals) = if due(shared, state) {
+            step(shared, state)
+        } else {
+            (false, OpenDisposals::default())
+        };
+        // A concurrent hold can end without this lock. Only clear the
+        // handoff for conditions a later job must change under the lock.
+        if state.no_space_maintenance.is_some()
+            || !state
+                .db
+                .as_deref()
+                .is_some_and(Overlay::maintenance_pending)
+        {
+            shared.runnable.store(false, Ordering::Release);
+        }
+        (progressed && due(shared, state), disposals)
     })
 }
-/// Charges a mutation that wrote `bytes` of payload, under its own hold.
-/// Nothing is owed while nothing is due. True when the unmatched bytes pass
-/// the limit: the caller then runs `assist` after the lock.
+/// Count writes through a capture, but never assist until the last reader
+/// lets go. A mutation on an idle queue starts with no debt.
 pub fn charge(shared: &Shared, state: &mut State, bytes: u64) -> bool {
-    if !due(shared, state) {
+    let held = state.db.as_ref().is_some_and(|db| db.maintenance_held());
+    if !held && !due(shared, state) {
         state.owed = 0;
         return false;
     }
     state.owed = state.owed.saturating_add(bytes.max(OWED_FLOOR));
-    state.owed > OWED_LIMIT
+    !held && state.owed > OWED_LIMIT
 }
 /// A mutation's own share of a queue the reclaim thread has fallen behind
 /// on: steps, one per hold, until what is owed is back within the limit, at

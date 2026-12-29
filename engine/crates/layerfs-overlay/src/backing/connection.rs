@@ -170,12 +170,10 @@ impl Overlay {
     pub fn broken(&self) -> bool {
         self.broken.get()
     }
-    /// Whether a maintenance turn may find work: the connection-local hints
-    /// that live `maintain` consults. False is exact; true can
-    /// be a false positive that the next turn clears. Releases that still
-    /// wait for others are no reason for a turn (`releases_waiting`).
+    /// Only tell the owner about runnable work. The hint survives every
+    /// capture and the last reader release makes the same queue visible.
     pub fn maintenance_pending(&self) -> bool {
-        self.maintenance_ready.get()
+        self.maintenance_ready.get() && !self.maintenance_held()
     }
     /// Codec/composed-window copies from the same exclusive owner scope.
     pub fn payload_work(&self) -> crate::PayloadWork {

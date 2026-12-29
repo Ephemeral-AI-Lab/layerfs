@@ -149,7 +149,7 @@ impl Targets {
     /// pass the checks meet at the insert, where the second is refused.
     #[cfg(windows)]
     pub(crate) fn reserve(&self, _target: &Path) -> Result<Reserved, super::Failure> {
-        Err(super::nfs::export::kernel_failure(
+        Err(super::Failure::kernel(
             layerfs_protocol::daemon::ControlCode::Invalid,
             "attach:target",
             "Windows NFS does not take a Unix mount directory",
@@ -231,70 +231,81 @@ impl Targets {
 /// The registry is the sole authority for which connection an entry owns.
 pub(crate) enum Kernel {
     Unattached,
-    /// One Attach is admitted, or its engine outcome is unknown.
-    Attaching,
     #[cfg(target_os = "linux")]
     Ready(Box<super::fuse::dispatcher::Attached>),
-    /// A terminal operation owns the session; status still observes it.
-    #[cfg(target_os = "linux")]
-    Leaving(Box<super::fuse::dispatcher::Leaving>),
-    /// NFS route: a serving export the host client has mounted.
-    Exported(Box<super::nfs::export::Exported>),
-    /// NFS route: a terminal operation owns the export.
-    ExportLeaving(Box<super::nfs::export::ExportLeaving>),
-    /// NFS route: export custody a teardown could not finish disposing.
-    ExportKept(Box<super::nfs::export::ExportKept>),
+    /// NFS route: a serving export the host client has mounted, kept from
+    /// Attach until it is stopped and its engine mount revoked.
+    Exported(Arc<super::nfs::export::Exported>),
 }
 impl Kernel {
-    /// Why a FUSE mount this entry owns stopped serving: a request that
-    /// failed for good, after which every later one is refused.
+    /// Why the mount this entry owns stopped serving: a FUSE request that
+    /// failed for good, or an NFS call that panicked, after which every later
+    /// one is refused. An unconfirmed NFS Attach is also terminal.
     pub(super) fn stopped_by(&self) -> Option<String> {
         match self {
             #[cfg(target_os = "linux")]
-            Self::Ready(attached) => attached.session.observer().stopped_by(),
+            Self::Ready(attached) => attached.observer.stopped_by(),
+            Self::Exported(exported) if exported.tracked.is_none() => {
+                Some("NFS mount helper outcome unknown".into())
+            }
+            Self::Exported(exported) => exported.server.fenced(),
+            Self::Unattached => None,
+        }
+    }
+    /// Whether this entry still owns a client-visible mount a refused
+    /// detach left in place, which only a later ticket may detach again.
+    pub(super) fn mounted(&self) -> bool {
+        match self {
             #[cfg(target_os = "linux")]
-            Self::Leaving(leaving) => leaving.observer.stopped_by(),
-            Self::Unattached
-            | Self::Attaching
-            | Self::Exported(_)
-            | Self::ExportLeaving(_)
-            | Self::ExportKept(_) => None,
+            Self::Ready(attached) => attached.session.is_some(),
+            Self::Exported(_) => true,
+            Self::Unattached => false,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn session(&self) -> Option<&layerfs_fuse::session::KernelSession> {
+        match self {
+            Self::Ready(attached) => attached.session.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+impl super::registry::Binding {
+    /// An unconfirmed attach retains the target even if no session came back.
+    pub(super) fn attaching(&self) -> bool {
+        match &self.kernel {
+            Kernel::Unattached => self.attach_started && self.retirement.is_none(),
+            Kernel::Exported(exported) => exported.tracked.is_none(),
+            #[cfg(target_os = "linux")]
+            Kernel::Ready(_) => false,
         }
     }
     /// Maintained observations only: no syscall, SQL job or kernel request.
-    pub(super) fn block(&self) -> MountStatus {
+    pub(super) fn mount_status(&self) -> MountStatus {
         let plain = |phase| MountStatus {
             phase,
             ready: None,
             detached: false,
             work: None,
         };
-        match self {
-            Self::Unattached => plain(MountPhase::Unattached),
-            Self::Attaching => plain(MountPhase::Attaching),
-            Self::Exported(_) | Self::ExportLeaving(_) | Self::ExportKept(_) => {
-                super::nfs::export::block(self).unwrap_or_else(|| plain(MountPhase::Unattached))
-            }
+        if self.attaching() {
+            return plain(MountPhase::Attaching);
+        }
+        match &self.kernel {
+            Kernel::Unattached => plain(MountPhase::Unattached),
+            Kernel::Exported(exported) => super::nfs::export::block(exported),
             #[cfg(target_os = "linux")]
-            Self::Ready(attached) => {
-                let facts = attached.session.facts();
+            Kernel::Ready(attached) => {
+                let facts = attached.observer.facts();
                 MountStatus {
-                    phase: if attached.ready.is_some() {
+                    phase: if attached.ready.is_some() && attached.session.is_some() {
                         MountPhase::Ready
                     } else {
-                        MountPhase::Stopping
+                        MountPhase::Unmounting
                     },
                     ready: attached.ready.clone(),
-                    detached: facts.detached,
-                    work: Some(super::fuse::dispatcher::work(&facts)),
-                }
-            }
-            #[cfg(target_os = "linux")]
-            Self::Leaving(leaving) => {
-                let facts = leaving.observer.facts();
-                MountStatus {
-                    phase: leaving.phase,
-                    ready: leaving.ready.clone(),
                     detached: facts.detached,
                     work: Some(super::fuse::dispatcher::work(&facts)),
                 }

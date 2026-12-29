@@ -398,7 +398,7 @@ fn three_layer_orphan_composition_preserves_cutoffs_and_an_independent_pre_unlin
 }
 
 #[test]
-fn a_last_release_under_a_generation_hold_parks_the_layer_for_the_queue() {
+fn a_last_release_under_a_generation_hold_queues_all_layers() {
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([152; 32]).unwrap();
@@ -434,9 +434,7 @@ fn a_last_release_under_a_generation_hold_parks_the_layer_for_the_queue() {
         (1, 2, 0)
     );
 
-    // The last reference leaves with no owner step in between. Its job
-    // releases both lower layers and deletes the orphan and its queued
-    // item; the held layer keeps its cells and is parked, not ready.
+    // The last close queues every layer while the entire queue is held.
     kernel_close_open_file(&db, open).unwrap();
     let after = counts();
     assert_eq!(
@@ -446,15 +444,14 @@ fn a_last_release_under_a_generation_hold_parks_the_layer_for_the_queue() {
             after.maintenance_targets,
             after.ready_targets
         ),
-        (0, 2, 1, 0)
+        (0, 2, 3, 0)
     );
     assert_eq!(db.maintain(MaintenanceCursor::default()).unwrap(), None);
     assert!(!db.maintenance_pending());
     let p = db.read_captured(reader, 7, 0, 131072).unwrap().unwrap();
     assert_eq!(p.data, sealed);
 
-    // The generation's release wakes the parked retirement and the queue
-    // finishes it.
+    // The queue resumes after both release.
     db.resolve_failed_capture(capture).unwrap();
     db.release_captured_reader(reader).unwrap();
     maintain(&db);

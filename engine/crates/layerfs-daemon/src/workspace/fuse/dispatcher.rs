@@ -5,7 +5,7 @@ use layerfs_fuse::{
     DispatchError, MountRequests,
 };
 use layerfs_overlay::KernelMount;
-use layerfs_protocol::daemon::{MountPhase, MountReceipt, MountWork, ReadyMount, WorkspaceToken};
+use layerfs_protocol::daemon::{MountReceipt, MountWork, ReadyMount, WorkspaceToken};
 use std::fmt;
 
 /// Kernel serving for every mount of this daemon; each mount has its own receive loops.
@@ -34,14 +34,21 @@ impl fmt::Debug for KernelServing {
             .finish()
     }
 }
+/// The receipt and observer remain in the registry for the life of this
+/// mount. Detach takes just the session and returns it on refusal.
 pub(crate) struct Attached {
-    pub session: KernelSession,
-    pub ready: Option<ReadyMount>,
-}
-pub(crate) struct Leaving {
+    pub session: Option<KernelSession>,
     pub ready: Option<ReadyMount>,
     pub observer: SessionObserver,
-    pub phase: MountPhase,
+}
+impl Attached {
+    pub(super) fn new(session: KernelSession, ready: Option<ReadyMount>) -> Self {
+        Self {
+            observer: session.observer(),
+            session: Some(session),
+            ready,
+        }
+    }
 }
 fn narrow(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)

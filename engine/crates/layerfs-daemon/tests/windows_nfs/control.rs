@@ -223,17 +223,26 @@ fn interrupted_direct_clients_block_history_and_retain_custody() {
             // All peers have left, but the last record on the writing
             // connection was truncated. A clean disconnect is insufficient.
             client.interrupt_record();
-            assert!(matches!(endpoint.finish(), Err(Failure::Retained(_))));
+            assert!(matches!(endpoint.finish(), Err(Failure::Custody(r))
+                if r.code == ControlCode::Unknown && r.phase == "windows:detach" && r.published.is_none()));
             println!("CHECK incomplete record kept the dirty mount");
         } else {
             // The controller declared completion too early. A connected
             // client must not be silently forced off and credited as clean.
-            assert!(matches!(endpoint.finish(), Err(Failure::Retained(_))));
+            assert!(matches!(endpoint.finish(), Err(Failure::Custody(r))
+                if r.code == ControlCode::Unknown && r.phase == "windows:detach" && r.published.is_none()));
             drop(client);
         }
         let observed = status(&service, token);
         assert_eq!(observed.activity, Activity::Uncertain);
-        assert_eq!(observed.kernel.unwrap().phase, MountPhase::Retained);
+        let held = observed.kernel.unwrap();
+        assert_eq!(held.phase, MountPhase::Attaching);
+        assert!(!held.detached && held.ready.is_none());
+        assert!(observed
+            .broken
+            .as_deref()
+            .unwrap()
+            .contains("Windows NFS client"));
         assert!(observed.published.is_none());
         assert!(service.execute_control(&commit(token)).is_err());
         assert!(service

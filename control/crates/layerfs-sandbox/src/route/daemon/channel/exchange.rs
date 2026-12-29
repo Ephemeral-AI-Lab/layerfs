@@ -223,8 +223,6 @@ fn matches_reply(request: &Request, reply: &Reply) -> bool {
         (Request::WindowsNfs(offer), Reply::WindowsNfs(result)) => {
             super::windows::matches(offer, result)
         }
-        #[cfg(windows)]
-        (Request::WindowsNfs(offer), Reply::Retained(custody)) => offer.token == custody.token,
         (Request::EndSession, Reply::SessionEnded) => true,
         (Request::Sdk(_), Reply::Sdk(_) | Reply::SdkRefused(_)) => true,
         (Request::Hello(request), Reply::Hello(status)) => request
@@ -281,14 +279,6 @@ fn matches_reply(request: &Request, reply: &Reply) -> bool {
             Request::DetachRevoked(token, _),
             Reply::Unmounted(closed) | Reply::UnmountedWithCommit(closed, _),
         ) => *token == *closed,
-        (
-            Request::Attach(token)
-            | Request::AttachNamed { token, .. }
-            | Request::AttachWith { token, .. }
-            | Request::RevokeForUnmount(token)
-            | Request::DetachRevoked(token, _),
-            Reply::Retained(custody),
-        ) => *token == custody.token,
         (Request::Locate(workspace), Reply::Located(status)) => {
             *workspace == status.token.workspace
         }

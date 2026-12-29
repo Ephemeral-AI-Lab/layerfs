@@ -1,3 +1,4 @@
+#[cfg(unix)]
 mod boot_identity;
 mod network_deadline;
 mod network_linux_lifecycle;

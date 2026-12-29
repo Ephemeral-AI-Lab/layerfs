@@ -23,7 +23,7 @@ fn start(fixture: &Fixture, path: String, read_only: bool) -> io::Result<Server>
 fn listed_directory_never_grants_or_enumerates_a_workspace() {
     let fixture = Fixture::open("listed");
     let path = format!("{SHARE}/{CHILD}");
-    let mut server = start(&fixture, path.clone(), false).unwrap();
+    let server = start(&fixture, path.clone(), false).unwrap();
     let mut peer = Client::connect(server.local_addr(), 501, 20);
     let (accept, bytes) = peer.call(client::MOUNT, 5, &[]);
     assert_eq!(accept, 0);
@@ -152,7 +152,7 @@ fn paired_names_are_only_for_writable_windows_unc() {
         );
     }
     for ro in [false, true] {
-        let mut server = start(&fixture, format!("/{CHILD}"), ro).unwrap();
+        let server = start(&fixture, format!("/{CHILD}"), ro).unwrap();
         let mut peer = Client::connect(server.local_addr(), 501, 20);
         assert_eq!(peer.call(client::MOUNT, 5, &[]), (0, vec![0; 4]));
         assert_eq!(peer.call(client::MOUNT, 2, &[]), (0, vec![0; 4]));
@@ -169,7 +169,7 @@ fn public_listing_and_handle_are_independent_of_the_private_child() {
     let mut listing = None;
     for private in [CHILD, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
         let path = format!("{SHARE}/{private}");
-        let mut server = start(&fixture, path.clone(), false).unwrap();
+        let server = start(&fixture, path.clone(), false).unwrap();
         let mut peer = Client::connect(server.local_addr(), 501, 20);
         let (accept, bytes) = peer.call(client::MOUNT, 5, &[]);
         assert_eq!(accept, 0);

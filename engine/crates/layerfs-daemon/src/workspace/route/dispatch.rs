@@ -296,7 +296,7 @@ impl Service {
                 Entry::Bound(Box::new(Binding {
                     retirement: None,
                     #[cfg(windows)]
-                    pending_nfs: None,
+                    windows: Default::default(),
                     kernel: super::super::kernel::Kernel::Unattached,
                     workspace: Arc::new(bound.workspace),
                     snapshot,
@@ -305,7 +305,7 @@ impl Service {
                     epoch: 1,
                     published: None,
                     writeback: false,
-                    attached: false,
+                    attach_started: false,
                     target: None,
                 })),
             )
@@ -539,11 +539,9 @@ impl Service {
     ) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(binding) = bound_mut(&mut entries, token) {
-            binding.attached |= !matches!(
-                kernel,
-                super::super::kernel::Kernel::Unattached | super::super::kernel::Kernel::Attaching
-            );
-            if matches!(kernel, super::super::kernel::Kernel::Unattached) {
+            if activity == Work::Idle && matches!(kernel, super::super::kernel::Kernel::Unattached)
+            {
+                binding.attach_started = false;
                 binding.target = None;
             }
             binding.kernel = kernel;

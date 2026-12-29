@@ -11,7 +11,7 @@ use crate::rig;
 use layerfs_daemon::workspace::Failure;
 use layerfs_protocol::daemon::{
     AbortDisposition, Activity, CommitControl, CommitKnowledge, ControlCode, DetachDisposition,
-    ForcedOutcome, MountPhase, MountWork, Reply, Request, TeardownCustody, WorkspaceToken,
+    ForcedOutcome, MountPhase, MountWork, Reply, Request, WorkspaceToken,
 };
 use mounted::{mount_entry, Harness, COMMAND};
 use rig::{bash_in, passed, root, Rig};
@@ -335,23 +335,16 @@ fn quiet(rig: &Rig, token: WorkspaceToken) {
         settled
     });
 }
-/// What one forced unmount ended as.
-enum Ended {
-    Unmounted(Box<ForcedOutcome>),
-    /// Stopped after an effect; the registry keeps the exact owner.
-    Retained(Box<TeardownCustody>),
-}
 /// One forced terminal unmount, attempted once.
-fn force(harness: &Harness, token: WorkspaceToken) -> Ended {
+fn force(harness: &Harness, token: WorkspaceToken) -> ForcedOutcome {
     match harness.try_unmount(token) {
         Ok(done) => match &done.reply {
             Reply::ForceUnmounted(closed) => {
                 assert_eq!(closed.token, token);
-                Ended::Unmounted(Box::new(closed.outcome.clone()))
+                closed.outcome.clone()
             }
             other => panic!("forced unmount replied {other:?}"),
         },
-        Err(Failure::Retained(custody)) => Ended::Retained(custody),
         Err(other) => panic!("forced unmount: {}", brief(&other)),
     }
 }
@@ -404,12 +397,7 @@ fn held_reference(name: &'static str, label: &str, mode: &str) {
         before.epoch
     );
 
-    let outcome = match force(&rig.harness, token) {
-        Ended::Unmounted(outcome) => *outcome,
-        Ended::Retained(custody) => {
-            panic!("{name}: forced unmount retained instead of lazy-detaching: {custody:?}")
-        }
-    };
+    let outcome = force(&rig.harness, token);
     checks.that(
         outcome.facts.abort == AbortDisposition::Written
             && outcome.facts.detach == DetachDisposition::Detached
@@ -505,9 +493,7 @@ fn process_thread_count() -> usize {
 }
 
 /// 50 rounds of mount + held open descriptor + force unmount leave no leaked
-/// mount rows, overlay files or threads. Holding an open descriptor exercises
-/// the single-path lazy detach (on base `4efc6f757` plain detach returned
-/// `Retained(Detach)`).
+/// mount rows, overlay files or threads.
 #[test]
 fn mount_cycle_50_rounds_leaves_no_thread_leak() {
     fusectl::mount();
@@ -515,10 +501,7 @@ fn mount_cycle_50_rounds_leaves_no_thread_leak() {
     // Warm up one cycle so lazy globals (pools/reclaimers) reach steady state.
     {
         let warm = rig.mount(1);
-        assert!(matches!(
-            force(&rig.harness, warm.token),
-            Ended::Unmounted(_)
-        ));
+        force(&rig.harness, warm.token);
     }
     let baseline = process_thread_count();
     for round in 2..52u8 {
@@ -527,12 +510,8 @@ fn mount_cycle_50_rounds_leaves_no_thread_leak() {
         let file_path = Path::new(&dir).join("probe.txt");
         fs::write(&file_path, b"x").unwrap();
         let held = fs::File::open(&file_path).unwrap();
-        match force(&rig.harness, ready.token) {
-            Ended::Unmounted(outcome) => {
-                assert_eq!(outcome.facts.detach, DetachDisposition::Detached);
-            }
-            Ended::Retained(custody) => panic!("round {round} retained: {custody:?}"),
-        }
+        let outcome = force(&rig.harness, ready.token);
+        assert_eq!(outcome.facts.detach, DetachDisposition::Detached);
         assert!(
             mount_entry(&dir).is_none(),
             "round {round} left mount row at {dir}"
@@ -749,10 +728,7 @@ fn fp22_a_reference_in_a_never_holds_b_and_force_on_a_signals_no_process() {
     let b_row = row(&b.directory).expect("B's mount row");
 
     let b_before = work(&rig, b.token);
-    let outcome = match force(&rig.harness, a.token) {
-        Ended::Unmounted(outcome) => *outcome,
-        Ended::Retained(custody) => panic!("{name}: A retained: {custody:?}"),
-    };
+    let outcome = force(&rig.harness, a.token);
     checks.that(
         outcome.facts.abort == AbortDisposition::Written
             && outcome.facts.detach == DetachDisposition::Detached,

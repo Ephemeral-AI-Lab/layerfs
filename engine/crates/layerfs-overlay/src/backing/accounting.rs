@@ -47,7 +47,6 @@ const COUNTS: &str = "SELECT
     ?3,
     ?4,
     (SELECT count(*) FROM cleanup_task),
-    (SELECT coalesce(sum(ready),0) FROM cleanup_task),
     (SELECT count(*) FROM fs_data_ref),
     (SELECT count(*) FROM fs_digest),
     (SELECT count(*) FROM fs_predecessor)";
@@ -82,9 +81,9 @@ impl Overlay {
                         payload_cells: unsigned(r, 3)?,
                         payload_bytes: unsigned(r, 4)?,
                         shrink_rows: unsigned(r, 5)?,
-                        reference_rows: unsigned(r, 13)?,
-                        digest_rows: unsigned(r, 14)?,
-                        predecessor_rows: unsigned(r, 15)?,
+                        reference_rows: unsigned(r, 12)?,
+                        digest_rows: unsigned(r, 13)?,
+                        predecessor_rows: unsigned(r, 14)?,
                         operation_record_rows: unsigned(r, 6)?,
                         operation_record_bytes: unsigned(r, 7)?,
                         owner_rows: unsigned(r, 8)?,
@@ -92,7 +91,11 @@ impl Overlay {
                         owner_details: unsigned(r, 10)?,
                         reply_tickets: 0,
                         maintenance_targets: unsigned(r, 11)?,
-                        ready_targets: unsigned(r, 12)?,
+                        ready_targets: if self.maintenance_held() {
+                            0
+                        } else {
+                            unsigned(r, 11)?
+                        },
                     })
                 },
             )?

@@ -81,7 +81,8 @@ impl View {
             .unwrap();
         drop(operation);
         let mount = client.kernel_mount(bound.route(), root).unwrap();
-        let nonce = layerfs_protocol::duplex::fresh_nonce().unwrap();
+        let mut nonce = [0; 16];
+        layerfs_os::random::fill(&mut nonce).unwrap();
         let mut config =
             ExportConfig::writable(format!("/{:032x}", u128::from_ne_bytes(nonce)), 501, 20);
         config.read_only = read_only;

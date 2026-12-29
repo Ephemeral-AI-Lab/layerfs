@@ -23,7 +23,20 @@ Run `python3 tools/check_product_boundary.py` before adding a helper.
 It checks listed spellings in new files. Explain exceptions beside their paths.
 Different durability, timeout or error rules can justify separate implementations.
 
+### Operating system randomness
+
+[`layerfs_os::random::fill`](../../engine/crates/layerfs-os/src/random.rs)
+fills the caller's buffer or reports failure. Unix reads `/dev/urandom`.
+Only Windows uses the existing `getrandom` 0.2.17 package directly.
+NFS export names, Commit attempt IDs and SQLite compaction use this
+same interface. Callers discard the buffer on failure.
+
 ### Windows observation waits
+
+The [OS tests](../../engine/crates/layerfs-os/tests/facts/shared.rs)
+exercise the common wait contract on both platforms. Listener errors
+use the host's own codes. Process boot identity and signal delivery
+belong to the Unix implementation.
 
 The [controller](../../control/crates/layerfs-sandbox/src/route/daemon/channel/windows.rs)
 uses `layerfs_os::process::wait` for the child it owns. The same fixed

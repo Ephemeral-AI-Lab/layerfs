@@ -353,6 +353,16 @@ fn replies_preserve_scoped_status_conflict_and_known_publication() {
         let bytes = answer.encode().unwrap();
         assert!(bytes.len() <= 8192);
         assert_eq!(Answer::decode(&bytes).unwrap(), answer);
+        if matches!(answer.reply, Reply::ForceUnmounted(_)) {
+            // Header, reply tag, workspace id, namespace and abort disposition.
+            let detach = 13 + 1 + 32 + 8 + 1;
+            assert_eq!(bytes[detach], 2);
+            for retired in [1, 3, 4] {
+                let mut old = bytes.clone();
+                old[detach] = retired;
+                assert_eq!(Answer::decode(&old).unwrap_err().0, "detach disposition");
+            }
+        }
         for end in 0..bytes.len() {
             assert!(Answer::decode(&bytes[..end]).is_err());
         }
@@ -424,6 +434,19 @@ fn duplex_replies(binding: &BranchSnapshot, token: WorkspaceToken) -> Vec<Reply>
     };
     vec![
         Reply::Ready(Box::new(ready.clone())),
+        Reply::ForceUnmounted(Box::new(ForceUnmounted {
+            token,
+            outcome: ForcedOutcome {
+                facts: ForcedFacts {
+                    abort: AbortDisposition::Written,
+                    detach: DetachDisposition::Detached,
+                    commit: CommitKnowledge::Absent,
+                    fenced: 3,
+                },
+                work,
+                cleanup: ForcedCleanup::Queued,
+            },
+        })),
         Reply::Status(Box::new(status(
             Activity::Attaching,
             Some(kernel(MountPhase::Attaching, None, false, None)),
@@ -440,32 +463,13 @@ fn duplex_replies(binding: &BranchSnapshot, token: WorkspaceToken) -> Vec<Reply>
         Reply::Located(Box::new(status(Activity::Idle, None))),
         Reply::Located(Box::new(status(
             Activity::Closing,
-            Some(kernel(MountPhase::Draining, Some(ready), true, Some(work))),
+            Some(kernel(
+                MountPhase::Unmounting,
+                Some(ready),
+                true,
+                Some(work),
+            )),
         ))),
-        Reply::Retained(Box::new(TeardownCustody {
-            token,
-            stage: TeardownStage::Requests,
-            detached: true,
-            work: Some(work),
-            detail: "z".repeat(2048),
-            forced: None,
-            force_admitted: true,
-        })),
-        // Under tag 15 the flag ends the custody body, before the facts.
-        Reply::Retained(Box::new(TeardownCustody {
-            token,
-            stage: TeardownStage::Detach,
-            detached: false,
-            work: None,
-            detail: "forced client unmount: signal: 9 (SIGKILL)".into(),
-            forced: Some(ForcedFacts {
-                abort: AbortDisposition::Written,
-                detach: DetachDisposition::Failed,
-                commit: CommitKnowledge::Absent,
-                fenced: 3,
-            }),
-            force_admitted: false,
-        })),
     ]
 }
 #[test]
@@ -517,6 +521,24 @@ fn duplex_block_is_additive_and_bounded_fields_are_refused_before_send() {
     // is not a decodable prefix of the extended one.
     // Five magic bytes and the eight-byte correlation precede the reply tag.
     let tag = 13;
+    // Stale peers cannot reinterpret either retired reply as a live result.
+    for retired in [12, 15] {
+        let mut old = original.clone();
+        old[tag] = retired;
+        assert_eq!(Answer::decode(&old).unwrap_err().0, "control reply");
+    }
+    let mut old = additive.clone();
+    for phase in [5, 7] {
+        old[original.len()] = phase;
+        let Reply::Status(value) = Answer::decode(&old).unwrap().reply else {
+            panic!("status")
+        };
+        let mount = value.kernel.unwrap();
+        assert_eq!(mount.phase, MountPhase::Unmounting);
+        assert!(!mount.detached, "phase alone never proves detach");
+    }
+    old[original.len()] = 6;
+    assert_eq!(Answer::decode(&old).unwrap_err().0, "mount phase");
     assert_eq!(original[tag], 3);
     assert_eq!(additive[tag], 13);
     assert_eq!(original[tag + 1..], additive[tag + 1..original.len()]);

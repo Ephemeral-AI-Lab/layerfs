@@ -96,9 +96,8 @@ before sending the requested operation
 | 12 / 21 | `Observed { scope, request, traced }` | the inner reply; traced (21) wraps it in `Observed { reply, telemetry }` |
 | 5, 6, 14 | retired (`Fork`, `History`, `Branches`; removed 2026-12-28) | refused as unknown; their reply kinds 5, 6 and 17 are retired too; never reuse either |
 
-Any operation may also be answered `Refused(ControlRefusal)` or, after an
-effect, `Retained(TeardownCustody)`. Source:
-[`request.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/request.rs),
+Any operation can answer `Refused(ControlRefusal)`. Reply tags 12 and 15 and
+mount phase 6 are retired. A stale reply using them fails decoding. See
 [`reply.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/reply.rs),
 [`request.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/request.rs).
 
@@ -107,8 +106,7 @@ effect, `Retained(TeardownCustody)`. Source:
 | `WorkspaceToken` | `WorkspaceId` + daemon-local `namespace`; a stale token is refused, never redirected | [`request.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/request.rs) |
 | `ControlRefusal` | `ControlCode` (`Busy`, `HeadMoved`, `Missing`, `Capacity`, `Invalid`, `Failed`, `Unknown`), phase, `moved`, `published`, detail. The code decides; detail is never parsed | [`request.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/request.rs) |
 | `WorkspaceStatus` | token, last acknowledged binding, `Activity` (`Idle`, `Committing`, `Closing`, `Uncertain`, `LocalFailure`, `Attaching`), epoch, `published`, `LocalObservation`, `local_failure`, `broken` (the cause, when the Workspace is broken), `MountStatus` | [`request.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/request.rs) |
-| `MountStatus`, `ReadyMount`, `MountReceipt` | `MountPhase` 1–3 and 5–7 (`Unattached`, `Attaching`, `Ready`, `Draining`, `Retained`, `Stopping`); mount directory at most `MOUNT_DIRECTORY_LIMIT` 1 024 bytes; negotiated kernel facts | [`mount.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/mount.rs) |
-| `TeardownCustody` | token, first `TeardownStage` not established (1–9), `detached`, `MountWork`, detail, `force_admitted` (the daemon admits a later forced unmount of it), optional `ForcedFacts` | [`mount.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/mount.rs) |
+| `MountStatus`, `ReadyMount`, `MountReceipt` | `MountPhase` 1–3 and 7 (`Unattached`, `Attaching`, `Ready`, `Unmounting`). Legacy tag 5 also reads as Unmounting. The detached bit records confirmed detach; mount directory at most `MOUNT_DIRECTORY_LIMIT` 1 024 bytes; negotiated kernel facts | [`mount.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/mount.rs) |
 | `ForceUnmounted` | `ForcedFacts { abort, detach, commit, fenced }`, `MountWork`, `ForcedCleanup` (`Held`, `Queued`, `Gone`, `Unobserved`) | [`forced.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/forced.rs) |
 | `ConflictReport`, `MergedCommit` | Text fields carry up to `TEXT_FIELD_LIMIT` (4,096 bytes). The conflict report always fits one control record: it keeps the leading conflicts whose headers fit, then each one's leading hunks, whole, while they fit beside the headers still to come. It sets `truncated` when conflicts or hunks are omitted or a hunk line is clipped. | [`commit.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/commit.rs) |
 | `HelloRequest`, `DaemonStatus` | `expected_instance` (never zero), `wait_for_store`; status = instance, `DaemonPhase` (`InstallPending` 1, `Installing` 2, `Retained` 3, `ControlReady` 4, `Recovery` 5: ready, on the reserved slot), overlay and Store SQLite versions (both required at `ControlReady` and `Recovery`), then one trailing `StoreSession` byte (`Unknown` 0, `NotOpen` 1, `Open` 2, `Quarantined` 3, `Uncertain` 4, `Stale` 5; an answer that ends before it reads `Unknown`, a larger byte is refused; [Daemon](../daemon/README.md#phases-and-hello)) | [`hello.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/hello.rs) |
@@ -295,9 +293,10 @@ Setup, controller and client require a trusted local environment.
 This stage makes no isolation claim
 against other host accounts. Existing Unix records retain their encodings.
 
-On Windows the existing duplex resolver supplies operating-system
-randomness for the export name and Commit attempt identifier. Failure
-ends the operation before the identifier is used.
+The NFS export name and Commit attempt identifier each use 16 bytes
+from [the OS random source](../../shared-parts.md#operating-system-randomness).
+Failure ends the operation before the identifier is used. The duplex
+protocol no longer supplies a Windows-specific nonce helper.
 
 ## Windows Store queries and locks
 

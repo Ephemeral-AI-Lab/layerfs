@@ -31,4 +31,4 @@ mod windows_stream;
 pub use discovery::lost::LostUnc;
 pub use kernel::Released;
 pub use procedures::program::TRANSFER_WINDOW;
-pub use server::{Count, ExportConfig, Refresher, Server, CONNECTIONS_HELD};
+pub use server::{Count, ExportConfig, OnFence, Refresher, Server, CONNECTIONS_HELD};

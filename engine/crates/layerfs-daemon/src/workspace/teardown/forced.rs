@@ -3,67 +3,48 @@
 //! A held Commit inherits final cleanup, never the mount or permission to publish again.
 use super::super::{
     kernel::Kernel,
-    receipts::KernelFailure,
     registry::{bound_mut, Binding},
     Failure, Service, Success,
 };
 #[cfg(target_os = "linux")]
 use super::{
-    super::fuse::dispatcher::{work, Attached},
+    super::fuse::dispatcher::work,
     kernel_detach::{abort_disposition, still_mounted_refusal},
 };
 #[cfg(target_os = "linux")]
 use crate::store::BoundWorkspace;
 use crate::workspace::registry::Work;
 #[cfg(target_os = "linux")]
-use layerfs_fuse::session::SessionFacts;
+use layerfs_fuse::session::{KernelSession, SessionFacts};
 use layerfs_protocol::daemon::{CommitKnowledge, ControlCode, WorkspaceToken};
 #[cfg(target_os = "linux")]
-use layerfs_protocol::daemon::{DetachDisposition, ForcedFacts, MountPhase};
+use layerfs_protocol::daemon::{DetachDisposition, ForcedFacts};
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
 
 const ADMISSION: &str = "force:admission";
-
-fn refused(code: ControlCode, phase: &'static str, detail: &'static str) -> Failure {
-    Failure::Kernel(Box::new(KernelFailure {
-        code,
-        phase,
-        detail: detail.into(),
-        evidence: None,
-    }))
-}
+/// Phase of a detach that did not establish the mount gone: a FUSE mount
+/// still in `/proc/self/mountinfo`, or an NFS client unmount that did not
+/// detach. The mount stays with the entry, revoked.
+pub(crate) const STILL_MOUNTED: &str = "unmount:still_mounted";
 
 /// Decide fresh admission under the registry lock, before revocation.
-/// Retained custody takes precedence even over an active mount.
-fn fresh_commit(value: &Binding, token: WorkspaceToken) -> Result<CommitKnowledge, Failure> {
-    let leaving = || {
-        refused(
-            ControlCode::Busy,
-            ADMISSION,
-            "terminal unmount already admitted",
-        )
-    };
-    match &value.kernel {
-        Kernel::ExportKept(kept) => Err(Failure::Retained(Box::new(kept.custody(token)))),
-        _ if matches!(value.work, Work::Mount) => Err(refused(
+fn fresh_commit(value: &Binding) -> Result<CommitKnowledge, Failure> {
+    if matches!(value.work, Work::Mount) {
+        return Err(Failure::kernel(
             ControlCode::Busy,
             ADMISSION,
             "Workspace control operation active",
-        )),
-        Kernel::Attaching => Err(refused(
+        ));
+    }
+    if value.attaching() {
+        return Err(Failure::kernel(
             ControlCode::Unknown,
             ADMISSION,
             "original Attach outcome retained",
-        )),
-        #[cfg(target_os = "linux")]
-        Kernel::Ready(_) => Ok(value.closing_commit()),
-        // Logical release needs no abort. NFS aborts by forced client unmount.
-        Kernel::Unattached | Kernel::Exported(_) => Ok(value.closing_commit()),
-        #[cfg(target_os = "linux")]
-        Kernel::Leaving(_) => Err(leaving()),
-        Kernel::ExportLeaving(_) => Err(leaving()),
+        ));
     }
+    Ok(value.closing_commit())
 }
 
 impl Service {
@@ -83,8 +64,16 @@ impl Service {
         let value = bound_mut(&mut entries, token)?;
         if refused_attach {
             super::super::registry::attachable(token, value)?;
-            if value.attached {
-                return Err(refused(
+            #[cfg(windows)]
+            if value.windows.served {
+                return Err(Failure::kernel(
+                    ControlCode::Busy,
+                    ADMISSION,
+                    "previously served binding",
+                ));
+            }
+            if value.attach_started {
+                return Err(Failure::kernel(
                     ControlCode::Busy,
                     ADMISSION,
                     "previously served binding",
@@ -95,15 +84,19 @@ impl Service {
             || value.work != Work::Idle
             || value.retirement.is_some()
         {
-            return Err(refused(ControlCode::Busy, ADMISSION, "binding in use"));
+            return Err(Failure::kernel(
+                ControlCode::Busy,
+                ADMISSION,
+                "binding in use",
+            ));
         }
         #[cfg(windows)]
-        let value = if !refused_attach && value.attached {
+        let value = if !refused_attach && value.windows.served {
             let epoch = value.epoch;
             let workspace = value.workspace.clone();
             drop(entries);
             if self.windows_dirty(&workspace)? {
-                return Err(refused(
+                return Err(Failure::kernel(
                     ControlCode::Busy,
                     "windows:dirty",
                     "uncommitted changes remain in this Windows Workspace",
@@ -118,7 +111,11 @@ impl Service {
                 || current.work != Work::Idle
                 || current.retirement.is_some()
             {
-                return Err(refused(ControlCode::Busy, ADMISSION, "binding changed"));
+                return Err(Failure::kernel(
+                    ControlCode::Busy,
+                    ADMISSION,
+                    "binding changed",
+                ));
             }
             current
         } else {
@@ -155,9 +152,9 @@ impl Service {
         // A delayed phase two from an earlier connection must never claim
         // the new attempt. Rotate only an unused ticket or a proven refusal.
         let previous = value.retirement.as_ref().map_or(0, |r| r.ticket);
-        let ticket = previous
-            .checked_add(1)
-            .ok_or_else(|| refused(ControlCode::Failed, ADMISSION, "detach ticket exhausted"))?;
+        let ticket = previous.checked_add(1).ok_or_else(|| {
+            Failure::kernel(ControlCode::Failed, ADMISSION, "detach ticket exhausted")
+        })?;
         // A previously authorized dispatch can finish while the original
         // detach is failing. Carry its result into this generation's retry.
         let latest = |commit: &CommitKnowledge| match (commit, &value.published) {
@@ -170,10 +167,7 @@ impl Service {
             Some(retired) if retired.staged.is_some() => {
                 latest(retired.staged.as_ref().expect("staged"))
             }
-            #[cfg(target_os = "linux")]
-            Some(retired)
-                if retired.retry.is_some() && matches!(value.kernel, Kernel::Ready(_)) =>
-            {
+            Some(retired) if retired.retry.is_some() && value.kernel.mounted() => {
                 latest(retired.retry.as_ref().expect("retryable"))
             }
             Some(retired) => match &value.kernel {
@@ -183,27 +177,26 @@ impl Service {
                 {
                     value.closing_commit()
                 }
-                Kernel::ExportKept(kept) if kept.restartable() => {
-                    latest(&kept.forced.as_ref().expect("restartable").commit)
-                }
-                Kernel::ExportKept(kept) => {
-                    return Err(Failure::Retained(Box::new(kept.custody(token))))
+                // A client unmount whose outcome is unknown is never resent.
+                Kernel::Exported(_) if matches!(value.work, Work::Broken { .. }) => {
+                    return Err(Failure::kernel(
+                        ControlCode::Unknown,
+                        ADMISSION,
+                        "forced client unmount outcome unknown",
+                    ))
                 }
                 _ => {
-                    return Err(refused(
+                    return Err(Failure::kernel(
                         ControlCode::Busy,
                         ADMISSION,
                         "detach already admitted",
                     ))
                 }
             },
-            None => fresh_commit(value, token)?,
+            None => fresh_commit(value)?,
         };
         let retired = value.revoke();
-        #[cfg(target_os = "linux")]
-        {
-            retired.retry = None;
-        }
+        retired.retry = None;
         retired.ticket = ticket;
         retired.staged = Some(commit);
         Ok(ticket)
@@ -241,17 +234,29 @@ impl Service {
         }
         #[cfg(target_os = "linux")]
         {
-            let attached = super::kernel_detach::take(&mut value.kernel)?;
-            let retired = value.revoke();
-            retired.retry = None;
+            let Kernel::Ready(attached) = &mut value.kernel else {
+                return Err(Failure::kernel(
+                    ControlCode::Busy,
+                    ADMISSION,
+                    "no FUSE session",
+                ));
+            };
+            let session = attached.session.take().ok_or_else(|| {
+                Failure::kernel(
+                    ControlCode::Busy,
+                    ADMISSION,
+                    "terminal unmount already admitted",
+                )
+            })?;
+            value.revoke().retry = None;
             let workspace = value.workspace.clone();
             drop(entries);
             self.guard_custody(token, || {
-                self.force_admitted(token, inline, workspace, attached, commit)
+                self.force_admitted(token, inline, workspace, session, commit)
             })
         }
         #[cfg(not(target_os = "linux"))]
-        Err(refused(
+        Err(Failure::kernel(
             ControlCode::Invalid,
             ADMISSION,
             "kernel serving requires Linux",
@@ -266,26 +271,24 @@ impl Service {
         token: WorkspaceToken,
         inline: bool,
         workspace: Arc<BoundWorkspace>,
-        attached: Box<Attached>,
+        session: KernelSession,
         commit: CommitKnowledge,
     ) -> Result<Success, Failure> {
-        let mount = attached.session.mount();
-        let observer = attached.session.observer();
-        let Attached { session, ready } = *attached;
+        let mount = session.mount();
+        let observer = session.observer();
         let mut drained = match session.force_unmount() {
             Ok(drained) => drained,
             Err(still_mounted) => {
                 let detail = still_mounted.to_string();
-                let restored = Box::new(Attached {
-                    session: still_mounted.session,
-                    ready,
-                });
                 // Keep both the target reservation and revocation. Only a
                 // later unmount may take this stopped session for a new detach.
                 let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
                 let value = bound_mut(&mut entries, token)?;
+                let Kernel::Ready(attached) = &mut value.kernel else {
+                    unreachable!("detach owns this binding")
+                };
+                attached.session = Some(still_mounted.session);
                 value.retirement.as_mut().expect("revoked").retry = Some(commit);
-                value.kernel = Kernel::Ready(restored);
                 return Err(still_mounted_refusal(detail));
             }
         };
@@ -295,7 +298,6 @@ impl Service {
             commit,
             fenced: drained.forced.map_or(0, |forced| forced.terminal_replies),
         };
-        self.leaving(token, MountPhase::Draining);
         let pending_drain = drained.pending.is_some();
         // The mount is released, so its last counters come from the receipt.
         let work = work(&SessionFacts {

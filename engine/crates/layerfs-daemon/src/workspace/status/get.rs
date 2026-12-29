@@ -70,9 +70,8 @@ impl Service {
                 // Copied with the control fields: maintained counters only.
                 (self.kernel.is_some()
                     || self.export.is_some()
-                    || (cfg!(windows)
-                        && !matches!(value.kernel, super::super::kernel::Kernel::Unattached)))
-                .then(|| value.kernel.block()),
+                    || (cfg!(windows) && value.attaching()))
+                .then(|| value.mount_status()),
                 value
                     .broken()
                     .or_else(|| match value.activity() {
@@ -80,6 +79,10 @@ impl Service {
                             Some("Commit could not be installed safely".into())
                         }
                         layerfs_protocol::daemon::Activity::Uncertain => {
+                            #[cfg(windows)]
+                            if let Some(held) = value.windows.retained() {
+                                return Some(held.detail.clone());
+                            }
                             Some("Commit outcome is unknown".into())
                         }
                         _ => None,

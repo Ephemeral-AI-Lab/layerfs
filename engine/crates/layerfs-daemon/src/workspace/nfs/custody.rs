@@ -1,119 +1,27 @@
-//! The NFS route's kernel-half custody: a serving export, one a terminal
-//! operation is tearing down, and one kept exactly as a terminal or attach
-//! step left it.
+//! The NFS route's kernel half: one serving export, the only export state an
+//! entry holds.
 //!
-//! [`export`](super::export) owns the mount entry and the `Service` steps; the
-//! types here are what an entry holds while an export lives, so status,
-//! teardown and Force name one ownership model instead of two.
-use super::super::{
-    kernel::{bounded, Kernel},
-    registry::bound_mut,
-    Failure, Service,
-};
-use crate::workspace::registry::Work;
+//! [`export`](super::export) owns the mount entry and the `Service` steps. The
+//! entry keeps its [`Exported`] from Attach until the export is stopped and
+//! its engine mount revoked; a terminal step works on a clone, so an unmount
+//! that is refused, unknown or unwinds leaves the entry's export exactly where
+//! it was, as the FUSE route keeps its session.
+use super::super::{kernel::Kernel, registry::bound, registry::Work, Failure, Service};
 use layerfs_nfs::{Released, Server};
 use layerfs_overlay::KernelMount;
-use layerfs_protocol::daemon::{
-    AbortDisposition, DetachDisposition, ForcedFacts, MountPhase, MountWork, ReadyMount,
-    TeardownCustody, TeardownStage, WorkspaceToken,
-};
-use std::{fmt, sync::Arc};
+use layerfs_protocol::daemon::{ReadyMount, WorkspaceToken};
+use std::sync::Arc;
 
 /// A serving export and the mount the host client holds of it.
 pub(crate) struct Exported {
-    pub server: Arc<Server>,
+    pub server: Server,
     pub mount: KernelMount,
     pub ready: ReadyMount,
-    pub tracked: bool,
-    /// The mount point was adopted (an explicit target): never removed.
+    /// Whether Attach saw the mount in the host table. None means the
+    /// helper timed out. Keep serving without claiming Ready or detaching.
+    pub tracked: Option<bool>,
+    /// An adopted mount point must never be removed.
     pub adopted: bool,
-}
-/// A terminal operation owns the export; status still observes it.
-pub(crate) struct ExportLeaving {
-    pub ready: ReadyMount,
-    pub phase: MountPhase,
-    pub work: MountWork,
-}
-/// Export custody a terminal or attach step could not finish disposing:
-/// kept exactly, never retried or settled by a later observation.
-pub(crate) struct ExportKept {
-    pub ready: Option<ReadyMount>,
-    pub stage: TeardownStage,
-    pub detail: String,
-    pub work: Option<MountWork>,
-    pub exported: Option<Box<Exported>>,
-    pub evidence: Box<dyn fmt::Debug + Send>,
-    pub forced: Option<ForcedFacts>,
-    /// Whether the client unmount this custody stopped at answered with its
-    /// own exit status (busy or failed), so asking for it again cannot
-    /// overlap it (#1230, `Ran::answered`). A helper killed at its deadline
-    /// never counts, even once reaped, nor one ended by a signal (#1242): on
-    /// Linux `umount` leaves its `umount.nfs` child running.
-    pub helper_ended: bool,
-}
-impl ExportKept {
-    /// Whether one more forced attempt may finish this custody: a forced
-    /// attempt stopped at its one client unmount, which did not prove the
-    /// mount gone, and that helper answered with its own exit status
-    /// (`helper_ended`). The export and its receipt are
-    /// held and the abort is written; only that detach is asked again. A
-    /// `Busy` answer qualifies (#538), and so does a failed one (#1230):
-    /// whatever stopped `umount -f` (a mount point it could not reach, a
-    /// refused unmount) can pass, and nothing else ends this custody before
-    /// the daemon exits. A helper killed at its deadline does not qualify,
-    /// reaped or not, nor one ended by a signal: it, or a child it started,
-    /// may still be inside the kernel's unmount.
-    pub(crate) fn restartable(&self) -> bool {
-        self.exported.is_some()
-            && self.ready.is_some()
-            && self.stage == TeardownStage::Detach
-            && self.helper_ended
-            && self.forced.as_ref().is_some_and(|facts| {
-                facts.abort == AbortDisposition::Written
-                    && matches!(
-                        facts.detach,
-                        DetachDisposition::Busy | DetachDisposition::Failed
-                    )
-            })
-    }
-    pub(crate) fn custody(&self, token: WorkspaceToken) -> TeardownCustody {
-        TeardownCustody {
-            token,
-            stage: self.stage,
-            detached: matches!(self.stage, TeardownStage::Revoke | TeardownStage::Close),
-            work: self.work,
-            detail: bounded(&self.detail),
-            forced: self.forced.clone(),
-            // What `teardown::forced::guard` admits.
-            force_admitted: self.restartable(),
-        }
-    }
-}
-impl fmt::Debug for ExportKept {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let evidence: &dyn fmt::Debug = self
-            .exported
-            .as_ref()
-            .map_or(&*self.evidence as &dyn fmt::Debug, |e| e);
-        f.debug_struct("ExportKept")
-            .field("ready", &self.ready)
-            .field("stage", &self.stage)
-            .field("detail", &self.detail)
-            .field("work", &self.work)
-            .field("evidence", &evidence)
-            .field("forced", &self.forced)
-            .field("helper_ended", &self.helper_ended)
-            .finish()
-    }
-}
-impl fmt::Debug for Exported {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Exported")
-            .field("address", &self.server.local_addr())
-            .field("mount", &self.mount)
-            .field("held", &self.server.held())
-            .finish()
-    }
 }
 
 impl Service {
@@ -125,108 +33,22 @@ impl Service {
     }
     /// The current holdings of a serving export (diagnostics).
     pub fn export_held(&self, token: WorkspaceToken) -> Option<Released> {
-        let entries = self.entries.lock().ok()?;
-        match &super::super::registry::bound(&entries, token).ok()?.kernel {
-            Kernel::Exported(exported) => Some(exported.server.held()),
+        Some(self.export_for(token, false).ok()??.server.held())
+    }
+    /// Observe the export under the registry lock. Flush, diagnostics and
+    /// invalidation use this same generation outside that lock.
+    pub(super) fn export_for(
+        &self,
+        token: WorkspaceToken,
+        idle_only: bool,
+    ) -> Result<Option<Arc<Exported>>, Failure> {
+        let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+        let value = bound(&entries, token)?;
+        Ok(match &value.kernel {
+            Kernel::Exported(exported) if !idle_only || value.work == Work::Idle => {
+                Some(exported.clone())
+            }
             _ => None,
-        }
-    }
-    pub(crate) fn retain_panicked_export(
-        &self,
-        token: WorkspaceToken,
-        exported: Exported,
-        forced: Option<ForcedFacts>,
-    ) {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let Ok(binding) = bound_mut(&mut entries, token) else {
-            return;
-        };
-        let work = super::export::work(&exported.server);
-        let ready = exported.ready.clone();
-        binding.kernel = Kernel::ExportKept(Box::new(ExportKept {
-            ready: Some(ready),
-            stage: TeardownStage::Detach,
-            detail: "export teardown panicked".into(),
-            work: Some(work),
-            exported: Some(Box::new(exported)),
-            evidence: Box::new(()),
-            forced,
-            helper_ended: false,
-        }));
-        binding.retain_custody();
-    }
-    pub(super) fn settle_kept(&self, token: WorkspaceToken, kept: ExportKept) -> Failure {
-        let custody = kept.custody(token);
-        self.settle(
-            token,
-            Kernel::ExportKept(Box::new(kept)),
-            Work::Broken { local: false },
-        );
-        Failure::Retained(Box::new(custody))
-    }
-    pub(super) fn keep_export(
-        &self,
-        token: WorkspaceToken,
-        stage: TeardownStage,
-        detail: String,
-        exported: Exported,
-        forced: Option<ForcedFacts>,
-        helper_ended: bool,
-    ) -> Failure {
-        self.settle_kept(
-            token,
-            ExportKept {
-                ready: Some(exported.ready.clone()),
-                stage,
-                detail,
-                work: Some(super::export::work(&exported.server)),
-                exported: Some(Box::new(exported)),
-                evidence: Box::new(()),
-                forced,
-                helper_ended,
-            },
-        )
-    }
-}
-
-/// Retains a serving export inside `Kernel::ExportKept` at `Detach` if an
-/// unmount unwinds before the client mount is detached.
-pub(crate) struct ExportGuard<'a> {
-    service: &'a Service,
-    token: WorkspaceToken,
-    exported: Option<Exported>,
-    forced: Option<ForcedFacts>,
-}
-
-impl<'a> ExportGuard<'a> {
-    pub(crate) fn new(
-        service: &'a Service,
-        token: WorkspaceToken,
-        exported: Exported,
-        forced: Option<ForcedFacts>,
-    ) -> Self {
-        Self {
-            service,
-            token,
-            exported: Some(exported),
-            forced,
-        }
-    }
-
-    pub(crate) fn exported(&self) -> &Exported {
-        self.exported.as_ref().expect("export still guarded")
-    }
-
-    pub(crate) fn disarm(&mut self) -> Exported {
-        self.exported.take().expect("export already disarmed")
-    }
-}
-
-impl Drop for ExportGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(exported) = self.exported.take() {
-            self.service
-                .retain_panicked_export(self.token, exported, self.forced.take());
-        }
+        })
     }
 }

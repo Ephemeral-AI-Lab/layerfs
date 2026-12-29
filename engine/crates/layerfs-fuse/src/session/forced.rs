@@ -1,9 +1,9 @@
 //! Single-path forced teardown: abort (when bound) + `stop_service`,
 //! immediate lazy detach (`MNT_DETACH` / `fusermount3 -uz`), mountinfo check,
 //! and bounded local cleanup.
-use super::state::{Drained, KernelSession, StillMounted};
+use super::state::{KernelSession, StillMounted, Teardown};
 use crate::mount;
-use std::{sync::atomic::Ordering, time::Instant};
+use std::sync::atomic::Ordering;
 
 impl KernelSession {
     /// The abort control bound at attach is still held, unused.
@@ -26,7 +26,7 @@ impl KernelSession {
     /// Single-path forced teardown: abort (if bound) + `stop_service`, immediate
     /// lazy detach, `/proc/self/mountinfo` verification (`StillMounted` if still
     /// present), then drop invalidator and bounded local cleanup.
-    pub fn force_unmount(mut self) -> Result<Box<Drained>, Box<StillMounted>> {
+    pub fn force_unmount(mut self) -> Teardown {
         self.abort_and_stop();
         // A retry must never detach another mount now visible at this path.
         let mut detach_error = match self.is_ours_mounted() {
@@ -40,29 +40,27 @@ impl KernelSession {
             if observed.is_err() {
                 detach_error = Some(nix::errno::Errno::ESTALE);
             }
-            let forced = self.forced();
-            let mounting = self.mounting;
-            let directory = self.directory.clone();
-            let reason = format!(
+            let _ = self.queue.mark_stopped(format!(
                 "forced unmount aborted connection; mount point {} is still mounted",
-                directory.display()
-            );
-            let _ = self.queue.mark_stopped(reason);
-            return Err(Box::new(StillMounted {
-                session: self,
-                mounting,
-                directory,
-                detach_error,
-                forced,
-            }));
+                self.directory.display()
+            ));
+            return Err(self.still_mounted(detach_error));
         }
         self.detached.store(true, Ordering::Release);
-        self.invalidator = None;
-        if self.removed.is_none() {
-            self.removed = Some(self.remove_directory());
-        }
-        let quiesced = self.quiesce_until(Instant::now() + self.drain_wait);
-        Ok(self.finish_drained(quiesced))
+        Ok(self.drain_detached())
+    }
+
+    pub(super) fn still_mounted(
+        self,
+        detach_error: Option<nix::errno::Errno>,
+    ) -> Box<StillMounted> {
+        Box::new(StillMounted {
+            mounting: self.mounting,
+            directory: self.directory.clone(),
+            detach_error,
+            forced: self.forced(),
+            session: self,
+        })
     }
 }
 

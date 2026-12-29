@@ -125,7 +125,7 @@ fn read_only_mount_keeps_its_path_private_and_refuses_write_without_a_request() 
     let fixture = Fixture::open("readonly");
     let mut export = config();
     export.read_only = true;
-    let mut server = fixture.start(export).unwrap();
+    let server = fixture.start(export).unwrap();
     let mut client = Client::connect(server.local_addr(), 501, 20);
     assert!(!server.mount_replied());
     assert_eq!(client.try_mnt("/wrong"), Err(client::NOENT));
@@ -149,7 +149,7 @@ fn read_only_mount_keeps_its_path_private_and_refuses_write_without_a_request() 
 #[test]
 fn shutdown_joins_a_connected_peer_even_when_it_keeps_the_socket_open() {
     let fixture = Fixture::open("idle");
-    let mut server = fixture.start(config()).unwrap();
+    let server = fixture.start(config()).unwrap();
     let mut client = Client::connect(server.local_addr(), 501, 20);
     assert!(!client.mnt("/work").is_empty());
     let (tx, rx) = mpsc::channel();
@@ -167,7 +167,7 @@ fn shutdown_joins_a_connected_peer_even_when_it_keeps_the_socket_open() {
 #[test]
 fn a_new_client_can_displace_an_unnamed_peer_without_evicting_a_mounted_client() {
     let fixture = Fixture::open("eviction");
-    let mut server = fixture.start(config()).unwrap();
+    let server = fixture.start(config()).unwrap();
     let addr = server.local_addr();
     let mut live = Client::connect(addr, 501, 20);
     let root = live.mnt("/work");
@@ -192,7 +192,7 @@ fn partial_record_marker_does_not_hold_shutdown() {
     use std::{io::Write, net::TcpStream};
 
     let fixture = Fixture::open("marker");
-    let mut server = fixture.start(config()).unwrap();
+    let server = fixture.start(config()).unwrap();
     let timeout = Duration::from_secs(3);
     let mut stream = TcpStream::connect_timeout(&server.local_addr(), timeout).unwrap();
     stream.set_read_timeout(Some(timeout)).unwrap();
@@ -558,7 +558,7 @@ fn a_completed_unmount_can_seal_without_an_extra_rpc() {
 fn only_replies_to_complete_matching_umnt_requests_count() {
     use layerfs_nfs::protocol::xdr::Writer;
     let fixture = Fixture::open("observed");
-    let mut server = fixture.start(config()).unwrap();
+    let server = fixture.start(config()).unwrap();
     let mut peer = Client::connect(server.local_addr(), 501, 20);
     let root = peer.mnt("/work");
     assert!(!root.is_empty());

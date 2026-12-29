@@ -61,7 +61,7 @@ impl Service {
                             value.workspace.clone(),
                             value.snapshot.clone(),
                             value.activity(),
-                            value.kernel.block(),
+                            value.mount_status(),
                             value.broken(),
                             value.retirement.is_some(),
                         ))

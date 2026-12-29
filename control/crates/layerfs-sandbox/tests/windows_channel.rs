@@ -3,7 +3,7 @@
 use layerfs_history::WorkspaceId;
 use layerfs_protocol::{
     daemon::{
-        Answer, Call, Reply, Request, TeardownCustody, TeardownStage, WindowsNfsEndpoint,
+        Answer, Call, ControlCode, ControlRefusal, Reply, Request, WindowsNfsEndpoint,
         WindowsNfsReply, WindowsNfsStep as Step, WorkspaceToken,
     },
     duplex,
@@ -379,42 +379,34 @@ fn a_lost_reply_remains_an_attempt_and_is_not_replayed() {
     quarantine(Step::Finish(6), None, false, ControlPhase::Receive);
 }
 
-fn retained(token: WorkspaceToken) -> Reply {
-    Reply::Retained(Box::new(TeardownCustody {
-        token,
-        stage: TeardownStage::Detach,
-        detached: false,
-        work: None,
-        detail: "not drained".into(),
-        forced: None,
-        force_admitted: false,
-    }))
-}
 #[test]
-fn a_retained_reply_belongs_to_exactly_one_binding() {
+fn an_unknown_close_keeps_the_original_request_and_checks_correlation() {
+    let refused = || {
+        Reply::Refused(ControlRefusal {
+            code: ControlCode::Unknown,
+            phase: "windows:detach".into(),
+            moved: None,
+            published: None,
+            detail: "not drained".into(),
+        })
+    };
     let step = Step::Detached {
         letter: b'Y',
         mount: 6,
     };
-    let (mut control, server) = channel(step, Some(retained(token())), false);
+    let (mut control, server) = channel(step, Some(refused()), false);
     let failure = WorkspaceApi::from_control(&mut control)
         .windows_nfs(token(), step)
         .unwrap_err();
-    assert!(
-        matches!(failure.cause,OperationCause::Retained(held) if held.token==token()&&!held.detached&&!held.force_admitted)
-    );
+    assert!(matches!(failure.request, Request::WindowsNfs(actual)
+        if actual.token == token() && actual.step == step));
+    assert!(matches!(failure.cause, OperationCause::Remote(r)
+        if r.code == ControlCode::Unknown && r.phase == "windows:detach"
+        && r.detail == "not drained" && r.published.is_none()));
     assert!(!control.is_failed());
     drop(control);
     server.join().unwrap();
-    quarantine(
-        step,
-        Some(retained(WorkspaceToken {
-            namespace: 8,
-            ..token()
-        })),
-        false,
-        ControlPhase::Validate,
-    );
+    quarantine(step, Some(refused()), true, ControlPhase::Validate);
 }
 
 #[path = "../../../../engine/crates/layerfs-nfs/tests/support/client.rs"]

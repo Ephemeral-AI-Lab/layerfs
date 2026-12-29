@@ -250,7 +250,7 @@ impl Table {
 /// One kernel mount served over NFS: its ports and its synthetic kernel state.
 pub struct Kernel {
     pub(super) services: Arc<dyn MountServices>,
-    pub(super) fence: Fence,
+    pub(crate) fence: Fence,
     #[cfg(windows)]
     pub(super) windows_unc: bool,
     pub(super) mount: KernelMount,
@@ -276,7 +276,7 @@ pub struct Kernel {
     pub(super) cookies_held: usize,
     /// References collected, handles resolved again, and resolutions that
     /// found another serial or none (stale), over the export's life.
-    pub(super) collected: AtomicU64,
+    pub(crate) collected: AtomicU64,
     pub(super) resolved: AtomicU64,
     pub(super) unresolved: AtomicU64,
     /// Silly renames served as unlinks, and creations refused by name.

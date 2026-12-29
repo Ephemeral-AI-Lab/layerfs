@@ -35,24 +35,51 @@ impl KernelSession {
         Ok(Detach::Detached)
     }
 
-    /// Bounded finish after a verified plain detach, with one abort+stop
-    /// fallback for copied mount namespaces and [`Drained::pending`] handoff.
+    /// One finish after verified detach. Only plain detach may still need
+    /// an abort when requests outlive the first wait.
     pub fn drain_detached(mut self) -> Box<Drained> {
         self.invalidator = None;
-        if self.removed.is_none() {
-            self.removed = Some(self.remove_directory());
-        }
+        let removed = self.remove_directory();
         let mut quiesced = self.quiesce_until(Instant::now() + self.drain_wait);
-        if quiesced.is_none() {
+        if quiesced.is_none() && !self.forced_attempted {
             self.abort_and_stop();
             quiesced = self.quiesce_until(Instant::now() + self.drain_wait);
         }
-        self.finish_drained(quiesced)
+        let forced = self.forced();
+        let failed_demands = self.fence.failed_demands();
+        let (work, outcome, pending) = if let Some(work) = quiesced {
+            let outcome = self.owner.and_then(|owner| owner.join().ok());
+            if let Some(watcher) = self.watcher {
+                let _ = watcher.join();
+            }
+            let _ = self.queue.finish();
+            (work, outcome, None)
+        } else {
+            let work = self.queue.work().unwrap_or_default();
+            let pending = PendingCleanup {
+                owner: self.owner,
+                watcher: self.watcher,
+                queue: self.queue,
+                directory: self.directory.clone(),
+            };
+            (work, None, Some(pending))
+        };
+        Box::new(Drained {
+            mount: self.mount,
+            directory: self.directory,
+            outcome,
+            work,
+            opcodes: self.accounting.observe(),
+            removed,
+            forced,
+            failed_demands,
+            pending,
+        })
     }
 
     /// Waits up to `deadline` for active requests to reach zero and every
     /// receive loop to reach `SessionPhase::Joined`.
-    pub(super) fn quiesce_until(&self, deadline: Instant) -> Option<MountWork> {
+    fn quiesce_until(&self, deadline: Instant) -> Option<MountWork> {
         match self.queue.wait_quiescent(deadline) {
             Ok(work) if work.active == 0 => {}
             _ => return None,
@@ -73,62 +100,9 @@ impl KernelSession {
         }
     }
 
-    /// Completes a detached session synchronously when `quiesced` is `Some`,
-    /// or hands remaining join/lane handles to [`PendingCleanup`] when a
-    /// worker stayed blocked past `drain_wait`.
-    pub(super) fn finish_drained(mut self, quiesced: Option<MountWork>) -> Box<Drained> {
-        let removed = self
-            .removed
-            .take()
-            .unwrap_or_else(|| self.remove_directory());
-        let forced = self.forced();
-        let failed_demands = self.fence.failed_demands();
-        if let Some(work) = quiesced {
-            if let Some(owner) = self.owner.take() {
-                if let Ok(outcome) = owner.join() {
-                    self.outcome = Some(outcome);
-                }
-            }
-            if let Some(watcher) = self.watcher.take() {
-                let _ = watcher.join();
-            }
-            let _ = self.queue.finish();
-            return Box::new(Drained {
-                mount: self.mount,
-                directory: self.directory,
-                outcome: self.outcome,
-                work,
-                opcodes: self.accounting.observe(),
-                removed,
-                forced,
-                failed_demands,
-                pending: None,
-            });
-        }
-        let work = self.queue.work().unwrap_or_default();
-        let opcodes = self.accounting.observe();
-        let pending = PendingCleanup {
-            owner: self.owner.take(),
-            watcher: self.watcher.take(),
-            queue: self.queue,
-            directory: self.directory.clone(),
-        };
-        Box::new(Drained {
-            mount: self.mount,
-            directory: self.directory,
-            outcome: None,
-            work,
-            opcodes,
-            removed,
-            forced,
-            failed_demands,
-            pending: Some(pending),
-        })
-    }
-
     /// The one removal of a directory this session created; an adopted one
     /// is kept.
-    pub(super) fn remove_directory(&self) -> std::io::Result<()> {
+    fn remove_directory(&self) -> std::io::Result<()> {
         let Some(directory) = &self.owned_directory else {
             return Ok(());
         };

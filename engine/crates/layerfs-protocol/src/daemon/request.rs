@@ -752,8 +752,6 @@ pub enum Reply {
     Ready(Box<crate::daemon::mount::ReadyMount>),
     /// Registry observation for Locate; never a replayed Mount or Attach.
     Located(Box<WorkspaceStatus>),
-    /// A terminal operation stopped after effects with its custody retained.
-    Retained(Box<crate::daemon::mount::TeardownCustody>),
     /// Forced terminal close acknowledged with its dispositions and cleanup state.
     ForceUnmounted(Box<crate::daemon::forced::ForceUnmounted>),
     /// The answer to a traced observation: the operation's own reply,

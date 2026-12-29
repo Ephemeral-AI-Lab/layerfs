@@ -45,8 +45,15 @@ impl Running {
         Self::hello(process, connection)
     }
     fn pair(url: &str, schema: &str, dir: &Path) -> (Self, Connection) {
-        let (process, [connection, mut second]) =
+        let (process, connections) =
             super::fixture::launch_connections(&test_daemon(), url, schema, dir, (501, 20));
+        Self::hello_pair(process, connections)
+    }
+
+    fn hello_pair(
+        process: Process,
+        [connection, mut second]: [Connection; 2],
+    ) -> (Self, Connection) {
         // Satisfy both first-record deadlines before doing any Store work.
         let first_call = Call {
             id: 1,
@@ -617,6 +624,21 @@ fn two_discovery_slots_separate_mounts_and_release_both_transports() {
     app.process.terminate();
 }
 
+#[test]
+#[ignore = "private NTFS or PostgreSQL Store and loopback TCP and UDP 111"]
+fn interrupted_unc_retains_binding_and_refuses_commit() {
+    let (store, branch) = crate::test_store::seed("nfs_interrupt", "main");
+    let dir = std::env::temp_dir().join(format!("win-nfs-{}-unc", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let slot = dir.join("interrupted");
+    let (process, connections) =
+        super::fixture::launch_store(&test_daemon(), store, &slot, (501, 20));
+    let (mut app, observer) = Running::hello_pair(process, connections);
+    interrupted_export(&mut app, observer, branch, &slot, None);
+    app.process.terminate();
+    println!("CHECK interrupted UNC retained binding refused Commit unchanged head");
+}
+
 // The library can leave a refused seal open. The daemon has already
 // withdrawn discovery. Losing a record there must retain the binding.
 fn interrupted_export(
@@ -626,7 +648,6 @@ fn interrupted_export(
     dir: &Path,
     letter: Option<u8>,
 ) {
-    use layerfs_protocol::daemon::TeardownStage;
     let token = app.bind(branch, 85);
     let Reply::Status(before) = app.call(Request::Status(token)) else {
         panic!("missing initial status")
@@ -660,20 +681,29 @@ fn interrupted_export(
     };
     assert!(matches!(
         app.call(direct(token, close)),
-        Reply::Retained(c) if c.token == token && c.stage == TeardownStage::Detach && !c.detached
+        Reply::Refused(r) if r.code == ControlCode::Unknown
+            && r.phase == "windows:detach" && r.published.is_none()
     ));
-    assert!(matches!(app.call(publish(token)),
-        Reply::Refused(r) if r.code == ControlCode::Unknown && r.published.is_none()));
-    // The Unknown reply ends the original control connection. Inspect
-    // custody through the second authenticated connection. Never resend
-    // a close or a Commit.
+    // Unknown ends the original control connection. Use the independent
+    // authenticated observer. Never send a second close.
     app.connection = observer;
     app.sequence = 1;
     let Reply::Status(after) = app.call(Request::Status(token)) else {
         panic!("missing retained status")
     };
     assert_eq!(after.activity, Activity::Uncertain);
-    assert_eq!(after.kernel.unwrap().phase, MountPhase::Retained);
+    assert_eq!(after.token, token);
+    let held = after.kernel.unwrap();
+    assert_eq!(held.phase, MountPhase::Attaching);
+    assert!(!held.detached && held.ready.is_none());
+    assert!(after
+        .broken
+        .as_deref()
+        .unwrap()
+        .contains("Windows NFS client"));
+    assert!(matches!(app.call(publish(token)),
+        Reply::Refused(r) if r.code == ControlCode::Unknown
+            && r.phase == "windows:detach" && r.published.is_none()));
     assert!(after.published.is_none());
     assert_eq!(
         before.binding.branch.head_commit,

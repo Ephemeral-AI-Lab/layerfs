@@ -10,7 +10,7 @@ pub use drain::Detach;
 pub(crate) use invalidate::Deferred;
 pub use invalidate::Invalidator;
 pub use state::{
-    AttachFailure, AttachPhase, AttachRemainder, Drained, Forced, KernelSession, PendingCleanup,
-    SessionConfig, SessionFacts, SessionObserver, StillMounted, RECEIVE_LOOPS,
+    AttachFailure, AttachPhase, Drained, Forced, KernelSession, PendingCleanup, SessionConfig,
+    SessionFacts, SessionObserver, StillMounted, RECEIVE_LOOPS,
 };
 pub(crate) use writeout::Writeouts;

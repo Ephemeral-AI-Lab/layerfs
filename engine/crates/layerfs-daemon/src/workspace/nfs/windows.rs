@@ -2,8 +2,7 @@
 //! admission until its local controller has finished the client and drained
 //! this export. No Windows drive mapping or kernel Ready receipt is inferred.
 use super::{
-    custody::ExportKept,
-    export::{kernel_failure, prepare_root, Stop},
+    export::{prepare_root, Stop},
     helper::export_path,
 };
 use crate::store::BoundWorkspace;
@@ -16,8 +15,8 @@ use crate::workspace::{
 use layerfs_nfs::{ExportConfig, Released, Server};
 use layerfs_overlay::KernelMount;
 use layerfs_protocol::daemon::{
-    Activity, ControlCode, Reply, TeardownStage, WindowsCommit, WindowsNfsControl,
-    WindowsNfsEndpoint, WindowsNfsReply, WindowsNfsStep, WorkspaceToken,
+    Activity, ControlCode, Reply, WindowsCommit, WindowsNfsControl, WindowsNfsEndpoint,
+    WindowsNfsReply, WindowsNfsStep, WorkspaceToken,
 };
 use std::{
     net::{SocketAddr, TcpListener},
@@ -98,7 +97,7 @@ impl Service {
                 "a kernel route is already configured",
             ));
         }
-        let workspace = self.admit_export(token)?;
+        let workspace = self.admit_attach(token, false)?;
         self.guard_custody(token, || {
             self.prepare_windows_admitted(token, workspace, access, (uid, gid), host, target)
                 .map_err(|stop| self.settle_export_failure(token, stop))
@@ -129,6 +128,12 @@ impl Service {
             let mut config = ExportConfig::writable(path, uid, gid);
             config.read_only = access == WindowsNfsAccess::ReadOnly;
             config.windows_client = target != Target::Direct;
+            let fenced = Arc::downgrade(&workspace);
+            config.on_fence = Some(Arc::new(move || {
+                if let Some(workspace) = fenced.upgrade() {
+                    workspace.revoke_publication();
+                }
+            }));
             let start = if target == Target::Unc {
                 Server::start_windows_unc
             } else {
@@ -145,30 +150,25 @@ impl Service {
             self.unwind_export(
                 &workspace,
                 mount,
-                None,
-                kernel_failure(ControlCode::Failed, "attach:export", error.to_string()),
+                Failure::kernel(ControlCode::Failed, "attach:export", error.to_string()),
             )
         })?;
         if target != Target::Direct {
             if let Err(error) = server.publish_port(111) {
                 let released = server.shutdown();
                 if !server.joined() || released.retained != 0 {
-                    return Err(Stop::Retained(Box::new(ExportKept {
-                        ready: None,
-                        stage: TeardownStage::Requests,
-                        detail: "Windows NFS discovery startup could not release the export".into(),
-                        work: None,
-                        exported: None,
-                        evidence: Box::new((mount, released, error)),
-                        forced: None,
-                        helper_ended: false,
-                    })));
+                    let failure = self.retain_windows(
+                        token,
+                        "windows:requests",
+                        "Windows NFS discovery startup could not release the export",
+                        Box::new((mount, released, error)),
+                    );
+                    return Err(Stop::Broken(Kernel::Unattached, failure));
                 }
                 return Err(self.unwind_export(
                     &workspace,
                     mount,
-                    Some(released),
-                    kernel_failure(ControlCode::Failed, "attach:portmapper", error.to_string()),
+                    Failure::kernel(ControlCode::Failed, "attach:portmapper", error.to_string()),
                 ));
             }
         }
@@ -180,12 +180,18 @@ impl Service {
                     .lock()
                     .map_err(|_| Failure::Poisoned)
                     .and_then(|mut entries| {
-                        bound_mut(&mut entries, token)?.attached = true;
+                        bound_mut(&mut entries, token)?.windows.served = true;
                         Ok(())
                     });
             if let Err(failure) = mark {
-                let released = server.stop();
-                return Err(self.unwind_export(&workspace, mount, Some(released), failure));
+                let evidence = server.interrupt();
+                let kept = self.retain_windows(
+                    token,
+                    "windows:admission",
+                    "Windows NFS registration failed after serving began",
+                    Box::new((mount, evidence, failure)),
+                );
+                return Err(Stop::Broken(Kernel::Unattached, kept));
             }
         }
         Ok(WindowsNfs {
@@ -232,7 +238,7 @@ impl WindowsNfs<'_> {
             // A request can still be inside the filesystem. Stop the
             // transport and retain the kernel without joining that request.
             return Err(self.keep(
-                TeardownStage::Detach,
+                "windows:detach",
                 "Windows NFS client did not finish",
                 Box::new((self.mount, server.interrupt(), error)),
             ));
@@ -240,7 +246,7 @@ impl WindowsNfs<'_> {
         let released = server.shutdown();
         if !server.joined() || released.retained != 0 {
             return Err(self.keep(
-                TeardownStage::Requests,
+                "windows:requests",
                 "Windows NFS drain incomplete",
                 Box::new((self.mount, released)),
             ));
@@ -249,7 +255,7 @@ impl WindowsNfs<'_> {
             owner.kernel_revoke(route, self.mount)
         }) {
             return Err(self.keep(
-                TeardownStage::Revoke,
+                "windows:revoke",
                 "Windows NFS engine revoke failed",
                 Box::new((self.mount, released, failure)),
             ));
@@ -261,36 +267,68 @@ impl WindowsNfs<'_> {
             .settle(self.token, Kernel::Unattached, Work::Idle);
         Ok(released)
     }
-    fn keep(
-        &self,
-        stage: TeardownStage,
-        detail: &str,
-        evidence: Box<dyn std::fmt::Debug + Send>,
-    ) -> Failure {
-        self.service.settle_kept(
+    fn keep(&self, phase: &'static str, detail: &'static str, evidence: Evidence) -> Failure {
+        let failure = self
+            .service
+            .retain_windows(self.token, phase, detail, evidence);
+        self.service.settle(
             self.token,
-            ExportKept {
-                ready: None,
-                stage,
-                detail: detail.into(),
-                work: None,
-                exported: None,
-                evidence,
-                forced: None,
-                helper_ended: false,
-            },
-        )
+            Kernel::Unattached,
+            Work::Broken { local: false },
+        );
+        failure
     }
 }
 impl Drop for WindowsNfs<'_> {
     fn drop(&mut self) {
         if let Some(server) = self.server.take() {
             self.keep(
-                TeardownStage::Detach,
+                "windows:detach",
                 "Windows NFS client completion unknown",
                 Box::new((self.mount, server.interrupt())),
             );
         }
+    }
+}
+
+type Evidence = Box<dyn std::fmt::Debug + Send>;
+
+/// The binding owns the endpoint and any interrupted kernel. Successful
+/// closure clears Attach admission, but the dirty check still applies.
+#[derive(Default)]
+pub(crate) struct Attachment {
+    pub(in crate::workspace) served: bool,
+    pub(in crate::workspace) pending: Option<Arc<Direct>>,
+    retained: Option<(layerfs_protocol::daemon::ControlRefusal, Evidence)>,
+}
+impl Attachment {
+    pub(in crate::workspace) fn fenced(&self) -> Option<String> {
+        self.pending.as_ref()?.server.fenced()
+    }
+
+    pub(in crate::workspace) fn retained(
+        &self,
+    ) -> Option<&layerfs_protocol::daemon::ControlRefusal> {
+        self.retained.as_ref().map(|(refusal, _)| refusal)
+    }
+}
+impl Service {
+    fn retain_windows(
+        &self,
+        token: WorkspaceToken,
+        phase: &'static str,
+        detail: &'static str,
+        evidence: Evidence,
+    ) -> Failure {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let failure = Failure::kernel(ControlCode::Unknown, phase, detail);
+        if let Ok(binding) = bound_mut(&mut entries, token) {
+            let mut refusal = failure.wire();
+            refusal.published = binding.published.clone();
+            let (original, _) = binding.windows.retained.get_or_insert((refusal, evidence));
+            return Failure::Custody(Box::new(original.clone()));
+        }
+        failure
     }
 }
 
@@ -308,16 +346,18 @@ impl crate::workspace::registry::Binding {
     /// Installation succeeded locally, but the Windows reader still
     /// needs to drain. Only status and verified close are safe here.
     pub(in crate::workspace) fn windows_needs_close(&self) -> bool {
-        self.pending_nfs
+        self.windows
+            .pending
             .as_ref()
             .is_some_and(|active| active.stale.load(Ordering::Acquire))
     }
 
     fn windows_writer(&self, request: &WindowsCommit) -> Result<&Arc<Direct>, Failure> {
-        self.pending_nfs
+        self.windows
+            .pending
             .as_ref()
             .filter(|active| {
-                matches!(self.kernel, Kernel::Attaching)
+                self.attaching()
                     && active.target == Target::Unc
                     && active.mount.owner_id() == request.mount
                     && !active.server.read_only()
@@ -371,7 +411,8 @@ impl Service {
         let active = {
             let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
             crate::workspace::registry::bound(&entries, token)?
-                .pending_nfs
+                .windows
+                .pending
                 .clone()
         };
         let Some(active) = active else {
@@ -379,7 +420,7 @@ impl Service {
         };
         active.stale.store(true, Ordering::Release);
         active.server.installed().map_err(|error| {
-            kernel_failure(ControlCode::Failed, "commit:invalidate", error.to_string())
+            Failure::kernel(ControlCode::Failed, "commit:invalidate", error.to_string())
         })?;
         active.observe_new_grant(token)?;
         active.stale.store(false, Ordering::Release);
@@ -401,9 +442,9 @@ impl Service {
             WindowsNfsStep::ObserveUnc(mount) | WindowsNfsStep::ForRename(mount) => {
                 let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
                 let binding = crate::workspace::registry::bound(&entries, token)?;
-                let Some(active) = binding.pending_nfs.as_ref().filter(|active| {
+                let Some(active) = binding.windows.pending.as_ref().filter(|active| {
                     binding.activity() == Activity::Attaching
-                        && matches!(binding.kernel, Kernel::Attaching)
+                        && binding.attaching()
                         && active.target == Target::Unc
                         && active.mount.owner_id() == mount
                 }) else {
@@ -455,8 +496,8 @@ impl Service {
                     let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
                     let binding = bound_mut(&mut entries, token)?;
                     if binding.activity() != Activity::Attaching
-                        || !matches!(binding.kernel, Kernel::Attaching)
-                        || !binding.pending_nfs.as_ref().is_some_and(|active| {
+                        || !binding.attaching()
+                        || !binding.windows.pending.as_ref().is_some_and(|active| {
                             active.mount.owner_id() == mount
                                 && active.target == target
                                 // A client can already have the root handle.
@@ -470,9 +511,13 @@ impl Service {
                             "Windows NFS attachment not current",
                         ));
                     }
-                    let active = binding.pending_nfs.take().expect("checked under admission");
+                    let active = binding
+                        .windows
+                        .pending
+                        .take()
+                        .expect("checked under admission");
                     let active = Arc::try_unwrap(active).map_err(|shared| {
-                        binding.pending_nfs = Some(shared);
+                        binding.windows.pending = Some(shared);
                         Failure::Rejected(ControlCode::Busy, "Windows export in use")
                     })?;
                     WindowsNfs {
@@ -521,15 +566,15 @@ impl Service {
                     let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
                     let binding = bound_mut(&mut entries, token)?;
                     if binding.activity() != Activity::Attaching
-                        || !matches!(binding.kernel, Kernel::Attaching)
-                        || binding.pending_nfs.is_some()
+                        || !binding.attaching()
+                        || binding.windows.pending.is_some()
                     {
                         return Err(Failure::Rejected(
                             ControlCode::Unknown,
                             "Windows NFS admission changed",
                         ));
                     }
-                    binding.pending_nfs = Some(Arc::new(Direct {
+                    binding.windows.pending = Some(Arc::new(Direct {
                         mount,
                         target,
                         server: active.server.take().expect("prepared export"),
@@ -557,7 +602,7 @@ impl Direct {
     // answer. Another client could send UMNT or obtain a grant too.
     fn observe_new_grant(&self, token: WorkspaceToken) -> Result<(), Failure> {
         let server = &self.server;
-        let failed = |why| kernel_failure(ControlCode::Failed, "commit:invalidate", why);
+        let failed = |why| Failure::kernel(ControlCode::Failed, "commit:invalidate", why);
         let host = WindowsNfsEndpoint::unc_host(token);
         let share = server
             .path()
@@ -611,7 +656,7 @@ impl Direct {
         let server = &self.server;
         let host = WindowsNfsEndpoint::unc_host(token);
         if !server.mount_replied() || !server.serving() || server.local_addr().ip() != host {
-            return Err(kernel_failure(
+            return Err(Failure::kernel(
                 ControlCode::Busy,
                 PHASE,
                 "no live UNC grant",
@@ -629,7 +674,7 @@ impl Direct {
                 _ if error.raw_os_error() == Some(32) => ControlCode::Busy,
                 _ => ControlCode::Failed,
             };
-            kernel_failure(
+            Failure::kernel(
                 code,
                 PHASE,
                 format!(
@@ -640,9 +685,9 @@ impl Direct {
         })?;
         server
             .close_files()
-            .map_err(|failure| kernel_failure(ControlCode::Failed, PHASE, failure.to_string()))?;
+            .map_err(|failure| Failure::kernel(ControlCode::Failed, PHASE, failure.to_string()))?;
         if !server.serving() {
-            return Err(kernel_failure(
+            return Err(Failure::kernel(
                 ControlCode::Failed,
                 PHASE,
                 "UNC export stopped",

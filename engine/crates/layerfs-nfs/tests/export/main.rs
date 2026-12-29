@@ -13,6 +13,8 @@ mod daemon;
 #[cfg(unix)]
 mod directory_link_count_cases;
 #[cfg(unix)]
+mod fence;
+#[cfg(unix)]
 mod held_write;
 #[cfg(unix)]
 mod inode;

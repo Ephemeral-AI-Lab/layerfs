@@ -20,6 +20,32 @@ fn a_finished_check_or_error_wins_even_at_the_deadline() {
     assert_eq!(process::wait::<u8, _>(now, pause, || Err(4)), Err(4));
 }
 
+#[cfg(windows)]
+#[test]
+fn winsock_accept_errors_keep_their_log_names() {
+    for (errno, name) in [(10024, "WSAEMFILE"), (10055, "WSAENOBUFS")] {
+        assert_eq!(
+            accept::passing(&io::Error::from_raw_os_error(errno)),
+            Some(name)
+        );
+    }
+    for (kind, name) in [
+        (io::ErrorKind::ConnectionReset, "ConnectionReset"),
+        (io::ErrorKind::ConnectionAborted, "ConnectionAborted"),
+        (io::ErrorKind::Interrupted, "Interrupted"),
+    ] {
+        assert_eq!(accept::passing(&io::Error::from(kind)), Some(name));
+    }
+    for kind in [
+        io::ErrorKind::InvalidInput,
+        io::ErrorKind::PermissionDenied,
+        io::ErrorKind::AddrInUse,
+    ] {
+        assert_eq!(accept::passing(&io::Error::from(kind)), None);
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn transient_accept_errors_keep_their_log_names() {
     use nix::libc;

@@ -130,7 +130,9 @@ impl Directory {
                 success(out);
                 program::filesystem(op, out);
             }
-            2 | 7..=15 | 21 => program::read_only(op, out),
+            2 | 7..=15 | 21 => {
+                program::failed(op, Status::RoFs, out);
+            }
             _ => return Err(Accept::ProcedureUnavailable),
         }
         Ok(Answer::Other)
