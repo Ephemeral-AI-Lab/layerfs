@@ -71,7 +71,7 @@ worker frame keeps them, and `refusal::value` lifts them out.
 | `StaleStore` | the Store was replaced or moved under this handle; nothing on it is read or written | [`src/lookup.rs`](../../../../engine/crates/layerfs-store-service/src/lookup.rs), [`sqlite/lifecycle/identity.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/identity.rs) |
 | `Exists`, `NameTaken`, `ReservedName` | a name is taken or reserved; a database already connected | [`postgresql/connect.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/connect.rs), [`history/branch.rs`](../../../../engine/crates/layerfs-store-service/src/history/branch.rs) |
 | `InUse` | held: running Sandboxes, processes with the Store open, Stores on a machine | [`cache.rs`](../../../../control/crates/layerfs-store/src/admin/open/cache.rs), [`inventory.rs`](../../../../control/crates/layerfs-sandbox/src/status/inventory.rs) |
-| `Busy` | another operation runs on the entity (`detail {entity, phase, op}`) or an ended one whose end cannot be proved (a worker's compaction or Init that may still run: its `op` is kept, and a lease or mount goes on without settling it), no daemon connection came free, or a Store's writable open met SQLite's busy lock before any effect (the open wrote nothing, so the caller may repeat the call); nothing was attempted. Also a file change the Store refused at its inode reservation, Save, merge or publication: the Branch did not change, and the caller may retry | [`intent.rs`](../../../../control/crates/layerfs-home/src/record/intent.rs), [`channel/pool.rs`](../../../../control/crates/layerfs-sandbox/src/route/daemon/channel/pool.rs), [`service.rs`](../../../../engine/crates/layerfs-store-service/src/service.rs), [`mutation.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/mutation.rs), [`run.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/run.rs) |
+| `Busy` | another operation runs on the entity (`detail {entity, phase, op}`) or an ended one whose end cannot be proved (a worker's compaction or Init that may still run: its `op` is kept, and a lease or mount goes on without settling it), no daemon connection came free, or a Store's writable open met SQLite's busy lock before any effect (the open wrote nothing, so the caller may repeat the call); nothing was attempted. Also a file change, a `branch.merge` or a `branch.publish` the Store refused at its inode reservation, Save, merge or publication: no head moved, and the caller may retry | [`intent.rs`](../../../../control/crates/layerfs-home/src/record/intent.rs), [`channel/pool.rs`](../../../../control/crates/layerfs-sandbox/src/route/daemon/channel/pool.rs), [`service.rs`](../../../../engine/crates/layerfs-store-service/src/service.rs), [`mutation.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/mutation.rs), [`run.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/run.rs) |
 | `Unresolved` | an earlier `project.init`/`project.delete` or `store.remove` operation ended `Unknown` and its process is gone; dead Store move/compact/upgrade and machine (`create`/`remove`/`start`/`stop`) `op`s settle into `last_op` on the next write instead. The engine's admission answers it for an operation **marked uncertain** — its outcome is unknown and its owner may still run; the flag alone decides, not the owner's liveness. SQLite and PostgreSQL share that rule, and on PostgreSQL a Store-scope GC intent (compaction) with no `gc_op` row reaches it too | [`intent.rs`](../../../../control/crates/layerfs-home/src/record/intent.rs), [`gc/admission/intents.rs`](../../../../engine/crates/layerfs-persistence/src/gc/admission/intents.rs), [`lookup.rs`](../../../../engine/crates/layerfs-store-service/src/lookup.rs) |
 | `Conflict`, `HeadMoved` | a merge or Commit conflict, or the Branch head moved; for `backup.restore`, the Store changed since its last transfer or holds what the file lacks; for a dead `op`'s settle (Store, project or machine), the record changed between the settle's one decision and its one write (nothing written, the `op` kept for the next call); for `project.hide_path`, a head moved, or a Branch appeared at an unchecked node, between the call's check of the path and its marker's write (nothing written); for `branch.fork --at`, `from`'s head or the project epoch changed during ancestry verification (no Branch created) | [`daemon/refusal.rs`](../../../../control/crates/layerfs-sandbox/src/route/daemon/refusal.rs), [`src/lookup.rs`](../../../../engine/crates/layerfs-store-service/src/lookup.rs), [`gc/admission/removal.rs`](../../../../engine/crates/layerfs-persistence/src/gc/admission/removal.rs) |
 | `Dirty`, `MountsActive` | The SDK retains `Dirty` for historical answers. Unmount discards uncommitted edits. `project.delete` while a Workspace of the project is mounted (`sandbox.remove` without `--force` while one is mounted is `InUse` itself) | [`daemon/refusal.rs`](../../../../control/crates/layerfs-sandbox/src/route/daemon/refusal.rs), [`delete/run.rs`](../../../../control/crates/layerfs-store/src/data/project/delete/run.rs), [`remove.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/remove.rs) |
@@ -159,7 +159,9 @@ The CLI refuses a wrong command line itself, with exit 2, before any call
 A file call that committed, a merge, `branch.publish`, `branch.remove` and
 `project.init` answer the change they published. A definite refusal of what
 they still clean up afterwards, their own `gc_intent` row and a file call's
-private Workspace, never replaces that answer (#1415). A merge,
+private Workspace, never replaces that answer (#1415). Nor does a failed read
+of the publications a forced `branch.publish` replaced: the Store's answer then
+lists none of them and says that there are more. A merge,
 `branch.publish`, `branch.remove` or `project.init` whose release has an
 unknown outcome is `Unknown`, naming its operation
 ([`gc_admission.rs`](../../../../engine/crates/layerfs-store-service/src/history/gc_admission.rs)
@@ -190,6 +192,19 @@ that failed after it published (`published: true`), a lost answer and a panic.
 The first keeps its private Workspace, unless PostgreSQL lost the reply, the
 backend is proven gone and the mount intent was released; that one and the
 second close it.
+`branch.merge` (with `units` too) and `branch.publish` follow the same rule.
+Each looks up its sides, saves a tree and then moves one head with one history
+write. When the Store refuses a step before that write, no head moved, and the
+refusal has the Store's own cause: `Busy` for a busy Store, `Capacity` for a
+full one, `Failed` for any other, a lookup or an object write whose reply was
+lost included.
+The same call may be repeated. `Unknown` is left to a lost reply of the
+history write itself, a lost registration or release of the call's
+`gc_intent` row, a lost answer and a panic
+([`src/lookup.rs`](../../../../engine/crates/layerfs-store-service/src/lookup.rs)
+`storage_failure`, `port_failure`, `before`;
+[`history/merge_units.rs`](../../../../engine/crates/layerfs-store-service/src/history/merge_units.rs)
+`step_failure`).
 After an `Unknown` from `project.init` on a worker, a staged copy left by
 `send` `Unknown` (or `install` `Unavailable`) is recorded as an `init_staged`
 leftover and cleaned by `project.delete` or `store.remove` (the first failure
