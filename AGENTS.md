@@ -34,7 +34,7 @@ assignment. Earlier wording of these guides is in the
 | core | `layerfs-content`, `layerfs-history`, `layerfs-storage`, `layerfs-telemetry` | [core](core/AGENTS.md) |
 | engine | `layerfs-daemon`, `layerfs-fuse`, `layerfs-nfs`, `layerfs-os`, `layerfs-overlay`, `layerfs-persistence`, `layerfs-project`, `layerfs-protocol`, `layerfs-store-service`, `layerfs-vfs` | [engine](engine/AGENTS.md) |
 | control | entities `layerfs-home`, `layerfs-machine` (with its platform adapters), `layerfs-store` (with its backup buckets), `layerfs-sandbox` (with its backends), `layerfs-workspace`; and `layerfs-inspect` | [control](control/AGENTS.md) |
-| api | the call surface `layerfs-api`, the `layerfs` command `layerfs-cli`, the Node binding `layerfs-node`; the JavaScript packages under `api/` (the MCP server among them) | [API](api/AGENTS.md) |
+| api | the call surface `layerfs-api`, the `layerfs` command `layerfs-cli`, the Node binding `layerfs-node`, the optional Windows view `layerfs-shell` and the JavaScript packages under `api/` (the MCP server among them) | [API](api/AGENTS.md) |
 
 - **Dependencies point down:** `core < engine < control < api`, including dev
   dependencies and test includes; nothing in engine depends on control. The

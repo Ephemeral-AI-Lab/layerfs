@@ -517,6 +517,17 @@ class ProductBoundaryTests(unittest.TestCase):
             )
         )
 
+    def test_windows_shell_controller_allows_only_os_and_forbids_unsafe(self):
+        windows = '[package]\nname="layerfs-shell"\n' + "[target.'cfg(windows)'.dependencies]\n"
+        self.assertFalse(dependency_violations(windows + 'layerfs-os={path="../layerfs-os"}'))
+        for name in ("layerfs-api", "layerfs-protocol", "layerfs-sandbox", "layerfs-service"):
+            self.assertTrue(dependency_violations(windows + f'{name}={{path="../{name}"}}'))
+        entry = Path("api/crates/layerfs-shell/src/lib.rs")
+        safe = "#![forbid(unsafe_code)]\n"
+        self.assertFalse(unsafe_violations(entry, safe + "mod directory;"))
+        self.assertTrue(unsafe_violations(entry, "mod directory;"))
+        self.assertTrue(unsafe_violations(entry.with_name("directory.rs"), "fn edit() { unsafe { f(); } }"))
+
     def test_windows_service_depends_only_on_the_daemon_and_forbids_unsafe(self):
         package = '[package]\nname="layerfs-service"\n'
         windows = package + "[target.'cfg(windows)'.dependencies]\n"

@@ -72,7 +72,7 @@ enforces it.
 |  | [Doctor](control/doctor/README.md) | `layerfs-inspect` (node, tree, doctor) | Listing a home's nodes as one tree, checking each one's reach and usability, and reporting what is wrong with a proven remedy or none. |
 | [API](api/README.md) | [Calls](api/calls/README.md) | `layerfs-api` | The call table, its checks and the one dispatcher every front end goes through. |
 |  | [SDK](api/sdk/README.md) | `layerfs-api` | Every call a program can make, one page per call family. |
-|  | [Front ends](api/front-ends/README.md) | `layerfs-cli`, `layerfs-node` | The `layerfs` command, the Node addon and the MCP server, over the call table. |
+|  | [Front ends](api/front-ends/README.md) | `layerfs-cli`, `layerfs-node`, `layerfs-shell` | The command, Node and MCP front ends and the optional Windows Shell view for a controller. |
 
 ## Flows across layers
 

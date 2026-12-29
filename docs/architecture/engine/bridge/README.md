@@ -199,6 +199,12 @@ either reaching the other.
 
 ### Windows attachment records
 
+The [Windows Shell owner](../../api/front-ends/README.md#windows-shell-view)
+uses [process observation](../../../../engine/crates/layerfs-os/src/process/wait.rs)
+for child exit. A completed observation wins over the deadline. An error
+stops the wait immediately. The controller retains the original process
+handle and decides how to close it. Waiting never submits a file operation.
+
 The Windows controller uses numeric IPv4 loopback addresses. The [bounded
 resolver](../../../../engine/crates/layerfs-os/src/network.rs) accepts an
 IP literal before the deadline. It reports Unsupported for a host name
@@ -264,6 +270,7 @@ ends the operation before the identifier is used.
 
 | Test or example | Command | Platform | Shows |
 | --- | --- | --- | --- |
+| [`windows_wait.rs`](../../../../engine/crates/layerfs-os/tests/windows_wait.rs) | `cargo +1.85.1 test --locked -p layerfs-os --test windows_wait` | Windows | Final observation, error propagation and an expired deadline |
 | [`duplex.rs`](../../../../engine/crates/layerfs-protocol/tests/wire/duplex.rs) | `cargo +1.85.1 test --locked -p layerfs-protocol --test wire duplex` | Any (loopback TCP; ARMv8 AEAD flags on aarch64) | Records beyond one window with fixed buffers, wrong peer refused, corrupted records quarantine, EOF and fence outcomes |
 | [`admission.rs`](../../../../engine/crates/layerfs-protocol/tests/wire/admission.rs) | `cargo +1.85.1 test --locked -p layerfs-protocol --test wire admission` | Any | The 24-byte notice round-trips; any other record is never a notice |
 | [`control_records.rs`](../../../../engine/crates/layerfs-protocol/tests/wire/control_records.rs) | `cargo +1.85.1 test --locked -p layerfs-protocol --test wire control_records` | Any | Records keep exact identities and failure knowledge |

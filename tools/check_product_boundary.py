@@ -146,6 +146,7 @@ UNSAFE_FREE_CRATES = (
     "layerfs-service",
     "layerfs-api",
     "layerfs-cli",
+    "layerfs-shell",
     "layerfs-home",
     "layerfs-machine",
     "layerfs-store",
@@ -169,6 +170,7 @@ UNSAFE_ROOT_ATTR = {
     "layerfs-service": "#![forbid(unsafe_code)]",
     "layerfs-api": "#![forbid(unsafe_code)]",
     "layerfs-cli": "#![forbid(unsafe_code)]",
+    "layerfs-shell": "#![forbid(unsafe_code)]",
     "layerfs-home": "#![forbid(unsafe_code)]",
     "layerfs-machine": "#![forbid(unsafe_code)]",
     "layerfs-store": "#![forbid(unsafe_code)]",
@@ -180,6 +182,7 @@ UNSAFE_ROOT_ATTR = {
 # First-party production edges; third-party approvals and the locked graph are
 # checked separately. The combined SQLite adapter is the active provider.
 ALLOWED_DEPENDENCIES = {
+    "layerfs-shell": {"layerfs-os"},
     "layerfs-node": {"layerfs-api", "layerfs-protocol"},
     "layerfs-telemetry": set(),
     "layerfs-content": {"layerfs-telemetry"},
@@ -351,6 +354,7 @@ LAYER = {
     "layerfs-api": API,
     "layerfs-cli": API,
     "layerfs-node": API,
+    "layerfs-shell": API,
 }
 
 

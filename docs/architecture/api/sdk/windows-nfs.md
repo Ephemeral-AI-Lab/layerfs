@@ -173,6 +173,15 @@ whether a particular request reached the server. Inspect the original
 and destination names and keep custody on an uncertain outcome. Do not
 repeat the operation through another route.
 
+To offer F2 before any mutation, the trusted controller can open a
+[Windows Shell view](../front-ends/README.md#windows-shell-view) on one
+quiescent directory. Bind its callback to the original Workspace, mount
+and parent. Map a confirmed rename to `Decision::Renamed`, a definite
+`Exists` to `Occupied` and every uncertain answer to `Unconfirmed`.
+After an uncertain result close the view and inspect the attachment.
+The [companion](../../../../api/crates/layerfs-shell/README.md) is an
+explicit build. Neither Explorer nor the standard CLI starts it by default.
+
 The native command opens the source and sends just the new leaf name in
 [FILE_RENAME_INFORMATION](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information).
 It does not change Explorer or other Windows programs. The separately

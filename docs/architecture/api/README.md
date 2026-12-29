@@ -97,7 +97,7 @@ give each call's own arguments, answer and errors.
 | --- | --- |
 | [Calls](calls/README.md) | the table, checks, folder scope, dispatcher and call log; [errors and events](calls/errors-and-events.md); the [coverage matrix](calls/coverage.md) |
 | [SDK](sdk/README.md) | every call, one page per family, with JavaScript and CLI forms |
-| [Front ends](front-ends/README.md) | the `layerfs` command and packaging; the Node [binding](front-ends/bindings.md); the [MCP server](front-ends/mcp.md) |
+| [Front ends](front-ends/README.md) | the `layerfs` command and packaging; the Node [binding](front-ends/bindings.md); the [MCP server](front-ends/mcp.md) and the optional [Windows Shell view](front-ends/README.md#windows-shell-view) |
 
 The [api guide](../../../api/AGENTS.md) holds the binding rules for code in
 this layer; these pages explain the design.

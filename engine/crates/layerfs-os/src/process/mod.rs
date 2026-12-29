@@ -25,6 +25,8 @@ mod inherit;
 mod linux;
 mod retained;
 mod trim;
+#[cfg(windows)]
+mod wait;
 #[cfg(target_os = "macos")]
 pub use super::mount_table::mount_table;
 #[cfg(target_os = "macos")]
@@ -39,3 +41,5 @@ pub use inherit::close_inherited;
 pub use linux::{boot, processes, stat};
 pub use retained::Retained;
 pub use trim::{trim, TRIMS};
+#[cfg(windows)]
+pub use wait::wait;

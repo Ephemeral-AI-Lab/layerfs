@@ -12,8 +12,8 @@ The `layerfs` command, the Node binding and the MCP server: each turns its own i
 | | |
 | --- | --- |
 | Layer | [API](../README.md) |
-| Crates | `layerfs-cli`, `layerfs-node`; packages `@layerfs/cli`, `@layerfs/node`, `@layerfs/mcp` |
-| Source | [`api/crates/layerfs-cli/src`](../../../../api/crates/layerfs-cli/src), [`api/cli`](../../../../api/cli), [`api/scripts`](../../../../api/scripts); bindings and MCP on their pages |
+| Crates | `layerfs-cli`, `layerfs-node`, `layerfs-shell` and packages `@layerfs/cli`, `@layerfs/node`, `@layerfs/mcp` |
+| Source | [`api/crates/layerfs-shell/src`](../../../../api/crates/layerfs-shell/src), [`api/crates/layerfs-cli/src`](../../../../api/crates/layerfs-cli/src), [`api/cli`](../../../../api/cli), [`api/scripts`](../../../../api/scripts); bindings and MCP on their pages |
 | Uses | [Calls](../calls/README.md) |
 | Used by | shells, programs, MCP clients |
 | Flows | [A call, end to end](../../flows/call.md) |
@@ -58,6 +58,35 @@ calls it after every call); in the CLI only, `worker`, `help` and
 `--version`. The seven doctors are table calls of their families
 ([Doctors](../../control/doctor/README.md)); the 1.x `doctor` entry outside
 the table, in every front end, was removed with no alias.
+
+### Windows Shell view
+
+```text
+  Windows Shell view in layerfs-shell.exe
+     one directory, single selection, F2 then Enter
+             |
+             v
+  LayerFSView.dll  IShellView -> IFileOperation -> IShellFolder::SetNameOf
+             |
+             |  one named pipe for this logon
+             v
+  layerfs-shell.exe --serve   <-->   Directory in the controller
+                                            |
+                                            v
+                            existing Windows sibling rename call
+```
+
+| Stage | Behaviour | Source |
+| --- | --- | --- |
+| Open | The controller supplies a quiescent list of direct children or one Windows directory enumeration. The Rust owner creates a fresh private marker and starts the two foreground processes. Only the controller holds attachment authority. | [directory.rs](../../../../api/crates/layerfs-shell/src/directory.rs), [process.rs](../../../../api/crates/layerfs-shell/src/process.rs) |
+| Activate | The companion manifest selects its adjacent folder DLL. The host creates an Explorer Browser site, verifies the folder and asks it for its own Shell view. Opening a filesystem path in Explorer is a separate operation that can bind to the ordinary filesystem folder. | [component.xml](../../../../api/crates/layerfs-shell/component.xml), [host.h](../../../../api/crates/layerfs-shell/src/native/host.h) |
+| Edit | An unmodified F2 on a focused selection opens an inline editor. It selects the base name of a file or the entire directory name. Enter requests one sibling change. Escape and loss of focus discard the edit. | [view.h](../../../../api/crates/layerfs-shell/src/native/view.h) |
+| Confirm | The Shell transfer callback consumes one armed request. Success needs the exact replacement identifier and parent, a successful completion and no cancellation. The view updates the row only after confirmation. | [operation.h](../../../../api/crates/layerfs-shell/src/native/operation.h), [medium.h](../../../../api/crates/layerfs-shell/src/native/medium.h), [folder.cpp](../../../../api/crates/layerfs-shell/src/native/folder.cpp) |
+| Close | The owner can withdraw the view. Closing releases this client of the controller. Draining the NFS export, checking delivery, Commit and unmount remain independent steps. | [directory.rs](../../../../api/crates/layerfs-shell/src/directory.rs), [Windows UNC controller](../sdk/windows-nfs.md#one-write-and-commit) |
+
+See [building and using the view](../../../../api/crates/layerfs-shell/README.md).
+The DLL creates neither a global keyboard handler nor a menu. The host
+does not install a class or change the Windows filesystem rename path.
 
 ### The layerfs command
 
@@ -134,6 +163,8 @@ nine `quiet` calls write none.
 
 | Rule | Enforced by |
 | --- | --- |
+| The Shell transport accepts a single local client. Both components check medium integrity and effective non-administrator status. The per-logon pipe rejects remote and different-session clients. Its messages carry sequence numbers and leaves, with no Workspace token or UNC root. | [channel.h](../../../../api/crates/layerfs-shell/src/native/channel.h), [server.cpp](../../../../api/crates/layerfs-shell/src/native/server.cpp) |
+| A different view or a reused name cannot select an old item. A rename consumes one callback and never falls back to copy or delete. | [folder.cpp](../../../../api/crates/layerfs-shell/src/native/folder.cpp), [operation.h](../../../../api/crates/layerfs-shell/src/native/operation.h) |
 | Front ends add no behaviour beyond argument and output shape: each function is built from the table and calls the library once | [`run.rs`](../../../../api/crates/layerfs-cli/src/run.rs), [`index.js`](../../../../api/node/src/index.js) `bind`; the [coverage matrix](../calls/coverage.md) |
 | No call, argument or result name is written in a front end | [api guide](../../../../api/AGENTS.md); generated types and stubs |
 | Nothing is retried in a front end | [`run/call_json.rs`](../../../../api/crates/layerfs-api/src/dispatch/run/call_json.rs), [`run.rs`](../../../../api/crates/layerfs-cli/src/run.rs) |
@@ -147,6 +178,9 @@ nine `quiet` calls write none.
 
 | Limit or failure | Value or error | Source |
 | --- | --- | --- |
+| Shell directory | One snapshot of direct children in memory. Local marker under 260 UTF-16 code units. ASCII leaves up to 255 bytes. Reject device names, client bookkeeping names, duplicates and case collisions. No move, overwrite or automatic refresh. | [shared.h](../../../../api/crates/layerfs-shell/src/native/shared.h), [directory.rs](../../../../api/crates/layerfs-shell/src/directory.rs) |
+| Shell wait | Five seconds for the initial view snapshot and six seconds for a rename exchange. An occupied target permits another user edit. An uncertain answer freezes editing. Inspect the live directory without replay. | [client.h](../../../../api/crates/layerfs-shell/src/native/client.h), [view.h](../../../../api/crates/layerfs-shell/src/native/view.h) |
+| Ordinary Windows paths | The separate view leaves ordinary Explorer and filesystem operations unchanged. Windows can still return error 17. | [Windows UNC controller](../sdk/windows-nfs.md#renaming-through-windows) |
 | CLI exit codes | 0 result (`workspace exec`: the command's code); 1 when a doctor reaches its `--fail-on` threshold or `backup test-write` answered `ok: false`; 2 wrong command line (`layerfs: <message>` on stderr), nothing called; 125 refusal (stderr, JSON with `--json`, including `detail` with `--detail`); 130 stopped (a `Stopped` refusal after a [stop request](../calls/errors-and-events.md#stop-requests)); 3 outcome unknown: a second `SIGINT`/`SIGTERM` before the answer is written in full (the call running, `layerfs_api::close`, or the answer's write blocked or partial) exits at once with 3, never 130; once the answer is written (marked right after its last write returns) a second signal changes neither the code nor the output (owner decision I2). A signal wait that fails is not retried: `layerfs: waiting for SIGINT and SIGTERM failed (…)` goes to stderr first, then both signals are unblocked (so one already pending cannot end the process unreported), and either then ends the process at once with 3, outcome unknown, until the answer is written, and changes nothing after (a handler, not the signal's default action, which a shell shows as 130 for `SIGINT`; layerfs-project#373 review 7) | [`run.rs`](../../../../api/crates/layerfs-cli/src/run.rs) `USAGE`, `REFUSED`, `STOPPED`, `UNKNOWN`, [`signals.rs`](../../../../api/crates/layerfs-cli/src/signals.rs), [`output.rs`](../../../../api/crates/layerfs-cli/src/output.rs) |
 | stdout cannot be written after the call | 125; the call was made and its effects stay; nothing is repeated | [`output.rs`](../../../../api/crates/layerfs-cli/src/output.rs) |
 | stderr cannot be written | the line is lost; the exit stays the outcome's | [`output.rs`](../../../../api/crates/layerfs-cli/src/output.rs) `diagnostic` |
@@ -178,6 +212,8 @@ Build first (`--no-run`), then each under a 120 s wall limit.
 
 | Test or example | Command | Platform | Shows |
 | --- | --- | --- | --- |
+| [Windows Shell owner](../../../../api/crates/layerfs-shell/tests/windows_shell.rs) | `cargo +1.85.1 test --locked -p layerfs-shell --test windows_shell` | Windows | local path admission and leaf conversion |
+| [Windows Shell checks](../../../../api/crates/layerfs-shell/tests/check_windows.py) | `python -B api/crates/layerfs-shell/tests/check_windows.py --checks "$out/checks" --work "$out/probe"` | x64 Windows, [build the test hosts first](../../../../api/crates/layerfs-shell/README.md#check-the-build), restricted session 0 | own-window F2, cancellation, collisions, stale selection, unconfirmed replies, owner withdrawal and directory admission |
 | [`exit_codes.rs`](../../../../api/crates/layerfs-cli/tests/command_line/exit_codes.rs) | `cargo +1.85.1 test --locked -p layerfs-cli --test command_line exit_codes` | Unix | 0, 1, 2, 125 and 130 (`Stopped`) as above |
 | [`answer_stages.rs`](../../../../api/crates/layerfs-cli/tests/stage_stop/answer_stages.rs) | `cargo +1.85.1 test --locked -p layerfs-cli --features store-fault --test stage_stop answer_stages` | Linux | a second signal after the answer is written keeps its code and output; a failed signal wait is reported and a signal still ends the process (3 itself: `store_process` `upgrade_signals`) |
 | [`exit_code.rs`](../../../../api/crates/layerfs-cli/tests/exec/exit_code.rs) | `cargo +1.85.1 test --locked -p layerfs-cli --test exec exit_code` | Unix; a stand-in worker | `workspace exec` exits with the command's code in the text and JSON forms; the text form writes the command's output; `--stream` is a wrong command line |

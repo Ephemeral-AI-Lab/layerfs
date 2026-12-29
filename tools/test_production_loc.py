@@ -117,6 +117,29 @@ class CounterTests(unittest.TestCase):
         for name in ("layerfs-api", "layerfs-cli", "layerfs-node", "layerfs-python"):
             self.assertEqual(production_loc.crate_layer(name), "api")
 
+    def test_raw_byte_string_preserves_quoted_content_and_ends_before_comments(self):
+        source = 'let bad = br#"x"//y"#; // skip\n/// description\nfn check() {}\n'
+        result = production_loc.blank_rust(source)
+        self.assertIn('br#"x"//y"#', result)
+        self.assertNotIn("skip", result)
+        self.assertNotIn("description", result)
+        self.assertEqual(sum(bool(line.strip()) for line in result.splitlines()), 2)
+        self.assertFalse(production_loc.is_raw_string_start('numberbr#"x"#', 7))
+
+    def test_windows_shell_counts_cpp_headers_and_exports_once_in_api(self):
+        base = "api/crates/layerfs-shell/"
+        write(self.root, base + "src/lib.rs", "pub struct Host;\n")
+        write(self.root, base + "src/native/view.h", "#pragma once\n/* Only a\ncomment */\nclass View {};\n")
+        write(self.root, base + "src/native/main.cpp", 'auto name = "//"; // name\n// skip\nint main() {}\n')
+        write(self.root, base + "src/native/exports.def", "; comment\nEXPORTS\n  DllCanUnloadNow ; public\n")
+        write(self.root, base + "component.xml", "<assembly/>\n")
+        write(self.root, base + "tests/viewcheck.cpp", "int main() {}\n")
+        write(self.root, base + "tests/support/check.rs", "fn main() {}\n")
+        result = production_loc.scan(self.root)
+        self.assertEqual(result["combined"], 7)
+        self.assertEqual(result["scopes"]["api"]["crates"], {"layerfs-shell": 7})
+        self.assertEqual(result["scopes"]["core"]["lines"], 0)
+
     def test_windows_service_entry_is_counted_once_in_engine(self):
         write(self.root, "engine/crates/layerfs-service/src/main.rs", "fn main() {}\n")
         write(self.root, "engine/crates/layerfs-service/tests/windows_service.rs", "fn test() {}\n")

@@ -1,0 +1,19 @@
+[package]
+name = "layerfs-shell"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Optional Windows Shell view for one controller-owned LayerFS directory"
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+layerfs-os = { path = "../../../engine/crates/layerfs-os" }
+
+[[test]]
+name = "windows_shell"
+path = "tests/windows_shell.rs"
+
+[[example]]
+name = "shellcheck"
+path = "tests/support/control.rs"
