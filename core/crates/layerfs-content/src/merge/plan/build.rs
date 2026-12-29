@@ -12,17 +12,16 @@
 
 use layerfs_telemetry::timer::{Active, TimingScope};
 
+use super::assignment::{self, Query, Slot};
 use super::rows::{PlanCounts, PlanRows};
-use super::spill::{single, Spill, ASSIGNED, FRESH, VALUE};
+use super::spill::{single, Spill, FRESH, VALUE};
 use crate::compare::tree::same_value;
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::construction::operation::update_filesystem_streamed_backed;
 use crate::filesystem::tree::entries::EntryFacts;
 use crate::filesystem::{FilesystemObjects, FilesystemRootId};
 use crate::merge::decide::entries::Resolver;
-use crate::object::inode_leaf::{
-    decode_inode_value, encode_inode_value, InodeValue, INODE_VALUE_BYTES,
-};
+use crate::object::inode_leaf::{decode_inode_value, encode_inode_value, InodeValue};
 use crate::policy::{ConstructionCapacities, ConstructionPolicy};
 
 /// Construction inputs of the merged files and root.
@@ -114,25 +113,6 @@ pub(crate) fn finish(
         .root)
 }
 
-// Even after a match the rest of the record must be valid.
-fn assigned_serial(
-    bytes: &[u8],
-    matches: impl Fn(&InodeValue, u64) -> bool,
-) -> ContentResult<Option<u64>> {
-    let mut found = None;
-    for chunk in bytes.chunks(INODE_VALUE_BYTES + 8) {
-        if chunk.len() != INODE_VALUE_BYTES + 8 {
-            return Err(ContentError::InvalidRecord("merge assignment"));
-        }
-        let serial = u64::from_be_bytes(chunk[..8].try_into().expect("eight bytes"));
-        let value = decode_inode_value(&chunk[8..])?;
-        if found.is_none() && matches(&value, serial) {
-            found = Some(serial);
-        }
-    }
-    Ok(found)
-}
-
 impl Plan<'_, '_> {
     /// Final value of a serial.
     pub(crate) fn value(&mut self, serial: u64, value: InodeValue) -> ContentResult<()> {
@@ -184,22 +164,16 @@ impl Plan<'_, '_> {
         here: Option<EntryFacts>,
     ) -> ContentResult<u64> {
         let source = like.serial;
-        let mut stored = None;
+        let mut slot = Slot::default();
         if self.assigned.may_hold(source) {
-            let found = self.spill.read(ASSIGNED, single(source), |bytes| {
-                let serial = assigned_serial(&bytes, |held, _| same_value(held, &value))?;
-                if serial.is_none() {
-                    stored = Some(bytes.into_owned());
-                }
-                Ok(serial)
-            })?;
-            if let Some(serial) = found.flatten() {
+            if let Some(serial) =
+                assignment::find(self.spill, source, Query::Value(&value, &mut slot))?
+            {
                 return Ok(serial);
             }
         }
-        let first = stored.as_deref().unwrap_or_default().is_empty();
         let serial = match resolver.value(into, source)? {
-            _ if !first => None,
+            _ if !slot.first() => None,
             // `from` binds the file at other names too, which keep its own
             // value: the value written here is another file.
             None if like.value.namespace_ref_count > 1 => None,
@@ -208,7 +182,7 @@ impl Plan<'_, '_> {
                 Some(source)
             }
             Some(held) if same_value(&held, &value) => {
-                self.record(source, stored, value, source)?;
+                self.record(source, slot, value, source)?;
                 return Ok(source);
             }
             Some(held)
@@ -233,7 +207,7 @@ impl Plan<'_, '_> {
             }
         };
         self.value(serial, value)?;
-        self.record(source, stored, value, serial)?;
+        self.record(source, slot, value, serial)?;
         Ok(serial)
     }
 
@@ -242,10 +216,7 @@ impl Plan<'_, '_> {
         if !self.assigned.may_hold(serial) {
             return Ok(false);
         }
-        let given = self.spill.read(ASSIGNED, single(serial), |bytes| {
-            assigned_serial(&bytes, |_, held| held == serial)
-        })?;
-        Ok(given.flatten().is_some())
+        Ok(assignment::find(self.spill, serial, Query::Source)?.is_some())
     }
 
     /// True when the plan holds a final value for `serial`.
@@ -263,19 +234,11 @@ impl Plan<'_, '_> {
     fn record(
         &mut self,
         source: u64,
-        stored: Option<Vec<u8>>,
+        slot: Slot,
         value: InodeValue,
         serial: u64,
     ) -> ContentResult<()> {
         self.assigned.add(source);
-        let old = stored.as_deref().unwrap_or_default();
-        let mut bytes = Vec::with_capacity(old.len() + 8 + INODE_VALUE_BYTES);
-        bytes.extend_from_slice(old);
-        bytes.extend_from_slice(&serial.to_be_bytes());
-        bytes.extend_from_slice(&encode_inode_value(value));
-        match stored {
-            None => self.spill.insert(ASSIGNED, single(source), bytes),
-            Some(old) => self.spill.replace(ASSIGNED, single(source), old, bytes),
-        }
+        slot.append(self.spill, source, value, serial)
     }
 }
