@@ -132,23 +132,29 @@ pub fn commit(
 ) -> Answer {
     let (branch_name, workspace, since) =
         bind(service, project, branch, &options).map_err(unpublished)?;
-    let result = crate::telemetry::timed("files.change", |_| {
+    // No Commit can be in flight while the stream is being consumed.
+    // Release the private namespace on refusal or unwind, then disarm the
+    // guard before entering the uncertain-Commit custody path.
+    struct Pending<'a>(&'a StoreService, Option<&'a crate::store::BoundWorkspace>);
+    impl Drop for Pending<'_> {
+        fn drop(&mut self) {
+            if let Some(workspace) = self.1.take() {
+                close(self.0, workspace);
+            }
+        }
+    }
+    let mut pending = Pending(service, Some(&workspace));
+    let (replaced, preview) = crate::telemetry::timed("files.change", |_| {
         let call = Call {
             project,
             branch: branch_name,
             since: since.as_ref(),
         };
         change(&workspace, changes, &options, call)
-    });
-    let (replaced, preview) = match result {
-        Ok(result) => result,
-        // `Unknown` too: before the Commit nothing is published, so no
-        // outcome depends on the Workspace.
-        Err(error) => {
-            close(service, &workspace);
-            return Err(unpublished(error));
-        }
-    };
+    })
+    .map_err(unpublished)?;
+    pending.1 = None;
+    drop(pending);
     let outcome = workspace.commit_captured_via(
         &crate::store::CommitOptions {
             force: false,

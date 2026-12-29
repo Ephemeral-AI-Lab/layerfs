@@ -105,3 +105,65 @@ fn a_refused_bind_keeps_no_admission() {
     assert_eq!(fixture.service.bound(), 0, "a refused bind admits nothing");
     fixture.cleanup();
 }
+
+#[test]
+fn panicking_streams_do_not_exhaust_private_namespaces() {
+    use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+    use layerfs_store_service::filesystem::change::run::{
+        commit, Change, Changes, Source, WriteOptions,
+    };
+
+    struct Broken;
+    impl Source for Broken {
+        fn next(&mut self) -> Result<Option<SdkValue>, SdkRefusal> {
+            panic!("stream interrupted")
+        }
+        fn piece(&mut self) -> Result<Option<&[u8]>, SdkRefusal> {
+            unreachable!()
+        }
+    }
+    let options = || WriteOptions {
+        message: Some("write"),
+        caller: None,
+        expected: None,
+        create: false,
+        unchanged_since: None,
+        show_changes: false,
+        parent_floor: None,
+        create_parents: false,
+    };
+    let fixture = fixture("admission-stream-panic");
+    fixture.fork("work");
+    for _ in 0..20 {
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            let changes = Changes::Streamed {
+                source: &mut Broken,
+                parse: |_| unreachable!(),
+            };
+            let _ = commit(
+                &fixture.service,
+                "installed",
+                Ok("work"),
+                changes,
+                options(),
+            );
+        }))
+        .expect_err("the streamed source must be reached");
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"stream interrupted"));
+        assert_eq!(fixture.service.bound(), 0);
+    }
+    let changes = [Ok(Change::Write {
+        path: "/a.txt".into(),
+        bytes: b"after panic",
+        mode: None,
+    })];
+    commit(
+        &fixture.service,
+        "installed",
+        Ok("work"),
+        Changes::Listed(&changes),
+        options(),
+    )
+    .unwrap();
+    fixture.cleanup();
+}
