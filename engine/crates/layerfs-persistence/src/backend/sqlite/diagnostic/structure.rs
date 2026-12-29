@@ -8,6 +8,60 @@ use layerfs_storage::port::PersistenceError;
 use rusqlite::{Error, ErrorCode};
 use std::path::Path;
 
+/// Whether a closed copy has the expected catalog and binding. Only the
+/// stable identity row is needed for placement, including on schemas 1 to 4
+/// that a normal Session cannot open. This does not authorize a data open.
+pub fn sqlite_copy_identity(path: &Path, binding: &[u8]) -> Result<bool, PersistenceError> {
+    use crate::backend::sqlite::upgrade::format::{classify, Header};
+
+    let catalog =
+        layerfs_history::CatalogId::derive(binding).map_err(|_| BackendError::Integrity)?;
+    let (db, writer, _) = open_diagnostic_read_only(path, &mut rows::error)?;
+    let check = || -> Result<bool, BackendError> {
+        db.execute_batch("PRAGMA trusted_schema=OFF; BEGIN")
+            .map_err(rows::error)?;
+        let header = |sql| db.query_row(sql, [], |row| row.get(0)).map_err(rows::error);
+        let version = header("PRAGMA user_version")?;
+        match classify(header("PRAGMA application_id")?, version) {
+            Header::Schema(1..=crate::upgrade::SQLITE_LATEST) => {}
+            Header::Foreign => return Err(BackendError::Integrity),
+            _ => return Err(BackendError::UnsupportedSchemaVersion(version)),
+        }
+        // Compare inside SQLite, without copying untrusted lengths. A
+        // missing, duplicate, malformed or synthetic row proves nothing.
+        let mut statement = db
+            .prepare(
+                "SELECT CASE WHEN typeof(catalog_id)='blob' AND length(catalog_id)=32
+                    AND typeof(binding_key)='blob' AND length(binding_key) BETWEEN 1 AND 128
+                    THEN catalog_id=?1 AND binding_key=?2 END
+                 FROM main.history_meta WHERE id=1 AND EXISTS
+                    (SELECT 1 FROM main.sqlite_schema WHERE name='history_meta'
+                     AND type='table' AND rootpage>0) LIMIT 2",
+            )
+            .map_err(rows::error)?;
+        let mut found = statement
+            .query([catalog.as_slice(), binding])
+            .map_err(rows::error)?;
+        let matches = found
+            .next()
+            .map_err(rows::error)?
+            .ok_or(BackendError::Integrity)?
+            .get(0)
+            .map_err(rows::error)?;
+        if found.next().map_err(rows::error)?.is_some() {
+            return Err(BackendError::Integrity);
+        }
+        Ok(matches)
+    };
+    let result = check();
+    // Keep any acquired lane through SQLite's last close, even on error.
+    drop(db);
+    if let Some(writer) = writer {
+        writer.release().map_err(|_| BackendError::Unknown)?;
+    }
+    Ok(result?)
+}
+
 /// Audits SQLite structure without assuming a supported LayerFS schema.
 /// Used after a diagnostic handle open fails: only engine-confirmed structural
 /// evidence is a failure; permission, contention and unsupported schemas are

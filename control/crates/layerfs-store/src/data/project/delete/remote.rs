@@ -58,31 +58,19 @@ impl Effects for Remote {
             project: Some(project.to_owned()),
             store_record: Some(self.store_record.clone()),
         };
-        let answer = match self.worker.call(
-            "project.delete.admit",
-            with_place(frame.encode(), self.place.as_ref()),
-            &mut |_| {},
-        ) {
-            Ok(answer) => answer,
-            Err(refusal) => {
-                // The request went out, so the worker may have registered the
-                // row before its answer was lost: settle the identity before
-                // reporting the unknown outcome.
-                if refusal.code == "Unknown" {
-                    let _ = self.release(Admission::new(stack, op));
-                }
-                return Err(crate::data::unknown::named_unknown(
-                    refusal,
-                    "project",
-                    &self.project,
-                    Some(&op),
-                ));
-            }
-        };
-        if let Err(refusal) = admit_reply(&answer, stack) {
-            let _ = self.release(Admission::new(stack, op));
-            return Err(refusal);
-        }
+        // delete_pinned owns the release even for a lost or malformed
+        // admission reply. Sending it here too would repeat that request.
+        let answer = self
+            .worker
+            .call(
+                "project.delete.admit",
+                with_place(frame.encode(), self.place.as_ref()),
+                &mut |_| {},
+            )
+            .map_err(|refusal| {
+                crate::data::unknown::named_unknown(refusal, "project", &self.project, Some(&op))
+            })?;
+        admit_reply(&answer, stack)?;
         Ok(Admission::new(stack, op))
     }
 

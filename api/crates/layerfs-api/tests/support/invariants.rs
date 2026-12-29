@@ -136,7 +136,14 @@ pub fn assert_settled_invariants_with(
     assert_store_ready(&before, store);
     assert_record_matches_expect(&before, expect, false);
 
-    // I1: `project.list` and `file.read` work (and settle any dead `op` into `last_op`).
+    // I1: ordinary reads leave pending recovery evidence untouched.
+    let evidence = || {
+        let record = read_record(&paths::store_record(home, store))
+            .unwrap()
+            .unwrap();
+        ["op", "last_op", "leftovers", "incoming_on"].map(|key| record.get(key).cloned())
+    };
+    let pending = evidence();
     let listed = call(home, "project.list", &[("store", t(store))]);
     assert_ne!(
         listed.as_ref().err().map(|(c, _)| c.as_str()),
@@ -149,7 +156,10 @@ pub fn assert_settled_invariants_with(
         check_file(home, store, file_check, call);
     }
 
-    // Re-read after `project.list`/`file.read` so settled `last_op` and `op == None` hold.
+    assert_eq!(evidence(), pending, "ordinary read changed recovery state");
+    if pending[0].is_some() {
+        layerfs_store::admin::record::settle::settle_dead(home, store).unwrap();
+    }
     let got = call(home, "store.get", &get_args)
         .unwrap_or_else(|e| panic!("I1/I3 store.get {store}: {e:?}"));
     assert_store_ready(&got, store);

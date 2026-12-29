@@ -12,7 +12,7 @@ use layerfs_home::reply::values::required;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::exec::id::ExecId;
 use layerfs_sandbox::exec::output::{Place, Spool};
-use layerfs_sandbox::lifecycle::registry::{sandbox, SandboxState};
+use layerfs_sandbox::lifecycle::registry::{sandbox, SandboxState, SESSION_END};
 use layerfs_sandbox::record::exec::{ExecRecord, Running};
 use layerfs_sandbox::route::machine::Host;
 use layerfs_sandbox::{ExecExit, ExecSlot, Stop};
@@ -168,6 +168,13 @@ pub fn exec(host: &Host, exec: &Exec<'_>) -> Outcome {
     let start = start_folder(&directory, exec.cwd)?;
     // a Sandbox with no runtime is refused before any record is made
     let runtime = state.runtime()?;
+    // Reopening the Sandbox may leave an idle connection in this CLI's
+    // pool. Release it before spawn so commands waiting for each other
+    // cannot occupy every daemon slot. Workers keep their shared pool.
+    if layerfs_store::admin::open::cache::is_one_shot() {
+        let deadline = std::time::Instant::now() + SESSION_END;
+        state.controls.end_idle(deadline);
+    }
     let place = layerfs_sandbox::exec::output::folder(
         &layerfs_sandbox::backend::select::scratch(runtime),
         &workspace,

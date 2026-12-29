@@ -79,6 +79,11 @@ thread_local! {
     pub(super) static ONE_SHOT: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Whether the caller exits after this call, as set by [`with_one_shot`].
+pub fn is_one_shot() -> bool {
+    ONE_SHOT.get()
+}
+
 /// Gives a single-call process's Store calls the one-shot route.
 pub fn with_one_shot<T>(enabled: bool, call: impl FnOnce() -> T) -> T {
     struct Restore(bool);

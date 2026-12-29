@@ -42,7 +42,11 @@ pub fn step(home: &Path, executor: &mut Executor, frame: &StepFrame) -> Outcome 
     dispatch_step(home, executor, Cow::Borrowed(frame))
 }
 
-fn dispatch_step(home: &Path, executor: &mut Executor, frame: Cow<'_, StepFrame>) -> Outcome {
+pub(super) fn dispatch_step(
+    home: &Path,
+    executor: &mut Executor,
+    frame: Cow<'_, StepFrame>,
+) -> Outcome {
     match executor {
         Executor::Local => crate::backend::sqlite::step_run::run(home, &frame),
         Executor::Worker(worker) => {

@@ -32,6 +32,22 @@ impl Progress for StopAt {
     fn pieces(&self, _done: u64, _of: u64) {}
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_download_target_reports_local_enospc_before_integrity_failure() {
+    use layerfs_store::backup::bucket::RemoteError;
+    let root = std::env::temp_dir().join(format!("download-full-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let driver = remote(&root);
+    let mut full = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let result = pieces::download(&driver, "x/store.sqlite", &mut full);
+    fs::remove_dir_all(root).unwrap();
+    assert!(matches!(result, Err(RemoteError::Local(ref e)) if e.contains("os error 28")));
+}
+
 /// A local folder remote holding Store copy `x`, whose bytes were changed
 /// after its upload recorded their sha256 (same length), so a download of it
 /// fails `sha256 mismatch`.

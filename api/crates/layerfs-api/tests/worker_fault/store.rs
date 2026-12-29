@@ -123,7 +123,7 @@ fn a_stalled_export_ends_and_gives_up_the_store() {
     let taken = route::call(
         &placed.endpoint,
         "store.file",
-        snapshot.encode(),
+        snapshot.placement("snapshot").encode(),
         &mut |_| {},
     );
     let taken = taken.unwrap_or_else(|refusal| panic!("store.file snapshot: {refusal:?}"));
@@ -354,7 +354,7 @@ fn a_move_install_lost_reply_returns_unknown_and_settles_without_resending() {
     )
     .unwrap();
 
-    faults.on("store.file:install", OpFault::DropReply);
+    faults.on("store.file:install-copy", OpFault::DropReply);
     let lost = call(
         "store.move",
         SdkValue::map([
@@ -369,6 +369,8 @@ fn a_move_install_lost_reply_returns_unknown_and_settles_without_resending() {
         "install ran on worker before reply was dropped"
     );
 
+    let record = || layerfs_store::admin::record::store::StoreRecord::of(&home, "shop").unwrap();
+    let pending = record().op().unwrap();
     // I1: Store is not blocked (`ready`, project.list and file.read work immediately).
     let status = call(
         "store.get",
@@ -396,6 +398,8 @@ fn a_move_install_lost_reply_returns_unknown_and_settles_without_resending() {
     .unwrap_or_else(|e| panic!("I1 file.read blocked after lost reply: {e:?}"));
     assert_eq!(read.get_text("text"), Some("on the caller\n"));
 
+    assert_eq!(record().op().unwrap().id(), pending.id());
+    layerfs_store::admin::record::settle::settle_dead(&home, "shop").unwrap();
     // I2/I3: settled into last_op, machine stays host, leftover copy recorded on box.
     let after_settle = call(
         "store.get",
