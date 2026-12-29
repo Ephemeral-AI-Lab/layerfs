@@ -13,6 +13,42 @@ a letterless UNC share on the same host. It uses the existing
 [NFSv3 server](../../engine/kernel-routes/nfs.md) over loopback. There is no
 WSL, drive letter, Sandbox runtime, host worker or WinFsp in this path.
 
+## Reproduce with the public SDK
+
+The [Windows example](../../../../api/crates/layerfs-api/examples/windows_nfs_example.rs)
+is a single-use caller of the public Rust SDK. It needs no test harness,
+database seed, worker, system service registration or interactive desktop.
+Use the same clean source revision, MSVC target and build stamps as the
+[service build](../../engine/daemon/README.md#windows-foreground-startup).
+Build its example with
+`cargo build --release --locked -p layerfs-api --example windows_nfs_example`.
+Put the executable from the release `examples` directory beside
+`layerfs-service.exe` in a trusted package directory. The same package
+can contain `layerfs.exe` for the individual calls below.
+
+On the test machine use an ordinary user on a trusted private host with
+the built-in Client for NFS running and default anonymous UID and GID.
+Select an existing private NTFS parent as described below and two unused
+loopback addresses for TCP and UDP port 111. The following command uses
+example names. The caller must reserve both addresses for the duration.
+
+```powershell
+.\windows_nfs_example.exe D:\private\proof 127.0.20.9 127.0.20.10
+```
+
+The example creates a fresh `review` directory. It prepares an empty
+project and task Branch, opens a writable UNC, writes and enumerates
+`receipt.txt`, commits on the live mount and checks the installed
+view. It then drains its only client, closes the export and Workspace,
+waits for confirmed service exit, starts a new service and mounts
+read-only. It compares the exact Commit and all 70,169 deterministic
+bytes, drains and closes again. Exit zero requires both clean service
+exits. Each `NOT_CLEANED` refers to a retained overlay in
+`review\runtime\first` or `review\runtime\restart`. Keep the whole
+directory on every outcome. A missing answer never authorizes another
+attempt or deletion. This single-user example cannot demonstrate
+isolation from a second local account.
+
 ## Prepare a new local Store
 
 Use a new private root on a fixed NTFS disk and an existing, stable, empty
