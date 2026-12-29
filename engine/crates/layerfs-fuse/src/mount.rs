@@ -1,9 +1,7 @@
 //! Linux mount profile, first-party mount controls and negotiation facts.
 //!
-//! First-party device, direct mount, one plain detach and one abort write;
-//! or, for an ordinary user (host mode), one `fusermount3` mount and one
-//! plain `fusermount3 -u` ([`Mounting::User`]). Never a lazy path. Also the
-//! one control-filesystem mount a daemon makes when its container has none.
+//! Covers direct mount, plain/lazy detach, `fusermount3`, `/proc/self/mountinfo`
+//! verification, and `fusectl` abort controls.
 use fuser::{InitFlags, KernelConfig, Version};
 use nix::{
     errno::Errno,
@@ -124,10 +122,24 @@ pub(crate) fn detach(mounting: Mounting, target: &Path) -> Result<(), Errno> {
         Mounting::User => crate::fusermount::unmount(target),
     }
 }
+/// Exactly one lazy detach attempt for forced teardown: `umount2(MNT_DETACH)`
+/// for direct mounts and bounded `fusermount3 -uz` for user mounts. Single
+/// attempt; never retried.
+pub(crate) fn detach_lazy(mounting: Mounting, target: &Path) -> Result<(), Errno> {
+    match mounting {
+        Mounting::Direct => umount2(target, MntFlags::MNT_DETACH),
+        Mounting::User => crate::fusermount::unmount_lazy(target),
+    }
+}
 /// A same-device bind is a mount point too. Only a completed table
 /// read can establish that the canonical target has no mount.
 pub fn is_mount_point(path: &Path) -> io::Result<bool> {
     scan(path, None).map(|(entry, _)| entry.is_some())
+}
+/// Only a successful scan can establish that no mount is present. In
+/// particular ENOENT opening procfs does not establish a detached mount.
+pub(crate) fn mounted_at(target: &Path) -> io::Result<Option<MountEntry>> {
+    scan(target, None).map(|(entry, _)| entry)
 }
 
 /// Read the unique mount at this path. Stacked rows are ambiguous.
@@ -151,9 +163,17 @@ pub(crate) fn entries(
 type ControlRow = io::Result<Option<MountEntry>>;
 
 fn scan(target: &Path, control: Option<&Path>) -> io::Result<(Option<MountEntry>, ControlRow)> {
+    scan_table(Path::new(MOUNT_TABLE), target, control)
+}
+
+fn scan_table(
+    table: &Path,
+    target: &Path,
+    control: Option<&Path>,
+) -> io::Result<(Option<MountEntry>, ControlRow)> {
     let mut found = None;
     let mut root = Ok(None);
-    let mut table = BufReader::new(File::open(MOUNT_TABLE)?);
+    let mut table = BufReader::new(File::open(table)?);
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -433,4 +453,21 @@ pub(crate) fn negotiate(config: &mut KernelConfig, writeback: bool) -> io::Resul
         congestion_threshold: background,
         page_size,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_mount_table_does_not_prove_detach() {
+        let target = Path::new("/layerfs-no-mount-here");
+        assert_eq!(
+            scan_table(Path::new("/proc/self/no-such-mount-table"), target, None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(mounted_at(target).unwrap(), None);
+    }
 }

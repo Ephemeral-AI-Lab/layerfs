@@ -206,11 +206,11 @@ fn unmount_inner(
     let mut attempt = unmount_guard::begin(&state, token, path)?;
     drop(guard);
     // The reserved slot serves one operation per connection. Release it
-    // while stopping the command groups. Only a positive acknowledgement
-    // permits signalling; an unanswered revocation is safe to re-request
+    // between revocation and detach. Only a positive acknowledgement
+    // permits detach. An unanswered revocation is safe to re-request
     // explicitly for this token, never to infer from a path or timeout.
-    let (ticket, commands) = if let Action::Release = action {
-        (None, Ok(()))
+    let ticket = if let Action::Release = action {
+        None
     } else {
         let revoke = remaining().and_then(|wait| {
             state
@@ -231,18 +231,8 @@ fn unmount_inner(
                 return Err(error);
             }
         };
-        let commands = layerfs_sandbox::exec::settle::settle_until(
-            &state.directory,
-            &state.id,
-            Some(&wsid),
-            // Reserve at least a second of a fresh budget for the detach
-            // connection. Settlement shares the remainder across all groups.
-            deadline - std::time::Duration::from_secs(1),
-        );
-        (Some(ticket), commands)
+        Some(ticket)
     };
-    // A failed command kill cannot undo revocation. Still try detach
-    // within the budget, and keep cleanup ownership if a group survives.
     let result = remaining().and_then(|wait| {
         state.controls.dial().recovery(wait, |control| {
             unmount_guard::detaching(&mut attempt)?;
@@ -254,8 +244,8 @@ fn unmount_inner(
     });
     // A dial or witness write failure leaves revocation intact. Only a
     // definite non-send after the write rolls back to that same witness.
-    let (outcome, publication) = match result {
-        Err(error) => (Err(error), Ok(false)),
+    let (outcome, publication, sent, detached) = match result {
+        Err(error) => (Err(error), Ok(false), false, false),
         Ok(Err(failure)) if matches!(&failure.cause, OperationCause::Exchange(_)) => {
             let attempted = failure.attempted();
             let outcome = Err(refusal::failure(failure));
@@ -271,7 +261,7 @@ fn unmount_inner(
                 }
                 unmount_guard::finish(&attempt, path, &outcome, true)
             };
-            (outcome, saved)
+            (outcome, saved, attempted, attempted)
         }
         Ok(reply) => {
             let outcome = match reply.map_err(refusal::failure) {
@@ -285,11 +275,32 @@ fn unmount_inner(
                 Err(error) => Err(error),
             };
             let saved = unmount_guard::finish(&attempt, path, &outcome, false);
-            (outcome, saved)
+            (outcome, saved, true, false)
         }
     };
+    // Revocation alone does not prove that the daemon attempted detach.
+    // Never signal a replacement generation, or infer detach from a timeout.
+    let attempted = sent
+        && (outcome.is_ok()
+            || detached
+            || outcome.as_ref().is_err_and(|error| {
+                matches!(
+                    error.detail.get_text("phase"),
+                    Some("force:detached" | "unmount:still_mounted")
+                ) || error.detail.get_text("stage") == Some("Detach")
+            }));
+    let commands = if attempted {
+        layerfs_sandbox::exec::settle::settle_until(
+            &state.directory,
+            &state.id,
+            Some(&wsid),
+            deadline,
+        )
+    } else {
+        Ok(())
+    };
     if let Err(error) = commands {
-        if publication.is_ok() && (outcome.is_ok() || matches!(publication, Ok(true))) {
+        if publication.is_ok() && (outcome.is_ok() || detached || matches!(publication, Ok(true))) {
             let _ = unmount_guard::settled(&attempt, Some(&error));
         }
         return unmount_guard::cleanup_failure(outcome, error);

@@ -229,7 +229,48 @@ pub fn mount(
         )
         .map_err(|failure| {
             let place = (sandbox, host.store.as_str());
-            super::mount_failure::finish_mount_failure(&mut api, place, failure)
+            let stopped = match (&failure.bound, &failure.failure.cause) {
+                (Some(bound), OperationCause::Remote(error))
+                    if error.phase == "unmount:still_mounted" =>
+                {
+                    Some(bound.token)
+                }
+                _ => None,
+            };
+            let mut error = super::mount_failure::finish_mount_failure(&mut api, place, failure);
+            if let Some(token) = stopped {
+                use layerfs_sandbox::backend::select::{runtime_name, NAMESPACES};
+                use layerfs_sandbox::record::{discovery, unmount_guard};
+                // Same placement as lifecycle::boot. The attempt is fenced
+                // before discovery can make this failed mount addressable.
+                let home = if runtime_name(&saved) == NAMESPACES {
+                    std::path::PathBuf::from(layerfs_sandbox::SANDBOX_MOUNTS)
+                } else {
+                    directory.join("workspaces")
+                };
+                let name = name.as_ref().map(WorkspaceName::as_str);
+                let point =
+                    home.join(name.map_or_else(|| token.namespace.to_string(), str::to_owned));
+                let Some(path) = target.or_else(|| point.to_str()) else {
+                    return error;
+                };
+                error.detail = layerfs_home::disk::with_field(
+                    error.detail,
+                    "phase",
+                    SdkValue::text("unmount:still_mounted"),
+                );
+                let save = || {
+                    let attempt = unmount_guard::begin(&state, token, path)?;
+                    unmount_guard::finish(&attempt, path, &Err(error.clone()), false)?;
+                    discovery::save_binding(&state, token, (project, branch), path, name, caller)
+                };
+                if let Err(record) = save() {
+                    error
+                        .message
+                        .push_str(&format!("; cleanup record failed: {}", record.message));
+                }
+            }
+            error
         })
     };
     let mounted = mounted.map_err(placed)?;

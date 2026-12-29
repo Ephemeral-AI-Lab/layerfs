@@ -1,5 +1,6 @@
 //! Logical retirement and receipt delivery after revocation.
 use super::super::{
+    kernel::Kernel,
     registry::{bound_mut, Binding},
     Failure, KernelEvidence, Service, Success,
 };
@@ -140,27 +141,9 @@ impl Service {
         detached: bool,
         commit: &CommitKnowledge,
     ) -> Result<Receipt, Failure> {
-        #[cfg(target_os = "linux")]
-        let mut kernel_guard = kernel.map(|drained| {
-            super::kernel_detach::DrainedGuard::new(
-                self,
-                token,
-                layerfs_protocol::daemon::TeardownStage::Close,
-                drained,
-                forced.as_ref(),
-                commit,
-            )
-        });
         #[cfg(feature = "daemon-fault")]
         crate::workspace::fault::hit(crate::workspace::fault::FaultPoint::TeardownClose);
-        let result = workspace.close();
-        #[cfg(target_os = "linux")]
-        let kernel = kernel_guard
-            .as_mut()
-            .map(super::kernel_detach::DrainedGuard::disarm);
-        #[cfg(target_os = "linux")]
-        drop(kernel_guard);
-        match result {
+        match workspace.close() {
             Ok(()) => Ok(kernel),
             Err(error) => {
                 let failure = match error {
@@ -192,7 +175,10 @@ impl Service {
                 .and_then(|mut entries| {
                     let binding = bound_mut(&mut entries, token)?;
                     if retirement.is_err()
-                        && binding.retirement.as_ref().is_some_and(|r| r.ticket != 0)
+                        && binding
+                            .retirement
+                            .as_ref()
+                            .is_some_and(|r| r.ticket != 0 || r.detached.is_some())
                     {
                         return Ok(None);
                     }
@@ -226,33 +212,23 @@ impl Service {
         &self,
         token: WorkspaceToken,
         failure: Failure,
-        kernel: Receipt,
-        forced: Option<ForcedFacts>,
+        _kernel: Receipt,
+        _forced: Option<ForcedFacts>,
         detached: bool,
         commit: &CommitKnowledge,
     ) -> Failure {
-        #[cfg(target_os = "linux")]
-        if kernel.is_some() {
-            let detail = super::kernel_detach::commit_detail(commit, failure.wire().detail);
-            return self.retain(
-                token,
-                layerfs_protocol::daemon::TeardownStage::Close,
-                detail,
-                None,
-                Box::new((failure, kernel)),
-                forced,
-            );
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = (kernel, forced);
         if let Ok(mut entries) = self.entries.lock() {
             if let Ok(binding) = bound_mut(&mut entries, token) {
+                if detached {
+                    binding.kernel = Kernel::Unattached;
+                    binding.target = None;
+                }
                 // A failure releasing the mount says nothing about the
                 // earlier Commit. A retry must report the original outcome.
                 if let Some(retired) = &mut binding.retirement {
                     // A refused Attach closes synchronously, without a detach
                     // worker. Save its receipt only for a proven intent refusal.
-                    if retired.ticket == 0 {
+                    if retired.ticket == 0 && retired.detached.is_none() {
                         if binding.workspace.release_pending() {
                             retired.detached =
                                 Some(Box::new(Reply::UnmountPending(token, commit.clone())));
@@ -301,6 +277,7 @@ impl Service {
         if let Some(export) = self.export.clone() {
             return self.attach_export(&export, token, (name, target));
         }
+        self.refuse_broken(token)?;
         Err(Failure::Rejected(
             ControlCode::Invalid,
             "kernel serving requires Linux",
