@@ -654,13 +654,14 @@ pub fn disconnect(home_dir: &Path, name: &StoreName, related: Related) -> Outcom
     // machine, which holds no lease in this home (#535 §7.4)
     (related.store_idle)(home_dir, name)?;
     crate::admin::open::close::close(&record.postgresql_key(home_dir, name))?;
+    let users = crate::admin::open::lease::exclude_locked(home_dir, name)?;
     crate::data::project::export::sweep_dead_staging(home_dir, name, record.binding());
     std::fs::remove_dir_all(paths::store_dir(home_dir, name)).map_err(failed)?;
     login::forget(home_dir, name)?;
     layerfs_home::record::generation::moved(home_dir);
     // the worker's retire reads the record without a lock; it is sent once
     // this call's locks are released, so no call waits on them meanwhile
-    drop((store, lock));
+    drop((users, store, lock));
     crate::admin::host_worker::postgresql::retire(home_dir, name, record.login_revision());
     Ok(disconnected(name))
 }
@@ -695,7 +696,10 @@ pub fn compact_status(record: &StoreRecord) -> SdkValue {
     let Ok(url) = url(record) else {
         return SdkValue::Null;
     };
-    match layerfs_persistence::postgresql_compact_status(&url, SCHEMA) {
+    let Ok(schema) = crate::admin::maintenance::upgrade::postgresql_schema(record) else {
+        return SdkValue::Null;
+    };
+    match layerfs_persistence::postgresql_compact_status(&url, &schema) {
         Ok(Some(op)) => crate::admin::maintenance::compact_report::compact_status(&op.status()),
         _ => SdkValue::Null,
     }

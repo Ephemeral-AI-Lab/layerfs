@@ -62,14 +62,16 @@ fn a_worker_joining_a_local_holder_keeps_the_guard_until_final_release() {
     use layerfs_home::lock::entity;
 
     let home = Home::new();
-    let local = lease::hold(&home.0, "shop").unwrap();
     let path = home.0.join("store/.shop.users.lock");
     let exclusive = || entity::try_current(&path, true).unwrap();
     let busy = exclusive().unwrap();
     assert!(matches!(lease::hold_worker(&home.0, "shop"), Err(e) if e.code == "InUse"));
-    assert!(home.lease_file().is_file());
+    assert!(matches!(lease::hold(&home.0, "shop"), Err(e) if e.code == "InUse"));
+    assert!(!home.lease_file().exists());
     drop(busy);
 
+    let local = lease::hold(&home.0, "shop").unwrap();
+    assert!(exclusive().is_none());
     let worker = lease::hold_worker(&home.0, "shop").unwrap();
     let joined = lease::hold_worker(&home.0, "shop").unwrap();
     let shared = worker.share();
@@ -81,6 +83,23 @@ fn a_worker_joining_a_local_holder_keeps_the_guard_until_final_release() {
     local.release().unwrap();
     assert!(exclusive().is_some());
     assert!(!home.lease_file().exists());
+}
+
+#[test]
+fn a_lost_pid_file_cannot_hide_a_local_reader_or_its_last_share() {
+    use layerfs_home::lock::entity;
+
+    let home = Home::new();
+    let lease = lease::hold(&home.0, "shop").unwrap();
+    let another = lease.share();
+    let path = home.0.join("store/.shop.users.lock");
+    std::fs::remove_file(home.lease_file()).unwrap();
+    let exclusive = || entity::try_current(&path, true).unwrap();
+    assert!(exclusive().is_none());
+    drop(lease);
+    assert!(exclusive().is_none());
+    another.release().unwrap();
+    assert!(exclusive().is_some());
 }
 
 #[test]

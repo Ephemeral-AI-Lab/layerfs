@@ -47,7 +47,7 @@ mod window;
 
 pub use build::{peak_temp_bytes, source_mmap, SRC_MMAP_BYTES};
 pub use lengths::PackLengths;
-pub use op::{compact_op_status, CompactOpStatus};
+pub use op::{checked_compact_op_status, compact_op_status, CompactOpStatus};
 pub use receipt::receipt;
 pub use repack::Rewritten;
 pub use space::{reserve, trim};

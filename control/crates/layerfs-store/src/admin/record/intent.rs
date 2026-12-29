@@ -248,18 +248,30 @@ pub fn mark(
     phase: &str,
     args: SdkValue,
 ) -> Result<Option<Op>> {
+    let _store = store::lock(home, store)?;
+    let record = StoreRecord::of(home, store)?;
+    mark_locked(home, &record, name, phase, args)
+}
+
+/// The caller has already read the record under the Store lock.
+pub(crate) fn mark_locked(
+    home: &Path,
+    record: &StoreRecord,
+    name: &str,
+    phase: &str,
+    args: SdkValue,
+) -> Result<Option<Op>> {
     let op = Op::begin(name, phase, args)?;
     let op = if name == COMPACT {
         op.as_uncertain()
     } else {
         op
     };
-    let _store = store::lock(home, store)?;
-    let record = StoreRecord::of(home, store)?;
     if record.has_intent() {
         return Ok(None);
     }
     record
+        .clone()
         .with(intent::FIELD, op.to_record().clone())
         .write(home)?;
     Ok(Some(op))

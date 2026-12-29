@@ -302,6 +302,16 @@ fn an_upgrade_whose_end_is_not_written_says_so_among_its_warnings() {
 /// that failure as `detail.settle`.
 #[test]
 fn an_upgrade_refusal_whose_end_is_not_written_carries_detail_settle() {
+    unwritten_refusal("Failed");
+}
+
+/// #373/06: failure to settle a stop must reach the caller, too.
+#[test]
+fn a_stopped_upgrade_reports_a_store_lock_held_past_the_settlement_bound() {
+    unwritten_refusal("Stopped");
+}
+
+fn unwritten_refusal(code: &'static str) {
     let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let Some(temp) = TempHome::new("b6-refused") else {
         return;
@@ -314,10 +324,12 @@ fn an_upgrade_refusal_whose_end_is_not_written_carries_detail_settle() {
     let _worker = FakeWorker::on(
         home,
         Some("shop"),
-        Box::new(|op: &str, stream: &mut TcpStream| {
+        Box::new(move |op: &str, stream: &mut TcpStream| {
             if op == "store.upgrade_fenced" {
                 phase_frame(stream, "check");
-                refused_frame(stream, "Failed", "the conversion failed", SdkValue::Null);
+                let detail =
+                    SdkValue::map([("phase", t("check")), ("committed", SdkValue::Bool(false))]);
+                refused_frame(stream, code, "the conversion ended", detail);
             }
         }),
     );
@@ -333,7 +345,11 @@ fn an_upgrade_refusal_whose_end_is_not_written_carries_detail_settle() {
     };
     drop(held.take());
     let refusal = outcome.expect_err("the worker refused");
-    assert_eq!(refusal.code, "Failed", "{refusal:?}");
+    assert_eq!(refusal.code, code, "{refusal:?}");
+    let record = StoreRecord::of(home, "shop").unwrap();
+    let op = record.op().expect("the unwritten end cannot erase the op");
+    assert_ne!(op.standing(), Standing::Running, "it reads ended here");
+    assert_eq!(last_op(home, "shop"), None);
     assert!(
         refusal.message.contains("settling its entry failed too"),
         "{refusal:?}"

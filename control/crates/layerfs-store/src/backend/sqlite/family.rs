@@ -26,6 +26,7 @@ use crate::admin::route::executor::Executor;
 use crate::backend::sqlite::step_request::{StepFrame, StoreStep};
 use crate::Related;
 use layerfs_home::disk::paths;
+use layerfs_home::lock::entity::EntityLock;
 use layerfs_home::record::intent::{self as op, Op};
 use layerfs_home::reply::events::{Events, PhaseUpdate};
 use layerfs_home::reply::outcome::{refused, stopped, Outcome};
@@ -190,13 +191,10 @@ pub(crate) fn begin_maintenance_stoppable<T>(
     Ok((answer, worker))
 }
 
-/// After `op` is written: closes this process's own open copy (Store I/O,
-/// so past the locks; `InUse` while a call runs on it), then, under the
-/// home lock and the Store's lock, finds the Store idle once more: no other
-/// holder, no lease of this process, no Sandbox. Answers this process's
-/// lease, taken there.
-pub fn settle(home: &Path, name: &str, related: Related, op: &Op) -> Result<lease::Lease> {
-    settle_stoppable(home, name, related, op, None)
+/// Removal already owns the durable intent. Take the external lock
+/// directly instead of creating a PID file just to unlink it before removal.
+pub fn settle(home: &Path, name: &str, related: Related, op: &Op) -> Result<EntityLock> {
+    settle_with(home, name, related, op, None, lease::exclude_locked)
 }
 
 pub(crate) fn settle_stoppable(
@@ -206,6 +204,23 @@ pub(crate) fn settle_stoppable(
     op: &Op,
     stop: Option<&AtomicBool>,
 ) -> Result<lease::Lease> {
+    let claim = match op.name() {
+        intent::MOVE => lease::hold_step_locked,
+        _ => lease::hold_exclusive_locked,
+    };
+    settle_with(home, name, related, op, stop, claim)
+}
+
+// Close outside the record locks. Recheck ownership, leases and Sandbox
+// users under the locks before admitting any maintenance file access.
+fn settle_with<T>(
+    home: &Path,
+    name: &str,
+    related: Related,
+    op: &Op,
+    stop: Option<&AtomicBool>,
+    claim: impl FnOnce(&Path, &str) -> Result<T>,
+) -> Result<T> {
     crate::admin::open::close::close(&paths::store_file(home, name))?;
     let _lock = layerfs_home::lock::home::take_stoppable(home, stop)?;
     let _store = store::lock_stoppable(home, name, stop)?;
@@ -226,7 +241,7 @@ pub(crate) fn settle_stoppable(
         ));
     }
     (related.store_idle)(home, name)?;
-    lease::hold_locked(home, name)
+    claim(home, name)
 }
 
 /// Under the Store's lock, replaces the record's `op` with `op` (`None`
