@@ -474,6 +474,44 @@ pub(crate) fn visit_after(
 /// canonical bytes.
 const LEAVES_AHEAD: usize = 32;
 
+/// A queued page and the level and largest name its parent recorded.
+type Pending = (ObjectId, Option<(u8, PathName)>);
+
+fn is_leaf(page: &Pending) -> bool {
+    matches!(page, (_, Some((0, _))))
+}
+
+/// Both read-ahead policies consume pages in stack order. A grouped demand
+/// contains only leaves, checked before use, so it cannot queue more children.
+fn visit_next(
+    waiting: &mut Vec<Pending>,
+    decoded: &Decoded,
+    after: Option<&[u8]>,
+    each: &mut impl FnMut(&PathName, u64) -> ContentResult<bool>,
+) -> ContentResult<bool> {
+    let (_, expected) = waiting.pop().expect("one queued page per decode");
+    let wire = checked_binding(decoded, expected.as_ref(), None)?;
+    let from = after.map_or(0, |cursor| {
+        wire.entries
+            .partition_point(|entry| entry.key.as_bytes() <= cursor)
+    });
+    if wire.level == 0 {
+        for entry in &wire.entries[from..] {
+            if !each(&entry.key, entry.value.expect("directory leaf value"))? {
+                return Ok(false);
+            }
+        }
+    } else {
+        for entry in wire.entries[from..].iter().rev() {
+            let child = entry
+                .child
+                .ok_or(ContentError::InvalidRecord("directory child"))?;
+            waiting.push((child, Some((wire.level - 1, entry.key.clone()))));
+        }
+    }
+    Ok(true)
+}
+
 /// Visits bindings strictly after a byte cursor in name order, serving an
 /// already-cached leaf alone and warming up to [`LEAVES_AHEAD`] neighbouring
 /// leaves in one per-object demand without retrying failed leaves.
@@ -484,24 +522,21 @@ fn visit_after_bytes_ahead(
     work: &mut DirectoryReadWork,
     mut each: impl FnMut(&PathName, u64) -> ContentResult<bool>,
 ) -> ContentResult<()> {
-    type Page = (ObjectId, Option<(u8, PathName)>);
-    let leaf = |page: &Page| matches!(page, (_, Some((0, _))));
     let can_ahead = reader.decoded_pages().is_some() && reader.batches_read_ahead();
-    let mut waiting: Vec<Page> = vec![(root.0, None)];
+    let mut waiting = vec![(root.0, None)];
     let mut failed: Vec<(ObjectId, crate::object::DeferredError)> = Vec::new();
-    while let Some((id, expected)) = waiting.pop() {
-        let decoded = if matches!(expected, Some((0, _))) {
+    while let Some((next, rest)) = waiting.split_last() {
+        let id = next.0;
+        let decoded = if is_leaf(next) {
             if let Some(pos) = failed.iter().position(|(failed_id, _)| *failed_id == id) {
                 return Err((failed.swap_remove(pos).1)());
             }
             if let Some(cached) = decoded::cached_page(reader, id, Role::Directory)? {
-                work.read_waves = work.read_waves.saturating_add(1);
-                work.pages_read = work.pages_read.saturating_add(1);
                 cached
             } else if can_ahead {
                 let mut ahead_ids = Vec::new();
-                for page in waiting.iter().rev() {
-                    if ahead_ids.len() + 1 >= LEAVES_AHEAD || !leaf(page) {
+                for page in rest.iter().rev() {
+                    if ahead_ids.len() + 1 >= LEAVES_AHEAD || !is_leaf(page) {
                         break;
                     }
                     if !failed.iter().any(|(failed_id, _)| *failed_id == page.0) {
@@ -511,120 +546,59 @@ fn visit_after_bytes_ahead(
                 let (page, batch_failed) =
                     decoded::page_ahead(reader, id, &ahead_ids, Role::Directory)?;
                 failed.extend(batch_failed);
-                work.read_waves = work.read_waves.saturating_add(1);
-                work.pages_read = work.pages_read.saturating_add(1);
                 page
             } else {
-                let page = decoded::page(reader, id, Role::Directory)?;
-                work.read_waves = work.read_waves.saturating_add(1);
-                work.pages_read = work.pages_read.saturating_add(1);
-                page
+                decoded::page(reader, id, Role::Directory)?
             }
         } else {
-            let page = decoded::page(reader, id, Role::Directory)?;
-            work.read_waves = work.read_waves.saturating_add(1);
-            work.pages_read = work.pages_read.saturating_add(1);
-            page
+            decoded::page(reader, id, Role::Directory)?
         };
-        let wire = checked_binding(&decoded, expected.as_ref(), None)?;
-        let from = after.map_or(0, |cursor| {
-            wire.entries
-                .partition_point(|entry| entry.key.as_bytes() <= cursor)
-        });
-        if wire.level == 0 {
-            for entry in &wire.entries[from..] {
-                if !each(&entry.key, entry.value.expect("directory leaf value"))? {
-                    return Ok(());
-                }
-            }
-            continue;
-        }
-        for entry in wire.entries[from..].iter().rev() {
-            let child = entry
-                .child
-                .ok_or(ContentError::InvalidRecord("directory child"))?;
-            waiting.push((child, Some((wire.level - 1, entry.key.clone()))));
+        work.read_waves = work.read_waves.saturating_add(1);
+        work.pages_read = work.pages_read.saturating_add(1);
+        if !visit_next(&mut waiting, &decoded, after, &mut each)? {
+            break;
         }
     }
     Ok(())
 }
 
 /// Visits the bindings after `after` in name order until the first false, for
-/// a caller that mostly needs them all: neighbouring leaf pages are read
-/// [`LEAVES_AHEAD`] at a time. No more pages wait than the branches above one
-/// leaf name.
+/// a caller that mostly needs them all. Read up to [`LEAVES_AHEAD`] neighbouring
+/// leaves per demand. The stack retains their summaries until each is visited.
 pub(crate) fn visit_ahead(
     reader: &dyn AuthenticatedObjects,
     root: DirectoryRoot,
     after: Option<&PathName>,
-    each: impl FnMut(&PathName, u64) -> ContentResult<bool>,
-) -> ContentResult<()> {
-    visit_ahead_bytes(
-        reader,
-        root,
-        after.map(PathName::as_bytes),
-        &mut DirectoryReadWork::default(),
-        each,
-    )
-}
-
-/// Visits every binding after a cursor, batching [`LEAVES_AHEAD`] leaves per
-/// demand for callers that consume all leaves (such as [`visit_serials`]).
-fn visit_ahead_bytes(
-    reader: &dyn AuthenticatedObjects,
-    root: DirectoryRoot,
-    after: Option<&[u8]>,
-    work: &mut DirectoryReadWork,
     mut each: impl FnMut(&PathName, u64) -> ContentResult<bool>,
 ) -> ContentResult<()> {
-    type Page = (ObjectId, Option<(u8, PathName)>);
-    let leaf = |page: &Page| matches!(page, (_, Some((0, _))));
-    // The next page is the last one, each with what its parent recorded.
-    let mut waiting: Vec<Page> = vec![(root.0, None)];
-    while let Some(next) = waiting.pop() {
-        let (group, pages) = if leaf(&next) {
+    let after = after.map(PathName::as_bytes);
+    let mut waiting = vec![(root.0, None)];
+    while let Some((next, rest)) = waiting.split_last() {
+        let decoded = if is_leaf(next) {
             if let Some(cached) = decoded::cached_page(reader, next.0, Role::Directory)? {
-                work.read_waves = work.read_waves.saturating_add(1);
-                work.pages_read = work.pages_read.saturating_add(1);
-                (vec![next], vec![cached])
+                cached
             } else {
-                let mut group = vec![next];
-                while group.len() < LEAVES_AHEAD && waiting.last().is_some_and(leaf) {
-                    group.extend(waiting.pop());
+                let mut ids = vec![next.0];
+                for page in rest.iter().rev() {
+                    if ids.len() == LEAVES_AHEAD || !is_leaf(page) {
+                        break;
+                    }
+                    ids.push(page.0);
                 }
-                let ids: Vec<ObjectId> = group.iter().map(|(id, _)| *id).collect();
                 let pages = decoded::pages(reader, &ids, Role::Directory)?;
-                work.read_waves = work.read_waves.saturating_add(1);
-                work.pages_read = work.pages_read.saturating_add(group.len() as u64);
-                (group, pages)
-            }
-        } else {
-            let page = decoded::page(reader, next.0, Role::Directory)?;
-            work.read_waves = work.read_waves.saturating_add(1);
-            work.pages_read = work.pages_read.saturating_add(1);
-            (vec![next], vec![page])
-        };
-        for ((_, expected), decoded) in group.iter().zip(pages) {
-            let wire = checked_binding(&decoded, expected.as_ref(), None)?;
-            // A row at or before `after` is passed, and so is the page it names.
-            let from = after.map_or(0, |cursor| {
-                wire.entries
-                    .partition_point(|entry| entry.key.as_bytes() <= cursor)
-            });
-            if wire.level == 0 {
-                for entry in &wire.entries[from..] {
-                    if !each(&entry.key, entry.value.expect("directory leaf value"))? {
+                drop(ids);
+                for page in pages {
+                    if !visit_next(&mut waiting, &page, after, &mut each)? {
                         return Ok(());
                     }
                 }
                 continue;
             }
-            for entry in wire.entries[from..].iter().rev() {
-                let child = entry
-                    .child
-                    .ok_or(ContentError::InvalidRecord("directory child"))?;
-                waiting.push((child, Some((wire.level - 1, entry.key.clone()))));
-            }
+        } else {
+            decoded::page(reader, next.0, Role::Directory)?
+        };
+        if !visit_next(&mut waiting, &decoded, after, &mut each)? {
+            break;
         }
     }
     Ok(())
