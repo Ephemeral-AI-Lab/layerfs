@@ -465,9 +465,16 @@ pub use receipts::{completed, join, prune, repeat_completed, subject};
 /// call still sends (`admits(.., true)`), which the close unions into the
 /// mounts it reports so their custody is not deleted (#538).
 pub fn check_all(state: &SandboxState) -> Result<(Vec<String>, Vec<String>), SdkRefusal> {
+    check_all_in(&state.directory)
+}
+
+/// [`check_all`] without a live daemon state, for forced record custody.
+pub(crate) fn check_all_in(
+    directory: &std::path::Path,
+) -> Result<(Vec<String>, Vec<String>), SdkRefusal> {
     let mut recoverable = Vec::new();
     let mut dialable = Vec::new();
-    for entry in unmounts(state)? {
+    for entry in unmounts_in(directory)? {
         let entry = entry.map_err(failed)?;
         if entry.path().extension().is_none_or(|ext| ext != "unmount") {
             continue;

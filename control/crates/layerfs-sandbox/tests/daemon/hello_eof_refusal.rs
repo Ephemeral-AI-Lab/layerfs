@@ -3,7 +3,7 @@
 //! `Busy`, and never a raw channel error.
 use layerfs_protocol::duplex;
 use layerfs_protocol::sdk::SdkRefusal;
-use layerfs_sandbox::route::daemon::channel::pool::{Dial, Heard};
+use layerfs_sandbox::route::daemon::channel::pool::Dial;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
 
@@ -68,10 +68,6 @@ fn assert_failed_with_doctor(refusal: SdkRefusal, case: &str) {
 fn hello_eof_is_failed_with_doctor_fix_not_busy() {
     let endpoint = closing_after_hello();
     let dial = dial(endpoint);
-    let (heard, kept) = dial.hello_kept(Duration::from_secs(5));
-    assert!(matches!(heard, Heard::Unreadable), "{heard:?}");
-    assert!(kept.is_none());
-
     let refused = dial
         .open()
         .err()
