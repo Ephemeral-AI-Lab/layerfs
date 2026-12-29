@@ -176,15 +176,29 @@ fn items(value: &SdkValue) -> &[SdkValue] {
     }
 }
 
+/// Whether `call` reads option `name` (written with `_`) from a file via
+/// `--<name>-from`, matching [`crate::parse`].
+fn takes_from(call: &Call, name: &str) -> bool {
+    matches!(call.arg(name), Some(a) if a.optional && a.kind == Kind::Text)
+}
+
 /// The command line given, quoted for a shell, without the options `drop`
-/// and their values (an option name also written with `_`, as the parser
-/// takes it) and with the words `add`: before a `--` that ends the options
-/// (every family but `file`, where `--` marks only the next word, so a
-/// trailing `--` with no word after it is dropped), else at the end. What
-/// reads the next page.
+/// and their values, including underscore spellings and `-from` file forms.
+/// Insert `add` before the option terminator or at the end. For `file`,
+/// `--` marks only the next word, so drop it when no word follows.
 fn again(call: &Call, words: &[String], drop: &[&str], add: &[String]) -> String {
-    let named =
-        |word: &str| word.starts_with("--") && drop.contains(&word.replace('_', "-").as_str());
+    let named = |word: &str| {
+        let Some(name) = word.strip_prefix("--") else {
+            return false;
+        };
+        let flag = name.replace('_', "-");
+        let in_drop = |opt: &str| drop.iter().any(|d| d.strip_prefix("--") == Some(opt));
+        if in_drop(&flag) {
+            return true;
+        }
+        flag.strip_suffix("-from")
+            .is_some_and(|base| in_drop(base) && takes_from(call, &base.replace('-', "_")))
+    };
     let mut line = vec![
         "layerfs".to_owned(),
         call.family.to_owned(),
@@ -256,10 +270,11 @@ fn takes_value(call: &Call, word: &str, next: Option<&str>) -> bool {
         return false;
     };
     let name = name.replace('-', "_");
-    if let Some(base) = name.strip_suffix("_from") {
-        if matches!(call.arg(base), Some(a) if a.optional && a.kind == Kind::Text) {
-            return true;
-        }
+    if name
+        .strip_suffix("_from")
+        .is_some_and(|base| takes_from(call, base))
+    {
+        return true;
     }
     call.options
         .iter()
