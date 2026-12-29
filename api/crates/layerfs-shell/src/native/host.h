@@ -1,5 +1,6 @@
 #pragma once
 #include "channel.h"
+#include "marker.h"
 
 // An explicit, registration-free Windows host for the same view. No search of
 // other windows. The foreground controller supplies one private local marker.
@@ -77,34 +78,15 @@ struct Host {
         bridge::Session session;
         if (!session.init())
             return 11;
-        wchar_t drive[] = {marker[0], L':', L'\\', 0};
-        if (GetDriveTypeW(drive) != DRIVE_FIXED)
+        if (!localMarker(marker))
             return 12;
-        wchar_t local[MAX_PATH]{};
-        if (wcscpy_s(local, marker))
-            return 12;
-        for (;;) {
-            DWORD flags = GetFileAttributesW(local);
-            if (flags == INVALID_FILE_ATTRIBUTES || !(flags & FILE_ATTRIBUTE_DIRECTORY) ||
-                (flags & FILE_ATTRIBUTE_REPARSE_POINT))
-                return 12;
-            if (PathIsRootW(local))
-                break;
-            if (!PathRemoveFileSpecW(local))
-                return 12;
-        }
         if (FAILED(SHParseDisplayName(marker, nullptr, &root, 0, nullptr)) || !root)
             return 13;
         if (FAILED(
                 CoCreateInstance(kFolder, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&folder))) ||
             !folder)
             return 14;
-        wchar_t loaded[MAX_PATH]{}, parent[MAX_PATH]{};
-        HMODULE module = GetModuleHandleW(L"LayerFSView.dll");
-        DWORD a = GetModuleFileNameW(nullptr, parent, MAX_PATH),
-              b = module ? GetModuleFileNameW(module, loaded, MAX_PATH) : 0;
-        if (!a || a >= MAX_PATH || !b || b >= MAX_PATH || !PathRemoveFileSpecW(parent) ||
-            !PathAppendW(parent, L"LayerFSView.dll") || _wcsicmp(loaded, parent))
+        if (!companionLoaded())
             return 15;
         ComPtr<IPersistFolder2> ownedFolder;
         CLSID idOfClass{};

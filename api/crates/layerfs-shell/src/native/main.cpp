@@ -1,7 +1,7 @@
 #include "host.h"
 #include <fcntl.h>
 #include <io.h>
-int serve();
+int serve(bool explorer);
 namespace {
 int display(bool useDefault) {
     if (GetFileType(GetStdHandle(STD_INPUT_HANDLE)) != FILE_TYPE_PIPE ||
@@ -35,9 +35,10 @@ int display(bool useDefault) {
 int wmain(int argc, wchar_t** argv) {
     if (argc != 2)
         return 64;
-    if (wstring_view(argv[1]) == L"--serve") {
+    const bool explorer = wstring_view(argv[1]) == L"--serve-explorer";
+    if (explorer || wstring_view(argv[1]) == L"--serve") {
         try {
-            return serve();
+            return serve(explorer);
         } catch (...) {
             return 76;
         }

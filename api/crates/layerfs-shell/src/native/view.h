@@ -9,6 +9,7 @@ struct NativeView final : IShellView, Counted {
     COUNTED_REFS
     ComPtr<IShellFolder> folder;
     ComPtr<IShellBrowser> browser;
+    Catalog& listing;
     HWND frame = nullptr, list = nullptr, status = nullptr;
     static constexpr int kindWidth = 124;
     bool icons = false;
@@ -17,7 +18,7 @@ struct NativeView final : IShellView, Counted {
     std::vector<Child> rows;
     int editing = -1;
     bool entering = false, closing = false;
-    explicit NativeView(IShellFolder* owner) : folder(owner) {}
+    NativeView(IShellFolder* owner, Catalog& data) : folder(owner), listing(data) {}
     ~NativeView() {
         if (klass)
             UnregisterClassW(MAKEINTATOM(klass), module);
@@ -39,6 +40,34 @@ struct NativeView final : IShellView, Counted {
         return frame ? S_OK : E_FAIL;
     }
     HRESULT STDMETHODCALLTYPE ContextSensitiveHelp(BOOL) override { return E_NOTIMPL; }
+    // Some Shell hosts offer the view an accelerator. Others dispatch it
+    // directly to the focused child. Use the same handler for both deliveries
+    // and consume accepted messages once. Only the controls we just created
+    // on this thread participate. No other window or thread is subclassed.
+    static LRESULT CALLBACK childProc(HWND child, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id,
+                                      DWORD_PTR data) {
+        auto self = reinterpret_cast<NativeView*>(data);
+        if (msg == WM_NCDESTROY)
+            RemoveWindowSubclass(child, childProc, id);
+        const bool target = (child == self->list && wp == VK_F2) ||
+                            (child == self->editor && (wp == VK_RETURN || wp == VK_ESCAPE));
+        if (target && GetFocus() == child && !self->closing) {
+            if (msg == WM_GETDLGCODE)
+                return DefSubclassProc(child, msg, wp, lp) | DLGC_WANTMESSAGE;
+            if (msg == WM_KEYDOWN) {
+                MSG key{child, msg, wp, lp};
+                self->AddRef();
+                const bool used = self->TranslateAcceleratorW(&key) == S_OK;
+                self->Release();
+                if (used)
+                    return 0;
+            }
+        }
+        return DefSubclassProc(child, msg, wp, lp);
+    }
+    bool bindKeys(HWND child) {
+        return SetWindowSubclass(child, childProc, 1, reinterpret_cast<DWORD_PTR>(this)) != FALSE;
+    }
     HRESULT STDMETHODCALLTYPE TranslateAcceleratorW(MSG* key) override {
         if (!key)
             return E_POINTER;
@@ -76,7 +105,10 @@ struct NativeView final : IShellView, Counted {
     HRESULT STDMETHODCALLTYPE UIActivate(UINT state) override {
         if (!frame || !list)
             return E_UNEXPECTED;
-        if (state == SVUIA_ACTIVATE_FOCUS)
+        if ((state == SVUIA_ACTIVATE_FOCUS || state == SVUIA_ACTIVATE_NOFOCUS) &&
+            !listing.change.activate(frame))
+            return E_ACCESSDENIED;
+        if (state == SVUIA_ACTIVATE_FOCUS && !editor)
             SetFocus(list);
         return S_OK;
     }
@@ -194,8 +226,8 @@ struct NativeView final : IShellView, Counted {
             WS_EX_CLIENTEDGE, WC_EDITW, name, WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
             box.left, std::max(0L, box.top - 2), box.right - box.left,
             std::max(24L, box.bottom - box.top + 4), frame, nullptr, module, nullptr);
-        if (!editor) {
-            editing = -1;
+        if (!editor || !bindKeys(editor)) {
+            dismiss(false);
             return false;
         }
         SendMessageW(editor, WM_SETFONT, SendMessageW(list, WM_GETFONT, 0, 0), TRUE);
@@ -234,7 +266,9 @@ struct NativeView final : IShellView, Counted {
         int n = GetWindowTextLengthW(editor);
         HRESULT hr = E_INVALIDARG;
         bool displayFailed = false;
-        if (n > 0 && n <= 255 && GetWindowTextW(editor, text, 257) == n && leaf(text)) {
+        if (list && ListView_GetSelectedCount(list) == 1 &&
+            ListView_GetNextItem(list, -1, LVNI_SELECTED | LVNI_FOCUSED) == i && n > 0 &&
+            n <= 255 && GetWindowTextW(editor, text, 257) == n && leaf(text)) {
             PITEMID_CHILD changed = nullptr;
             hr = shellRename(frame, folder.Get(), rows[i].get(), text, &changed);
             Child revised(changed);
@@ -248,6 +282,11 @@ struct NativeView final : IShellView, Counted {
                 label.pszText = text;
                 if (!SendMessageW(list, LVM_SETITEMTEXTW, i, reinterpret_cast<LPARAM>(&label))) {
                     displayFailed = true;
+                    {
+                        Guard held(listing);
+                        listing.unsure = true;
+                        listing.change.unconfirmed();
+                    }
                     EnableWindow(list, FALSE);
                     hr = E_FAIL;
                 }
@@ -266,11 +305,31 @@ struct NativeView final : IShellView, Counted {
         if (browser)
             browser->SetStatusTextSB(label);
         entering = false;
+        // A nested window message can destroy this view before Enter returns.
+        // The last window reference has gone, but the Shell may cache the
+        // folder. Finish the deferred close here without a clean-close frame.
+        if (closing)
+            releaseView();
     }
     LRESULT notify(NMHDR* info) {
         if (info && info->hwndFrom == list && info->code == NM_SETFOCUS && browser)
             browser->OnViewWindowActive(this);
         return 0;
+    }
+    // Explorer may retain the folder after navigation. End the single lease
+    // when its view is destroyed, even if other COM references remain. Never
+    // report an orderly close over a rename still being completed by the Shell.
+    void releaseView() {
+        {
+            Guard held(listing);
+            listing.attached = false;
+            if (listing.busy || listing.armed || entering) {
+                listing.unsure = true;
+                listing.change.unconfirmed();
+                return;
+            }
+        }
+        listing.change.close();
     }
     static LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         auto self = reinterpret_cast<NativeView*>(GetWindowLongPtrW(w, GWLP_USERDATA));
@@ -318,6 +377,7 @@ struct NativeView final : IShellView, Counted {
         case WM_NCDESTROY:
             SetWindowLongPtrW(w, GWLP_USERDATA, 0);
             self->closing = true;
+            self->releaseView();
             self->list = nullptr;
             self->status = nullptr;
             self->editor = nullptr;
@@ -373,7 +433,7 @@ struct NativeView final : IShellView, Counted {
                                  WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX, 8,
                                  std::max(0, height - 24), std::max(0, width - 16), 24, frame,
                                  nullptr, module, nullptr);
-        if (!list || !status) {
+        if (!list || !status || !bindKeys(list)) {
             DestroyViewWindow();
             return E_FAIL;
         }
@@ -402,6 +462,14 @@ struct NativeView final : IShellView, Counted {
         if (FAILED(hr)) {
             DestroyViewWindow();
             return hr;
+        }
+        if (!rows.empty()) {
+            ListView_SetItemState(list, 0, LVIS_FOCUSED, LVIS_FOCUSED);
+            if (ListView_GetNextItem(list, -1, LVNI_FOCUSED) != 0 ||
+                ListView_GetSelectedCount(list)) {
+                DestroyViewWindow();
+                return E_FAIL;
+            }
         }
         *out = frame;
         return S_OK;

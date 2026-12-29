@@ -8,20 +8,22 @@ asks Windows for its default folder view and label editor (DefView).
 The controller can also keep the component's own view, which initially
 selects a file's base name or the entire name of a directory.
 
-Opening the ordinary NFS path in File Explorer still uses the Windows
-filesystem handler and may report error 17. This package does not install a
-class, intercept keys, assign a drive, start a service or change Explorer.
-The product window hosts a LayerFS Shell view. The CLI and the SDK call table
+The [desktop entry](#open-in-desktop-file-explorer) can request a LayerFS
+folder in File Explorer when the same user's registered component and
+desktop support it. Opening the ordinary NFS path still uses the Windows
+filesystem handler and may report error 17. This package installs no class,
+drive, service, global keyboard handler or menu. The CLI and SDK call table
 have no new command. See the [architecture](../../../docs/architecture/api/front-ends/README.md#windows-shell-view).
 
-## Build the pair
+## Build the Windows components
 
 Use a trusted x64 Visual Studio 2022 developer shell with a Windows SDK,
 Python 3.11 or newer and the repository's Rust toolchain. Start at the
 workspace root. Supply a new path under a private directory on a local
-fixed drive. Keep both files in `bin` together in a trusted directory.
-The C++ build uses the Windows SDK, the static MSVC runtime and a private
-COM activation manifest. There is no registration or installation step.
+fixed drive. Keep the files in `bin` together in a trusted directory.
+The C++ build uses the Windows SDK and the static MSVC runtime.
+Only the independent view uses a private COM activation manifest.
+There is no registration or installation step.
 
 ```powershell
 $out = Join-Path $env:TEMP ("lf-view-" + [guid]::NewGuid().ToString("N"))
@@ -29,10 +31,11 @@ python -B api/crates/layerfs-shell/build_windows.py --out $out --tests
 cargo +1.85.1 build --locked --release -p layerfs-shell
 ```
 
-Omit `--tests` for the two companion files alone.
-`layerfs-shell.exe` and `LayerFSView.dll` belong to the controller.
-The controller links the Rust library. The executable accepts a private pipe,
-so double-clicking it cannot select an attachment.
+Omit `--tests` for the three runtime files alone. `layerfs-shell.exe`
+hosts the owner connection and the independent views. `LayerFSView.dll`
+implements the Shell folder. The desktop entry also needs
+`layerfs-explorer.exe`. The controller links the Rust library. Neither
+executable selects an attachment when double-clicked.
 
 ## Connect a controller
 
@@ -108,11 +111,48 @@ pub fn rename_window(
   delivery, drain the export and request Commit separately using the
   [controller sequence](../../../docs/architecture/api/sdk/windows-nfs.md#one-write-and-commit).
 
+## Open in desktop File Explorer
+
+This experimental entry needs a running **interactive Windows desktop** in
+the same ordinary user logon. The test host must already have the exact x64
+per-user folder registration for this build. No component writes registration
+or installs an Explorer command. Keep the files and the private directory
+under the controller's exclusive control throughout the call. Use a short
+empty scratch directory. Windows can remember the marker in folder history.
+
+Choose this route **before** any rename. In the example above replace the
+line that constructs `view` and the opening `view.show` line with
+
+```rust
+    Directory::explore_listing(binaries, scratch, rows, || true, |old, new| {
+```
+
+Use a fast local lifetime check in place of `|| true` if the controller can
+lose the attachment. The rename callback still verifies the actual mount.
+The command opens just the new local LayerFS folder through the Windows
+Shell. Select a row in that folder, press **F2**, type the name and confirm
+with **Enter**. Closing the view ends its lease. To withdraw, return false
+from the lifetime check. The controller does not own the Explorer process
+and never closes a user's tab. A stale window can remain until dismissed.
+
+| Check | Required result |
+| --- | --- |
+| Registration | The current user and effective class registrations for `{18DDADF6-D342-4938-A941-D171F7915D3B}` identify the adjacent `LayerFSView.dll`, the Apartment threading model and Shell folder attributes `0xA8000000`. |
+| Folder | Windows [binds the empty marker](https://learn.microsoft.com/en-us/windows/win32/shell/nse-junction) to that class with its original item identifier. An ordinary filesystem folder fails this check. |
+| Desktop | The existing desktop Shell process in this session connects. Its Windows `explorer.exe` activates the component view in a File Explorer window. A separate folder process, a private host and session 0 are unsupported. |
+| Completion | The owner observes activation followed by an orderly close. A rename requires its own confirmed controller reply. Keep a count of accepted changes if it matters whether an edit occurred. |
+
+A missing desktop, mismatched registration or unsuccessful binding stops
+this route. The controller never changes to a different view on failure.
+If activation or shutdown is unconfirmed, preserve the local marker and
+inspect the attachment. The [architecture](../../../docs/architecture/api/front-ends/README.md#windows-shell-view)
+distinguishes a desktop activation from an explicit COM test.
+
 ## Check the build
 
 Build the tests before running them. Run each selection with a wall limit
-of at most 120 seconds. Keep the default pair separate from the copies
-and two test programs in `checks`.
+of at most 120 seconds. Keep the runtime binaries separate from
+the copies and test programs in `checks`.
 
 ```powershell
 cargo +1.85.1 test --locked --no-run -p layerfs-shell --tests
@@ -132,3 +172,23 @@ snapshot. These are
 component checks without a live mount or a desktop Explorer process.
 The [NFS controller checks](../../../docs/architecture/api/sdk/windows-nfs.md)
 cover separate host and Store prerequisites.
+
+An additional isolated check is available when the test user already
+has the temporary registration for the DLL in `checks`. Use a fresh work
+directory. This check verifies explicit activation of the registered class
+without a private mapping and delivery of keys directly to the focused
+controls. The test host also holds COM references across window destruction
+and checks that a private host cannot complete the desktop handshake.
+
+```powershell
+python -B api/crates/layerfs-shell/tests/check_windows.py --registered --checks "$out/checks" --work "$out/registered"
+```
+
+Desktop qualification requires a separate interactive run. Verify the
+newly opened LayerFS directory in File Explorer, cancellation without a
+callback, a collision without replacement, then one successful F2 edit
+each for a file and a folder. After closing, follow the controller's
+normal drain and Commit sequence. Restart the daemon, reattach and read
+both new names and the original bytes. A successful Shell open request,
+a private view or an explicit class activation proves none of these
+desktop steps on its own.

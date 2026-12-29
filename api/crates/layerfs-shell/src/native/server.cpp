@@ -31,14 +31,14 @@ bool initial(CatalogBuilder& listing) {
     return false;
 }
 
-bool snapshot(Channel& channel, const CatalogBuilder& listing) {
+bool snapshot(Channel& channel, const CatalogBuilder& listing, bool explorer) {
     uint64_t index = 0;
     for (const auto& row : listing.entries) {
         Frame data{1, row.folder ? Kind::Directory : Kind::File, ++index};
         if (!encode(data.from, row.text) || !channel.send(data))
             return false;
     }
-    Frame ready{1, Kind::Ready, index};
+    Frame ready{1, explorer ? Kind::Desktop : Kind::Ready, index};
     return channel.send(ready);
 }
 
@@ -70,7 +70,7 @@ Kind renameOne(CatalogBuilder& list, const Frame& command) {
 }
 } // namespace
 
-int serve() {
+int serve(bool explorer) {
     auto input = GetStdHandle(STD_INPUT_HANDLE);
     auto output = GetStdHandle(STD_OUTPUT_HANDLE);
     if (GetFileType(input) != FILE_TYPE_PIPE || GetFileType(output) != FILE_TYPE_PIPE ||
@@ -91,15 +91,22 @@ int serve() {
         return 68;
     if (std::fprintf(stdout, "ready %ls\n", id) < 0 || std::fflush(stdout))
         return 69;
-    if (!channel.accept(self))
+    if (!channel.accept(self) || (explorer && !channel.desktopPeer()))
         return 70;
-    if (!snapshot(channel, listing))
+    if (!snapshot(channel, listing, explorer))
         return 71;
     listing.entries.clear();
+    if (explorer) {
+        Frame proof{};
+        if (!channel.receive(proof, 6000) || proof.kind != Kind::Activated || proof.serial ||
+            !blank(proof.from) || !blank(proof.to) || !channel.desktopPeer() ||
+            std::fputs("activated\n", stdout) == EOF || std::fflush(stdout))
+            return 77;
+    }
     uint64_t serial = 0;
     for (;;) {
         Frame request{};
-        if (!channel.receive(request, INFINITE))
+        if (!channel.receive(request, INFINITE) || (explorer && !channel.desktopPeer()))
             return 72;
         if (request.kind == Kind::Close && request.serial == serial && blank(request.from) &&
             blank(request.to))

@@ -8,8 +8,10 @@ The experimental MSVC build has its own
 [Windows UNC controller](../docs/architecture/api/sdk/windows-nfs.md).
 It exposes two Home calls and five Workspace calls in Rust and the CLI.
 A controller can also open an [optional Windows Shell view](crates/layerfs-shell/README.md)
-for F2 rename in one directory. Ordinary Explorer paths can still return
-Windows error 17.
+for F2 rename in one directory. The experimental
+[File Explorer entry](crates/layerfs-shell/README.md#open-in-desktop-file-explorer)
+requires the registered LayerFS folder in the same interactive logon.
+Ordinary Explorer paths can still return Windows error 17.
 The package table below describes the released Unix surface.
 
 `api/` holds the JavaScript package `@layerfs/node` (in [`node/`](node)), the

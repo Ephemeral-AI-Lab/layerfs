@@ -1,5 +1,6 @@
 #pragma once
 #include "shared.h"
+#include "desktop.h"
 #include <aclapi.h>
 
 // The Windows transport has no network listener and no routing or credential fields.
@@ -106,7 +107,9 @@ enum class Kind : uint32_t {
     Renamed,
     Occupied,
     Unknown,
-    Close
+    Close,
+    Desktop,
+    Activated
 };
 struct Frame {
     uint32_t version = 1;
@@ -227,6 +230,11 @@ class Channel {
         }
         ULONG client = 0;
         return GetNamedPipeClientSessionId(pipe.value, &client) && client == me.session;
+    }
+    bool desktopPeer() const {
+        ULONG client = 0;
+        return pipe && GetNamedPipeClientProcessId(pipe.value, &client) && client &&
+               client == desktop::shell();
     }
     bool send(Frame& frame, DWORD timeout = 4000) { return exchange(frame, true, timeout); }
     bool receive(Frame& result, DWORD timeout = 4000) {

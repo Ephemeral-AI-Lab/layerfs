@@ -45,7 +45,7 @@ impl Directory {
         private: &Path,
         entries: impl IntoIterator<Item = Entry>,
     ) -> io::Result<Self> {
-        Self::prepare(bin, private, entries.into_iter().map(Ok))
+        Self::prepare(bin, private, entries.into_iter().map(Ok), false)
     }
 
     /// Use exactly one non-recursive Windows directory enumeration supplied
@@ -53,21 +53,88 @@ impl Directory {
     /// a reparse point, a case collision or an incomplete result. The caller
     /// selects the parent and retains the attachment and its write authority.
     pub fn from_listing(bin: &Path, private: &Path, listing: fs::ReadDir) -> io::Result<Self> {
-        let entries = listing.map(|entry| {
+        Self::prepare(bin, private, Self::rows(listing), false)
+    }
+
+    fn rows(listing: fs::ReadDir) -> impl Iterator<Item = io::Result<Entry>> {
+        listing.map(|entry| {
             entry
                 .map_err(crate::event::listing_error)
                 .and_then(Entry::try_from)
-        });
-        Self::prepare(bin, private, entries)
+        })
+    }
+
+    /// Open one foreground view in the current desktop's File Explorer.
+    ///
+    /// Supply the same verified paths, one-level listing and single-attempt
+    /// rename callback as for [Self::from_listing] and [Self::show_while].
+    /// Requires the optional opener and an existing, trusted per-user folder
+    /// registration. Never installs it, opens a drive or switches to another
+    /// view. Windows opens the private marker, never the underlying NFS path.
+    ///
+    /// A return of Ok means the view activated and the owner observed a clean
+    /// close. It does not count edits. Returning false from the local lifetime
+    /// check withdraws authority without closing any Explorer window. After an
+    /// error, an earlier rename may have published. Inspect before proceeding.
+    pub fn explore_listing(
+        bin: &Path,
+        private: &Path,
+        listing: fs::ReadDir,
+        mut active: impl FnMut() -> bool,
+        mut change: impl FnMut(&str, &str) -> Decision,
+    ) -> io::Result<()> {
+        let withdrawn = || io::Error::new(io::ErrorKind::Interrupted, "Explorer view withdrawn");
+        if !active() {
+            return Err(withdrawn());
+        }
+        // Refuse unsupported logons before reading the listing, creating a
+        // marker or acquiring a broker. Opening rechecks these prerequisites.
+        crate::process::explorer(bin, None)?;
+        let mut owner = Self::prepare(bin, private, Self::rows(listing), true)?;
+        if !active() {
+            return Err(withdrawn());
+        }
+        crate::process::explorer(bin, Some(&owner.marker))?;
+        match owner.records.recv_timeout(Duration::from_secs(10)) {
+            Ok(Record::Activated) => {}
+            _ => {
+                return Err(io::Error::other(
+                    "LayerFS view activation in Explorer unconfirmed",
+                ))
+            }
+        }
+        loop {
+            if !active() {
+                return Err(withdrawn());
+            }
+            let event = owner.step(Duration::from_millis(100), |from, to| {
+                if active() {
+                    change(from, to)
+                } else {
+                    Decision::Unconfirmed
+                }
+            })?;
+            match event {
+                Event::Closed => return Ok(()),
+                Event::Answered(Decision::Unconfirmed) => return Err(uncertain()),
+                Event::Idle | Event::Answered(_) => {}
+            }
+        }
     }
 
     fn prepare(
         bin: &Path,
         private: &Path,
         entries: impl Iterator<Item = io::Result<Entry>>,
+        explorer: bool,
     ) -> io::Result<Self> {
         directory(private)?;
-        let mut broker = Owned(command(bin)?.arg("--serve").spawn()?);
+        let mode = if explorer {
+            "--serve-explorer"
+        } else {
+            "--serve"
+        };
+        let mut broker = Owned(command(bin)?.arg(mode).spawn()?);
         let mut input = broker.0.stdin.take().ok_or_else(invalid)?;
         let mut names = BTreeMap::new();
         let mut window = Vec::with_capacity(16384);
@@ -154,7 +221,7 @@ impl Directory {
         };
         self.finished = true;
         match record {
-            Record::Ready(_) => Err(uncertain()),
+            Record::Ready(_) | Record::Activated => Err(uncertain()),
             Record::Closed => {
                 self.broker.finish(0)?;
                 Ok(Event::Closed)

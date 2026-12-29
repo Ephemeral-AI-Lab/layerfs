@@ -30,12 +30,39 @@ mod windows {
         let end = Instant::now() + Duration::from_secs(12);
         let mut input = io::stdin().lock().lines();
         let request = input.next().unwrap().unwrap();
-        let (stock, action) = match request.strip_prefix("windows-") {
+        let registered = request.starts_with("registered-");
+        let action = request
+            .strip_prefix("registered-")
+            .or_else(|| request.strip_prefix("direct-"))
+            .unwrap_or(&request);
+        let (stock, action) = match action.strip_prefix("windows-") {
             Some(s) => (true, s),
-            None => (false, request.as_str()),
+            None => (false, action),
         };
         let path = std::env::current_exe().unwrap();
         let bin = path.parent().unwrap();
+        if action == "no-desktop" {
+            assert!(Command::new(bin.join("viewcheck.exe"))
+                .arg("--session-zero")
+                .stdin(Stdio::null())
+                .status()
+                .unwrap()
+                .success());
+            let private = std::env::temp_dir();
+            let rows = std::fs::read_dir(private.join("entries")).unwrap();
+            let error = Directory::explore_listing(
+                bin,
+                &private,
+                rows,
+                || true,
+                |_, _| panic!("unexpected edit"),
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            assert!(error.to_string().contains("interactive desktop"));
+            println!("desktop 0 opened 0 edits 0");
+            return;
+        }
         if action == "unsupported" {
             let private = std::env::temp_dir();
             let rows = std::fs::read_dir(private.join("entries")).unwrap();
@@ -86,6 +113,9 @@ mod windows {
         }
         let from = input.next().unwrap().unwrap();
         let to = input.next().unwrap().unwrap();
+        let retained = matches!(action, "early" | "hold");
+        let early = action == "early";
+        let action = if retained { "rename" } else { action };
         let batch = action == "batch";
         let reuse = action == "reuse";
         let taken = if batch {
@@ -123,13 +153,17 @@ mod windows {
         };
         let mut owner = Directory::open(bin, &std::env::temp_dir(), catalog).unwrap();
         let mut view = Owned(
-            Command::new(bin.join("viewcheck.exe"))
-                .current_dir(bin)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::inherit())
-                .spawn()
-                .unwrap(),
+            Command::new(bin.join(if registered {
+                "registered-view.exe"
+            } else {
+                "viewcheck.exe"
+            }))
+            .current_dir(bin)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
         );
         let mut spec = view.0.stdin.take().unwrap();
         writeln!(
@@ -142,7 +176,7 @@ mod windows {
             writeln!(spec, "{taken}").unwrap();
         }
         spec.write_all(rows.as_bytes()).unwrap();
-        drop(spec);
+        let mut release = retained.then_some(spec);
 
         let expected =
             usize::from(action != "cancel") + usize::from(batch) + 2 * usize::from(reuse);
@@ -155,35 +189,39 @@ mod windows {
             if let Some(status) = view.0.try_wait().unwrap() {
                 assert!(status.success());
             }
-            let result = owner
-                .step(Duration::from_millis(80), |old, new| {
-                    assert!(attempts < expected);
-                    let want = match attempts {
-                        0 if batch => (&from, &taken),
-                        1 if reuse => (&to, &from),
-                        2 if reuse => (&sibling, &to),
-                        _ => (&from, &to),
-                    };
-                    assert_eq!((old, new), (want.0.as_str(), want.1.as_str()));
-                    let exists = (batch && attempts == 0) || action == "conflict";
-                    attempts += 1;
-                    println!("rename\n{old}\n{new}");
-                    io::stdout().flush().unwrap();
-                    let answer = input.next().transpose().unwrap();
-                    if action == "unknown" {
-                        assert!(answer.is_none());
-                        return Decision::Unconfirmed;
-                    }
-                    let reply = answer.unwrap();
-                    assert!(reply == if exists { "exists" } else { "renamed" });
-                    if exists {
-                        Decision::Occupied
-                    } else {
-                        Decision::Renamed
-                    }
-                })
-                .unwrap();
-            match result {
+            let result = owner.step(Duration::from_millis(80), |old, new| {
+                assert!(attempts < expected);
+                let want = match attempts {
+                    0 if batch => (&from, &taken),
+                    1 if reuse => (&to, &from),
+                    2 if reuse => (&sibling, &to),
+                    _ => (&from, &to),
+                };
+                assert_eq!((old, new), (want.0.as_str(), want.1.as_str()));
+                let exists = (batch && attempts == 0) || action == "conflict";
+                attempts += 1;
+                println!("rename\n{old}\n{new}");
+                io::stdout().flush().unwrap();
+                let answer = input.next().transpose().unwrap();
+                if action == "unknown" {
+                    assert!(answer.is_none());
+                    return Decision::Unconfirmed;
+                }
+                let reply = answer.unwrap();
+                assert!(reply == if exists { "exists" } else { "renamed" });
+                if exists {
+                    Decision::Occupied
+                } else {
+                    Decision::Renamed
+                }
+            });
+            if early && result.is_err() {
+                assert_eq!(confirmed, 1);
+                assert!(view.0.try_wait().unwrap().is_none());
+                release.take().unwrap().write_all(b"?").unwrap();
+                break;
+            }
+            match result.unwrap() {
                 Event::Idle => (),
                 Event::Answered(Decision::Renamed) => confirmed += 1,
                 Event::Answered(Decision::Occupied) => occupied += 1,
@@ -191,7 +229,15 @@ mod windows {
                     unknown += 1;
                     break;
                 }
-                Event::Closed => break,
+                Event::Closed => {
+                    assert!(!early);
+                    if let Some(mut input) = release.take() {
+                        assert_eq!(confirmed, 1);
+                        assert!(view.0.try_wait().unwrap().is_none());
+                        input.write_all(b"!").unwrap();
+                    }
+                    break;
+                }
             }
         }
         assert!(owner.step(Duration::ZERO, |_, _| unreachable!()).is_err());
@@ -210,6 +256,12 @@ mod windows {
             confirmed,
             usize::from(batch || action == "rename") + 3 * usize::from(reuse)
         );
+        if retained {
+            assert!(release.is_none());
+            eprintln!("owner_release early={}", u8::from(early));
+            println!("release {}", if early { "unconfirmed" } else { "clean" });
+            return;
+        }
         eprint!("adapter=1 closed=1 calls={attempts} occupied={occupied} unknown={unknown} ok={confirmed} ");
         println!("done {count} {attempts} {confirmed}");
     }

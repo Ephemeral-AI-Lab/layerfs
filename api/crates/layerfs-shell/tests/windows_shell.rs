@@ -25,6 +25,28 @@ fn refuse_untrusted_roots_before_creating_a_marker() {
 }
 
 #[test]
+fn explorer_withdrawal_precedes_broker_start_and_marker_creation() {
+    let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let missing = here.join("absent-test-deployment");
+    assert!(!missing.exists());
+    let mut checks = 0;
+    let error = Directory::explore_listing(
+        &missing,
+        &missing,
+        fs::read_dir(&here).unwrap(),
+        || {
+            checks += 1;
+            false
+        },
+        |_, _| panic!("unexpected mutation"),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert_eq!(checks, 1);
+    assert!(!missing.exists());
+}
+
+#[test]
 fn a_directory_entry_keeps_only_its_leaf_and_kind() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     let rows = fs::read_dir(root)

@@ -48,12 +48,21 @@ pub(crate) fn directory(path: &Path) -> io::Result<()> {
 pub(crate) fn command(bin: &Path) -> io::Result<Command> {
     directory(bin)?;
     for name in ["layerfs-shell.exe", "layerfsview.dll"] {
-        let meta = fs::symlink_metadata(bin.join(name))?;
-        if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
-            return Err(invalid());
-        }
+        check_file(bin, name)?;
     }
-    let mut cmd = Command::new(bin.join("layerfs-shell.exe"));
+    Ok(companion(bin, "layerfs-shell.exe"))
+}
+
+fn check_file(bin: &Path, name: &str) -> io::Result<()> {
+    let meta = fs::symlink_metadata(bin.join(name))?;
+    if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn companion(bin: &Path, name: &str) -> Command {
+    let mut cmd = Command::new(bin.join(name));
     cmd.current_dir(bin)
         .env_clear()
         .stdin(Stdio::piped())
@@ -75,7 +84,41 @@ pub(crate) fn command(bin: &Path) -> io::Result<Command> {
             cmd.env(k, value);
         }
     }
-    Ok(cmd)
+    cmd
+}
+
+pub(crate) fn explorer(bin: &Path, marker: Option<&Path>) -> io::Result<()> {
+    use std::io::Write;
+
+    let name = "layerfs-explorer.exe";
+    directory(bin)?;
+    check_file(bin, name)?;
+    let action = if marker.is_some() {
+        "--open"
+    } else {
+        "--check"
+    };
+    let mut opener = Owned(companion(bin, name).arg(action).spawn()?);
+    if let Some(path) = marker {
+        let mut pipe = opener.0.stdin.take().ok_or_else(invalid)?;
+        writeln!(pipe, "{}", path.to_str().ok_or_else(invalid)?)?;
+    }
+    // Only the private opener belongs to us. Even a successful open
+    // requires separate confirmation from the broker.
+    let code = opener
+        .status_within(Duration::from_secs(8))?
+        .and_then(|status| status.code());
+    let message = match code {
+        Some(0) => return Ok(()),
+        Some(11) => "File Explorer requires an ordinary interactive desktop in this logon",
+        Some(12) => "LayerFS Shell folder registration absent or mismatched",
+        Some(13) => "Windows did not bind the marker to the LayerFS Shell folder",
+        Some(14) => "Shell or registration changed before open",
+        Some(15) => "Windows declined the folder open request",
+        _ if marker.is_none() => return Err(io::Error::other("File Explorer check unconfirmed")),
+        _ => return Err(io::Error::other("File Explorer open unconfirmed")),
+    };
+    Err(io::Error::new(io::ErrorKind::Unsupported, message))
 }
 
 pub(crate) struct Owned(pub Child);
@@ -106,6 +149,7 @@ impl Drop for Owned {
 
 pub(crate) enum Record {
     Ready(String),
+    Activated,
     Rename(String, String),
     Closed,
 }
@@ -153,6 +197,9 @@ fn record(stream: &mut impl BufRead) -> io::Result<Record> {
         {
             return Ok(Record::Ready(id.to_owned()));
         }
+    }
+    if first == "activated" {
+        return Ok(Record::Activated);
     }
     if first != "rename" {
         return Err(uncertain());

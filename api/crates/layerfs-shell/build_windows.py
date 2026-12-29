@@ -63,6 +63,9 @@ def compile_native(compiler, work, output, inputs, manifest=None):
 def build_checks(compiler, work, output):
     compile_native(compiler, work, output / "viewcheck.exe", [HERE / "tests/viewcheck.cpp"], HERE / "component.xml")
     args = ["cargo", "build", "--locked", "--message-format=json", "-p", "layerfs-shell", "--example", "shellcheck"]
+    compile_native(
+        compiler, work, output / "registered-view.exe", [HERE / "tests/viewcheck.cpp"], HERE / "tests/registered.xml"
+    )
     result = subprocess.run(args, cwd=HERE, check=True, stdout=subprocess.PIPE)
     messages = [json.loads(line) for line in result.stdout.splitlines()]
     executables = [
@@ -98,10 +101,13 @@ def main():
         [SOURCE / "server.cpp", SOURCE / "main.cpp"],
         HERE / "component.xml",
     )
+    # The desktop opener has no private COM mapping. Shell namespace binding
+    # must work with the current user's actual registered class.
+    compile_native(compiler, work, output / "layerfs-explorer.exe", [SOURCE / "explorer.cpp"])
     if options.tests:
         checks = folder / "checks"
         checks.mkdir()
-        for file in ("LayerFSView.dll", "layerfs-shell.exe"):
+        for file in ("LayerFSView.dll", "layerfs-shell.exe", "layerfs-explorer.exe"):
             shutil.copyfile(output / file, checks / file)
         build_checks(compiler, work, checks)
     print(f"Built {output}")

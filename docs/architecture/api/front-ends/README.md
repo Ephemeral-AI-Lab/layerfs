@@ -62,8 +62,12 @@ the table, in every front end, was removed with no alias.
 ### Windows Shell view
 
 ```text
-  DefView or the component view in layerfs-shell.exe
-     one directory, single selection, F2 then Enter
+  Independent host                    Interactive desktop
+  layerfs-shell.exe                   layerfs-explorer.exe
+  DefView or component view           request a folder in File Explorer
+             |                              |
+             +------------------------------+
+             |     one selection, F2 then Enter
              |
              v
   LayerFSView.dll  one confirmed edit
@@ -71,7 +75,7 @@ the table, in every front end, was removed with no alias.
              |
              |  one named pipe for this logon
              v
-  layerfs-shell.exe --serve   <-->   Directory in the controller
+  layerfs-shell.exe broker    <-->   Directory in the controller
                                             |
                                             v
                             existing Windows sibling rename call
@@ -91,6 +95,39 @@ See [building and using the view](../../../../api/crates/layerfs-shell/README.md
 The selected mode stays fixed for the lifetime of the foreground view.
 The DLL creates neither a global keyboard handler nor a menu. The host
 does not install a class or change the Windows filesystem rename path.
+
+#### Desktop File Explorer
+
+The [optional opener](../../../../api/crates/layerfs-shell/src/native/explorer.cpp)
+has no private class mapping. It checks the [registration and folder
+identity](../../../../api/crates/layerfs-shell/src/native/explorer.h) for the
+same user and the effective class. The [local marker](../../../../api/crates/layerfs-shell/src/native/marker.h)
+must be empty and bind to that class, its exact item identifier and the
+adjacent folder DLL. Windows receives one [open request by item
+identifier](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/ns-shellapi-shellexecuteinfow).
+Opening a plain filesystem folder cannot satisfy that contract.
+
+The [desktop broker](../../../../api/crates/layerfs-shell/src/native/server.cpp)
+checks the client against the [desktop Shell](../../../../api/crates/layerfs-shell/src/native/desktop.h)
+in the caller's interactive session before sending names, on activation
+and for each request. The [component](../../../../api/crates/layerfs-shell/src/native/client.h)
+checks the Explorer image and its containing File Explorer window. The
+first [view activation](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishellview-uiactivate)
+confirms the connection. The broker waits up to six seconds after sending
+the snapshot. Before reading entries or creating a marker the owner
+checks for a suitable desktop and an existing registration. It allows
+eight seconds each for that check and the open request and up to ten
+more to observe activation. Both must succeed before a callback.
+
+[Shell shortcuts](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishellview-translateaccelerator)
+and direct keystrokes in the component's own focused controls share one
+handler. Window destruction ends the lease even when the host retains a
+folder reference. A close during edit confirmation is unconfirmed.
+Withdrawal never closes a user's Explorer process or tab. A separate
+folder process and a noninteractive session are unsupported. The
+[component checks](../../../../api/crates/layerfs-shell/tests/check_windows.py)
+cover explicit activation, direct delivery, retained references, a nested
+close and private host refusal. Desktop acceptance requires an interactive run.
 
 ### The layerfs command
 

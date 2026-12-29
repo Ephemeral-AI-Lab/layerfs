@@ -187,6 +187,15 @@ After an uncertain result close the view and inspect the attachment.
 The [companion](../../../../api/crates/layerfs-shell/README.md) is an
 explicit build. Neither Explorer nor the standard CLI starts it by default.
 
+For the [desktop route](../../../../api/crates/layerfs-shell/README.md#open-in-desktop-file-explorer),
+call `Directory::explore_listing` with the same listing, a local lifetime
+check and that rename callback. The registered component must bind to the
+controller's fresh marker. Only an activated view in this user's desktop
+Shell can admit an edit. Session 0 and a separate Explorer process are
+unsupported for this route. An unconfirmed close can follow a successful
+rename. Inspect the original directory before considering a new operation.
+The controller never installs a folder class or redirects ordinary UNC paths.
+
 The native command opens the source and sends just the new leaf name in
 [FILE_RENAME_INFORMATION](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information).
 It does not change Explorer or other Windows programs. The separately

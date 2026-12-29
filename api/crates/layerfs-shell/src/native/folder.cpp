@@ -525,7 +525,7 @@ struct Directory final : IShellFolder2,
             return E_NOINTERFACE;
         if (auto hr = connectView(); hr != S_OK)
             return hr;
-        auto view = new (std::nothrow) NativeView(this);
+        auto view = new (std::nothrow) NativeView(this, listing);
         if (!view)
             return E_OUTOFMEMORY;
         *out = static_cast<IShellView*>(view);

@@ -1,20 +1,76 @@
 """Bounded, noninteractive checks for the Windows Shell pair and Rust owner.
 
 Requires a private, non-elevated Windows session 0. No Explorer window,
-registration, existing attachment, credentials or mounted drive is used.
+registration change, existing attachment, credentials or mounted drive is used.
+An optional lane verifies direct COM creation with an existing test registration.
 """
 
 import argparse
 import os
+import queue
+import re
 import subprocess
+import threading
 import time
 from pathlib import Path
+
+
+def refuse_private_view(programs, work):
+    # A second copy of the ordinary private host must not satisfy the
+    # desktop-only broker, even in the same test logon with a correct marker.
+    root = work / "private-peer"
+    root.mkdir()
+    env = dict(os.environ, TEMP=str(root), TMP=str(root))
+    result = queue.Queue(maxsize=1)
+    process = subprocess.Popen(
+        [programs / "layerfs-shell.exe", "--serve-explorer"],
+        cwd=programs,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    with process:
+        reader = threading.Thread(target=lambda: result.put(process.stdout.readline(64)), daemon=True)
+        reader.start()
+        try:
+            process.stdin.write(b"F draft.txt\n.\n")
+            process.stdin.flush()
+            line = result.get(timeout=5)
+            assert re.fullmatch(rb"ready \{[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}\}\n", line)
+            marker = root / ("LayerFS-" + line[6:-1].decode("ascii")) / "LayerFS.{18DDADF6-D342-4938-A941-D171F7915D3B}"
+            marker.mkdir(parents=True)
+            wrong = subprocess.run(
+                [programs / "layerfs-shell.exe", "--view"],
+                input=(str(marker) + "\n").encode(),
+                capture_output=True,
+                env=env,
+                cwd=programs,
+                timeout=8,
+                check=False,
+            )
+            assert wrong.returncode == 22 and not wrong.stdout and not wrong.stderr, wrong.returncode
+            assert process.wait(timeout=4) == 70
+            assert not process.stdout.read(1) and not process.stderr.read(1)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=3)
+            reader.join(timeout=1)
+            assert not reader.is_alive()
+    assert not any(marker.iterdir())
+    print("CHECK desktop private_host_refused=1 edits=0", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checks", type=Path, required=True, help="trusted checks directory from build_windows.py")
     parser.add_argument("--work", type=Path, required=True, help="new local directory for empty markers")
+    parser.add_argument(
+        "--registered",
+        action="store_true",
+        help="check only explicit registered activation with an already registered test DLL",
+    )
     args = parser.parse_args()
     if not __debug__ or os.name != "nt":
         raise SystemExit("Requires Windows and assertions enabled")
@@ -22,7 +78,10 @@ def main():
     work = args.work.absolute()
     if programs.resolve(strict=True) != programs or work.parent.resolve(strict=True) != work.parent:
         raise SystemExit("Use private local directories")
-    for name in ("layerfs-shell.exe", "LayerFSView.dll", "shellcheck.exe", "viewcheck.exe"):
+    required = ["layerfs-shell.exe", "LayerFSView.dll", "shellcheck.exe", "viewcheck.exe", "layerfs-explorer.exe"]
+    if args.registered:
+        required.append("registered-view.exe")
+    for name in required:
         file = programs / name
         if not file.is_file() or file.is_symlink() or file.resolve(strict=True) != file:
             raise SystemExit(f"Missing or redirected {name}")
@@ -32,11 +91,11 @@ def main():
     def run(case, app, arguments, lines):
         root = work / case
         root.mkdir()
-        if case in ("local", "unsupported"):
+        if case in ("local", "unsupported", "no-desktop"):
             entries = root / "entries"
             entries.mkdir()
             (entries / "draft").mkdir()
-            (entries / ("receipt.txt" if case == "local" else "文件.txt")).write_bytes(b"original")
+            (entries / ("文件.txt" if case == "unsupported" else "receipt.txt")).write_bytes(b"original")
         remaining = end - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("Windows Shell check deadline")
@@ -53,6 +112,27 @@ def main():
     def markers(case):
         found = list((work / case).glob("LayerFS-*/LayerFS.{18DDADF6-D342-4938-A941-D171F7915D3B}"))
         assert len(found) == 1 and found[0].is_dir() and not any(found[0].iterdir()), case
+
+    no_desktop = run("no-desktop", "shellcheck.exe", [], ["no-desktop"])
+    assert no_desktop.returncode == 0 and not no_desktop.stderr
+    assert no_desktop.stdout.splitlines() == [b"desktop 0 opened 0 edits 0"]
+    assert not list((work / "no-desktop").glob("LayerFS-*"))
+    assert (work / "no-desktop" / "entries" / "receipt.txt").read_bytes() == b"original"
+    bad = run("bad-marker", "layerfs-explorer.exe", ["--open"], [r"\\localhost\not-a-marker"])
+    assert bad.returncode == 10 and not bad.stdout and not bad.stderr
+    print("CHECK desktop missing=1 bad_marker=1 edits=0 markers=0", flush=True)
+    refuse_private_view(programs, work)
+    if args.registered:
+        edits(run, markers, ["registered-"])
+        return
+
+    for action, expected in [("hold", "clean"), ("early", "unconfirmed")]:
+        release = run(action, "shellcheck.exe", [], [action, "old", "new", "F old", ".", "renamed"])
+        assert release.returncode == 0, (action, release.returncode, release.stderr[:96])
+        assert release.stdout.decode("ascii").splitlines() == ["rename", "old", "new", f"release {expected}"]
+        assert f"retained=1 nested={int(action == 'early')}".encode("ascii") in release.stderr
+        markers(action)
+        print("CHECK release", action, expected, flush=True)
 
     for case, invalid in [
         ("duplicate", ["F name", "D NAME"]),
@@ -94,11 +174,15 @@ def main():
         flush=True,
     )
 
-    for system in (False, True):
+    edits(run, markers, ["", "windows-", "direct-"])
+
+
+def edits(run, markers, modes):
+    for key in modes:
+        system = key == "windows-"
         for kind in ("F", "D"):
             src, dst = ("plan.txt", "annual plan.txt") if kind == "F" else ("draft.v2", "final.v2")
             for action in ("batch", "reuse", "unknown", "cancel", "conflict"):
-                key = "windows-" if system else ""
                 case = f"{key}{kind}-{action}"
                 spec = [key + action, src, dst]
                 rows = [f"{kind} {src}", f"{kind} second"]
@@ -144,6 +228,10 @@ def main():
                         assert b"blur=1" in result.stderr
                     if kind == "F":
                         assert b"base_only=1" in result.stderr
+                if key in ("direct-", "registered-"):
+                    assert b"direct=1 focus=1 empty_f2=0 space=1 cancel=1" in result.stderr, case
+                if key == "registered-":
+                    assert b"registered=1 explicit=1 private_mapping=0" in result.stderr, case
                 if action == "reuse":
                     assert b"stale_rejected=1" in result.stderr
                 markers(case)

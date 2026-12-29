@@ -8,6 +8,7 @@ class Client {
     uint64_t serial = 0;
     bool attached = false;
     bool uncertain = false;
+    bool explorer = false, activated = false;
 
   public:
     ~Client() { close(); }
@@ -22,7 +23,10 @@ class Client {
             if (now >= end || !channel.receive(event, static_cast<DWORD>(end - now)) ||
                 !blank(event.to))
                 return false;
-            if (event.kind == Kind::Ready) {
+            if (event.kind == Kind::Ready || event.kind == Kind::Desktop) {
+                explorer = event.kind == Kind::Desktop;
+                if (explorer && !desktop::inExplorer())
+                    return false;
                 if (event.serial != listing.entries.size() || !blank(event.from))
                     return false;
                 attached = true;
@@ -35,9 +39,25 @@ class Client {
                 return false;
         }
     }
+    // A successful folder open or connection is not evidence of a usable view.
+    // Confirm the first activation from the actual Cabinet window exactly once.
+    bool activate(HWND frame) {
+        if (!explorer || activated)
+            return true;
+        if (!attached)
+            return false;
+        bridge::Frame proof{1, bridge::Kind::Activated};
+        if (!desktop::cabinet(frame) || !channel.send(proof, 500)) {
+            attached = false;
+            channel.close();
+            return false;
+        }
+        activated = true;
+        return true;
+    }
     HRESULT submit(LPCWSTR before, LPCWSTR after) {
         using namespace bridge;
-        if (!attached || serial == UINT64_MAX)
+        if (!attached || (explorer && !activated) || serial == UINT64_MAX)
             return E_ABORT;
         Frame request{1, Kind::Rename, serial + 1};
         if (!before || !after || !encode(request.from, before) || !encode(request.to, after))
@@ -66,7 +86,7 @@ class Client {
             return;
         attached = false;
         bridge::Frame closing{1, bridge::Kind::Close, serial};
-        if (!uncertain)
+        if (!uncertain && (!explorer || activated))
             channel.send(closing, 150);
         channel.close();
     }

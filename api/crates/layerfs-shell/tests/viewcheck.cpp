@@ -1,5 +1,6 @@
 // Only this executable's own noninteractive windows receive test input.
 #include "host.h"
+#include "explorer.h"
 #include <thread>
 struct OwnModal {
     DWORD thread;
@@ -102,8 +103,8 @@ static BOOL CALLBACK find_editor(HWND hwnd, LPARAM data) {
 static struct Scenario {
     std::vector<Entry> entries;
     wstring before, after, taken;
-    bool useDefault = false;
-    bool batch = false, reuse = false;
+    bool useDefault = false, direct = false, registered = false;
+    bool batch = false, reuse = false, hold = false, early = false;
     bool cancel = false, conflict = false, unknown = false;
     int picked = -1;
     bool read() {
@@ -125,10 +126,21 @@ static struct Scenario {
         if (!line(action) || !line(before) || !line(after) || !leaf(before) || !leaf(after) ||
             !_wcsicmp(before.c_str(), after.c_str()))
             return false;
+        if (action.starts_with(L"direct-") || action.starts_with(L"registered-")) {
+            direct = true;
+            registered = action.starts_with(L"registered-");
+            action.erase(0, registered ? 11 : 7);
+        }
         if (action.starts_with(L"windows-")) {
+            if (direct)
+                return false;
             useDefault = true;
             action.erase(0, 8);
         }
+        hold = action == L"hold";
+        early = action == L"early";
+        if (hold || early)
+            action = L"rename";
         reuse = action == L"reuse";
         cancel = action == L"cancel";
         conflict = action == L"conflict";
@@ -160,6 +172,7 @@ static struct Scenario {
 } sample;
 
 #include "default_view.h"
+#include "close.h"
 
 struct Inspection {
     Host& window;
@@ -182,7 +195,12 @@ struct Inspection {
                         key.lParam == flags;
             if (key.message == WM_QUIT)
                 return false;
-            window.dispatch(key);
+            if (sample.direct) {
+                TranslateMessage(&key);
+                DispatchMessageW(&key);
+            } else {
+                window.dispatch(key);
+            }
             if (sent) {
                 pump(55);
                 return true;
@@ -387,6 +405,18 @@ struct Inspection {
             return 101;
         auto& view = window.view;
         auto& folder = window.folder;
+        if (sample.direct) {
+            if (GetFocus() != list || ListView_GetSelectedCount(list) ||
+                ListView_GetNextItem(list, -1, LVNI_FOCUSED) != 0 || sample.picked != 0)
+                return 137;
+            if (!key(list, VK_F2, 0x3c0001) || FindWindowExW(frame, nullptr, WC_EDITW, nullptr))
+                return 138;
+            if (!key(list, VK_SPACE, 0x390001) || ListView_GetSelectedCount(list) != 1)
+                return 139;
+            if (!enter(L"keep", true, L"Rename canceled.", false))
+                return 133;
+            fprintf(stderr, "direct=1 focus=1 empty_f2=0 space=1 cancel=1 ");
+        }
         PITEMID_CHILD old = nullptr;
         ULONG props = SFGAO_CANRENAME | SFGAO_FOLDER;
         if (FAILED(folder->ParseDisplayName(frame, nullptr, sample.before.data(), nullptr, &old,
@@ -414,6 +444,27 @@ struct Inspection {
         pump(40);
         if (GetFocus() != list)
             return 107;
+        if (sample.hold || sample.early) {
+            CoTaskMemFree(old);
+            CloseCheck proof{window};
+            if (!key(list, VK_F2, 0x3c0001))
+                return 140;
+            auto entry = FindWindowExW(frame, nullptr, WC_EDITW, nullptr);
+            if (!own(frame, entry) || GetFocus() != entry ||
+                !SetWindowTextW(entry, sample.after.c_str()))
+                return 141;
+            if (sample.early && !SetWindowSubclass(status, CloseCheck::closeUponLabel, 1,
+                                                   reinterpret_cast<DWORD_PTR>(&proof)))
+                return 142;
+            if (!key(entry, VK_RETURN, 0x1c0001))
+                return 143;
+            if (!sample.early && (!rows(true) || !label(L"Name changed.")))
+                return 144;
+            if (!proof.confirm(sample.early) || guard.canceled)
+                return 145;
+            fprintf(stderr, "retained=1 nested=%d ", int(sample.early));
+            return 0;
+        }
         if (sample.batch) {
             if (!key(list, VK_F2, 0x403c0001) || GetFocus() != list ||
                 FindWindowExW(frame, nullptr, WC_EDITW, nullptr))
@@ -480,24 +531,66 @@ int run() {
     if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, raw, -1, marker, MAX_PATH) ||
         !sample.read())
         return 99;
+    if (sample.registered) {
+        ACTCTX_SECTION_KEYED_DATA key{};
+        key.cbSize = sizeof(key);
+        if (FindActCtxSectionGuid(0, nullptr, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION,
+                                  &kFolder, &key) ||
+            GetModuleHandleW(L"LayerFSView.dll") || !route::registered())
+            return 134;
+    }
     Host host;
     auto code = host.open(marker, sample.useDefault);
     if (code)
         return code;
+    if (sample.registered) {
+        if (!route::bound(host.folder.Get(), host.root) || !route::registered())
+            return 135;
+        fprintf(stderr, "registered=1 explicit=1 private_mapping=0 ");
+    }
     if (sample.useDefault)
         return DefaultChecks(host).run();
     Inspection controls(host);
     return controls.run();
 }
-int wmain() {
+// Standalone association probe for an empty test marker. No window, broker,
+// registration change or manual COM creation. An ordinary folder is a failure.
+static int checkBinding() {
+    ACTCTX_SECTION_KEYED_DATA key{};
+    key.cbSize = sizeof(key);
+    bridge::Session session;
+    if (!session.init() || GetModuleHandleW(L"LayerFSView.dll") ||
+        FindActCtxSectionGuid(0, nullptr, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION,
+                              &kFolder, &key))
+        return 134;
+    if (!route::registered())
+        return 12;
+    char raw[4 * MAX_PATH]{};
+    if (!std::fgets(raw, sizeof(raw), stdin))
+        return 10;
+    auto end = std::strchr(raw, '\n');
+    if (!end)
+        return 10;
+    *end = 0;
+    wchar_t marker[MAX_PATH]{};
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, raw, -1, marker, MAX_PATH))
+        return 10;
+    return route::bind(marker) ? 0 : 13;
+}
+int wmain(int argc, wchar_t** argv) {
     DWORD session = ~0u;
     if (!ProcessIdToSessionId(GetCurrentProcessId(), &session) || session != 0)
         return 120;
+    if (argc == 2 && wstring_view(argv[1]) == L"--session-zero")
+        return desktop::shell() ? 136 : 0;
+    const bool probe = argc == 2 && wstring_view(argv[1]) == L"--binding";
+    if (argc != 1 && !probe)
+        return 64;
     if (FAILED(OleInitialize(nullptr)))
         return 121;
     int status = 122;
     try {
-        status = run();
+        status = probe ? checkBinding() : run();
     } catch (...) {
         status = 123;
     }
