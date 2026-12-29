@@ -32,12 +32,15 @@ pub const DELETE: &str = "project.delete";
 /// The record of project `name` of Store `store` with `op` set.
 fn holding(record: ProjectRecord, op: &Op) -> ProjectRecord {
     let mut fields = op.to_record().clone();
-    // An Init can only finish by replacing or removing its entry. An
-    // abandoned claim already proves that settlement is needed.
-    if op.name() == INIT {
-        if let SdkValue::Map(map) = &mut fields {
-            map.retain(|(key, _)| key != "uncertain");
-        }
+    // An abandoned Init always needs settlement. Delete needs an explicit
+    // flag only for a lost answer. Older readers already default to false
+    // and treat missing arguments as null.
+    if let SdkValue::Map(map) = &mut fields {
+        map.retain(|(key, value)| match key.as_str() {
+            "uncertain" => op.name() != INIT && op.uncertain(),
+            "args" if op.name() == DELETE => !matches!(value, SdkValue::Null),
+            _ => true,
+        });
     }
     record.with(FIELD, fields)
 }
@@ -190,19 +193,19 @@ pub fn stage(home: &Path, store: &str, name: &str, claim: &Op, args: SdkValue) -
 /// A delayed delete must never alter a replacement, even another delete
 /// from the same process. Compare the claim and act under one home lock.
 impl Claim {
-    pub(crate) fn matches(&self, record: &ProjectRecord) -> bool {
-        record.stack_id() == self.stack
-            && record
-                .op()
-                .is_some_and(|op| op.name() == DELETE && op.id() == self.id && op.mine())
+    pub(crate) fn owned_op(&self, record: &ProjectRecord) -> Option<Op> {
+        if record.stack_id() != self.stack {
+            return None;
+        }
+        record
+            .op()
+            .filter(|op| op.name() == DELETE && op.id() == self.id && op.mine())
     }
 
     fn current(&self, home: &Path, store: &str, name: &str) -> Result<(ProjectRecord, Op)> {
         if let Some(record) = ProjectRecord::read(home, store, name)? {
-            if let Some(op) = record.op() {
-                if self.matches(&record) {
-                    return Ok((record, op));
-                }
+            if let Some(op) = self.owned_op(&record) {
+                return Ok((record, op));
             }
         }
         Err(layerfs_home::reply::outcome::refused(

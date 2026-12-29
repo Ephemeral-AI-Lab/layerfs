@@ -500,15 +500,17 @@ pub fn clean(
 }
 
 fn run(home: &Path, store: &str, caller: Caller<'_>, stop: Option<&AtomicBool>) -> Result<()> {
-    if caller.when == When::Before {
-        settle::touch(home, store, stop)?;
-    }
-    let Some(initial) = StoreRecord::read(home, store)? else {
+    // Plan from the record returned by recovery. Destructive steps still
+    // recheck authority and ownership under their own locks.
+    let initial = if caller.when == When::Before {
+        let record = settle::touch(home, store, stop)?;
+        record.unheld()?;
+        record
+    } else if let Some(record) = StoreRecord::read(home, store)? {
+        record
+    } else {
         return Ok(());
     };
-    if caller.when == When::Before {
-        initial.unheld()?;
-    }
     let running = (initial.op())
         .filter(Op::owner_alive)
         .map(|op| op.id().to_owned());
@@ -701,7 +703,7 @@ fn copy(
     let written = (|| {
         let _store = store::lock(home, store)?;
         let mut now = StoreRecord::of(home, store)?;
-        if now.op().is_none_or(|cur| cur.id() != op.id()) || !still_pending(&now, item) {
+        if now.field(op::FIELD) != Some(op.to_record()) || !still_pending(&now, item) {
             return Err(changed(store));
         }
         now = now.without(op::FIELD);

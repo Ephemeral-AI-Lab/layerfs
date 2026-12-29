@@ -43,7 +43,6 @@ pub struct Leftover {
 /// `Before`, the target named is `After`; a record naming neither cannot
 /// tell.
 pub(crate) fn settle(record: &StoreRecord, op: &Op) -> Decided {
-    let cleared = record.clone().without(op::FIELD);
     let Ok(machine) = record.machine() else {
         return Ok(Decision::CannotTell(settle::busy(
             record.name(),
@@ -51,10 +50,22 @@ pub(crate) fn settle(record: &StoreRecord, op: &Op) -> Decided {
             "its record does not identify the active machine",
         )));
     };
-    let (Some(from), Some(to)) = (op.args().get_text("from"), op.args().get_text("to")) else {
-        return Ok(Decision::Before(Settled::kept(&cleared)));
+    // A legacy marker with no arguments settles as stopped without
+    // authorizing any cleanup. Preserve a present but unreadable route.
+    if op.to_record().get("args").is_none() {
+        return Ok(Decision::Before(Settled::kept(record)));
+    }
+    let (from, to) = match (op.args().get_text("from"), op.args().get_text("to")) {
+        (Some(from), Some(to)) if !from.is_empty() && !to.is_empty() && from != to => (from, to),
+        _ => {
+            return Ok(Decision::CannotTell(settle::busy(
+                record.name(),
+                op,
+                "its record does not identify both sides of the move",
+            )))
+        }
     };
-    let at = now_ms();
+    let cleared = record.clone().without(op::FIELD);
     if machine == from {
         let kind = if matches!(op.phase(), "send" | "verify") {
             Some(Kind::Partial)
@@ -74,7 +85,7 @@ pub(crate) fn settle(record: &StoreRecord, op: &Op) -> Decided {
                 kind,
                 on: to.to_owned(),
                 by: op.id().to_owned(),
-                at,
+                at: now_ms(),
             })
             .into_iter()
             .collect();
@@ -85,25 +96,11 @@ pub(crate) fn settle(record: &StoreRecord, op: &Op) -> Decided {
         }));
     }
     if machine == to {
-        // An interrupted cleanup has its own op id. It must never mint
-        // another proof for a copy already pinned to the original move.
-        let left = if leftovers::unretired_source(record) == Some(from)
-            && !settle::leftovers(record)
-                .iter()
-                .any(|item| item.kind == Kind::StoreCopy && item.on == from)
-        {
-            vec![settle::Leftover {
-                kind: Kind::StoreCopy,
-                on: from.to_owned(),
-                by: op.id().to_owned(),
-                at,
-            }]
-        } else {
-            Vec::new()
-        };
+        // Publication already recorded the original copy. Legacy transfer
+        // hints remain visible but cannot give a cleanup op deletion rights.
         return Ok(Decision::After(Settled {
             record: cleared,
-            left,
+            left: Vec::new(),
             projects: None,
         }));
     }
@@ -193,12 +190,13 @@ pub fn resolve(home: &Path, name: &str, related: Related, stop: Option<&AtomicBo
 /// `incoming_on`. Transfer history stays immutable. The source's copy is gone
 /// when this runs, so a stop does not end it: the lock is waited for as any
 /// record write waits, bounded (S2, B4).
-pub fn retired(home: &Path, name: &str, id: &str) -> Result<()> {
+pub fn retired(home: &Path, name: &str, held: &Op) -> Result<()> {
     let _store = store::lock(home, name)?;
     let mut now = StoreRecord::of(home, name)?;
-    let Some(held) = now.op().filter(|held| held.id() == id) else {
+    let id = held.id();
+    if now.field(op::FIELD) != Some(held.to_record()) {
         return Err(refused("Conflict", "move ownership changed"));
-    };
+    }
     let from = held
         .args()
         .get_text("from")

@@ -217,6 +217,106 @@ fn losing_the_installed_target_before_publication_preserves_the_source() {
 }
 
 #[test]
+fn replaced_evidence_prevents_retirement_in_both_directions() {
+    for pull in [false, true] {
+        for field in ["op", "leftovers", "machine", "binding"] {
+            refuse_changed_retirement(pull, field);
+        }
+    }
+}
+
+fn refuse_changed_retirement(pull: bool, field: &str) {
+    let mut changed = None;
+    let (home, guest) = home_with_shop();
+    let push = [("store", t("shop")), ("machine", t("box"))];
+    if pull {
+        call_ok(&home, "store.move", &push);
+    }
+    let to = if pull { HOST_MACHINE } else { "box" };
+    let refusal = layerfs_api::call(
+        Some(crate::root::root_of(&home)),
+        "store.move",
+        map(&[("store", t("shop")), ("machine", t(to))]),
+        &mut |event| {
+            if event.get("progress").unwrap().get_text("phase") == Some("retire") {
+                let saved = record(&home);
+                let Some(SdkValue::List(items)) = saved.get("leftovers") else {
+                    panic!("missing source");
+                };
+                let other = home::with_field(items[0].clone(), "by", t("different-move"));
+                let value = match field {
+                    "op" => {
+                        home::with_field(saved.get("op").unwrap().clone(), "phase", t("changed"))
+                    }
+                    "machine" => t("other"),
+                    "binding" => SdkValue::Bytes(vec![3; 32]),
+                    _ => SdkValue::List(vec![other]),
+                };
+                let next = home::with_field(saved, field, value);
+                write_record(&paths::store_record(&home, "shop"), &next).unwrap();
+                changed = Some(next);
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(refusal.code, "Conflict");
+    let same_place = matches!(field, "op" | "leftovers");
+    assert_eq!(
+        refusal.detail.get_text("authority"),
+        same_place.then_some(to)
+    );
+    if field != "leftovers" {
+        assert_eq!(Some(record(&home)), changed);
+    }
+    assert_eq!(refusal.detail.get("retired"), Some(&SdkValue::Bool(false)));
+    assert!(shop_file(&home).is_file() && shop_file(&guest).is_file());
+    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(guest).unwrap();
+}
+
+#[test]
+fn replaced_evidence_prevents_local_upgrade_of_a_different_store() {
+    let (home, guest) = home_with_shop();
+    let path = paths::store_record(&home, "shop");
+    let saved = record(&home);
+    let next = home::with_field(saved.clone(), "binding", SdkValue::Bytes(vec![7; 32]));
+    write_record(&path, &next).unwrap();
+    let args = [("store", t("shop"))];
+    let (code, why) = call(&home, "store.upgrade", &args).unwrap_err();
+    assert_eq!(code, "Busy", "{why}");
+    assert!(why.contains("replaced"), "{why}");
+    assert!(record(&home).get("op").is_none());
+    write_record(&path, &saved).unwrap();
+    call_ok(&home, "store.upgrade", &args);
+    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(guest).unwrap();
+}
+
+#[test]
+fn a_snapshot_interruption_cannot_authorize_removing_an_unrelated_target() {
+    let (home, guest) = home_with_shop();
+    let push = [("store", t("shop")), ("machine", t("box"))];
+    let op = stopped_at(&home, "store.move", &push, "snapshot");
+    assert_eq!(op.get_text("phase"), Some("check"));
+    let settled = layerfs_store::admin::record::settle::settle_dead(&home, "shop")
+        .unwrap()
+        .unwrap();
+    assert!(settled.leftovers().is_empty());
+    let destination = paths::store_file(&guest, "shop");
+    std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    std::fs::write(&destination, b"independent").unwrap();
+    assert!(call(&home, "store.move", &push).is_err());
+    assert_eq!(std::fs::read(&destination).unwrap(), b"independent");
+    assert_eq!(record(&home).get_text("machine"), Some(HOST_MACHINE));
+    assert_eq!(
+        read(&home).unwrap().get_text("text"),
+        Some("the retained bytes\n")
+    );
+    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(guest).unwrap();
+}
+
+#[test]
 fn a_move_stopped_between_install_and_record_is_ready_and_settles_to_last_op() {
     let (home, root) = home_with_shop();
     let bytes = std::fs::read(paths::store_file(&home, "shop")).unwrap();
@@ -1027,6 +1127,8 @@ fn opposite_move_settles_dead_op_without_deleting_leftover_and_remove_cleans_bot
         .cloned()
         .expect("an unresolved remove intent");
     assert_eq!(remove_op.get_text("name"), Some("store.remove"));
+    assert_eq!(remove_op.get_text("phase"), Some("remove"));
+    assert_eq!(remove_op.get("uncertain"), Some(&SdkValue::Bool(true)));
     let args = remove_op.get("args").unwrap();
     assert!(args.get("leftover").is_none());
     assert!(args.get("leftovers").is_none());
@@ -1595,7 +1697,7 @@ fn old_build_uncertain_move_record_settles_without_manual_call() {
                     "args",
                     SdkValue::map([("from", t(HOST_MACHINE)), ("to", t("box"))]),
                 ),
-                ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+                ("owner", SdkValue::map([("pid", SdkValue::Int(99_999_999))])),
                 ("started", SdkValue::Int(1)),
                 ("updated", SdkValue::Int(1)),
                 ("uncertain", SdkValue::Bool(true)),

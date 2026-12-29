@@ -108,6 +108,10 @@ pub(super) fn binding(file: &Path, frame: &StepFrame) -> Result<()> {
     else {
         return Err(changed());
     };
+    verify_binding(file, binding)
+}
+
+pub(super) fn verify_binding(file: &Path, binding: &[u8]) -> Result<()> {
     if !layerfs_persistence::diagnostic::sqlite_copy_identity(file, binding)
         .map_err(super::diagnostic::open_refusal)?
     {

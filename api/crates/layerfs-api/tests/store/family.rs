@@ -515,6 +515,20 @@ fn wal_bytes(file: &Path) -> u64 {
 }
 
 #[test]
+fn remove_checks_the_binding_and_keeps_its_proof_across_a_wal_checkpoint() {
+    let (home, root) = home_with_box();
+    call(&home, "store.create", &[("name", t("shop"))]).unwrap();
+    layerfs_api::close_idle(std::time::Duration::ZERO);
+    let file = paths::store_file(&home, "shop");
+    kill_an_opener(&home, &file);
+    assert!(wal_bytes(&file) > 0);
+    call(&home, "store.remove", &[("store", t("shop"))]).unwrap();
+    assert!(!paths::store_dir(&home, "shop").exists());
+    std::fs::remove_dir_all(home).unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn snapshot_checkpoints_an_unheld_leftover_wal_before_moving_either_way() {
     use std::os::unix::fs::PermissionsExt;
     let (home, root) = home_with_box();

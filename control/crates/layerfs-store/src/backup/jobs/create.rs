@@ -106,12 +106,11 @@ pub fn create_with(
     let driver = bucket_record.driver(&home)?;
     let machine = store_ref.machine()?.to_owned();
     let stop_flag = events.stop().share();
-    let executor = executor::plan(&home, store_ref)?;
+    let mut executor = executor::plan(&home, store_ref)?;
     let identity = crate::admin::record::identity::identity_in(&record)?;
     let home_id = disk::ensure(&home)?.id;
     let object = remote::store_object(&file).map_err(|why| refused("InvalidInput", why))?;
     let local_steps = matches!(executor, Executor::Local);
-    let executor = std::cell::RefCell::new(executor);
     // A move or replacement may have won while the executor was planned.
     // Never stage or clean up on the strength of that earlier record alone.
     stage!("backup.create", "BeforeLease", events.stopped());
@@ -122,6 +121,8 @@ pub fn create_with(
             format!("Store {store} moved or was replaced before backup admission"),
         ));
     }
+    drop(admitted);
+    drop(record);
     let _creating = Creating::take(&home, store)?;
     // a machine whose calls run here stages beside the Store; a worker's
     // copy comes here
@@ -144,10 +145,7 @@ pub fn create_with(
         ..leftovers::Caller::before(related)
     };
     leftovers::clean(&home, store, caller, Some(&stop_flag))
-        .and_then(|()| {
-            let mut exec = executor.borrow_mut();
-            leftovers::unstage_backup(&home, store, &machine, Some(&mut exec))
-        })
+        .and_then(|()| leftovers::unstage_backup(&home, store, &machine, Some(&mut executor)))
         .and_then(|()| leftovers::remove_backup_staged(&home, store, &machine))
         .map_err(|refusal| stop_as(&machine, "check", false, refusal))?;
     let record = StoreRecord::of(&home, store)
@@ -161,7 +159,7 @@ pub fn create_with(
         (bucket, &file, &object),
         driver.as_ref(),
         &home_id,
-        &mut executor.borrow_mut(),
+        &mut executor,
     )?;
     if let Some(answer) = same {
         return Ok(answer);
@@ -181,13 +179,15 @@ pub fn create_with(
     .map_err(|refusal| stop_as(&machine, "check", false, refusal))?;
     let mut shown = Shown::new();
     shown.phase(events, "check");
-    let step = |step: StoreStep| {
-        let frame = StepFrame {
-            store: store.to_owned(),
-            store_record: Some(record.to_record().clone()),
-            step,
-        };
-        crate::backend::sqlite::family::step(&home, &mut executor.borrow_mut(), &frame)
+    // Keep one admitted record for staging, every piece and cleanup.
+    let mut frame = StepFrame {
+        store: store.to_owned(),
+        store_record: Some(record.into_record()),
+        step: StoreStep::Stage,
+    };
+    let mut step = |step| {
+        frame.step = step;
+        crate::backend::sqlite::family::step(&home, &mut executor, &frame)
     };
     let result = (|| {
         if events.stopped() {
@@ -201,18 +201,7 @@ pub fn create_with(
         intent::advance_stop(&home, store, &mut op, "snapshot", Some(&stop_flag))
             .map_err(|refusal| stop_as(&machine, op.phase(), false, refusal))?;
         shown.phase(events, "snapshot");
-        let staged = {
-            let mut exec_guard = executor.borrow_mut();
-            let exec: &mut crate::admin::route::executor::Executor = &mut exec_guard;
-            let frame = StepFrame {
-                store: store.to_owned(),
-                store_record: Some(record.to_record().clone()),
-                step: StoreStep::Stage,
-            };
-            events.run_alive("snapshot", || {
-                crate::backend::sqlite::family::step(&home, exec, &frame)
-            })??
-        };
+        let staged = events.run_alive("snapshot", || step(StoreStep::Stage))??;
         stage!("backup.create", "AfterSnapshot", events.stopped());
         if events.stopped() {
             return Err(stopped(Some("snapshot"), false, Some(&machine)));
@@ -221,23 +210,9 @@ pub fn create_with(
             let total = staged.get_int("bytes").map(|n| n as u64);
             shown.bytes(events, "send", 0, total);
             let stop = events.stop().clone();
-            fetch_staged(&step, &local, &machine, &stop, &mut |done| {
+            fetch_staged(&mut step, &local, &machine, &stop, &mut |done| {
                 shown.bytes(events, "send", done, total)
             })?;
-            let (_, sha256) = pieces::sha256_file_stoppable(&local, None, Some(events.stop_flag()))
-                .map_err(|err| {
-                    if matches!(err, RemoteError::Stopped) {
-                        stopped(Some("send"), false, Some(&machine))
-                    } else {
-                        remote_error(err)
-                    }
-                })?;
-            if Some(hex(&sha256).as_str()) != staged.get_text("sha256") {
-                return Err(refused(
-                    "Failed",
-                    "the staged copy is not the snapshot the worker made",
-                ));
-            }
             stage!("backup.create", "AfterSend", events.stopped());
             if events.stopped() {
                 return Err(stopped(Some("send"), false, Some(&machine)));
@@ -266,7 +241,14 @@ pub fn create_with(
                 "AfterHash",
                 stop_flag.load(std::sync::atomic::Ordering::SeqCst)
             );
-            let uploading = op.clone().at("upload");
+            // Check the digest we will actually record, before any upload.
+            if !local_steps && staged.get_text("sha256") != Some(hex(sha256).as_str()) {
+                return Err(RemoteError::Integrity(
+                    "the staged copy is not the snapshot the worker made".to_owned(),
+                ));
+            }
+            // A process killed after the PUT cannot report its result.
+            let uploading = op.clone().at("upload").as_uncertain();
             super::ended::sending_stoppable(
                 &home,
                 store,
@@ -307,16 +289,14 @@ pub fn create_with(
                 }
             })
             .and_then(|outcome| outcome)
-            .map_err(|err| {
-                if matches!(err, RemoteError::Stopped) {
-                    stopped(
-                        Some(shown.current_phase().unwrap_or("upload")),
-                        false,
-                        Some(&machine),
-                    )
-                } else {
-                    remote_error(err)
-                }
+            .map_err(|err| match err {
+                RemoteError::Stopped => stopped(
+                    Some(shown.current_phase().unwrap_or("upload")),
+                    false,
+                    Some(&machine),
+                ),
+                RemoteError::Integrity(why) if op.phase() != "upload" => refused("Failed", why),
+                other => remote_error(other),
             })?;
         Ok((moved, heads))
     })();
@@ -452,13 +432,10 @@ impl Drop for Creating {
     }
 }
 
-/// One `store.file` step on the Store's machine.
-type Step<'a> = dyn Fn(StoreStep) -> Outcome + 'a;
-
 /// Copies the snapshot a worker staged to `local`, in pieces of [`CHUNK`],
 /// telling `sent` the bytes copied after each.
 fn fetch_staged(
-    step: &Step<'_>,
+    step: &mut impl FnMut(StoreStep) -> Outcome,
     local: &Path,
     machine: &str,
     stop: &Stop,

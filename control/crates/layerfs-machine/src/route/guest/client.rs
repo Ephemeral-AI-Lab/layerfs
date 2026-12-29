@@ -93,13 +93,31 @@ pub fn call(
     args: SdkValue,
     events: &mut dyn FnMut(SdkValue),
 ) -> Outcome {
-    let request = request(op, args)?;
+    attempt(endpoint, op, args, events).unwrap_or_else(|Unreached(refusal)| Err(refusal))
+}
+
+/// Like [`call`], distinguishing a failure before dispatch. Keep the
+/// request alive so a large attachment needs no second buffer.
+pub fn attempt(
+    endpoint: &Endpoint,
+    op: &str,
+    args: SdkValue,
+    events: &mut dyn FnMut(SdkValue),
+) -> Result<Outcome, Unreached> {
+    let value = envelope(op, args);
+    let (prefix, tail) = match super::frame::encode(&value, true) {
+        Ok(parts) => parts,
+        Err(error) => return Ok(Err(error)),
+    };
     let mut events = |event| {
         events(event);
         Ok(())
     };
-    send(endpoint, op, &request, &mut events, None)
-        .unwrap_or_else(|Unreached(refusal)| Err(refusal))
+    if tail.is_empty() {
+        drop(value);
+        return send(endpoint, op, &prefix, &mut events, None);
+    }
+    send_parts(endpoint, op, (&prefix, tail), &mut events, None)
 }
 
 /// Where a call's events go; refusing one ends the call ([`send`]).
@@ -115,6 +133,10 @@ pub struct Unreached(pub SdkRefusal);
 /// `trace_step: true` while this thread's steps are timed (the worker then
 /// answers its own, `steps`); `TooLarge` past [`super::MAX_FRAME`].
 pub fn request(op: &str, args: SdkValue) -> Result<Vec<u8>, SdkRefusal> {
+    frame_bytes(&envelope(op, args))
+}
+
+fn envelope(op: &str, args: SdkValue) -> SdkValue {
     let mut request = SdkValue::map([("op", SdkValue::text(op)), ("args", args)]);
     // the caller's home id: the worker's root has none of its own (O33)
     if let Some(id) = layerfs_home::disk::guest::current_id() {
@@ -123,7 +145,7 @@ pub fn request(op: &str, args: SdkValue) -> Result<Vec<u8>, SdkRefusal> {
     if layerfs_home::log::trace::stepping() {
         request = layerfs_home::disk::with_field(request, "trace_step", SdkValue::Bool(true));
     }
-    frame_bytes(&request)
+    request
 }
 
 /// Sends the framed `request` (for operation `op`) on one new connection:
@@ -138,6 +160,16 @@ pub fn send(
     endpoint: &Endpoint,
     op: &str,
     request: &[u8],
+    events: &mut EventSink<'_>,
+    answer_within: Option<Duration>,
+) -> Result<Outcome, Unreached> {
+    send_parts(endpoint, op, (request, &[]), events, answer_within)
+}
+
+fn send_parts(
+    endpoint: &Endpoint,
+    op: &str,
+    request: (&[u8], &[u8]),
     events: &mut EventSink<'_>,
     answer_within: Option<Duration>,
 ) -> Result<Outcome, Unreached> {
@@ -193,7 +225,7 @@ pub fn send_observed(
         read: None,
         answer: Some(budget.answer),
     };
-    let sent = send_once(endpoint, op, request, &mut |_| Ok(()), waits);
+    let sent = send_once(endpoint, op, (request, &[]), &mut |_| Ok(()), waits);
     let worker = endpoint.address.to_string();
     layerfs_home::log::trace::connection(&worker, op, sent.is_ok(), started);
     sent
@@ -214,7 +246,7 @@ struct Waits {
 fn send_once(
     endpoint: &Endpoint,
     op: &str,
-    request: &[u8],
+    request: (&[u8], &[u8]),
     events: &mut EventSink<'_>,
     waits: Waits,
 ) -> Observed {
@@ -330,12 +362,13 @@ pub fn hello_within(endpoint: &Endpoint, wait: Duration) -> Result<Hello, SdkRef
 fn answer(
     mut stream: TcpStream,
     op: &str,
-    request: &[u8],
+    request: (&[u8], &[u8]),
     events: &mut EventSink<'_>,
     end: Option<Instant>,
 ) -> Result<SdkValue, ReadFailure> {
     stream
-        .write_all(request)
+        .write_all(request.0)
+        .and_then(|()| stream.write_all(request.1))
         .and_then(|()| stream.flush())
         .map_err(|error| {
             ReadCause::io(&error).failure(refused(
