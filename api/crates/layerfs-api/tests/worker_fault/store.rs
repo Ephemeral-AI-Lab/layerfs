@@ -143,6 +143,65 @@ fn a_stalled_export_ends_and_gives_up_the_store() {
     placed.remove();
 }
 
+/// The phase callback may unwind before the sender has run. A stop
+/// raised there must survive, but a later use of the same flag must not.
+#[test]
+fn worker_cancel_ends_at_return_even_when_the_sink_panics() {
+    use layerfs_home::reply::events::{Events, Stop};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for early in [true, false] {
+        let tag = if early {
+            "cancel-unwind"
+        } else {
+            "cancel-late"
+        };
+        let (placed, faults) = with(tag, Faults::default());
+        faults.on("store.cancel", OpFault::Panic);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut phase = false;
+        let call = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut sink = |event: SdkValue| {
+                if event
+                    .get("progress")
+                    .and_then(|p| p.get_text("phase"))
+                    .is_some()
+                {
+                    phase = true;
+                    if early {
+                        stop.store(true, Ordering::SeqCst);
+                        panic!("stop during worker upgrade");
+                    }
+                }
+            };
+            layerfs_store::upgrade::upgrade_with(
+                &placed.home,
+                &mut Events::with_stop(&mut sink, Stop::from_flag(stop.clone())),
+                "shop",
+                layerfs_store::StoreUsers::related(&layerfs_sandbox::users::STORE),
+            )
+        }));
+        assert!(phase);
+        if early {
+            assert!(call.is_err());
+        } else {
+            call.unwrap().unwrap();
+            stop.store(true, Ordering::SeqCst);
+        }
+        until(
+            Duration::from_secs(5),
+            "the sender released the flag",
+            || Arc::strong_count(&stop) == 1,
+        );
+        // A cancellation consumes the one-shot fault and is logged.
+        let cancelled = faults
+            .lines()
+            .iter()
+            .any(|l| l.starts_with("store.cancel panicked:"));
+        assert_eq!(cancelled, early);
+        placed.remove();
+    }
+}
+
 /// C1: a worker compaction stopped once its first phase came back sends
 /// one `store.cancel`; a worker that never answers it holds nothing of the
 /// call. The run the cancel never reached finishes, and the call answers

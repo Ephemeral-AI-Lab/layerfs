@@ -243,6 +243,33 @@ fn cancel_blocked_preflight(f: &mut Fixture) -> bool {
     assert_eq!(before, f.fingerprint());
     acknowledged
 }
+// A pinned session still uses the relay. Preserve unwind and cancellation
+// isolation when its observer panics before a normal completion.
+#[test]
+fn observer_panic_unwinds_pinned_relay_without_setting_caller_flag() {
+    let Some(f) = Fixture::new("panic_pinned") else {
+        return;
+    };
+    let reader = f.reader();
+    let cancelled = AtomicBool::new(false);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = reader.diagnose(
+            Options {
+                cancelled: Some(&cancelled),
+                ..Options::default()
+            },
+            &mut |o| {
+                if o.id == "store.snapshot" {
+                    panic!("pinned observer");
+                }
+            },
+        );
+    }));
+    let panic = result.expect_err("the pinned observer must unwind");
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"pinned observer"));
+    assert!(!cancelled.load(Ordering::Relaxed));
+}
+
 #[test]
 fn observer_panic_unwinds_preflight_without_setting_caller_flag() {
     let Some(f) = Fixture::new("panic_watch") else {

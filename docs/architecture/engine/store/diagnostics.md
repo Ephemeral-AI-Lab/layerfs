@@ -122,7 +122,8 @@ authority, objects or history
 Opening validation owns the private session. Project diagnosis and verification
 start the relay only after entering the session turn. These paths retain a
 relay because the public stop flag is borrowed, while the driver and exported
-snapshot readers share an owned flag. Readers and relay join before the next
+snapshot readers share an owned flag. Dropping the sole completion sender
+wakes the relay even on unwind. Readers and relay join before the next
 turn. A stop before polling a SQL future rolls back without sending a cancel
 request. A confirmed rollback permits reuse in that case. Once a cancel may
 have been sent on another socket, even a confirmed rollback cannot establish

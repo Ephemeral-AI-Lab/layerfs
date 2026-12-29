@@ -83,6 +83,14 @@ pub fn diagnostic_connect(
 }
 
 impl DiagnosticWorker {
+    fn check_hello(&self) -> Result<(), SdkRefusal> {
+        let peer = self.stream.socket.peer_addr().map_err(io_refusal)?;
+        match self.hello.mismatch(&peer.to_string()) {
+            Some(refusal) => Err(refusal),
+            None => Ok(()),
+        }
+    }
+
     /// Store-only response observation: a full audit has no invented total deadline.
     /// Connect/authentication have already used the finite greeting deadline.
     pub fn diagnose_store(
@@ -125,16 +133,7 @@ impl DiagnosticWorker {
         cancelled: Option<&AtomicBool>,
         events: &mut dyn FnMut(SdkValue) -> Result<(), SdkRefusal>,
     ) -> Outcome {
-        if let Some(refusal) = self.hello.mismatch(
-            &self
-                .stream
-                .socket
-                .peer_addr()
-                .map_err(io_refusal)?
-                .to_string(),
-        ) {
-            return Err(refusal);
-        }
+        self.check_hello()?;
         let (op, maximum) = match operation {
             DiagnosticOperation::Sandbox => ("doctor.sandbox", 64 * 1024),
             DiagnosticOperation::Store => ("store.diagnose", 64 * 1024),
@@ -169,24 +168,17 @@ impl DiagnosticWorker {
             return self.read_answer(maximum, events);
         };
         std::thread::scope(|scope| {
-            let (done, ended) = mpsc::channel();
-            // admitted before the request goes out, and waiting until it
-            // did: a thread the OS refuses is the refusal, with nothing sent
-            let (sent, started) = mpsc::channel();
+            // Start the watcher before sending. One message permits the cancel
+            // byte after the complete frame. Disconnect ends either wait,
+            // including a failed send or a panic in the event handler.
+            let (sent, lifetime) = mpsc::channel();
             let watcher = std::thread::Builder::new()
                 .name("layerfs-diag-cancel".into())
-                .spawn_scoped(scope, move || {
-                    cancel_request(socket, cancelled, started, ended)
-                });
-            let watcher = match watcher {
-                Ok(watcher) => watcher,
-                Err(error) => {
-                    return Err(refused(
-                        "Unavailable",
-                        format!("the diagnostic's cancel watcher could not start ({error}); nothing was sent"),
-                    ))
-                }
-            };
+                .spawn_scoped(scope, move || cancel_request(socket, cancelled, lifetime))
+                .map_err(|error| refused(
+                    "Unavailable",
+                    format!("the diagnostic's cancel watcher could not start ({error}); nothing was sent"),
+                ))?;
             let result = self
                 .stream
                 .write_all(&request)
@@ -195,10 +187,7 @@ impl DiagnosticWorker {
                     let _ = sent.send(());
                     self.read_answer(1024 * 1024, events)
                 });
-            // a send that failed never signalled `sent`: dropping it ends the
-            // watcher's wait for the request, or the join below waits forever
             drop(sent);
-            drop(done);
             let _ = watcher.join();
             result
         })
@@ -233,16 +222,7 @@ impl DiagnosticWorker {
     }
     /// Sends only the existing read-only worker.ping request, after compatibility.
     pub fn ping(mut self) -> Outcome {
-        if let Some(refusal) = self.hello.mismatch(
-            &self
-                .stream
-                .socket
-                .peer_addr()
-                .map_err(io_refusal)?
-                .to_string(),
-        ) {
-            return Err(refusal);
-        }
+        self.check_hello()?;
         let request = frame_bytes(&SdkValue::map([
             ("op", SdkValue::text("worker.ping")),
             ("args", SdkValue::map([("capacity", SdkValue::Bool(true))])),
@@ -260,36 +240,24 @@ impl DiagnosticWorker {
     }
 }
 
-fn cancel_request(
-    mut socket: TcpStream,
-    cancelled: &AtomicBool,
-    started: mpsc::Receiver<()>,
-    ended: mpsc::Receiver<()>,
-) {
-    // the request goes out first: until it did, or the send is given up
-    // (`started` ends), nothing is written here
-    if started.recv().is_err() {
+fn cancel_request(mut socket: TcpStream, cancelled: &AtomicBool, lifetime: mpsc::Receiver<()>) {
+    if lifetime.recv().is_err() {
         return;
     }
-    loop {
-        if cancelled.load(Ordering::Relaxed) {
-            let _ = socket.set_write_timeout(Some(Duration::from_millis(20)));
-            if socket.write_all(&[1]).is_err()
-                || matches!(
-                    ended.recv_timeout(Duration::from_millis(900)),
-                    Err(mpsc::RecvTimeoutError::Timeout)
-                )
-            {
-                let _ = socket.shutdown(Shutdown::Both);
-            }
-            return;
-        }
-        if !matches!(
-            ended.recv_timeout(Duration::from_millis(20)),
+    let timed_out = |ms| {
+        matches!(
+            lifetime.recv_timeout(Duration::from_millis(ms)),
             Err(mpsc::RecvTimeoutError::Timeout)
-        ) {
+        )
+    };
+    while !cancelled.load(Ordering::Relaxed) {
+        if !timed_out(20) {
             return;
         }
+    }
+    let _ = socket.set_write_timeout(Some(Duration::from_millis(20)));
+    if socket.write_all(&[1]).is_err() || timed_out(900) {
+        let _ = socket.shutdown(Shutdown::Both);
     }
 }
 

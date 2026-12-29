@@ -41,7 +41,7 @@ use layerfs_history::GcScopeKind;
 use layerfs_home::disk::paths;
 use layerfs_home::record::intent::Op;
 use layerfs_home::record::settle::{Decision, Reach};
-use layerfs_home::reply::events::{Events, PhaseUpdate};
+use layerfs_home::reply::events::{Events, PhaseUpdate, Stop};
 use layerfs_home::reply::outcome::{failed, refused, stopped, with_fix, with_next, Outcome};
 use layerfs_persistence::gc::metrics::{self, CompactRefusal};
 use layerfs_persistence::{
@@ -410,7 +410,7 @@ pub fn compact_with(
     };
     let (outcome, left, clear_leftover) = match executor {
         Executor::Local => {
-            let outcome = compact_sqlite(&home, events, (store, IN_THIS_PROCESS), &record, None);
+            let outcome = compact_sqlite(&home, events, (store, IN_THIS_PROCESS), &record);
             // the run's own record beside the Store says whether it settled
             let path = paths::store_file(&home, store);
             let left = layerfs_persistence::compact_op_status(&path).is_some();
@@ -435,12 +435,11 @@ pub fn compact_with(
             // A stop once the worker's first phase came back sends one
             // cancel from a detached thread bounded by `executor::READ`;
             // the run's answer still decides (C1).
-            let stop = events.stop().share();
             let outcome = crate::admin::maintenance::upgrade::call_stoppable(
                 &mut worker,
                 (WORKER_OP, request),
                 (&op_id, "compaction"),
-                &stop,
+                &stop_flag,
                 &mut |event| events.event(event),
             );
             // the worker's record is not readable here: a lost answer, or a
@@ -633,19 +632,16 @@ pub fn in_worker(
         .get_text("op")
         .map(crate::admin::maintenance::upgrade::Running::register)
         .transpose()?;
-    let worker_stop = running.as_ref().map(|r| r.share());
+    let stop = running
+        .as_ref()
+        .map(|r| Stop::from_flag(r.share()))
+        .unwrap_or_default();
     let mut sink = |event| {
         let _ = events(event);
     };
-    let mut events = Events::new(&mut sink);
+    let mut events = Events::with_stop(&mut sink, stop);
     // the caller's home keeps the marker; nothing is written beside it here
-    compact_sqlite(
-        root,
-        &mut events,
-        (store, ON_THAT_MACHINE),
-        &record,
-        worker_stop,
-    )
+    compact_sqlite(root, &mut events, (store, ON_THAT_MACHINE), &record)
 }
 
 /// Where a run's refusal says a call holds the Store: the caller's process,
@@ -661,9 +657,8 @@ fn compact_sqlite(
     events: &mut Events<'_>,
     (store, here): (&str, &str),
     record: &StoreRecord,
-    worker_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Outcome {
-    let stop = worker_stop.unwrap_or_else(|| events.stop().share());
+    let stop = events.stop().share();
     let where_machine = record.sqlite_machine();
     if stop.load(std::sync::atomic::Ordering::Acquire) {
         return Err(stopped(Some("mark"), false, where_machine));

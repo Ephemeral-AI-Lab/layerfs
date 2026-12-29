@@ -328,6 +328,10 @@ impl StoreRecord {
         &self.fields
     }
 
+    pub(crate) fn into_record(self) -> SdkValue {
+        self.fields
+    }
+
     /// The record with field `field` set to `value` (added when absent).
     pub fn with(self, field: &str, value: SdkValue) -> Self {
         Self {

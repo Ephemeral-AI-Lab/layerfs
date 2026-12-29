@@ -428,27 +428,46 @@ pub(crate) fn routed(
     fields: &[(String, SdkValue)],
 ) -> Option<Outcome> {
     use crate::admin::record::store::StoreRef;
+    use crate::admin::route::methods::Args;
     use layerfs_machine::route::{HostPaths, HOST_MAX_REPLY, HOST_MAX_REQUEST};
 
     if !cli() {
         return None;
     }
-    let StoreRef::Sqlite { machine, .. } = &target.store_ref else {
-        return None;
-    };
-    if layerfs_machine::in_process() != Some(machine.as_str()) {
-        return None;
-    }
+    let machine = layerfs_machine::in_process()?;
     let checked = ReadMethod::of(method)?;
+    let revision = match &target.store_ref {
+        StoreRef::Sqlite { machine: owner, .. } if owner == machine => None,
+        StoreRef::Sqlite { .. } => return None,
+        StoreRef::Postgres { .. } => match target.record.login_revision() {
+            Some(revision) => Some(revision),
+            None => {
+                record_direct(machine, method, DirectReason::NoLoginRevision);
+                return None;
+            }
+        },
+    };
     let fields = SdkValue::Map(fields.to_vec());
     if !checked.accepts(&fields) {
         record_direct(machine, method, DirectReason::ArgumentsRejected);
         return None;
     }
-    if !checked.store_wide() && target.project.is_empty() {
-        record_direct(machine, method, DirectReason::MissingProject);
-        return None;
-    }
+    let login = if let Some(revision) = revision {
+        if layerfs_machine::record::machine::MachineRecord::admit_host(home, machine).is_err() {
+            record_direct(machine, method, DirectReason::HostStopped);
+            return None;
+        }
+        match crate::backend::postgresql::login::saved(&target.record) {
+            Ok(saved) => Some((revision, saved)),
+            Err(error) => return Some(Err(error)),
+        }
+    } else {
+        if !checked.store_wide() && target.project.is_empty() {
+            record_direct(machine, method, DirectReason::MissingProject);
+            return None;
+        }
+        None
+    };
 
     // The engine caps text and positional list responses at 48 KiB. List
     // rows copy the basename into both name and path. Allow six JSON bytes
@@ -467,26 +486,37 @@ pub(crate) fn routed(
             + 4096
             <= HOST_MAX_REPLY
     );
-    let project = match checked.store_wide() {
-        true => "",
-        false => target.project.as_str(),
-    };
-    let args = SdkValue::map([
-        ("method", SdkValue::text(method)),
-        ("store", SdkValue::text(&target.store)),
-        ("project", SdkValue::text(project)),
-        ("fields", fields),
-    ]);
+    // Prepare paths before copying a password into the request.
     let paths = match HostPaths::new(home) {
         Ok(paths) => paths,
         Err(error) => return Some(Err(error)),
     };
-    if !paths.request_fits(OP, &args) {
+    let project = if login.is_none() && checked.store_wide() {
+        ""
+    } else {
+        &target.project
+    };
+    let mut args = Args(Vec::with_capacity(if login.is_some() { 6 } else { 4 }));
+    args.text("method", method)
+        .text("store", &target.store)
+        .text("project", project)
+        .put("fields", fields);
+    let op = if let Some((revision, saved)) = login {
+        args.text("login_revision", revision)
+            .text("password", saved.password());
+        super::postgresql::OP
+    } else {
+        OP
+    };
+    let args = SdkValue::Map(args.0);
+    if !paths.request_fits(op, &args) {
+        if revision.is_some() {
+            super::postgresql::wipe_request(args);
+        }
         record_direct(machine, method, DirectReason::EnvelopeExceeded);
         return None;
     }
-    // None also when no worker is ready: the read goes direct (#833)
-    paths.call_validated(OP, args, |value| checked.valid_answer(value))
+    paths.call_validated(op, args, |value| checked.valid_answer(value))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]

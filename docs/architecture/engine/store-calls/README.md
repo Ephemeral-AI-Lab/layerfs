@@ -186,7 +186,14 @@ meets: `fs.list { path: "/absent", pageSize: 0 }` is `NoSuchPath`, not
 
 ### File changes
 
-The guest worker takes the first `args` field from the owned `store.call`
+The file family hands its argument vector to the Store route by value.
+Only a known write settles a torn project init. The route checks the
+Store block before refusing an unknown method. After the host routes
+decline, the caller keeps the lease through the worker reply or passes
+it to the local service. The record read under that lease moves into
+the frame or local open arguments.
+
+The guest worker takes the first `op` and `args` fields from the owned `store.call`
 frame. An ordinary single-change method borrows that map, including the
 write payload, and supplies its method kind only when `op` is absent.
 The first supplied `op` keeps precedence. The engine sees a list of one

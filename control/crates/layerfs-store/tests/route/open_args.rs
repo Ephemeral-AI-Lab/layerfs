@@ -12,14 +12,17 @@ fn owned_frame_moves_the_first_payload_and_keeps_refusal_order() {
         ("store", SdkValue::text("first")),
         ("bytes", SdkValue::Bytes(bytes)),
     ]);
+    let method = String::from("file.write");
+    let original_method = method.as_ptr();
     let frame = SdkValue::map([
         ("args", args),
         ("args", SdkValue::Null),
-        ("op", SdkValue::text("file.write")),
+        ("op", SdkValue::Text(method)),
         ("op", SdkValue::Null),
     ]);
     let call = CallFrame::decode_owned(frame).unwrap();
     assert_eq!(call.method, "file.write");
+    assert_eq!(call.method.as_ptr(), original_method);
     assert_eq!(call.store, "first");
     let Some(SdkValue::Bytes(moved)) = call.fields.get("bytes") else {
         panic!("missing payload")

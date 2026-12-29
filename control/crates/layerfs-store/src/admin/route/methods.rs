@@ -7,6 +7,7 @@ use crate::admin::route::resolve::target;
 use crate::data::branch::{BranchFork, BranchMerge, BranchPublish, BranchRemove};
 use crate::data::commit::{CommitGet, CommitPage, DiffPage};
 use crate::data::file::FileOp;
+use crate::data::project::record::settle::{settle_project, SettleOutcome};
 use layerfs_home::reply::events::Events;
 use layerfs_home::reply::outcome::{with_next, Outcome};
 use layerfs_home::reply::values::shown;
@@ -126,55 +127,41 @@ impl Args {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Access {
+    Read,
+    Write,
+    Unknown,
+}
+
 impl StoreOp<'_> {
     /// The engine method: the 2.0 call's own name (`branch.get` sends
     /// `branch.list` with the name; `store get --with stats` sends the
     /// Store-level `store.stats`). It is sent to the Store, in this process
     /// or in a worker's `store.call` frame.
     pub fn method(&self) -> &'static str {
-        match self {
-            Self::Statistics => "store.stats",
-            Self::ProjectStats(_) => "project.stats",
-            Self::HidePath(_) => "project.hide_path",
-            Self::ListBranches { .. } | Self::Branches { .. } => "branch.list",
-            Self::ListCommits(_) => "commit.list",
-            Self::GetCommit(_) => "commit.get",
-            Self::Fork(_) => "branch.fork",
-            Self::Merge(_) => "branch.merge",
-            Self::Publish(_) => "branch.publish",
-            Self::BranchRemove(_) => "branch.remove",
-            Self::Diff(_) => "commit.diff",
-            Self::File(op) => op.method,
-        }
+        self.route().0
     }
 
     /// Whether this Store operation mutates project or Store state (and thus settles torn inits).
     pub fn is_write(&self) -> bool {
-        self.write_access() == Some(true)
+        self.route().1 == Access::Write
     }
 
-    // Routing must distinguish an unknown file method from a known read.
-    pub(super) fn write_access(&self) -> Option<bool> {
+    pub(super) fn route(&self) -> (&'static str, Access) {
         match self {
-            Self::HidePath(_)
-            | Self::Fork(_)
-            | Self::Merge(_)
-            | Self::Publish(_)
-            | Self::BranchRemove(_) => Some(true),
-            Self::File(op) => match op.method {
-                "file.apply" | "file.cp" | "file.edit" | "file.mkdir" | "file.mv" | "file.rm"
-                | "file.write" => Some(true),
-                "file.read" | "file.stat" | "file.list" | "file.glob" | "file.grep"
-                | "file.history" | "file.blame" => Some(false),
-                _ => None,
-            },
-            Self::Statistics
-            | Self::ProjectStats(_)
-            | Self::ListBranches { .. }
-            | Self::Branches { .. }
-            | Self::ListCommits(_)
-            | Self::GetCommit(_)
-            | Self::Diff(_) => Some(false),
+            Self::Statistics => ("store.stats", Access::Read),
+            Self::ProjectStats(_) => ("project.stats", Access::Read),
+            Self::HidePath(_) => ("project.hide_path", Access::Write),
+            Self::ListBranches { .. } | Self::Branches { .. } => ("branch.list", Access::Read),
+            Self::ListCommits(_) => ("commit.list", Access::Read),
+            Self::GetCommit(_) => ("commit.get", Access::Read),
+            Self::Fork(_) => ("branch.fork", Access::Write),
+            Self::Merge(_) => ("branch.merge", Access::Write),
+            Self::Publish(_) => ("branch.publish", Access::Write),
+            Self::BranchRemove(_) => ("branch.remove", Access::Write),
+            Self::Diff(_) => ("commit.diff", Access::Read),
+            Self::File(op) => file_route(op.method),
         }
     }
 
@@ -248,16 +235,33 @@ pub(crate) fn on_project(
     project: &str,
     op: StoreOp<'_>,
 ) -> Outcome {
+    project_call(home, events, project, op.route(), || op.engine_args())
+}
+
+// Unknown methods must never be treated as reads.
+pub(crate) fn file_route(method: &'static str) -> (&'static str, Access) {
+    let access = match method {
+        "file.apply" | "file.cp" | "file.edit" | "file.mkdir" | "file.mv" | "file.rm"
+        | "file.write" => Access::Write,
+        "file.read" | "file.stat" | "file.list" | "file.glob" | "file.grep" | "file.history"
+        | "file.blame" => Access::Read,
+        _ => Access::Unknown,
+    };
+    (method, access)
+}
+
+pub(crate) fn project_call(
+    home: &Path,
+    events: &mut Events<'_>,
+    project: &str,
+    route: (&str, Access),
+    args: impl FnOnce() -> Vec<(String, SdkValue)>,
+) -> Outcome {
     let target = target(home, project)?;
-    let access = op.write_access();
-    if access == Some(true)
+    if route.1 == Access::Write
         && matches!(
-            crate::data::project::record::settle::settle_project(
-                home,
-                &target.store,
-                &target.project,
-            )?,
-            crate::data::project::record::settle::SettleOutcome::RemovedEntry
+            settle_project(home, &target.store, &target.project)?,
+            SettleOutcome::RemovedEntry
         )
     {
         return Err(layerfs_home::reply::outcome::refused(
@@ -265,7 +269,7 @@ pub(crate) fn on_project(
             format!("no project {project}"),
         ));
     }
-    classified_call(home, events, &target, &op, access)
+    classified_call(home, events, &target, route, args)
 }
 
 /// `refusal` with the fields its caller's next call needs, flat beside it
@@ -273,21 +277,15 @@ pub(crate) fn on_project(
 /// head; how many Commits a prefix matches, as `matches`; and a merge's
 /// [`conflicts`].
 pub(crate) fn next_fields(refusal: SdkRefusal) -> SdkRefusal {
-    let mut refusal = refusal;
-    let detail = refusal.detail.clone();
-    let carried = [
-        ("HeadMoved", "head", "commit"),
-        ("InvalidInput", "matches", "matches"),
-        ("AmbiguousMatch", "matches", "matches"),
-    ];
-    for (code, held, next) in carried {
-        if let (true, Some(value)) = (refusal.code == code, detail.get(held)) {
-            refusal = with_next(refusal, next, value.clone());
-        }
-    }
-    match refusal.code == "Conflict" && detail.get("conflicts").is_some() {
-        true => conflicts(refusal),
-        false => refusal,
+    let (key, next) = match refusal.code.as_str() {
+        "HeadMoved" => ("head", "commit"),
+        "InvalidInput" | "AmbiguousMatch" => ("matches", "matches"),
+        "Conflict" if refusal.detail.get("conflicts").is_some() => return conflicts(refusal),
+        _ => return refusal,
+    };
+    match refusal.detail.get(key).cloned() {
+        Some(value) => with_next(refusal, next, value),
+        None => refusal,
     }
 }
 

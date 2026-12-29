@@ -16,14 +16,6 @@ pub(crate) fn with_cancellation<T>(
     let target = &*target;
     std::thread::scope(|scope| {
         let (done, ended) = std::sync::mpsc::channel::<()>();
-        struct Stop(Option<std::sync::mpsc::Sender<()>>);
-        impl Drop for Stop {
-            fn drop(&mut self) {
-                if let Some(done) = self.0.take() {
-                    let _ = done.send(());
-                }
-            }
-        }
         // admitted before the body: without the watcher no cancel could
         // reach the audit, so a thread the OS refuses is Capacity
         let watcher = std::thread::Builder::new()
@@ -39,12 +31,10 @@ pub(crate) fn with_cancellation<T>(
                 }
             })
             .map_err(|_| BackendError::Capacity)?;
-        let stop = Stop(Some(done));
         let result = body();
-        drop(stop);
-        if watcher.join().is_err() {
-            return Err(PersistenceError::Uncertain);
-        }
+        // Disconnect wakes the relay, including on unwind before scope joins.
+        drop(done);
+        watcher.join().map_err(|_| PersistenceError::Uncertain)?;
         // Validation owns the unopened session; audits hold its turn until
         // every snapshot reader and this relay have joined.
         target.store(false, std::sync::atomic::Ordering::Relaxed);

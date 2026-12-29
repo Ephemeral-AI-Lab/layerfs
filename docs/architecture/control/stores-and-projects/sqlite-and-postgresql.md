@@ -406,7 +406,9 @@ the Sandbox with it, ends them, and changes not committed are lost.
 
 A Store record written by `store connect` (new or updated) carries
 `login_revision`: 16 random bytes in hex, not a secret, new on every such
-write and never reused. The CLI's bounded reads (the host worker's read
+write and never reused. The CLI plans bounded reads for SQLite and
+PostgreSQL in the same [host read route](../../../../control/crates/layerfs-store/src/admin/host_worker/read.rs).
+Each worker still validates its own envelope. The CLI's bounded reads (the host worker's read
 list, [Host worker bootstrap](../README.md#host-worker-bootstrap)) send the
 saved password with that revision to the host worker
 (`store.postgresql_read`). Under the Store's lock the worker re-reads the

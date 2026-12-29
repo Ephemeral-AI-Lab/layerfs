@@ -34,7 +34,7 @@ use crate::Related;
 use layerfs_home::disk::paths;
 use layerfs_home::record::intent::Op;
 use layerfs_home::record::settle::{Decision, Reach};
-use layerfs_home::reply::events::{Events, PhaseUpdate};
+use layerfs_home::reply::events::{Events, PhaseUpdate, Stop};
 use layerfs_home::reply::outcome::{refused, stopped, Outcome};
 use layerfs_persistence::upgrade::{
     postgresql_format, sqlite_format, upgrade_postgresql, upgrade_sqlite, FormatStatus,
@@ -181,9 +181,18 @@ pub fn upgrade_with(
         let gate = if postgres { "convert" } else { "commit" };
         intent::advance_stop(home, store, &mut run.op, gate, Some(&stop_flag))
             .map_err(|r| stop_as(where_machine.as_deref(), r))?;
-        let cancel = events.stop().share();
         match (store_ref, executor) {
-            (StoreRef::Postgres { .. }, _) => run.postgresql(&record, events, &cancel),
+            (StoreRef::Postgres { .. }, _) => {
+                let url = crate::admin::record::store::url(&record)?;
+                let schema = postgresql_schema(&record)?;
+                let request = UpgradeRequest {
+                    cancel: &stop_flag,
+                    failpoint: None,
+                };
+                run.in_process(events, None, |phase| {
+                    upgrade_postgresql(&url, &schema, &request, phase)
+                })
+            }
             (StoreRef::Sqlite { .. }, Executor::Local) => {
                 // the file here: a compaction live beside it is `Busy`; a
                 // worker checks the file under its own root
@@ -191,10 +200,17 @@ pub fn upgrade_with(
                     &paths::store_file(home, store),
                     store,
                 )?;
-                run.local(events, &cancel, record.sqlite_machine())
+                let path = paths::store_file(home, store);
+                let request = UpgradeRequest {
+                    cancel: &stop_flag,
+                    failpoint: crash_failpoint(),
+                };
+                run.in_process(events, record.sqlite_machine(), |phase| {
+                    upgrade_sqlite(&path, &request, phase)
+                })
             }
             (StoreRef::Sqlite { .. }, Executor::Worker(worker)) => {
-                run.worker(worker, &record, events, &cancel)
+                run.worker(worker, &record, events, &stop_flag)
             }
         }
     })();
@@ -302,24 +318,19 @@ impl Run<'_> {
         }
     }
 
-    /// A sqlite Store whose calls run in this process.
-    fn local(
+    fn in_process(
         &mut self,
         events: &mut Events<'_>,
-        cancel: &AtomicBool,
         where_machine: Option<&str>,
+        upgrade: impl FnOnce(&mut dyn FnMut(&'static str)) -> std::result::Result<UpgradeReport, UpgradeError>
+            + Send,
     ) -> Outcome {
-        let path = paths::store_file(self.home, self.store);
-        let request = UpgradeRequest {
-            cancel,
-            failpoint: crash_failpoint(),
-        };
         self.dispatched = true;
         let mut reached = String::from("check");
         let report = events.run_phased_with(
             None,
             |tx| {
-                upgrade_sqlite(&path, &request, &mut |phase| {
+                upgrade(&mut |phase| {
                     let _ = tx.send(PhaseUpdate::Phase(phase.to_owned()));
                 })
             },
@@ -330,36 +341,6 @@ impl Run<'_> {
             .map_err(|error| refusal(error, &reached, where_machine))
     }
 
-    /// A PostgreSQL Store, from this process: its URL with its login and
-    /// its schema.
-    fn postgresql(
-        &mut self,
-        record: &StoreRecord,
-        events: &mut Events<'_>,
-        cancel: &AtomicBool,
-    ) -> Outcome {
-        let url = crate::admin::record::store::url(record)?;
-        let schema = postgresql_schema(record)?;
-        let request = UpgradeRequest {
-            cancel,
-            failpoint: None,
-        };
-        self.dispatched = true;
-        let mut reached = String::from("check");
-        let report = events.run_phased_with(
-            None,
-            |tx| {
-                upgrade_postgresql(&url, &schema, &request, &mut |phase| {
-                    let _ = tx.send(PhaseUpdate::Phase(phase.to_owned()));
-                })
-            },
-            &mut |phase| phase.clone_into(&mut reached),
-        )?;
-        report
-            .map(|report| answer(self.store, &report))
-            .map_err(|error| refusal(error, &reached, None))
-    }
-
     /// A sqlite Store on another machine: one worker request, its events
     /// passed on, stopped through [`call_stoppable`].
     fn worker(
@@ -367,7 +348,7 @@ impl Run<'_> {
         mut worker: Worker,
         record: &StoreRecord,
         events: &mut Events<'_>,
-        cancel: &AtomicBool,
+        cancel: &Arc<AtomicBool>,
     ) -> Outcome {
         if cancel.load(Ordering::SeqCst) {
             return Err(stopped(Some("check"), false, record.sqlite_machine()));
@@ -473,83 +454,83 @@ pub(crate) fn settle(home: &Path, record: &StoreRecord, op: &Op, reach: Reach) -
     }
 }
 
-/// Runs worker operation `op` once with `request` on `worker`: a worker
-/// upgrade or compaction (`what`), whose cancel flag the worker registers
-/// under `id` ([`Running`]). While it runs a
-/// watcher looks at `stop`; once it is set and a phase came back (so the
-/// worker holds the run's flag), it wakes the cancel sender once. That
-/// thread, admitted before the request and never joined, sends one
-/// [`CANCEL_OP`] on a second connection, bounded by [`executor::READ`]: a
-/// worker that never answers the cancel holds nothing of the call, and the
-/// cancel is never resent (C1). The first connection keeps reading the
-/// answer, which decides the outcome (`Unknown` when it is lost). The
-/// watcher ends with the call, an unwinding one included. Either thread
-/// the OS refuses answers `Unavailable` before the request is sent.
+/// Admit one detached sender before dispatch. The first notification is
+/// a real worker phase (the operation is registered), the second a final
+/// stop on return or unwind. A disconnect alone never requests a stop.
+/// The original answer decides, even if the cancel connection never replies.
 pub(crate) fn call_stoppable(
     worker: &mut Worker,
     (op, request): (&str, SdkValue),
     (id, what): (&str, &str),
-    stop: &AtomicBool,
+    stop: &Arc<AtomicBool>,
     events: &mut dyn FnMut(SdkValue),
 ) -> Outcome {
-    let not_started = |part: &str, error: std::io::Error| {
-        refused(
-            "Unavailable",
-            format!(
-                "the {what}'s cancel {part} did not start ({error}); no {what} request was sent"
-            ),
-        )
-    };
-    let (signal, signalled) = mpsc::channel::<()>();
+    let (signal, signalled) = mpsc::channel();
     let mut canceller = worker.clone();
     let args = SdkValue::map([("op", SdkValue::text(id))]);
+    let flag = Arc::clone(stop);
     std::thread::Builder::new()
         .name("layerfs-worker-cancel".into())
         .spawn(move || {
-            if signalled.recv().is_ok() {
-                // the run's answer on the first connection decides; a cancel
-                // that fails or goes unanswered changes nothing of it
+            if cancellation_requested(signalled, &flag) {
                 let _ = canceller.read(CANCEL_OP, args, executor::READ);
             }
         })
-        .map_err(|error| not_started("sender", error))?;
-    let (begun, done) = (AtomicBool::new(false), AtomicBool::new(false));
-    struct Ended<'a>(&'a AtomicBool);
-    impl Drop for Ended<'_> {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::SeqCst);
+        .map_err(|error| {
+            refused(
+                "Unavailable",
+                format!("the {what}'s cancel sender did not start ({error}); no {what} request was sent"),
+            )
+        })?;
+    let mut watch = Watch {
+        signal,
+        stop,
+        begun: false,
+    };
+    worker.call(op, request, &mut |event| {
+        if !watch.begun
+            && event
+                .get("progress")
+                .is_some_and(|p| p.get("alive_ms").is_none() && p.get_text("phase").is_some())
+        {
+            watch.begun = true;
+            let _ = watch.signal.send(());
+        }
+        events(event);
+    })
+}
+
+struct Watch<'a> {
+    signal: mpsc::Sender<()>,
+    stop: &'a AtomicBool,
+    begun: bool,
+}
+
+impl Drop for Watch<'_> {
+    fn drop(&mut self) {
+        if self.begun && self.stop.load(Ordering::SeqCst) {
+            let _ = self.signal.send(());
         }
     }
-    std::thread::scope(|scope| {
-        // admitted before the request: without the watcher no cancel could
-        // reach the sender, so one the OS refuses sends none
-        std::thread::Builder::new()
-            .name("layerfs-worker-cancel-watch".into())
-            .spawn_scoped(scope, || loop {
-                // `done` is read first: a stop raised before an unwinding
-                // call ended the watcher is still sent
-                let finished = done.load(Ordering::SeqCst);
-                if begun.load(Ordering::SeqCst) && stop.load(Ordering::SeqCst) {
-                    let _ = signal.send(());
-                    return;
-                }
-                if finished {
-                    return;
-                }
-                std::thread::sleep(WATCH);
-            })
-            .map_err(|error| not_started("watcher", error))?;
-        let _ended = Ended(&done);
-        worker.call(op, request, &mut |event| {
-            let progress = event.get("progress");
-            if progress
-                .is_some_and(|p| p.get("alive_ms").is_none() && p.get_text("phase").is_some())
-            {
-                begun.store(true, Ordering::SeqCst);
-            }
-            events(event);
-        })
-    })
+}
+
+fn cancellation_requested(signal: mpsc::Receiver<()>, stop: &AtomicBool) -> bool {
+    if signal.recv().is_err() {
+        return false;
+    }
+    loop {
+        // Check the channel AFTER sampling stop. If a later call set the
+        // flag, our sender already disconnected. A queued final stop still
+        // wins over disconnection even if we did not run before return.
+        let requested = stop.load(Ordering::SeqCst);
+        let wait = if requested { Duration::ZERO } else { WATCH };
+        match signal.recv_timeout(wait) {
+            Ok(()) => return true,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+            Err(mpsc::RecvTimeoutError::Timeout) if requested => return true,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
 }
 
 /// PostgreSQL Store `record`'s schema, from its record.
@@ -711,7 +692,7 @@ pub fn in_worker(
     let mut sink = |event| {
         let _ = events(event);
     };
-    let mut events = Events::new(&mut sink);
+    let mut events = Events::with_stop(&mut sink, Stop::from_flag(running.share()));
     let request = UpgradeRequest {
         cancel: running.flag(),
         failpoint: crash_failpoint(),
