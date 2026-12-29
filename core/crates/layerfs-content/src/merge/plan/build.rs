@@ -114,17 +114,23 @@ pub(crate) fn finish(
         .root)
 }
 
-fn assigned_entries(bytes: &[u8]) -> ContentResult<Vec<(InodeValue, u64)>> {
-    bytes
-        .chunks(INODE_VALUE_BYTES + 8)
-        .map(|chunk| {
-            if chunk.len() != INODE_VALUE_BYTES + 8 {
-                return Err(ContentError::InvalidRecord("merge assignment"));
-            }
-            let serial = u64::from_be_bytes(chunk[..8].try_into().expect("eight bytes"));
-            Ok((decode_inode_value(&chunk[8..])?, serial))
-        })
-        .collect()
+// Even after a match the rest of the record must be valid.
+fn assigned_serial(
+    bytes: &[u8],
+    matches: impl Fn(&InodeValue, u64) -> bool,
+) -> ContentResult<Option<u64>> {
+    let mut found = None;
+    for chunk in bytes.chunks(INODE_VALUE_BYTES + 8) {
+        if chunk.len() != INODE_VALUE_BYTES + 8 {
+            return Err(ContentError::InvalidRecord("merge assignment"));
+        }
+        let serial = u64::from_be_bytes(chunk[..8].try_into().expect("eight bytes"));
+        let value = decode_inode_value(&chunk[8..])?;
+        if found.is_none() && matches(&value, serial) {
+            found = Some(serial);
+        }
+    }
+    Ok(found)
 }
 
 impl Plan<'_, '_> {
@@ -183,13 +189,9 @@ impl Plan<'_, '_> {
         } else {
             None
         };
-        let given = stored
-            .as_deref()
-            .map(assigned_entries)
-            .transpose()?
-            .unwrap_or_default();
-        if let Some((_, serial)) = given.iter().find(|(held, _)| same_value(held, &value)) {
-            return Ok(*serial);
+        let given = stored.as_deref().unwrap_or_default();
+        if let Some(serial) = assigned_serial(given, |held, _| same_value(held, &value))? {
+            return Ok(serial);
         }
         let first = given.is_empty();
         let serial = match resolver.value(into, source)? {
@@ -237,8 +239,8 @@ impl Plan<'_, '_> {
             return Ok(false);
         }
         let given = self.spill.get(ASSIGNED, single(serial))?;
-        let given = given.as_deref().map(assigned_entries).transpose()?;
-        Ok(given.is_some_and(|given| given.iter().any(|(_, held)| *held == serial)))
+        let bytes = given.as_deref().unwrap_or_default();
+        Ok(assigned_serial(bytes, |_, held| held == serial)?.is_some())
     }
 
     /// True when the plan holds a final value for `serial`.
@@ -261,7 +263,9 @@ impl Plan<'_, '_> {
         serial: u64,
     ) -> ContentResult<()> {
         self.assigned.add(source);
-        let mut bytes = stored.clone().unwrap_or_default();
+        let old = stored.as_deref().unwrap_or_default();
+        let mut bytes = Vec::with_capacity(old.len() + 8 + INODE_VALUE_BYTES);
+        bytes.extend_from_slice(old);
         bytes.extend_from_slice(&serial.to_be_bytes());
         bytes.extend_from_slice(&encode_inode_value(value));
         match stored {

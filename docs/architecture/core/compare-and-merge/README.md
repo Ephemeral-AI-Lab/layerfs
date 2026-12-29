@@ -255,6 +255,7 @@ deletion spends no table cells and remains exact.
 | Unequal file roots prove nothing; equality is decided by bytes | [`bytes.rs`](../../../../core/crates/layerfs-content/src/compare/bytes.rs) |
 | A merge walks only the deciding side's changes from the base | [`serial/walk.rs`](../../../../core/crates/layerfs-content/src/merge/serial/walk.rs) |
 | A merge result is an ordinary tree, built by the same backed update as a Commit | `finish` in [`plan/build.rs`](../../../../core/crates/layerfs-content/src/merge/plan/build.rs) |
+| One source inode can yield several values | `Plan::assign` reuses the first matching serial. Both assignment readers validate every entry in order without collecting decoded values. Appending requests space for the old record and one entry together. See [`plan/build.rs`](../../../../core/crates/layerfs-content/src/merge/plan/build.rs) |
 | Conflicts and `.lww` decisions are reported in path order | [`merge/roots.rs`](../../../../core/crates/layerfs-content/src/merge/roots.rs) |
 | Merge state beyond its memory hold spills to the caller's records | [`plan/spill.rs`](../../../../core/crates/layerfs-content/src/merge/plan/spill.rs) |
 
