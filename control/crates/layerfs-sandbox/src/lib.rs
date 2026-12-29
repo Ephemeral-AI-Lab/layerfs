@@ -46,7 +46,6 @@ pub mod route;
 pub mod runtime;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod spawn;
-#[cfg(unix)]
 pub mod status;
 #[cfg(unix)]
 pub mod users;

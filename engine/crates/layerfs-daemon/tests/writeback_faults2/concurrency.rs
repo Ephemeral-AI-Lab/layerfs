@@ -1,6 +1,6 @@
 //! Two writeback Workspaces of one Branch, each appending records to its own
 //! log and merging the other's in a loop, while readers on both mounts stat
-//! and read both logs. After each successful Commit the Workspace's view of
+//! and read both logs. After each installed Commit the Workspace's view of
 //! the other log must have the published size and bytes (no stale cached
 //! size), readers must never see torn or foreign bytes, and the final
 //! Commits hold every record of both writers.
@@ -117,6 +117,8 @@ fn two_writeback_workspaces_merge_each_other() {
         {
             append(&root(ready).join(mine), &record(owner, written[side]));
             written[side] += 1;
+            let peer = root(ready).join(theirs);
+            let before = peer.try_exists().unwrap().then(|| fs::read(&peer).unwrap());
             let done = bounded_commit(&rig, ready.token, &format!("round {round} {owner}"));
             if live_conflict(&done).is_some() {
                 refused += 1;
@@ -140,13 +142,23 @@ fn two_writeback_workspaces_merge_each_other() {
                 ));
             }
             if let Some(entry) = tree.get(theirs.as_bytes()) {
-                let view = root(ready).join(theirs);
-                let size = fs::metadata(&view).unwrap().len();
-                let bytes = fs::read(&view).unwrap();
-                if size as usize != entry.payload.len() || bytes != entry.payload {
+                // A fold publishes without replacing the local view.
+                // Check the previous bytes (or absence) for that receipt.
+                let expected =
+                    if matches!(done.reply, layerfs_protocol::daemon::Reply::MergeFolded(_)) {
+                        before.as_deref()
+                    } else {
+                        Some(entry.payload.as_slice())
+                    };
+                let size = peer
+                    .try_exists()
+                    .unwrap()
+                    .then(|| fs::metadata(&peer).unwrap().len() as usize);
+                let bytes = size.map(|_| fs::read(&peer).unwrap());
+                if size != expected.map(<[u8]>::len) || bytes.as_deref() != expected {
                     stale.push(format!(
-                        "round {round} {owner}: view of {theirs} size {size} / {} bytes, published {} bytes",
-                        bytes.len(),
+                        "round {round} {owner}: view of {theirs} size {size:?} / {:?} bytes, published {} bytes",
+                        bytes.as_ref().map(Vec::len),
                         entry.payload.len()
                     ));
                 }

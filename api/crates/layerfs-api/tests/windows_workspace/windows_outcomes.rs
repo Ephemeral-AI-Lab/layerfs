@@ -233,7 +233,7 @@ fn explicit_discard_only_after_close() {
     view.write(file, b"private");
     let (mut control, token) = view.control();
     let mut api = WorkspaceApi::from_control(&mut control);
-    let problem = api.unmount_checked(token, true).unwrap_err();
+    let problem = api.revoke_for_unmount(token).unwrap_err();
     assert_eq!(
         layerfs_sandbox::route::daemon::refusal::failure(problem).code,
         "Busy"
@@ -242,8 +242,10 @@ fn explicit_discard_only_after_close() {
     println!("CHECK live discard refused and view remains readable");
     view.drain(&first, file);
     first.run(&view.receipt, &["unmount", &view.ws], Some("Dirty"));
+    let ticket = api.revoke_for_unmount(token).unwrap();
+    assert_ne!(ticket, 0);
     assert!(matches!(
-        api.unmount_checked(token, true).unwrap(),
+        api.detach_revoked(token, ticket).unwrap(),
         Unmounted::Closed
     ));
     assert!(matches!(

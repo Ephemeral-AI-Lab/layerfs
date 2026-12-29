@@ -8,7 +8,11 @@ use super::{
 };
 use crate::store::BoundWorkspace;
 use crate::workspace::Success;
-use crate::workspace::{kernel::Kernel, registry::bound_mut, Failure, Service};
+use crate::workspace::{
+    kernel::Kernel,
+    registry::{bound_mut, Work},
+    Failure, Service,
+};
 use layerfs_nfs::{ExportConfig, Released, Server};
 use layerfs_overlay::KernelMount;
 use layerfs_protocol::daemon::{
@@ -254,7 +258,7 @@ impl WindowsNfs<'_> {
             *last = Some((self.token, released));
         }
         self.service
-            .settle(self.token, Kernel::Unattached, Activity::Idle);
+            .settle(self.token, Kernel::Unattached, Work::Idle);
         Ok(released)
     }
     fn keep(
@@ -301,10 +305,15 @@ pub(crate) struct Direct {
     stale: AtomicBool,
 }
 impl crate::workspace::registry::Binding {
-    pub(in crate::workspace) fn windows_writer(
-        &self,
-        request: &WindowsCommit,
-    ) -> Result<&Arc<Direct>, Failure> {
+    /// Installation succeeded locally, but the Windows reader still
+    /// needs to drain. Only status and verified close are safe here.
+    pub(in crate::workspace) fn windows_needs_close(&self) -> bool {
+        self.pending_nfs
+            .as_ref()
+            .is_some_and(|active| active.stale.load(Ordering::Acquire))
+    }
+
+    fn windows_writer(&self, request: &WindowsCommit) -> Result<&Arc<Direct>, Failure> {
         self.pending_nfs
             .as_ref()
             .filter(|active| {
@@ -330,6 +339,9 @@ impl Service {
     ) -> Result<(Arc<BoundWorkspace>, Arc<Direct>), Failure> {
         let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
         let binding = bound_mut(&mut entries, request.control.token)?;
+        if let Some(cause) = binding.broken() {
+            return Err(crate::workspace::registry::broken(cause));
+        }
         let active = binding.windows_writer(request)?;
         if active.stale.load(Ordering::Acquire) {
             return Err(Failure::Rejected(
@@ -337,7 +349,7 @@ impl Service {
                 "verify client closure after the previous install",
             ));
         }
-        if binding.activity != Activity::Attaching {
+        if binding.activity() != Activity::Attaching {
             crate::workspace::registry::idle(binding)?;
             return Err(Failure::Rejected(
                 ControlCode::Busy,
@@ -345,7 +357,7 @@ impl Service {
             ));
         }
         let active = active.clone();
-        binding.enter(Activity::Committing);
+        binding.enter(Work::Commit("flush"));
         binding.epoch = binding.epoch.saturating_add(1);
         Ok((binding.workspace.clone(), active))
     }
@@ -390,7 +402,7 @@ impl Service {
                 let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
                 let binding = crate::workspace::registry::bound(&entries, token)?;
                 let Some(active) = binding.pending_nfs.as_ref().filter(|active| {
-                    binding.activity == Activity::Attaching
+                    binding.activity() == Activity::Attaching
                         && matches!(binding.kernel, Kernel::Attaching)
                         && active.target == Target::Unc
                         && active.mount.owner_id() == mount
@@ -442,7 +454,7 @@ impl Service {
                 let active = {
                     let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
                     let binding = bound_mut(&mut entries, token)?;
-                    if binding.activity != Activity::Attaching
+                    if binding.activity() != Activity::Attaching
                         || !matches!(binding.kernel, Kernel::Attaching)
                         || !binding.pending_nfs.as_ref().is_some_and(|active| {
                             active.mount.owner_id() == mount
@@ -508,7 +520,7 @@ impl Service {
                 {
                     let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
                     let binding = bound_mut(&mut entries, token)?;
-                    if binding.activity != Activity::Attaching
+                    if binding.activity() != Activity::Attaching
                         || !matches!(binding.kernel, Kernel::Attaching)
                         || binding.pending_nfs.is_some()
                     {
@@ -561,13 +573,16 @@ impl Direct {
         let retired = server.unmount_replies();
         let until = Instant::now() + Duration::from_secs(23);
         let wait = |changed: &dyn Fn() -> bool, reason| {
-            while !changed() {
-                if Instant::now() >= until || !server.serving() {
-                    return Err(failed(reason));
+            layerfs_os::process::wait(until, Duration::from_millis(25), || {
+                if changed() {
+                    Ok(Some(()))
+                } else if !server.serving() {
+                    Err(failed(reason))
+                } else {
+                    Ok(None)
                 }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Ok(())
+            })?
+            .ok_or_else(|| failed(reason))
         };
         wait(
             &|| server.unmount_replies() > retired,

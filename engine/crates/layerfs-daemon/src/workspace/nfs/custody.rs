@@ -10,10 +10,11 @@ use super::super::{
     registry::bound_mut,
     Failure, Service,
 };
+use crate::workspace::registry::Work;
 use layerfs_nfs::{Released, Server};
 use layerfs_overlay::KernelMount;
 use layerfs_protocol::daemon::{
-    AbortDisposition, Activity, DetachDisposition, ForcedFacts, MountPhase, MountWork, ReadyMount,
+    AbortDisposition, DetachDisposition, ForcedFacts, MountPhase, MountWork, ReadyMount,
     TeardownCustody, TeardownStage, WorkspaceToken,
 };
 use std::{fmt, sync::Arc};
@@ -51,22 +52,6 @@ pub(crate) struct ExportKept {
     pub helper_ended: bool,
 }
 impl ExportKept {
-    /// Whether one forced client unmount may still finish this custody: the
-    /// export and its receipt are held, the first boundary not established is
-    /// `Detach`, and nothing was forced yet.
-    ///
-    /// Custody a failed Attach left (`ready: None`, its inner export
-    /// `tracked: false`, because the mount helper was interrupted) is never
-    /// forceable: no receipt was published, so there is no mount to force off
-    /// by name, and a failed force would leave the same custody. It stays
-    /// retained until the daemon exits; the next start's `reclaim` forces the
-    /// leftover host mount off. This predates #644.
-    pub(crate) fn forceable(&self) -> bool {
-        self.exported.is_some()
-            && self.stage == TeardownStage::Detach
-            && self.forced.is_none()
-            && self.ready.is_some()
-    }
     /// Whether one more forced attempt may finish this custody: a forced
     /// attempt stopped at its one client unmount, which did not prove the
     /// mount gone, and that helper answered with its own exit status
@@ -100,7 +85,7 @@ impl ExportKept {
             detail: bounded(&self.detail),
             forced: self.forced.clone(),
             // What `teardown::forced::guard` admits.
-            force_admitted: self.forceable() || self.restartable(),
+            force_admitted: self.restartable(),
         }
     }
 }
@@ -168,20 +153,14 @@ impl Service {
             forced,
             helper_ended: false,
         }));
-        let activity = if binding.published.is_some() {
-            Activity::LocalFailure
-        } else {
-            Activity::Uncertain
-        };
-        binding.enter(activity);
-        binding.epoch = binding.epoch.saturating_add(1);
+        binding.retain_custody();
     }
     pub(super) fn settle_kept(&self, token: WorkspaceToken, kept: ExportKept) -> Failure {
         let custody = kept.custody(token);
         self.settle(
             token,
             Kernel::ExportKept(Box::new(kept)),
-            Activity::Uncertain,
+            Work::Broken { local: false },
         );
         Failure::Retained(Box::new(custody))
     }
@@ -211,7 +190,7 @@ impl Service {
 }
 
 /// Retains a serving export inside `Kernel::ExportKept` at `Detach` if an
-/// unmount or force-unmount unwinds before the client mount is detached.
+/// unmount unwinds before the client mount is detached.
 pub(crate) struct ExportGuard<'a> {
     service: &'a Service,
     token: WorkspaceToken,

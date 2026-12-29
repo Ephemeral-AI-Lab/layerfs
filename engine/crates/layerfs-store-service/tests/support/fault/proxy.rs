@@ -184,7 +184,10 @@ impl FaultProxy {
                     let (up_from, up_to) =
                         (client.try_clone().unwrap(), server.try_clone().unwrap());
                     std::thread::spawn(move || forward(up_from, up_to));
-                    back(server, client, state, connection, &admin);
+                    back(server, client, state.clone(), connection, &admin);
+                    // Keep the stable index and PID for the trace, but release
+                    // the socket used by cut() even on an injected early return.
+                    state.lock().unwrap().clients[connection] = None;
                 });
             }
         });

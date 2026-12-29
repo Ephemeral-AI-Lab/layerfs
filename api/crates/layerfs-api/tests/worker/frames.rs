@@ -2,11 +2,15 @@
 //! in a small frame, so a wrong secret or an oversized first frame is
 //! refused before a large body is read; reads are bounded in time; a
 //! refusal before the request was sent is a plain refusal, not `Unknown`.
+use crate::shortened::shortened;
 use layerfs_machine::route::{self, read_frame_within, write_frame, Endpoint, MAX_HELLO};
 use layerfs_protocol::sdk::SdkValue;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
+
+/// The wait for a silent worker, shortened.
+const WAIT: Duration = Duration::from_secs(2);
 
 fn root(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("layerfs-frames-{tag}-{}", std::process::id()));
@@ -84,12 +88,32 @@ fn a_wrong_secret_is_refused_before_the_request_is_read() {
 
 #[test]
 fn a_worker_that_does_not_answer_its_secret_is_unavailable_in_time() {
+    assert_eq!(route::HELLO_WAIT, Duration::from_secs(10));
+    let name = "frames::a_worker_that_does_not_answer_its_secret_is_unavailable_in_time";
+    if !shortened(name, &[("LAYERFS_TEST_WORKER_HELLO_MS", 2_000)]) {
+        return;
+    }
+    a_silent_worker_is_unavailable_after(WAIT);
+}
+
+/// A start replaces a worker that does not answer in time, so no value of the
+/// variable takes one that answers within a second for silent.
+#[test]
+fn the_shortest_wait_for_the_secret_is_a_second() {
+    let name = "frames::the_shortest_wait_for_the_secret_is_a_second";
+    if !shortened(name, &[("LAYERFS_TEST_WORKER_HELLO_MS", 1)]) {
+        return;
+    }
+    a_silent_worker_is_unavailable_after(Duration::from_secs(1));
+}
+
+fn a_silent_worker_is_unavailable_after(wait: Duration) {
     // accepts and never answers
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let held = std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
-        std::thread::sleep(route::HELLO_WAIT + Duration::from_secs(5));
+        std::thread::sleep(wait + Duration::from_secs(5));
         drop(stream);
     });
     let endpoint = Endpoint {
@@ -100,16 +124,18 @@ fn a_worker_that_does_not_answer_its_secret_is_unavailable_in_time() {
     let refusal = route::ping(&endpoint).unwrap_err();
     let waited = started.elapsed();
     assert_eq!(refusal.code, "Unavailable", "{refusal:?}");
-    assert!(waited >= route::HELLO_WAIT, "{waited:?}");
-    assert!(
-        waited < route::HELLO_WAIT + Duration::from_secs(4),
-        "{waited:?}"
-    );
+    assert!(waited >= wait, "{waited:?}");
+    assert!(waited < wait + Duration::from_secs(4), "{waited:?}");
     drop(held);
 }
 
 #[test]
 fn a_ping_whose_answer_never_comes_times_out_unknown() {
+    assert_eq!(route::PING_WAIT, Duration::from_secs(10));
+    let name = "frames::a_ping_whose_answer_never_comes_times_out_unknown";
+    if !shortened(name, &[("LAYERFS_TEST_WORKER_PING_MS", 2_000)]) {
+        return;
+    }
     // answers the secret, reads the request, then hangs
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -122,7 +148,7 @@ fn a_ping_whose_answer_never_comes_times_out_unknown() {
         };
         let _ = write_frame(&mut stream, &ready.to_frame());
         let _ = route::read_frame(&mut stream);
-        std::thread::sleep(route::PING_WAIT + Duration::from_secs(5));
+        std::thread::sleep(WAIT + Duration::from_secs(5));
     });
     let endpoint = Endpoint {
         address,
@@ -133,10 +159,7 @@ fn a_ping_whose_answer_never_comes_times_out_unknown() {
     let waited = started.elapsed();
     // the request was sent: its outcome is not known
     assert_eq!(refusal.code, "Unknown", "{refusal:?}");
-    assert!(
-        waited < route::PING_WAIT + Duration::from_secs(4),
-        "{waited:?}"
-    );
+    assert!(waited < WAIT + Duration::from_secs(4), "{waited:?}");
 }
 
 #[test]

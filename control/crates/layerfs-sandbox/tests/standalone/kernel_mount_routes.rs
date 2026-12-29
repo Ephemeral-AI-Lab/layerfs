@@ -224,7 +224,11 @@ fn lost_bind_and_attach_acknowledgements_are_located_without_replay() {
         api.status(bound).unwrap().kernel.unwrap().ready,
         Some(ready)
     );
-    api.unmount(bound, false).unwrap();
+    let ticket = api.revoke_for_unmount(bound).unwrap();
+    api.detach_revoked(bound, ticket).unwrap();
+    until("detached generation retired", || {
+        api.locate(workspace).is_err()
+    });
     assert_eq!(refusal(api.locate(workspace)).0, ControlCode::Missing);
     assert!(!root.exists());
 
@@ -255,8 +259,10 @@ fn lost_bind_and_attach_acknowledgements_are_located_without_replay() {
     });
     let attached = api.attach(next).unwrap();
     whole_root(Path::new(&attached.directory));
-    api.unmount(next, false).unwrap();
-    api.unmount(mounted.bound.token, false).unwrap();
+    for token in [next, mounted.bound.token] {
+        let ticket = api.revoke_for_unmount(token).unwrap();
+        api.detach_revoked(token, ticket).unwrap();
+    }
     assert_eq!(
         control.call(Request::EndSession).unwrap(),
         Reply::SessionEnded

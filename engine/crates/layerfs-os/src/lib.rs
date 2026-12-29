@@ -14,11 +14,14 @@
 // windows_store/native.rs (private NTFS Store admission and writer lock).
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
+pub mod accept;
+pub mod clock;
 #[cfg(target_os = "macos")]
 pub(crate) mod mount_table;
 pub mod network;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod process;
+pub mod random;
 pub mod runtime;
 pub mod share;
 

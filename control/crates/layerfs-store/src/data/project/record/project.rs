@@ -7,13 +7,27 @@ use crate::admin::route::executor::{self, Executor};
 use layerfs_history::LayerStackId;
 use layerfs_home::disk::{now_ms, paths, read_record, with_field, write_entity};
 use layerfs_home::record::intent::Op;
-use layerfs_home::reply::outcome::{refused, shell_word, with_fix};
+use layerfs_home::reply::outcome::refused;
 use layerfs_protocol::provision::manifest::StoreManifest;
 use layerfs_protocol::sdk::unhex;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
+
+/// A missing field and an undecodable field have distinct diagnostics.
+/// Neither tells the reader whether the Store still holds a project.
+pub(super) fn manifest_field(value: &SdkValue, field: &str) -> Result<Option<StoreManifest>> {
+    let Some(SdkValue::Bytes(bytes)) = value.get(field) else {
+        return Ok(None);
+    };
+    StoreManifest::decode(bytes).map(Some).map_err(|error| {
+        refused(
+            "Failed",
+            format!("the project record's `{field}` does not decode: {error}"),
+        )
+    })
+}
 
 /// One project's record as read (fields kept whole and in order).
 #[derive(Clone, Debug)]
@@ -81,17 +95,6 @@ impl ProjectRecord {
         self.fields.get("created")
     }
 
-    /// The delete that clears a record this build cannot use: the project is
-    /// on record, so the delete retires it in its Store as well as removing
-    /// its entry.
-    fn delete_fix(&self) -> String {
-        format!(
-            "layerfs project delete {store}/{name}",
-            store = shell_word(&self.store),
-            name = shell_word(&self.name)
-        )
-    }
-
     /// Whether this record is one that must carry a Store manifest: a
     /// sqlite Store this computer runs locally. A PostgreSQL record holds
     /// its `stack` instead, and a worker-placed sqlite record is written and
@@ -104,28 +107,14 @@ impl ProjectRecord {
             && matches!(executor::plan(home, kind), Ok(Executor::Local))
     }
 
-    /// The record's `field` manifest, decoded; a missing field or one that
-    /// does not decode is `Failed`, naming the field and the decode error,
-    /// with this project's delete as its fix.
-    fn decode_field(&self, field: &str) -> Result<StoreManifest> {
-        match self.fields.get(field) {
-            Some(SdkValue::Bytes(bytes)) => StoreManifest::decode(bytes).map_err(|error| {
-                with_fix(
-                    refused(
-                        "Failed",
-                        format!("the project record's `{field}` does not decode: {error}"),
-                    ),
-                    self.delete_fix(),
-                )
-            }),
-            _ => Err(with_fix(
-                refused(
-                    "Failed",
-                    format!("the project record's `{field}` is missing"),
-                ),
-                self.delete_fix(),
-            )),
+    fn require_manifest(&self, field: &str) -> Result<()> {
+        if manifest_field(&self.fields, field)?.is_none() {
+            return Err(refused(
+                "Failed",
+                format!("the project record's `{field}` is missing"),
+            ));
         }
+        Ok(())
     }
 
     /// Whether this record can be used at all (c7): a local sqlite project
@@ -136,30 +125,19 @@ impl ProjectRecord {
         if !self.local_sqlite(home, store) {
             return Ok(());
         }
-        self.decode_field("manifest")?;
-        if matches!(self.fields.get("installed"), Some(SdkValue::Bytes(_))) {
-            self.decode_field("installed")?;
-        }
+        self.require_manifest("manifest")?;
+        manifest_field(&self.fields, "installed")?;
         Ok(())
     }
 
-    /// Whether this record is complete *and* carries the `installed`
-    /// manifest a Sandbox opens: a local sqlite project without it is not
-    /// `ready` (`sandbox create` refuses until it is imported again). This is
-    /// the decision `project.get`/`project.list`, the project doctor and the
-    /// home tree share.
+    /// A local sqlite record is ready only with both manifests. This is
+    /// the decision `project.get`/`project.list` and the project doctor share.
     pub fn ready(&self, home: &Path, store: &StoreRecord) -> Result<()> {
         if !self.local_sqlite(home, store) {
             return Ok(());
         }
-        self.complete(home, store)?;
-        if matches!(self.fields.get("installed"), Some(SdkValue::Bytes(_))) {
-            return Ok(());
-        }
-        Err(with_fix(
-            refused("Failed", "the project record's `installed` is missing"),
-            self.delete_fix(),
-        ))
+        self.require_manifest("manifest")?;
+        self.require_manifest("installed")
     }
 
     /// The project's LayerStack identity as its record holds it (S §4.2):
@@ -199,7 +177,15 @@ impl ProjectRecord {
     /// The operation this record holds while an Init or a delete of the
     /// project runs (`op`), if any.
     pub fn op(&self) -> Option<Op> {
-        Op::of(&self.fields)
+        let raw = self.fields.get(layerfs_home::record::intent::FIELD)?;
+        if raw.get_text("name") == Some(super::intent::INIT) && raw.get("uncertain").is_none() {
+            // Keep the Op view for diagnostics. A released owner is
+            // explicit, and a killed owner is detected by owner_alive().
+            let released = matches!(raw.get("owner"), Some(SdkValue::Null));
+            let fields = with_field(raw.clone(), "uncertain", SdkValue::Bool(released));
+            return Op::decode(&fields);
+        }
+        Op::decode(raw)
     }
 
     /// This record with `field` set to `value`.

@@ -121,8 +121,7 @@ impl BaseView {
     }
 
     /// The base inode as a complete local value, or None when the base has no
-    /// such serial. Directory entry counts come from the directory root page;
-    /// child-directory counts are derived, or remembered, per content root.
+    /// such serial. Directory entry counts come from the directory root page.
     pub(crate) fn base_inode(&self, serial: u64) -> WorkspaceResult<Option<Inode>> {
         match self.known(serial) {
             Ok((found, extent)) => self.local_inode(found, extent).map(Some),
@@ -153,9 +152,9 @@ impl BaseView {
             Some(extent) => extent,
             None => self.extent(found)?,
         };
-        let (size, entries, subdirs) = match extent {
-            Extent::Length(length) => (length, 0, 0),
-            Extent::Entries { all, directories } => (0, all, directories),
+        let (size, entries) = match extent {
+            Extent::Length(length) => (length, 0),
+            Extent::Entries(all) => (0, all),
         };
         Ok(Inode {
             serial,
@@ -173,7 +172,6 @@ impl BaseView {
             inherited_cutoff: size,
             born: 0,
             entries,
-            subdirs,
         })
     }
     /// The base inode `name` binds in `parent`, with what an earlier stat
@@ -238,7 +236,7 @@ impl BaseView {
                             {
                                 self.provide_sibling_lengths(parent, &name, child)?;
                             }
-                            BaseKind::Directory if !self.client().lists_nothing(root) => {
+                            BaseKind::Directory if !self.client().caches_object(root) => {
                                 self.walk_to(parent, &name, current);
                             }
                             _ => {}

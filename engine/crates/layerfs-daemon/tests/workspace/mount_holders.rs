@@ -68,12 +68,7 @@ fn bind_named(f: &fixture::Fixture, tag: u8) -> WorkspaceToken {
 fn unmount(f: &fixture::Fixture, token: WorkspaceToken) {
     let reply = f
         .service
-        .execute_control(&Request::Unmount(
-            layerfs_protocol::daemon::UnmountControl {
-                token,
-                discard: true,
-            },
-        ))
+        .execute_control(&Request::ReleaseUnattached(token))
         .unwrap()
         .reply;
     assert_eq!(reply, Reply::Unmounted(token));

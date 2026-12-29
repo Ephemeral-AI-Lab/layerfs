@@ -224,8 +224,8 @@ pub fn prepare(home_dir: &Path, request: &StoreConnect) -> Result<Option<Update>
 /// the record. A database whose id another Store of this home holds is
 /// `Exists`. Once saved, the check's reach is this
 /// computer's (`here`); a refused connect records nothing, except a schema
-/// of an older format that `store upgrade` brings forward (PostgreSQL 3,
-/// #804): it is recorded with no projects and the open's refusal answered,
+/// of an older format that `store upgrade` brings forward (PostgreSQL 6
+/// and 7, #804): it is recorded with no projects and the open's refusal answered,
 /// so its fix, `layerfs store upgrade <store>`, finds the Store, and the
 /// upgrade records its projects ([`record_projects`]). A dry run stops
 /// after the check, before any schema is made, and answers [`tested`]:
@@ -444,7 +444,6 @@ fn update(home_dir: &Path, request: &StoreConnect) -> Result<Update> {
     refuse_url(name, &request.url, false)?;
     target(&request.url)?;
     record.unblocked()?;
-    let record = crate::admin::record::settle::settle_dead(home_dir, name)?.unwrap_or(record);
     let user = given(request.user.as_deref(), "user")?.or(record.text("user"));
     let user = user.map(str::to_owned).ok_or_else(|| {
         refused(

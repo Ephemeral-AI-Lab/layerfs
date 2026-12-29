@@ -51,3 +51,135 @@ fn a_removes_restore_sweep_waits_for_the_home_lock() {
     assert!(!paths::store_dir(&home, "s").exists(), "{ended:?}");
     crate::common::remove_home(&home);
 }
+
+#[test]
+fn a_kill_after_remove_admission_preserves_the_store_for_retry() {
+    let home = crate::common::tempdir("stage-remove-admitted");
+    call(&home, &["home", "init"]);
+    call(&home, &["store", "create", "s"]);
+    let file = paths::store_file(&home, "s");
+    let before = std::fs::read(&file).unwrap();
+    let parked = park(
+        &home,
+        &["store", "remove", "s"],
+        "store.remove",
+        "BeforeDelete",
+    );
+    let path = paths::store_record(&home, "s");
+    let record = read_record(&path).unwrap().unwrap();
+    let op = record.get("op").unwrap();
+    assert_eq!(op.get_text("phase"), Some("remove"));
+    assert_eq!(op.get("uncertain"), Some(&SdkValue::Bool(true)));
+    parked.sigkill();
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    call(&home, &["store", "remove", "s"]);
+    assert!(!paths::store_dir(&home, "s").exists());
+    crate::common::remove_home(&home);
+}
+
+#[test]
+fn upgrade_refuses_a_store_recreated_before_admission() {
+    let home = crate::common::tempdir("stage-upgrade-replaced");
+    call(&home, &["home", "init"]);
+    call(&home, &["store", "create", "s"]);
+    let mut parked = park(
+        &home,
+        &["store", "upgrade", "s"],
+        "store.upgrade",
+        "BeforeAdmission",
+    );
+    call(&home, &["store", "remove", "s"]);
+    call(&home, &["store", "create", "s"]);
+    let path = paths::store_record(&home, "s");
+    let replacement = std::fs::read(&path).unwrap();
+    parked.go();
+    let ended = parked.ended();
+    assert_eq!(
+        ended.refusal().as_ref().and_then(|v| v.get_text("error")),
+        Some("Conflict"),
+        "{ended:?}"
+    );
+    assert_eq!(std::fs::read(path).unwrap(), replacement);
+    crate::common::remove_home(&home);
+}
+
+#[test]
+fn removal_preserves_a_different_database_at_the_original_path() {
+    let home = crate::common::tempdir("stage-remove-swapped");
+    call(&home, &["home", "init"]);
+    call(&home, &["store", "create", "s"]);
+    call(&home, &["store", "create", "other"]);
+    let mut parked = park(
+        &home,
+        &["store", "remove", "s"],
+        "store.remove",
+        "BeforeSweep",
+    );
+    let file = paths::store_file(&home, "s");
+    let other = paths::store_file(&home, "other");
+    let replacement = std::fs::read(&other).unwrap();
+    std::fs::rename(&file, home.join("original")).unwrap();
+    std::fs::rename(&other, &file).unwrap();
+    parked.go();
+    let ended = parked.ended();
+    assert_eq!(
+        ended.refusal().as_ref().and_then(|v| v.get_text("error")),
+        Some("Conflict"),
+        "{ended:?}"
+    );
+    assert_eq!(std::fs::read(file).unwrap(), replacement);
+    assert!(paths::store_record(&home, "s").is_file());
+    crate::common::remove_home(&home);
+}
+
+#[test]
+fn removal_rechecks_the_binding_after_admission() {
+    changed_remove(false);
+}
+
+#[test]
+fn removal_preserves_changed_intent_with_the_same_id() {
+    changed_remove(true);
+}
+
+fn changed_remove(change_op: bool) {
+    let home = crate::common::tempdir("stage-remove-replaced");
+    call(&home, &["home", "init"]);
+    call(&home, &["store", "create", "s"]);
+    let mut parked = park(
+        &home,
+        &["store", "remove", "s"],
+        "store.remove",
+        "BeforeDelete",
+    );
+    let file = paths::store_file(&home, "s");
+    let before = std::fs::read(&file).unwrap();
+    let path = paths::store_record(&home, "s");
+    let record = read_record(&path).unwrap().unwrap();
+    let Some(SdkValue::Bytes(mut binding)) = record.get("binding").cloned() else {
+        panic!("expected binding");
+    };
+    binding[0] ^= 1;
+    let next = if change_op {
+        let op = record.get("op").unwrap().clone();
+        with_field(
+            record,
+            "op",
+            with_field(op, "phase", SdkValue::text("changed")),
+        )
+    } else {
+        with_field(record, "binding", SdkValue::Bytes(binding))
+    };
+    write_record(&path, &next).unwrap();
+    parked.go();
+    let ended = parked.ended();
+    assert_eq!(
+        ended.refusal().as_ref().and_then(|v| v.get_text("error")),
+        Some("Conflict"),
+        "{ended:?}"
+    );
+    let after = read_record(&path).unwrap().unwrap();
+    assert_eq!(after, next);
+    assert_eq!(std::fs::read(file).unwrap(), before);
+    crate::common::remove_home(&home);
+}

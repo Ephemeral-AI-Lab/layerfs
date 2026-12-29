@@ -15,7 +15,7 @@ use layerfs_daemon::workspace::Service;
 use layerfs_history::records::*;
 use layerfs_history::*;
 use layerfs_persistence::SqliteHandles;
-use layerfs_protocol::daemon::{CommitControl, Reply, Request, UnmountControl};
+use layerfs_protocol::daemon::{CommitControl, Reply, Request};
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_storage::{ReservationBlocks, Storage};
 use layerfs_vfs::{Operation, Outcome, Position, Time};
@@ -118,7 +118,6 @@ impl HistoryCatalog for Gated {
         commit(id: CommitId) -> HistoryResult<Option<CommitRecord>>;
         layer(id: LayerId) -> HistoryResult<Option<LayerRecord>>;
         commit_history(request: &CommitHistoryRequest) -> HistoryResult<PageResult<CommitRecord>>;
-        layer_history(request: &LayerHistoryRequest) -> HistoryResult<PageResult<LayerRecord>>;
         merge_base(left: NodeId, right: NodeId) -> HistoryResult<Option<NodeId>>;
         is_ancestor(ancestor: NodeId, descendant: NodeId) -> HistoryResult<bool>;
         overwritten(layer: LayerId, position: u64, limit: u16) -> HistoryResult<Vec<LayerId>>;
@@ -399,10 +398,7 @@ fn commit_held(
     });
     fixture
         .service
-        .execute_control(&Request::Unmount(UnmountControl {
-            token,
-            discard: true,
-        }))
+        .execute_control(&Request::ReleaseUnattached(token))
         .unwrap();
     held
 }
@@ -427,10 +423,7 @@ fn commit_plain(fixture: &Fixture, token: layerfs_protocol::daemon::WorkspaceTok
     };
     fixture
         .service
-        .execute_control(&Request::Unmount(UnmountControl {
-            token,
-            discard: true,
-        }))
+        .execute_control(&Request::ReleaseUnattached(token))
         .unwrap();
     held
 }
@@ -780,10 +773,7 @@ fn a_text_past_the_lane_bound_is_refused_and_the_next_commit_merges_it() {
     assert_eq!(line(17_000), "LINE 017000 ");
     fixture
         .service
-        .execute_control(&Request::Unmount(UnmountControl {
-            token,
-            discard: true,
-        }))
+        .execute_control(&Request::ReleaseUnattached(token))
         .unwrap();
     fixture.sdk.cleanup();
 }

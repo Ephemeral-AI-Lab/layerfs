@@ -201,63 +201,60 @@ impl Overlay {
         let mut decision = None;
         let mut open_candidate = None;
         let mut directory_candidate = None;
-        let result = self
-            .atomic(|| {
-                let held = handle.map_or(Held::Lookup, Held::Handle);
-                let (state, _) = self.fence(mount, serial, held, true)?;
-                let source = self.visit_source(state)?;
-                let rows = self.source_rows_at(source, state);
-                let inode = match decide(rows, source)? {
-                    KernelDecision::Needs(value) => {
-                        decision = Some(value);
-                        return Ok(());
-                    }
-                    KernelDecision::Finished { inode, value } => {
-                        decision = Some(value);
-                        inode
-                    }
-                };
-                let Some(inode) = inode else { return Ok(()) };
-                inode::check(&inode)?;
-                if let Some(name) = lookup {
-                    if inode.nlink == 0 && inode.serial != mount.root {
-                        return Err(OverlayError::Missing);
-                    }
-                    self.add_kernel_lookup(mount, inode.serial)?;
-                    if inode.kind == InodeKind::Directory {
-                        self.set_kernel_parent(mount, inode.serial, serial, name)?;
-                    } else if inode.kind == InodeKind::File {
-                        self.note_kernel_name(mount, inode.serial, serial, name)?;
-                    }
-                } else if inode.serial != serial {
-                    return Err(OverlayError::Invalid("kernel observation serial"));
+        let result = self.atomic(|| {
+            let held = handle.map_or(Held::Lookup, Held::Handle);
+            let (state, _) = self.fence(mount, serial, held, true)?;
+            let source = self.visit_source(state)?;
+            let rows = self.source_rows_at(source, state);
+            let inode = match decide(rows, source)? {
+                KernelDecision::Needs(value) => {
+                    decision = Some(value);
+                    return Ok(());
                 }
-                let (request, writable) = match open {
-                    None => return Ok(()),
-                    Some(Opened::File { request, writable }) => (request, writable),
-                    Some(Opened::Directory { request }) => {
-                        if inode.kind != InodeKind::Directory
-                            || (inode.nlink == 0 && inode.serial != mount.root)
-                        {
-                            return Err(OverlayError::Missing);
-                        }
-                        let request = request.to_be_bytes();
-                        directory_candidate =
-                            Some(self.retain_kernel_directory(mount, &request, serial)?);
-                        return Ok(());
-                    }
-                };
-                if inode.kind != InodeKind::File {
+                KernelDecision::Finished { inode, value } => {
+                    decision = Some(value);
+                    inode
+                }
+            };
+            let Some(inode) = inode else { return Ok(()) };
+            inode::check(&inode)?;
+            if let Some(name) = lookup {
+                if inode.nlink == 0 && inode.serial != mount.root {
                     return Err(OverlayError::Missing);
                 }
-                // The descriptor's row names the mount and the kernel
-                // request that receives it.
-                let key = super::file::kernel_request(request);
-                open_candidate =
-                    Some(self.retain_file(Some(mount.owner), key, serial, writable)?);
-                Ok(())
-            })
-            .map(|()| None);
+                self.add_kernel_lookup(mount, inode.serial)?;
+                if inode.kind == InodeKind::Directory {
+                    self.set_kernel_parent(mount, inode.serial, serial, name)?;
+                } else if inode.kind == InodeKind::File {
+                    self.note_kernel_name(mount, inode.serial, serial, name)?;
+                }
+            } else if inode.serial != serial {
+                return Err(OverlayError::Invalid("kernel observation serial"));
+            }
+            let (request, writable) = match open {
+                None => return Ok(()),
+                Some(Opened::File { request, writable }) => (request, writable),
+                Some(Opened::Directory { request }) => {
+                    if inode.kind != InodeKind::Directory
+                        || (inode.nlink == 0 && inode.serial != mount.root)
+                    {
+                        return Err(OverlayError::Missing);
+                    }
+                    let request = request.to_be_bytes();
+                    directory_candidate =
+                        Some(self.retain_kernel_directory(mount, &request, serial)?);
+                    return Ok(());
+                }
+            };
+            if inode.kind != InodeKind::File {
+                return Err(OverlayError::Missing);
+            }
+            // The descriptor's row names the mount and the kernel
+            // request that receives it.
+            let key = super::file::kernel_request(request);
+            open_candidate = Some(self.retain_file(mount.owner, key, serial, writable)?);
+            Ok(())
+        });
         KernelObservation {
             decision,
             result,

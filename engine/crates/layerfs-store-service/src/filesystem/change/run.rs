@@ -10,28 +10,11 @@ use crate::lookup::{self as args, Answer, Arg};
 use crate::service::NamedBindFailure;
 use crate::store::{BindError, BindPhase};
 use crate::StoreService;
-use layerfs_content::compare::TreeTable;
+use layerfs_content::filesystem::tree::entries::TreeTable;
 use layerfs_content::filesystem::FilesystemRootId;
 use layerfs_history::{BranchRecord, CommitOutcome, CommitVia, LayerStackRecord, WorkspaceId};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::sync::Arc;
-
-pub fn path(value: &str) -> Result<String, SdkRefusal> {
-    if value.len() > 4096
-        || value.as_bytes().contains(&0)
-        || !(value == "/"
-            || (value.starts_with('/')
-                && !value.ends_with('/')
-                && value[1..]
-                    .split('/')
-                    .all(|s| !s.is_empty() && s != "." && s != "..")))
-    {
-        return Err(args::invalid(
-            "expected an absolute path without empty, dot or parent components",
-        ));
-    }
-    Ok(value.to_owned())
-}
 
 /// The changes of one call, pulled while they are applied, and the content
 /// of each streamed write among them. Only one change and one piece are held
@@ -112,6 +95,7 @@ pub enum Change<'a> {
 }
 
 pub struct WriteOptions<'a> {
+    pub attempt: Option<layerfs_history::CommitAttempt>,
     pub message: Option<&'a str>,
     pub caller: Option<&'a str>,
     pub expected: Option<&'a str>,
@@ -166,7 +150,7 @@ pub fn commit(
             return Err(unpublished(error));
         }
     };
-    let outcome = workspace.commit_captured_via(
+    let outcome = workspace.commit_captured_identified(
         &crate::store::CommitOptions {
             force: false,
             message: Some(
@@ -180,6 +164,7 @@ pub fn commit(
             writeback: false,
         },
         CommitVia::Files,
+        options.attempt,
     );
     let outcome = match outcome {
         Ok(outcome) => outcome,
@@ -515,7 +500,9 @@ fn change(
     let (mut result, mut replaced) = (Ok(()), 0u64);
     let mut preview = options.show_changes.then(Preview::default);
     let mut sources = Sources::default();
-    // the paths the call changed, for `unchanged_since`
+    // Listed changes own their paths until the end of the call. Only
+    // streamed records expire before the guard compares the snapshots.
+    let guarded = since.is_some_and(|since| since.root != base.effective_root);
     let mut changed = Vec::new();
     for index in 0.. {
         // #818 W6: the next window of changes is planned before its first
@@ -560,8 +547,10 @@ fn change(
         result = planned
             .and(change)
             .and_then(|change| {
-                if since.is_some() {
-                    super::guard::changed(change, &mut changed);
+                if guarded && source.is_some() {
+                    super::guard::changed(change, |path, deep| {
+                        changed.push((std::borrow::Cow::Owned(path.to_owned()), deep));
+                    });
                 }
                 match change {
                     Change::Write { path, .. } | Change::Streamed { path, .. }
@@ -646,6 +635,13 @@ fn change(
             visibility: &visibility,
             head_root: base.effective_root,
         };
+        if let Changes::Listed(listed) = changes {
+            if guarded {
+                for change in listed.iter().flatten() {
+                    super::guard::changed(change, |path, deep| changed.push((path.into(), deep)));
+                }
+            }
+        }
         result = super::guard::unchanged(&workspace.store, &sides, since, branch, node, changed);
     }
     mutation.finish()?;

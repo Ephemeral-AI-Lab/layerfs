@@ -466,6 +466,15 @@ fn names_of_several_directories_descend_together_and_share_pages() {
     let reader = once(&session.store);
     lookup_directories(&reader, &first, &mut DirectoryReadWork::default()).expect("lookup");
     assert_eq!((reader.demands.get(), reader.pages.get()), (2, 3));
+    // The wave cap counts distinct pages, not names. Both edges into the
+    // shared leaf still count as visits, even with more than a wave of names.
+    let repeated: Vec<_> = first.iter().cycle().take(4097).cloned().collect();
+    let shared = once(&session.store);
+    let mut work = DirectoryReadWork::default();
+    let found = lookup_directories(&shared, &repeated, &mut work).expect("shared leaf");
+    assert_eq!(found, vec![Some(serials[1]); repeated.len()]);
+    assert_eq!((shared.demands.get(), shared.pages.get()), (2, 3));
+    assert_eq!((work.pages_read, work.names_resolved), (4, 4097));
     assert_eq!(
         lookup_directories(&reader, &[], &mut DirectoryReadWork::default()).expect("none"),
         []
@@ -514,19 +523,65 @@ fn a_symlink_reads_back_its_exact_stored_target() {
     let _ = ObjectId::for_bytes(b"unused");
 }
 
+struct Keeping<'a>(Option<&'a TreeStore>, DecodedPages);
+
+impl AuthenticatedObjects for Keeping<'_> {
+    fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+        let store = self.0.expect("unexpected cache miss");
+        store.read_canonical_batch(ids)
+    }
+
+    fn decoded_pages(&self) -> Option<&DecodedPages> {
+        Some(&self.1)
+    }
+}
+
+#[test]
+fn concurrent_point_and_batch_hits_share_the_warm_inode_pages() {
+    use layerfs_content::filesystem::tree::entries::TreeTable;
+
+    let (session, _, serials) = wide(200);
+    let table = TreeTable::open(&session.store, FilesystemRootId(session.root)).unwrap();
+    let mut reader = Keeping(Some(&session.store), DecodedPages::new(192_000));
+    let ids = [serials[199], serials[0], serials[199], u64::MAX];
+    let values = table.values(&reader, &ids).unwrap();
+    let first = synthetic("read/content-0000");
+    let last = synthetic("read/content-0199");
+    assert_eq!(values[0].unwrap().content_root, last);
+    assert_eq!(values[1].unwrap().content_root, first);
+    assert_eq!(values[2], values[0]);
+    assert_eq!(values[3], None);
+    let mut expected = reader.1.work();
+    assert_eq!((expected.pages, expected.misses, expected.hits), (3, 3, 0));
+    assert!(expected.charged > 0);
+    reader.0 = None;
+
+    let start = std::sync::RwLock::new(());
+    std::thread::scope(|scope| {
+        // Release readers together, even if spawning a later worker unwinds.
+        let _gate = start.write().unwrap();
+        for _ in 0..4 {
+            scope.spawn(|| {
+                if start.read().is_err() {
+                    return; // The parent is already unwinding.
+                }
+                for _ in 0..32 {
+                    assert_eq!(table.value(&reader, ids[0]).unwrap(), values[0]);
+                    assert_eq!(table.value(&reader, u64::MAX).unwrap(), None);
+                    assert_eq!(table.values(&reader, &ids).unwrap(), values);
+                }
+            });
+        }
+    });
+    // One root and leaf, one root-only miss past the last serial, then root and two leaves.
+    expected.hits += 4 * 32 * (2 + 1 + 3);
+    assert_eq!(reader.1.work(), expected);
+}
+
 /// Decoded folder and inode pages fill what the pages of file mappings leave
 /// of one budget, and release their own oldest, never a mapping page (#412).
 #[test]
 fn tree_pages_leave_the_mapping_pages_their_share() {
-    struct Keeping<'a>(&'a TreeStore, DecodedPages);
-    impl AuthenticatedObjects for Keeping<'_> {
-        fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
-            self.0.read_canonical_batch(ids)
-        }
-        fn decoded_pages(&self) -> Option<&DecodedPages> {
-            Some(&self.1)
-        }
-    }
     let (mut session, _, serials) = wide(3_000);
     let policy = ConstructionPolicy::frozen_default();
     let mut builder = ExtentBuilder::new(&policy.capacities());
@@ -538,7 +593,7 @@ fn tree_pages_leave_the_mapping_pages_their_share() {
     let file = emit_file_state(&mut session.store, mapping).unwrap();
 
     const BUDGET: usize = 192_000;
-    let reader = Keeping(&session.store, DecodedPages::new(BUDGET));
+    let reader = Keeping(Some(&session.store), DecodedPages::new(BUDGET));
     // The mapping pages one read of the whole file asks the store for.
     let read_file = || {
         let mut out = Vec::new();

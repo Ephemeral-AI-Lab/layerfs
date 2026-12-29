@@ -771,61 +771,92 @@ fn retained_history_and_its_objects_survive_a_rebuild() {
     clean(&reopened);
 }
 
+/// The Store's logical total, the sum of its Commit and Layer rows, and the
+/// LayerStack, Branch, Commit and Layer rows it holds.
+fn history_rows(path: &Path) -> (i64, i64, [i64; 4]) {
+    let sql = rusqlite::Connection::open(path).unwrap();
+    let count = |text: &str| sql.query_row(text, [], |row| row.get(0)).unwrap();
+    (
+        count("SELECT logical FROM store_totals WHERE id=1"),
+        count(
+            "SELECT (SELECT COALESCE(SUM(logical),0) FROM \"commit\")+\
+(SELECT COALESCE(SUM(logical),0) FROM layer)",
+        ),
+        [
+            count("SELECT count(*) FROM layer_stack"),
+            count("SELECT count(*) FROM branch"),
+            count("SELECT count(*) FROM \"commit\""),
+            count("SELECT count(*) FROM layer"),
+        ],
+    )
+}
+
 #[test]
-fn a_pruned_deleted_project_leaves_clean_totals_and_a_clean_next_rebuild() {
+fn a_rebuild_collects_a_deleted_project_whole_and_keeps_clean_totals() {
+    let (_temp, handles, path) = create_store();
+    let mut stacks = Vec::new();
+    for n in [1, 2] {
+        let genesis = filesystem_root(&handles, n);
+        let committed = filesystem_root(&handles, n + 2);
+        let stack = initialize(&handles, n, genesis);
+        let work = support::branch_id(n);
+        fork(&handles, stack.id, work, n);
+        commit(&handles, work, committed);
+        publish(&handles, stack.id, work);
+        stacks.push(stack.id);
+    }
+    let (logical, rows, held) = history_rows(&path);
+    assert_eq!((logical, held), (rows, [2, 2, 2, 4]));
+
+    // Two projects of the same rows: with one deleted, half stay.
+    handles
+        .history
+        .mark_stack_deleted(stacks[1], 2_000)
+        .unwrap();
+    let receipt = handles.compact(&request(32)).unwrap();
+    assert_eq!(receipt.path, CompactPath::Rebuild);
+    let reopened = reopen(&path);
+    assert_eq!(
+        history_rows(&path),
+        (logical / 2, logical / 2, [1, 1, 1, 2])
+    );
+    assert!(reopened.history.layer_stack(stacks[0]).unwrap().is_some());
+    clean(&reopened);
+
+    // No live project is an empty closure, not the absence of one.
+    reopened
+        .history
+        .mark_stack_deleted(stacks[0], 3_000)
+        .unwrap();
+    let receipt = reopened.compact(&request(33)).unwrap();
+    assert_eq!(receipt.path, CompactPath::Rebuild);
+    let reopened = reopen(&path);
+    assert_eq!(history_rows(&path), (0, 0, [0; 4]));
+    clean(&reopened);
+}
+
+#[test]
+fn history_written_after_a_mark_is_not_collected() {
     let (_temp, handles, path) = create_store();
     let genesis = filesystem_root(&handles, 1);
     let committed = filesystem_root(&handles, 2);
-    let stack = initialize(&handles, 1, genesis);
+    let one = initialize(&handles, 1, genesis);
     let work = support::branch_id(1);
-    fork(&handles, stack.id, work, 1);
+    fork(&handles, one.id, work, 1);
+    handles.history.mark_history_closure().unwrap();
+
+    // The mark is older than this Commit, this fork and this project: the
+    // rebuild marks afresh and keeps all three.
     commit(&handles, work, committed);
-    publish(&handles, stack.id, work);
-
-    // Pruning deletes the project's Commit and Layer rows. Only the AFTER
-    // INSERT triggers maintain `store_totals.logical`, so the prune itself
-    // must retract the bytes those deleted rows contributed.
-    handles.history.mark_stack_deleted(stack.id, 2_000).unwrap();
-    assert_eq!(
-        handles.history.remove_unreachable(stack.id, false).unwrap(),
-        5,
-        "one stack, one branch, two Layers and one Commit"
-    );
-    let sums = "SELECT (SELECT logical FROM store_totals WHERE id=1),\
-(SELECT COALESCE(SUM(logical),0) FROM \"commit\")+\
-(SELECT COALESCE(SUM(logical),0) FROM layer)";
-    let sql = rusqlite::Connection::open(&path).unwrap();
-    let (logical, rows): (i64, i64) = sql
-        .query_row(sums, [], |row| Ok((row.get(0)?, row.get(1)?)))
-        .unwrap();
-    drop(sql);
-    assert_eq!(rows, 0, "the deleted project's history rows are gone");
-    assert_eq!(
-        logical, rows,
-        "the prune retracts exactly the logical bytes it deletes"
-    );
-    // A doctor over the pruned Store must not fail the totals check.
-    clean(&handles);
-
-    // The next rebuild trusts those totals. Before the prune retracted them,
-    // this refused Integrity("Store totals disagree with the history rows"):
-    // the source rows summed to 0 while the totals still said 10.
-    let before = generation(&handles);
-    let receipt = handles.compact(&request(32)).unwrap();
+    fork(&handles, one.id, support::branch_id(2), 2);
+    initialize(&handles, 3, genesis);
+    let before = history_rows(&path);
+    assert_eq!(before.2, [2, 2, 1, 2]);
+    let _ = whole_file(&handles, &[7; 8 * 1024]);
+    let receipt = handles.compact(&request(34)).unwrap();
     assert_eq!(receipt.path, CompactPath::Rebuild);
-    assert_eq!(receipt.generation_after, before + 1);
     let reopened = reopen(&path);
-    assert_eq!(generation(&reopened), before + 1);
-    let sql = rusqlite::Connection::open(&path).unwrap();
-    let (logical, rows): (i64, i64) = sql
-        .query_row(sums, [], |row| Ok((row.get(0)?, row.get(1)?)))
-        .unwrap();
-    drop(sql);
-    assert_eq!(
-        (logical, rows),
-        (0, 0),
-        "the rebuilt Store keeps clean totals"
-    );
+    assert_eq!(history_rows(&path), before);
     clean(&reopened);
 }
 

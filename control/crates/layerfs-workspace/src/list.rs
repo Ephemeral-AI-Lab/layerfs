@@ -1,6 +1,6 @@
 //! `workspace.list` (call surface 2.0): every mounted Workspace, or one
 //! Sandbox's, from Workspace records alone; it asks no daemon. A Sandbox on
-//! `native` or reached directly keeps its Workspace records in the home
+//! `native` keeps its Workspace records in the home
 //! (`sandbox/<name>/workspace/<id>.json`); every other Sandbox's are kept
 //! by its machine's worker, asked once per ready machine with the names of
 //! that machine's Sandboxes ([`OP`], [`in_worker`]). A machine that is not
@@ -351,15 +351,14 @@ pub fn in_worker(root: &Path, args: &SdkValue) -> Outcome {
 
 /// Whether Sandbox `record`, which is not ready, may hold a Workspace
 /// `select` takes: false only when its Workspace records are kept in the
-/// home (a Sandbox on this host or reached directly), were read, and none
+/// home (a Sandbox on this host), were read, and none
 /// matches. A worker keeps the others' records, and a Sandbox that is not
 /// ready is not asked, so those may.
 fn may_hold(home: &Path, record: &SandboxRecord, select: &Select<'_>) -> bool {
-    let local = layerfs_sandbox::route::direct::forwarded(record)
-        || matches!(
-            executor::on_machine_read(home, record.machine()),
-            Ok(Executor::Local)
-        );
+    let local = matches!(
+        executor::on_machine_read(home, record.machine()),
+        Ok(Executor::Local)
+    );
     if !local {
         return true;
     }
@@ -539,11 +538,10 @@ pub fn list(home: &Path, request: &ListRequest) -> Outcome {
             ));
             continue;
         }
-        let local = layerfs_sandbox::route::direct::forwarded(record)
-            || matches!(
-                executor::on_machine_read(home, machine),
-                Ok(Executor::Local)
-            );
+        let local = matches!(
+            executor::on_machine_read(home, machine),
+            Ok(Executor::Local)
+        );
         if local {
             page.sandbox(name, &record.dir(home), after.as_ref(), &select)?;
         } else {
@@ -571,7 +569,9 @@ pub fn list(home: &Path, request: &ListRequest) -> Outcome {
         fields.extend(filters.by.map(|by| ("by".to_owned(), SdkValue::text(by))));
         let args = SdkValue::Map(fields);
         let answer = match executor::on_machine_read(home, &machine) {
-            Ok(Executor::Worker(mut worker)) => worker.read_observed(OP, args, executor::READ),
+            Ok(Executor::Worker(mut worker)) => {
+                worker.read_observed(OP, args, executor::read_budget())
+            }
             Ok(Executor::Local) => Err(executor::ReadFailure::route(refused(
                 "Failed",
                 "the machine runs here",
@@ -614,17 +614,6 @@ pub fn list(home: &Path, request: &ListRequest) -> Outcome {
                     name: name.to_owned(),
                     item: item.clone(),
                 });
-            }
-        } else if let Some(SdkValue::List(listed)) = answer.get("sandboxes") {
-            // A worker from before record pagination answers with its full inventory.
-            for group in listed {
-                let sandbox = group.get_text("sandbox").unwrap_or("");
-                if !owns(sandbox) {
-                    continue;
-                }
-                if let Some(SdkValue::List(values)) = group.get("workspaces") {
-                    rows.extend(values.iter().map(|value| row(sandbox, value)));
-                }
             }
         }
         rows.retain(|r| {

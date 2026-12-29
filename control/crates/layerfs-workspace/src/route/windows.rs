@@ -212,13 +212,18 @@ pub fn unmount(source: &str, ws: &str, confirm_unc_closed: bool) -> Outcome {
                 ("cleanup", SdkValue::Null),
             ]));
         }
-        let result = api.unmount_checked(token, false).map_err(failure)?;
-        values::unmounted(&result).map_err(|mut error| {
-            if error.code == "Dirty" {
-                error.message = "uncommitted changes remain in this Windows Workspace".into();
-            }
-            error
-        })?;
+        api.release_unattached(token)
+            .map_err(|error| match &error.cause {
+                OperationCause::Remote(why)
+                    if why.code == ControlCode::Busy && why.phase == "windows:dirty" =>
+                {
+                    refused(
+                        "Dirty",
+                        "uncommitted changes remain in this Windows Workspace",
+                    )
+                }
+                _ => failure(error),
+            })?;
         Ok(SdkValue::map([
             ("outcome", SdkValue::text("unmounted")),
             ("unmounted", SdkValue::Bool(true)),

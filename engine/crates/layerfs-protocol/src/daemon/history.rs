@@ -55,44 +55,6 @@ pub(crate) fn token(input: &mut Reader<'_>) -> Result<WorkspaceToken, ControlErr
         namespace,
     })
 }
-pub(crate) fn put_cursor(out: &mut Writer, value: &Option<Vec<u8>>) -> Result<(), ControlError> {
-    out.byte(u8::from(value.is_some()))?;
-    if let Some(bytes) = value {
-        if bytes.len() != layerfs_history::catalog::query::CURSOR_BYTES {
-            return Err(ControlError("history cursor width"));
-        }
-        out.blob(bytes)?;
-    }
-    Ok(())
-}
-pub(crate) fn cursor(input: &mut Reader<'_>) -> Result<Option<Vec<u8>>, ControlError> {
-    if !boolean(input)? {
-        return Ok(None);
-    }
-    let bytes = input.blob(layerfs_history::catalog::query::CURSOR_BYTES)?;
-    if bytes.len() != layerfs_history::catalog::query::CURSOR_BYTES {
-        return Err(ControlError("history cursor width"));
-    }
-    Ok(Some(bytes.to_vec()))
-}
-pub(crate) fn put_branch(out: &mut Writer, value: &BranchRecord) -> Result<(), ControlError> {
-    out.put(&value.id.to_bytes())?;
-    out.put(&value.stack.to_bytes())?;
-    out.blob(value.name.as_str().as_bytes())?;
-    out.put(&value.base_layer.to_bytes())?;
-    put_head(out, value.head_commit)?;
-    put_node(out, value.forked_from)
-}
-pub(crate) fn branch(input: &mut Reader<'_>) -> Result<BranchRecord, ControlError> {
-    Ok(BranchRecord {
-        id: history(BranchId::from_bytes(input.array()?))?,
-        stack: history(LayerStackId::from_bytes(input.array()?))?,
-        name: history(HistoryName::new(&input.text(63)?))?,
-        base_layer: history(LayerId::from_bytes(input.array()?))?,
-        head_commit: head(input)?,
-        forked_from: node(input)?,
-    })
-}
 pub(crate) fn put_binding(out: &mut Writer, value: &BranchSnapshot) -> Result<(), ControlError> {
     let b = &value.branch;
     out.put(&b.id.to_bytes())?;

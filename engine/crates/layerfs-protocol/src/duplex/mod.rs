@@ -3,6 +3,7 @@ pub mod admission;
 mod channel;
 mod ending;
 mod error;
+pub mod fence;
 mod handshake;
 mod io;
 pub(crate) mod peer;

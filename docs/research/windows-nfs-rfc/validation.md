@@ -139,7 +139,7 @@ requires quantified owner review; this RFC makes no speedup claim.
 ## Continuing qualification
 
 Apply the [release requirements](../../policy/release-policy.md#release-requirements)
-and use the [existing check lanes](../../develop/test-speed.md#1-two-kinds-of-run).
+and use the [existing check lanes](https://github.com/Ephemeral-AI-Lab/layerfs/blob/43945559dc2b85749812ae59916b4fac4ec44c1e/docs/develop/test-speed.md#1-two-kinds-of-run).
 Before accepting changes that reach the supported route, run its affected
 native and shared-route checks at the final source identity. Before releasing
 it or keeping a support claim in a later release, record the applicable

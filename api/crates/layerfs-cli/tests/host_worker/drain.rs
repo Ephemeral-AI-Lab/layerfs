@@ -1,7 +1,7 @@
 #![cfg(all(feature = "machine", any(target_os = "macos", target_os = "linux")))]
-//! Explicit drain, and idle exit with nobody asking (about 22 s: the idle
-//! limit is shortened to 20 s; a held hello is given 5 s). The other
-//! idle cases are in `idle.rs`.
+//! Explicit drain, and idle exit with nobody asking (about 10 s: the idle
+//! limit is shortened to 8 s, and what a held hello is given to 2 s). The
+//! other idle cases are in `idle.rs`.
 
 use crate::fixture;
 
@@ -44,18 +44,22 @@ fn management_drains_independently_of_full_ordinary_pool() {
 fn idle_worker_releases_endpoints_even_after_abandoned_hellos() {
     let home = Fixture::new();
     let last_call = Instant::now();
-    let mut worker = home.start_with("LAYERFS_TEST_HOST_WORKER_IDLE_MS", 20_000);
+    let mut worker = home.start_with_waits(&[
+        ("LAYERFS_TEST_HOST_WORKER_IDLE_MS", 8_000),
+        ("LAYERFS_TEST_HOST_INGRESS_MS", 2_000),
+    ]);
     home.ping();
-    std::thread::sleep(Duration::from_secs(9));
+    std::thread::sleep(Duration::from_secs(4));
     // Both have consumed a hello, but neither sent a complete operation.
     drop(home.dial(false));
     let pending = home.dial(false);
-    // The held one is dropped after its 5 s, well before the idle limit, and
+    // The held one is dropped after its 2 s, well before the idle limit, and
     // nothing wakes the worker after that: it looks at its idle time by
-    // itself. Either of them counted as a call would keep it 20 s from here.
-    assert!(worker.wait(Duration::from_secs(16)).success());
+    // itself, and exits 1 s after it, about 5.5 s from here. Either of them
+    // counted as a call would keep it 9 s from here.
+    assert!(worker.wait(Duration::from_millis(7_300)).success());
     drop(pending);
-    assert!(last_call.elapsed() >= Duration::from_secs(20));
+    assert!(last_call.elapsed() >= Duration::from_secs(8));
     assert!(home.paths.try_hold().unwrap().is_some());
     assert!(!home.paths.socket.exists());
     assert!(!home.paths.writes.exists());

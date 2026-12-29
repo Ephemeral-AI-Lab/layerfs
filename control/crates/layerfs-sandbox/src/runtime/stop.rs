@@ -120,9 +120,72 @@ pub fn release(stop: &Stop) {
     }
 }
 
-/// Ends the command `stop` names once: `SIGTERM` to everything it started,
-/// up to `grace` for it to end, then the kill. A command with nothing left
-/// running is [`Cancelled::Ended`] and is not signalled.
+/// Signal all of a retiring Workspace's groups before waiting. Reserve
+/// the latter half of a short budget for observing the kill. A failure
+/// on one handle never prevents another group receiving its signals.
+pub(crate) fn end_all(stops: &[Stop], deadline: Instant) -> io::Result<()> {
+    let groups: Vec<Box<dyn Stoppable + '_>> = stops
+        .iter()
+        .map(|stop| -> io::Result<Box<dyn Stoppable + '_>> {
+            match stop {
+                #[cfg(target_os = "linux")]
+                Stop::Cgroup { path } => Ok(Box::new(crate::backend::namespaces::ExecGroup(path))),
+                #[cfg(not(target_os = "linux"))]
+                Stop::Cgroup { .. } => Err(io::Error::other("cgroup requires Linux")),
+                Stop::Group { pgid, leader } => Ok(Box::new(
+                    crate::backend::process::instance::groups::Led(*pgid, *leader),
+                )),
+            }
+        })
+        .collect::<io::Result<_>>()?;
+    let groups: Vec<_> = groups.iter().map(|group| group.as_ref()).collect();
+    end_groups(groups, deadline)
+}
+
+fn end_groups(mut groups: Vec<&dyn Stoppable>, deadline: Instant) -> io::Result<()> {
+    let now = Instant::now();
+    let grace = now + (deadline.saturating_duration_since(now) / 2).min(KILL_WAIT);
+    let mut error = None;
+    for (kill, until) in [(false, grace), (true, deadline)] {
+        for group in &groups {
+            if !matches!(group.running(), Ok(true)) {
+                continue;
+            }
+            let signal = if kill {
+                group.kill()
+            } else {
+                group.signal(Signal::SIGTERM)
+            };
+            if let Err(cause) = signal {
+                error.get_or_insert(cause);
+            }
+        }
+        loop {
+            groups.retain(|group| match group.running() {
+                Ok(false) => {
+                    group.release();
+                    false
+                }
+                Ok(true) => true,
+                Err(cause) => {
+                    error.get_or_insert(cause);
+                    true
+                }
+            });
+            if groups.is_empty() {
+                return Ok(());
+            }
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(PAUSE.min(remaining));
+        }
+    }
+    Err(error.unwrap_or_else(|| io::Error::other("Workspace commands still running after SIGKILL")))
+}
+
+/// Ends one command, allowing its individual grace period.
 pub fn cancel(stop: &Stop, grace: Duration) -> io::Result<Cancelled> {
     match stop {
         #[cfg(target_os = "linux")]
@@ -218,5 +281,67 @@ fn gone(group: &dyn Stoppable, wait: Duration) -> io::Result<bool> {
             return Ok(false);
         }
         std::thread::sleep(PAUSE.min(deadline.saturating_duration_since(Instant::now())));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    struct Resistant<'a> {
+        terms: &'a Cell<usize>,
+        killed: Cell<bool>,
+    }
+
+    impl Stoppable for Resistant<'_> {
+        fn running(&self) -> io::Result<bool> {
+            Ok(!self.killed.get())
+        }
+
+        fn signal(&self, signal: Signal) -> io::Result<()> {
+            assert_eq!(signal, Signal::SIGTERM);
+            self.terms.set(self.terms.get() + 1);
+            Ok(())
+        }
+
+        fn kill(&self) -> io::Result<()> {
+            assert_eq!(
+                self.terms.get(),
+                32,
+                "all groups must receive TERM before escalation"
+            );
+            assert!(!self.killed.replace(true));
+            Ok(())
+        }
+
+        fn release(&self) {
+            assert!(self.killed.get());
+        }
+    }
+
+    #[test]
+    fn one_grace_for_all_resistant_commands_even_when_the_deadline_has_elapsed() {
+        let terms = Cell::new(0);
+        let commands: Vec<_> = (0..32)
+            .map(|_| Resistant {
+                terms: &terms,
+                killed: Cell::new(false),
+            })
+            .collect();
+        let targets = commands
+            .iter()
+            .map(|group| group as &dyn Stoppable)
+            .collect();
+        end_groups(targets, Instant::now()).unwrap();
+        assert!(commands.iter().all(|command| command.killed.get()));
+        // A later cleanup may still find the marked records. Only groups
+        // that still run need signals. Resistant::kill also rejects a repeat.
+        let targets = commands
+            .iter()
+            .map(|group| group as &dyn Stoppable)
+            .collect();
+        end_groups(targets, Instant::now()).unwrap();
+        assert_eq!(terms.get(), 32);
     }
 }

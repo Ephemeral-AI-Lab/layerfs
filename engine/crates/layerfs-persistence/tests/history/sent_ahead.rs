@@ -10,6 +10,7 @@
 use crate::support;
 
 use layerfs_content::ObjectId;
+use layerfs_history::error::Missing;
 use layerfs_history::records::{
     AddLayerRequest, BranchMergeRequest, CommitMeta, CommitOutcome, CommitVia, ForkRequest,
     ForkSource, MergeCommit, MergeHead, MergeSide,
@@ -475,7 +476,7 @@ fn postgresql_round_trips_of_warm_calls() {
         seen,
         [
             (CALLS[0], [4, 9]),
-            (CALLS[1], [4, 12]),
+            (CALLS[1], [4, 11]),
             (CALLS[2], [8, 24]),
             (CALLS[3], [6, 15]),
             (CALLS[4], [6, 13]),
@@ -566,12 +567,94 @@ fn postgresql_round_trips_of_a_relation() {
         let last = own
             .last()
             .map(|own| cost(NodeId::Commit(*own), head, right));
+        let NodeId::Commit(first_commit) = first else {
+            unreachable!();
+        };
+        let forked = fork_with_commit(&calls, first_commit, 200);
+        let child = branch_of(200);
+        let child_head = pg::commit_with(history, child, root_of(300 + merged as u64)).id;
+        let child_head = {
+            let mut h = child_head;
+            for n in 0..merged {
+                let side = branch_of(n);
+                let side_head = history.branch(side).unwrap().unwrap().head_commit.unwrap();
+                let cur = history.branch(child).unwrap().unwrap();
+                let snap = history
+                    .merge_into_branch(&BranchMergeRequest {
+                        stack: calls.stack,
+                        branch: child,
+                        name: name("b200"),
+                        sides: [
+                            (MergeSide::Branch(child), NodeId::Commit(h)),
+                            (MergeSide::Branch(side), NodeId::Commit(side_head)),
+                        ],
+                        head: MergeHead::Commit(Box::new(MergeCommit {
+                            base: cur.base_layer,
+                            parent: Some(h),
+                            second_parent: NodeId::Commit(side_head),
+                            root: root_of(4_000_000 + (merged * 100 + n) as u64),
+                            meta: CommitMeta::new(CommitVia::Merge),
+                            time_ms: None,
+                        })),
+                    })
+                    .unwrap();
+                h = snap.branch.head_commit.unwrap();
+            }
+            h
+        };
+        let _ = (forked, child_head);
         seen.push((
             merged,
             [cost(layer, head, right), cost(head, layer, left)],
             [cost(first, head, right), cost(head, first, left)],
             last,
             cost(apart, head, neither),
+        ));
+        let before = handles.diagnostics().unwrap();
+        history
+            .fork(&ForkRequest {
+                stack: calls.stack,
+                branch: branch_of(201),
+                name: name("first-parent-probe"),
+                source: ForkSource::Commit {
+                    branch: child,
+                    commit: first_commit,
+                },
+            })
+            .unwrap();
+        let fork_work = handles.diagnostics().unwrap().since(&before);
+        assert_eq!(
+            (fork_work.round_trips, fork_work.statements),
+            (7, 14),
+            "first-parent cross-run fork cost must stay constant across {merged} merges"
+        );
+        if let Some(&oldest_side) = own.first() {
+            history
+                .fork(&ForkRequest {
+                    stack: calls.stack,
+                    branch: branch_of(202),
+                    name: name("second-parent-probe"),
+                    source: ForkSource::Commit {
+                        branch: work,
+                        commit: oldest_side,
+                    },
+                })
+                .unwrap();
+        }
+        let NodeId::Commit(apart_commit) = apart else {
+            unreachable!();
+        };
+        assert!(matches!(
+            history.fork(&ForkRequest {
+                stack: calls.stack,
+                branch: branch_of(203),
+                name: name("unrelated-probe"),
+                source: ForkSource::Commit {
+                    branch: work,
+                    commit: apart_commit,
+                },
+            }),
+            Err(HistoryError::NotInHistory("Commit"))
         ));
     }
     println!("RELATION (merged, a Layer, its own Commit, the last merged, apart) {seen:?}");
@@ -583,6 +666,103 @@ fn postgresql_round_trips_of_a_relation() {
             (30, [4, 3], [10, 8], Some(13), 73),
         ]
     );
+    // An absorbed target must short-circuit via absorbed_height before any
+    // first-parent run walk, keeping writer cost constant across extra runs.
+    for extra_runs in [0, 3, 30] {
+        schema.drop_schema();
+        let handles = schema.create(BINDING, CURSOR);
+        let calls = repeated(&handles);
+        let (history, work) = (calls.history, calls.work);
+        let main = history.layer_stack(calls.stack).unwrap().unwrap();
+        let target = pg::commit_with(history, work, root_of(5_000 + extra_runs as u64)).id;
+        history
+            .add_layer(&AddLayerRequest {
+                stack: calls.stack,
+                branch: work,
+                commit: target,
+                expected_stack_head: main.head_layer,
+                expected_branch_base: main.head_layer,
+            })
+            .unwrap();
+        let published = history
+            .layer_stack(calls.stack)
+            .unwrap()
+            .unwrap()
+            .head_layer;
+        let mut cur_branch = branch_of(299);
+        history
+            .fork(&ForkRequest {
+                stack: calls.stack,
+                branch: cur_branch,
+                name: name("after-publish"),
+                source: ForkSource::Layer(published),
+            })
+            .unwrap();
+        let mut cur_head = pg::commit_with(history, cur_branch, root_of(5_100)).id;
+        let mut chain_commits = vec![cur_head.as_slice().to_vec()];
+        for r in 0..extra_runs {
+            let next = branch_of(300 + r);
+            history
+                .fork(&ForkRequest {
+                    stack: calls.stack,
+                    branch: next,
+                    name: name(&format!("run-{r}")),
+                    source: ForkSource::Commit {
+                        branch: cur_branch,
+                        commit: cur_head,
+                    },
+                })
+                .unwrap();
+            // Advance cur_branch first so next starts a distinct lineage run.
+            pg::commit_with(history, cur_branch, root_of(5_500 + r as u64));
+            cur_branch = next;
+            cur_head = pg::commit_with(history, cur_branch, root_of(5_200 + r as u64)).id;
+            chain_commits.push(cur_head.as_slice().to_vec());
+        }
+        let distinct_runs: i64 = schema
+            .admin()
+            .query_one(
+                "SELECT COUNT(DISTINCT run) FROM commit_lineage WHERE commit_id = ANY($1)",
+                &[&chain_commits],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            distinct_runs,
+            1 + extra_runs as i64,
+            "absorbed-target fixture must span 1 + {extra_runs} distinct runs"
+        );
+        // Warm prepared statements (including lineage_absorbed_height) once.
+        history
+            .fork(&ForkRequest {
+                stack: calls.stack,
+                branch: branch_of(399),
+                name: name("absorbed-warm"),
+                source: ForkSource::Commit {
+                    branch: cur_branch,
+                    commit: target,
+                },
+            })
+            .unwrap();
+        let before = handles.diagnostics().unwrap();
+        history
+            .fork(&ForkRequest {
+                stack: calls.stack,
+                branch: branch_of(400),
+                name: name("absorbed-probe"),
+                source: ForkSource::Commit {
+                    branch: cur_branch,
+                    commit: target,
+                },
+            })
+            .unwrap();
+        let absorbed_work = handles.diagnostics().unwrap().since(&before);
+        assert_eq!(
+            (absorbed_work.round_trips, absorbed_work.statements),
+            (6, 13),
+            "absorbed target fork cost must stay constant across {extra_runs} extra runs"
+        );
+    }
 }
 
 #[test]
@@ -676,4 +856,232 @@ fn postgresql_a_connection_cut_at_any_message_is_an_unknown_outcome() {
         }
     }
     println!("SENT_AHEAD cut {turns} times");
+}
+
+#[test]
+fn postgresql_fork_off_lane_dag_contention_and_read_failure() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc};
+
+    let Some(url) = pg::url() else { return };
+    let schema = Schema::new(url.clone(), "sent_off_lane");
+    let handles = schema.create(BINDING, CURSOR);
+    let calls = repeated(&handles);
+    let (history, work) = (calls.history, calls.work);
+
+    let first = pg::commit_with(history, work, root_of(6_001)).id;
+    let side = branch_of(50);
+    history
+        .fork(&ForkRequest {
+            stack: calls.stack,
+            branch: side,
+            name: name("side"),
+            source: ForkSource::Commit {
+                branch: work,
+                commit: first,
+            },
+        })
+        .unwrap();
+    let side_c1 = pg::commit_with(history, side, root_of(6_002)).id;
+    let side_c2 = pg::commit_with(history, side, root_of(6_003)).id;
+    let cur = history.branch(work).unwrap().unwrap();
+    history
+        .merge_into_branch(&BranchMergeRequest {
+            stack: calls.stack,
+            branch: work,
+            name: name("work"),
+            sides: [
+                (MergeSide::Branch(work), NodeId::Commit(first)),
+                (MergeSide::Branch(side), NodeId::Commit(side_c2)),
+            ],
+            head: MergeHead::Commit(Box::new(MergeCommit {
+                base: cur.base_layer,
+                parent: Some(first),
+                second_parent: NodeId::Commit(side_c2),
+                root: root_of(6_004),
+                meta: CommitMeta::new(CommitVia::Merge),
+                time_ms: None,
+            })),
+        })
+        .unwrap();
+
+    // Reuse the shared URL rewriter so both URI and libpq key/value URLs work.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (proxied, upstream) = support::pg::fault_proxy::proxied_url(&url, port);
+
+    let armed = Arc::new(AtomicBool::new(false));
+    let tx_count = Arc::new(AtomicUsize::new(0));
+    let (pause_tx, pause_rx) = mpsc::channel::<usize>();
+    let (resume_tx, resume_rx) = mpsc::channel::<()>();
+    let resume_rx = Arc::new(std::sync::Mutex::new(resume_rx));
+
+    let armed_bg = Arc::clone(&armed);
+    let tx_bg = Arc::clone(&tx_count);
+    let resume_bg = Arc::clone(&resume_rx);
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let armed_bg = Arc::clone(&armed_bg);
+            let tx_bg = Arc::clone(&tx_bg);
+            let pause_tx = pause_tx.clone();
+            let resume_bg = Arc::clone(&resume_bg);
+            std::thread::spawn(move || {
+                let Ok(mut server) = TcpStream::connect(upstream) else {
+                    return;
+                };
+                let _ = client.set_nodelay(true);
+                let _ = server.set_nodelay(true);
+                let (mut up_from, mut up_to) =
+                    (client.try_clone().unwrap(), server.try_clone().unwrap());
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 8192];
+                    while let Ok(n) = up_from.read(&mut buf) {
+                        if n == 0 || up_to.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                    }
+                });
+                let mut client = client;
+                let mut in_tx = false;
+                let mut seen_startup = false;
+                let mut tag_buf = [0u8; 1];
+                while server.read_exact(&mut tag_buf).is_ok() {
+                    let tag = tag_buf[0];
+                    if !seen_startup && tag == b'N' {
+                        if client.write_all(&tag_buf).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    seen_startup = true;
+                    let mut len_buf = [0u8; 4];
+                    if server.read_exact(&mut len_buf).is_err() {
+                        break;
+                    }
+                    let len = u32::from_be_bytes(len_buf) as usize;
+                    let mut payload = vec![0u8; len.saturating_sub(4)];
+                    if server.read_exact(&mut payload).is_err() {
+                        break;
+                    }
+                    if tag == b'Z' && payload.len() == 1 {
+                        let status = payload[0];
+                        if !in_tx && status == b'T' {
+                            in_tx = true;
+                            if armed_bg.load(Ordering::SeqCst) {
+                                let n = tx_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                                if n == 2 {
+                                    let _ = pause_tx.send(n);
+                                    let _ = resume_bg
+                                        .lock()
+                                        .unwrap()
+                                        .recv_timeout(Duration::from_secs(10));
+                                }
+                            }
+                        } else if status == b'I' {
+                            in_tx = false;
+                        }
+                    }
+                    if client.write_all(&tag_buf).is_err()
+                        || client.write_all(&len_buf).is_err()
+                        || client.write_all(&payload).is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let mut sel = schema.selection();
+    sel.url = proxied;
+    let through = PostgresHandles::open_writable(&sel, BINDING, CURSOR).unwrap();
+    // Warm prepared statements before arming transaction counting.
+    through
+        .history
+        .fork(&ForkRequest {
+            stack: calls.stack,
+            branch: branch_of(51),
+            name: name("side-warm"),
+            source: ForkSource::Commit {
+                branch: work,
+                commit: side_c1,
+            },
+        })
+        .unwrap();
+
+    // Part 1: the lane stays free during verification. A single changed
+    // epoch must refuse the insert immediately, without a second walk.
+    let dest_conflict = branch_of(52);
+    armed.store(true, Ordering::SeqCst);
+    let worker = std::thread::spawn(move || {
+        through.history.fork(&ForkRequest {
+            stack: calls.stack,
+            branch: dest_conflict,
+            name: name("side-conflict"),
+            source: ForkSource::Commit {
+                branch: work,
+                commit: side_c1,
+            },
+        })
+    });
+
+    let mut admin = schema.admin();
+    {
+        let seen_tx = pause_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("fork must pause inside off-lane read tx");
+        assert_eq!(seen_tx, 2);
+        admin
+            .batch_execute(
+                "BEGIN; SELECT 1 FROM store_lane WHERE id = 1 FOR UPDATE NOWAIT; ROLLBACK",
+            )
+            .expect("store_lane must be free during off-lane DAG verification");
+        admin
+            .execute(
+                "UPDATE project_epoch SET epoch = epoch + 1 WHERE layer_stack_id = $1",
+                &[&calls.stack.as_slice()],
+            )
+            .unwrap();
+        resume_tx.send(()).unwrap();
+    }
+    let conflict = worker.join().unwrap();
+    assert!(
+        matches!(conflict, Err(HistoryError::Conflict("fork source"))),
+        "one epoch change must refuse Conflict without a second walk: {conflict:?}"
+    );
+    assert_eq!(tx_count.load(Ordering::SeqCst), 3);
+    assert!(history.branch(dest_conflict).unwrap().is_none());
+
+    // Part 2: missing intermediate lineage row in the off-lane read must
+    // propagate Missing(Commit) on the first attempt with no retry and no Branch.
+    admin
+        .execute(
+            "DELETE FROM commit_lineage WHERE commit_id = $1",
+            &[&side_c2.as_slice()],
+        )
+        .unwrap();
+    let dest_missing = branch_of(53);
+    let before = handles.diagnostics().unwrap();
+    let missing = history.fork(&ForkRequest {
+        stack: calls.stack,
+        branch: dest_missing,
+        name: name("side-missing-mid"),
+        source: ForkSource::Commit {
+            branch: work,
+            commit: side_c1,
+        },
+    });
+    let fail_work = handles.diagnostics().unwrap().since(&before);
+    assert!(
+        matches!(missing, Err(HistoryError::Missing(Missing::Commit))),
+        "intermediate lineage failure must propagate directly: {missing:?}"
+    );
+    assert!(history.branch(dest_missing).unwrap().is_none());
+    // Must not loop/retry after the first read failure (single write tx + single read tx).
+    assert!(
+        fail_work.round_trips <= 20,
+        "read failure must not retry: {fail_work:?}"
+    );
 }

@@ -56,7 +56,7 @@ pub fn machine_record(home: &Path, machine: &str) -> PathBuf {
     machine_dir(home, machine).join("record.json")
 }
 
-/// `machine/<name>/worker.json`: endpoint, secret, live forward (0600).
+/// `machine/<name>/worker.json`: endpoint and secret (0600).
 pub fn worker_record(home: &Path, machine: &str) -> PathBuf {
     machine_dir(home, machine).join("worker.json")
 }

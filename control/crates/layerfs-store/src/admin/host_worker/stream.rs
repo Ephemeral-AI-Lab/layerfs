@@ -606,12 +606,32 @@ impl Source for Body<'_, '_> {
     }
 }
 
+/// Correlate a file publication with the client's random request ID.
+/// Older clients with opaque IDs retain their original behavior.
+pub(super) fn with_attempt(fields: SdkValue, method: &str, id: &str) -> SdkValue {
+    if method.starts_with("file.") {
+        if let Some(attempt) = layerfs_protocol::sdk::commit_attempt(id) {
+            return layerfs_home::disk::with_field(
+                fields,
+                "_host_attempt",
+                SdkValue::Bytes(attempt.as_slice().to_vec()),
+            );
+        }
+    }
+    fields
+}
+
 /// Runs one authenticated write request on the worker, its streamed input
 /// read from `reader`. Commits only after the input's end was read. A
 /// request that carries a login is a PostgreSQL Store's
 /// ([`crate::admin::host_worker::postgresql::serve_write`]); any other runs on a host
 /// SQLite Store.
-pub fn serve(home: &Path, request: &SdkValue, reader: &mut StreamReader<'_>) -> Outcome {
+pub fn serve(
+    home: &Path,
+    request: &SdkValue,
+    request_id: &str,
+    reader: &mut StreamReader<'_>,
+) -> Outcome {
     let (method, store, project, body, fields) = header(request)?;
     let mut source = Body {
         reader,
@@ -625,14 +645,14 @@ pub fn serve(home: &Path, request: &SdkValue, reader: &mut StreamReader<'_>) -> 
         return crate::admin::host_worker::postgresql::serve_write(
             home,
             request,
-            (method, fields),
+            (method, fields, request_id),
             source,
         );
     }
     let store = layerfs_home::names::StoreName::parse(store)?;
     let project = layerfs_home::names::ProjectName::parse(project)?;
     let resolved = crate::admin::route::resolve::target(home, &format!("{store}/{project}"))?;
-    let fields = fields.clone();
+    let fields = with_attempt(fields.clone(), method, request_id);
     if body == "none" {
         return crate::admin::open::host::run_host(
             home,

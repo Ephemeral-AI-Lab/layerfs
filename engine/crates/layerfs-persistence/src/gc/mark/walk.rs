@@ -7,12 +7,12 @@
 //! reached are the next wave, sorted by locator. The wave is then walked a
 //! bounded run of rows at a time.
 use super::super::spill::records::{self, Based, Edge, Kept, Row};
-use super::super::spill::sort::{Sealed, Sorter};
 use super::table::{Locators, Marks};
 use super::{
     edges,
     objects::{storage, ClosureSource},
 };
+use crate::storage::spill::sort::{Sealed, Sorter};
 use layerfs_content::filesystem::{FilesystemRoot, InodeScope};
 use layerfs_content::object::decode_references;
 use layerfs_content::{ConstructionPolicy, ObjectId, ObjectRole};

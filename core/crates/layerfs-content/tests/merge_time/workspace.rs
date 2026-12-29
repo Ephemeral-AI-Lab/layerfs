@@ -6,7 +6,8 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 
 use layerfs_content::compare::bytes::same_content;
-use layerfs_content::compare::{list_directory, BindingHints, TreeTable};
+use layerfs_content::compare::BindingHints;
+use layerfs_content::filesystem::tree::entries::{list_directory, TreeTable};
 use layerfs_content::filesystem::FilesystemRootId;
 use layerfs_content::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::merge::{stamp_workspace_merge, Rules, WorkspaceMergeTime};

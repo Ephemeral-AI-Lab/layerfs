@@ -95,7 +95,7 @@ head and rechecks under the publication lane; it does not silently force an
 overwrite. An overlapping post-capture change can refuse a merged install
 before publication, rather than invalidating later edits. When an earlier
 Commit keeps a recoverable record, the current engine makes one
-[resolution on a later explicit Commit](../../architecture/engine/commit/README.md#one-resolution-of-retained-custody):
+[resolution on a later explicit Commit](https://github.com/Ephemeral-AI-Lab/layerfs/blob/43945559dc2b85749812ae59916b4fac4ec44c1e/docs/architecture/engine/commit/README.md#one-resolution-of-retained-custody):
 it checks the original attempt and installs or folds back when known. It
 does not replay publication. Preserve that rule and report unresolved
 local or history outcomes as such.
@@ -117,7 +117,7 @@ prevent completion. For a clean writable unmount, prove client quiescence
 and drain or known clean detach; fence new changes and settle admitted
 requests before the final dirty check. Include unpublished changes,
 captures, fold-back and pending conflict state, not just active row counts.
-The [current dirty observation](../../../engine/crates/layerfs-daemon/src/workspace/status/dirty.rs#L1-L13)
+The [current dirty observation](https://github.com/Ephemeral-AI-Lab/layerfs/blob/43945559dc2b85749812ae59916b4fac4ec44c1e/engine/crates/layerfs-daemon/src/workspace/status/dirty.rs#L1-L13)
 precedes terminal admission and alone does not rule out a racing write.
 A conclusive Dirty/Busy refusal has no terminal effect: the same mount
 remains usable once reversible preparation ends. If detach or rollback is

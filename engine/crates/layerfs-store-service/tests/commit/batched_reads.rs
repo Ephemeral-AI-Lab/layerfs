@@ -95,10 +95,14 @@ struct Measured {
 // #1409: the logical count finds the inode pages the Save carried and reads
 // nothing for `edits` and `one` (SQLite 12 and 13 statements before,
 // PostgreSQL `one` 3 trips).
+// #469 Step 5: directory stat no longer derives `subdirs` by scanning a
+// directory's children before Commit, so `construct` reads a few cold inode
+// pages itself (edits 87 -> 91, total 107 -> 111; adds 60 -> 61, total
+// 94 -> 95); saved objects and roots are unchanged.
 const SQLITE: &[Pin] = &[
     Pin {
         scenario: "edits",
-        work: [[0, 87], [0, 2], [0, 0], [0, 0], [0, 107], [0, 1]],
+        work: [[0, 91], [0, 2], [0, 0], [0, 0], [0, 111], [0, 1]],
         wave: [0, 0],
         saved: [519, 0, 2, 38382],
         root: "9bc9a227567d0c246b1338f7e47ce57828917068926b918e1eae31253e07f533",
@@ -107,8 +111,9 @@ const SQLITE: &[Pin] = &[
         scenario: "adds",
         // #414: construct statements 61 → 60, total 116 → 115. #412: the
         // logical count and the hints come from the construction, as on
-        // PostgreSQL, and read nothing: 21 statements less.
-        work: [[0, 60], [0, 10], [0, 0], [0, 0], [0, 94], [0, 0]],
+        // PostgreSQL, and read nothing: 21 statements less. #469: 60 -> 61,
+        // total 94 -> 95 without pre-Commit subdirs scans.
+        work: [[0, 61], [0, 10], [0, 0], [0, 0], [0, 95], [0, 0]],
         wave: [0, 0],
         saved: [782, 0, 4, 51408],
         root: "35a3e3818cb191f289b83e80492d02d6b3d602688db0e0c106d2b7dfe439eeb4",

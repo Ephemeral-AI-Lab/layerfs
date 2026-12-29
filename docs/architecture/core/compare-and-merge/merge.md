@@ -145,7 +145,7 @@ come from one side: `RulesFrom::Ours` for `branch.merge`,
 | pattern containing `/` | anchored at the root |
 | `*`, `?` | within one name |
 | `**` | spans names; `**/` at a name boundary is zero or more directories |
-| `%include <file>` | applies another file of the same tree in place at each occurrence. An include back to an active file is skipped. The loader admits at most 16 distinct paths in forward order, including `/.lww` and any absent or non-text paths it reads. |
+| `%include <file>` | applies another file of the same tree in place at each occurrence. The path is read from the root with empty and `.` names dropped, so `./.gitignore`, `/.gitignore` and `.gitignore` are one file and `dir/` reads `/dir` (a directory contributes no rules). A path with no name left, or with a name no tree can hold (`..`, `\`, over 255 bytes), leaves the line an ordinary rule rather than fail the merge; as a lookup does, the check is per name, with no limit on the whole path or on its number of names. An include back to an active file is skipped. The loader admits at most 16 distinct paths in forward order, including `/.lww` and any absent or non-text paths it reads. |
 
 The last matching rule decides. A path both sides changed that a rule matches
 takes the side whose entry has the newer modification time, ours on a tie: the
@@ -459,9 +459,9 @@ consumer.
 
 | Part | Rule | Source |
 | --- | --- | --- |
-| Plan | Values, fresh serials and changed names as point records keyed by serial and name. | [`build.rs`](../../../../core/crates/layerfs-content/src/merge/plan/build.rs), [`rows.rs`](../../../../core/crates/layerfs-content/src/merge/plan/rows.rs) |
+| Plan | Values, fresh serials and changed names as point records keyed by serial and name. Header, value and fresh serial passes use independent key windows. The writer takes each chunk’s first name from its encoded bytes when writing the index. | [`build.rs`](../../../../core/crates/layerfs-content/src/merge/plan/build.rs), [`rows.rs`](../../../../core/crates/layerfs-content/src/merge/plan/rows.rs) |
 | Fresh serials | From the caller's `fresh` callback; a file value keeps its source serial only when that cannot give one serial two values. A mounted Workspace that installs the result may still have the old serial held by its kernel (a cwd, an open descriptor): each request that names it answers ESTALE and the mount keeps serving ([kernel routes](../../engine/kernel-routes/fuse.md#requests-and-replies-request-attributesrs)). | [`build.rs`](../../../../core/crates/layerfs-content/src/merge/plan/build.rs), [`eval.rs`](../../../../engine/crates/layerfs-vfs/src/job/eval.rs) |
-| Spill | Runs of at most 60 KiB chunks; up to 8 MiB held in memory, then the caller's `IndexedConstructionBacking` records. Without records a `Resident` store is used. A second walk (a rerun) adds `1 << 8` to each kind. | [`spill.rs`](../../../../core/crates/layerfs-content/src/merge/plan/spill.rs) |
+| Spill | Runs use chunks of at most 60 KiB. Decoders borrow held bytes and inline ranks, and take ownership of backing reads. New records fit within an 8 MiB charge or go to the caller's `IndexedEditBacking` records. An existing held assignment can grow past the charge when a hard link receives another distinct value. Without records a `Resident` store is used. Fresh ranks fit inside the existing held entry, so ranking adds no held charge. Spilled ranks retain their eight-byte big-endian encoding. Both in-memory maps read the same ordered 64-key windows. Only a nonempty window from backing records needs combining with held keys. A second walk (a rerun) adds `1 << 8` to each kind. | [`spill.rs`](../../../../core/crates/layerfs-content/src/merge/plan/spill.rs) |
 | Result | One backed update of `into`, the same canonical producer and route as a Workspace Commit. No plan rows: `into`'s root unchanged. | [`build.rs`](../../../../core/crates/layerfs-content/src/merge/plan/build.rs) |
 | Outcome | Conflicts sorted by path, then kind (`mode`, then `attribute`, last), then hunks; `.lww` decisions by path, then rule. `clean()` is true when there are no conflicts. | [`roots.rs`](../../../../core/crates/layerfs-content/src/merge/roots.rs), [`outcome.rs`](../../../../core/crates/layerfs-content/src/merge/outcome.rs) |
 
@@ -475,7 +475,7 @@ Callers in the engine:
 
 Merge records are one operation's working state, kept by the process doing
 the work and never sent to the Store (`Store::merge_records`,
-[`merge_records.rs`](../../../../engine/crates/layerfs-persistence/src/storage/merge_records.rs)):
+[`merge_records.rs`](../../../../engine/crates/layerfs-persistence/src/storage/spill/merge_records.rs)):
 in memory up to `RESIDENT_BYTES` (8 MiB), then in a private, nameless SQLite
 file of that one operation in the folder of the process's overlay template,
 which goes with the operation; a merge costs the Store no transaction on

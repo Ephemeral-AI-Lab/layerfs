@@ -7,6 +7,35 @@ use super::{
     provider::HistoryProvider,
 };
 use layerfs_history::*;
+
+impl HistoryProvider {
+    /// Publish a project's genesis and its first Branch in one transaction.
+    /// A failed fork must leave neither the stack name nor the genesis visible.
+    pub fn initialize_project(
+        &self,
+        request: &StackInitialization,
+        branch: BranchId,
+        name: HistoryName,
+    ) -> HistoryResult<(LayerStackRecord, BranchSnapshot)> {
+        self.write(|tx| {
+            let stack = layerstack::initialize_layerstack(tx, request)?;
+            let first = branch::fork(
+                tx,
+                &ForkRequest {
+                    stack: stack.id,
+                    branch,
+                    name,
+                    source: ForkSource::Layer(stack.head_layer),
+                },
+                None,
+            )?
+            .break_value()
+            .ok_or(HistoryError::Integrity("genesis fork"))?;
+            Ok((stack, first))
+        })
+    }
+}
+
 impl HistoryCatalog for HistoryProvider {
     fn query_authenticator(&self, payload: &[u8]) -> HistoryResult<[u8; 32]> {
         layerfs_history::catalog::query::authenticate_query(
@@ -23,7 +52,7 @@ impl HistoryCatalog for HistoryProvider {
         HistoryProvider::record_init(self, totals)
     }
     fn record_bindings(&self, rows: &[BindingHint]) -> HistoryResult<()> {
-        self.write(|tx| hints::record(tx, rows))
+        self.write_admit(|tx| hints::record(tx, rows))
     }
     fn record_overflow_bindings(&self, rows: &[BindingHint]) -> HistoryResult<()> {
         if let crate::backend::Engine::Postgres(session) = &self.engine {
@@ -172,7 +201,7 @@ impl HistoryCatalog for HistoryProvider {
         if rows.iter().all(|row| row.length < self.digest_floor) {
             return Ok(());
         }
-        self.write(|tx| super::index::digests::record(tx, rows, self.digest_floor))
+        self.write_admit(|tx| super::index::digests::record(tx, rows, self.digest_floor))
     }
     fn file_roots(&self, contents: &[([u8; 32], u64)]) -> HistoryResult<Vec<Option<[u8; 32]>>> {
         super::index::digests::roots(self, contents)
@@ -365,21 +394,6 @@ impl HistoryCatalog for HistoryProvider {
         self.read_statement(|tx| layerstack::published_source(tx, branch, commit))
     }
 
-    fn layer_history(
-        &self,
-        request: &LayerHistoryRequest,
-    ) -> HistoryResult<PageResult<LayerRecord>> {
-        self.read(|tx| {
-            layerstack::layer_history(
-                tx,
-                self.catalog_id,
-                self.incarnation,
-                &self.cursor_key,
-                request,
-            )
-        })
-    }
-
     fn merge_base(&self, left: NodeId, right: NodeId) -> HistoryResult<Option<NodeId>> {
         self.read(|tx| ancestry::merge_base(tx, left, right))
     }
@@ -404,11 +418,23 @@ impl HistoryCatalog for HistoryProvider {
     }
 
     fn fork(&self, request: &ForkRequest) -> HistoryResult<BranchSnapshot> {
-        self.write(|tx| branch::fork(tx, request))
-    }
-
-    fn remove_layerstack(&self, stack: LayerStackId) -> HistoryResult<()> {
-        self.write(|tx| super::graph::removal::remove_layerstack(tx, stack))
+        let proof = match self.write(|tx| branch::fork(tx, request, None))? {
+            std::ops::ControlFlow::Break(snapshot) => return Ok(snapshot),
+            std::ops::ControlFlow::Continue(proof) => proof,
+        };
+        let ForkSource::Commit { commit, .. } = request.source else {
+            return Err(HistoryError::Integrity("fork source"));
+        };
+        // The first transaction wrote no Branch. Check merge ancestry once
+        // outside the writer lane, then insert only against the same source.
+        if !self.is_ancestor(NodeId::Commit(commit), NodeId::Commit(proof.0))? {
+            return Err(HistoryError::NotInHistory("Commit"));
+        }
+        self.write(|tx| {
+            branch::fork(tx, request, Some(proof))?
+                .break_value()
+                .ok_or(HistoryError::Integrity("fork proof"))
+        })
     }
 
     fn mark_stack_deleted(&self, stack: LayerStackId, deleted_ms: i64) -> HistoryResult<()> {
@@ -508,29 +534,6 @@ impl HistoryCatalog for HistoryProvider {
         self.write(|tx| allocation::reserve_inodes(tx, self.catalog_id, request))
     }
 
-    fn mark_path_removed(
-        &self,
-        stack: LayerStackId,
-        path: &[u8],
-        frontier_serial: u64,
-        removed_ms: i64,
-    ) -> HistoryResult<()> {
-        self.write(|tx| {
-            super::index::paths::mark(
-                tx,
-                stack,
-                path,
-                &self.trace_salt,
-                frontier_serial,
-                removed_ms,
-            )
-        })
-    }
-
-    fn remove_path(&self, request: &PathRemovalRequest) -> HistoryResult<PathRemovalOutcome> {
-        self.write(|tx| super::index::paths::remove_path(tx, request, &self.trace_salt))
-    }
-
     fn path_removals(&self, stack: LayerStackId) -> HistoryResult<Vec<PathRemovalRecord>> {
         // One statement (#818 R1), as `node_path_removals` below.
         self.read_statement(|tx| super::index::paths::markers(tx, stack))
@@ -577,20 +580,6 @@ impl HistoryCatalog for HistoryProvider {
         node: NodeId,
     ) -> HistoryResult<Option<(u64, Vec<PathRemovalRecord>)>> {
         self.read_statement(|tx| super::index::paths::node_markers(tx, stack, node))
-    }
-
-    fn retained_roots(&self, stack: LayerStackId) -> HistoryResult<Vec<NodeId>> {
-        self.read(|tx| super::super::gc::mark::history::retained_roots(tx, stack))
-    }
-
-    fn get_retained_roots(&self, stack: LayerStackId) -> HistoryResult<Vec<NodeId>> {
-        self.read(|tx| super::super::gc::mark::history::kept_roots(tx, stack))
-    }
-
-    fn remove_unreachable(&self, stack: LayerStackId, dry_run: bool) -> HistoryResult<u64> {
-        // The mark and the prune share one write transaction and one lane:
-        // reachability can never be older than the rows it is about to delete.
-        self.write(|tx| super::super::gc::mark::history::remove_unreachable(tx, stack, dry_run))
     }
 
     fn gc_register(&self, intent: &GcIntent) -> HistoryResult<()> {

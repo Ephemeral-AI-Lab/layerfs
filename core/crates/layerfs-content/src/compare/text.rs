@@ -17,7 +17,7 @@ use std::ops::Range;
 /// compares the lines' numbers (#1265).
 const NUMBERED_CELLS: usize = 1 << 12;
 
-/// In a line's anchor count ([`unique_anchors_compact`]): a side does not
+/// In a line's anchor count ([`unique_anchors`]): a side does not
 /// hold the line, and holds it more than once.
 const ABSENT: u32 = u32::MAX;
 const DUPLICATE: u32 = u32::MAX - 1;
@@ -363,7 +363,9 @@ fn anchored_diff<'a, S: LineSeq<'a>>(
 ) -> bool {
     let mut exact = true;
     let (mut i, mut j) = (0, 0);
-    for (ai, aj) in unique_anchors(x, y).into_iter().chain([(x.len(), y.len())]) {
+    let anchors = unique_anchors(x, y).into_iter();
+    let anchors = anchors.map(|(a, b)| (a as usize, b as usize));
+    for (ai, aj) in anchors.chain([(x.len(), y.len())]) {
         // A coarse gap must not short-circuit the operations for later gaps.
         exact &= trimmed_diff(x.slice(i..ai), y.slice(j..aj), budget, false, out);
         if ai < x.len() {
@@ -375,51 +377,13 @@ fn anchored_diff<'a, S: LineSeq<'a>>(
 }
 
 /// Pairs `(i, j)` with `x[i] == y[j]` where the line occurs once in each
-/// side: the longest run increasing on both sides (patience sorting).
-fn unique_anchors<'a, S: LineSeq<'a>>(x: S, y: S) -> Anchors {
-    if x.len().max(y.len()) < DUPLICATE as usize {
-        Anchors::Compact(unique_anchors_compact(x, y))
-    } else {
-        Anchors::Wide(unique_anchors_wide(x, y))
+/// side: the longest run increasing on both sides (patience sorting), 8 bytes
+/// a pair. A text of `DUPLICATE` lines or more gets no pair: it is compared
+/// coarsely.
+fn unique_anchors<'a, S: LineSeq<'a>>(x: S, y: S) -> Vec<(u32, u32)> {
+    if x.len().max(y.len()) >= DUPLICATE as usize {
+        return Vec::new();
     }
-}
-
-/// The pairs of [`unique_anchors`]: 8 bytes a pair for a text of fewer than
-/// `DUPLICATE` lines, 16 for any longer one.
-enum Anchors {
-    Compact(Vec<(u32, u32)>),
-    Wide(Vec<(usize, usize)>),
-}
-
-impl IntoIterator for Anchors {
-    type Item = (usize, usize);
-    type IntoIter = AnchorIter;
-
-    fn into_iter(self) -> AnchorIter {
-        match self {
-            Self::Compact(pairs) => AnchorIter::Compact(pairs.into_iter()),
-            Self::Wide(pairs) => AnchorIter::Wide(pairs.into_iter()),
-        }
-    }
-}
-
-enum AnchorIter {
-    Compact(std::vec::IntoIter<(u32, u32)>),
-    Wide(std::vec::IntoIter<(usize, usize)>),
-}
-
-impl Iterator for AnchorIter {
-    type Item = (usize, usize);
-
-    fn next(&mut self) -> Option<(usize, usize)> {
-        match self {
-            Self::Compact(pairs) => pairs.next().map(|(a, b)| (a as usize, b as usize)),
-            Self::Wide(pairs) => pairs.next(),
-        }
-    }
-}
-
-fn unique_anchors_compact<'a, S: LineSeq<'a>>(x: S, y: S) -> Vec<(u32, u32)> {
     let mut seen: HashMap<&'a str, [u32; 2]> = HashMap::new();
     for (side, texts) in [(0, x), (1, y)] {
         for at in 0..texts.len() {
@@ -458,88 +422,6 @@ fn unique_anchors_compact<'a, S: LineSeq<'a>>(x: S, y: S) -> Vec<(u32, u32)> {
     }
     run.reverse();
     run
-}
-
-fn unique_anchors_wide<'a, S: LineSeq<'a>>(x: S, y: S) -> Vec<(usize, usize)> {
-    let mut seen: HashMap<&'a str, [(u32, usize); 2]> = HashMap::new();
-    for (side, texts) in [(0, x), (1, y)] {
-        for at in 0..texts.len() {
-            let slot = &mut seen.entry(texts.get(at)).or_insert([(0, 0); 2])[side];
-            *slot = (slot.0.saturating_add(1), at);
-        }
-    }
-    let mut pairs: Vec<(usize, usize)> = seen
-        .into_values()
-        .filter(|[a, b]| a.0 == 1 && b.0 == 1)
-        .map(|[a, b]| (a.1, b.1))
-        .collect();
-    pairs.sort_unstable();
-    // `ends[k]` is the pair ending the run of length `k + 1` with the
-    // smallest right index; `before` links each pair to its predecessor.
-    let mut ends: Vec<usize> = Vec::new();
-    let mut before = vec![None; pairs.len()];
-    for (at, &(_, j)) in pairs.iter().enumerate() {
-        let k = ends.partition_point(|&e| pairs[e].1 < j);
-        before[at] = k.checked_sub(1).map(|k| ends[k]);
-        if k == ends.len() {
-            ends.push(at);
-        } else {
-            ends[k] = at;
-        }
-    }
-    let mut run = Vec::with_capacity(ends.len());
-    let mut at = ends.last().copied();
-    while let Some(e) = at {
-        run.push(pairs[e]);
-        at = before[e];
-    }
-    run.reverse();
-    run
-}
-
-/// Whether [`diff_lines`] avoids a coarse fallback, without building any tables.
-/// Use [`match_lines_with_exactness`] when the line mapping is also needed.
-pub fn diff_exact(x: &[&str], y: &[&str]) -> bool {
-    if cells(x.len(), y.len()) <= MAXIMUM_DIFF_CELLS {
-        return true;
-    }
-    let mut budget = MAXIMUM_DIFF_CELLS;
-    trimmed_exact(x, y, &mut budget, true)
-}
-
-/// The exactness of [`trimmed_diff`]'s decision, without building the diff.
-fn trimmed_exact(x: &[&str], y: &[&str], budget: &mut usize, anchor: bool) -> bool {
-    let prefix = x.iter().zip(y).take_while(|(a, b)| a == b).count();
-    let suffix = x[prefix..]
-        .iter()
-        .rev()
-        .zip(y[prefix..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let (mx, my) = (&x[prefix..x.len() - suffix], &y[prefix..y.len() - suffix]);
-    let both = !mx.is_empty() && !my.is_empty();
-    let need = cells(mx.len(), my.len());
-    if both && need <= *budget {
-        *budget -= need;
-        return true;
-    }
-    if both && anchor {
-        anchored_exact(mx, my, budget)
-    } else {
-        !both
-    }
-}
-
-/// The exactness of [`anchored_diff`]'s gaps, sharing one table budget.
-fn anchored_exact(x: &[&str], y: &[&str], budget: &mut usize) -> bool {
-    let (mut i, mut j) = (0, 0);
-    for (ai, aj) in unique_anchors(x, y).into_iter().chain([(x.len(), y.len())]) {
-        if !trimmed_exact(&x[i..ai], &y[j..aj], budget, false) {
-            return false;
-        }
-        (i, j) = (ai + 1, aj + 1);
-    }
-    true
 }
 
 /// [`table_ops`] over the lines, or over their numbers ([`numbered`]) past
@@ -597,7 +479,8 @@ pub fn match_lines(a: &[&str], b: &[&str]) -> Vec<Option<usize>> {
     match_lines_with_exactness(a, b).0
 }
 
-/// Return [`match_lines`] and [`diff_exact`] from one traversal of the gaps.
+/// Return [`match_lines`] and whether it avoided a coarse fallback, from one
+/// traversal of the gaps.
 /// A pure insertion or deletion is exact even when the table budget is spent.
 pub fn match_lines_with_exactness(a: &[&str], b: &[&str]) -> (Vec<Option<usize>>, bool) {
     let mut matched = vec![None; a.len()];

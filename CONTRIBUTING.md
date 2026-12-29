@@ -34,7 +34,11 @@ node api/skills/bin/layerfs-skills install
 - [maintain-layerfs](skills/maintain-layerfs/SKILL.md): the agent review every
   change gets before its pull request opens, and the maintainer's review.
 
-A person follows the same pages an agent does.
+People and agents follow the same rules, including for documentation.
+Fork a LayerFS Branch for each task and run checks in a Sandbox Workspace.
+Never create or use Git worktrees, separate development clones or editable
+source copies. Their edits bypass the Branch history used for review.
+Use Git only for upstream synchronization and delivery.
 
 ## Issues
 
@@ -85,8 +89,8 @@ A person follows the same pages an agent does.
 
 A pull request that changes only documentation (Markdown files, such as
 `AGENTS.md` and skill pages, and the pictures they show) bypasses the
-rules above: no issue, no work inside LayerFS, no tag, no evidence and no
-trailers. Open it from a git checkout with the `Tier:` line first and
+issue, tag, evidence and trailer requirements. Edit on a LayerFS Branch
+and open the pull request with the `Tier:` line first and
 `Docs only` on the line after it; `evidence.py check` passes it.
 It is also exempt from code review, the agent review report and the review
 record. Changes to owner-only documents (every `AGENTS.md`, `docs/policy/`)

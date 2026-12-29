@@ -17,7 +17,6 @@ pub(crate) mod reclaim;
 pub(crate) use backing::close;
 pub(crate) use backing::connection as db;
 pub(crate) use contract::error;
-pub(crate) use contract::types::ReferenceKind;
 pub(crate) use namespace::compound;
 pub(crate) use namespace::inode;
 pub(crate) use payload::cells::codec as cells;
@@ -34,7 +33,7 @@ pub use backing::physical::{AllocationState, AllocationWork, ClosedFile};
 pub use backing::startup::{Creation, CreationWork};
 pub use close::CleanupState;
 pub use compound::SourceRows;
-pub use contract::custody::{CapturedReader, FileRead, LookupOwner, OpenFile, OperationOwner};
+pub use contract::custody::{CapturedReader, OpenFile, OperationOwner};
 pub use contract::kernel::{
     KernelApplied, KernelDecision, KernelEffect, KernelLink, KernelMount, KernelMountState,
     KernelObservation,

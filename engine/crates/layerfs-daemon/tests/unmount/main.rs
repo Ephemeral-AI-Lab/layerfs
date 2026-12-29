@@ -2,12 +2,9 @@ mod commit_during_check;
 mod detach_stages;
 mod forced_producers;
 mod forced_smoke;
-mod forced_unavailable;
 mod forced_unmount;
 #[cfg(target_os = "linux")]
-#[allow(dead_code)]
-#[path = "../support/kernel/fusectl.rs"]
-mod fusectl;
+use mounted::fusectl;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
 #[path = "../support/gate/history.rs"]

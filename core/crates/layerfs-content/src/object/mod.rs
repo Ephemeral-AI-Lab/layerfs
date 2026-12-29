@@ -4,6 +4,7 @@
 
 pub mod batch;
 pub mod codec;
+pub mod hex;
 pub mod inode_leaf;
 
 mod access;
@@ -16,9 +17,10 @@ mod verified;
 
 pub use super::verify::decode::decode_references;
 pub use crate::policy::{MAX_CANONICAL_OBJECT_BYTES, MAX_OBJECT_FIELD_BYTES};
+pub(crate) use access::{checked_shared_batch, single_reply};
 pub use access::{
-    default_verified_fallbacks, lengths_known_or_asked, verify_default_fallback,
-    AuthenticatedObjects, SharedSlice,
+    default_verified_fallbacks, deferred, lengths_known_or_asked, verify_default_fallback,
+    AheadBatch, AheadResult, AuthenticatedObjects, DeferredError, SharedSlice,
 };
 pub use codec::{
     canonical_len, decode_bytes_object, encode_bytes_object, encode_bytes_object_to, BYTES_KIND,

@@ -213,12 +213,6 @@ fn matches_reply(request: &Request, reply: &Reply) -> bool {
         }
         #[cfg(windows)]
         (Request::WindowsNfs(offer), Reply::Retained(custody)) => offer.token == custody.token,
-        (
-            Request::Cleanup(token),
-            Reply::Cleanup {
-                token: observed, ..
-            },
-        ) => token == observed,
         (Request::EndSession, Reply::SessionEnded) => true,
         (Request::Sdk(_), Reply::Sdk(_) | Reply::SdkRefused(_)) => true,
         (Request::Hello(request), Reply::Hello(status)) => request
@@ -247,18 +241,20 @@ fn matches_reply(request: &Request, reply: &Reply) -> bool {
             Reply::Bound { token, binding },
         ) => token.workspace == *workspace && binding.branch.name.as_str() == branch,
         (Request::MountNamedPlaced { .. }, Reply::SdkRefused(_)) => true,
-        #[cfg(windows)]
         (
-            Request::WindowsCommit(_),
-            Reply::Committed(_) | Reply::MergeCommitted(_) | Reply::Conflict(_),
-        ) => true,
-        (
-            Request::Commit(_),
-            Reply::Committed(_) | Reply::MergeCommitted(_) | Reply::Conflict(_),
-        ) => true,
+            request,
+            Reply::Committed(_)
+            | Reply::MergeCommitted(_)
+            | Reply::Folded(_)
+            | Reply::MergeFolded(_)
+            | Reply::Conflict(_),
+        ) => match request {
+            Request::Commit(_) | Request::CommitAttempt(_, _) => true,
+            #[cfg(windows)]
+            Request::WindowsCommit(_) => true,
+            _ => false,
+        },
         (Request::Status(token), Reply::Status(status)) => *token == status.token,
-        (Request::Unmount(control), Reply::Unmounted(closed)) => control.token == *closed,
-        (Request::Unmount(control), Reply::Dirty(report)) => control.token == report.token,
         (
             Request::Attach(token)
             | Request::AttachNamed { token, .. }
@@ -267,46 +263,32 @@ fn matches_reply(request: &Request, reply: &Reply) -> bool {
         ) => *token == ready.token,
         (Request::AttachWith { .. } | Request::Drain(_), Reply::SdkRefused(_)) => true,
         (Request::Drain(token), Reply::Drained(drained)) => token == drained,
-        (Request::ForceUnmount { token, .. }, Reply::ForceUnmounted(closed)) => {
-            *token == closed.token
-        }
+        (Request::ReleaseUnattached(token), Reply::Unmounted(closed)) => token == closed,
+        (Request::RevokeForUnmount(token), Reply::Revoked(revoked, _)) => token == revoked,
+        (
+            Request::ResumeRelease(token) | Request::DetachRevoked(token, _),
+            Reply::UnmountPending(closed, _),
+        ) => token == closed,
+        (
+            Request::ResumeRelease(token) | Request::DetachRevoked(token, _),
+            Reply::ForceUnmounted(closed),
+        ) => *token == closed.token,
         // A logical Close of an entry with no kernel connection is the same
         // terminal success (#538).
-        (Request::ForceUnmount { token, .. }, Reply::Unmounted(closed)) => *token == *closed,
+        (
+            Request::DetachRevoked(token, _),
+            Reply::Unmounted(closed) | Reply::UnmountedWithCommit(closed, _),
+        ) => *token == *closed,
         (
             Request::Attach(token)
             | Request::AttachNamed { token, .. }
             | Request::AttachWith { token, .. }
-            | Request::ForceUnmount { token, .. },
+            | Request::RevokeForUnmount(token)
+            | Request::DetachRevoked(token, _),
             Reply::Retained(custody),
         ) => *token == custody.token,
-        (Request::Unmount(control), Reply::Retained(custody)) => control.token == custody.token,
         (Request::Locate(workspace), Reply::Located(status)) => {
             *workspace == status.token.workspace
-        }
-        (Request::Fork(request), Reply::Forked(binding)) => {
-            request.branch == binding.branch.id
-                && request.stack == binding.branch.stack
-                && request.name == binding.branch.name
-        }
-        (
-            Request::Branches {
-                stack,
-                page: request,
-            },
-            Reply::Branches(page),
-        ) => {
-            page.records.len() <= request.limit as usize
-                && (!page.records.is_empty() || page.continuation.is_none())
-                && page.records.iter().all(|record| record.stack == *stack)
-                && page
-                    .records
-                    .windows(2)
-                    .all(|rows| rows[0].name.as_str() < rows[1].name.as_str())
-        }
-        (Request::History(request), Reply::History(page)) => {
-            page.records.len() <= request.limit as usize
-                && (!page.records.is_empty() || page.continuation.is_none())
         }
         _ => false,
     }

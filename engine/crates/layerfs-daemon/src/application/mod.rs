@@ -5,7 +5,6 @@ mod failure;
 pub mod internals;
 pub(crate) mod observed;
 pub(crate) mod startup;
-pub use connection::retained::{RetainedFailure, RetainedSnapshot};
 pub use failure::{ApplicationError, ConnectionFailure};
 #[cfg(windows)]
 pub use layerfs_protocol::provision::daemon_setup::IDLE_EXIT_MARKER as IDLE_EXIT;

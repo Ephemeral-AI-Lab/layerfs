@@ -5,14 +5,14 @@ use crate::{
 };
 
 impl Overlay {
-    /// Plans for complete-key points, a range of them, the one-root exclusion
-    /// and both cleanup prefixes, plus the programs of the writes.
+    /// Plans for complete-key points, a range of them, the key
+    /// windows and both cleanup prefixes, plus the programs of the writes.
     /// Human-readable output is an operator diagnostic, not a parsed contract.
     pub fn explain_indexed_operation_record(
         &self,
         scope: IndexedOperationRecordScope,
         key: IndexedOperationRecordKey,
-        excluded_root: [u8; 32],
+        after: [u8; 32],
     ) -> OverlayResult<Vec<String>> {
         self.check_operation(scope.owner)?;
         let operation = integer(scope.owner.owner)?;
@@ -20,22 +20,12 @@ impl Overlay {
         let kind = i64::from(key.kind);
         let point: [&dyn rusqlite::ToSql; 4] =
             [&operation, &file.as_slice(), &kind, &key.key.as_slice()];
-        let keys: [&dyn rusqlite::ToSql; 4] = [
-            &operation,
-            &file.as_slice(),
-            &kind,
-            &excluded_root.as_slice(),
-        ];
+        let keys: [&dyn rusqlite::ToSql; 4] =
+            [&operation, &file.as_slice(), &kind, &after.as_slice()];
         let range: [&dyn rusqlite::ToSql; 5] = [point[0], point[1], point[2], point[3], point[3]];
         let operation_params: [&dyn rusqlite::ToSql; 1] = [&operation];
         let mut plans = Vec::new();
         for (label, statement, params, bytes) in [
-            (
-                "contains",
-                sql::INDEXED_OPERATION_RECORD_CONTAINS,
-                point.as_slice(),
-                64,
-            ),
             (
                 "get",
                 sql::INDEXED_OPERATION_RECORD_GET,
@@ -52,12 +42,6 @@ impl Overlay {
                 "delete",
                 sql::INDEXED_OPERATION_RECORD_DELETE,
                 point.as_slice(),
-                64,
-            ),
-            (
-                "keys",
-                sql::INDEXED_OPERATION_RECORD_KEYS,
-                keys.as_slice(),
                 64,
             ),
             (
@@ -118,12 +102,6 @@ impl Overlay {
                 "put-vm",
                 sql::INDEXED_OPERATION_RECORD_PUT,
                 put.as_slice(),
-                64,
-            ),
-            (
-                "keys-vm",
-                sql::INDEXED_OPERATION_RECORD_KEYS,
-                keys.as_slice(),
                 64,
             ),
             (

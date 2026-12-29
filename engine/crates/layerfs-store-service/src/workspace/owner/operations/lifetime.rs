@@ -9,9 +9,7 @@ impl OwnerClient {
         route: Route,
         request: u64,
     ) -> Result<layerfs_overlay::OperationOwner, OwnerError> {
-        self.call(route, ServiceClass::General, None, move |db| {
-            db.acquire_operation(request)
-        })
+        self.serving(route, move |db| db.acquire_operation(request))
     }
     pub fn release_operation(&self, route: Route, owner: OperationOwner) -> Result<(), OwnerError> {
         self.call(route, ServiceClass::General, None, move |db| {
@@ -58,7 +56,7 @@ impl OwnerClient {
         &self,
         route: Route,
     ) -> Result<layerfs_overlay::WorkspaceState, OwnerError> {
-        self.call_deferred(route, move |db| db.state())
+        self.observe(route, move |db| db.state())
     }
     /// One window of the changed names the installed base does not hold yet
     /// (`Overlay::changed_names`).

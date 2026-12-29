@@ -5,9 +5,9 @@
 // In a fresh private home: store create, Init from an empty folder, a Branch
 // `lane` forked from main, one Sandbox on <machine>, then
 //   setup   (C09-C11) mount, exec the setup body, Commit, unmount;
-//   warm-up mount, exec the timed line, unmount with discard;
+//   warm-up mount, exec the timed line, unmount;
 //   timed   mount, exec, Commit, unmount;
-//   verify  fresh mount, exec the identity and the verifier, unmount with discard;
+//   verify  fresh mount, exec the identity and the verifier, unmount;
 //   close   the Sandbox, and the home removed.
 // LFS533_BUILD names the build folder whose daemon the host machine runs
 // (`bin/layerfs-daemon` on macOS, its bundle's on Linux); it reaches LayerFS
@@ -96,8 +96,8 @@ const mount = async (label) => {
   mounted.add(result.value.workspace);
   return result;
 };
-const unmount = async (label, ws, discard) => {
-  const result = await step(`${label}.unmount`, () => lfs.workspace.unmount(ws, { discard }));
+const unmount = async (label, ws) => {
+  const result = await step(`${label}.unmount`, () => lfs.workspace.unmount(ws));
   mounted.delete(ws);
   return result;
 };
@@ -128,13 +128,13 @@ try {
     const ran = summary(await exec(value.workspace, CF[cell][1], "setup.exec"));
     if (ran.exitCode !== 0) throw Object.assign(new Error(`setup body exited ${ran.exitCode}: ${ran.stderr}`), { step: "setup.exec" });
     const committed = await step("setup.commit", () => lfs.workspace.commit(value.workspace, { message: `lfs533 ${cell} setup` }));
-    await unmount("setup", value.workspace, false);
+    await unmount("setup", value.workspace);
     out.phases.setup = { exec: ran, commit: committed.value };
   }
   {
     const at = await mount("warmup");
     const ran = summary(await exec(at.value.workspace, line, "warmup.exec"));
-    const left = await unmount("warmup", at.value.workspace, true);
+    const left = await unmount("warmup", at.value.workspace);
     out.phases.warmup = { mountMs: at.ms, exec: ran, unmountMs: left.ms };
   }
   {
@@ -142,7 +142,7 @@ try {
     const ws = at.value.workspace;
     const ran = summary(await exec(ws, line, "timed.exec"));
     const committed = await step("timed.commit", () => lfs.workspace.commit(ws, { message: `lfs533 ${cell}` }));
-    const left = await unmount("timed", ws, false);
+    const left = await unmount("timed", ws);
     out.phases.timed = { mountMs: at.ms, workspace: at.value, exec: ran, commitMs: committed.ms, commit: committed.value, unmountMs: left.ms };
   }
   {
@@ -150,7 +150,7 @@ try {
     const identity = await exec(value.workspace, IDENTITY, "verify.identity");
     out.where = parseIdentity(identity.value.stdout);
     const checked = await exec(value.workspace, verifier(cell), "verify.exec");
-    await unmount("verify", value.workspace, true);
+    await unmount("verify", value.workspace);
     out.phases.verify = { exitCode: checked.value.exit_code, stdout: checked.value.stdout?.slice(0, 2000), stderr: checked.value.stderr?.slice(0, 2000) };
   }
   const timed = out.phases.timed;
@@ -169,7 +169,7 @@ try {
   out.failedStep = error.step ?? null;
 } finally {
   for (const ws of mounted) {
-    await lfs.workspace.unmount(ws, { discard: true, force: true }).then(
+    await lfs.workspace.unmount(ws).then(
       () => out.steps.push({ name: "cleanup.unmount", ok: true }),
       (error) => out.steps.push({ name: "cleanup.unmount", ok: false, error: errorOf(error) }),
     );

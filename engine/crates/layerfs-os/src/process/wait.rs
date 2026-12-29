@@ -16,3 +16,9 @@ pub fn wait<T, E>(
         std::thread::sleep(pause);
     }
 }
+
+/// Wait until the process is gone or the caller must decide how to proceed.
+pub fn wait_while(deadline: Instant, pause: Duration, mut alive: impl FnMut() -> bool) {
+    let _: Result<_, std::convert::Infallible> =
+        wait(deadline, pause, || Ok((!alive()).then_some(())));
+}

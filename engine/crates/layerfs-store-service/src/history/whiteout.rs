@@ -24,8 +24,9 @@
 
 use crate::filesystem::change::mutation::Mutation;
 use crate::store::{BoundWorkspace, CommitError, PortError, Store};
-use layerfs_content::compare::tree::join;
-use layerfs_content::compare::{list_directory, same_value, EntryFacts, TreeTable};
+use layerfs_content::compare::same_value;
+use layerfs_content::filesystem::tree::entries::join;
+use layerfs_content::filesystem::tree::entries::{list_directory, EntryFacts, TreeTable};
 use layerfs_content::filesystem::{
     update_filesystem_backed, DirectoryUpdate, FilesystemInput, FilesystemObjects,
     FilesystemResources, FilesystemRootId, PathName,
@@ -174,15 +175,35 @@ fn removals(read: Result<NodeRemovals, Arc<PortError>>) -> Result<NodeRemovals, 
     }
 }
 
-/// The governing maximum frontier of `path`: the maximum over the path and
-/// its `/`-boundary ancestors (§4.3).
-fn governing_frontier(markers: &[PathRemovalRecord], path: &[u8]) -> u64 {
-    markers
-        .iter()
-        .filter(|other| governs(&other.path, path))
-        .map(|other| other.frontier_serial)
-        .max()
-        .unwrap_or(0)
+/// Maximum governing ancestor. Sorted inputs are unique and the caller
+/// handles the exact match; a sibling like a! can sit between a and a/b.
+/// Scan small or unordered sets directly, also for long paths where searching
+/// every slash could cost more than checking the available records.
+fn governing<T>(
+    rows: &[T],
+    path: &[u8],
+    ordered: bool,
+    fields: impl Fn(&T) -> (&[u8], u64),
+) -> Option<u64> {
+    let slashes = path.iter().enumerate().filter(|(_, byte)| **byte == b'/');
+    if !ordered
+        || rows.len() <= 8
+        || slashes.clone().count() > rows.len() / rows.len().ilog2() as usize
+    {
+        return rows
+            .iter()
+            .map(fields)
+            .filter(|(key, _)| governs(key, path))
+            .map(|(_, frontier)| frontier)
+            .max();
+    }
+    let mut best = None;
+    for (end, _) in slashes {
+        if let Ok(at) = rows.binary_search_by(|row| fields(row).0.cmp(&path[..end])) {
+            best = best.max(Some(fields(&rows[at]).1));
+        }
+    }
+    best
 }
 
 /// The valid tree components of `path`, or `None` when it is not a path a
@@ -228,11 +249,15 @@ fn hidden_in(
     let tree = TreeTable::open(reader, root)?;
     let mut paths = Vec::new();
     let mut invalid = Vec::new();
+    let ordered = markers.len() > 8 && markers.windows(2).all(|w| w[0].path < w[1].path);
     for marker in &markers {
         if marker.path.is_empty() {
             continue;
         }
-        let frontier = governing_frontier(&markers, &marker.path);
+        let ancestor = governing(&markers, &marker.path, ordered, |m| {
+            (&m.path, m.frontier_serial)
+        });
+        let frontier = marker.frontier_serial.max(ancestor.unwrap_or_default());
         if frontier < serial {
             continue;
         }
@@ -243,48 +268,38 @@ fn hidden_in(
             ));
             continue;
         };
-        let names = match components(path) {
-            Some(names) => names,
-            None => {
-                invalid.push(RemovedPath::new(path.to_owned(), frontier));
-                continue;
-            }
+        let Some(names) = components(path) else {
+            invalid.push(RemovedPath::new(path, frontier));
+            continue;
         };
         if entry_names(reader, &tree, &names)?.is_none() {
             continue;
         }
-        paths.push(RemovedPath::new(path.to_owned(), frontier));
+        paths.push(RemovedPath::new(path, frontier));
     }
     if !invalid.is_empty() {
         invalid.sort_by(|left, right| left.path.as_bytes().cmp(right.path.as_bytes()));
         invalid.dedup_by(|left, right| left.path == right.path);
         return Err(RemovalError::Unmaterializable(invalid));
     }
-    paths.sort_by(|left, right| left.path.as_bytes().cmp(right.path.as_bytes()));
-    let mut selected: Vec<RemovedPath> = Vec::new();
-    for path in paths {
-        if selected
-            .iter()
-            .any(|ancestor| governs(ancestor.path.as_bytes(), path.path.as_bytes()))
-        {
-            continue;
-        }
-        selected.push(path);
+    if !ordered {
+        paths.sort_by(|left, right| left.path.as_bytes().cmp(right.path.as_bytes()));
+        paths.dedup_by(|a, b| a.path == b.path);
     }
-    Ok(selected)
-}
-
-/// The entry at a checked path of one immutable tree.
-fn entry(
-    reader: &dyn AuthenticatedObjects,
-    tree: &TreeTable,
-    path: &str,
-) -> Result<Option<EntryFacts>, ContentError> {
-    let names: Vec<PathName> = match components(path) {
-        Some(names) => names,
-        None => return Ok(None),
-    };
-    entry_names(reader, tree, &names)
+    // Compact in place. Only the already selected prefix can govern a path.
+    let mut kept = 0;
+    for at in 0..paths.len() {
+        let covered = governing(&paths[..kept], paths[at].path.as_bytes(), true, |row| {
+            (row.path.as_bytes(), row.frontier_serial)
+        });
+        if covered.is_none() {
+            paths.swap(kept, at);
+            kept += 1;
+        }
+    }
+    paths.truncate(kept);
+    paths.shrink_to_fit();
+    Ok(paths)
 }
 
 /// The entry at already checked components of one immutable tree.
@@ -309,24 +324,19 @@ fn entry_names(
 fn updates(
     reader: &dyn AuthenticatedObjects,
     tree: &TreeTable,
-    paths: &[RemovedPath],
+    paths: impl Iterator<Item = String>,
 ) -> Result<Vec<DirectoryUpdate>, ContentError> {
     let mut parents: BTreeMap<u64, Vec<(PathName, Option<u64>)>> = BTreeMap::new();
     for path in paths {
-        let names: Vec<String> = path
-            .path
-            .split('/')
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned)
-            .collect();
+        let mut names = path.split('/').filter(|name| !name.is_empty()).peekable();
         let mut serial = tree.root_serial();
-        for (index, name) in names.iter().enumerate() {
-            let name = PathName::new(name.as_str())
-                .map_err(|_| ContentError::InvalidRecord("removed path"))?;
+        while let Some(name) = names.next() {
+            let name =
+                PathName::new(name).map_err(|_| ContentError::InvalidRecord("removed path"))?;
             let Some(child) = tree.lookup(reader, serial, &name)? else {
                 break;
             };
-            if index + 1 == names.len() {
+            if names.peek().is_none() {
                 parents.entry(serial).or_default().push((name, None));
             } else {
                 serial = child;
@@ -355,9 +365,9 @@ fn derived(
     reader: &dyn AuthenticatedObjects,
     save: &Save<'_>,
     root: FilesystemRootId,
-    paths: &[RemovedPath],
+    paths: impl ExactSizeIterator<Item = String>,
 ) -> Result<FilesystemRootId, RemovalError> {
-    if paths.is_empty() {
+    if paths.len() == 0 {
         return Ok(root);
     }
     let tree = TreeTable::open(reader, root)?;
@@ -401,11 +411,7 @@ pub fn derive_root(
     root: FilesystemRootId,
 ) -> Result<FilesystemRootId, RemovalError> {
     let paths = hidden_paths(store, stack, reader, root, node)?;
-    if paths.is_empty() {
-        return Ok(root);
-    }
-    let derived_root = derived(store, reader, save, root, &paths)?;
-    Ok(derived_root)
+    derived(store, reader, save, root, paths.into_iter().map(|p| p.path))
 }
 
 /// A Commit's candidate root with every entry it inherited unchanged from
@@ -429,51 +435,80 @@ pub(crate) fn materialize_commit(
     let base_tree = TreeTable::open(save, base)?;
     let next = TreeTable::open(save, candidate)?;
     let mut remove = Vec::new();
-    for path in &paths {
-        inherited(save, &base_tree, &next, &path.path, &mut remove)?;
+    for path in paths {
+        inherited(save, &base_tree, &next, path.path, &mut remove)?;
     }
-    let selected: Vec<RemovedPath> = remove
-        .into_iter()
-        .map(|path| RemovedPath::new(path, 0))
-        .collect();
-    derived(store, save, save, candidate, &selected)
+    derived(store, save, save, candidate, remove.into_iter())
 }
+
+/// The names left to compare in one folder, each with the serial it binds.
+type Names = std::vec::IntoIter<(PathName, u64)>;
 
 /// Collects the entries of `path` that `next` inherited unchanged from
 /// `base`: the whole entry when serial and value are equal, else the equal
 /// children below two directories. A changed file or a new inode is a
 /// re-creation and stays.
+///
+/// Both trees are walked down together once, in a loop: a call per folder had
+/// no stack for a deep tree, and looking each entry up from the root took time
+/// with the square of its depth (#1691). Each open folder keeps the names left
+/// in it; what they bind is read when their turn comes.
 fn inherited(
     reader: &dyn AuthenticatedObjects,
     base: &TreeTable,
     next: &TreeTable,
-    path: &str,
+    path: String,
     remove: &mut Vec<String>,
 ) -> Result<(), ContentError> {
-    let Some(base_entry) = entry(reader, base, path)? else {
+    // Validate the entire path before either lookup. Only names are shared:
+    // each snapshot resolves its own serials, base first even on a miss.
+    let Some(names) = components(&path) else {
         return Ok(());
     };
-    let Some(next_entry) = entry(reader, next, path)? else {
-        return Ok(());
-    };
-    if base_entry.serial == next_entry.serial && same_value(&base_entry.value, &next_entry.value) {
-        remove.push(path.to_owned());
-        return Ok(());
+    let entries = entry_names(reader, base, &names)?.zip(entry_names(reader, next, &names)?);
+    drop(names);
+    let mut open: Vec<(String, u64, Names)> = Vec::new();
+    let mut at = entries.map(|(base, next)| (path, base, next));
+    loop {
+        if let Some((path, before, after)) = at.take() {
+            if before.serial == after.serial && same_value(&before.value, &after.value) {
+                remove.push(path);
+            } else if before.value.kind == InodeKind::Directory
+                && after.value.kind == InodeKind::Directory
+            {
+                let mut names = Vec::new();
+                list_directory(reader, before.value.content_root, |name, serial| {
+                    names.push((name.clone(), serial));
+                    Ok(true)
+                })?;
+                open.push((path, after.serial, names.into_iter()));
+            }
+        }
+        let Some((folder, there, names)) = open.last_mut() else {
+            return Ok(());
+        };
+        let Some((name, serial)) = names.next() else {
+            open.pop();
+            continue;
+        };
+        let Some(there) = next.lookup(reader, *there, &name)? else {
+            continue;
+        };
+        let values = (base.value(reader, serial)?).zip(next.value(reader, there)?);
+        at = values.map(|(before, after)| {
+            (
+                join(folder, &name),
+                EntryFacts {
+                    serial,
+                    value: before,
+                },
+                EntryFacts {
+                    serial: there,
+                    value: after,
+                },
+            )
+        });
     }
-    if base_entry.value.kind != InodeKind::Directory
-        || next_entry.value.kind != InodeKind::Directory
-    {
-        return Ok(());
-    }
-    let mut children = Vec::new();
-    list_directory(reader, base_entry.value.content_root, |name, _| {
-        children.push(join(path, name));
-        Ok(true)
-    })?;
-    for child in children {
-        inherited(reader, base, next, &child, remove)?;
-    }
-    Ok(())
 }
 
 impl BoundWorkspace {

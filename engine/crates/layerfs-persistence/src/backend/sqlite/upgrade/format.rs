@@ -4,6 +4,7 @@
 //! file when the WAL holds none. It takes no lock, opens no connection and
 //! writes nothing, so it works on a Store this build refuses and beside a
 //! live writer (a frame being written fails its checksum and is not used).
+use crate::backend::error::{SCHEMA_VERSION_2, SCHEMA_VERSION_3, SCHEMA_VERSION_4};
 use crate::backend::sqlite::schema::APPLICATION_ID;
 use crate::upgrade::{Format, FormatStatus, UpgradeError, NEWER, SQLITE_LATEST};
 use std::io::Read;
@@ -74,12 +75,13 @@ pub(crate) fn classify(application_id: i64, user_version: i64) -> Header {
     }
 }
 
-/// The format and status of one header.
-pub(crate) fn format(header: Header) -> Format {
+/// The format and status of one header, `floor` being the oldest format the
+/// chain takes.
+pub(crate) fn format(header: Header, floor: i64) -> Format {
     let (version, status) = match header {
         Header::Schema(SQLITE_LATEST) => (Some(SQLITE_LATEST), FormatStatus::Current),
-        Header::Schema(v @ (2..=4)) => (Some(v), FormatStatus::Outdated),
         Header::Schema(v) if v > SQLITE_LATEST => (Some(v), FormatStatus::Newer),
+        Header::Schema(v) if v >= floor => (Some(v), FormatStatus::Outdated),
         Header::Beyond => (None, FormatStatus::Newer),
         Header::Schema(v) => (Some(v), FormatStatus::Unsupported),
         Header::Foreign | Header::Transient | Header::Retired | Header::Unrecognized => {
@@ -93,16 +95,23 @@ pub(crate) fn format(header: Header) -> Format {
     }
 }
 
+/// What the refusal of a LayerFS format without a step ends in: its file is
+/// not to go, as another version may read it (#1706).
+const KEEP: &str = "; keep its file for a LayerFS version that reads it";
+
 /// Why a Store of `header` is not upgraded, by name; `None` for a Store
-/// the chain takes (schema 2 to 4) or that is current.
-pub(crate) fn refusal(header: Header, user_version: i64) -> Option<UpgradeError> {
+/// the chain takes (schema `floor` and later) or that is current.
+pub(crate) fn refusal(header: Header, user_version: i64, floor: i64) -> Option<UpgradeError> {
     let text = match header {
-        Header::Schema(2..=4) | Header::Schema(SQLITE_LATEST) => return None,
+        Header::Schema(v) if (floor..=SQLITE_LATEST).contains(&v) => return None,
         Header::Foreign => "not a LayerFS SQLite Store (another application_id)".to_owned(),
         Header::Schema(1) => format!(
             "SQLite Store schema version 1 (user_version {user_version}, a 1.x Store before \
-             #91): this build has no upgrade for it"
+             #91): this build has no upgrade for it{KEEP}"
         ),
+        Header::Schema(2) => SCHEMA_VERSION_2.to_owned(),
+        Header::Schema(3) => SCHEMA_VERSION_3.to_owned(),
+        Header::Schema(4) => SCHEMA_VERSION_4.to_owned(),
         Header::Schema(v) if v > SQLITE_LATEST => format!(
             "SQLite Store format {v} (user_version {user_version}) is {NEWER}, which writes \
              format {SQLITE_LATEST}"
@@ -111,17 +120,17 @@ pub(crate) fn refusal(header: Header, user_version: i64) -> Option<UpgradeError>
             "SQLite Store user_version {user_version} is {NEWER}, which writes format \
              {SQLITE_LATEST}"
         ),
-        Header::Schema(v) => format!("SQLite Store format {v} has no upgrade step"),
+        Header::Schema(v) => format!("SQLite Store format {v} has no upgrade step{KEEP}"),
         Header::Transient => format!(
             "SQLite Store user_version {user_version} is the transient schema of 11-24 that \
-             no released build wrote: it has no upgrade step"
+             no released build wrote: it has no upgrade step{KEEP}"
         ),
         Header::Retired => format!(
             "SQLite Store user_version {user_version} is a retired development version: it \
-             has no upgrade step"
+             has no upgrade step{KEEP}"
         ),
         Header::Unrecognized => format!(
-            "SQLite Store user_version {user_version} is not a format this build recognizes"
+            "SQLite Store user_version {user_version} is not a format this build recognizes{KEEP}"
         ),
     };
     Some(UpgradeError::Unsupported(text))

@@ -421,7 +421,12 @@ impl Scope {
                 return Err(out("sandbox"));
             };
             let folder = record.dir(home);
-            match layerfs_sandbox::record::discovery::workspace_at(&folder, workspace)? {
+            let subject = if call.family == "workspace" && call.call == "unmount" {
+                layerfs_sandbox::record::unmount_guard::subject(&folder, workspace)?
+            } else {
+                layerfs_sandbox::record::discovery::workspace_at(&folder, workspace)?
+            };
+            match subject {
                 Some(found) if self.workspaces().holds(&found) => Ok(()),
                 Some(_) => Err(out("workspace")),
                 // the host machine's Workspace records are this home's

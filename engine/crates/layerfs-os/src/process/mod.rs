@@ -23,14 +23,14 @@ mod identity;
 mod inherit;
 #[cfg(target_os = "linux")]
 mod linux;
+mod namespace;
 mod retained;
 mod trim;
-#[cfg(windows)]
 mod wait;
 #[cfg(target_os = "macos")]
 pub use super::mount_table::mount_table;
 #[cfg(target_os = "macos")]
-pub use darwin::{boot, processes, stat, sync_volume_wait};
+pub use darwin::{boot, boots_comparable, processes, stat, sync_volume_wait};
 #[cfg(unix)]
 pub use exit_on::exit_on;
 #[cfg(unix)]
@@ -38,8 +38,8 @@ pub use identity::{pid, LocalProcess, Stat};
 #[cfg(unix)]
 pub use inherit::close_inherited;
 #[cfg(target_os = "linux")]
-pub use linux::{boot, processes, stat};
+pub use linux::{boot, boots_comparable, processes, stat};
+pub use namespace::pid_namespace;
 pub use retained::Retained;
 pub use trim::{trim, TRIMS};
-#[cfg(windows)]
-pub use wait::wait;
+pub use wait::{wait, wait_while};

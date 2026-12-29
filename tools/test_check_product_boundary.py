@@ -23,12 +23,35 @@ from check_product_boundary import (
     production_files,
     retired_name_findings,
     retired_name_violations,
+    shared_part_violations,
     source_findings,
     test_path_violations,
     unsafe_violations,
     violations,
     worker_fault_violations,
 )
+
+
+class SharedParts(unittest.TestCase):
+    def test_new_file_and_allowed_owner(self):
+        new = Path("control/crates/layerfs-home/src/other.rs")
+        owner = Path("control/crates/layerfs-home/src/lock/flock.rs")
+        self.assertEqual(list(shared_part_violations(owner, "flock(fd, arg)")), [])
+        for example in (
+            "flock(fd, arg)",
+            "impl<T> AuthenticatedObjects for Reader<T> { }",
+            "std::thread::sleep(pause)",
+            "fn now_ms() {}",
+            'read_link("/proc/self/ns/pid")',
+            'File::open("/dev/urandom")',
+            "fn hex(bytes: &[u8]) {}",
+        ):
+            with self.subTest(example=example):
+                comments = f"// {example}\n/* {example} */\n"
+                self.assertEqual(list(shared_part_violations(new, comments)), [])
+                [(line, reason)] = shared_part_violations(new, comments + example)
+                self.assertEqual(line, 3)
+                self.assertIn("use ", reason)
 
 
 class ProductBoundaryTests(unittest.TestCase):

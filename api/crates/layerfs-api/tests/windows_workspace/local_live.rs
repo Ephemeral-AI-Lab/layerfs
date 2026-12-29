@@ -109,7 +109,7 @@ fn public_store_restart() {
 #[test]
 #[ignore = "private NTFS root, Windows NFS, two loopback slots"]
 fn missing_terminal_reply() {
-    use layerfs_protocol::daemon::{Call, Reply, Request, UnmountControl};
+    use layerfs_protocol::daemon::{Call, Reply, Request};
     use layerfs_sandbox::{route::daemon::refusal::failure, WorkspaceApi};
     assert_eq!(
         std::env::var("LAYERFS_TEST_WINDOWS_UNC").as_deref(),
@@ -125,7 +125,7 @@ fn missing_terminal_reply() {
     writer.write(file, b"initial");
     let (mut channel, token) = writer.control();
     let error = WorkspaceApi::from_control(&mut channel)
-        .force_unmount(token, false)
+        .revoke_for_unmount(token)
         .unwrap_err();
     assert_eq!(failure(error).code, "Busy");
     assert!(matches!(
@@ -156,10 +156,7 @@ fn missing_terminal_reply() {
     let mut connection = channel.into_connection();
     let record = Call {
         id: 2,
-        request: Request::Unmount(UnmountControl {
-            token,
-            discard: false,
-        }),
+        request: Request::ReleaseUnattached(token),
     }
     .encode()
     .unwrap();

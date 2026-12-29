@@ -1,7 +1,6 @@
 //! `sandbox.get` takes no Store lease, opens no Store and writes no record
 //! of a ready Sandbox (layerfs-project#181), on each side that runs its two
-//! reads: this process for a `native` Sandbox, a machine's worker, and this
-//! process again for a Sandbox whose daemon's port is forwarded here. Its
+//! reads: this process for a `native` Sandbox and a machine's worker. Its
 //! answer is the daemon's Workspace list, for 0, 1 and 4 Workspaces and
 //! from a daemon that predates the Workspaces-only option, and its records
 //! alone for a stopped machine. The one file a get that reached the daemon
@@ -14,15 +13,12 @@
 //! exec records on the side that keeps them, with their `tag` and
 //! `program`; one that ended or whose owner is gone is not listed) and,
 //! with `--with stats`, its `overlay_bytes` (the size of its overlay file
-//! where that side has the run folder, by path alone; null for a forwarded
-//! Sandbox).
+//! where that side has the run folder, by path alone).
 //!
 //! The fields of layerfs-project#164 ride them too, under `stats`: `daemon`
 //! (`{ pid, started_at }` of the process the daemon record names) and
-//! `usage` (the Sandbox's cgroup, null with `usage_reason` for a
-//! host-process Sandbox), read on the side that runs the Sandbox; a
-//! forwarded Sandbox's come from its machine's worker with its overlay
-//! sizes, in the one inspect request.
+//! usage` (the Sandbox's cgroup, null with `usage_reason` for a
+//! host-process Sandbox), read on the side that runs the Sandbox.
 //!
 //! Nothing runs: a stand-in daemon answers the Workspace list and the
 //! capacity model, and the worker is this build's own server on a scratch
@@ -38,8 +34,8 @@
 #![cfg_attr(not(target_os = "macos"), allow(dead_code, unused_imports))]
 use layerfs_api::home::{self, lease, paths, read_record, write_record};
 use layerfs_protocol::daemon::{
-    AdmissionModel, Answer, Call, CapacityModel, ControlCode, ControlRefusal, DaemonPhase,
-    DaemonStatus, Reply, Request, RetainedModel, OPERATION,
+    Answer, Call, CapacityModel, ControlCode, ControlRefusal, DaemonPhase, DaemonStatus, Reply,
+    Request, OPERATION,
 };
 use layerfs_protocol::duplex;
 use layerfs_protocol::sdk::SdkValue;
@@ -59,9 +55,7 @@ const DAEMON_INSTANCE: [u8; 32] = [3; 32];
 /// Names the homes of one test process apart.
 static HOMES: AtomicUsize = AtomicUsize::new(0);
 
-/// The turn of a test whose get makes an inspect request (a forwarded
-/// Sandbox's): the two inspect permits are the process's, and a request
-/// refused `Busy` would leave what it reads not observed.
+/// The turn of a test that uses the process's two inspect permits.
 static INSPECTS: Mutex<()> = Mutex::new(());
 
 fn inspect_turn() -> std::sync::MutexGuard<'static, ()> {
@@ -315,18 +309,9 @@ fn serve(stream: std::net::TcpStream, items: &[SdkValue], old: bool, seen: &Seen
                 fields.push(("workspaces", SdkValue::List(items.to_vec())));
                 Reply::Sdk(map(&fields))
             }
-            Request::Sdk(sdk) if sdk.method == OPERATION => Reply::Sdk(
-                CapacityModel {
-                    admission: AdmissionModel {
-                        pool_vacant: 7,
-                        pool_running: 1,
-                        reserved_vacant: 1,
-                        reserved_running: 0,
-                    },
-                    retained: RetainedModel::default(),
-                }
-                .to_sdk(),
-            ),
+            Request::Sdk(sdk) if sdk.method == OPERATION => {
+                Reply::Sdk(CapacityModel { open: 1, limit: 32 }.to_sdk())
+            }
             _ => continue,
         };
         if channel
@@ -438,7 +423,7 @@ fn sandbox_named(root: &Path, name: &str, endpoint: SocketAddr, items: &[SdkValu
         &paths::sandbox_record(root, "s1"),
         &map(&[
             ("name", t("s1")),
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("id", t("s1")),
             ("runtime", t("process")),
@@ -579,8 +564,8 @@ fn running(got: &SdkValue, items: &[SdkValue]) {
     let capacity = stats
         .get("daemon_capacity")
         .unwrap_or_else(|| panic!("{got:?}"));
-    let admission = capacity.get("admission").unwrap();
-    assert_eq!(admission.get_int("pool_vacant"), Some(7), "{capacity:?}");
+    assert_eq!(capacity.get_int("open"), Some(1), "{capacity:?}");
+    assert_eq!(capacity.get_int("limit"), Some(32), "{capacity:?}");
     assert_eq!(got.get_int("workspace_capacity"), Some(16), "{got:?}");
     // each Workspace's stats, by handle, in the list's order: no overlay
     // file (these fixtures have no run folder) and no cgroup of its own,
@@ -597,7 +582,7 @@ fn running(got: &SdkValue, items: &[SdkValue]) {
     // what only reopens the Sandbox is never shown: `daemon` is the process
     // a monitoring read saw (layerfs-project#164), `{ pid, started_at }`,
     // or null when the side that runs it did not say; never the record's
-    // directory, port, runtime id or forward
+    // directory, port or runtime id
     match stats.get("daemon") {
         Some(SdkValue::Map(fields)) => {
             let names: Vec<&str> = fields.iter().map(|(name, _)| name.as_str()).collect();
@@ -798,7 +783,7 @@ fn worker_sandbox(home: &Path) {
         &paths::sandbox_record(home, "s1"),
         &map(&[
             ("name", t("s1")),
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("machine", t("box")),
             ("id", t("s1")),
             (
@@ -917,8 +902,7 @@ fn unasked(got: &SdkValue) {
     assert_eq!(got.get_int("workspace_capacity"), Some(16), "{got:?}");
 }
 
-/// The sides a get's Workspace list is built on (records layout 4: no
-/// call of this build forwards a daemon's port, so none is forwarded).
+/// The sides a get's Workspace list is built on (records layout 4).
 const SIDES: [&str; 2] = [layerfs_home::names::HOST_MACHINE, "worker"];
 
 /// Sandbox `s1` with Workspaces `items` on `side`: the scratch folder to

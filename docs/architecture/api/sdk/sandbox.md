@@ -7,7 +7,7 @@ The `sandbox` calls: start, list, read, remove and check a named Sandbox (an env
 | | |
 | --- | --- |
 | Source | [`crates/layerfs-api/src/families/sandbox`](../../../../api/crates/layerfs-api/src/families/sandbox) (one file per call), [`layerfs-sandbox/src`](../../../../control/crates/layerfs-sandbox/src) (`family.rs`, `create.rs`, `list.rs`, `get.rs`, `remove.rs`, `state.rs`, `lifecycle.rs`, `force.rs`, `inspect/files.rs`, `inspect/roots.rs`, `inspect/root.rs`, `inspect/log.rs`) |
-| Runs by default | `list`: the caller's process, home records only. `create`, `get`, `remove`: records and locks in the caller's process, then the Sandbox's machine: this process for a local machine, else the machine's worker; `get` may dial a forwarded daemon directly. `files`, `log`: where the Sandbox's run folder is, on the [inspection route](../../control/sandboxes/inspect.md), with no lock, lease or daemon. `doctor`: [the doctors](../../control/doctor/README.md) |
+| Runs by default | `list`: the caller's process, home records only. `create`, `get`, `remove`: records and locks in the caller's process, then the Sandbox's machine: this process for a local machine, else the machine's worker. `files`, `log`: where the Sandbox's run folder is, on the [inspection route](../../control/sandboxes/inspect.md), with no lock, lease or daemon. `doctor`: [the doctors](../../control/doctor/README.md) |
 | Design | [Sandboxes](../../control/sandboxes/README.md), [inspection](../../control/sandboxes/inspect.md), [daemon channel and exec](../../control/sandboxes/daemon-channel-and-exec.md), [backends](../../control/sandboxes/backends.md) |
 
 ## Calls
@@ -45,8 +45,7 @@ order: `busy` with `op { name, phase, started_at }` while a `create` or
 ignored on reads and settles into `last_op` on the next write); `broken`
 `missing` with no runtime id; `blocked` with
 `blocked_by { machine, reason }` while its machine is not ready; `broken`
-`unsupported` for the retired docker backend; `broken` `lost` or
-`not_answering` when a `get` recorded it; else `ready`. Every broken
+`unsupported` for the retired docker backend; else `ready`. Every broken
 Sandbox's `fix` is `layerfs sandbox remove <sandbox>`; the long form's
 `message` says why. `list` and `get` start no machine.
 
@@ -73,7 +72,7 @@ Node    await layerfs.sandbox.create(name, { machine, image, workspaces, on_prog
 | long | `ok, unchanged, outcome, sandbox, machine, platform, image, backend, route, state, created_at, workspaces` |
 | call | sends progress; writes one call-log line; MCP `work` |
 
-**Records layout 4.** A Sandbox is an *environment*: a runtime on a machine
+**Records layout 5.** A Sandbox is an *environment*: a runtime on a machine
 (a root of its own under the `namespaces` backend; folders only on macOS
 `macos-host`) bound to no project. It runs no daemon when it is created.
 [`workspace mount <project> <branch> --sandbox <name>`](workspace.md#workspacemount)
@@ -81,16 +80,16 @@ starts the daemon of the project's Store in it when none runs
 ([`route/place.rs`](../../../../control/crates/layerfs-sandbox/src/route/place.rs)),
 and that one daemon serves every project of its Store mounted there: a
 Sandbox runs at most one daemon per Store. Each daemon reads K when it
-starts. The Sandbox record keeps `layout: 4`, its `environment` and one
-`daemons` entry per Store (`store`, `workspaces`, `state` `starting` or
-`started`, and for a PostgreSQL Store whose address or login changed since it
-was connected `dials`, the Store's `dial_revision` of the last mount placed
-on that daemon, a token and no secret); each daemon's own record and keys are in the Sandbox's folder
+starts. The Sandbox record keeps `layout: 5`, its `environment` and one
+`daemons` entry per Store (`store`; once its daemon answers, `workspaces`;
+and for a PostgreSQL Store whose address or login changed since it was
+connected `dials`, the Store's `dial_revision` of the last mount placed on
+that daemon, a token and no secret); each daemon's own record and keys are in the Sandbox's folder
 `daemon/<store>/` (`record.json`, `control.json`), and its run folder is
 `daemon/<store>/` of the environment's folder. A Store is in use (`store
 move`, `remove`, `disconnect`, `backup restore` refuse `InUse`) while a
-Sandbox records a daemon of it, `starting` included: the entry is written
-under the home lock before the mount that starts the daemon is sent.
+Sandbox records a daemon of it: the entry is written under the home lock
+before the mount that starts the daemon is sent.
 
 The name is checked with its machine under one home lock, where it is
 claimed with the `op` `create`; a started name taken anywhere in the home is
@@ -154,7 +153,7 @@ $ layerfs sandbox create tests --progress
 
 ### sandbox.list
 
-Every Sandbox in the home, or one project's or one machine's. Records layout 4: a project's Sandboxes are those that run a daemon of its Store.
+Every Sandbox in the home, or one project's or one machine's. Records layout 5: a project's Sandboxes are those that run a daemon of its Store.
 
 ```text
 CLI     layerfs sandbox list [--project P] [--machine M] [--limit 100] [--cursor C]
@@ -208,7 +207,7 @@ Node    await layerfs.sandbox.get(sandbox, { with })
 | short | `state`; when set: `workspaces`, `op`, `blocked_by`, `reason`, `fix`, `observed_at` |
 | long | `state, workspaces, op, blocked_by, reason, fix, observed_at, message, sandbox, stores, machine, platform, image, backend, route, created_at, workspace_capacity, daemons, network` |
 | `daemons[]` short | `store`, `workspaces`; when set: `mounted`, `ended`, `message` |
-| `daemons[]` long | `store, workspaces, started, mounted, ended, message` |
+| `daemons[]` long | `store, workspaces, mounted, ended, message` |
 | `workspaces[]` short | `workspace`, `branch`; when set: `running`, `state`, `op`, `reason`, `fix` |
 | `workspaces[]` long | `workspace, branch, running, state, op, reason, fix, path, commit, base_layer, mounted_at, branch_moved, pending_merge, commands, id` |
 | `workspaces[].running[]` short | each a `exec` |
@@ -217,8 +216,8 @@ Node    await layerfs.sandbox.get(sandbox, { with })
 | `--with stats` | adds `daemon`, `usage`, `usage_reason`, `daemon_capacity`, `workspaces` |
 | call | writes one call-log line; MCP `admin` |
 
-Starts from the records and, for a Sandbox they say is ready (or `lost`, or
-`not_answering`), asks each of its daemons for its Workspaces once per
+Starts from the records and, for a Sandbox they say is ready, asks each of
+its daemons for its Workspaces once per
 project its Workspace records name, on the route its other calls take (a
 daemon list is per project). A daemon with no Workspace records here is
 asked for its capacity model, which names no project, so every daemon is
@@ -228,18 +227,22 @@ waits. A list is `ready` while one daemon answers, its other daemons'
 refusals kept in their `daemons` rows; when none answers, the first
 refusal decides: a machine that says the Sandbox does
 not run is `broken` `lost`; a daemon that admits no control connection is
-`broken` `not_answering`, its `message` carrying the refusal's counts; a
+`broken` `not_answering`, its `message` naming the refusal code and resource
+(`(Capacity on daemon_control_slot)`, no counts — `daemon_capacity` reports
+only `{ open, limit }` on a ready read); a
 daemon that closes the connection before admitting it or does not answer
-in the bound, and a machine or forward that does not answer, is `unknown`, with `observed_at`
-(when its state was last known). The record is written only when that
-changes its `reason` (which moves the home's `generation`); when it was
-observed is kept in `observed.json` beside the record, which does not.
-Reading never clears an `op`.
+in the bound, and a machine that does not answer, is `unknown`, with `observed_at`
+(when its state was last known). When it was observed is kept in
+`observed.json` beside the record. Reading never clears an `op`.
 
 Each Workspace is named by its handle `workspace` (`<sandbox>:<name>`), its
 `branch`, the exec ids `running` in it now and, when not ready, its `state`
 (`busy` with `op.name` `mount`, `commit` or `unmount`; `broken` with
-`fix: layerfs workspace unmount <workspace> --discard --force`). The long
+`fix: layerfs workspace unmount <workspace>`: `reason: failed`
+for a broken Workspace (a failed kernel request stopped its FUSE mount, or its
+overlay failed; its uncommitted changes are lost) whatever its activity,
+else `unresolved` for `uncertain` and `failed` otherwise, matching
+`workspace status`, #1426, #469). The long
 row adds `path`, `commit`, `base_layer`, `mounted_at`, `branch_moved`,
 `pending_merge`, `commands` (`[{exec, started_at, program, tag, caller}]`; no
 argument or environment value is shown) and `id`. The Sandbox's long form
@@ -247,8 +250,8 @@ adds `sandbox`, `stores` (the Stores its daemons serve), `machine, platform, ima
 created_at`, `workspace_capacity` (K: the create's `--workspaces`, else
 its machine's, else 16; what its next daemon starts with), `daemons` and
 `network`. `daemons` is one row per daemon its record names: its `store`,
-its K as recorded when it started (`workspaces`), `started` (false while a
-mount starts it), how many Workspaces it `mounted` when it answered,
+its K as recorded when it started (`workspaces`), how many Workspaces it
+`mounted` when it answered,
 `ended` for a host daemon that ended itself idle, and the `message` of one
 that did not answer. `platform` is `docker`, `mac` or
 `linux`; `backend` `process` (a macOS host process) or `namespaces`; `route`
@@ -263,20 +266,20 @@ from the create: its host end on the machine and its commands' address,
 (`{pid, started_at}`), `usage` (`{cpu_ms, memory_bytes, memory_peak_bytes,
 memory_file_bytes, pid_count, oom_kill_count}` of its cgroup, or null with
 `usage_reason`: `host_process`, `not_supported`, `cgroup_v1`, `no_cgroup`,
-`not_observed`, `no_controller`), `daemon_capacity` (the daemon's
-control-capacity model, one more bounded call) and `workspaces`
+`not_observed`, `no_controller`), `daemon_capacity` (`{open, limit}`, the daemon's control-connection count
+and limit, one more bounded call) and `workspaces`
 (`[{workspace, overlay_bytes, usage, usage_reason}]`). A Workspace's `usage` is
 that of its `ws-<workspace>` group: the usage of its commands since the
 Workspace's first command; a Workspace with no command running is omitted from
 the list.
 
-Run on macOS (`macos-host`) with a debug build:
+Run on macOS (`macos-host`) with a debug build (`daemon_capacity` updated for the `{open, limit}` shape):
 
 ```console
 $ layerfs sandbox get tests
 {"state":"ready"}
 $ layerfs sandbox get tests --with stats
-{"state":"ready","workspaces":[{"workspace":"tests:agent","branch":"agent"}],"stats":{"daemon":{"pid":75696,"started_at":"2026-11-18T22:05:16Z"},"usage_reason":"host_process","daemon_capacity":{"admission":{"pool_vacant":7,"pool_running":1,"reserved_vacant":1,"reserved_running":0},"retained":{"limit":64,"ttl_ms":3600000,"count":0,"dropped":0,"recorded":0}},"workspaces":[{"workspace":"tests:agent","overlay_bytes":77824,"usage_reason":"host_process"}]}}
+{"state":"ready","workspaces":[{"workspace":"tests:agent","branch":"agent"}],"stats":{"daemon":{"pid":75696,"started_at":"2026-11-18T22:05:16Z"},"usage_reason":"host_process","daemon_capacity":{"open":1,"limit":32},"workspaces":[{"workspace":"tests:agent","overlay_bytes":77824,"usage_reason":"host_process"}]}}
 ```
 
 ### sandbox.remove
@@ -414,7 +417,7 @@ is checked for its range and not used. `depth` is 1 to 32; `byte_length` is
 | --- | --- | --- |
 | `workspace` | one per mounted Workspace: `type: "dir"`, `not_read: "mount"`, `path` its mount (`/layerfs/workspaces/<name>` in a Sandbox with a root of its own; the home's `sandbox/<sandbox>/workspaces/<name>` on `macos-host`, #846), `workspace` its handle. Ordered by path, shorter first | the Workspace records on the side that keeps them. The mount is never `stat`ed or opened: a stopped daemon cannot hang the answer |
 | `home` | `type: "dir"`, `path` `HOME` for the Sandbox's commands: `/layerfs/home` in a Sandbox with a root of its own, else `<run folder>/tmp`. It is the run folder's `tmp/` either way | the run folder |
-| `log` | `type: "file"`, `path` `<run folder>/daemon.log` (the environment's own log, if it has one), then one per Store daemon, `<run folder>/daemon/<store>/daemon.log` with its `store` (records layout 4), ordered by Store; each with its `size`. It is read with [`sandbox log`](#sandboxlog) (`--store` for a daemon's), not with this call | the run folder |
+| `log` | `type: "file"`, `path` `<run folder>/daemon.log` (the environment's own log, if it has one), then one per Store daemon, `<run folder>/daemon/<store>/daemon.log` with its `store` (records layout 5), ordered by Store; each with its `size`. It is read with [`sandbox log`](#sandboxlog) (`--store` for a daemon's), not with this call | the run folder |
 | `root` | `type: "dir"`, `path` `/`: what the Sandbox's commands see as `/`. Only for a Sandbox with a root of its own (the `namespaces` backend: `linux-host`, docker, Lima, Apple Container) | the Sandbox's record: nothing of the root is opened for this answer, so a stopped Sandbox lists it too |
 
 A host-process Sandbox (`macos-host`) has no `root` entry: its commands see
@@ -501,7 +504,7 @@ Node    await layerfs.sandbox.log(sandbox, { store, limit, cursor })
 | call | pages by `limit` and `cursor`; writes no call-log line; MCP `admin` |
 
 One page of the log of a Sandbox's daemon: `daemon.log` in that daemon's
-folder `daemon/<store>/` of the run folder (records layout 4: one daemon
+folder `daemon/<store>/` of the run folder (records layout 5: one daemon
 per Store, each with its own log). `--store` names the daemon; without it
 a Sandbox with one daemon answers that daemon's log, one with several is
 refused `InvalidInput` naming them (with a `fix` naming the first), and one

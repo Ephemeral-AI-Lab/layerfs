@@ -227,6 +227,8 @@ impl Parked {
 
     /// Sends `signal`, releases the call once it has seen its stop, and
     /// waits until it stands at `point`, a later point of [`park_at`].
+    /// Unused until `store.upgrade` has a SQLite step to stop in again.
+    #[allow(dead_code)]
     pub fn signal_then_park(&mut self, signal: Signal, point: &str) {
         self.release(signal);
         let call = self.point.split(':').next().unwrap_or_default();

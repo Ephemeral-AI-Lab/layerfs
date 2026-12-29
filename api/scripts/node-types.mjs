@@ -131,6 +131,9 @@ export interface CallOptions {
   signal?: AbortSignal;
 }
 
+/** Kept for callers that import the type. Unmount takes only common options. */
+export type WorkspaceUnmountOptions = CallOptions;
+
 export interface ClientOptions {
   /** The LayerFS root: default \`LAYERFS_ROOT\`, else \`~/.layerfs\`. Its home is \`<root>/home\`, or the root itself while it holds \`layerfs.json\`. */
   root?: string;

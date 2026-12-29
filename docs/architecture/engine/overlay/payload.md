@@ -72,7 +72,7 @@ shrink to `to`:  cut the one row holding `to` (and the piece across it)
   no piece, and one page holds every row at or above boundary:
                  delete those rows and the steps from d; height = d - 1
   otherwise:     epoch + 1; put step (d, boundary, epoch); height = d
-                 queue STALE cleanup (STEPS, STALE_PIECES if any)
+                 queue one SWEEP cleanup for hidden rows
 cell stamped e is stale  <=>  e < epoch of the newest step whose
                               boundary <= cell   (binary search)
 ```
@@ -99,7 +99,7 @@ file bytes [file_offset, file_offset+length) of this layer
 | Pieces come from a write job's `WriteClaims`: whole cells of a claimed range become one piece or extend the piece before it; ragged edges are stored as cells. The engine trusts the claim | [`pieces/rows.rs`](../../../../engine/crates/layerfs-overlay/src/payload/pieces/rows.rs) |
 | At most `WRITE_CLAIMS` (`WRITE_WINDOW / 8192 + 2` = 34) ranges per write job | [`types.rs`](../../../../engine/crates/layerfs-overlay/src/contract/types.rs) |
 | A layer whose `referenced` flag is 0 issues no piece statement; the `pieces_seen` hint false means no piece row exists in the file | [`layers.rs`](../../../../engine/crates/layerfs-overlay/src/payload/layers.rs), [`connection.rs`](../../../../engine/crates/layerfs-overlay/src/backing/connection.rs) |
-| Folds and orphan migration move pieces into the layer above, one bounded step at a time | [`pieces/moves.rs`](../../../../engine/crates/layerfs-overlay/src/payload/pieces/moves.rs) |
+| Folds move pieces into the layer above, one bounded step at a time; an orphan keeps its lower layers in place and writes new pieces into generation -1 | [`pieces/moves.rs`](../../../../engine/crates/layerfs-overlay/src/payload/pieces/moves.rs) |
 
 ## Digests
 
@@ -117,7 +117,6 @@ file bytes [file_offset, file_offset+length) of this layer
 | --- | --- | --- |
 | write (inside `apply`) | One `PayloadWrite` of at most `WRITE_WINDOW` (256 KiB): whole cells one slot at a time; one cell, whole or in part, is one point read, which returns the row's bytes only when the write must join them, and one write of its row: in place inside a dense row, else an upsert of the bytes, joined to those the row keeps. Bytes that go on from the last row inside its cell are one `CELL_EXTEND` without a read. Only bytes behind a gap carry a mask, which is joined to the row's own. The row that starts a range of whole cells takes the range's bytes, live or stale, so its index entries stay; only rows that start elsewhere in the range are deleted. The wide rows of a window of two slots or more are stored as zeros and then written in place, so their bytes are neither bound nor built into a record. No row is read in a layer the job inserts, nor, in a layer without a shrink step, in a cell that starts at or past the file's end | [`stream.rs`](../../../../engine/crates/layerfs-overlay/src/payload/stream.rs) |
 | `source_read` | Current view over an owned `BaseSource`; an orphan reads its own composition | same |
-| `read_file` | A descriptor read window (`FileRead`), valid after the descriptor closes | [`orphan.rs`](../../../../engine/crates/layerfs-overlay/src/custody/orphan.rs) |
 | `captured_read` | Sealed view of a capture | [`stream.rs`](../../../../engine/crates/layerfs-overlay/src/payload/stream.rs) |
 | `captured_written_files` | Whether each of at most `RECORD_ROWS` captured files has content of its own (a data row, live or not, a piece, or bytes past its cutoff), by one statement over their inode rows; nothing when more than one layer can be retained | [`small.rs`](../../../../engine/crates/layerfs-overlay/src/generation/captured/small.rs) |
 | `captured_small_files` | The complete bytes of at most `PAGE_ROWS` captured files of together at most one `READ_WINDOW`, by one statement that ends after 64 rows. Only a file of consecutive live dense rows in the one retained layer is given; any other is left to `captured_runs` | [`small.rs`](../../../../engine/crates/layerfs-overlay/src/generation/captured/small.rs) |

@@ -12,7 +12,6 @@ use std::{path::Path, sync::Arc};
 /// overriding the host client's defaults for the NFS route. A mount line must
 /// mount `127.0.0.1:{export}`: the export refuses every other path.
 pub const NFS_MOUNT: &str = "LAYERFS_NFS_MOUNT";
-pub const NFS_UNMOUNT: &str = "LAYERFS_NFS_UNMOUNT";
 pub const NFS_FORCE: &str = "LAYERFS_NFS_FORCE";
 pub const NFS_FLUSH: &str = "LAYERFS_NFS_FLUSH";
 /// The NFS companions' scratch folder in the daemon's own directory.
@@ -85,9 +84,6 @@ pub(super) fn assemble_export(setup: &DaemonSetup) -> std::io::Result<Option<Arc
     };
     if let Some(mount) = helper(NFS_MOUNT) {
         mounter.mount = mount;
-    }
-    if let Some(unmount) = helper(NFS_UNMOUNT) {
-        mounter.unmount = unmount;
     }
     if let Some(force) = helper(NFS_FORCE) {
         mounter.force = force;
@@ -203,10 +199,8 @@ mod linux {
         // In the daemon's own directory, which holds the Overlay's (in a
         // Sandbox `/layerfs/daemon`, root's 0700), so no command identity
         // can reach another connection.
-        // Best effort: where the mount is refused (a user namespace refuses
-        // it, though not FUSE mounts) the shared tree, unmounted there, binds
-        // nothing and forced unmount is refused before any effect, as it was
-        // before this mount existed. The refusal is written once to stderr.
+        // If a private fusectl mount is unavailable, try the shared tree.
+        // Attach must bind its own abort descriptor before reporting Ready.
         let own = Path::new(&setup.overlay).parent().and_then(Path::parent);
         let private = own.ok_or_else(|| invalid("Overlay parent"))?;
         let control = match layerfs_fuse::mount::control_root(&private.join("fusectl")) {

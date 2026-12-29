@@ -6,6 +6,10 @@ On native Windows, the experimental CLI uses the
 [controller calls](../sdk/windows-nfs.md). Its secret text option,
 `--controller-stdin`, has no inline or file form. The detailed mount
 answer contains a private UNC path. Keep that output in the controller.
+The five [Windows call families](../../../../api/crates/layerfs-api/src/families/windows/mod.rs)
+run in the caller. None starts a Unix host worker or handles a cooperative
+stop token. Empty-directory Init checks its own deadline. The Unix
+catalog keeps its per-call route and cancellation rules.
 
 The [CLI parser](../../../../api/crates/layerfs-cli/src/parse.rs) counts a
 text option and its file form as the same argument. For `workspace commit`,
@@ -183,8 +187,8 @@ words against its entry:
 | --- | --- |
 | a word not starting with `-` (or `-` itself) | the next positional, in table order; the count must lie between the required and the total, else exit 2 |
 | `--` | every later word is positional, except in file calls where it quotes the next word and options can follow |
-| `--<name> <value>`, `--<name>=<value>` | option `<name>` with `-` read as `_`, parsed by its kind (`Int`, `Bool` `true`/`false`, `Json`, `Size` such as `8G`, else text) |
-| `--<bool-option>` alone | `true`; `--force=false` gives false |
+| `--<name> <value>`, `--<name>=<value>` | option `<name>` with `-` read as `_`, parsed by its kind (`Int`, `Json`, `Size` such as `8G`, else text); a `Bool` takes its value only after `=` |
+| `--<bool-option>` alone, `--<bool-option>=<value>` | `true` alone; with `=`, `true` or `false` (`--force=false` gives false). `--force false` is `--force` followed by the positional `false` |
 | `--<text-argument>-from <file>` | that optional `Text` option read from the file |
 | `-m <text>` | the `message` option (nine calls); exit 2 when the call has none |
 | `--detail` | the long form (every call) |
@@ -200,7 +204,7 @@ unknown call suggests the closest one in its family
 
 | Switch | Calls | Effect |
 | --- | --- | --- |
-| default text | all | numbered reads, grep records, aligned tables or `key  value` lines. `--text` is accepted for compatibility ([`output.rs`](../../../../api/crates/layerfs-cli/src/output.rs)) |
+| default text | all | numbered reads, grep records, aligned tables or `key  value` lines; an answer with `next_cursor`, `next_line` or `next_byte_offset` (a `sandbox files` or `machine files` window) adds, on stderr, `more: <command line>` that reads the next page or window ([`view.rs`](../../../../api/crates/layerfs-cli/src/view.rs) `show`). `--text` is accepted for compatibility ([`output.rs`](../../../../api/crates/layerfs-cli/src/output.rs)) |
 | `--json` | all | explicitly requests one line of JSON regardless of stdout |
 | `--progress` | calls declaring [`on_progress`](../calls/errors-and-events.md#progress-events) | a status line on a terminal stderr (`phase: send  120 MiB/512 MiB  23%  (40 MiB/s, ~10s left)`: the share done and, once the phase has run 1 s, the time left, for a byte phase with a known total; the rate is the phase's own, measured from its first event, so each phase of `store.move` or `backup.create` starts it again), else one JSON line per event on stderr, unchanged; `LAYERFS_PROGRESS_JSON` forces JSON lines |
 | `--scope <folder>`, `--scope-project`, `--scope-branch` | all | a folder scope; `--scope` needs `--scope-project`; a bad scope is a refusal (125), the flags alone are exit 2 |

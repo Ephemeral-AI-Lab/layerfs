@@ -1,12 +1,11 @@
 //! Real kernel mounts: shared mappings, removed references, lookups racing
 //! directory mutation, size ordering under concurrent append, refusals that
-//! stay refused and mutation racing the reversible unmount probe.
+//! stay refused and mutation racing the status probe.
 #![cfg(target_os = "linux")]
 use crate::mounted;
 use crate::mutating;
-use layerfs_daemon::workspace::Failure;
 use layerfs_fuse::request::Opcode;
-use layerfs_protocol::daemon::{Activity, ControlCode, MountPhase};
+use layerfs_protocol::daemon::{Activity, MountPhase};
 use mounted::{until, COMMAND};
 use mutating::{
     bytes_of, direct, errno, forced, frames, harness, opcodes, path_only, quiet, shell, unmounted,
@@ -532,6 +531,8 @@ fn size_never_shrinks_under_concurrent_append_and_refusals_stay_refused() {
     assert!(samples.load(Ordering::Relaxed) > 0);
 
     // FP-10: a read of bytes the kernel already holds asks the daemon nothing.
+    // It holds them only while no test beside this one reclaims.
+    let kept = crate::reclaim::kept();
     let cached = File::open(&path).unwrap();
     let mut bytes = vec![0; all.len()];
     cached.read_exact_at(&mut bytes, 0).unwrap();
@@ -543,7 +544,7 @@ fn size_never_shrinks_under_concurrent_append_and_refusals_stay_refused() {
         before,
         "a cached read sent a request"
     );
-    drop(cached);
+    drop((cached, kept));
 
     // FP-18. The refusals, twice: nothing changed the first time, and the
     // second extended-attribute and preallocation calls never reach the daemon.
@@ -625,7 +626,7 @@ fn mutate_until(done: &AtomicBool, appended: &AtomicU64, root: &Path) -> Result<
 }
 
 #[test]
-fn mutations_racing_the_unmount_probe_keep_normal_results_and_persist() {
+fn mutations_racing_the_status_probe_keep_normal_results_and_persist() {
     const PROBES: usize = 6;
     let (f, h) = harness("-probe");
     let ready = h.mount(2);
@@ -659,18 +660,11 @@ fn mutations_racing_the_unmount_probe_keep_normal_results_and_persist() {
         });
         for probe in 0..PROBES {
             let before = appended.load(Ordering::SeqCst);
-            match h.try_unmount(token) {
-                Err(Failure::Kernel(failure)) => assert_eq!(
-                    (failure.code, failure.phase),
-                    (ControlCode::Busy, "unmount:kernel"),
-                    "probe {probe}"
-                ),
-                other => panic!("probe {probe}: {other:?}"),
-            }
+            assert_eq!(h.status(token).activity, Activity::Idle, "probe {probe}");
             let kernel = h.status(token).kernel.unwrap();
             assert_eq!(kernel.phase, MountPhase::Ready);
             assert!(!kernel.detached);
-            // Requests keep being served after the refused probe.
+            // Requests keep being served after the status probe.
             until("mutation continued after the probe", || {
                 appended.load(Ordering::SeqCst) > before || !failures.lock().unwrap().is_empty()
             });

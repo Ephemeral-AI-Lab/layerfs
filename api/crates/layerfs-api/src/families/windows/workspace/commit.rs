@@ -15,6 +15,7 @@ const FORM: Form = Form::of(
         "overwritten",
         "overwritten_count",
         "displaced",
+        "warning",
     ],
     &[
         "commit",
@@ -30,6 +31,7 @@ const FORM: Form = Form::of(
         "created_at",
         "merged_from",
         "displaced",
+        "warning",
         "timings",
     ],
 )

@@ -23,8 +23,8 @@ pub(crate) mod host;
 pub(crate) mod runs_here;
 
 pub use guest::client::{
-    call, hello, hello_within, ping, request, send, send_observed, send_within, Budget, Endpoint,
-    EventSink, Unreached, HELLO_WAIT, PING_WAIT,
+    attempt, call, hello, hello_within, ping, request, send, send_observed, send_within, Budget,
+    Endpoint, EventSink, Unreached, HELLO_WAIT, PING_WAIT,
 };
 pub use guest::diagnostic::{diagnostic_connect, DiagnosticOperation, DiagnosticWorker};
 pub use guest::frame::{

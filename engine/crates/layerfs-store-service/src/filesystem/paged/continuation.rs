@@ -59,10 +59,26 @@ pub fn decode(store: &Store, token: &str, query: &SdkValue) -> Result<SdkValue, 
     else {
         return Err(invalid());
     };
-    if value.get("query") != Some(query) {
+    if without_size(value.get("query")) != without_size(Some(query)) {
         return Err(invalid());
     }
     value.get("state").cloned().ok_or_else(invalid)
+}
+
+/// The query a continuation is bound to, without its page size: the size is
+/// a paging control of the page that reads the token, and a page may take a
+/// different one than the page that made it. Every other field names the
+/// query itself and stays bound.
+fn without_size(query: Option<&SdkValue>) -> Option<SdkValue> {
+    query.map(|query| match query {
+        SdkValue::Map(fields) => SdkValue::Map(
+            (fields.iter())
+                .filter(|(name, _)| name != "size")
+                .cloned()
+                .collect(),
+        ),
+        other => other.clone(),
+    })
 }
 
 pub fn sign(store: &Store, payload: &[u8]) -> Result<String, SdkRefusal> {

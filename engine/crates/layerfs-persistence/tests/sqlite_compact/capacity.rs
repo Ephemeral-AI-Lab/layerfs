@@ -493,7 +493,7 @@ fn cross_ten(
 #[ignore = "opt-in 50 GB capacity measurement: set CAPACITY_MEASURE=1 and a large TMPDIR"]
 fn capacity_measure() {
     if std::env::var_os("CAPACITY_MEASURE").is_none() {
-        eprintln!("capacity_measure: skipped; set CAPACITY_MEASURE=1 to run the section 13 arm");
+        eprintln!("NOT_RUN: set CAPACITY_MEASURE=1 to run the section 13 arm");
         return;
     }
     let groups = env_u64("CAPACITY_GROUPS", DEFAULT_GROUPS);

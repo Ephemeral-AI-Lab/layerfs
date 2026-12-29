@@ -116,9 +116,6 @@ pub(crate) struct Changed {
     pub held: bool,
     /// Where the next read starts, when rows were left unread.
     pub next: Option<Position>,
-    /// Whether an inode was left to a changed name that this page lacks: it
-    /// is the entry of another page.
-    pub elsewhere: bool,
 }
 
 /// The rows of one read.
@@ -136,7 +133,6 @@ struct Entries {
     by_path: BTreeMap<String, (&'static str, bool)>,
     /// Whether a row's path was not found.
     lost: bool,
-    elsewhere: bool,
 }
 
 /// Whether `path` is at or below `scope`; every path is without one.
@@ -214,7 +210,6 @@ impl Service {
             partial,
             held: state.base_root != *binding.effective_root.as_bytes(),
             next: read.next,
-            elsewhere: entries.elsewhere,
         })
     }
 
@@ -443,7 +438,6 @@ impl Entries {
                 open.extend(first.map(|path| (serial, path)));
             } else if !renamed.contains(&serial) {
                 self.lost |= read.every_name;
-                self.elsewhere |= !read.every_name;
             }
         }
         if open.is_empty() {

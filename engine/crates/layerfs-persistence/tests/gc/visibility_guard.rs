@@ -139,23 +139,6 @@ const ALLOWED: &[Allow] = &[
                  `FOR UPDATE`",
     },
     Allow {
-        file: "gc/unreachable_removal/reach.sql",
-        markers: &[],
-        returns_state: false,
-        reason: "§4.2 compaction's rebuild: the unreachable-row cleanup reads which Stacks \
-                 still exist so it drops only the `reach` rows of a collected Stack; it bounds \
-                 one collection under the Store write lane and renders nothing",
-    },
-    Allow {
-        file: "history/statistics/unreachable_count.sql",
-        markers: &[],
-        returns_state: false,
-        reason: "§4.2 compaction's mark: the count of one Stack's unreachable rows reads \
-                 `branch` and `layer_stack` by id to bound the collection the kept-node mark \
-                 is about to run, including rows a retired Stack leaves behind; it renders \
-                 nothing",
-    },
-    Allow {
         file: "history/stack/head.sql",
         markers: &[],
         returns_state: false,

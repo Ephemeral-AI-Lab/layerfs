@@ -9,7 +9,7 @@ use layerfs_protocol::{
     sdk::{hex, SdkRefusal, SdkValue},
     KernelRoute,
 };
-use layerfs_sandbox::internal::{installed_service, Control};
+use layerfs_sandbox::internal::{installed_service, wait_service, Control};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Write},
@@ -22,7 +22,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
@@ -146,7 +146,7 @@ impl WindowsNfsSession {
             }),
             Err(error) => {
                 drop(guard);
-                if wait(&mut child, Duration::from_secs(6)).is_none() {
+                if wait_service(&mut child, Duration::from_secs(6)).is_none() {
                     return Err(refused("Unresolved","Windows startup failed and process exit is unconfirmed. Retain the runtime"));
                 }
                 Err(error)
@@ -218,7 +218,8 @@ impl WindowsNfsSession {
             .take()
             .ok_or_else(|| refused("InvalidInput", "guard already released"))?;
         drop(guard);
-        if wait(&mut self.child, Duration::from_secs(6)).is_some_and(|status| status.success())
+        if wait_service(&mut self.child, Duration::from_secs(6))
+            .is_some_and(|status| status.success())
             && self.marker.recv_timeout(Duration::from_secs(1)) == Ok(true)
         {
             self.mounts = None;
@@ -403,18 +404,4 @@ fn connect(
         return Err(failed());
     }
     Ok((addr, hello.instance, marker))
-}
-
-fn wait(child: &mut Child, budget: Duration) -> Option<std::process::ExitStatus> {
-    let until = Instant::now() + budget;
-    loop {
-        if let Some(status) = child.try_wait().ok()? {
-            return Some(status);
-        }
-        let remaining = until.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return None;
-        }
-        thread::sleep(remaining.min(Duration::from_millis(25)));
-    }
 }

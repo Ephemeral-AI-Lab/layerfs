@@ -12,7 +12,7 @@ The `workspace` calls: list mounted Workspaces, mount a Branch as a writable tre
 | | |
 | --- | --- |
 | Source | [`crates/layerfs-api/src/families/workspace`](../../../../api/crates/layerfs-api/src/families/workspace) (one file per call), [`crates/layerfs-workspace/src`](../../../../control/crates/layerfs-workspace/src) (`calls.rs`, `answers.rs`, `exec.rs`, `list.rs`, `serve.rs`), [`layerfs-sandbox/src/exec`](../../../../control/crates/layerfs-sandbox/src/exec), [`daemon/refusal.rs`](../../../../control/crates/layerfs-sandbox/src/route/daemon/refusal.rs) |
-| Runs by default | records in the caller's process; `mount`, `commit`, `unmount`, `status` reach the Sandbox's daemon (directly when its port is forwarded, else through the machine: this process or its worker); `exec` and `cancel` run in the Sandbox's runtime on its machine, never in the daemon. `list` reads Workspace records and asks no daemon |
+| Runs by default | records in the caller's process; `mount`, `commit`, `unmount`, `status` reach the Sandbox's daemon through its machine (this process or its worker); `exec` and `cancel` run in the Sandbox's runtime on its machine, never in the daemon. `list` reads Workspace records and asks no daemon |
 | Design | [Sandboxes: daemon channel and exec](../../control/sandboxes/daemon-channel-and-exec.md), [Engine: daemon](../../engine/daemon/README.md), [Commit](../../engine/commit/README.md), [Workspace flow](../../flows/workspace.md), [Commit flow](../../flows/commit.md) |
 
 ## Calls
@@ -30,7 +30,7 @@ The `workspace` calls: list mounted Workspaces, mount a Branch as a writable tre
    |     status <workspace>           (changes, Branch moved?, state)
    +---- commit <workspace>           (one Commit; merges a moved head)
             v
-         unmount <workspace>          (Dirty unless committed or --discard)
+         unmount <workspace>          (destructive, including while Commit runs)
 
  list [--sandbox S]                   (the handles, from records)
 ```
@@ -42,7 +42,7 @@ The `workspace` calls: list mounted Workspaces, mount a Branch as a writable tre
 | [`workspace.exec`](#workspaceexec) | `{ exit_code, stdout, stderr }` (+ `output_held` when set) | `work` |
 | [`workspace.cancel`](#workspacecancel) | `{ signal }`, `{ already_ended }` or `{ unknown }` | `work` |
 | [`workspace.commit`](#workspacecommit) | `{ commit }` | `work` |
-| [`workspace.unmount`](#workspaceunmount) | `{ ok }` | `admin` |
+| [`workspace.unmount`](#workspaceunmount) | `{ ok, outcome, warning, ... }` | `admin` |
 | [`workspace.status`](#workspacestatus) | `{ changes }` | `work` |
 
 A Workspace is named by its handle `<sandbox>:<name>`, the `workspace`
@@ -57,17 +57,21 @@ Sandbox holds at most 16 Workspaces
 Under a folder scope, `mount` takes only `main`, mounted as the Branch
 `<namespace>.main`, and no `force` (`out of scope: force`): it would close
 Workspaces outside the scope; `exec` starts the command in the scope's folder (a
-prefix, not confinement); and every call but `mount` needs a Workspace of the
-scope's project, mounted on a Branch `<namespace>.<name>` when the scope has a
-Branch namespace, else it is refused `out of scope: workspace`
+prefix, not confinement); `list` and `doctor` are outside every scope and are
+refused `out of scope: workspace.list` or `out of scope: workspace.doctor`; and
+every other call needs a Workspace of the scope's project, mounted on a Branch
+`<namespace>.<name>` when the scope has a Branch namespace, else it is refused
+`out of scope: workspace`
 ([`guard/scope.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/scope.rs)).
 
 On `lima`, `mount`, `commit`, `unmount` and `status` go from the caller
 straight to the Sandbox's daemon; `exec` and `cancel` go through the
 machine's worker. On `docker` every call goes through its worker. A call
 routed to a machine that is not ready is refused `Unavailable` with
-`fix: layerfs machine start <machine>` (a worker of another build too:
-that start replaces it and keeps its Sandboxes); no other call starts a
+`fix: layerfs machine start <machine>`. One routed to a worker of another
+build is refused `Unavailable` with no `fix`: its message names
+`layerfs machine start <machine>` with the CLI meant, which replaces the
+worker and closes the Sandboxes on the machine. No other call starts a
 machine.
 
 ### workspace.list
@@ -98,9 +102,9 @@ Node    await layerfs.workspace.list({ sandbox, project, by, limit, cursor })
 | call | pages by `limit` and `cursor`; writes one call-log line; MCP `work` |
 
 The handle of every mounted Workspace, to find one again. For a Sandbox on
-the host machine or one reached directly, the list reads the home's
-Workspace records; for every other ready machine it asks that machine's
-worker once for the records it keeps ([`src/list.rs`](../../../../control/crates/layerfs-workspace/src/list.rs)).
+the host machine, the list reads the home's Workspace records; for every
+other ready machine it asks that machine's worker once for the records it
+keeps ([`src/list.rs`](../../../../control/crates/layerfs-workspace/src/list.rs)).
 
 The long form adds the Workspace instance `id`, the one `workspace mount`
 and `sandbox get` answer. Mounting again under the same name gives a new
@@ -114,7 +118,7 @@ A Sandbox whose machine, or which itself, is not ready is named in
 `reason` (`timeout`, `busy`, `lost`, or `refused` with its refusal in
 `message`). With `--project` or `--by`, a Sandbox that is not ready is
 named only when it may hold a Workspace they select: one whose records the
-home keeps (on the host machine, or reached directly) and none of which
+home keeps (on the host machine) and none of which
 match is left out, so another caller's lost Sandbox does not appear; one
 whose records a worker keeps is still named, as its records were not read.
 `workspace list` with no filter and `sandbox list` name every one. Rows carry no state: `workspace status` and `sandbox get` ask
@@ -192,13 +196,13 @@ The long form adds `outcome` (`mounted`), `branch`, `commit` (the Commit it
 stands on; on a fresh fork, the publication it was forked at), `base_layer`,
 `root`, `id` (the 64-hex Workspace id) and `namespace`.
 
-**Records layout 4.** A Sandbox is bound to no project: the mount names
+**Records layout 5.** A Sandbox is bound to no project: the mount names
 it. When the Sandbox runs no daemon of the project's Store, the mount starts
 one there first ([`route/place.rs`](../../../../control/crates/layerfs-sandbox/src/route/place.rs)):
-under the home lock it records the daemon's entry `starting` (so the Store
-is in use from then on), starts the daemon with the Sandbox's K (its
-`--workspaces`, else its machine's, else 16), and records it `started` once
-the daemon answers. A recorded daemon is looked at once by the rule of
+under the home lock it records the daemon's entry (so the Store is in use
+from then on), starts the daemon with the Sandbox's K (its `--workspaces`,
+else its machine's, else 16), and records that K once the daemon answers.
+A recorded daemon is looked at once by the rule of
 [daemon liveness](../../control/sandboxes/README.md) (one-root §3.4a). A gone one is closed first, with its Workspaces,
 whatever their overlays hold (nothing refuses because an overlay holds
 changes: Workspaces are ephemeral): its recorded process is ended if that
@@ -233,7 +237,7 @@ existing empty directory the caller owns: checked (and resolved to its real
 path) before any effect and sent as `Request::AttachWith`'s `target`; the
 daemon neither makes nor removes it, and the Workspace's record keeps the
 path. A host daemon is started with `DaemonSetup::idle_exit` (60 s, the
-guard `sandbox/host/serve.lock`, which placement and the mount hold): with
+guard `sandbox/.host.lock`, which placement and the mount hold): with
 no bound Workspace for that long it ends itself, writing
 `LAYERFS_DAEMON_IDLE_EXIT` to its log. Like any daemon, a gone host daemon
 (it ended itself idle, crashed or was killed) holds neither its Store nor its machine, whatever Workspace
@@ -314,19 +318,9 @@ mounted.
 `--writeback` (opt-in, default off) mounts the Workspace with the kernel's
 FUSE writeback cache: a `write()` returns once the kernel's page cache holds
 it, and the kernel writes it out to the Workspace later. `close`, `fsync`,
-a Commit, `workspace status` and a normal unmount write it out first; a
-discard unmount drops what is not yet written out. A write the Workspace
-refused at write-out is reported at the writer's `close` or `fsync` and
-refuses the next Commit `Failed`. When a Commit, status or normal unmount
-meets a failed write-out while writing out, it fails closed: nothing is
-published or unmounted, and once the failing write-outs are over the next
-Commit proceeds (a file still being written out when one Commit refused can
-refuse one more; [FUSE](../../engine/kernel-routes/fuse.md#writeback-mounts)).
-While such a failure has not refused a Commit, a normal unmount refuses
-`Failed` and leaves the Workspace mounted: `workspace commit` reports it
-once and publishes nothing, after which the unmount can follow.
-`unmount --discard` and `--force` do not write out and still end the
-Workspace. A merged Commit that changes a file the
+a Commit and `workspace status` can write it out. A failed write-out
+is reported to the writer and can refuse the next Commit. Unmount can
+discard cached writes even after a write-out failure. A merged Commit that changes a file the
 kernel still references is refused `Busy`. The worker frame carries
 `writeback` only when true; the daemon client then sends
 `Request::AttachWith { token, writeback: true }` instead of
@@ -334,9 +328,9 @@ kernel still references is refused `Busy`. The worker frame carries
 Status receipt (`selected` bit `1 << 16`); the Workspace's record does not
 store it. The daemon refuses it `Unsupported` where it serves Workspaces
 over NFS (macOS `macos-host`) or the kernel does not offer the capability,
-with no fallback, and releases the bind first; a bind it cannot release
-(the Workspace has changes) is `released: false`, and the refusal then names
-the Workspace (`next.workspace`) and a `fix` that ends it with a forced
+with no fallback. It tries to release the binding before replying. If release
+fails, the refusal reports `released: false`, names the Workspace
+(`next.workspace`), and gives a `fix` that ends it with a forced
 `sandbox remove` (none in the host environment, which `sandbox remove` never
 removes), since no Workspace handle names an unmounted, unrecorded
 Workspace.
@@ -346,14 +340,14 @@ control code but `Unknown`: the kernel mount failed, as when `fusermount3`
 cannot determine the caller's username; the name's mount point is still
 there; its mount lane is full) leaves the Workspace the call just bound
 never mounted: no kernel mount exists, nothing was written to it and no
-`workspace/<id>.json` records it. The call sends one discarding `Unmount`
+`workspace/<id>.json` records it. The call sends one `ReleaseUnattached`
 for it on the same connection, which releases the bind and its overlay, and
 answers `Failed` with the daemon's own message and `detail.phase`
 ([`machine/mount_failure.rs`](../../../../control/crates/layerfs-workspace/src/machine/mount_failure.rs)):
 a control code is not a call's, so the daemon's `Busy` for a mount point in
-use stays `Failed`. An unmount refused `Missing` at its admission found
+use stays `Failed`. A release refused `Missing` at its admission found
 nothing bound (the daemon holds no such Workspace) and answers the same.
-When that unmount is refused otherwise or fails, it is not sent
+When that release is refused otherwise or fails, it is not sent
 again: the Workspace stays bound, and the refusal says so, names it
 (`next.workspace`), reports the release failure (preserving `attempted:
 true` if the unmount's outcome was not settled) and says how the binding
@@ -369,7 +363,7 @@ refusal says so and names it (`next.workspace`).
 | `Exists` | a Workspace of that name is mounted in the Sandbox | `fix` names `--name` |
 | `InvalidInput` | the Branch is `main`, or its default name is empty or reserved; both or neither of `--sandbox` and `--host`; `--path` or `--allow-other` without `--host`, or a `--path` that is not an existing empty directory the caller owns (each before any effect) | `fix`: `layerfs branch fork <project> <name> main` for `main` |
 | `Capacity` | the Store's daemon in the Sandbox already holds K Workspaces (16 unless `--workspaces` or the machine's setting says otherwise) | a host mount's `fix` raises the host machine's `--workspaces` |
-| `Failed` | the daemon refused the attach and the new Workspace, never mounted, was released by one discarding `Unmount` (above), in the daemon's own words: as when the name's mount point is still there (a forced unmount's leftover; refused before any kernel effect, [`kernel.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/kernel.rs)); or the Workspace stays bound instead, when that release was refused or failed or the attach's outcome is not known, which the message says | for a mount point still there, mount under another `--name` (a daemon start clears leftover empty points); when a Workspace stays bound, `next.workspace` names it, and a refused or failed release adds `fix: layerfs sandbox remove <sandbox> --force` in a Sandbox |
+| `Failed` | the daemon refused the attach and the new Workspace, never mounted, was released by one `ReleaseUnattached` (above), in the daemon's own words: as when the name's mount point is still there (a forced unmount's leftover; refused before any kernel effect, [`kernel.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/kernel.rs)); or the Workspace stays bound instead, when that release was refused or failed or the attach's outcome is not known, which the message says | for a mount point still there, mount under another `--name` (a daemon start clears leftover empty points); when a Workspace stays bound, `next.workspace` names it, and a refused or failed release adds `fix: layerfs sandbox remove <sandbox> --force` in a Sandbox |
 | `Unsupported` | `--host` on Windows or as root, and `--host --writeback` or `--allow-other` on macOS (NFS), each before any effect; `--allow-other` when `/etc/fuse.conf` lacks `user_allow_other` (the daemon's refusal at `attach:allow-other`, before any kernel effect: add the line, then mount again); `--writeback` on a Sandbox that serves its Workspaces over NFS (refused by the caller from the Sandbox's record, before any daemon starts or anything is bound, [`route/send.rs`](../../../../control/crates/layerfs-workspace/src/route/send.rs)), or where the kernel does not offer the writeback cache (the daemon's refusal); a Sandbox of an earlier build (layout 3) | mount without `--writeback`; remove and create an earlier build's Sandbox |
 | `NotFound` | no such Sandbox, project or Branch (the daemon's lookup, [`bind/run.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/run.rs)) | |
 | `Busy` | `--host`, and this host's daemon of the Store runs another build than the daemon beside this CLI and serves Workspaces; nothing is ended ([`route/place.rs`](../../../../control/crates/layerfs-sandbox/src/route/place.rs) `busy`) | next `workspaces` names them; no `fix`: unmount them, or mount with `--force` to close them |
@@ -424,7 +418,7 @@ descendant still holds either open when that limit ends, the pipes are closed,
 the answer sets `output_held: true`, and output written after the limit is not
 returned. Background descendants are not signalled when `workspace.exec`
 answers: they keep running in the Sandbox and can be ended with
-`workspace.cancel`, `workspace.unmount --force` or `sandbox.remove` (on
+`workspace.cancel`, `workspace.unmount` or `sandbox.remove` (on
 `macos-host`, a descendant that calls `setsid` escapes the command's process
 group). Because the stdout and stderr pipes close when `output_held` triggers,
 an unredirected background command that writes to either stream later receives
@@ -442,13 +436,11 @@ LayerFS makes every exec id (`exec-` and 16 hex digits); `--progress` sends
 `{"phase":"start","done":0,"total":1,"exec":"exec-…"}` before the command
 starts: the id `workspace cancel --exec` takes. While the command runs, its
 record `sandbox/<name>/workspace/<id>/exec/<exec id>.json` lets any process
-cancel it, makes `unmount` and `sandbox remove` refuse `Busy` unless
-`--force`, and is what `sandbox get` lists under the Workspace's `running`,
+cancel it. Unmount stops the command. Sandbox removal refuses a running
+command unless forced. The record appears in `sandbox get` under `running`,
 with the call's log tag and the command's program; a non-detached record whose
 owner process is gone is ended and removed by the next call that finds it, while
-a `detached` record stays active while its descendants run (or on a
-`machine:<name>` route until `workspace.cancel`, `unmount --force` or
-`sandbox.remove` settles it on the worker)
+a `detached` record stays active while its descendants run
 ([`record/exec.rs`](../../../../control/crates/layerfs-sandbox/src/record/exec.rs)).
 There is no timeout, no implicit Commit and no automatic unmount.
 
@@ -539,22 +531,32 @@ $ layerfs workspace cancel tests:agent
 
 Commit a Workspace's changes to its Branch.
 
+To recover even if the caller dies, generate and save an attempt before
+the call. Otherwise the client generates one. After a lost reply look up
+`layerfs commit get <project> --attempt <attempt>`. An uncertain reply
+reports this call's attempt. When local installation fails after publication,
+the refusal carries the original Commit ID in `detail.published`. A match identifies the stored Commit even
+after the Branch moves. No match can also mean the call is still running
+or there was nothing to publish. Never replay the request on that basis.
+
 ```text
-CLI     layerfs workspace commit <workspace> [-m msg] [--expected C] [--force]
-Node    await layerfs.workspace.commit(workspace, { message, expected, force })
+CLI     layerfs workspace commit <workspace> [-m msg] [--expected C] [--attempt <attempt>] [--force]
+Node    await layerfs.workspace.commit(workspace, { message, expected, attempt, force, on_progress })
 ```
 
 | Argument | Kind | Rule |
 | --- | --- | --- |
 | `workspace` | text | the handle `<sandbox>:<name>` that `workspace mount` answers |
 | `message` option | text | the Commit message; `-m` in the shell |
+| `attempt` option | name | a fresh random 16-byte ID as 32 hexadecimal digits. Use it once per call. |
+| `on_progress` option | function | receives the `commit` event with `attempt` before dispatch |
 | `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit |
-| `force` option | bool | commit over a head that moved since the mount instead of merging with it |
+| `force` option | bool | replace the head observed during this call without merging. A further head change before publication returns `Conflict`, even without `expected` |
 
 | Answer | Keys |
 | --- | --- |
-| short | `commit`; when set: `unchanged`, `merged`, `overwritten`, `overwritten_count`, `displaced` |
-| long | `commit, unchanged, merged, overwritten, overwritten_count, outcome, branch, parent, root, message, created_at, merged_from, displaced, timings` |
+| short | `commit`; when set: `unchanged`, `merged`, `overwritten`, `overwritten_count`, `displaced`, `warning` |
+| long | `commit, unchanged, merged, overwritten, overwritten_count, outcome, branch, parent, root, message, created_at, merged_from, displaced, warning, timings` |
 | `overwritten[]` short | each a `path` |
 | call | writes one call-log line; MCP `work` |
 
@@ -624,10 +626,10 @@ Commit's time goes, not on every Commit. The short form is not traced.
 
 | Refusal | When |
 | --- | --- |
-| `Conflict` | a path conflicts, or the head is not `--expected`; nothing is committed. It carries `commit` (the head), `conflicts` (the first 20 paths) and `conflicts_count`. A conflicted merge is installed in the Workspace, which then follows the new head: the message says so and names both ways on, for example "the head moved and 2 file(s) conflict with this Workspace; nothing was committed. The Workspace now holds the merge with the new head (commit): the head's changes, and conflict markers in 2 of them. Fix those files and commit again, or unmount with --discard and mount again at the head to redo the change there". `detail.merged` is true then and `detail.markersWritten` counts the files given marker blocks (a binary, too-large, type or mode conflict keeps one side's version unmarked); `detail.markers` is true only for a Commit refused because marker blocks an earlier merge left remain ("1 file(s) still contain conflict markers from an earlier merge; nothing was committed. Remove every marker block and commit again, or unmount with --discard and mount again at the head to redo the change there"), when no merge ran |
+| `Conflict` | a path conflicts, or the head is not `--expected`; nothing is committed. It carries `commit` (the head), `conflicts` (the first 20 paths) and `conflicts_count`. A conflicted merge is installed in the Workspace, which then follows the new head: the message says so and names both ways on, for example "the head moved and 2 file(s) conflict with this Workspace; nothing was committed. The Workspace now holds the merge with the new head (commit): the head's changes, and conflict markers in 2 of them. Fix those files and commit again, or unmount and mount again at the head to redo the change there". `detail.merged` is true then and `detail.markersWritten` counts the files given marker blocks (a binary, too-large, type or mode conflict keeps one side's version unmarked); `detail.markers` is true only for a Commit refused because marker blocks an earlier merge left remain ("1 file(s) still contain conflict markers from an earlier merge; nothing was committed. Remove every marker block and commit again, or unmount and mount again at the head to redo the change there"), when no merge ran |
 | `InvalidInput` | an `--expected` prefix several Commits start with (`matches`) |
 | `Busy` | another control operation runs on the Workspace ([`workspace/registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs)); or, `--writeback`, a file open for writing was renamed or linked while the Commit wrote out cached data: nothing was published, commit again; or the head moved again during the Commit and changed a file this Commit changed too, one of whose versions is past the 1 MiB the publication lane merges and within the 8 MiB the merge before it merges, and whose first 8,000 bytes are text (`LaneText`, #1265): nothing was published, commit again and the merge before the lane decides it |
-| `Unknown` | an earlier Commit's outcome was unknown or its install failed, and the one resolution this Commit ran first did not settle it (`detail.phase: "admission"`, the reason in `detail`): the daemon keeps that custody and refuses new Commits; or the reply was lost |
+| `Unknown` | Publication could not be confirmed. Look up the attempt ID. An absent result remains inconclusive. No subsequent Commit or unmount repairs this attempt. |
 
 After an uncertain Commit read `commit list` (a new head?) and
 `workspace status`. A lost reply does not remove a published Commit.
@@ -639,119 +641,38 @@ $ layerfs workspace commit tests:agent -m 'test output'
 
 ### workspace.unmount
 
-End a Workspace.
+Permanently destroy this Workspace. Commit first to preserve changes.
+Unmount revokes this Workspace, attempts detach, then stops its commands.
+A refusal before revocation leaves commands running. Unmount can lose all uncommitted work, including
+writes still in the kernel cache. It does not publish or repair a Commit.
 
 ```text
-CLI     layerfs workspace unmount <workspace> [--discard] [--force]
-Node    await layerfs.workspace.unmount(workspace, { discard, force })
+CLI     layerfs workspace unmount <workspace>
+Node    await layerfs.workspace.unmount(workspace)
 ```
 
-| Argument | Kind | Rule |
-| --- | --- | --- |
-| `workspace` | text | the handle `<sandbox>:<name>` that `workspace mount` answers |
-| `discard` option | bool | drop its uncommitted changes |
-| `force` option | bool | cancel its running commands and abort its connection; drops uncommitted changes, with or without `discard` |
+This is a breaking change. Remove `--discard` and `--force` and their SDK
+options. Both are rejected. Review scripts that relied on a bare unmount
+to protect dirty work or to refuse a running command. To preserve changes,
+quiesce writers and check the Commit result before calling unmount.
+If cleanup is held, repeat unmount with the original Workspace ID. Only
+a confirmed Store refusal permits resuming the release of its mount intent.
+A replacement with the old name is a different Workspace.
 
-| Answer | Keys |
-| --- | --- |
-| short | `ok` |
-| long | `ok, outcome, abort, detach, cleanup` |
-| call | writes one call-log line; MCP `admin` |
+Do not run unmount from an unconditional cleanup handler if losing edits
+would be unacceptable.
 
-Ends a Workspace: the daemon drains its requests, detaches the mount,
-closes its overlay connection and deletes its overlay file; the Branch's
-history stays. `--discard` drops uncommitted changes instead of refusing
-`Dirty`. A write a program finished before the call is an uncommitted change
-even while its file is open; one made while the unmount runs can be lost.
-A change through a memory map counts once the program syncs or unmaps it, or
-ends: while it is mapped the unmount is refused `Busy`, but one unmapped at the
-moment the unmount runs can be lost. `--force` cancels each running command first, then one abort write
-ends the connection (also after a normal unmount stalled); on the `macos-host` NFS
-route one forced client unmount takes its place. A forced unmount drops
-uncommitted changes as `--discard` does, with no `Dirty` refusal, whether
-or not `--discard` is given
-([`serve.rs`](../../../../control/crates/layerfs-workspace/src/machine/serve.rs)
-`unmount`). The long form's `outcome`
-is `unmounted` or `force_unmounted`, with a forced unmount's `abort`,
-`detach` and `cleanup`.
+An Active or Broken Workspace can be destroyed during Commit. Revocation
+closes admission for that instance. A transaction already authorized may
+still publish. An unknown Commit stays unknown. Check the attempt ID with
+`commit get --attempt`. Absence is inconclusive while a publisher can run.
 
-The machine writes `workspace/<id>.unmount` before it calls the daemon and
-records the outcome after, so a repeated unmount answers what the first one
-established without dialling again. The one exception is a record the daemon
-answered `Retained` at stage `Detach`: its export is still held and one
-forced client unmount finishes it, so `--force` may replace that record with
-a forced attempt. A forced attempt whose detach did not happen, refused
-`busy` (#538) or failed otherwise (#1230), is sent to the daemon again by
-the next call, which asks for that detach once more only when it can: a
-FUSE detach refused `busy`, on a later unmount or force; an NFS client
-unmount, on a later `--force`, when its helper answered with its own exit
-status rather than being killed at its deadline. Every `Retained` refusal's message ends with the
-custody's own words: for an NFS client unmount, what `umount` printed, and
-after a macOS kernel refusal (`Operation not permitted`) where its cause is
-logged ([NFS](../../engine/kernel-routes/nfs.md), #1243).
-These refusals, made before anything was torn down, are
-not recorded, so the next call is sent to the daemon again: `Busy`, `Dirty`,
-`unmount:drain`, `unmount:flush`, `unmount:writeback`, and a refusal for retained Commit
-custody (`Unknown`, `detail.phase` `admission`, or `force:custody` with
-`--force`), which `workspace commit` can resolve. Other refusals are still
-recorded and answered again, some made before any teardown among them. A
-Workspace the daemon no longer knows answers `ok`
-([`unmount_guard.rs`](../../../../control/crates/layerfs-sandbox/src/record/unmount_guard.rs)).
-A Workspace whose daemon no longer runs is not unmounted by any daemon,
-but its Workspace record stays on the machine. Unmounting it by its path
-or name, or by its id (`<sandbox>:<id>`, the handle `workspace list`
-shows for a record with no name), closes it instead, when the Sandbox's environment runs and no
-daemon of that Store runs there: none is recorded (the daemon ended and
-its record went), or the recorded daemon is gone ([daemon
-liveness](../../control/sandboxes/README.md); a busy one runs, and the
-unmount goes to it). A Sandbox whose environment is gone
-keeps its `NoSuchSandbox` refusal (`sandbox remove` reclaims it). The
-forgetting is settled as an unmount is, under the Sandbox folder's guard:
-an unmount of it still in flight answers as its record says; its commands
-refuse it `Busy` (`running`), or with `--force` are cancelled first
-(`Unknown` when a cancel is not confirmed). The overlay the gone daemon
-left of it (`<daemon folder>/overlay/<namespace>.sqlite`) goes with it,
-with its journal files, whatever it holds: no daemon can commit its changes
-any more, and no `Dirty` and no `--discard` is asked for. On a
-process Sandbox (every macOS one, and the host environment on Linux, the
-rule the next placement uses) its mount point, if this kernel's mount
-table still holds it (matched by its path, or its folder's real path and
-its name; the point itself is never resolved), refuses it `Busy`, naming
-the point (`mounted`), with the `fix` `layerfs workspace unmount
-<sandbox>:<name> --force`, and with `--force` is taken off as the next
-placement would take it off (`umount -f` on macOS; on Linux its FUSE
-connection is ended, then `fusermount3 -uz`). A `--path` folder that a newer
-Workspace record names too is left alone: what is mounted there is that
-one's. On a namespaces Sandbox, whose mounts this process cannot see, the
-point is forced off inside the environment, as that placement does. Then,
-under the Sandbox lock, its commands' output files, its overlay, the unmount
-record and lease beside its record (`workspace/<id>.unmount`,
-`.unmount-lock`), its folder `workspace/<id>/` with any command record, and last its record go, and it answers
-`unmounted`. The mount folder itself stays (a host `--path` folder is the
-caller's), and so does the gone daemon's own record: the next placement of
-its Store closes it with its other Workspaces, and in the host environment
-a Store call that finds the Store free does ([sandboxes](../../control/sandboxes/README.md)).
-On a PostgreSQL Store the mount rows the dead daemon held stay until
-`layerfs store repair-mount-holders` clears them. It never removes a
-record of another Store, and nothing while the Store's daemon runs
-([`discovery.rs`](../../../../control/crates/layerfs-sandbox/src/record/discovery.rs)
-`forget_orphan`). An unmount needs no open Store: a sqlite Store of an
-older format, which this build refuses to open, does not refuse it on
-either side (`store upgrade` is not needed first;
-[`send.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/send.rs)
-`opened_for`).
-
-| Refusal | When |
-| --- | --- |
-| `Dirty` | uncommitted changes and no `--discard`: `changes` (the first 20 entries, as `status` lists them), `changes_count`, `pending_merge`, and a `fix` naming `workspace commit`; while a Commit runs or its merge is pending, what it holds is not listed: the message says `or more`, or that the changes could not be listed, with no `changes_count`; never for a Workspace whose daemon is gone (it is closed with its overlay) |
-| `Busy` | without `--force`, commands run (foreground or detached background descendants; `running`, the exec ids; for a named Workspace a `fix` of `layerfs workspace cancel <sandbox>:<name>`); another unmount is in progress; a process holds the mount (`detail.phase` `unmount:kernel`; the message keeps what the operating system said, without the advice macOS `umount` adds to use `diskutil`): what follows depends on the Sandbox's recorded route ([`send.rs`](../../../../control/crates/layerfs-workspace/src/route/send.rs) `held_fix`). Over NFS (`macos-host`) one forced client unmount ends the Workspace and leaves the holder running: the message says so and that it drops every uncommitted change, including any written after the refusal, and the `fix` is `layerfs workspace commit <workspace> && layerfs workspace unmount <workspace> --discard --force`, which keeps the changes made until the Commit (only the forced unmount when the call had `--discard`). Over FUSE the kernel refuses a forced detach while the holder lives (`Failed`, the Workspace stays mounted), and one forced attempt on a connection with no abort control (fusectl not mounted, `force:capability`) leaves the Workspace `Retained`, refusing every later unmount; so the message says to stop the holder and unmount again, and the `fix` names no `--force`: `layerfs workspace commit <workspace> # keeps the changes; once that process has stopped: layerfs workspace unmount <workspace>` (`layerfs workspace unmount <workspace> --discard # once that process has stopped` when the call had `--discard`) |
-| `Failed` | a `--writeback` Workspace without `--discard`: writing out failed (`phase: unmount:drain`), or a write refused at write-out has not yet refused a Commit (`phase: unmount:writeback`; its `fix` names `workspace commit`, which reports it once so that the unmount can follow, and `unmount --discard`, which drops it). A Workspace on a Mac host without `--discard`: the Mac's client did not write back what it holds, given up after 60 s (`phase: unmount:flush`; its `fix` names the same unmount once no program writes there, and `workspace commit` followed by `unmount --discard` when that is refused too). The Workspace stays mounted and the next call is sent again |
-| `Unknown` | the worker's answer was lost, or with `--force` a command's cancel was not confirmed (`running`): call `unmount` again, a recorded outcome is answered as it was. Or an earlier Commit's custody is unresolved (`detail.phase` `admission` or `force:custody`): nothing was unmounted; `workspace commit` runs its resolution |
-
-```console
-$ layerfs workspace unmount tests:agent
-{"ok":true}
-```
+Inspect `outcome` and `warning`. When supplied, `abort`, `detach`, `cleanup`
+and `commit` describe separate facts. Detached means the mount has gone.
+Cleanup may still hold resources while a worker exits. A failed or unknown
+detach is not success. Check the mount identity before retrying. Never
+reissue a request by name against a replacement. Mounting that name again
+creates a new Workspace and cannot recover uncommitted edits.
 
 ### workspace.status
 
@@ -765,7 +686,7 @@ Node    await layerfs.workspace.status(workspace, { path })
 | Argument | Kind | Rule |
 | --- | --- | --- |
 | `workspace` | text | the handle `<sandbox>:<name>` that `workspace mount` answers |
-| `path` option | text | list only changes under this folder of the Workspace; it filters within the same bounded read |
+| `path` option | text | list only changes under this folder of the Workspace, from its root (`src`, `/src` and `/src/` are one folder; `/` is the root); it filters within the same bounded read. A path with a part between its ends that no name can be (empty, `.`, `..`, over 255 bytes, or with a NUL or `\`: `./src`, `.`, `src/../lib`, `src//lib`) is refused `InvalidInput` before the Workspace is reached (#1646) |
 
 | Answer | Keys |
 | --- | --- |
@@ -791,7 +712,13 @@ gained Commits since the mount (a Commit will merge). `state` is left out
 when `ready`: `busy` with its `op` (`{name, phase, started_at}`: `mount` in
 `attach`, `commit` in `flush`, `publish` or `invalidate`, `unmount` in
 `close`) and `broken` with a `fix` after a failure, from the daemon's
-`activity`. The long form adds `branch`, `commit`, `base_layer`,
+`activity`. A broken Workspace comes first (#1426, #469): one whose FUSE mount a
+failed kernel request stopped (it answers every later request `EIO`) or whose
+overlay failed for good is `broken`, `reason: failed`, with
+`fix: layerfs workspace unmount <ws>`. Inspect the cause with
+`workspace doctor`. Broken Workspaces reject exec and Commit. Unmount
+permanently ends the instance. The long form adds
+`branch`, `commit`, `base_layer`,
 `branch_head`, `activity`, `overlay` (`{inode_count, entry_count}`),
 `pending_merge` and `writeback` (whether the mount's negotiated kernel
 profile has the writeback cache). For a writeback Workspace the call first
@@ -811,8 +738,7 @@ nothing is sent first: the answer says what runs
 ([`observe`](../../../../control/crates/layerfs-sandbox/src/route/daemon/workspace/status.rs)). `--path` narrows the answer within the same read. An inode change uses one
 visible name within the selection. Binding additions, removals and replacements
 are reported by the changed name; one that was taken away and given back is no
-change. So after a folder was moved away and back nothing is listed, an unmount
-passes without `--discard`, and a Commit made there would keep nothing but the
+change. So after a folder was moved away and back nothing is listed, and a Commit made there would keep nothing but the
 new modification times of the folders. `partial` also marks a path that was not
 found. While a Commit runs, its changes are listed until they are saved. The call
 changes nothing, is answered while a `sandbox create` or `remove` holds the
@@ -837,7 +763,7 @@ Node    await layerfs.workspace.changes(workspace, { path, limit, cursor })
 | Argument | Kind | Rule |
 | --- | --- | --- |
 | `workspace` | text | the handle `<sandbox>:<name>` that `workspace mount` answers |
-| `path` option | text | list only changes under this folder of the Workspace; it filters within each page and reads on past empty ones |
+| `path` option | text | list only changes under this folder of the Workspace, from its root, as `workspace status` takes it (a path with a part between its ends that no name can be is refused `InvalidInput`, also when the cursor carries it); it filters within each page and reads on past empty ones |
 | `limit` option | whole number | the most overlay rows one page reads, 1 to 1000 (default 100); fewer when the page would pass one control record |
 | `cursor` option | text | the `next_cursor` of the page before; it carries the Workspace and `--path` |
 
@@ -908,10 +834,10 @@ of an older build answers one status read with no `next_cursor`.
 
 ```text
 layerfs workspace doctor <sandbox>:<name>
-layerfs.workspace.doctor("sandbox>:<name")
+layerfs.workspace.doctor("<sandbox>:<name>")
 ```
 
-Check whether the daemon lists the Workspace, whether its root is mounted and whether it retains an uncertain outcome or custody.
+Check whether the daemon lists the Workspace, whether its root is mounted and whether it is broken or retains an uncertain outcome or custody: a broken Workspace (a mount a failed kernel request stopped, or an overlay that failed) is an error whose evidence names the cause (`broken`).
 
 The [finding contract](../../control/doctor/findings.md) defines status, rollup, evidence and
 remedies. `--detail` includes all checked nodes. In the CLI, `--fail-on`
@@ -937,3 +863,13 @@ Source: [`workspace.doctor`](../../../../api/crates/layerfs-api/src/families/wor
 - [sandbox family](sandbox.md), [commit family](commit.md), [branch family](branch.md).
 - [Daemon channel and exec](../../control/sandboxes/daemon-channel-and-exec.md), [bridge](../../engine/bridge/README.md).
 - [Errors and events](../calls/errors-and-events.md).
+
+A confirmed writeback publication whose local install was refused can finish
+by folding the capture back in the original call. The daemon returns Folded
+(tag 26) or MergeFolded (tag 27), retaining merge decisions. Workspace Commit
+returns its ordinary publication result and a `warning` that the local base
+did not advance. Unknown publication never takes this path.
+
+Workspace status includes the original broken cause as `warning` and the
+confirmed Commit ID as `published` when known. A pending second merge base
+is visible as `pending_merge` even if the local root did not change.

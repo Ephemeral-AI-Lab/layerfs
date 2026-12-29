@@ -9,7 +9,8 @@ use layerfs_history::{HistoryName, LayerStackId, NamedSnapshot};
 use layerfs_home::disk::{layout, paths};
 use layerfs_home::names::{ProjectRef, StoreName};
 use layerfs_home::reply::events::Events;
-use layerfs_protocol::sdk::SdkValue;
+use layerfs_home::reply::state::State;
+use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store::admin::open::args::OpenArgs;
 use layerfs_store::admin::open::service::with_service;
 use layerfs_store::admin::record::store::StoreRecord;
@@ -19,9 +20,11 @@ use layerfs_store::data::project::delete::run::{delete, Intent};
 use layerfs_store::data::project::delete::worker::admit_project;
 use layerfs_store::data::project::frame::DeleteAdmitFrame;
 use layerfs_store::data::project::init::sqlite::{add_project, ProjectAdd};
-use layerfs_store::Related;
+use layerfs_store::data::project::record::intent::{begin, DELETE};
+use layerfs_store::data::project::with_users;
+use layerfs_store::{Related, StoreUsers, LEASES};
 use layerfs_store_service::lookup;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -97,24 +100,46 @@ fn shop(tag: &str) -> Option<(PathBuf, OpenArgs, LayerStackId)> {
     Some((home, open, stack))
 }
 
-fn unused(_: &std::path::Path, _: &str) -> Result<(), layerfs_protocol::sdk::SdkRefusal> {
-    Ok(())
+struct LocalUsers;
+
+impl StoreUsers for LocalUsers {
+    fn related(&self) -> Related {
+        LEASES
+    }
+
+    fn machine_state(&self, _: &Path, _: &str) -> Result<State, SdkRefusal> {
+        unreachable!()
+    }
+
+    fn sandboxes_on(&self, _: &Path, _: &str) -> Result<Vec<String>, SdkRefusal> {
+        unreachable!()
+    }
+
+    fn store_idle_on(&self, _: &Path, _: &str, _: &str) -> Result<(), SdkRefusal> {
+        unreachable!()
+    }
+
+    fn nameless_fix(&self, _: &Path, _: &str, _: SdkRefusal) -> SdkRefusal {
+        unreachable!()
+    }
 }
 
 /// `project.delete shop/app` through the control-layer home path; the
 /// Sandbox check is a no-op here (that check has its own inventory test).
-fn remove(home: &std::path::Path) -> Result<SdkValue, layerfs_protocol::sdk::SdkRefusal> {
-    let mut sink = |_| {};
-    delete(
+fn remove(home: &Path) -> Result<SdkValue, SdkRefusal> {
+    let pin = begin(home, "shop", "app", DELETE, "mark")?.expect("project or retry");
+    let result = delete(
         home,
-        &mut Events::new(&mut sink),
+        &pin,
         &ProjectRef::parse("shop/app").unwrap(),
-        Related {
-            store_idle: unused,
-            store_idle_except: None,
-            can_remove_project: unused,
-        },
-    )
+        LocalUsers.related(),
+    );
+    if let Some(owner) = pin.claim() {
+        if !matches!(&result, Ok(value) if value.get_bool("home_entry_removed")) {
+            owner.finish(home, "shop", "app", None)?;
+        }
+    }
+    result
 }
 
 /// The live intents at the project scope.
@@ -377,5 +402,77 @@ fn an_unnamed_admission_names_the_project_for_a_later_refusal() {
     assert_eq!(entity.get_text("name"), Some("app"), "{refusal:?}");
     assert_eq!(intents(&open, stack).len(), 1, "only the test's own holder");
     release(&open, [7; 16]);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn killed_after_marker_reuses_pending_admission_and_finishes_once() {
+    use layerfs_store::data::project::delete::run::IntentState;
+    use layerfs_store_service::history::gc_admission::project_removal_at;
+    use layerfs_store_service::history::project_delete::{delete_stack_with, Deletion};
+    use nix::sys::signal::{raise, Signal};
+    use std::os::unix::process::ExitStatusExt;
+
+    const CHILD: &str = "LAYERFS_TEST_DELETE_MARKER_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let home = std::env::current_dir().unwrap();
+        let saved = Intent::read(&home, "shop", "app").unwrap().unwrap();
+        let record = StoreRecord::read(&home, "shop").unwrap().unwrap();
+        let open = OpenArgs::of_record(&home, "shop", &record).unwrap();
+        let row = project_removal_at(saved.stack, saved.op.unwrap(), Some("app"));
+        with_service(&open, |service| {
+            service.store.history().gc_register(&row).unwrap();
+            let result = delete_stack_with(&service.store, saved.stack, saved.deleted_ms, &row)?;
+            assert!(matches!(result, Deletion::Marked { .. }));
+            raise(Signal::SIGKILL).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        panic!("child returned from marker");
+    }
+
+    let Some((home, open, stack)) = shop("killed-marker") else {
+        return;
+    };
+    let saved = Intent {
+        store: "shop".to_owned(),
+        project: "app".to_owned(),
+        stack,
+        deleted_ms: 123,
+        attempt_ms: 120,
+        state: IntentState::Pending,
+        op: Some([17; 16]),
+    };
+    Intent::write(&home, &saved).unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "delete_store::killed_after_marker_reuses_pending_admission_and_finishes_once",
+        ])
+        .current_dir(&home)
+        .env(CHILD, "1")
+        .status()
+        .unwrap();
+    assert_eq!(status.signal(), Some(Signal::SIGKILL as i32));
+    assert_eq!(Intent::read(&home, "shop", "app").unwrap(), Some(saved));
+    assert_eq!(intents(&open, stack).len(), 1);
+    let result = remove(&home).unwrap();
+    assert!(result.get_bool("home_entry_removed"));
+    assert_eq!(result.get_int("deleted_ms"), Some(123));
+    assert!(intents(&open, stack).is_empty());
+    assert_eq!(Intent::read(&home, "shop", "app").unwrap(), None);
+    assert!(begin(&home, "shop", "app", DELETE, "mark")
+        .unwrap()
+        .is_none());
+    let mut sink = |_| {};
+    let refusal = with_users::delete(
+        &home,
+        &mut Events::new(&mut sink),
+        &ProjectRef::parse("shop/app").unwrap(),
+        &LocalUsers,
+    )
+    .unwrap_err();
+    assert_eq!(refusal.code, "NoSuchProject");
+    assert!(intents(&open, stack).is_empty());
     let _ = std::fs::remove_dir_all(&home);
 }

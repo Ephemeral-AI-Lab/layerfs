@@ -32,7 +32,18 @@ pub fn upgrade_sqlite(
     request: &UpgradeRequest<'_>,
     phase: &mut dyn FnMut(&'static str),
 ) -> Result<UpgradeReport, UpgradeError> {
-    crate::backend::sqlite::upgrade::run::upgrade(path, request, phase)
+    crate::backend::sqlite::upgrade::run::upgrade(path, None, request, phase)
+}
+
+/// Like [`upgrade_sqlite`], checking the caller's Store binding in the upgrade
+/// transaction before accepting a current Store or changing an older one.
+pub fn upgrade_sqlite_bound(
+    path: &Path,
+    binding: &[u8],
+    request: &UpgradeRequest<'_>,
+    phase: &mut dyn FnMut(&'static str),
+) -> Result<UpgradeReport, UpgradeError> {
+    crate::backend::sqlite::upgrade::run::upgrade(path, Some(binding), request, phase)
 }
 
 /// Upgrades the PostgreSQL Store in `schema` at `url` in place: connect and

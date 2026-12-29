@@ -56,6 +56,87 @@ fn code(name: &str, args: SdkValue) -> String {
 }
 
 #[test]
+fn dispatch_rules_match_the_original_call_sets() {
+    const HOST_ROUTE: [&str; 26] = [
+        "file.read",
+        "file.stat",
+        "file.list",
+        "file.glob",
+        "file.grep",
+        "file.history",
+        "file.blame",
+        "file.write",
+        "file.edit",
+        "file.mkdir",
+        "file.rm",
+        "file.cp",
+        "file.mv",
+        "file.apply",
+        "commit.get",
+        "commit.list",
+        "commit.diff",
+        "branch.get",
+        "branch.list",
+        "branch.fork",
+        "branch.remove",
+        "branch.merge",
+        "branch.publish",
+        "project.stats",
+        "project.hide_path",
+        "store.get",
+    ];
+    const STOPPABLE: [&str; 7] = [
+        "store.move",
+        "store.compact",
+        "store.upgrade",
+        "backup.create",
+        "backup.restore",
+        "project.init",
+        "project.export",
+    ];
+
+    const CANCELLABLE: [&str; 10] = [
+        "home.doctor",
+        "machine.doctor",
+        "store.doctor",
+        "sandbox.doctor",
+        "project.doctor",
+        "backup.doctor",
+        "workspace.doctor",
+        "store.verify",
+        "project.verify",
+        "backup.test_write",
+    ];
+
+    let calls = layerfs_api::calls();
+    for expected in HOST_ROUTE.into_iter().chain(STOPPABLE).chain(CANCELLABLE) {
+        assert!(
+            calls.iter().any(|c| c.name() == expected),
+            "missing {expected}"
+        );
+    }
+    for call in calls {
+        let name = call.name();
+        let key = name.as_str();
+        let cooperative = STOPPABLE.contains(&key);
+        let cancellable = CANCELLABLE.contains(&key);
+        assert_eq!(call.host_route(), HOST_ROUTE.contains(&key), "{name}");
+        assert_eq!(call.handles_stop(), cooperative || cancellable, "{name}");
+        assert_eq!(layerfs_api::is_stoppable(key), cooperative, "{name}");
+        assert_eq!(layerfs_api::is_cancellable(key), cancellable, "{name}");
+    }
+    for name in [
+        "missing",
+        "missing.doctor",
+        "file.missing",
+        "store.verify.extra",
+    ] {
+        assert!(!layerfs_api::is_stoppable(name));
+        assert!(!layerfs_api::is_cancellable(name));
+    }
+}
+
+#[test]
 fn each_family_holds_its_own_calls_and_names_are_unique() {
     // which calls exist is the contract test's to say (`tests/contract.rs`
     // compares the table with the frozen spec); no count is pinned here
@@ -379,6 +460,61 @@ fn sandbox_family() {
             format!("InvalidInput: no call named `{gone}`")
         );
     }
+}
+
+#[test]
+fn workspace_status_and_changes_check_their_path() {
+    // #1646: a folder from the root, `/` at its ends trimmed as the daemon
+    // does; a part no name can be matched no change and answered none
+    let refused = |answer: &str| answer.starts_with("InvalidInput: `path` is a folder");
+    let reached = |answer: &str| answer.starts_with("NotFound: no Sandbox named tests");
+    let long = format!("src/{}", "a".repeat(256));
+    let longest = format!("src/{}", "a".repeat(255));
+    for name in ["workspace.status", "workspace.changes"] {
+        let with = |path: &str| {
+            let args = map(&[("workspace", t("tests:dev")), ("path", t(path))]);
+            code(name, args)
+        };
+        let unmatched = ["./src", ".", "..", "src/.", "src/../src", "a//b", "/./"];
+        let names = ["/src/./", "src/a\0b", "src\\lib", long.as_str()];
+        for path in unmatched.into_iter().chain(names) {
+            let answer = with(path);
+            assert!(refused(&answer), "{name} {path}: {answer}");
+        }
+        let folders = ["src", "/src", "/src/", "src/lib", "//src", "src//", "/", ""];
+        let names = [longest.as_str(), "src/.a", "..."];
+        for path in folders.into_iter().chain(names) {
+            let answer = with(path);
+            assert!(reached(&answer), "{name} {path}: {answer}");
+        }
+    }
+    // the path a `workspace.changes` cursor carries is checked the same way,
+    // and a different explicit path is refused as before
+    let cursor = |path: &str| {
+        let fields = [("workspace", t("tests:dev")), ("path", t(path))];
+        layerfs_home::reply::cursor::make("workspace.changes", t("i0"), &fields)
+    };
+    let resumed = |carried: &str, path: Option<&str>| {
+        let cursor = t(&cursor(carried));
+        let mut args = vec![("workspace", t("tests:dev")), ("cursor", cursor)];
+        args.extend(path.map(|path| ("path", t(path))));
+        code("workspace.changes", map(&args))
+    };
+    let carried = [
+        ("./src", None),
+        ("./src", Some("./src")),
+        ("src\\lib", None),
+    ];
+    for (carried, path) in carried {
+        let answer = resumed(carried, path);
+        assert!(refused(&answer), "{carried} {path:?}: {answer}");
+    }
+    for (carried, path) in [("src", None), ("src", Some("src")), ("/src/", None)] {
+        let answer = resumed(carried, path);
+        assert!(reached(&answer), "{carried} {path:?}: {answer}");
+    }
+    let other = resumed("src", Some("lib"));
+    assert!(other.contains("the cursor carries the filters"), "{other}");
 }
 
 #[test]

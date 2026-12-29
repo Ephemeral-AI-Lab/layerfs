@@ -166,33 +166,6 @@ pub(crate) fn history(key: &str) -> Result<&'static str, BackendError> {
         "lineage_reach_insert" => Ok(include_str!(
             "../../../sql/sqlite/history/lineage/reach_insert.sql"
         )),
-        "removal_totals" => Ok(include_str!(
-            "../../../sql/sqlite/history/removal/totals.sql"
-        )),
-        "removal_absorbed" => Ok(include_str!(
-            "../../../sql/sqlite/history/removal/absorbed.sql"
-        )),
-        "removal_reach" => Ok(include_str!(
-            "../../../sql/sqlite/history/removal/reach.sql"
-        )),
-        "removal_commit_lineage" => Ok(include_str!(
-            "../../../sql/sqlite/history/removal/commit_lineage.sql"
-        )),
-        "removal_layer_lineage" => Ok(include_str!(
-            "../../../sql/sqlite/history/removal/layer_lineage.sql"
-        )),
-        "removal_branches" => Ok(include_str!(
-            "../../../sql/sqlite/history/removal/branches.sql"
-        )),
-        "removal_commits" => Ok(include_str!(
-            "../../../sql/sqlite/history/removal/commits.sql"
-        )),
-        "removal_layers" => Ok(include_str!(
-            "../../../sql/sqlite/history/removal/layers.sql"
-        )),
-        "removal_stack" => Ok(include_str!(
-            "../../../sql/sqlite/history/removal/stack.sql"
-        )),
         "position_high_water" => Ok(include_str!(
             "../../../sql/sqlite/history/position/high_water.sql"
         )),
@@ -273,40 +246,6 @@ pub(crate) fn history(key: &str) -> Result<&'static str, BackendError> {
         "kept_node_seed" => Ok(include_str!("../../../sql/sqlite/gc/kept_node/seed.sql")),
         "kept_node_expand" => Ok(include_str!("../../../sql/sqlite/gc/kept_node/expand.sql")),
         "kept_node_page" => Ok(include_str!("../../../sql/sqlite/gc/kept_node/page.sql")),
-        "kept_node_roots" => Ok(include_str!("../../../sql/sqlite/gc/kept_node/roots.sql")),
-        "kept_node_kept_roots" => Ok(include_str!(
-            "../../../sql/sqlite/gc/kept_node/kept_roots.sql"
-        )),
-        "history_unreachable_count" => Ok(include_str!(
-            "../../../sql/sqlite/history/statistics/unreachable_count.sql"
-        )),
-        "history_remove_unreachable_totals" => Ok(include_str!(
-            "../../../sql/sqlite/gc/unreachable_removal/totals.sql"
-        )),
-        "history_remove_unreachable_commit" => Ok(include_str!(
-            "../../../sql/sqlite/gc/unreachable_removal/commit.sql"
-        )),
-        "history_remove_unreachable_layer" => Ok(include_str!(
-            "../../../sql/sqlite/gc/unreachable_removal/layer.sql"
-        )),
-        "history_remove_unreachable_branch" => Ok(include_str!(
-            "../../../sql/sqlite/gc/unreachable_removal/branch.sql"
-        )),
-        "history_remove_unreachable_stack" => Ok(include_str!(
-            "../../../sql/sqlite/gc/unreachable_removal/stack.sql"
-        )),
-        "history_remove_unreachable_lineage" => Ok(include_str!(
-            "../../../sql/sqlite/gc/unreachable_removal/lineage.sql"
-        )),
-        "history_remove_unreachable_commit_lineage" => Ok(include_str!(
-            "../../../sql/sqlite/gc/unreachable_removal/commit_lineage.sql"
-        )),
-        "history_remove_unreachable_absorbed" => Ok(include_str!(
-            "../../../sql/sqlite/gc/unreachable_removal/absorbed.sql"
-        )),
-        "history_remove_unreachable_reach" => Ok(include_str!(
-            "../../../sql/sqlite/gc/unreachable_removal/reach.sql"
-        )),
         _ => Err(BackendError::Integrity),
     }
 }

@@ -7,10 +7,11 @@ something the code does not do, it is [`fix`](fix.md).
 
 A pull request that changes only documentation (Markdown files, such as
 `AGENTS.md` and skill pages, and the pictures they show; a skill's script
-is code) needs no issue, no work inside LayerFS, no tag, no evidence, no
-trailers and no agent review.
+is code) needs no issue, tag, evidence, trailers or agent review.
 
-1. Edit it in a git checkout.
+1. Fork a LayerFS Branch and edit it with `layerfs file`. Never create or
+   use Git worktrees. If a skill or its mirror changed, run
+   `python3 tools/sync_skill_formats.py --check` in the Sandbox Workspace.
 2. Open the pull request with the `Tier:` line first, as every pull request
    ([review policy](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/policy/code-review.md#recording-the-tier)),
    and `Docs only` on the line after it.

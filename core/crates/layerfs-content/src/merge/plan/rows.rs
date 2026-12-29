@@ -39,7 +39,6 @@ pub(crate) struct ChangeWriter {
     count: u64,
     chunks: u64,
     chunk: Vec<u8>,
-    first: Vec<u8>,
 }
 
 impl ChangeWriter {
@@ -49,7 +48,6 @@ impl ChangeWriter {
             count: 0,
             chunks: 0,
             chunk: Vec::new(),
-            first: Vec::new(),
         }
     }
 
@@ -62,9 +60,6 @@ impl ChangeWriter {
         let name = name.as_bytes();
         if self.chunk.len() + name.len() + 11 > CHUNK_BYTES {
             self.flush(spill)?;
-        }
-        if self.chunk.is_empty() {
-            self.first = name.to_vec();
         }
         let length = u16::try_from(name.len()).map_err(|_| malformed())?;
         self.chunk.extend_from_slice(&length.to_be_bytes());
@@ -90,7 +85,8 @@ impl ChangeWriter {
             return Ok(());
         }
         let key = pair(self.parent, self.chunks);
-        spill.insert(FIRST, key, std::mem::take(&mut self.first))?;
+        let first = change_name(&mut Cursor(&self.chunk))?;
+        spill.insert(FIRST, key, first.to_vec())?;
         spill.insert(CHANGES, key, std::mem::take(&mut self.chunk))?;
         self.chunks += 1;
         Ok(())
@@ -103,8 +99,7 @@ impl ChangeWriter {
         counts: &mut PlanCounts,
     ) -> ContentResult<()> {
         self.flush(spill)?;
-        let mut header = self.count.to_be_bytes().to_vec();
-        header.extend_from_slice(&self.chunks.to_be_bytes());
+        let header = [self.count.to_be_bytes(), self.chunks.to_be_bytes()].concat();
         if spill.get(HEADER, single(self.parent))?.is_some() {
             return Err(ContentError::InvalidRecord("merge directory written twice"));
         }
@@ -118,12 +113,16 @@ type Change = (PathName, Option<u64>);
 /// A parent's change count and chunk count.
 type Header = (u64, u64);
 
+fn change_name<'a>(cursor: &mut Cursor<'a>) -> ContentResult<&'a [u8]> {
+    let length = u16::from_be_bytes(cursor.take(2)?.try_into().map_err(|_| malformed())?);
+    cursor.take(length as usize)
+}
+
 fn decode_changes(bytes: &[u8]) -> ContentResult<Vec<Change>> {
     let mut cursor = Cursor(bytes);
     let mut out = Vec::new();
     while !cursor.0.is_empty() {
-        let length = u16::from_be_bytes(cursor.take(2)?.try_into().map_err(|_| malformed())?);
-        let name = std::str::from_utf8(cursor.take(length as usize)?).map_err(|_| malformed())?;
+        let name = std::str::from_utf8(change_name(&mut cursor)?).map_err(|_| malformed())?;
         let binding = match cursor.byte()? {
             0 => None,
             1 => Some(cursor.number()?),
@@ -145,7 +144,7 @@ pub(super) struct PlanRows<'s, 'r> {
     memo: RefCell<Option<(u64, u64, Vec<Change>)>>,
     /// The last header asked for, absence included.
     header: RefCell<Option<(u64, Option<Header>)>>,
-    /// Fresh serials after `start` up to the last held; all of them when the
+    /// Fresh serials from `start` up to the last held; all of them when the
     /// window reached the end.
     fresh: RefCell<FreshWindow>,
 }
@@ -153,17 +152,15 @@ pub(super) struct PlanRows<'s, 'r> {
 /// A window of consecutive fresh serials and their ranks.
 #[derive(Default)]
 struct FreshWindow {
-    start: Option<u64>,
+    start: u64,
     serials: Vec<(u64, Option<usize>)>,
     complete: bool,
-    loaded: bool,
 }
 
 impl FreshWindow {
     /// Whether the window decides `serial`.
     fn covers(&self, serial: u64) -> bool {
-        self.loaded
-            && self.start.is_none_or(|start| serial > start)
+        serial >= self.start
             && (self.complete || self.serials.last().is_some_and(|(last, _)| serial <= *last))
     }
 }
@@ -196,10 +193,9 @@ impl<'s, 'r> PlanRows<'s, 'r> {
             let start = serial.checked_sub(1);
             let keys = self.spill.keys_after(FRESH, start.map(single))?;
             *window = FreshWindow {
-                start,
+                start: serial,
                 complete: keys.len() < 64,
                 serials: keys.iter().map(|key| (first(key), None)).collect(),
-                loaded: true,
             };
         }
         let Ok(index) = window
@@ -211,13 +207,15 @@ impl<'s, 'r> PlanRows<'s, 'r> {
         if let Some(rank) = window.serials[index].1 {
             return Ok(Some(rank));
         }
-        let bytes = self
+        let rank = self
             .spill
-            .get(FRESH, single(serial))?
+            .read(FRESH, single(serial), |bytes| {
+                let mut cursor = Cursor(&bytes);
+                let rank = usize::try_from(cursor.number()?).map_err(|_| malformed())?;
+                cursor.end()?;
+                Ok(rank)
+            })?
             .ok_or_else(malformed)?;
-        let mut cursor = Cursor(&bytes);
-        let rank = usize::try_from(cursor.number()?).map_err(|_| malformed())?;
-        cursor.end()?;
         window.serials[index].1 = Some(rank);
         Ok(Some(rank))
     }
@@ -229,15 +227,12 @@ impl<'s, 'r> PlanRows<'s, 'r> {
                 return Ok(header);
             }
         }
-        let header = match self.spill.get(HEADER, single(parent))? {
-            None => None,
-            Some(bytes) => {
-                let mut cursor = Cursor(&bytes);
-                let header = (cursor.number()?, cursor.number()?);
-                cursor.end()?;
-                Some(header)
-            }
-        };
+        let header = self.spill.read(HEADER, single(parent), |bytes| {
+            let mut cursor = Cursor(&bytes);
+            let header = (cursor.number()?, cursor.number()?);
+            cursor.end()?;
+            Ok(header)
+        })?;
         *self.header.borrow_mut() = Some((parent, header));
         Ok(header)
     }
@@ -251,7 +246,7 @@ impl<'s, 'r> PlanRows<'s, 'r> {
                 if changes.last().is_some_and(|(high, _)| name <= high) || chunk + 1 == chunks {
                     return Ok(*chunk);
                 }
-                if self.first_name(parent, chunk + 1)?.as_slice() > name.as_bytes() {
+                if !self.starts_at_or_before(parent, chunk + 1, name)? {
                     return Ok(*chunk);
                 }
             }
@@ -260,7 +255,7 @@ impl<'s, 'r> PlanRows<'s, 'r> {
         let (mut low, mut high) = (0u64, chunks);
         while high - low > 1 {
             let middle = low + (high - low) / 2;
-            if self.first_name(parent, middle)?.as_slice() <= name.as_bytes() {
+            if self.starts_at_or_before(parent, middle, name)? {
                 low = middle;
             } else {
                 high = middle;
@@ -270,70 +265,56 @@ impl<'s, 'r> PlanRows<'s, 'r> {
     }
 
     fn chunk(&self, parent: u64, chunk: u64) -> ContentResult<Vec<Change>> {
-        let bytes = self
-            .spill
-            .get(CHANGES, pair(parent, chunk))?
-            .ok_or_else(malformed)?;
-        decode_changes(&bytes)
+        self.spill
+            .read(CHANGES, pair(parent, chunk), |bytes| decode_changes(&bytes))?
+            .ok_or_else(malformed)
     }
 
-    fn first_name(&self, parent: u64, chunk: u64) -> ContentResult<Vec<u8>> {
+    fn starts_at_or_before(&self, parent: u64, chunk: u64, name: &PathName) -> ContentResult<bool> {
         self.spill
-            .get(FIRST, pair(parent, chunk))?
+            .read(FIRST, pair(parent, chunk), |first| {
+                Ok(first.as_ref() <= name.as_bytes())
+            })?
             .ok_or_else(malformed)
     }
 }
 
 /// A pass over one record kind's keys, a window at a time.
-struct Keys {
-    kind: u32,
+struct Keys<'p, 's, 'r> {
+    rows: &'p PlanRows<'s, 'r>,
     window: std::vec::IntoIter<[u8; 32]>,
     after: Option<[u8; 32]>,
     ended: bool,
 }
 
-impl Keys {
-    fn new(kind: u32) -> Self {
+impl<'p, 's, 'r> Keys<'p, 's, 'r> {
+    fn new(rows: &'p PlanRows<'s, 'r>) -> Self {
         Self {
-            kind,
+            rows,
             window: Vec::new().into_iter(),
             after: None,
             ended: false,
         }
     }
 
-    fn next(&mut self, spill: &Spill<'_>) -> ContentResult<Option<[u8; 32]>> {
-        loop {
-            if let Some(key) = self.window.next() {
-                self.after = Some(key);
-                return Ok(Some(key));
-            }
-            if self.ended {
-                return Ok(None);
-            }
-            let keys = spill.keys_after(self.kind, self.after)?;
+    fn next_serial(&mut self, kind: u32) -> ContentResult<Option<u64>> {
+        if self.window.as_slice().is_empty() && !self.ended {
+            let keys = self.rows.spill.keys_after(kind, self.after)?;
             self.ended = keys.is_empty();
+            self.after = keys.last().copied();
             self.window = keys.into_iter();
         }
+        Ok(self.window.next().map(|key| first(&key)))
     }
 }
 
-struct Headers<'p, 's, 'r> {
-    rows: &'p PlanRows<'s, 'r>,
-    keys: Keys,
-}
-
-impl DirectoryHeaderSource for Headers<'_, '_, '_> {
+impl DirectoryHeaderSource for Keys<'_, '_, '_> {
     fn next_row(&mut self) -> ContentResult<Option<DirectoryHeader>> {
-        let Some(key) = self.keys.next(self.rows.spill)? else {
+        let Some(parent) = self.next_serial(HEADER)? else {
             return Ok(None);
         };
-        let parent = first(&key);
-        let (count, _) = self.rows.header(parent)?.ok_or_else(malformed)?;
-        Ok(Some(DirectoryHeader {
-            parent,
-            change_rows: count,
-        }))
+        let header = self.rows.directory_header(parent)?.ok_or_else(malformed)?;
+        Ok(Some(header))
     }
 }
 
@@ -360,30 +341,19 @@ impl DirectoryChangeSource for Changes<'_, '_, '_> {
     }
 }
 
-struct Values<'p, 's, 'r> {
-    rows: &'p PlanRows<'s, 'r>,
-    keys: Keys,
-}
-
-impl InodeRowSource for Values<'_, '_, '_> {
+impl InodeRowSource for Keys<'_, '_, '_> {
     fn next_row(&mut self) -> ContentResult<Option<InodeUpdate>> {
-        let Some(key) = self.keys.next(self.rows.spill)? else {
+        let Some(serial) = self.next_serial(VALUE)? else {
             return Ok(None);
         };
-        let serial = first(&key);
         let value = self.rows.value_for(serial)?.ok_or_else(malformed)?;
         Ok(Some(InodeUpdate { serial, value }))
     }
 }
 
-struct Fresh<'p, 's, 'r> {
-    rows: &'p PlanRows<'s, 'r>,
-    keys: Keys,
-}
-
-impl SerialRowSource for Fresh<'_, '_, '_> {
+impl SerialRowSource for Keys<'_, '_, '_> {
     fn next_row(&mut self) -> ContentResult<Option<u64>> {
-        Ok(self.keys.next(self.rows.spill)?.map(|key| first(&key)))
+        self.next_serial(FRESH)
     }
 }
 
@@ -398,10 +368,7 @@ impl StreamedRowSource for PlanRows<'_, '_> {
         self.counts.fresh
     }
     fn directory_headers(&self) -> ContentResult<Box<dyn DirectoryHeaderSource + '_>> {
-        Ok(Box::new(Headers {
-            rows: self,
-            keys: Keys::new(HEADER),
-        }))
+        Ok(Box::new(Keys::new(self)))
     }
     fn directory_header(&self, parent: u64) -> ContentResult<Option<DirectoryHeader>> {
         Ok(self.header(parent)?.map(|(count, _)| DirectoryHeader {
@@ -444,40 +411,28 @@ impl StreamedRowSource for PlanRows<'_, '_> {
         })
     }
     fn inodes(&self) -> ContentResult<Box<dyn InodeRowSource + '_>> {
-        Ok(Box::new(Values {
-            rows: self,
-            keys: Keys::new(VALUE),
-        }))
+        Ok(Box::new(Keys::new(self)))
     }
     fn new_inodes(&self) -> ContentResult<Box<dyn SerialRowSource + '_>> {
-        Ok(Box::new(Fresh {
-            rows: self,
-            keys: Keys::new(FRESH),
-        }))
+        Ok(Box::new(Keys::new(self)))
     }
     fn value_for(&self, serial: u64) -> ContentResult<Option<InodeValue>> {
         self.spill
-            .get(VALUE, single(serial))?
-            .map(|bytes| decode_inode_value(&bytes))
-            .transpose()
+            .read(VALUE, single(serial), |bytes| decode_inode_value(&bytes))
     }
     fn new_position(&self, serial: u64) -> ContentResult<Option<usize>> {
         self.rank(serial)
     }
     fn is_new(&self, serial: u64) -> ContentResult<bool> {
-        let mut window = self.fresh.borrow_mut();
+        let window = self.fresh.borrow();
         if !window.covers(serial) {
             drop(window);
-            self.rank(serial)?;
-            window = self.fresh.borrow_mut();
+            return Ok(self.rank(serial)?.is_some());
         }
         Ok(window
             .serials
             .binary_search_by_key(&serial, |(held, _)| *held)
             .is_ok())
-    }
-    fn are_new(&self, serials: &[u64]) -> ContentResult<Vec<bool>> {
-        serials.iter().map(|serial| self.is_new(*serial)).collect()
     }
 }
 

@@ -1,16 +1,14 @@
 //! The `sandbox` and `workspace` families (#533 step 12): Sandboxes named
 //! across the home (unique under `layerfs.lock`), recorded in
-//! `sandbox/<name>/record.json` (records layout 4), each an environment on
+//! `sandbox/<name>/record.json` (records layout 5), each an environment on
 //! its machine, bound to no project, running one daemon per Store its
 //! Workspaces came from (`daemons`). A Workspace is `<sandbox>:<name>`. A Sandbox on `native` runs in this process's host
 //! Sandbox code: host processes over loopback NFS on macOS, namespaces on
 //! Linux; what reopens it is in the same folder. On any other machine the
 //! same call runs in that machine's worker, which keeps the Sandbox's thin
 //! record, keys and Workspaces in `sandbox/<name>/` under its own root
-//! (§6); this home keeps the name, the project and the machine. Where the
-//! home reaches that Sandbox's daemon (`lima`, #535 G4,
-//! `direct.rs`) it keeps its keys and Workspace records too, and its
-//! Workspace calls but exec run here. A Sandbox on `docker` runs in
+//! (§6); this home keeps the name, the project and the machine.
+//! A Sandbox on `docker` runs in
 //! namespaces in the docker machine's worker container, reached through
 //! that worker (D-8); its image travels with the call (H §7.6, §7.7). Where
 //! a call runs is `place::plan`'s answer; the deploy settings are chosen

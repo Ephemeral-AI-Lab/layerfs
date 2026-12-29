@@ -1,6 +1,6 @@
 //! Declared totals: the row counts a source promises are the counts it produced.
 
-use super::view::{OperationInput, ResidentInput, StreamedInput};
+use super::view::OperationInput;
 use super::{PreparedDirectoryStreams, PreparedRows};
 use crate::error::{ContentError, ContentResult};
 /// Checks the shape of every supplied row before any object is touched.
@@ -11,15 +11,15 @@ use crate::error::{ContentError, ContentResult};
 /// must equal the declared totals. A source whose cursor ends early is refused
 /// here rather than silently applying fewer rows than it declared.
 pub fn check_input(rows: &dyn PreparedRows) -> ContentResult<()> {
-    check_operation_input(&ResidentInput::new(rows))
+    check_operation_input(&OperationInput::Resident(rows))
 }
 
 /// Checks stable streamed headers, exact per-parent counts/order and points.
 pub fn check_streamed_input(rows: &dyn PreparedDirectoryStreams) -> ContentResult<()> {
-    check_operation_input(&StreamedInput::new(rows))
+    check_operation_input(&OperationInput::Streamed(rows))
 }
 
-pub(crate) fn check_operation_input(rows: &dyn OperationInput) -> ContentResult<()> {
+pub(crate) fn check_operation_input(rows: &OperationInput<'_>) -> ContentResult<()> {
     let resources = rows.resources();
     resources.check()?;
     let root_serial = rows.root_serial();

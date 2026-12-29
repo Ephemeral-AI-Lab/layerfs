@@ -13,7 +13,6 @@
 //! not be made answers it (`live`).
 use crate::admin::record::intent;
 use crate::admin::record::store::{StoreRecord, StoreRef};
-use layerfs_home::record::intent::Standing;
 use layerfs_home::reply::outcome::shell_word;
 use layerfs_home::reply::state::{Reason, State};
 use layerfs_protocol::sdk::SdkRefusal;
@@ -41,14 +40,11 @@ pub type Machines<'a> = &'a dyn Fn(&Path, &str) -> Result<State>;
 /// Store ops settle into `last_op` and never read `broken` `unresolved`.
 pub fn held(record: &StoreRecord) -> Option<State> {
     let op = record.op()?;
-    match op.standing() {
-        Standing::Running => Some(State::Busy {
-            name: intent::word(op.name()).to_owned(),
-            phase: op.phase().to_owned(),
-            started_ms: op.to_record().get_int("started"),
-        }),
-        Standing::Unresolved | Standing::Stale => None,
-    }
+    op.owner_alive().then(|| State::Busy {
+        name: intent::word(op.name()).to_owned(),
+        phase: op.phase().to_owned(),
+        started_ms: op.started_ms(),
+    })
 }
 
 /// `broken` for `reason` on Store `record`, with its fix: a missing file
@@ -70,23 +66,26 @@ pub fn broken(record: &StoreRecord, reason: Reason) -> State {
 /// The code a Store call is refused with when its Store is of an older
 /// format this release does not open (#776): folded into `Unsupported` at
 /// the call boundary, its message the version the Store was refused by,
-/// its fix [`outdated_fix`]. A project of such a Store is `blocked` by it,
+/// its fix [`outdated_fix`], if any. A project of such a Store is `blocked` by it,
 /// `outdated` (`project::state::unread`).
 pub const OLD_STORE: &str = "OldStore";
 
 /// The fix of older-format Store `store`, refused with version refusal
 /// `status`: `layerfs store upgrade <store>` when `status` names a format
-/// `store upgrade` brings to the latest (SQLite 2, PostgreSQL 3, #804);
-/// otherwise this build cannot open it, so it goes and a new Store takes
-/// its place: a sqlite Store is removed with its file, a PostgreSQL Store
-/// disconnected, which keeps its data for the earlier build that wrote it.
-pub fn outdated_fix(store: &str, postgresql: bool, status: &str) -> String {
-    let call = match (layerfs_persistence::upgradable_store(status), postgresql) {
-        (true, _) => "upgrade",
-        (false, true) => "disconnect",
-        (false, false) => "remove",
+/// `store upgrade` brings to the latest (#804). Otherwise this build cannot
+/// open it, and its data stays for the build that wrote it: a PostgreSQL
+/// Store is disconnected. A sqlite Store has no fix, as `store remove` would
+/// delete its file (#1706), and neither has a Store written before LayerFS
+/// 2.0.0, whose refusal names the release that upgrades it (#1704).
+pub fn outdated_fix(store: &str, postgresql: bool, status: &str) -> Option<String> {
+    let call = if layerfs_persistence::upgradable_store(status) {
+        "upgrade"
+    } else if postgresql && !layerfs_persistence::store_before_2_0(status) {
+        "disconnect"
+    } else {
+        return None;
     };
-    format!("layerfs store {call} {}", shell_word(store))
+    Some(format!("layerfs store {call} {}", shell_word(store)))
 }
 
 /// The older-format Store status `refusal` carries: its message when it is

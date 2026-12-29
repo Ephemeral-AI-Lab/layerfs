@@ -1,18 +1,14 @@
 //! Indexed kernel connection and kernel lookup ownership.
 use crate::{
     db::integer, open::KernelReference, KernelMount, KernelMountState, Overlay, OverlayError,
-    OverlayResult, ReferenceKind, WorkspaceState,
+    OverlayResult, WorkspaceState,
 };
 
 impl Overlay {
     /// The caller supplies the authenticated bound root serial. Its implicit
     /// connection reference is separate from explicit kernel lookup counts.
-    pub fn create_kernel_mount(&self, root: u64) -> OverlayResult<KernelMount> {
-        self.create_kernel_mount_named(root, false)
-    }
-    /// [`Self::create_kernel_mount`]; with `names` (a writeback mount) the
-    /// mount also records the kernel's names of the regular files it
-    /// references (`names.rs`).
+    /// With `names` (a writeback mount) the mount also records the kernel's
+    /// names of the regular files it references (`names.rs`).
     pub fn create_kernel_mount_named(&self, root: u64, names: bool) -> OverlayResult<KernelMount> {
         if root == 0 {
             return Err(OverlayError::Invalid("zero kernel root"));
@@ -182,7 +178,7 @@ impl Overlay {
         if self.open.borrow().custody.rows.contains_key(&serial) {
             return Ok(());
         }
-        self.unreferenced(serial, ReferenceKind::Lookup)
+        self.unreferenced(serial, true)
     }
     /// Exact no-reply kernel decrement. Failure retains the original caller's
     /// record; it never compensates an unavailable send/delivery outcome.

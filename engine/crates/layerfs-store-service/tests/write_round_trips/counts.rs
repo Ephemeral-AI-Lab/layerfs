@@ -132,13 +132,19 @@ use rt::{branch_arg as branch, path_arg as path, t, Backend, Counts, Measured, P
 ///   statements `apply.10_writes.warm` 53 → 41, `apply.10_dirs.warm` 66 → 52,
 ///   `write.overwrite.warm` 36 → 29, `mv.file.warm` 50 → 41,
 ///   `edit.2000_lines.warm` 35 → 29, `cp.file.warm` 46 → 39 and 7 cases more.
+/// - #469 Step 5: directory stat no longer derives `subdirs` by scanning child
+///   inodes, so cold workspace readers drop `write.new_file.cold` 63 -> 61,
+///   `apply.10_writes.cold` 76 -> 71, `rm.dir_100_recursive.cold` 69 -> 64 and
+///   `apply.10_dirs.cold` 112 -> 92, while single-path `write.overwrite.cold`
+///   (72 -> 74) and `cp.file.cold` (85 -> 87) no longer inherit warmed child
+///   inodes from the parent's `subdirs` scan (the same +2 noted under W6).
 const SQLITE: &[Pin] = &[
     // probe write.new_file: 77 statements
     pin(
         "write.new_file.cold",
         [0, 0, 67, 12],
         [0, 0, 0, 0],
-        [0, 0, 63, 4],
+        [0, 0, 61, 4],
     ),
     pin(
         "write.new_file.warm",
@@ -151,7 +157,7 @@ const SQLITE: &[Pin] = &[
         "write.overwrite.cold",
         [0, 0, 52, 7],
         [0, 0, 0, 0],
-        [0, 0, 72, 4],
+        [0, 0, 74, 4],
     ),
     pin(
         "write.overwrite.warm",
@@ -176,7 +182,7 @@ const SQLITE: &[Pin] = &[
     pin("mkdir.cold", [0, 0, 70, 11], [0, 0, 0, 0], [0, 0, 64, 4]),
     pin("mkdir.warm", [0, 0, 32, 7], [0, 0, 0, 0], [0, 0, 10, 2]),
     // probe cp.file: 64
-    pin("cp.file.cold", [0, 0, 66, 11], [0, 0, 0, 0], [0, 0, 85, 4]),
+    pin("cp.file.cold", [0, 0, 66, 11], [0, 0, 0, 0], [0, 0, 87, 4]),
     pin("cp.file.warm", [0, 0, 31, 7], [0, 0, 0, 0], [0, 0, 8, 2]),
     // probe mv.file: 60
     pin("mv.file.cold", [0, 0, 68, 10], [0, 0, 0, 0], [0, 0, 80, 4]),
@@ -189,7 +195,7 @@ const SQLITE: &[Pin] = &[
         "apply.10_writes.cold",
         [0, 0, 80, 12],
         [0, 0, 0, 0],
-        [0, 0, 76, 4],
+        [0, 0, 71, 4],
     ),
     pin(
         "apply.10_writes.warm",
@@ -202,7 +208,7 @@ const SQLITE: &[Pin] = &[
         "rm.dir_100_recursive.cold",
         [0, 0, 61, 9],
         [0, 0, 0, 0],
-        [0, 0, 69, 4],
+        [0, 0, 64, 4],
     ),
     pin(
         "rm.dir_100_recursive.warm",
@@ -214,7 +220,7 @@ const SQLITE: &[Pin] = &[
         "apply.10_dirs.cold",
         [0, 0, 77, 12],
         [0, 0, 0, 0],
-        [0, 0, 112, 4],
+        [0, 0, 92, 4],
     ),
     pin(
         "apply.10_dirs.warm",
@@ -242,13 +248,19 @@ const SQLITE: &[Pin] = &[
 ///   `write.overwrite.cold` 42 → 37, `write.new_file.cold` 73 → 68,
 ///   `apply.10_writes.cold` 82 → 77, `edit.2000_lines.cold` 34 → 32,
 ///   `apply.10_dirs.cold` 89 → 84, `rm.file.cold` 67 → 65 and 4 cases more.
+/// - layerfs-project#469: a stat of a directory no longer reads the kinds of
+///   its children, as on SQLite above. Workspace reader, trips and statements:
+///   `write.new_file.cold` 17 → 15, `apply.10_writes.cold` 22 → 17,
+///   `rm.dir_100_recursive.cold` 20 → 17, `apply.10_dirs.cold` 30 → 25;
+///   `write.overwrite.cold` 18 → 20 and `cp.file.cold` 25 → 27, where the page
+///   of the neighbours whose lengths are asked for was one of those read.
 const POSTGRESQL: &[Pin] = &[
     // probe write.new_file: 66 trips (its process's first create)
     pin(
         "write.new_file.cold",
         [2, 51, 46, 8],
         [0, 0, 0, 0],
-        [1, 17, 17, 1],
+        [1, 15, 15, 1],
     ),
     pin(
         "write.new_file.warm",
@@ -261,7 +273,7 @@ const POSTGRESQL: &[Pin] = &[
         "write.overwrite.cold",
         [1, 19, 38, 5],
         [0, 0, 0, 0],
-        [1, 18, 18, 1],
+        [1, 20, 20, 1],
     ),
     pin(
         "write.overwrite.warm",
@@ -286,7 +298,7 @@ const POSTGRESQL: &[Pin] = &[
     pin("mkdir.cold", [2, 55, 50, 8], [0, 0, 0, 0], [1, 16, 16, 1]),
     pin("mkdir.warm", [0, 23, 22, 5], [0, 0, 0, 0], [0, 4, 4, 0]),
     // probe cp.file: 44
-    pin("cp.file.cold", [2, 52, 47, 8], [0, 0, 0, 0], [1, 25, 25, 1]),
+    pin("cp.file.cold", [2, 52, 47, 8], [0, 0, 0, 0], [1, 27, 27, 1]),
     pin("cp.file.warm", [0, 23, 22, 5], [0, 0, 0, 0], [0, 1, 1, 0]),
     // probe mv.file: 40
     pin("mv.file.cold", [2, 51, 43, 7], [0, 0, 0, 0], [1, 17, 17, 1]),
@@ -299,7 +311,7 @@ const POSTGRESQL: &[Pin] = &[
         "apply.10_writes.cold",
         [2, 55, 50, 8],
         [0, 0, 0, 0],
-        [1, 22, 22, 1],
+        [1, 17, 17, 1],
     ),
     pin(
         "apply.10_writes.warm",
@@ -312,7 +324,7 @@ const POSTGRESQL: &[Pin] = &[
         "rm.dir_100_recursive.cold",
         [2, 51, 45, 6],
         [0, 0, 0, 0],
-        [1, 20, 20, 1],
+        [1, 17, 17, 1],
     ),
     pin(
         "rm.dir_100_recursive.warm",
@@ -324,7 +336,7 @@ const POSTGRESQL: &[Pin] = &[
         "apply.10_dirs.cold",
         [2, 54, 48, 8],
         [0, 0, 0, 0],
-        [1, 30, 30, 1],
+        [1, 25, 25, 1],
     ),
     pin(
         "apply.10_dirs.warm",

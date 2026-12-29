@@ -6,7 +6,7 @@
 use crate::fixture;
 use layerfs_daemon::workspace::Failure;
 use layerfs_history::{BranchId, WorkspaceId};
-use layerfs_protocol::daemon::{ControlCode, Reply, Request, UnmountControl};
+use layerfs_protocol::daemon::{ControlCode, Reply, Request};
 
 fn mount(f: &fixture::Fixture, tag: u8) -> Result<Reply, Failure> {
     let branch = BranchId::from_bytes(f.host.project.manifest.branch).unwrap();
@@ -34,10 +34,7 @@ fn a_bind_first_keeps_the_service_open() {
         "a bound Workspace keeps it open"
     );
     f.service
-        .execute_control(&Request::Unmount(UnmountControl {
-            token,
-            discard: true,
-        }))
+        .execute_control(&Request::ReleaseUnattached(token))
         .unwrap();
     // a later bind still works: nothing was marked
     assert!(matches!(mount(&f, 132).unwrap(), Reply::Bound { .. }));

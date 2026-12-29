@@ -43,6 +43,22 @@ pub struct Bound {
     pub bound: Option<([u8; 32], Branch)>,
 }
 
+pub(super) fn recorded_path(file: &Path, record: &WorkspaceRecord) -> String {
+    record
+        .path()
+        .map(str::to_owned)
+        .unwrap_or_else(|| file.display().to_string())
+}
+
+impl Bound {
+    pub(super) fn from_record(file: &Path, record: &WorkspaceRecord) -> Self {
+        Self {
+            path: recorded_path(file, record),
+            bound: recorded_bound(record),
+        }
+    }
+}
+
 /// The Workspace id and Branch a Workspace record keeps, when both are
 /// readable.
 pub(crate) fn recorded_bound(record: &WorkspaceRecord) -> Option<([u8; 32], Branch)> {
@@ -84,8 +100,8 @@ enum ReclaimOpen {
 /// How the side that closed a daemon opens Store `store`: the call's own
 /// Store with the path it resolved, else that Store's record carried by
 /// [`Host::select`], else, for a local host call that resolved no path
-/// (`built_ins::forget_gone` under the home and Store locks, or a forwarded
-/// `direct::host` unmount), the local SQLite Store from its record alone —
+/// (`built_ins::forget_gone` under the home and Store locks), the local
+/// SQLite Store from its record alone —
 /// never a remote PostgreSQL round trip here. Any PostgreSQL Store with no
 /// resolved URL returns `HandBack` (`reclaim_daemon` discards it so
 /// `forget_gone` does no PostgreSQL I/O under locks, while
@@ -121,32 +137,80 @@ fn opened(host: &Host, store: &str) -> ReclaimOpen {
 /// stopped. Opens the Store once across all entries when any has a bound
 /// identity, and answers a `left` sentence for each one it could not end.
 pub fn end(open: Result<&OpenArgs, &str>, bound: &[Bound]) -> Vec<SdkValue> {
-    let end_all = |open: Result<&OpenArgs, &str>| {
-        (bound.iter())
-            .filter_map(|workspace| {
-                Some(not_ended(&workspace.path, &end_one(open, workspace).err()?))
-            })
-            .collect()
-    };
-    let Ok(open) = open else {
-        return end_all(open);
-    };
-    if !bound.iter().any(|workspace| workspace.bound.is_some()) {
-        return end_all(Ok(open));
+    let mut left = Vec::new();
+    let mut resolved = Vec::new();
+    for workspace in bound {
+        let Some((id, branch)) = &workspace.bound else {
+            left.push(not_ended(
+                &workspace.path,
+                "nothing records its Workspace id",
+            ));
+            continue;
+        };
+        let branch = match branch {
+            Branch::Id(branch) => *branch,
+            Branch::Named(project, name) => match open {
+                Ok(open) => match layerfs_store::data::branch::branch_named(open, project, name) {
+                    Ok(branch) => branch,
+                    Err(refusal) => {
+                        left.push(not_ended(&workspace.path, &refusal.message));
+                        continue;
+                    }
+                },
+                Err(why) => {
+                    left.push(not_ended(&workspace.path, why));
+                    continue;
+                }
+            },
+        };
+        resolved.push((workspace.path.as_str(), branch, *id));
     }
-    // the Store opened once for them all: once they ran, their own answer
-    // stands, even when the Store's close after them fails (a failed open
-    // ends none, and says why for each)
-    let mut left = None;
-    let opened = layerfs_store::admin::open::service::with_service(open, |_| {
-        left = Some(end_all(Ok(open)));
-        Ok(())
-    });
-    match (left, opened) {
-        (Some(left), _) => left,
-        (None, Err(refusal)) => end_all(Err(refusal.message.as_str())),
-        (None, Ok(())) => Vec::new(),
+    if resolved.is_empty() {
+        return left;
     }
+    let bindings = resolved
+        .iter()
+        .map(|(_, branch, id)| (*branch, *id))
+        .collect::<Vec<_>>();
+    let ended = match open {
+        Ok(open) => layerfs_store::admin::route::mount_intents::discard(open, &bindings)
+            .map_err(|refusal| refusal.message),
+        Err(why) => Err(why.to_owned()),
+    };
+    if let Err(why) = ended {
+        left.extend(resolved.iter().map(|(path, _, _)| not_ended(path, &why)));
+    }
+    left
+}
+
+/// Re-reads the caller's Workspace records and discards their exact mount
+/// rows from each recorded Store. This is independent of the worker reply:
+/// after a lost close reply, the caller can finish Store cleanup before its
+/// home record folder goes. Absence of a row is success.
+pub fn discard_home(home: &Path, record: &SandboxRecord) -> Vec<SdkValue> {
+    let directory = record.dir(home);
+    let records = match crate::record::discovery::workspaces(&directory) {
+        Ok(records) => records,
+        Err(refusal) => {
+            return vec![not_ended(
+                &directory.display().to_string(),
+                &refusal.message,
+            )];
+        }
+    };
+    let mut by_store = std::collections::BTreeMap::<String, Vec<Bound>>::new();
+    for (file, workspace) in records {
+        by_store
+            .entry(workspace.store().unwrap_or_default().to_owned())
+            .or_default()
+            .push(Bound::from_record(&file, &workspace));
+    }
+    let mut left = Vec::new();
+    for (store, bound) in by_store {
+        let open = store_of(home, &store);
+        left.extend(end(open.as_ref().map_err(String::as_str), &bound));
+    }
+    left
 }
 
 /// The `left` sentence of Workspace `path`'s mount intent, not ended for
@@ -158,27 +222,39 @@ fn not_ended(path: &str, why: &str) -> SdkValue {
     ))
 }
 
-/// [`end`]'s one Workspace: why its intent was not ended.
-fn end_one(open: Result<&OpenArgs, &str>, workspace: &Bound) -> Result<(), String> {
-    let Some((id, branch)) = &workspace.bound else {
-        return Err("nothing records its Workspace id".to_owned());
-    };
-    let open = open.map_err(str::to_owned)?;
-    let branch = match branch {
-        Branch::Id(branch) => *branch,
-        Branch::Named(project, name) => {
-            layerfs_store::data::branch::branch_named(open, project, name)
-                .map_err(|refusal| refusal.message)?
-        }
-    };
-    layerfs_store::admin::route::mount_intents::end_mount(open, branch, *id)
-        .map(drop)
-        .map_err(|refusal| refusal.message)
-}
-
 /// The field of a close's answer that hands its caller the mount intents
 /// its side could not end for want of a PostgreSQL Store URL it can dial.
 pub const HANDED: &str = "ending";
+
+/// Encodes a whole-Sandbox destroy's remaining PostgreSQL bindings. Every
+/// item names its Store, so sibling Stores never share the first Store's
+/// credentials or cleanup scope.
+pub fn handed_destroyed(ending: &[(String, Vec<Bound>)]) -> Option<SdkValue> {
+    let mut items = Vec::new();
+    for (store, bound) in ending {
+        for workspace in bound {
+            let Some((id, branch)) = &workspace.bound else {
+                continue;
+            };
+            let mut fields = vec![
+                ("store".to_owned(), SdkValue::text(store)),
+                ("path".to_owned(), SdkValue::text(&workspace.path)),
+                ("workspace".to_owned(), SdkValue::text(hex(id))),
+            ];
+            match branch {
+                Branch::Id(branch) => {
+                    fields.push(("branch".to_owned(), SdkValue::text(hex(branch.as_slice()))));
+                }
+                Branch::Named(project, branch) => {
+                    fields.push(("project".to_owned(), SdkValue::text(project)));
+                    fields.push(("branch".to_owned(), SdkValue::text(branch)));
+                }
+            }
+            items.push(SdkValue::Map(fields));
+        }
+    }
+    (!items.is_empty()).then_some(SdkValue::List(items))
+}
 
 /// `bound`'s Workspaces bound by id, as a close's answer hands them to its
 /// caller ([`HANDED`]): `{ path, workspace, branch }`, each id in hex.
@@ -210,24 +286,39 @@ pub fn end_handed(home: &Path, record: &SandboxRecord, answer: SdkValue) -> SdkV
     };
     let (handed, mut fields): (Vec<_>, Vec<_>) =
         fields.into_iter().partition(|(name, _)| name == HANDED);
-    let (bound, undecoded): (Vec<_>, Vec<_>) = match handed.into_iter().next() {
-        Some((_, SdkValue::List(items))) => {
-            (items.iter().map(taken)).partition(|workspace: &Bound| workspace.bound.is_some())
-        }
-        Some(_) | None => return SdkValue::Map(fields),
+    let Some((_, SdkValue::List(items))) = handed.into_iter().next() else {
+        return SdkValue::Map(fields);
     };
-    if bound.is_empty() && undecoded.is_empty() {
+    if items.is_empty() {
         return SdkValue::Map(fields);
     }
     let why = "the ids it was handed back do not decode";
-    let mut more: Vec<_> = (undecoded.iter())
-        .map(|workspace| not_ended(&workspace.path, why))
-        .collect();
-    if !bound.is_empty() {
-        let open = match record.stores().first() {
-            Some(store) => store_of(home, store),
-            None => Err(format!("Sandbox {} records no daemon", record.name())),
+    let mut more = Vec::new();
+    let allowed = record.stores();
+    let fallback = allowed.first().cloned();
+    let mut by_store = std::collections::BTreeMap::<String, Vec<Bound>>::new();
+    for item in &items {
+        let workspace = taken(item);
+        let Some(store) = item
+            .get_text("store")
+            .map(str::to_owned)
+            .or_else(|| fallback.clone())
+            .filter(|store| allowed.iter().any(|known| known == store))
+        else {
+            more.push(not_ended(
+                &workspace.path,
+                "its Store is not recorded for this Sandbox",
+            ));
+            continue;
         };
+        if workspace.bound.is_none() {
+            more.push(not_ended(&workspace.path, why));
+        } else {
+            by_store.entry(store).or_default().push(workspace);
+        }
+    }
+    for (store, bound) in by_store {
+        let open = store_of(home, &store);
         more.extend(end(open.as_ref().map_err(String::as_str), &bound));
     }
     match fields.iter_mut().find(|(name, _)| name == "left") {
@@ -242,10 +333,19 @@ pub fn end_handed(home: &Path, record: &SandboxRecord, answer: SdkValue) -> SdkV
 fn taken(item: &SdkValue) -> Bound {
     let id = |field: &str| item.get_text(field).and_then(unhex);
     let workspace = id("workspace").and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
-    let branch = id("branch").and_then(|bytes| BranchId::from_slice(&bytes).ok());
+    // A named branch may itself be 32 lowercase hex characters: the
+    // `project` field discriminates, so it wins over the id decoding.
+    let branch = match item.get_text("project") {
+        Some(project) => item
+            .get_text("branch")
+            .map(|branch| Branch::Named(project.to_owned(), branch.to_owned())),
+        None => id("branch")
+            .and_then(|bytes| BranchId::from_slice(&bytes).ok())
+            .map(Branch::Id),
+    };
     Bound {
         path: item.get_text("path").unwrap_or_default().to_owned(),
-        bound: workspace.zip(branch.map(Branch::Id)),
+        bound: workspace.zip(branch),
     }
 }
 
@@ -286,8 +386,7 @@ pub fn end_reclaimed_handed(home: &Path, record: &SandboxRecord, answer: SdkValu
         return SdkValue::Map(fields);
     };
     let allowed = record.stores();
-    let mut by_store: std::collections::BTreeMap<String, Vec<Bound>> =
-        std::collections::BTreeMap::new();
+    let mut by_store = std::collections::BTreeMap::<String, Vec<Bound>>::new();
     for item in &items {
         let Some(store) = item
             .get_text("store")
@@ -295,21 +394,13 @@ pub fn end_reclaimed_handed(home: &Path, record: &SandboxRecord, answer: SdkValu
         else {
             continue;
         };
-        let Some(id) = item
-            .get_text("workspace")
-            .and_then(unhex)
-            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-        else {
-            continue;
-        };
-        let (Some(project), Some(branch)) = (item.get_text("project"), item.get_text("branch"))
-        else {
-            continue;
-        };
-        by_store.entry(store.to_owned()).or_default().push(Bound {
-            path: item.get_text("path").unwrap_or_default().to_owned(),
-            bound: Some((id, Branch::Named(project.to_owned(), branch.to_owned()))),
-        });
+        let workspace = taken(item);
+        if matches!(workspace.bound, Some((_, Branch::Named(..)))) {
+            by_store
+                .entry(store.to_owned())
+                .or_default()
+                .push(workspace);
+        }
     }
     for (store, bound) in by_store {
         if let Ok(open) = store_of(home, &store) {
@@ -370,6 +461,40 @@ pub fn remedy(home: &Path, record: &SandboxRecord, store: &str) -> String {
                 "`layerfs machine stop {machine} && layerfs machine start {machine}` restarts its \
                  kernel, after which {adopts}"
             )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hex_named_branch_round_trips_as_named() {
+        // 32 lowercase hex characters are a valid branch name: the decoding
+        // must keep it Named, not mistake it for a Branch id and discard
+        // against the wrong identity.
+        let name = "0123456789abcdef0123456789abcdef";
+        let id = [7u8; 32];
+        let ending = vec![(
+            "s".to_owned(),
+            vec![Bound {
+                path: "/w".to_owned(),
+                bound: Some((id, Branch::Named("p".to_owned(), name.to_owned()))),
+            }],
+        )];
+        let encoded = handed_destroyed(&ending).unwrap();
+        let SdkValue::List(items) = encoded else {
+            panic!("not a list")
+        };
+        let decoded = taken(&items[0]);
+        match decoded.bound {
+            Some((got, Branch::Named(project, branch))) => {
+                assert_eq!(got, id);
+                assert_eq!(project, "p");
+                assert_eq!(branch, name);
+            }
+            _ => panic!("a hex-named branch did not decode as Named"),
         }
     }
 }

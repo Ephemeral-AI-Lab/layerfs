@@ -2,17 +2,14 @@
 //! `sandbox/host/` is a Sandbox record made on first use by
 //! `workspace mount --host` and never removed. Its daemons run as this
 //! user on this host and end themselves after an idle period (H-5).
-//! Whether one is gone is one look at its recorded endpoint (one-root
-//! §3.4a, `discovery::answer`): a definitive answer that it is not there
-//! (nothing listens, another daemon answers, or no answer and its recorded
-//! process is proven gone) is [`gone`], whether it ended itself idle,
-//! crashed or was killed; no answer in time is busy, and it holds. A gone daemon holds
+//! Whether one is gone comes only from its exact recorded process
+//! ([`gone`]), whether it ended itself idle, crashed or was killed. A live
+//! process holds its daemon even when an operation cannot connect. A gone daemon holds
 //! its Store and machine no longer: its Workspaces are closed (records
 //! removed, overlays discarded) at its Store's next mount
 //! (`serve::reclaim_daemon`) or by a Store call that finds the Store free
 //! ([`forget_gone`]), never kept because an overlay holds changes.
 use super::SandboxRecord;
-use crate::route::daemon::channel::pool::{Heard, ANSWER_WAIT};
 use layerfs_home::names::HOST_ENVIRONMENT;
 use std::path::Path;
 
@@ -36,9 +33,9 @@ pub fn idle(home: &Path, record: &SandboxRecord) -> bool {
 }
 
 /// Whether the host daemon of Store `store` that host folder `directory`
-/// records is gone: one look at its recorded endpoint says so
-/// ([`ended`]), or it has no record and no start is running (no placement
-/// or mount holds the folder's discovery turn, `serve.lock`, which a start
+/// records is gone: its exact process is proven gone ([`ended`]), or it has
+/// no record and no start is running (no placement
+/// or mount holds the folder's discovery turn, `sandbox/.host.lock`, which a start
 /// holds from its `starting` entry to its record; one non-blocking try,
 /// released at once). A daemon record this build cannot read is not gone:
 /// it is left as it is.
@@ -51,42 +48,24 @@ pub fn gone(directory: &Path, store: &str) -> bool {
 }
 
 /// Whether the host daemon of Store `store` recorded in host folder
-/// `directory` is gone by one look at its recorded endpoint
-/// ([`ANSWER_WAIT`], [`Heard::Gone`]): it ended itself idle, crashed, or
-/// was killed. One that gave no answer in time is busy and has not ended,
-/// nor has one that answers in a form this build cannot read (another
-/// build); none recorded has not ended.
+/// `directory` has an exact recorded process proven gone. A live, stopped or
+/// unreadable process is not ended; none recorded has not ended.
 pub fn ended(directory: &Path, store: &str) -> bool {
-    matches!(
-        super::discovery::answer(directory, store, ANSWER_WAIT),
-        Ok(Some(Heard::Gone(_)))
-    )
+    super::discovery::daemon_record(directory, store)
+        .ok()
+        .flatten()
+        .is_some_and(|value| super::discovery::process_gone(&value))
 }
 
 /// Whether no call holds host folder `directory`'s discovery turn
-/// (`serve.lock`, which a start holds from its `starting` entry to its
+/// (`sandbox/.host.lock`, which a start holds from its `starting` entry to its
 /// record, and a mount or removal while it runs): one non-blocking try,
 /// released at once.
 fn unturned(directory: &Path) -> bool {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        let turn = directory.join(layerfs_store::data::project::record::discovery::TURN);
-        match std::fs::File::open(turn) {
-            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-            Ok(file) => {
-                let free = layerfs_home::lock::flock::try_lock(&file, true).unwrap_or(false);
-                if free {
-                    layerfs_home::lock::flock::unlock(&file);
-                }
-                free
-            }
-        }
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = directory;
-        false
-    }
+    matches!(
+        super::discovery::guard_soon(directory, std::time::Duration::ZERO),
+        Ok(Some(_))
+    )
 }
 
 /// Forgets the host environment's daemon of Store `store` once it is
@@ -111,18 +90,10 @@ pub fn forget_gone(home: &Path, store: &str) -> Result<(), layerfs_protocol::sdk
         return Ok(());
     }
     let directory = layerfs_home::disk::paths::sandbox_dir(home, HOST_ENVIRONMENT);
-    let turn = directory.join(layerfs_store::data::project::record::discovery::TURN);
-    let file = match std::fs::File::open(&turn) {
-        Ok(file) => Some(file),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(layerfs_home::reply::outcome::failed(error)),
-    };
-    let free = (file.as_ref()).map_or(Ok(true), |file| {
-        layerfs_home::lock::flock::try_lock(file, true)
-    });
-    if !free.map_err(layerfs_home::reply::outcome::failed)? {
+    let Some(_turn) = super::discovery::guard_soon(directory.as_path(), std::time::Duration::ZERO)?
+    else {
         return Ok(());
-    }
+    };
     // read with the turn held (so without [`unturned`]'s try, which this
     // process's own lock would fail)
     let forgot = (|| {
@@ -173,8 +144,5 @@ pub fn forget_gone(home: &Path, store: &str) -> Result<(), layerfs_protocol::sdk
         }
         Ok(())
     })();
-    if let Some(file) = &file {
-        layerfs_home::lock::flock::unlock(file);
-    }
     forgot
 }

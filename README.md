@@ -122,14 +122,18 @@ one). The families are `home`, `machine`, `store`, `backup`, `project`, `branch`
 | Branch | a plain name, such as `main` or `agent` |
 | Workspace | `<sandbox>:<name>`, or `host:<name>` in host mode |
 
-A first session, in a private root:
+A first session, in a private root on a local disk. On Linux, use ext4, xfs or
+btrfs: if `/tmp` is tmpfs, `home init` can succeed there but `store create`
+will refuse the SQLite Store. The example assumes your home directory is on
+a [supported disk](docs/install/README.md).
 
 ```bash
-export LAYERFS_ROOT=/tmp/demo LAYERFS_CALLER="user_$USER"
-mkdir -p /tmp/demo/src && echo "# api" > /tmp/demo/src/README.md
+demo=$(mktemp -d "$HOME/lfs.XXXXXXXX") || exit 1
+export LAYERFS_ROOT="$demo/root" LAYERFS_CALLER="user_$USER"
+mkdir -p "$demo/src" && echo "# api" > "$demo/src/README.md"
 layerfs home init
 layerfs store create shop
-layerfs project init shop/api /tmp/demo/src          # import a folder as project api of Store shop
+layerfs project init shop/api "$demo/src"          # import a folder as project api of Store shop
 layerfs branch fork shop/api agent main
 echo "# Shop API" | layerfs file write shop/api agent /README.md -m "Update the title"
 layerfs workspace mount shop/api agent --host        # a full writable tree, no Sandbox
@@ -137,10 +141,15 @@ layerfs workspace exec host:agent 'echo hello > out.txt'
 layerfs workspace commit host:agent -m "test output"
 layerfs workspace unmount host:agent
 layerfs branch publish shop/api agent
+layerfs file read shop/api main /out.txt            # hello
 ```
 
 The [quickstart](docs/versioned/2.0.0/quickstart.md) walks through the same steps with their
-answers, then Sandboxes, and the same flow in JavaScript. The same calls are in Node
+answers, then Sandboxes, and the same flow in JavaScript. It is the 2.0.0 manual: since
+then `workspace exec --stream` is gone (#1276). The command's output is in the answer only,
+and the text form still writes its stdout and stderr and exits with its code
+([`workspace.exec` output](docs/architecture/api/calls/errors-and-events.md#workspaceexec-output)).
+The same calls are in Node
 (`@layerfs/node`) and an MCP server: see [api/](api/README.md).
 
 ## Platform support

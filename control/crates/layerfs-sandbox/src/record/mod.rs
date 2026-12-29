@@ -33,14 +33,18 @@ pub mod sweep;
 #[cfg(unix)]
 mod tombstone;
 #[cfg(unix)]
+mod turn;
+#[cfg(unix)]
 #[doc(hidden)]
 pub mod unmount_guard;
 mod workspace;
 
 #[cfg(unix)]
-pub use daemon::{Carrier, DaemonRecord, Forward, Local};
+pub use daemon::{DaemonRecord, Local};
 #[cfg(unix)]
 pub use entry::DaemonEntry;
+#[cfg(unix)]
+pub(crate) use sandbox::lock_within;
 #[cfg(unix)]
 pub use sandbox::{
     incomplete_create_refusal, lock, lock_in, mount_place, sandbox, sandboxes, SandboxRecord,

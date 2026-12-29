@@ -55,9 +55,17 @@ fn an_orphan_whose_release_was_never_executed_is_still_released() {
     // transaction (C Z; its BEGIN batch came before the `1`), then the
     // bounded release transaction: BEGIN + SET LOCAL + attempt
     // (C C C T D C Z), the delete (2 D C Z), COMMIT (C Z).
+    // PostgreSQL 18 reports the read transaction's setting reset at COMMIT.
+    let expected = if reports_transaction_status(&rig.store) {
+        "1tTZCSZCCCTDCZ2DCZCZ"
+    } else {
+        "1tTZCZCCCTDCZ2DCZCZ"
+    };
     assert_eq!(
-        kinds[prepare..prepare + 19].iter().collect::<String>(),
-        "1tTZCZCCCTDCZ2DCZCZ",
+        kinds[prepare..prepare + expected.len()]
+            .iter()
+            .collect::<String>(),
+        expected,
         "the flight: {kinds:?}"
     );
 
@@ -102,7 +110,7 @@ fn an_orphan_whose_release_was_never_executed_is_still_released() {
 /// `Busy`, so the lock never holds the session quarantined.
 #[test]
 fn an_orphan_delete_refused_by_lock_timeout_does_not_fail_the_reopen() {
-    let Some(rig) = rig("wr_orphan_busy") else {
+    let Some(rig) = rig_with("wr_orphan_busy", WAITED_OUT_MS) else {
         return;
     };
     let twin = rig.store.fork("twin");

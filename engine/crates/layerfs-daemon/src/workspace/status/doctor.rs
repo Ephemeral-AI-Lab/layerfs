@@ -60,12 +60,12 @@ impl Service {
             .skip(offset)
             .take(PAGE)
             .map(|(id, entry)| {
-                let (state, mounted, stopped) = match entry {
+                let (state, mounted, broken) = match entry {
                     Entry::Binding => ("binding", false, None),
                     Entry::Bound(binding) => (
-                        activity(binding.activity),
+                        activity(binding.activity()),
                         binding.kernel.block().phase == layerfs_protocol::daemon::MountPhase::Ready,
-                        binding.kernel.stopped_by(),
+                        binding.broken(),
                     ),
                 };
                 SdkValue::map([
@@ -75,7 +75,7 @@ impl Service {
                     ),
                     ("activity", SdkValue::text(state)),
                     ("mounted", SdkValue::Bool(mounted)),
-                    ("stopped", SdkValue::opt_text(stopped)),
+                    ("broken", SdkValue::opt_text(broken)),
                 ])
             })
             .collect::<Vec<_>>();
@@ -109,17 +109,19 @@ impl Service {
     /// Whether a bound Workspace keeps custody of an outcome it could not
     /// settle (`Uncertain`) outside a kernel attach or teardown: a Commit
     /// or close whose Store outcome is unknown. A kernel's own custody
-    /// (`Attaching`, `Retained`) is the Workspace's, not the Store
-    /// session's. None when the registry is poisoned.
+    /// (`Attaching`, `Retained`) and a broken Workspace's are the
+    /// Workspace's, not the Store session's. None when the registry is
+    /// poisoned.
     fn store_custody_uncertain(&self) -> Option<bool> {
         let entries = self.entries.lock().ok()?;
         Some(entries.values().any(|entry| match entry {
             Entry::Bound(binding) => {
-                binding.activity == Activity::Uncertain
+                binding.activity() == Activity::Uncertain
                     && !matches!(
                         binding.kernel.block().phase,
                         MountPhase::Attaching | MountPhase::Retained
                     )
+                    && binding.broken().is_none()
             }
             Entry::Binding => false,
         }))

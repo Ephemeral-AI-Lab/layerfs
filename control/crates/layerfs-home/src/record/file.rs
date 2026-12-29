@@ -188,15 +188,7 @@ fn from_hex(value: SdkValue) -> SdkValue {
     }
 }
 
-fn unhex(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 {
-        return None;
-    }
-    (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
-        .collect()
-}
+use layerfs_protocol::sdk::unhex;
 
 /// The version every entity record carries, `"v": 1` (layout 3, #536 §5).
 pub const RECORD_VERSION: i64 = 1;
@@ -234,8 +226,4 @@ pub fn with_field(value: SdkValue, name: &str, field: SdkValue) -> SdkValue {
 }
 
 /// Milliseconds since the Unix epoch.
-pub fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
-}
+pub use layerfs_os::clock::wrapping_ms as now_ms;

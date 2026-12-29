@@ -204,7 +204,7 @@ fn freeing_a_killed_sandbox_leaves_the_machines_own_mounts_alone() {
 }
 
 /// How a Workspace whose daemon is gone is closed: by the next mount of its
-/// Store (all of that Store's), or by its own `workspace unmount --force`.
+/// Store (all of that Store's), or by its own `workspace unmount`.
 type Close = fn(&Host, &str);
 
 const CLOSES: [(&str, Close); 2] = [
@@ -212,7 +212,7 @@ const CLOSES: [(&str, Close); 2] = [
         reclaim_daemon(host, &host.store).unwrap();
     }),
     ("unmount", |host, name| {
-        assert!(discovery::forget_orphan(host, name, true).unwrap());
+        assert!(discovery::forget_orphan(host, name).unwrap());
     }),
 ];
 

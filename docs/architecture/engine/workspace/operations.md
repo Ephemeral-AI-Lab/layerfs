@@ -28,21 +28,19 @@ What each filesystem operation on a [Workspace](README.md) reads and publishes, 
 
 `SourceView::lookup_kind` binds the same way and answers the serial with
 the kind `stat` reports (overlay inode row, else one base inode value), with
-no metadata, length or child-directory read: the SDK path walk on a
+no metadata or length read: the SDK path walk on a
 PostgreSQL Store uses it for the directories it passes (#818 W6).
 `BaseView::plan_level` reads one level of a planned walk ahead of it: the
 level's directory root pages as one grouped demand, and the children
-found, with every child of a directory whose root page holds its entries
-and whose count is not remembered, as one inode wave of at most
-`BaseView::PLAN_SERIALS` (1,024) serials; it remembers those counts and
-only fills the client's caches.
+found as one inode wave of at most `BaseView::PLAN_SERIALS` (1,024) serials;
+it only fills the client's caches.
 
 | `Operation` | POSIX call | Published in one transaction | Source |
 | --- | --- | --- | --- |
-| `Create`, `Mkdir`, `Symlink` | creat, mkdir, symlink | New inode on a reserved serial, parent entry and counts, symlink target cell | [`create.rs`](../../../../engine/crates/layerfs-vfs/src/operations/namespace/create.rs) |
+| `Create`, `Mkdir`, `Symlink` | creat, mkdir, symlink | New inode on a reserved serial, parent entry and entry count, symlink target cell | [`create.rs`](../../../../engine/crates/layerfs-vfs/src/operations/namespace/create.rs) |
 | `Link` | link | `nlink + 1` and a new name; regular files and symlinks only, never following a symlink target | same |
-| `Unlink`, `Rmdir` | unlink, rmdir | Whiteout or removed row, inode `nlink - 1` (directory to 0), parent counts | [`remove.rs`](../../../../engine/crates/layerfs-vfs/src/operations/namespace/remove.rs) |
-| `Rename` | rename; `replace: false` is the no-replace form | Unbind source, bind destination, dereference a replaced inode, parent counts | [`rename.rs`](../../../../engine/crates/layerfs-vfs/src/operations/namespace/rename.rs) |
+| `Unlink`, `Rmdir` | unlink, rmdir | Whiteout or removed row, inode `nlink - 1` (directory to 0), parent entry count | [`remove.rs`](../../../../engine/crates/layerfs-vfs/src/operations/namespace/remove.rs) |
+| `Rename` | rename; `replace: false` is the no-replace form | Unbind source, bind destination, dereference a replaced inode, parent entry counts | [`rename.rs`](../../../../engine/crates/layerfs-vfs/src/operations/namespace/rename.rs) |
 
 | Rule | Source |
 | --- | --- |
@@ -52,7 +50,7 @@ only fills the client's caches.
 | The retained parent index keeps, per kernel-known directory, its parent and its name there, written by LOOKUP, MKDIR, a READDIRPLUS handle and a rename (to another parent or in place). An install rewrites none of it, and a merged install can move a directory the kernel holds as a cwd or descriptor with no LOOKUP to follow. So a kernel rename of a directory checks every link from the destination up to the root against the current view (the parent must still bind that name to that directory) before its cycle check; a link that no longer holds is `AncestryMismatch` (EINVAL), and the next LOOKUP of that directory records its current place | [`rename.rs`](../../../../engine/crates/layerfs-vfs/src/operations/namespace/rename.rs), [`mutation.rs`](../../../../engine/crates/layerfs-overlay/src/kernel/mutation.rs), [`directory.rs`](../../../../engine/crates/layerfs-overlay/src/kernel/directory.rs) |
 | Ordinary rename onto the same inode succeeds without changes. No-replace returns `Exists` for an occupied destination, including the source name itself or another hard link to it. | [`rename.rs`](../../../../engine/crates/layerfs-vfs/src/operations/namespace/rename.rs) |
 | A file renamed over a file records a `predecessor`, offered to Commit as a delta base | same |
-| Parent `entries` and `subdirs` move in the same row as the binding; leaving range is an error, never clamped | [`eval.rs`](../../../../engine/crates/layerfs-vfs/src/job/eval.rs) |
+| Parent `entries` moves in the same row as the binding; leaving range is an error, never clamped | [`eval.rs`](../../../../engine/crates/layerfs-vfs/src/job/eval.rs) |
 | Aliases of a `Link` share one serial, target bytes and link count; removing one name keeps the others; removing the last drops the inode from the committed namespace | [`create.rs`](../../../../engine/crates/layerfs-vfs/src/operations/namespace/create.rs), [`remove.rs`](../../../../engine/crates/layerfs-vfs/src/operations/namespace/remove.rs) |
 
 ## Listing

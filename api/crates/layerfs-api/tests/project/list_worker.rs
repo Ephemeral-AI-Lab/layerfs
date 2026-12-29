@@ -240,14 +240,14 @@ fn fake_worker(
     seen
 }
 
-#[test]
-fn a_worker_s_filtered_listing_hides_a_retired_project() {
+/// A worker listing only the live Stack and omitting its optional head.
+fn worker_without_head(tag: &str) -> (PathBuf, ProjectRecord, Seen) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let home = shop_on_box("fake-list", &listener, None);
-    let live = ProjectRecord::read(&home, "shop", "live")
+    let home = shop_on_box(tag, &listener, None);
+    let entry = ProjectRecord::read(&home, "shop", "live")
         .unwrap()
         .expect("the live entry");
-    let live_stack = hex(&live.stack().expect("the live entry's stack"));
+    let live_stack = hex(&entry.stack().expect("the live entry's stack"));
     let seen = fake_worker(listener, move |_| {
         // The worker's answer envelope is `{ value }`; its value is the
         // `project.list` reply.
@@ -266,6 +266,12 @@ fn a_worker_s_filtered_listing_hides_a_retired_project() {
         )])
     });
 
+    (home, entry, seen)
+}
+
+#[test]
+fn a_worker_s_filtered_listing_hides_a_retired_project() {
+    let (home, _, seen) = worker_without_head("fake-list");
     // The worker's listing names only `live`: the retired entry is hidden.
     assert_eq!(names(&ok(&home, "project.list", &[])), vec!["live"]);
     assert_eq!(
@@ -299,6 +305,38 @@ fn a_worker_s_filtered_listing_hides_a_retired_project() {
     }
     drop(requests);
     let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn a_worker_listing_without_a_head_still_rules_out_init_cleanup() {
+    let (home, entry, seen) = worker_without_head("no-head");
+    // The worker returned a Stack ID without a head. It still lists
+    // the project, even if the Init record belongs to an earlier Stack.
+    let interrupted = entry.with("op", super::state::op("project.init", "check", 0, true));
+    let old = LayerStackId::from_authority([0xab; 16]);
+    let replaced = interrupted
+        .clone()
+        .without("manifest")
+        .with("stack", t(&hex(&old.to_bytes())));
+    for record in [interrupted, replaced] {
+        record.write(&home).unwrap();
+        let get = ok(&home, "project.get", &[("project", t("shop/live"))]);
+        let list = ok(&home, "project.list", &[]);
+        let Some(SdkValue::List(rows)) = list.get("items") else {
+            panic!("{list:?}")
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get_text("project"), Some("shop/live"));
+        assert_eq!(get.get("commit"), None);
+        for row in [&get, &rows[0]] {
+            assert_eq!(row.get_text("state"), Some("broken"), "{row:?}");
+            assert_eq!(row.get_text("reason"), Some("unresolved"));
+            assert_eq!(row.get("fix"), None, "{row:?}");
+        }
+    }
+
+    assert_eq!(seen.lock().unwrap().len(), 4, "one listing per call");
+    std::fs::remove_dir_all(home).unwrap();
 }
 
 #[test]
@@ -349,6 +387,19 @@ fn a_worker_store_lists_only_its_live_projects() {
     assert_eq!(live.get_text("store"), Some("shop"), "{live:?}");
     assert_eq!(live.get_text("state"), Some("ready"), "{live:?}");
     assert!(paths::project_record(&home, "shop", "retired").exists());
+    let path = paths::project_record(&home, "shop", "live");
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(names(&ok(&home, "project.list", &[])), vec!["live"]);
+    let found = ok(&home, "project.get", &[("project", t("shop/live"))]);
+    assert_eq!(found.get("commit"), live.get("commit"));
+    assert_eq!(found.get_text("state"), Some("ready"));
+    let delete = call(&home, "project.delete", &[("project", t("shop/live"))]);
+    assert_eq!(delete.unwrap_err().0, "Unresolved");
+    assert_eq!(
+        ok(&home, "project.get", &[("project", t("shop/live"))]),
+        found
+    );
+    assert!(!path.exists());
     let _ = std::fs::remove_dir_all(home);
     let _ = std::fs::remove_dir_all(root);
 }

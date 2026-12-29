@@ -23,12 +23,11 @@ pub use memo::{Memo, MEMO_PAGES};
 pub use named::{name_from_hints, NamingWork};
 pub use pages::DifferenceWork;
 pub use text::{
-    as_text, diff_exact, line_diff, lines, match_lines, DiffLine, LineOp, MAXIMUM_DIFF_CELLS,
+    as_text, line_diff, lines, match_lines, DiffLine, LineOp, MAXIMUM_DIFF_CELLS,
     MAXIMUM_TEXT_BYTES,
 };
 pub use tree::{
-    binding_changes, directory_bindings, inode_changes, inode_differences, list_directory,
-    listing_changes, locate, new_bindings, root_changes, same_value, subtree, ChangeKind,
-    ChangedDirectories, ChangedDirectory, EntryFacts, PathChange, RootChanges, TreeTable,
-    DIRECTORY_WINDOW,
+    binding_changes, directory_bindings, inode_changes, inode_differences, listing_changes,
+    new_bindings, root_changes, same_value, ChangeKind, ChangedDirectories, ChangedDirectory,
+    PathChange, RootChanges, DIRECTORY_WINDOW,
 };

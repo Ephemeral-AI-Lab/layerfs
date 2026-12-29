@@ -15,8 +15,8 @@ use crate::init::init_unknown_state;
 use crate::store::{live_open::Opened, InitError};
 use crate::{CommandUser, InitCounters, InitStep, Initialized, ProjectError};
 use layerfs_history::{
-    BranchId, BranchSnapshot, ForkRequest, ForkSource, HistoryCatalog, HistoryCatalogConfig,
-    HistoryError, HistoryName, HistoryResult, LayerStackId, LayerStackRecord, Page,
+    BranchId, BranchSnapshot, HistoryCatalog, HistoryCatalogConfig, HistoryError, HistoryName,
+    HistoryResult, LayerStackId, LayerStackRecord, Page,
 };
 use layerfs_persistence::{SealedStore, SqliteAcquisitionSchema, SqliteHandles, StoreSelection};
 use layerfs_storage::port::{acquisition::AcquisitionError, PersistenceError};
@@ -180,8 +180,6 @@ pub(crate) fn add_with_stop(
             return Err(InitError::History(HistoryError::Stopped));
         }
         normal_profile(&request.store)?;
-        #[cfg(unix)]
-        let source = request.commands;
         #[cfg(windows)]
         let source = crate::import::windows::Empty::open(&request).map_err(InitError::Project)?;
         let handles = Opened::writable(&request.store, &request.binding, request.cursor_key)?;
@@ -214,7 +212,7 @@ pub(crate) fn add_with_stop(
             }
         }
         let storage = Storage::new(handles.storage()).map_err(InitError::Storage)?;
-        let imported = crate::import::run::init_observed_stoppable(
+        let (imported, branch) = crate::init::import(
             &storage,
             history,
             crate::InitRequest {
@@ -225,27 +223,20 @@ pub(crate) fn add_with_stop(
                 scope_seed: request.scope_seed,
                 deadline: request.deadline,
             },
-            source,
-            stop,
+            crate::init::ImportControl {
+                #[cfg(unix)]
+                user: request.commands,
+                #[cfg(windows)]
+                empty: source,
+                stop,
+            },
             timer,
             Arc::clone(&counters),
+            |stack| history.initialize_project(stack, request.branch, request.branch_name.clone()),
         )
         .map_err(refused_acquisition)?;
         counters.step(InitStep::Seal);
-        let source = ForkSource::Layer(imported.stack.head_layer);
         initialized = Some(imported);
-        let branch = history
-            .fork(&ForkRequest {
-                stack: request.stack,
-                branch: request.branch,
-                name: request.branch_name.clone(),
-                source,
-            })
-            .map_err(|error| {
-                InitError::History(
-                    error.with_unknown(init_unknown_state(request.stack_name.as_str(), None)),
-                )
-            })?;
         let sqlite_version = handles.version();
         drop(storage);
         handles.close();

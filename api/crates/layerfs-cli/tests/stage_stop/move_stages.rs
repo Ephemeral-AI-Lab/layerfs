@@ -138,7 +138,15 @@ fn case(way: Way, point: &str, phase: &str, coop: Coop, committed: bool, how: Ki
     let (from, to) = way.sides();
     let at = if committed { to } else { from };
     let parked = park(&h.home, &["store", "move", "s", to], "store.move", point);
-    let mut landed = phase.to_owned();
+    // A killed process leaves the last recovery boundary. A cooperative
+    // stop below reports its precise live progress instead.
+    let mut landed = match phase {
+        "snapshot" => "check",
+        "verify" => "send",
+        "record" => "install",
+        other => other,
+    }
+    .to_owned();
     if let Some(ended) = parked.stop(how) {
         nothing_uncertain(&h.home);
         match coop {
@@ -255,4 +263,31 @@ cases! {
     pull_before_record: Pull, "BeforeRecord", "record", Stopped("record"), false => sigkill sigint;
     pull_after_record: Pull, "AfterRecord", "retire", Stopped("retire"), true => sigkill sigint;
     pull_after_retire: Pull, "AfterRetire", "retire", Finishes, true => sigkill sigint;
+}
+
+#[test]
+fn an_unmarked_compaction_cannot_clear_another_runs_history() {
+    use layerfs_api::home::{paths, read_record, with_field, write_record};
+    use layerfs_home::record::intent::Op;
+
+    let h = home("competing-compact", Way::Pull);
+    let mut parked = park(
+        &h.home,
+        &["store", "compact", "s"],
+        "store.compact",
+        "BeforeMarker",
+    );
+    let path = paths::store_record(&h.home, "s");
+    let record = read_record(&path).unwrap().unwrap();
+    let other = Op::begin("store.compact", "mark", SdkValue::Null).unwrap();
+    let history = other.last_op("stopped", 42);
+    let record = with_field(record, "last_op", history.clone());
+    let record = with_field(record, "op", other.to_record().clone());
+    write_record(&path, &record).unwrap();
+    parked.go();
+    let ended = parked.ended();
+    assert!(ended.status.success(), "{ended:?}");
+    let after = read_record(&path).unwrap().unwrap();
+    assert_eq!(after.get("op"), Some(other.to_record()));
+    assert_eq!(after.get("last_op"), Some(&history));
 }

@@ -1,0 +1,38 @@
+# Shared parts
+
+Keep each shared implementation in the lowest crate all its callers may use.
+Name the module for the job it does. Check the dependency rules before moving it.
+
+| I need to | Start here |
+| --- | --- |
+| Encode or decode hex | `layerfs_content::object::hex`, or `layerfs_protocol::sdk` for callers without content |
+| Read wall time in milliseconds | `layerfs_os::clock` |
+| Fill a random byte buffer | `layerfs_os::random::fill` |
+| Read the PID namespace | `layerfs_os::process::pid_namespace` |
+| Classify an accept error | `layerfs_os::accept::passing`, or `layerfs_machine::route::accept` for the guest worker |
+| Quote one shell word | `layerfs_home::reply::outcome::shell_word` |
+| Bound a control connection | `layerfs_protocol::duplex::fence::Fence` |
+| Check an absolute project path | `layerfs_store_service::filesystem::path::path` |
+| Sort spill records | `layerfs_persistence` in `storage/spill/sort.rs` |
+| Store temporary rows | `layerfs_content` in `records.rs` |
+| Read an entry by path | `layerfs_content::filesystem::tree::entries::TreeTable` |
+| Wait for a child or process | `layerfs_os::process::wait` or `wait_while` |
+| Lock a file | `layerfs_home::lock::flock` |
+
+Run `python3 tools/check_product_boundary.py` before adding a helper.
+It checks listed spellings in new files. Explain exceptions beside their paths.
+Different durability, timeout or error rules can justify separate implementations.
+
+### Windows observation waits
+
+The [controller](../../control/crates/layerfs-sandbox/src/route/daemon/channel/windows.rs)
+uses `layerfs_os::process::wait` for the child it owns. The same fixed
+interval observer checks the old UNC client and its replacement grant
+against a single deadline. Three Windows transport sites need different
+waits. The source guard reports them because it scans for `thread::sleep`.
+
+| Windows transport | Reason for the local wait |
+| --- | --- |
+| [Direct drain](../../engine/crates/layerfs-nfs/src/server/windows.rs) | Bound the pause by the remaining seal budget. The listener and established connections must both be quiet at the same observation. |
+| [Record I/O](../../engine/crates/layerfs-nfs/src/windows_stream.rs) | Lock admission shares the seal deadline. Idle connections use a variable delay and wake on shutdown. |
+| [Duplex I/O](../../engine/crates/layerfs-protocol/src/duplex/channel.rs) | A nonblocking socket can report zero progress. A short variable delay lets the channel observe cancellation without advancing the frame or sending it again. |

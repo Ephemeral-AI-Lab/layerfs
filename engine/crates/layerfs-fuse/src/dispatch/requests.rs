@@ -20,17 +20,27 @@ enum Failure {
     },
 }
 struct State {
-    work: MountWork,
+    requests: u64,
+    completed: u64,
+    terminal: bool,
     failures: Vec<Failure>,
     threads: Vec<thread::Thread>,
     quiescent_waiters: usize,
     finished: bool,
 }
 impl State {
+    fn work(&self) -> MountWork {
+        MountWork {
+            active: self.threads.len(),
+            retained: self.failures.len(),
+            requests: self.requests,
+            completed: self.completed,
+            terminal: self.terminal,
+        }
+    }
     fn retain(&mut self, failure: Failure) {
         self.failures.push(failure);
-        self.work.retained += 1;
-        self.work.terminal = true;
+        self.terminal = true;
     }
 }
 struct Shared {
@@ -67,7 +77,9 @@ impl MountRequests {
             mount,
             shared: Arc::new(Shared {
                 state: Mutex::new(State {
-                    work: MountWork::default(),
+                    requests: 0,
+                    completed: 0,
+                    terminal: false,
                     failures: Vec::new(),
                     threads: Vec::new(),
                     quiescent_waiters: 0,
@@ -90,14 +102,13 @@ impl MountRequests {
         if state.finished {
             return Err(DispatchError::Stale);
         }
-        if state.work.terminal {
+        if state.terminal {
             return Err(DispatchError::Stopped);
         }
         let current = thread::current();
         let thread = current.id();
         state.threads.push(current);
-        state.work.active += 1;
-        state.work.requests = state.work.requests.saturating_add(1);
+        state.requests = state.requests.saturating_add(1);
         Ok(Received {
             mount: self.clone(),
             thread,
@@ -108,7 +119,7 @@ impl MountRequests {
         self.shared
             .state
             .lock()
-            .map(|state| state.work)
+            .map(|state| state.work())
             .map_err(|_| DispatchError::Failed)
     }
     pub fn fence(&self) -> Fence {
@@ -119,7 +130,6 @@ impl MountRequests {
             .state
             .lock()
             .map_err(|_| DispatchError::Failed)?
-            .work
             .terminal = true;
         self.shared.changed.notify_all();
         Ok(())
@@ -139,6 +149,25 @@ impl MountRequests {
         }
         Ok(())
     }
+    /// Records an external terminal stop reason (such as a forced abort whose
+    /// lazy detach left the mount in `/proc/self/mountinfo`) so `stopped_by()`
+    /// reports the connection broken rather than healthy.
+    pub fn mark_stopped(&self, reason: impl Into<String>) -> Result<(), DispatchError> {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .map_err(|_| DispatchError::Failed)?;
+        if state.failures.is_empty() {
+            state.retain(Failure::Request(Box::new(std::io::Error::other(
+                reason.into(),
+            ))));
+        } else {
+            state.terminal = true;
+        }
+        self.shared.changed.notify_all();
+        Ok(())
+    }
     /// Waits until no request is active or `deadline` elapses.
     ///
     /// Before receiving stops, this observes an idle point and new requests
@@ -149,11 +178,11 @@ impl MountRequests {
             .state
             .lock()
             .map_err(|_| DispatchError::Failed)?;
-        if state.work.active == 0 {
-            return Ok(state.work);
+        if state.threads.is_empty() {
+            return Ok(state.work());
         }
         state.quiescent_waiters += 1;
-        while state.work.active != 0 && Instant::now() < deadline {
+        while !state.threads.is_empty() && Instant::now() < deadline {
             state = self
                 .shared
                 .changed
@@ -162,18 +191,23 @@ impl MountRequests {
                 .0;
         }
         state.quiescent_waiters -= 1;
-        Ok(state.work)
+        Ok(state.work())
     }
+    /// The session has detached and joined its workers, or never mounted.
+    /// Release errors and panicked futures outside the lock without retrying.
     pub fn finish(&self) -> Result<(), DispatchError> {
         let mut state = self
             .shared
             .state
             .lock()
             .map_err(|_| DispatchError::Failed)?;
-        if !state.work.terminal || state.work.active != 0 || state.work.retained != 0 {
+        if !state.terminal || !state.threads.is_empty() {
             return Err(DispatchError::Busy);
         }
         state.finished = true;
+        let failures = std::mem::take(&mut state.failures);
+        drop(state);
+        drop(failures);
         Ok(())
     }
     /// Why the mount stopped, as one bounded line: the cause of its first
@@ -215,7 +249,6 @@ impl Received {
             return false;
         }
         *active = false;
-        state.work.active -= 1;
         if let Some(index) = state
             .threads
             .iter()
@@ -223,7 +256,7 @@ impl Received {
         {
             state.threads.swap_remove(index);
         }
-        state.work.active == 0 && state.quiescent_waiters != 0
+        state.threads.is_empty() && state.quiescent_waiters != 0
     }
     pub fn request(self, input_bytes: usize) -> Result<RequestOwner, InputFailure> {
         if input_bytes > super::MAX_INPUT_BYTES {
@@ -292,7 +325,7 @@ impl RequestOwner {
             if let Some(failure) = failure {
                 state.retain(failure);
             } else {
-                state.work.completed = state.work.completed.saturating_add(1);
+                state.completed = state.completed.saturating_add(1);
             }
             Received::finish_locked(&mut self.received.active, self.received.thread, &mut state)
         };

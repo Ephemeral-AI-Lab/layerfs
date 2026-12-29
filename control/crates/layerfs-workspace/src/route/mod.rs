@@ -1,8 +1,5 @@
 #[cfg(unix)]
 #[doc(hidden)]
-pub mod direct;
-#[cfg(unix)]
-#[doc(hidden)]
 pub mod dispatch;
 #[cfg(unix)]
 #[doc(hidden)]

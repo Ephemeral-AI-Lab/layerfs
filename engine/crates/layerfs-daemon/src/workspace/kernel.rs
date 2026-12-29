@@ -200,6 +200,14 @@ impl Targets {
                 "mount target {shown} is already a mount point"
             )));
         }
+        #[cfg(target_os = "linux")]
+        if layerfs_fuse::mount::is_mount_point(&path)
+            .map_err(|error| refused(format!("mount target {shown}: {error}")))?
+        {
+            return Err(refused(format!(
+                "mount target {shown} is already a mount point"
+            )));
+        }
         let empty = std::fs::read_dir(target)
             .map(|mut entries| entries.next().is_none())
             .map_err(|error| refused(format!("mount target {shown}: {error}")))?;
@@ -230,8 +238,6 @@ pub(crate) enum Kernel {
     /// A terminal operation owns the session; status still observes it.
     #[cfg(target_os = "linux")]
     Leaving(Box<super::fuse::dispatcher::Leaving>),
-    #[cfg(target_os = "linux")]
-    Retained(Box<super::fuse::dispatcher::Kept>),
     /// NFS route: a serving export the host client has mounted.
     Exported(Box<super::nfs::export::Exported>),
     /// NFS route: a terminal operation owns the export.
@@ -248,8 +254,6 @@ impl Kernel {
             Self::Ready(attached) => attached.session.observer().stopped_by(),
             #[cfg(target_os = "linux")]
             Self::Leaving(leaving) => leaving.observer.stopped_by(),
-            #[cfg(target_os = "linux")]
-            Self::Retained(kept) => kept.observer.as_ref()?.stopped_by(),
             Self::Unattached
             | Self::Attaching
             | Self::Exported(_)
@@ -275,8 +279,12 @@ impl Kernel {
             Self::Ready(attached) => {
                 let facts = attached.session.facts();
                 MountStatus {
-                    phase: MountPhase::Ready,
-                    ready: Some(attached.ready.clone()),
+                    phase: if attached.ready.is_some() {
+                        MountPhase::Ready
+                    } else {
+                        MountPhase::Stopping
+                    },
+                    ready: attached.ready.clone(),
                     detached: facts.detached,
                     work: Some(super::fuse::dispatcher::work(&facts)),
                 }
@@ -286,19 +294,9 @@ impl Kernel {
                 let facts = leaving.observer.facts();
                 MountStatus {
                     phase: leaving.phase,
-                    ready: Some(leaving.ready.clone()),
+                    ready: leaving.ready.clone(),
                     detached: facts.detached,
                     work: Some(super::fuse::dispatcher::work(&facts)),
-                }
-            }
-            #[cfg(target_os = "linux")]
-            Self::Retained(kept) => {
-                let facts = kept.observer.as_ref().map(|observer| observer.facts());
-                MountStatus {
-                    phase: MountPhase::Retained,
-                    ready: kept.ready.clone(),
-                    detached: facts.as_ref().is_some_and(|facts| facts.detached),
-                    work: facts.as_ref().map(super::fuse::dispatcher::work),
                 }
             }
         }

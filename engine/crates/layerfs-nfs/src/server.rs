@@ -743,8 +743,15 @@ fn connection(stream: TcpStream, shared: &Shared, standing: &Standing) {
             named = true;
         }
         let mut tickets = Tickets::default();
+        #[cfg(windows)]
         let mut observed = mount::Answer::Other;
-        let Some(reply) = answer(shared, &record, &mut tickets, &mut observed) else {
+        let Some(reply) = answer(
+            shared,
+            &record,
+            &mut tickets,
+            #[cfg(windows)]
+            &mut observed,
+        ) else {
             tickets.replied(&shared.kernel);
             #[cfg(windows)]
             stream.completed(records.buffered(), || {});
@@ -798,7 +805,7 @@ fn answer(
     shared: &Shared,
     record: &[u8],
     tickets: &mut Tickets,
-    observed: &mut mount::Answer,
+    #[cfg(windows)] observed: &mut mount::Answer,
 ) -> Option<Vec<u8>> {
     let started = Instant::now();
     let (call, mut arguments) = match rpc::parse_call(record) {
@@ -836,14 +843,15 @@ fn answer(
             &shared.kernel,
             &shared.config.path,
             #[cfg(windows)]
-            shared.directory.as_ref(),
-            #[cfg(windows)]
-            shared.has_granted(),
+            mount::Observation {
+                directory: shared.directory.as_ref(),
+                granted: shared.has_granted(),
+                answer: observed,
+            },
             call.procedure,
             &mut arguments,
             &mut out,
-        )
-        .map(|reply| *observed = reply),
+        ),
         (program::PROGRAM, _) => Err(Accept::ProgramMismatch { low: 3, high: 3 }),
         (mount::PROGRAM, _) => Err(Accept::ProgramMismatch { low: 3, high: 3 }),
         _ => Err(Accept::ProgramUnavailable),

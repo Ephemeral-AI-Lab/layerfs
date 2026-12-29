@@ -1,16 +1,11 @@
-//! The host's NFS client writes back what it holds: before a Commit, at a
-//! `Drain` (which a status sends first) and before a normal unmount's dirty
-//! check ([`super::export`]).
+//! Flush the host NFS client before Commit or on an explicit Drain.
 use super::{
-    super::{
-        kernel::Kernel,
-        registry::{bound, idle},
-        Failure, Service,
-    },
+    super::{kernel::Kernel, registry::bound, Failure, Service},
     export::{kernel_failure, ExportServing},
     helper::{Address, Helper, Ran},
 };
-use layerfs_protocol::daemon::{Activity, ControlCode, DirtyReport, WorkspaceToken};
+use crate::workspace::registry::Work;
+use layerfs_protocol::daemon::{ControlCode, WorkspaceToken};
 use std::path::Path;
 
 impl Service {
@@ -42,9 +37,7 @@ impl Service {
     /// writes back every write it holds: one a program has finished can stay
     /// there, unseen by the export, until the file is closed. One attempt,
     /// outside the registry lock, refused `Failed` at `phase`. Nothing
-    /// without a serving export. While the Workspace is not idle it is refused
-    /// as admission would when `idle_only`; else nothing is asked for: a
-    /// Commit flushes itself, and a status then says what runs. A program
+    /// without an idle serving export. A Commit flushes itself. A program
     /// that rewrites one file without a pause can draw the write-back out, so
     /// it runs in a helper, which ends at the helpers' deadline
     /// ([`ExportServingConfig::write_back`](super::export::ExportServingConfig)).
@@ -52,16 +45,12 @@ impl Service {
         &self,
         token: WorkspaceToken,
         phase: &'static str,
-        idle_only: bool,
     ) -> Result<(), Failure> {
         let (address, directory) = {
             let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
             let value = bound(&entries, token)?;
-            if idle_only {
-                idle(value)?;
-            }
             match &value.kernel {
-                Kernel::Exported(exported) if value.activity == Activity::Idle => (
+                Kernel::Exported(exported) if value.work == Work::Idle => (
                     Address::of(&exported.server),
                     exported.ready.directory.clone(),
                 ),
@@ -77,45 +66,6 @@ impl Service {
             .filter(|helper| (helper.0.first()).is_some_and(|file| Path::new(file).exists()));
         let helper = serving.config.mounter.flush.as_ref().or(own);
         serving.flush(helper, &address, &directory, phase)
-    }
-    /// Before a normal unmount's dirty check: the client's held writes are
-    /// changes too, and the client unmount would send them only after that
-    /// check, into a Workspace about to close. Not asked for when known
-    /// changes refuse the unmount already: they are answered, and that answer
-    /// stands. A second look could find them gone with the Commit that held
-    /// them, and a held write nobody asked for. A Workspace that is not idle
-    /// refuses here for the same reason. A client that cannot be asked may
-    /// hold one, so its failure refuses the unmount (`unmount:flush`), unless
-    /// the host no longer lists the mount: nothing is held then.
-    pub(crate) fn flush_for_unmount(
-        &self,
-        token: WorkspaceToken,
-    ) -> Result<Option<DirtyReport>, Failure> {
-        let (directory, tracked) = {
-            let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
-            let value = bound(&entries, token)?;
-            match &value.kernel {
-                Kernel::Exported(exported) => (exported.ready.directory.clone(), exported.tracked),
-                // Another unmount has it, and puts it back if the client is
-                // busy: this one would then go on without a flush of its own.
-                Kernel::ExportLeaving(_) => return idle(value).map(|()| None),
-                _ => return Ok(None),
-            }
-        };
-        let known = self.dirty(token)?;
-        if known.is_some() {
-            return Ok(known);
-        }
-        let Err(failure) = self.flush_client(token, "unmount:flush", true) else {
-            return Ok(None);
-        };
-        let gone = tracked
-            && (self.export.as_ref())
-                .is_some_and(|serving| matches!(serving.is_mounted(&directory), Ok(false)));
-        match gone {
-            true => Ok(None),
-            false => Err(failure),
-        }
     }
 }
 

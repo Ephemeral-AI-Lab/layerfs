@@ -7,10 +7,9 @@ use crate::support;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
-use layerfs_content::compare::{
-    AcrossWork, DirectoryMemo, EntryFacts, PathAcross, PathAnswer, TreeTable,
-};
+use layerfs_content::compare::{AcrossWork, DirectoryMemo, PathAcross, PathAnswer};
 use layerfs_content::filesystem::tree::directory::read::{lookup_counted, DirectoryReadWork};
+use layerfs_content::filesystem::tree::entries::{list_directory, EntryFacts, TreeTable};
 use layerfs_content::filesystem::tree::inode::read::{
     lookup_many, lookup_tables, visit_many, InodeReadWork,
 };
@@ -155,9 +154,7 @@ fn resolve_windows(
         let window = &roots[at..at + width];
         let before = reader.demands.get();
         let mut work = AcrossWork::default();
-        let answers = across
-            .resolve(&reader, window, memo, true, &mut work)
-            .unwrap();
+        let answers = across.resolve(&reader, window, memo, &mut work).unwrap();
         let spent = reader.demands.get() - before;
         assert_eq!(spent, work.demands(), "{path}: work counts every demand");
         demands.push(spent);
@@ -176,56 +173,6 @@ fn resolve_windows(
     }
     assert!(reader.largest.get() <= 128, "a demand above 128 objects");
     demands
-}
-
-/// The per-version fallback reads exactly what the per-version walk reads,
-/// and answers the same.
-fn fallback_matches(history: &History, path: &str, strict: bool) {
-    let names = names(path);
-    let roots = history.walk_order();
-    let reference_reader = Counting::new(&history.tree.store);
-    let expected = roots
-        .iter()
-        .map(|root| reference(&reference_reader, *root, &names, strict))
-        .collect::<Vec<_>>();
-    let reader = Counting::new(&history.tree.store);
-    let mut work = AcrossWork::default();
-    let answers = PathAcross::new(names.clone(), strict)
-        .resolve(
-            &reader,
-            &roots,
-            &mut DirectoryMemo::new(0),
-            false,
-            &mut work,
-        )
-        .unwrap();
-    let answers = answers
-        .iter()
-        .map(|version| version.answer)
-        .collect::<Vec<_>>();
-    assert_eq!(answers, expected, "{path} strict={strict}");
-    assert_eq!(
-        reader.demands.get(),
-        reference_reader.demands.get(),
-        "{path} strict={strict}: the fallback reads what the walk reads"
-    );
-    assert_eq!(reader.demands.get(), work.demands());
-    // With a memo the fallback skips directory reads it already holds.
-    let memoized = Counting::new(&history.tree.store);
-    let answers = PathAcross::new(names, strict)
-        .resolve(
-            &memoized,
-            &roots,
-            &mut DirectoryMemo::new(MEMO),
-            false,
-            &mut AcrossWork::default(),
-        )
-        .unwrap();
-    assert!(answers
-        .iter()
-        .map(|version| version.answer)
-        .eq(expected.iter().copied()));
-    assert!(memoized.demands.get() <= reader.demands.get());
 }
 
 /// Inode table height, and the directory pages a lookup of `name` in
@@ -271,7 +218,6 @@ fn deep_narrow_content_edits_cost_one_inode_wave_per_window() {
         // component. Later windows: roots and one inode wave.
         assert_eq!(demands, vec![28, 2, 2, 2], "strict={strict}");
         println!("ACROSS deep-narrow strict={strict} windows 16/32/64/128: {demands:?}");
-        fallback_matches(&history, &path, strict);
     }
 }
 
@@ -306,7 +252,6 @@ fn a_changing_wide_directory_costs_its_page_height_per_window() {
         assert_eq!(demands, vec![cold, 1 + h + hd_wide], "strict={strict}");
         println!("ACROSS wide-flat strict={strict} windows 16/32: {demands:?}");
     }
-    fallback_matches(&history, "/wide/f05000", true);
 }
 
 /// `/a/l` a symlink, `/a/b/f` a file, `/e` edited in every version.
@@ -337,14 +282,12 @@ fn an_intermediate_symlink_is_refused_where_the_walk_refuses_it() {
             &reader,
             &history.walk_order(),
             &mut DirectoryMemo::new(MEMO),
-            true,
             &mut AcrossWork::default(),
         )
         .unwrap();
     assert!(answers
         .iter()
         .all(|version| version.answer == PathAnswer::Symlink { component: 1 }));
-    fallback_matches(&history, "/a/l/f", true);
 }
 
 /// `/a/x` and `/e`; at version 30 `/a/k` appears, or with `kind_change`
@@ -383,7 +326,6 @@ fn a_path_created_inside_a_window_costs_one_directory_wave() {
         let demands = resolve_windows(&history, "/a/k", strict, &mut DirectoryMemo::new(MEMO));
         assert_eq!(demands, vec![6, 3], "strict={strict}");
     }
-    fallback_matches(&history, "/a/k", true);
 }
 
 #[test]
@@ -393,7 +335,6 @@ fn a_kind_change_with_a_new_serial_reads_the_old_serial_once_more() {
         let demands = resolve_windows(&history, "/a/k", strict, &mut DirectoryMemo::new(MEMO));
         assert_eq!(demands, vec![6, 4], "strict={strict}");
     }
-    fallback_matches(&history, "/a/k", false);
 }
 
 #[test]
@@ -424,7 +365,7 @@ fn repeated_names_keep_the_first_slot_when_a_predicted_binding_changes() {
         let mut work = AcrossWork::default();
         let before = reader.demands.get();
         let actual = path
-            .resolve(&reader, &[root], &mut memo, true, &mut work)
+            .resolve(&reader, &[root], &mut memo, &mut work)
             .unwrap();
         assert_eq!(
             actual[0].answer,
@@ -462,7 +403,6 @@ fn a_kind_change_on_the_same_serial_costs_nothing_extra() {
     // The memo already holds `/` and `/a`: one binding wave fewer.
     let demands = resolve_windows(&history, "/a/k/x", true, &mut memo);
     assert_eq!(demands, vec![4, 2]);
-    fallback_matches(&history, "/a/k/x", true);
 }
 
 #[test]
@@ -502,6 +442,16 @@ fn tables_of_several_versions_answer_as_each_table_alone() {
     let reader = Counting::new(&store);
     let mut work = InodeReadWork::default();
     let found = lookup_tables(&reader, &demands, 128, &mut work).unwrap();
+    let narrow = Counting::new(&store);
+    let mut narrow_work = InodeReadWork::default();
+    assert_eq!(
+        lookup_tables(&narrow, &demands, 2, &mut narrow_work).unwrap(),
+        found
+    );
+    assert_eq!(narrow.largest.get(), 2);
+    assert_eq!(narrow_work.pages_read, work.pages_read);
+    assert_eq!(narrow_work.demands, work.demands);
+    assert!(narrow_work.read_waves > work.read_waves);
     for ((table, serial), value) in demands.iter().zip(&found) {
         let alone =
             lookup_many(&store, *table, &[*serial], &mut InodeReadWork::default()).unwrap()[0];
@@ -823,7 +773,6 @@ fn random_histories_answer_as_each_version_walked_alone() {
                 total += resolve_windows(&history, path, strict, &mut memo)
                     .iter()
                     .sum::<u64>();
-                fallback_matches(&history, path, strict);
             }
         }
         println!(
@@ -832,5 +781,134 @@ fn random_histories_answer_as_each_version_walked_alone() {
             memo.len()
         );
         assert!(history.roots.len() > 30, "too many refused versions");
+    }
+}
+
+#[test]
+fn listing_skips_an_overlapping_name_at_the_window_boundary() {
+    use layerfs_content::filesystem::tree::directory::{encode_directory_page, DirectoryPage};
+    use layerfs_content::ObjectRole;
+
+    fn overlapping(leaves: &[(u64, u64)]) -> Vec<u64> {
+        let mut store = TreeStore::new();
+        let mut children = Vec::new();
+        let mut count = 0;
+        for &(offset, width) in leaves {
+            let entries = (0..width)
+                .map(|i| {
+                    let name = name_of(&format!("f{:04}", offset + i));
+                    (name, count + i + 2)
+                })
+                .collect::<Vec<_>>();
+            count += width;
+            let maximum = entries.last().unwrap().0.clone();
+            let leaf = encode_directory_page(&DirectoryPage::Leaf { entries }).unwrap();
+            children.push((maximum, store.insert(ObjectRole::DirectoryLeaf, leaf)));
+        }
+        let branch = encode_directory_page(&DirectoryPage::Branch {
+            level: 1,
+            subtree_count: count,
+            subtree_bytes: count * (2 + 5 + 8),
+            children,
+        })
+        .unwrap();
+        let root = store.insert(ObjectRole::DirectoryBranch, branch);
+        let mut listed = Vec::new();
+        list_directory(&store, root, |_, serial| {
+            listed.push(serial);
+            Ok(true)
+        })
+        .unwrap();
+        let mut after = None;
+        let mut sought = Vec::new();
+        loop {
+            let page = layerfs_content::filesystem::tree::directory::read::list_after(
+                &store,
+                DirectoryRoot(root),
+                after.as_ref(),
+                256,
+                256 * 300,
+                &mut DirectoryReadWork::default(),
+            )
+            .unwrap();
+            sought.extend(page.entries.into_iter().map(|(_, serial)| serial));
+            after = page.continuation;
+            if after.is_none() {
+                break;
+            }
+        }
+        assert_eq!(listed, sought);
+        listed
+    }
+
+    // The second leaf starts with the last name of the first window.
+    let expected = (2..258).chain(259..514).collect::<Vec<_>>();
+    assert_eq!(overlapping(&[(0, 256), (255, 256)]), expected);
+
+    // The first window ends at f0128 in the second leaf. Seeking after
+    // f0128 revisits f0129..f0254 in the first leaf, then the second.
+    let expected = (2..258).chain(131..257).chain(258..512).collect::<Vec<_>>();
+    assert_eq!(overlapping(&[(0, 255), (128, 255)]), expected);
+
+    // An overlap first appears after a clean window transition.
+    overlapping(&[(0, 255), (255, 255), (255, 256)]);
+}
+
+#[test]
+fn listing_keeps_its_position_across_callback_windows() {
+    let mut shape = Shape::new();
+    let serials: Vec<_> = (0..1025)
+        .map(|i| shape.file(ROOT, &format!("f{i:04}")))
+        .collect();
+    let tree = shape.build();
+    let table = TreeTable::open(&tree.store, tree.root).unwrap();
+    let root = table
+        .value(&tree.store, ROOT)
+        .unwrap()
+        .unwrap()
+        .content_root;
+    let reader = Counting::new(&tree.store);
+    let mut listed = Vec::new();
+    list_directory(&reader, root, |_, child| {
+        listed.push(child);
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(listed, serials);
+    let single = Counting::new(&tree.store);
+    layerfs_content::filesystem::tree::directory::read::visit_after_bytes(
+        &single,
+        DirectoryRoot(root),
+        None,
+        &mut DirectoryReadWork::default(),
+        |_, _| Ok(true),
+    )
+    .unwrap();
+    assert_eq!(reader.demands.get(), single.demands.get());
+    let probe = Counting::new(&tree.store);
+    layerfs_content::filesystem::tree::directory::read::list_after(
+        &probe,
+        DirectoryRoot(root),
+        None,
+        256,
+        256 * 300,
+        &mut DirectoryReadWork::default(),
+    )
+    .unwrap();
+    let first = Counting::new(&tree.store);
+    list_directory(&first, root, |_, _| {
+        assert_eq!(first.demands.get(), probe.demands.get());
+        Ok(false)
+    })
+    .unwrap();
+    assert_eq!(first.demands.get(), probe.demands.get());
+    for stop in [1, 255, 256, 257, 1024, 1025] {
+        listed.clear();
+        list_directory(&tree.store, root, |_, child| {
+            listed.push(child);
+            Ok(listed.len() < stop)
+        })
+        .unwrap();
+        assert_eq!(listed, serials[..stop]);
     }
 }

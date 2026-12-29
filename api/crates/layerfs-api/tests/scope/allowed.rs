@@ -225,7 +225,7 @@ fn a_scoped_workspace_call_needs_a_workspace_of_its_project() {
         write_record(
             &record,
             &SdkValue::map([
-                ("layout", SdkValue::Int(4)),
+                ("layout", SdkValue::Int(5)),
                 ("name", t(name)),
                 ("machine", t(machine)),
                 (

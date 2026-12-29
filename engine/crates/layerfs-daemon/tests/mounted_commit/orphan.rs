@@ -41,7 +41,7 @@ use layerfs_daemon::{
 };
 use layerfs_history::CommitOutcome;
 use layerfs_persistence::SqliteHandles;
-use layerfs_protocol::daemon::{CommitControl, Reply, Request, UnmountControl, WorkspaceToken};
+use layerfs_protocol::daemon::{CommitControl, Reply, Request, WorkspaceToken};
 use layerfs_storage::{port::PackPersistence, ReservationBlocks, Storage};
 use model::Model;
 use mounted::{mount_entry, Harness, COMMAND};
@@ -475,20 +475,22 @@ impl Scene {
             self.commit = Some(running);
             return Err("the Commit did not reach its hold before the install".into());
         }
-        // Unlinked after the capture: each orphan waits for the captured generation.
+        // Unlinked after the capture: each stays an orphan of the captured generation.
         succeeds(
             &self.mount,
             "unlink the files",
             "rm held/f1 held/f2 held/f3",
         )?;
-        self.counted("the orphans wait for the captured generation", |c| c.0 == 3)?;
+        self.counted("the unlinked files are held as orphans", |c| {
+            c.0 == 0 && c.1 == 3 && c.2 == 0
+        })?;
         self.hold.release();
         self.settled(running, "first")?.committed("first")?;
 
-        // The Workspace serves, the orphans were woken by the release of their
-        // generation, and the descriptors still read the unlinked files.
+        // The Workspace serves, the orphans are still held by their descriptors,
+        // and the descriptors read the unlinked files.
         serves(&self.mount, "served-after-the-commit")?;
-        self.counted("the orphans left the generation", |c| c.0 == 0)?;
+        self.counted("the orphans left the generation", |c| c.0 == 0 && c.1 == 3)?;
         let mut holder = self.holder.take().unwrap();
         drop(holder.child.stdin.take());
         let read = holder.finish(WAIT);
@@ -513,18 +515,12 @@ impl Scene {
             )
         })?;
         let (service, token) = (self.service(), self.token);
-        let (unmounted, receipt) = bounded(2 * WAIT, move || {
-            let request = Request::Unmount(UnmountControl {
-                token,
-                discard: true,
-            });
-            match service.execute_control(&request) {
-                Ok(done) => Ok((
-                    done.reply == Reply::Unmounted(token),
-                    format!("{:?}", done.kernel),
-                )),
-                Err(failure) => Err(format!("{failure:?}")),
-            }
+        let (unmounted, receipt) = bounded(2 * WAIT, move || match service.unmount(token) {
+            Ok(done) => Ok((
+                matches!(&done.reply, Reply::ForceUnmounted(closed) if closed.token == token),
+                format!("{:?}", done.kernel),
+            )),
+            Err(failure) => Err(format!("{failure:?}")),
         })??;
         if !unmounted || !receipt.contains("Drained") {
             return Err(format!("the unmount did not drain: {receipt}"));

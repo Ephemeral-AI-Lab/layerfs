@@ -10,9 +10,8 @@ use crate::data::project::status::get;
 use crate::data::project::status::list::{self, ProjectList};
 use crate::StoreUsers;
 use layerfs_home::names::ProjectRef;
-use layerfs_home::record::intent::Standing;
 use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::Outcome;
+use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
@@ -48,48 +47,64 @@ pub fn list(home: &Path, request: &ProjectList, users: &dyn StoreUsers) -> Outco
 /// next run, the project being retired already.
 pub fn delete(
     home: &Path,
-    events: &mut Events<'_>,
+    _events: &mut Events<'_>,
     project: &ProjectRef,
     users: &dyn StoreUsers,
 ) -> Outcome {
     let (store, name) = (project.store.as_str(), project.project.as_str());
-    let prior = ProjectRecord::read(home, store, name)?.and_then(|record| record.op());
-    let left_init = prior
-        .as_ref()
-        .is_some_and(|op| op.name() == INIT && op.standing() != Standing::Running);
     crate::admin::record::settle::clean_init_staged(home, store, Some(name))?;
-    intent::begin(home, store, name, DELETE, "mark")?;
-    let outcome =
-        match crate::data::project::delete::run::delete(home, events, project, users.related()) {
-            Err(refusal) if refusal.code == "NoSuchProject" => {
-                // a list that cannot be read leaves the Store's answer and
-                // the entry as they are
-                let clear = left_init || unlisted(home, store, name).unwrap_or(false);
-                let now = layerfs_home::disk::now_ms();
-                match clear {
-                    true => intent::remove_entry(home, store, name).map(|()| removed(now, true)),
-                    // a folder with no record is no project: only its entry goes
-                    false => match intent::remove_unrecorded_entry(home, store, name)? {
-                        true => Ok(entry_removed(now)),
-                        // a staged copy cleaned above removed no entry
-                        false => Err(refusal),
-                    },
-                }
-            }
-            Ok(value) => {
-                let deleted_ms = value
-                    .get_int("deleted_ms")
-                    .unwrap_or_else(layerfs_home::disk::now_ms);
-                Ok(removed(deleted_ms, value.get_bool("home_entry_removed")))
-            }
-            Err(refusal) => Err(refusal),
+    let Some(pin) = intent::begin(home, store, name, DELETE, "mark")? else {
+        // No recorded identity and no retry. A concurrent Init can claim
+        // the name now, so this path must never enter marker admission.
+        let record = crate::admin::record::store::StoreRecord::read(home, store)?
+            .ok_or_else(|| refused("NoSuchStore", format!("no Store named {store}")))?;
+        (users.related().can_remove_project)(home, &project.to_string())?;
+        let live = crate::data::project::status::live::projects(home, store, &record, false)?;
+        if live.iter().any(|item| item.name == name) {
+            return Err(refused("Unresolved", "live project has no home record"));
+        }
+        return match intent::remove_unrecorded_entry(home, store, name)? {
+            true => Ok(entry_removed(layerfs_home::disk::now_ms())),
+            false => Err(refused("NoSuchProject", format!("no project {project}"))),
         };
-    settle(home, store, name, &outcome);
-    // an Init this process ran ended once it was marked uncertain
-    let settled = prior.as_ref().filter(|op| {
-        op.name() == INIT && (op.standing() != Standing::Running || (op.mine() && op.uncertain()))
-    });
-    if let (Ok(_), Some(init)) = (&outcome, settled) {
+    };
+    let claim = pin.claim();
+    let prior = claim.and_then(|owner| owner.prior.as_ref());
+    let left_init = prior.is_some_and(|op| op.name() == INIT && !op.owner_alive());
+    let result = crate::data::project::delete::run::delete(home, &pin, project, users.related());
+    let outcome = match (claim, result) {
+        (Some(owner), Err(refusal)) if refusal.code == "NoSuchProject" => {
+            // a list that cannot be read leaves the Store's answer and
+            // the entry as they are
+            let clear = left_init || unlisted(home, store, name).unwrap_or(false);
+            let now = layerfs_home::disk::now_ms();
+            match clear {
+                true => owner.remove(home, store, name).map(|()| removed(now, true)),
+                false => Err(refusal),
+            }
+        }
+        (_, Ok(value)) => {
+            let deleted_ms = value
+                .get_int("deleted_ms")
+                .unwrap_or_else(layerfs_home::disk::now_ms);
+            Ok(removed(deleted_ms, value.get_bool("home_entry_removed")))
+        }
+        (_, Err(refusal)) => Err(refusal),
+    };
+    // Unlink already ended this claim. Looking the name up again could
+    // clear an Init that another thread has started in the same process.
+    if let Some(owner) = claim {
+        match &outcome {
+            Ok(value) if !value.get_bool("home_entry_kept") => {}
+            Err(error) if error.code == "Unknown" => {
+                let _ = owner.finish(home, store, name, Some(&error.message));
+            }
+            _ => {
+                let _ = owner.finish(home, store, name, None);
+            }
+        }
+    }
+    if let Some(init) = prior.filter(|_| left_init && outcome.is_ok()) {
         discard_copy(home, (store, name), init.args());
     }
     outcome
@@ -173,15 +188,4 @@ fn answer(deleted_ms: i64, home_entry_removed: bool, outcome: &str) -> SdkValue 
             SdkValue::Text(layerfs_home::reply::time::iso(deleted_ms)),
         ),
     ])
-}
-
-/// Settles the delete's `op` by its outcome: `Unknown` keeps it uncertain,
-/// anything else drops it from a record that is still there.
-fn settle(home: &Path, store: &str, name: &str, outcome: &Result<SdkValue, SdkRefusal>) {
-    let _ = match outcome {
-        Err(refusal) if refusal.code == "Unknown" => {
-            intent::uncertain(home, store, name, &refusal.message, true)
-        }
-        _ => intent::end(home, store, name),
-    };
 }

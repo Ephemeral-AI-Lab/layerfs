@@ -681,9 +681,13 @@ fn sections_known(call: &Call, sections: &str) -> Result<(), Usage> {
 /// The optional `Text` argument whose `--<arg>-from` form `name` names.
 fn from_base<'a>(call: &'a Call, name: &str) -> Option<&'a Arg> {
     let base = name.strip_suffix("_from")?;
-    // Options with a dedicated stdin flag never have a file spelling.
+    #[cfg(windows)]
+    if call.arg(base).is_some_and(|arg| arg.shell.is_some()) {
+        // The controller is available only on stdin, never from a file.
+        return None;
+    }
     call.arg(base)
-        .filter(|a| a.optional && a.kind == Kind::Text && a.shell.is_none())
+        .filter(|a| a.optional && a.kind == Kind::Text)
 }
 
 /// Refuses option `flag` given a second time, naming it: only `--with`

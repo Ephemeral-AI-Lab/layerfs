@@ -8,9 +8,9 @@ use layerfs_history::{BranchId, CommitOutcome, WorkspaceId};
 use layerfs_persistence::PostgresSelection;
 use layerfs_protocol::{
     daemon::{
-        Activity, Answer, Call, CleanupObservation, CommitControl, ControlCode, DaemonPhase,
-        HelloRequest, MountPhase, Reply, Request, UnmountControl, WindowsNfsControl,
-        WindowsNfsEndpoint, WindowsNfsReply, WindowsNfsStep, WorkspaceToken,
+        Activity, Answer, Call, CommitControl, ControlCode, DaemonPhase, HelloRequest, MountPhase,
+        Reply, Request, WindowsNfsControl, WindowsNfsEndpoint, WindowsNfsReply, WindowsNfsStep,
+        WorkspaceToken,
     },
     duplex::Connection,
 };
@@ -128,18 +128,22 @@ impl Running {
     }
 
     fn close(&mut self, token: WorkspaceToken, dir: &Path) {
-        let result = self.call(Request::Unmount(UnmountControl {
-            token,
-            discard: false,
-        }));
+        let result = self.call(Request::ReleaseUnattached(token));
         assert!(matches!(result,Reply::Unmounted(t)if t==token));
+        assert!(matches!(
+            self.call(Request::Locate(token.workspace)),
+            Reply::Refused(r) if r.code == ControlCode::Missing
+        ));
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            match self.call(Request::Cleanup(token)) {
-                Reply::Cleanup {
-                    token: t,
-                    state: CleanupObservation::Queued,
-                } if t == token && Instant::now() < deadline => std::thread::yield_now(),
+            match self.call(Request::Status(token)) {
+                Reply::Refused(r)
+                    if r.code == ControlCode::Busy
+                        && r.detail == "Workspace cleanup pending"
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::yield_now()
+                }
                 Reply::Refused(r) => {
                     assert_eq!(r.code, ControlCode::Failed);
                     assert_eq!(r.phase, "owner submission");

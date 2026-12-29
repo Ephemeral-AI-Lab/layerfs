@@ -240,9 +240,9 @@ fn quiet(control: &mut Control, token: WorkspaceToken) {
 /// The terminal Unmount through the executable, and the kernel's table after.
 fn unmount(control: &mut Control, ready: &ReadyMount) {
     quiet(control, ready.token);
-    layerfs_sandbox::internal::workspace(control)
-        .unmount(ready.token, false)
-        .unwrap();
+    let mut api = layerfs_sandbox::internal::workspace(control);
+    let ticket = api.revoke_for_unmount(ready.token).unwrap();
+    api.detach_revoked(ready.token, ticket).unwrap();
     assert!(
         !mounted_at(&ready.directory),
         "the mount is still in the kernel's table"

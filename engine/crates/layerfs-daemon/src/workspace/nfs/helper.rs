@@ -30,7 +30,7 @@ pub(super) fn export_path() -> io::Result<String> {
     #[cfg(not(windows))]
     let bytes = {
         let mut bytes = [0; 16];
-        std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        layerfs_os::random::fill(&mut bytes)?;
         bytes
     };
     Ok(format!("/{:032x}", u128::from_ne_bytes(bytes)))
@@ -188,18 +188,18 @@ impl Helpers {
         }
         let mut output = Vec::new();
         let deadline = Instant::now() + self.helper_wait;
-        let status = loop {
+        let status = layerfs_os::process::wait(deadline, PAUSE, || {
             drain(&mut pipes, &mut output);
             if let Some(error) = pipe_error.take() {
-                break Err(error);
+                return Err(error);
             }
-            match child.try_wait() {
-                Ok(Some(status)) => break Ok(status),
-                Ok(None) if Instant::now() < deadline => std::thread::sleep(PAUSE),
-                Ok(None) => break Err(format!("helper did not finish in {:?}", self.helper_wait)),
-                Err(error) => break Err(format!("helper wait: {error}")),
-            }
-        };
+            child
+                .try_wait()
+                .map_err(|error| format!("helper wait: {error}"))
+        })
+        .and_then(|status| {
+            status.ok_or_else(|| format!("helper did not finish in {:?}", self.helper_wait))
+        });
         let status = match status {
             Ok(status) => Ok(status),
             Err(detail) => {
@@ -208,13 +208,9 @@ impl Helpers {
                 let reaped = if self.reap_wait.is_zero() {
                     None
                 } else {
-                    loop {
-                        match child.try_wait() {
-                            Ok(Some(status)) => break Some(status),
-                            Ok(None) if Instant::now() < deadline => std::thread::sleep(PAUSE),
-                            Ok(None) | Err(_) => break None,
-                        }
-                    }
+                    layerfs_os::process::wait(deadline, PAUSE, || child.try_wait())
+                        .ok()
+                        .flatten()
                 };
                 let pid = child.id();
                 let disposition = match reaped {

@@ -79,6 +79,21 @@ fn channel(
     reply: Option<Reply>,
     wrong_id: bool,
 ) -> (Control, std::thread::JoinHandle<()>) {
+    exchange(
+        Request::WindowsNfs(layerfs_protocol::daemon::WindowsNfsControl {
+            token: token(),
+            step,
+        }),
+        reply,
+        wrong_id,
+    )
+}
+
+fn exchange(
+    expected: Request,
+    reply: Option<Reply>,
+    wrong_id: bool,
+) -> (Control, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let stream = TcpStream::connect_timeout(&listener.local_addr().unwrap(), WAIT).unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -94,7 +109,7 @@ fn channel(
         let mut link = duplex::accept(peer, &daemon.private, client.public).unwrap();
         let call = Call::decode(link.receive.receive().unwrap()).unwrap();
         assert_eq!(call.id, 1);
-        assert!(matches!(call.request,Request::WindowsNfs(c) if c.token==token()&&c.step==step));
+        assert_eq!(call.request, expected);
         if let Some(reply) = reply {
             link.send
                 .send(
@@ -114,6 +129,55 @@ fn channel(
     });
     let conn = duplex::initiate(stream, &client.private, daemon.public).unwrap();
     (Control::new(conn), server)
+}
+
+#[test]
+fn live_commit_preserves_both_folded_answers_without_replay() {
+    use layerfs_history::CommitOutcome;
+    use layerfs_protocol::daemon::{CommitControl, MergedCommit, WindowsCommit};
+    use layerfs_sandbox::route::daemon::workspace::CommitReply;
+
+    let request = WindowsCommit {
+        control: CommitControl {
+            token: token(),
+            force: false,
+            message: None,
+            caller: None,
+            expected: None,
+        },
+        mount: 6,
+        files: vec!["note.txt".into()],
+    };
+    let outcome = CommitOutcome::UpToDate {
+        head: None,
+        root: layerfs_content::ObjectId::for_bytes(b"branch root"),
+    };
+    let merged = Box::new(MergedCommit {
+        outcome: outcome.clone(),
+        from: None,
+        head: None,
+        lww: Vec::new(),
+    });
+    for (reply, expected) in [
+        (
+            Reply::Folded(outcome.clone()),
+            CommitReply::Folded(Box::new(outcome)),
+        ),
+        (
+            Reply::MergeFolded(merged.clone()),
+            CommitReply::MergeFolded(merged),
+        ),
+    ] {
+        let (mut control, server) = exchange(
+            Request::WindowsCommit(Box::new(request.clone())),
+            Some(reply),
+            false,
+        );
+        let answer = WorkspaceApi::from_control(&mut control).commit_unc(request.clone());
+        drop(control);
+        server.join().unwrap();
+        assert_eq!(answer.unwrap(), expected);
+    }
 }
 
 #[test]
@@ -366,10 +430,7 @@ mod live {
     use super::{client::Client, fixture, *};
     use layerfs_history::CommitOutcome;
     use layerfs_persistence::PostgresSelection;
-    use layerfs_protocol::daemon::{
-        Activity, CleanupObservation, ControlCode, DaemonPhase, HelloRequest, MountPhase,
-    };
-    use layerfs_sandbox::Unmounted;
+    use layerfs_protocol::daemon::{Activity, ControlCode, DaemonPhase, HelloRequest, MountPhase};
     use std::{
         fs,
         path::{Path, PathBuf},
@@ -438,14 +499,15 @@ mod live {
     }
 
     fn close(api: &mut WorkspaceApi<'_>, token: WorkspaceToken, dir: &Path) {
-        assert_eq!(
-            api.unmount_checked(token, false).unwrap(),
-            Unmounted::Closed
-        );
+        api.release_unattached(token).unwrap();
         let deadline = Instant::now() + WAIT;
         loop {
-            match api.cleanup(token) {
-                Ok(CleanupObservation::Queued) if Instant::now() < deadline => {
+            match api.status(token) {
+                Err(pending)
+                    if matches!(&pending.cause, OperationCause::Remote(r)
+                        if r.code == ControlCode::Busy && r.detail == "Workspace cleanup pending")
+                        && Instant::now() < deadline =>
+                {
                     std::thread::yield_now()
                 }
                 Err(reason) => {

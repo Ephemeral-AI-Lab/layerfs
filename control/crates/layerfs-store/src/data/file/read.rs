@@ -4,8 +4,7 @@
 //! read as its full id. A paged read's cursor carries its filters and that
 //! Commit, so a later page reads the same tree.
 use super::requests::FileRead;
-use super::FileOp;
-use crate::admin::route::methods::{next_fields, on_project, Args, StoreOp};
+use crate::admin::route::methods::{file_route, next_fields, project_call, Args};
 use layerfs_home::reply::cursor::{self, Carried};
 use layerfs_home::reply::events::Events;
 use layerfs_home::reply::outcome::{refused, Outcome};
@@ -28,11 +27,7 @@ pub(super) fn run(
     method: &'static str,
     args: Args,
 ) -> Outcome {
-    let op = FileOp {
-        method,
-        args: args.0,
-    };
-    on_project(home, events, project, StoreOp::File(&op)).map_err(next_fields)
+    project_call(home, events, project, file_route(method), || args.0).map_err(next_fields)
 }
 
 /// The value under `key`, null when absent.

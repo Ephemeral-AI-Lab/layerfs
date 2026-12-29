@@ -1,8 +1,4 @@
-//! What the accept loop outlives: which `accept` failures say nothing about
-//! the listener, and how often each is logged. The machine worker's accept
-//! loop (`layerfs-machine` `route/accept.rs`, called by `layerfs-api`
-//! `worker/serve.rs`) follows the same rules; this crate cannot depend on
-//! either, so the rules are kept here in step with them.
+//! The daemon's logging policy for transient accept errors.
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -11,43 +7,7 @@ pub(super) const PAUSE: Duration = Duration::from_millis(50);
 /// The least time between two log lines of one kind of failure.
 const LOG_EVERY: Duration = Duration::from_secs(10);
 
-/// The name of an `accept` failure that says nothing about the listener: the
-/// process or the system is out of descriptors, buffers or memory, or the
-/// peer gave up before it was accepted. `None` for every other failure
-/// (`EBADF`, `EINVAL`, `ENOTSOCK`: the listener is not one), which ends the
-/// accept loop and the daemon.
-#[cfg(unix)]
-pub(super) fn passing(error: &io::Error) -> Option<&'static str> {
-    use nix::libc::{ECONNABORTED, EINTR, EMFILE, ENFILE, ENOBUFS, ENOMEM};
-    match error.raw_os_error()? {
-        EMFILE => Some("EMFILE"),
-        ENFILE => Some("ENFILE"),
-        ENOBUFS => Some("ENOBUFS"),
-        ENOMEM => Some("ENOMEM"),
-        ECONNABORTED => Some("ECONNABORTED"),
-        EINTR => Some("EINTR"),
-        _ => None,
-    }
-}
-
-#[cfg(windows)]
-pub(super) fn passing(error: &io::Error) -> Option<&'static str> {
-    // Winsock accept can exhaust per-process descriptors or system
-    // buffers without invalidating this listener. No call was admitted.
-    match error.raw_os_error() {
-        Some(10024) => return Some("WSAEMFILE"),
-        Some(10055) => return Some("WSAENOBUFS"),
-        _ => {}
-    }
-    match error.kind() {
-        // Winsock can report a peer reset while the connection is still
-        // queued. No request was admitted and the listener remains valid.
-        io::ErrorKind::ConnectionReset => Some("ConnectionReset"),
-        io::ErrorKind::ConnectionAborted => Some("ConnectionAborted"),
-        io::ErrorKind::Interrupted => Some("Interrupted"),
-        _ => None,
-    }
-}
+pub(super) use layerfs_os::accept::passing;
 
 /// The line the daemon logs when its listener became unusable.
 pub(super) fn fatal(error: &io::Error) -> String {

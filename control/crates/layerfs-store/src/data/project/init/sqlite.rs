@@ -73,8 +73,7 @@ pub fn save_entry(
 
 /// Makes the entry of project `name` of the shared Store `store` once,
 /// owner-only, with its parents: `<home>/store/<store>/project/<name>/`.
-/// An entry an Init of this process claimed ([`crate::data::project::record::intent`]) is
-/// that Init's to fill; any other entry already there is `NameTaken`.
+/// Claiming a name requires a new directory, even for concurrent calls in one process.
 pub fn make_entry(home: &Path, store: &str, name: &str) -> Result<PathBuf> {
     let directory = store_dir(home, store)?;
     layerfs_home::disk::private_dir(&directory.join("project"))?;
@@ -83,11 +82,7 @@ pub fn make_entry(home: &Path, store: &str, name: &str) -> Result<PathBuf> {
         if error.kind() != std::io::ErrorKind::AlreadyExists {
             return Err(failed(error));
         }
-        // a record that cannot be read cannot be this process's claim:
-        // the name is still taken, and its own doctor names the record
-        if !crate::data::project::record::intent::claimed(home, store, name).unwrap_or(false) {
-            return Err(home_name_taken(home, store, name));
-        }
+        return Err(home_name_taken(home, store, name));
     }
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o700)).map_err(failed)?;
@@ -183,6 +178,22 @@ pub fn add_project(request: &ProjectAdd) -> Outcome {
 
 /// [`add_project`], checking `stop` between phases and per 8 MiB chunk.
 pub fn add_project_stoppable(request: &ProjectAdd, stop: Option<Arc<AtomicBool>>) -> Outcome {
+    install(request, stop, None)
+}
+
+pub(super) fn new_stack() -> Result<LayerStackId> {
+    Ok(LayerStackId::from_authority(
+        crate::data::project::init::worker::sixteen(random()?),
+    ))
+}
+
+/// A claimed local Init publishes both manifests with its final record.
+/// A direct add or a worker still publishes its own entry here.
+pub(super) fn install(
+    request: &ProjectAdd,
+    stop: Option<Arc<AtomicBool>>,
+    requested: Option<(LayerStackId, &layerfs_home::record::intent::Op)>,
+) -> Outcome {
     let (store, name) = (request.store.as_str(), request.name.as_str());
     let source = request.source.clone();
     let deadline = crate::data::project::init::worker::deadline(request.timeout_ms)?;
@@ -201,15 +212,21 @@ pub fn add_project_stoppable(request: &ProjectAdd, stop: Option<Arc<AtomicBool>>
     let home = discovery::home_of(Some(&request.home))?;
     let worker_route = request.store_record.is_some();
     let (entry, _local_guard) = if !worker_route {
-        let entry = make_entry(&home, store, name)?;
+        let entry = if requested.is_some() {
+            paths::project_dir(&home, store, name)
+        } else {
+            make_entry(&home, store, name)?
+        };
         let guard = discovery::guard(&entry)?;
         (Some(entry), Some(guard))
     } else {
         (None, None)
     };
     let history = |text: &str| HistoryName::new(text).map_err(failed);
-    let stack =
-        LayerStackId::from_authority(crate::data::project::init::worker::sixteen(random()?));
+    let stack = match requested {
+        Some((stack, _)) => stack,
+        None => new_stack()?,
+    };
     let branch = BranchId::from_authority(crate::data::project::init::worker::sixteen(random()?));
     let request = AddRequest {
         source,
@@ -239,7 +256,19 @@ pub fn add_project_stoppable(request: &ProjectAdd, stop: Option<Arc<AtomicBool>>
     });
     let added = match added {
         Ok(added) => added,
-        Err(failure) => return Err(add_failure(failure.error, entry.as_deref(), name, store)),
+        Err(failure) => {
+            // Claimed entries are retired only by the matching Init under the home lock.
+            if let (Some((_, claim)), InitError::Project(ProjectError::Unreadable { .. })) =
+                (requested, &failure.error)
+            {
+                let ended =
+                    crate::data::project::record::intent::abandon(&home, store, name, claim);
+                let error = add_failure(failure.error, None, name, store);
+                return Err(crate::admin::record::intent::with_settle(error, ended));
+            }
+            let direct = entry.as_deref().filter(|_| requested.is_none());
+            return Err(add_failure(failure.error, direct, name, store));
+        }
     };
     let root = added.initialized.root.to_bytes();
     let (manifest, installed) = manifest(
@@ -261,7 +290,9 @@ pub fn add_project_stoppable(request: &ProjectAdd, stop: Option<Arc<AtomicBool>>
             (entry, Some(guard))
         }
     };
-    save_entry(&entry, (manifest, installed))?;
+    if requested.is_none() {
+        save_entry(&entry, (manifest, installed))?;
+    }
     Ok(SdkValue::map([
         ("kind", SdkValue::text("Initialized")),
         ("project", SdkValue::text(name)),

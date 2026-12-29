@@ -18,4 +18,4 @@ pub(crate) use lifecycle::{create, remove};
 pub(crate) use lifecycle::{start, stop};
 pub(crate) use profile::PROFILE;
 #[cfg(unix)]
-pub(crate) use status::{daemon_forward, guest, status};
+pub(crate) use status::{guest, status};

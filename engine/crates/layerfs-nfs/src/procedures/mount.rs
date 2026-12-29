@@ -18,24 +18,33 @@ const MNT3ERR_NOENT: u32 = 2;
 const AUTH_UNIX: u32 = 1;
 
 /// Path-specific observations only, applied after the reply write.
+#[cfg(windows)]
 pub enum Answer {
     Other,
     Grant,
     Unmount,
 }
 
+/// Per-record Windows grant tracking. The transport publishes a grant
+/// or unmount only after writing the complete reply.
+#[cfg(windows)]
+pub struct Observation<'a> {
+    pub directory: Option<&'a Directory>,
+    pub granted: bool,
+    pub answer: &'a mut Answer,
+}
+
 /// Decodes and answers one MOUNT call.
 pub fn call(
     kernel: &Kernel,
     path: &str,
-    #[cfg(windows)] directory: Option<&Directory>,
-    #[cfg(windows)] granted: bool,
+    #[cfg(windows)] observation: Observation<'_>,
     procedure: u32,
     arguments: &mut Reader<'_>,
     out: &mut Writer,
-) -> Result<Answer, Accept> {
+) -> Result<(), Accept> {
     match procedure {
-        0 | 4 => Ok(Answer::Other),
+        0 | 4 => Ok(()),
         1 => {
             let asked = arguments
                 .opaque(MNTPATHLEN)
@@ -46,42 +55,49 @@ pub fn call(
                 return Err(Accept::GarbageArguments);
             }
             #[cfg(windows)]
-            if directory.is_some() && exported(asked, SHARE) {
+            if observation.directory.is_some() && exported(asked, SHARE) {
                 // This is a public directory, never a Workspace grant.
                 out.u32(MNT3_OK).opaque(HANDLE).u32(1).u32(AUTH_UNIX);
-                return Ok(Answer::Other);
+                return Ok(());
             }
             if exported(asked, path) {
                 out.u32(MNT3_OK);
                 out.opaque(&kernel.encode(kernel.root()));
                 out.u32(1).u32(AUTH_UNIX);
-                Ok(Answer::Grant)
+                #[cfg(windows)]
+                {
+                    *observation.answer = Answer::Grant;
+                }
             } else {
                 out.u32(MNT3ERR_NOENT);
-                Ok(Answer::Other)
             }
+            Ok(())
         }
         // DUMP stays empty. EXPORT never includes the private path.
         2 | 5 => {
             #[cfg(windows)]
-            if procedure == 5 && directory.is_some() {
+            if procedure == 5 && observation.directory.is_some() {
                 out.bool(true).opaque(SHARE.as_bytes()).bool(false);
             }
             out.bool(false);
-            Ok(Answer::Other)
+            Ok(())
         }
         3 => {
             let asked = arguments
                 .opaque(MNTPATHLEN)
                 .map_err(|_| Accept::GarbageArguments)?;
-            let matches = exported(asked, path);
             #[cfg(windows)]
-            let matches = matches || (granted && directory.is_some() && exported(asked, SHARE));
-            Ok(if arguments.remaining() == 0 && matches {
-                Answer::Unmount
-            } else {
-                Answer::Other
-            })
+            if arguments.remaining() == 0
+                && (exported(asked, path)
+                    || (observation.granted
+                        && observation.directory.is_some()
+                        && exported(asked, SHARE)))
+            {
+                *observation.answer = Answer::Unmount;
+            }
+            #[cfg(not(windows))]
+            let _ = asked;
+            Ok(())
         }
         _ => Err(Accept::ProcedureUnavailable),
     }

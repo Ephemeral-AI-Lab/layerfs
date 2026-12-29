@@ -99,3 +99,18 @@ fn companion_digest() -> std::io::Result<[u8; 32]> {
         digest.update(&buffer[..n]);
     }
 }
+
+/// Observe only the service child the controller already owns. A timeout
+/// or an unreadable status leaves the child and its files in caller custody.
+pub fn wait_service(
+    child: &mut std::process::Child,
+    budget: std::time::Duration,
+) -> Option<std::process::ExitStatus> {
+    layerfs_os::process::wait(
+        std::time::Instant::now() + budget,
+        std::time::Duration::from_millis(25),
+        || child.try_wait(),
+    )
+    .ok()
+    .flatten()
+}

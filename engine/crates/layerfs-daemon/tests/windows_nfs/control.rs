@@ -8,8 +8,8 @@ use layerfs_daemon::{
 use layerfs_history::{BranchId, CommitOutcome, WorkspaceId};
 use layerfs_persistence::PostgresSelection;
 use layerfs_protocol::daemon::{
-    Activity, CleanupObservation, CommitControl, ControlCode, MountPhase, Reply, Request,
-    UnmountControl, WorkspaceStatus, WorkspaceToken,
+    Activity, CommitControl, ControlCode, MountPhase, Reply, Request, WorkspaceStatus,
+    WorkspaceToken,
 };
 use std::{
     fs,
@@ -51,10 +51,7 @@ fn commit(token: WorkspaceToken) -> Request {
     })
 }
 fn close(token: WorkspaceToken) -> Request {
-    Request::Unmount(UnmountControl {
-        token,
-        discard: false,
-    })
+    Request::ReleaseUnattached(token)
 }
 
 fn retire(service: &Service, token: WorkspaceToken, dir: &Path) {
@@ -62,20 +59,14 @@ fn retire(service: &Service, token: WorkspaceToken, dir: &Path) {
         matches!(service.execute_control(&close(token)).unwrap().reply,Reply::Unmounted(t)if t==token)
     );
     assert!(matches!(
-        service.execute_control(&Request::Status(token)),
+        service.execute_control(&Request::Locate(token.workspace)),
         Err(Failure::Rejected(ControlCode::Missing, _))
     ));
     let until = Instant::now() + Duration::from_secs(3);
     loop {
-        match service.execute_control(&Request::Cleanup(token)) {
-            Ok(value)
-                if matches!(
-                    value.reply,
-                    Reply::Cleanup {
-                        state: CleanupObservation::Queued,
-                        ..
-                    }
-                ) && Instant::now() < until =>
+        match service.execute_control(&Request::Status(token)) {
+            Err(Failure::Rejected(ControlCode::Busy, "Workspace cleanup pending"))
+                if Instant::now() < until =>
             {
                 std::thread::yield_now()
             }
@@ -131,7 +122,8 @@ fn control_keeps_tcp_ownership_until_finish() {
     let kernel = live.kernel.unwrap();
     assert_eq!(kernel.phase, MountPhase::Attaching);
     assert!(kernel.ready.is_none());
-    assert!(live.local.unwrap().dirty_inodes > 0);
+    let changes = live.local.unwrap();
+    assert!(changes.dirty_inodes > 0 && changes.dirty_directory_entries > 0);
     assert!(live.published.is_none());
     assert!(matches!(
         service.prepare_windows_nfs(x, ro, 501, 20),
@@ -141,11 +133,14 @@ fn control_keeps_tcp_ownership_until_finish() {
         service.execute_control(&commit(x)),
         Err(Failure::Rejected(ControlCode::Busy, _))
     ));
-    // Normal unmount reports pending paths before attempting teardown.
-    // The same control on a clean, still-attaching peer fails admission.
-    let blocked = service.execute_control(&close(x)).unwrap().reply;
-    assert!(matches!(blocked, Reply::Dirty(d) if d.token == x && d.inodes > 0 && d.entries > 0));
-    assert!(service.execute_control(&close(y)).is_err());
+    // Release cannot inspect an unsealed export. Both the dirty and
+    // clean attachment keep their activity and ownership.
+    for token in [x, y] {
+        assert!(matches!(
+            service.execute_control(&close(token)),
+            Err(Failure::Kernel(r)) if r.code == ControlCode::Busy && r.phase == "force:admission"
+        ));
+    }
     assert_eq!(status(&service, x).activity, Activity::Attaching);
     assert_eq!(status(&service, y).activity, Activity::Attaching);
     assert!(status(&service, x).published.is_none());
@@ -155,8 +150,14 @@ fn control_keeps_tcp_ownership_until_finish() {
     assert!(matches!(b.touch(&old, b"blocked", 0o644), Err(30)));
     drop(a);
     assert_eq!(writer.finish().unwrap().retained, 0);
-    let dirty = service.execute_control(&close(x)).unwrap().reply;
-    assert!(matches!(dirty,Reply::Dirty(d)if d.inodes>0 && d.entries>0));
+    assert!(matches!(
+        service.execute_control(&close(x)),
+        Err(Failure::Kernel(r)) if r.code == ControlCode::Busy && r.phase == "windows:dirty"
+    ));
+    let still_dirty = status(&service, x);
+    assert_eq!(still_dirty.token, x);
+    let changes = still_dirty.local.unwrap();
+    assert!(changes.dirty_inodes > 0 && changes.dirty_directory_entries > 0);
     let receipt = service.execute_control(&commit(x)).unwrap();
     let Reply::Committed(CommitOutcome::Committed {
         record,

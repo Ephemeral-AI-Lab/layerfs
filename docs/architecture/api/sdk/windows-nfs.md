@@ -256,6 +256,11 @@ through the returned UNC root before starting.
    without `flush_files` for status and the separate verified drain and
    clean unmount in steps 4, 5 and 7 above.
 
+A `Folded` or `MergeFolded` reply preserves the known Branch outcome
+and a `warning`. The Workspace still has its previous base and local
+edits. Inspect the Branch separately before deciding what to do with the
+Workspace. Do not send the Commit again.
+
 This boundary covers the named files under those ownership assumptions.
 It gives no volume-wide flush or power-loss guarantee. An ordinary
 unchanged Commit can return the existing head. If a merge installs a

@@ -4,7 +4,6 @@ use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_protocol::sdk::SdkValue;
 use std::cell::Cell;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::admin::route::resolve::{self, Target};
 use crate::data::file::{MAX_LINES, MAX_SAFE};
@@ -46,116 +45,7 @@ impl DirectReason {
     }
 }
 
-/// Process-wide host-worker route counts by outcome and direct-fallback reason.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RouteCounts {
-    /// Calls that returned a successful host-worker reply.
-    pub worker: u64,
-    /// Direct fallbacks because a PostgreSQL Store record lacked `login_revision`.
-    pub direct_no_login_revision: u64,
-    /// Direct fallbacks because arguments fell outside the bounded allowlist.
-    pub direct_arguments_rejected: u64,
-    /// Direct fallbacks because the host machine was stopped.
-    pub direct_host_stopped: u64,
-    /// Direct fallbacks because the request exceeded the host envelope limit.
-    pub direct_envelope_exceeded: u64,
-    /// Direct fallbacks because a project-scoped read had an empty project.
-    pub direct_missing_project: u64,
-    /// Direct fallbacks because the Store method is not host-worker allowlisted.
-    pub direct_method_not_allowlisted: u64,
-    /// Direct fallbacks because the Store is not routable on this host.
-    pub direct_store_not_host_routable: u64,
-    /// Direct fallbacks because a `file.write`/`file.apply` input was already materialized.
-    pub direct_input_materialized: u64,
-    /// Direct fallbacks because a non-streaming write carried a deferred input.
-    pub direct_unexpected_deferred_input: u64,
-    /// Direct fallbacks because spooling a streamed input failed.
-    pub direct_spool_failed: u64,
-    /// Direct fallbacks because a `file.apply` list exceeded the worker budget.
-    pub direct_changes_exceed_budget: u64,
-    /// Direct fallbacks because no ready host worker was available (#833).
-    pub direct_worker_unavailable: u64,
-}
-
-struct AtomicRouteCounts {
-    worker: AtomicU64,
-    direct_no_login_revision: AtomicU64,
-    direct_arguments_rejected: AtomicU64,
-    direct_host_stopped: AtomicU64,
-    direct_envelope_exceeded: AtomicU64,
-    direct_missing_project: AtomicU64,
-    direct_method_not_allowlisted: AtomicU64,
-    direct_store_not_host_routable: AtomicU64,
-    direct_input_materialized: AtomicU64,
-    direct_unexpected_deferred_input: AtomicU64,
-    direct_spool_failed: AtomicU64,
-    direct_changes_exceed_budget: AtomicU64,
-    direct_worker_unavailable: AtomicU64,
-}
-
-static ROUTE_COUNTS: AtomicRouteCounts = AtomicRouteCounts {
-    worker: AtomicU64::new(0),
-    direct_no_login_revision: AtomicU64::new(0),
-    direct_arguments_rejected: AtomicU64::new(0),
-    direct_host_stopped: AtomicU64::new(0),
-    direct_envelope_exceeded: AtomicU64::new(0),
-    direct_missing_project: AtomicU64::new(0),
-    direct_method_not_allowlisted: AtomicU64::new(0),
-    direct_store_not_host_routable: AtomicU64::new(0),
-    direct_input_materialized: AtomicU64::new(0),
-    direct_unexpected_deferred_input: AtomicU64::new(0),
-    direct_spool_failed: AtomicU64::new(0),
-    direct_changes_exceed_budget: AtomicU64::new(0),
-    direct_worker_unavailable: AtomicU64::new(0),
-};
-
-/// Snapshot of process-wide host-worker route counts.
-pub fn route_counts() -> RouteCounts {
-    let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-    RouteCounts {
-        worker: load(&ROUTE_COUNTS.worker),
-        direct_no_login_revision: load(&ROUTE_COUNTS.direct_no_login_revision),
-        direct_arguments_rejected: load(&ROUTE_COUNTS.direct_arguments_rejected),
-        direct_host_stopped: load(&ROUTE_COUNTS.direct_host_stopped),
-        direct_envelope_exceeded: load(&ROUTE_COUNTS.direct_envelope_exceeded),
-        direct_missing_project: load(&ROUTE_COUNTS.direct_missing_project),
-        direct_method_not_allowlisted: load(&ROUTE_COUNTS.direct_method_not_allowlisted),
-        direct_store_not_host_routable: load(&ROUTE_COUNTS.direct_store_not_host_routable),
-        direct_input_materialized: load(&ROUTE_COUNTS.direct_input_materialized),
-        direct_unexpected_deferred_input: load(&ROUTE_COUNTS.direct_unexpected_deferred_input),
-        direct_spool_failed: load(&ROUTE_COUNTS.direct_spool_failed),
-        direct_changes_exceed_budget: load(&ROUTE_COUNTS.direct_changes_exceed_budget),
-        direct_worker_unavailable: load(&ROUTE_COUNTS.direct_worker_unavailable),
-    }
-}
-
-pub(crate) fn record_worker(outcome: &Outcome) {
-    if outcome.is_ok() {
-        ROUTE_COUNTS.worker.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-pub(crate) fn record_worker_unavailable() {
-    ROUTE_COUNTS
-        .direct_worker_unavailable
-        .fetch_add(1, Ordering::Relaxed);
-}
-
 pub(crate) fn record_direct(worker: &str, op: &str, reason: DirectReason) {
-    let counter = match reason {
-        DirectReason::NoLoginRevision => &ROUTE_COUNTS.direct_no_login_revision,
-        DirectReason::ArgumentsRejected => &ROUTE_COUNTS.direct_arguments_rejected,
-        DirectReason::HostStopped => &ROUTE_COUNTS.direct_host_stopped,
-        DirectReason::EnvelopeExceeded => &ROUTE_COUNTS.direct_envelope_exceeded,
-        DirectReason::MissingProject => &ROUTE_COUNTS.direct_missing_project,
-        DirectReason::MethodNotAllowlisted => &ROUTE_COUNTS.direct_method_not_allowlisted,
-        DirectReason::StoreNotHostRoutable => &ROUTE_COUNTS.direct_store_not_host_routable,
-        DirectReason::InputMaterialized => &ROUTE_COUNTS.direct_input_materialized,
-        DirectReason::UnexpectedDeferredInput => &ROUTE_COUNTS.direct_unexpected_deferred_input,
-        DirectReason::SpoolFailed => &ROUTE_COUNTS.direct_spool_failed,
-        DirectReason::ChangesExceedBudget => &ROUTE_COUNTS.direct_changes_exceed_budget,
-    };
-    counter.fetch_add(1, Ordering::Relaxed);
     layerfs_home::log::trace::route(worker, op, "direct", reason.as_str());
 }
 
@@ -190,21 +80,9 @@ pub(crate) enum Method {
 }
 
 impl Method {
-    pub(crate) fn of(name: &str) -> Option<Self> {
-        match name {
-            "file.read" => Some(Self::Read),
-            "file.stat" => Some(Self::Stat),
-            "file.list" => Some(Self::List),
-            _ => None,
-        }
-    }
-
     // Check only the bounded transport contract. The engine still validates
     // names, paths, snapshot pins and operands exactly as for direct calls.
-    pub(crate) fn accepts(self, args: &SdkValue) -> bool {
-        let SdkValue::Map(fields) = args else {
-            return false;
-        };
+    fn accepts(self, args: &SdkValue, fields: &[(String, SdkValue)]) -> bool {
         if !fields.iter().all(|(name, value)| match name.as_str() {
             "branch" | "path" | "commit" => matches!(value, SdkValue::Text(_)),
             "binary" => matches!(self, Self::Read) && value == &SdkValue::Bool(true),
@@ -342,7 +220,9 @@ pub(crate) enum ReadMethod {
 impl ReadMethod {
     pub(crate) fn of(name: &str) -> Option<Self> {
         match name {
-            "file.read" | "file.stat" | "file.list" => Method::of(name).map(Self::File),
+            "file.read" => Some(Self::File(Method::Read)),
+            "file.stat" => Some(Self::File(Method::Stat)),
+            "file.list" => Some(Self::File(Method::List)),
             "file.glob" => Some(Self::FileGlob),
             "file.grep" => Some(Self::FileGrep),
             "file.history" => Some(Self::FileHistory),
@@ -362,9 +242,6 @@ impl ReadMethod {
     }
 
     pub(crate) fn accepts(self, args: &SdkValue) -> bool {
-        if let Self::File(inner) = self {
-            return inner.accepts(args);
-        }
         let SdkValue::Map(fields) = args else {
             return false;
         };
@@ -372,7 +249,7 @@ impl ReadMethod {
             v.is_none_or(|n| (1..=layerfs_home::reply::cursor::MAX_LIMIT).contains(&n))
         };
         match self {
-            Self::File(_) => unreachable!(),
+            Self::File(inner) => inner.accepts(args, fields),
             Self::FileGlob => {
                 fields.iter().all(|(name, value)| match name.as_str() {
                     "branch" | "path" | "commit" | "pattern" | "exclude" | "include" => {
@@ -451,9 +328,9 @@ impl ReadMethod {
             }
             Self::CommitGet => {
                 fields.iter().all(|(name, value)| match name.as_str() {
-                    "commit" | "branch" => matches!(value, SdkValue::Text(_)),
+                    "commit" | "attempt" | "branch" => matches!(value, SdkValue::Text(_)),
                     _ => false,
-                }) && args.get_text("commit").is_some()
+                }) && (args.get_text("commit").is_some() != args.get_text("attempt").is_some())
             }
             Self::CommitList => {
                 fields.iter().all(|(name, value)| match name.as_str() {
@@ -538,27 +415,49 @@ pub(crate) fn routed(
     fields: &[(String, SdkValue)],
 ) -> Option<Outcome> {
     use crate::admin::record::store::StoreRef;
+    use crate::admin::route::methods::Args;
     use layerfs_machine::route::{HostPaths, HOST_MAX_REPLY, HOST_MAX_REQUEST};
 
     if !cli() {
         return None;
     }
-    let StoreRef::Sqlite { machine, .. } = &target.store_ref else {
+    let machine = layerfs_machine::in_process()?;
+    let revision = match &target.store_ref {
+        StoreRef::Sqlite { machine: owner, .. } if owner == machine => None,
+        StoreRef::Sqlite { .. } => return None,
+        StoreRef::Postgres { .. } => match target.record.login_revision() {
+            Some(revision) => Some(revision),
+            None => {
+                record_direct(machine, method, DirectReason::NoLoginRevision);
+                return None;
+            }
+        },
+    };
+    let Some(checked) = ReadMethod::of(method) else {
+        record_direct(machine, method, DirectReason::MethodNotAllowlisted);
         return None;
     };
-    if layerfs_machine::in_process() != Some(machine.as_str()) {
-        return None;
-    }
-    let checked = ReadMethod::of(method)?;
     let fields = SdkValue::Map(fields.to_vec());
     if !checked.accepts(&fields) {
         record_direct(machine, method, DirectReason::ArgumentsRejected);
         return None;
     }
-    if !checked.store_wide() && target.project.is_empty() {
-        record_direct(machine, method, DirectReason::MissingProject);
-        return None;
-    }
+    let login = if let Some(revision) = revision {
+        if layerfs_machine::record::machine::MachineRecord::admit_host(home, machine).is_err() {
+            record_direct(machine, method, DirectReason::HostStopped);
+            return None;
+        }
+        match crate::backend::postgresql::login::saved(&target.record) {
+            Ok(saved) => Some((revision, saved)),
+            Err(error) => return Some(Err(error)),
+        }
+    } else {
+        if !checked.store_wide() && target.project.is_empty() {
+            record_direct(machine, method, DirectReason::MissingProject);
+            return None;
+        }
+        None
+    };
 
     // The engine caps text and positional list responses at 48 KiB. List
     // rows copy the basename into both name and path. Allow six JSON bytes
@@ -577,35 +476,37 @@ pub(crate) fn routed(
             + 4096
             <= HOST_MAX_REPLY
     );
-    let project = match checked.store_wide() {
-        true => "",
-        false => target.project.as_str(),
-    };
-    let args = SdkValue::map([
-        ("method", SdkValue::text(method)),
-        ("store", SdkValue::text(&target.store)),
-        ("project", SdkValue::text(project)),
-        ("fields", fields),
-    ]);
+    // Prepare paths before copying a password into the request.
     let paths = match HostPaths::new(home) {
         Ok(paths) => paths,
         Err(error) => return Some(Err(error)),
     };
-    if !paths.request_fits(OP, &args) {
+    let project = if login.is_none() && checked.store_wide() {
+        ""
+    } else {
+        &target.project
+    };
+    let mut args = Args(Vec::with_capacity(if login.is_some() { 6 } else { 4 }));
+    args.text("method", method)
+        .text("store", &target.store)
+        .text("project", project)
+        .put("fields", fields);
+    let op = if let Some((revision, saved)) = login {
+        args.text("login_revision", revision)
+            .text("password", saved.password());
+        super::postgresql::OP
+    } else {
+        OP
+    };
+    let args = SdkValue::Map(args.0);
+    if !paths.request_fits(op, &args) {
+        if revision.is_some() {
+            super::postgresql::wipe_request(args);
+        }
         record_direct(machine, method, DirectReason::EnvelopeExceeded);
         return None;
     }
-    // None also when no worker is ready: the read goes direct (#833)
-    match paths.call_validated(OP, args, |value| checked.valid_answer(value)) {
-        Some(outcome) => {
-            record_worker(&outcome);
-            Some(outcome)
-        }
-        None => {
-            record_worker_unavailable();
-            None
-        }
-    }
+    paths.call_validated(op, args, |value| checked.valid_answer(value))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]

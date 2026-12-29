@@ -218,36 +218,6 @@ enum FrontEnd {
     Library(Client),
 }
 
-/// The CLI calls that may take the host worker route.
-const HOST_ROUTE: [&str; 26] = [
-    "file.read",
-    "file.stat",
-    "file.list",
-    "file.glob",
-    "file.grep",
-    "file.history",
-    "file.blame",
-    "file.write",
-    "file.edit",
-    "file.mkdir",
-    "file.rm",
-    "file.cp",
-    "file.mv",
-    "file.apply",
-    "commit.get",
-    "commit.list",
-    "commit.diff",
-    "branch.get",
-    "branch.list",
-    "branch.fork",
-    "branch.remove",
-    "branch.merge",
-    "branch.publish",
-    "project.stats",
-    "project.hide_path",
-    "store.get",
-];
-
 #[allow(clippy::too_many_arguments)]
 fn call_from(
     families: &'static [Family],
@@ -263,20 +233,18 @@ fn call_from(
         FrontEnd::Cli => Client::Cli,
         FrontEnd::Library(client) => client,
     };
-    let mut log = Log::start(families, name, client, take_tag(&mut args));
+    let spec = table::find(families, name);
+    let mut log = Log::start(spec, name, client, take_tag(&mut args));
     log.host_reads = matches!(origin, FrontEnd::Cli)
         && cfg!(all(
             feature = "machine",
             any(target_os = "macos", target_os = "linux")
-        ))
-        && HOST_ROUTE.contains(&name);
+        ));
     let outcome = layerfs_home::log::trace::stepped(name, || {
         // caught inside the step trace, so the trace and the log line
         // complete as for any refusal; a panic's own message went to stderr
         catch_unwind(AssertUnwindSafe(|| {
-            scoped(
-                families, home_path, scope, name, args, events, &mut log, stop,
-            )
+            scoped(spec, home_path, scope, name, args, events, &mut log, stop)
         }))
         .unwrap_or_else(|_| {
             Err(refused(
@@ -313,7 +281,8 @@ pub fn refuse_early(
     refusal: SdkRefusal,
 ) -> Outcome {
     let outcome = Err(refusal);
-    Log::start(families, name, client, None).finish(home_path, &outcome);
+    let spec = table::find(families, name);
+    Log::start(spec, name, client, None).finish(home_path, &outcome);
     outcome.map_err(refusal::public)
 }
 
@@ -424,16 +393,16 @@ struct Log<'n> {
 
 impl<'n> Log<'n> {
     /// A call named `name` writes its line unless the log is off or its
-    /// entry in `families` is `quiet`.
+    /// entry is `quiet`.
     fn start(
-        families: &'static [Family],
+        spec: Option<&'static Call>,
         name: &'n str,
         client: Client,
         tag: Option<Option<String>>,
     ) -> Self {
         // facts a route noted outside a logged call must not ride into this one
         let _ = layerfs_home::log::calls::take_call_facts();
-        let quiet = table::find(families, name).is_some_and(|call| call.quiet);
+        let quiet = spec.is_some_and(|call| call.quiet);
         let on = layerfs_home::log::calls::enabled() && !quiet;
         let tag = tag.unwrap_or_else(|| {
             std::env::var("LAYERFS_LOGS_TAG")
@@ -483,42 +452,23 @@ impl<'n> Log<'n> {
     }
 }
 
-const STOPPABLE: [&str; 7] = [
-    "store.move",
-    "store.compact",
-    "store.upgrade",
-    "backup.create",
-    "backup.restore",
-    "project.init",
-    "project.export",
-];
-
-const CANCELLABLE: [&str; 10] = [
-    "home.doctor",
-    "machine.doctor",
-    "store.doctor",
-    "sandbox.doctor",
-    "project.doctor",
-    "backup.doctor",
-    "workspace.doctor",
-    "store.verify",
-    "project.verify",
-    "backup.test_write",
-];
-
 /// Whether call `name` (`family.call`) honors a cooperative stop request at checkpoints.
 pub fn is_stoppable(name: &str) -> bool {
-    STOPPABLE.contains(&name)
+    name.split_once('.').is_some_and(|(family, call)| {
+        crate::families::behavior(family, call).1 == crate::families::Cancellation::Cooperative
+    })
 }
 
 /// Whether call `name` (`family.call`) honors a cancellation flag with its own partial/custody answer.
 pub fn is_cancellable(name: &str) -> bool {
-    CANCELLABLE.contains(&name)
+    name.split_once('.').is_some_and(|(family, call)| {
+        crate::families::behavior(family, call).1 == crate::families::Cancellation::Cancellable
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
 fn scoped(
-    families: &'static [Family],
+    spec: Option<&'static Call>,
     home_path: Option<&Path>,
     scope: Option<&Scope>,
     name: &str,
@@ -527,8 +477,7 @@ fn scoped(
     log: &mut Log<'_>,
     stop: &Stop,
 ) -> Outcome {
-    let spec = table::find(families, name)
-        .ok_or_else(|| refused("InvalidInput", format!("no call named `{name}`")))?;
+    let spec = spec.ok_or_else(|| refused("InvalidInput", format!("no call named `{name}`")))?;
     let mut args = args;
     let asked = take_asked(spec, &mut args)?;
     let caller = take_caller(spec, &mut args)?;
@@ -591,7 +540,7 @@ fn scoped(
         scope.owns(&home, spec, &args)?;
     }
     layerfs_home::log::trace::step("dispatch");
-    if stop.requested() && !STOPPABLE.contains(&name) && !CANCELLABLE.contains(&name) {
+    if stop.requested() && !spec.handles_stop() {
         return Err(stopped(None, false, None));
     }
     let mut context =
@@ -599,9 +548,11 @@ fn scoped(
     #[cfg(windows)]
     let value = (spec.run)(&mut context, &args)?;
     #[cfg(unix)]
+    let host = log.host_reads && spec.host_route();
+    #[cfg(unix)]
     let value =
         layerfs_store::admin::open::cache::with_one_shot(log.client == Client::Cli, || {
-            layerfs_store::admin::host_worker::read::with_cli(log.host_reads, || {
+            layerfs_store::admin::host_worker::read::with_cli(host, || {
                 (spec.run)(&mut context, &args)
             })
         })?;

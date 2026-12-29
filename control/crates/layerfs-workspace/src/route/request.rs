@@ -108,6 +108,8 @@ pub struct CommitRequest {
     /// The Commit the Branch's head must be: its id, or a prefix of 8 or
     /// more of its characters, resolved in the Store (F-hist's resolver).
     pub expected: Option<String>,
+    /// Optional fresh 128-bit lookup identity, in hexadecimal.
+    pub attempt: Option<String>,
     /// Who makes the Commit (#1104).
     pub caller: Option<String>,
     /// Whether the call asked for its long form, whose `timings` a traced
@@ -118,15 +120,11 @@ pub struct CommitRequest {
     pub scope: Option<WorkspaceScope>,
 }
 
-/// `workspace.unmount(ws, { discard, force })`.
+/// `workspace.unmount(ws)`.
 #[derive(Clone, Debug, Default)]
 pub struct UnmountRequest {
     /// The Workspace.
     pub ws: String,
-    /// `discard`, when sent.
-    pub discard: Option<bool>,
-    /// `force`, when sent.
-    pub force: Option<bool>,
     /// The Workspaces a folder scope binds the call to (D4): the side that
     /// keeps the Workspace's record refuses any other.
     pub scope: Option<WorkspaceScope>,

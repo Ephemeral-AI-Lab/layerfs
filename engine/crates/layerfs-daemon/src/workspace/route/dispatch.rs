@@ -1,16 +1,16 @@
 //! Explicit control operations with short local admission and original receipts.
 use super::super::{
     receipts::KernelFailure,
-    registry::{bound_mut, Binding, CustodyGuard, Entry},
+    registry::{bound_mut, Binding, CommitGuard, Entry},
     Failure, Service, Success,
 };
+use crate::workspace::registry::Work;
 use layerfs_content::filesystem::FilesystemRootId;
 use layerfs_content::merge::{Conflict, ConflictKind};
 use layerfs_history::BranchSnapshot;
 use layerfs_overlay::Capture;
 use layerfs_protocol::daemon::{
-    Activity, CommitControl, ConflictReport, ControlCode, MergedCommit, MountPlace, Reply, Request,
-    WorkspaceToken,
+    ConflictReport, ControlCode, MergedCommit, MountPlace, Reply, Request, WorkspaceToken,
 };
 use layerfs_storage::Save;
 use layerfs_store_service::lookup::{no_branch as missing_branch, no_project as missing_project};
@@ -19,21 +19,6 @@ use layerfs_store_service::store::{
     CommitError, CommitFailure, CommitOptions, CommitSuccess, NamedBindRequest,
 };
 use std::sync::Arc;
-
-fn capture(
-    control: &CommitControl,
-) -> impl FnOnce(&BoundWorkspace, bool) -> Result<CommitSuccess, Box<CommitFailure>> + '_ {
-    |workspace, writeback| {
-        workspace.commit_captured(&CommitOptions {
-            force: control.force,
-            message: control.message.clone(),
-            caller: control.caller.clone(),
-            expected: control.expected,
-            writeback,
-        })
-    }
-}
-
 /// The reply of a Commit with a known result.
 fn committed(commit: &CommitSuccess) -> Reply {
     match (&commit.history, &commit.merge) {
@@ -81,6 +66,15 @@ impl Service {
             other => self.execute_control(other),
         }
     }
+    /// In-process callers can receive the drained owner directly. Use the
+    /// same revocation and single-use ticket as the two wire exchanges.
+    pub fn unmount(&self, token: WorkspaceToken) -> Result<Success, Failure> {
+        layerfs_persistence::one_call(|| {
+            let ticket = self.stage_unmount(token)?;
+            self.detach_revoked(token, true, ticket)
+        })
+    }
+
     /// Runs one control operation. Commit captures the shared published
     /// frontier and constructs it with the captured namespace producer on
     /// this caller's thread; retained original custody refuses it first.
@@ -96,8 +90,6 @@ impl Service {
                 ControlCode::Invalid,
                 "observed control requires application diagnostic owner",
             )),
-            #[cfg(windows)]
-            Request::WindowsNfs(control)=>self.windows_nfs_control(*control),
             Request::EndSession => Ok(Success::reply(Reply::SessionEnded)),
             Request::Sdk(call) if crate::operator::admits(&call.method) => {
                 Ok(Success::reply(crate::operator::dispatch(self, call)))
@@ -163,15 +155,27 @@ impl Service {
                 self.mount(BindIntent::Named(request), place.clone(), timing)
             }),
             Request::Status(token) => self.status(*token),
-            Request::Cleanup(token) => self.cleanup(*token),
-            Request::Commit(control) => self.commit(control.token, capture(control)),
+            #[cfg(windows)]
+            Request::WindowsNfs(control) => self.windows_nfs_control(*control),
             #[cfg(windows)]
             Request::WindowsCommit(request) => self.windows_commit(request),
-            Request::Unmount(control) => self.unmount(*control),
-            Request::ForceUnmount {
-                token,
-                relinquish_unknown,
-            } => self.force_unmount(*token, *relinquish_unknown),
+            Request::Commit(control) | Request::CommitAttempt(control, _) => self.commit(control.token, |workspace, writeback| {
+                let attempt = match request {
+                    Request::CommitAttempt(_, attempt) => Some(*attempt),
+                    _ => None,
+                };
+                workspace.commit_captured_attempt(&CommitOptions {
+                    force: control.force,
+                    message: control.message.clone(),
+                    caller: control.caller.clone(),
+                    expected: control.expected,
+                    writeback,
+                }, attempt)
+            }),
+            Request::ResumeRelease(token) => self.resume_release(*token),
+        Request::ReleaseUnattached(token) => self.release_unattached(*token),
+            Request::RevokeForUnmount(token) => self.revoke_for_unmount(*token),
+            Request::DetachRevoked(token, ticket) => self.detach_revoked(*token, false, *ticket),
             Request::Attach(token) => crate::telemetry::timed("sandbox.mount.attach", |timing| {
                 self.attach(*token, None, (false, false), None, timing)
             }),
@@ -197,10 +201,6 @@ impl Service {
             }),
             Request::Drain(token) => self.drain_request(*token),
             Request::Locate(workspace) => self.locate(*workspace),
-            // History calls are Store calls: they run in the SDK's process.
-            Request::Fork(_) | Request::Branches { .. } | Request::History(_) => Err(
-                Failure::Rejected(ControlCode::Invalid, "Store calls are not served by the daemon"),
-            ),
         }
     }
     /// Binds one new Workspace of the Branch `intent` selects. A named bind
@@ -235,17 +235,6 @@ impl Service {
                     ControlCode::Capacity,
                     "daemon Workspace capacity",
                 ));
-            }
-            // Stopped maintenance reclaims nothing further, so no new
-            // Workspace is admitted. The retained first failure is read
-            // here; no owner job is submitted and no entry is created.
-            if let Some(stopped) = self.owner.maintenance_failure().map_err(Failure::Owner)? {
-                return Err(Failure::Kernel(Box::new(KernelFailure {
-                    code: ControlCode::Capacity,
-                    phase: "mount:debt",
-                    detail: stopped.to_string(),
-                    evidence: Some(Box::new(stopped)),
-                })));
             }
             entries.insert(workspace, Entry::Binding);
             self.changes.bump();
@@ -305,13 +294,13 @@ impl Service {
             entries.insert(
                 workspace,
                 Entry::Bound(Box::new(Binding {
-                    kernel: super::super::kernel::Kernel::Unattached,
+                    retirement: None,
                     #[cfg(windows)]
                     pending_nfs: None,
+                    kernel: super::super::kernel::Kernel::Unattached,
                     workspace: Arc::new(bound.workspace),
                     snapshot,
-                    activity: Activity::Idle,
-                    phase: "",
+                    work: Work::Idle,
                     since_ms: super::super::registry::now_ms(),
                     epoch: 1,
                     published: None,
@@ -335,15 +324,9 @@ impl Service {
         token: WorkspaceToken,
         run: impl FnOnce(&BoundWorkspace, bool) -> Result<CommitSuccess, Box<CommitFailure>>,
     ) -> Result<Success, Failure> {
-        // Retained custody of an earlier Commit gets its one resolution
-        // first, after a writeback mount's drain; unresolved, it refuses this
-        // Commit as admission would. A failed `fsync` of that drain is in the
-        // write-out record, which refuses this Commit below.
-        self.drain_for_resolution(token, "commit:drain")?;
-        self.resolve_custody(token)?;
-        let workspace = self.admit(token, Activity::Committing)?;
-        let custody = CustodyGuard::arm(self, token);
-        self.commit_admitted(token, workspace, custody, Activity::Idle, run)
+        self.refuse_broken(token)?;
+        let workspace = self.admit_commit(token)?;
+        self.commit_admitted(token, workspace, || self.flush_export(token), run)
     }
 
     #[cfg(windows)]
@@ -351,26 +334,26 @@ impl Service {
         &self,
         request: &layerfs_protocol::daemon::WindowsCommit,
     ) -> Result<Success, Failure> {
-        let token = request.control.token;
+        let control = &request.control;
+        let token = control.token;
         let writers = layerfs_os::windows_nfs::validate_writers(&request.files).map_err(|_| {
             Failure::Rejected(ControlCode::Invalid, "invalid Windows UNC writer list")
         })?;
-        self.resolve_checked(token, |binding| binding.windows_writer(request).map(|_| ()))?;
+        self.refuse_broken(token)?;
         let (workspace, active) = self.admit_windows_commit(request)?;
-        let mut custody = CustodyGuard::arm(self, token);
-        let prepared = active.prepare_commit(token, writers);
-        drop(active);
-        if let Err(failure) = prepared {
-            self.settle_activity(token, Activity::Attaching);
-            custody.disarm();
-            return Err(failure);
-        }
         self.commit_admitted(
             token,
             workspace,
-            custody,
-            Activity::Attaching,
-            capture(&request.control),
+            move || active.prepare_commit(token, writers),
+            |workspace, writeback| {
+                workspace.commit_captured(&CommitOptions {
+                    force: control.force,
+                    message: control.message.clone(),
+                    caller: control.caller.clone(),
+                    expected: control.expected,
+                    writeback,
+                })
+            },
         )
     }
 
@@ -378,15 +361,18 @@ impl Service {
         &self,
         token: WorkspaceToken,
         workspace: Arc<BoundWorkspace>,
-        mut custody: CustodyGuard<'_>,
-        restore: Activity,
+        flush: impl FnOnce() -> Result<(), Failure>,
         run: impl FnOnce(&BoundWorkspace, bool) -> Result<CommitSuccess, Box<CommitFailure>>,
     ) -> Result<Success, Failure> {
+        let mut custody = CommitGuard {
+            service: self,
+            token,
+            armed: true,
+        };
         // NFS route: what the client buffered is written back first, as a
         // FUSE write has already reached the Workspace when it returned.
-        if let Err(failure) = self.flush_export(token) {
-            self.settle_activity(token, restore);
-            custody.disarm();
+        if let Err(failure) = flush() {
+            self.settle_activity(token, &mut custody);
             return Err(failure);
         }
         // Writeback mount: the kernel's dirty pages are written out first,
@@ -395,8 +381,7 @@ impl Service {
         let writeback = match self.drain_for_commit(token) {
             Ok(writeback) => writeback,
             Err(failure) => {
-                self.settle_activity(token, restore);
-                custody.disarm();
+                self.settle_activity(token, &mut custody);
                 return Err(failure);
             }
         };
@@ -410,17 +395,15 @@ impl Service {
         // invalidation or post-run hooks preserves `LocalFailure` + `published`.
         let published = match &result {
             Ok(commit) => commit.history.clone(),
-            Err(failed) if !failed.locally_settled => failed.published.clone(),
-            Err(_) => None,
+            Err(failed) => failed.published.clone(),
         };
+        let snapshot = result.is_ok().then(|| workspace.snapshot());
         if let Some(published) = published {
             if let Ok(mut entries) = self.entries.lock() {
                 if let Ok(binding) = bound_mut(&mut entries, token) {
                     binding.published = Some(published);
-                    if result.is_ok() {
-                        if let Ok(snapshot) = workspace.snapshot() {
-                            binding.snapshot = snapshot;
-                        }
+                    if let Some(Ok(snapshot)) = &snapshot {
+                        binding.snapshot = snapshot.clone();
                     }
                 }
             }
@@ -451,37 +434,36 @@ impl Service {
         let update = (|| {
             let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
             let binding = bound_mut(&mut entries, token)?;
-            binding.epoch = binding.epoch.saturating_add(1);
-            match &result {
-                Ok(commit) => {
-                    binding.snapshot = workspace.snapshot().map_err(Failure::Workspace)?;
-                    binding.enter(if unreleased {
-                        Activity::LocalFailure
-                    } else {
-                        restore
-                    });
-                    binding.published = if unreleased {
-                        commit.history.clone()
-                    } else {
-                        None
-                    };
-                }
-                Err(failed) => {
-                    binding.published = failed.published.clone();
-                    binding.enter(if failed.locally_settled && !unreleased {
-                        restore
-                    } else if failed.published.is_some() {
-                        Activity::LocalFailure
-                    } else {
-                        Activity::Uncertain
-                    });
-                }
+            if binding.retirement.is_some() {
+                return Ok(());
             }
+            binding.epoch = binding.epoch.saturating_add(1);
+            let settled = match &result {
+                Ok(_) => {
+                    binding.snapshot = snapshot
+                        .expect("successful Commit")
+                        .map_err(Failure::Workspace)?;
+                    let installed = invalidated.is_ok();
+                    // Keep a stale Windows grant fenced until verified close.
+                    // The caller still receives the original failure and
+                    // publication below. Unreleased custody stays broken.
+                    #[cfg(windows)]
+                    let installed = installed || binding.windows_needs_close();
+                    installed
+                }
+                Err(failed) => failed.locally_settled,
+            };
+            if settled && !unreleased {
+                binding.published = None;
+                binding.finish_commit();
+            } else {
+                binding.enter(Work::Broken {
+                    local: result.is_ok() || binding.published.is_some(),
+                });
+            }
+            custody.armed = false;
             Ok(())
         })();
-        if update.is_ok() {
-            custody.disarm();
-        }
         match result {
             Ok(commit) => {
                 let mut success = Success::reply(committed(&commit));
@@ -504,6 +486,23 @@ impl Service {
                     });
                 }
                 Ok(success)
+            }
+            Err(mut failed)
+                if failed.locally_settled
+                    && !unreleased
+                    && update.is_ok()
+                    && failed.published.is_some() =>
+            {
+                let outcome = failed.published.take().expect("checked publication");
+                Ok(Success::reply(match failed.folded_merge {
+                    Some(merge) => Reply::MergeFolded(Box::new(MergedCommit {
+                        outcome,
+                        from: merge.from,
+                        head: merge.head,
+                        lww: merge.lww,
+                    })),
+                    None => Reply::Folded(outcome),
+                }))
             }
             Err(failed) => match (&failed.error, failed.locally_settled, update) {
                 // A definite refusal for unresolved markers is this Commit's
@@ -536,7 +535,7 @@ impl Service {
         &self,
         token: WorkspaceToken,
         kernel: super::super::kernel::Kernel,
-        activity: Activity,
+        activity: Work,
     ) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(binding) = bound_mut(&mut entries, token) {
@@ -569,12 +568,13 @@ impl Service {
     /// left queued to the overlay's `layerfs-reclaim` thread and returns: one
     /// bounded step per hold of the Workspace lock, yielding to waiting jobs,
     /// so requests interleave with it and unmount stops it. A Workspace no
-    /// longer bound has nothing to hand over. A failed step is retained as
-    /// the maintenance failure that refuses new mounts.
+    /// longer bound has nothing to hand over. A failed step breaks this
+    /// Workspace alone, unless it was refused for lack of space.
     pub fn reclaim_after_commit(&self, token: WorkspaceToken) {
         let workspace = match self.entries.lock() {
             Ok(entries) => match super::super::registry::bound(&entries, token) {
-                Ok(binding) => binding.workspace.clone(),
+                Ok(binding) if binding.retirement.is_none() => binding.workspace.clone(),
+                Ok(_) => return,
                 Err(_) => return,
             },
             Err(_) => return,
@@ -584,10 +584,13 @@ impl Service {
     }
     /// Returns an admitted entry to `activity` when its operation stopped
     /// before any effect.
-    fn settle_activity(&self, token: WorkspaceToken, activity: Activity) {
+    fn settle_activity(&self, token: WorkspaceToken, custody: &mut CommitGuard<'_>) {
         if let Ok(mut entries) = self.entries.lock() {
             if let Ok(binding) = bound_mut(&mut entries, token) {
-                binding.enter(activity);
+                if binding.retirement.is_none() {
+                    binding.finish_commit();
+                    custody.armed = false;
+                }
                 binding.epoch = binding.epoch.saturating_add(1);
             }
         }
@@ -596,7 +599,9 @@ impl Service {
     fn phase(&self, token: WorkspaceToken, phase: &'static str) {
         if let Ok(mut entries) = self.entries.lock() {
             if let Ok(binding) = bound_mut(&mut entries, token) {
-                binding.phase = phase;
+                if let Work::Commit(current) = &mut binding.work {
+                    *current = phase;
+                }
             }
         }
     }

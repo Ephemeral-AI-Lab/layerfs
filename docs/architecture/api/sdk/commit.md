@@ -26,7 +26,7 @@ The `commit` calls: list a Branch's Commits, read one Commit and compare two Com
 | Call | Store operation (`StoreOp`) | MCP |
 | --- | --- | --- |
 | [`commit.list`](#commitlist) | `ListCommits` (one page from a pinned start) | `work` |
-| [`commit.get`](#commitget) | `GetCommit` (the id or prefix resolved in the Store) | `admin` |
+| [`commit.get`](#commitget) | `GetCommit` (the id, prefix or attempt resolved in the Store) | `admin` |
 | [`commit.diff`](#commitdiff) | `Diff` (one page of the paths that differ) | `work` |
 
 Each call file calls one function of
@@ -102,11 +102,13 @@ $ layerfs commit list shop/api main
 
 ### commit.get
 
-One Commit, by its id or a prefix of 8 or more characters.
+One Commit, by id, prefix of 8 or more characters, or attempt.
 
 ```text
 CLI     layerfs commit get <project> <commit> [--branch B]
+        layerfs commit get <project> --attempt <attempt> [--branch B] [--detail]
 Node    await layerfs.commit.get(project, commit, { branch })
+        await layerfs.commit.get(project, { attempt, branch, detail: true })
 ```
 
 | Argument | Kind | Rule |
@@ -114,12 +116,20 @@ Node    await layerfs.commit.get(project, commit, { branch })
 | `project` | project | `<store>/<project>` |
 | `commit` | name | a Commit id, or a prefix of 8 or more characters |
 | `branch` option | name | refuse unless the Commit is in this Branch's history |
+| `attempt` option | name | 32 hex characters in place of `commit` |
 
 | Answer | Keys |
 | --- | --- |
 | short | each when set: `branch`, `parent`, `message`, `caller`, `root` (in the short form since call surface 31) |
 | long | `branch, parent, message, caller, commit, second_parent, base, root, via, created_at, merged_from, displaced, overwritten, overwritten_count, units, source_branch, source_commit, size, new_canonical_bytes, new_stored_bytes, new_metadata_bytes` |
 | call | writes one call-log line; MCP `admin` |
+
+If the reply to `workspace commit` was lost, look up the attempt key in
+the same project. Use `--detail` to get the full Commit id. This also works
+after the Branch advances. A lookup without a Branch filter returns
+`NotFound` when the project has no visible Commit for the key at read time.
+A running Commit can still land later. Keep the key and check again before
+deciding whether to repeat the write.
 
 Reads one Commit of the project in one Store call, without naming its
 Branch; `branch` in the answer is the Branch the Commit was made on.

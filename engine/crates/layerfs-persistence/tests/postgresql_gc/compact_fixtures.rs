@@ -1899,6 +1899,120 @@ fn dead_digest_rows_beyond_one_batch_are_all_collected() {
     assert_phase_c_settled(schema, 0x42);
 }
 
+/// Phase C deletes dead digest rows while a Commit writes new ones: neither
+/// takes the lane. A batch locks its rows in key order, as a Commit writes
+/// them, and takes only rows whose root is still dead. So the batches and a
+/// writer neither deadlock nor lose a live row: one that a Commit holds in
+/// flight, and one it lands while the batch waits for it.
+#[test]
+fn dead_digest_rows_leave_in_key_order_beside_a_writer() {
+    let Some(url) = url() else { return };
+    let f = Fixture::new(&url, "digestrace");
+    let content = whole_file(&f, b"digests live content");
+    let live = tree(&f, content, 1);
+    let _stack = initialize(&f.handles, 1, live);
+    let (floor, rows) = (131_072u64, 3_000u64);
+    let key = |index: u64| {
+        let mut digest = [0u8; 32];
+        digest[24..].copy_from_slice(&index.to_be_bytes());
+        digest
+    };
+    // A digest insert without the statement's `ORDER BY`, its arrays sent as
+    // given: a Commit sends its rows in key order, and this one sends them
+    // descending, so the heap descends by key.
+    let upsert = |keys: Vec<u64>, root: &[u8]| {
+        let column = |values: Vec<String>| format!("ARRAY[{}]", values.join(","));
+        let digest = column(
+            keys.iter()
+                .map(|index| format!("decode('{}','hex')", hex(&key(*index))))
+                .collect(),
+        );
+        let length = column(
+            keys.iter()
+                .map(|index| (floor + index).to_string())
+                .collect(),
+        );
+        let roots = column(
+            keys.iter()
+                .map(|_| format!("decode('{}','hex')", hex(root)))
+                .collect(),
+        );
+        format!("INSERT INTO file_digest(digest,length,root) SELECT * FROM unnest({digest}::bytea[],{length}::bigint[],{roots}::bytea[]) ON CONFLICT(digest,length) DO UPDATE SET root=excluded.root")
+    };
+    let schema = &f.schema;
+    // Descending in the heap: a delete that followed the heap would lock rows
+    // against a Commit's order.
+    schema
+        .client()
+        .batch_execute(&upsert((0..rows).rev().collect(), &[9u8; 32]))
+        .unwrap();
+    let _pack = saved_whole_file(&f.handles, b"a pack the rebuild drops");
+    let before = generation(&f.handles);
+    let error = f
+        .handles
+        .compact(&request_at(0x61, CompactFailpoint::PostgresAfterSwap))
+        .unwrap_err();
+    assert!(matches!(error, HistoryError::UnknownOutcome));
+    assert_eq!(db_generation(schema), before + 1);
+    // A Commit's digest write that holds its rows and has not committed.
+    let (held, mut in_flight) = (rows - 1_000, schema.client());
+    in_flight
+        .batch_execute(&format!(
+            "BEGIN; {}",
+            upsert((held..rows).collect(), content.as_bytes())
+        ))
+        .unwrap();
+    let waiting = |client: &mut postgres::Client| -> i64 {
+        client
+            .query_one(
+                "SELECT count(DISTINCT pid) FROM pg_locks WHERE locktype='transactionid' AND NOT granted \
+                 AND pid IN (SELECT l.pid FROM pg_locks l JOIN pg_class c ON c.oid=l.relation \
+                             JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 \
+                             AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database()))",
+                &[&schema.selection.schema],
+            )
+            .unwrap()
+            .get(0)
+    };
+    let await_locks = |count: i64| {
+        let mut client = schema.client();
+        for _ in 0..500 {
+            if waiting(&mut client) >= count {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("{count} backends never waited for a digest row");
+    };
+    let written: Vec<FileDigest> = (0..rows)
+        .step_by(2)
+        .map(|index| FileDigest {
+            root: *content.as_bytes(),
+            length: floor + index,
+            digest: key(index),
+        })
+        .collect();
+    std::thread::scope(|scope| {
+        // Drop the blocker before joining the workers if a wait panics.
+        let mut in_flight = in_flight;
+        scope.spawn(|| f.handles.compact(&request(0x61)).unwrap());
+        await_locks(1);
+        scope.spawn(|| schema.open().history.record_file_digests(&written).unwrap());
+        await_locks(2);
+        in_flight.batch_execute("COMMIT").unwrap();
+    });
+    assert_eq!(schema.count("file_digest"), 2_000, "the live rows stay");
+    assert_eq!(
+        schema.count_where(&format!(
+            "SELECT count(*) FROM {{s}}.file_digest WHERE root=decode('{}','hex')",
+            hex(&[9u8; 32])
+        )),
+        0,
+        "every dead row goes"
+    );
+    assert_phase_c_settled(schema, 0x61);
+}
+
 /// AC-21, AC-24, AC-39: the PostgreSQL `project_epoch` fence. Commits and
 /// Layers leave it alone; a marker write bumps it once; a repeated marker is
 /// `UpToDate` and does not bump it; compact copies it; a missing row refuses
@@ -1955,10 +2069,10 @@ fn a_marker_write_bumps_the_epoch_and_the_fence_refuses_a_racing_write() {
         path: NormalizedPath::new("file-1").unwrap().as_bytes().to_vec(),
         removed_ms: 2_000,
     };
-    let outcome = f.handles.history.remove_path(&removal()).unwrap();
+    let outcome = support::hide_path(&f.handles.history, &removal()).unwrap();
     assert_eq!(outcome.kind, PathRemovalKind::Removed);
     assert_eq!(epoch(&f.schema, stack.id), 2);
-    let repeat = f.handles.history.remove_path(&removal()).unwrap();
+    let repeat = support::hide_path(&f.handles.history, &removal()).unwrap();
     assert_eq!(repeat.kind, PathRemovalKind::UpToDate);
     assert_eq!(
         epoch(&f.schema, stack.id),

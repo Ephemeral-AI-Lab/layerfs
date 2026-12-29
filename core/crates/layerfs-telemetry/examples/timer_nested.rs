@@ -9,9 +9,7 @@
 //! cargo run --manifest-path Cargo.toml --example timer_nested
 //! ```
 
-use std::io;
-
-use layerfs_telemetry::timer::{Timing, TimingReport, TimingScope};
+use layerfs_telemetry::timer::{Timing, TimingNode, TimingReport, TimingScope};
 
 /// Error type of this example's domain operations.
 #[derive(Debug)]
@@ -62,41 +60,47 @@ fn save(object: &Object, scope: TimingScope<'_>) -> Result<usize, ExampleError> 
     })
 }
 
-fn show(
-    label: &str,
-    result: Result<usize, ExampleError>,
-    timings: &TimingReport,
-) -> io::Result<()> {
-    println!("{label}: {result:?}");
-    timings.write_text(io::stdout())
+/// Prints a node and its children, two spaces a level.
+fn print(node: &TimingNode, depth: usize) {
+    println!(
+        "{:indent$}{} {:?} {:?}",
+        "",
+        node.name(),
+        node.elapsed(),
+        node.outcome(),
+        indent = 2 * depth
+    );
+    for child in node.children() {
+        print(child, depth + 1);
+    }
 }
 
-fn main() -> io::Result<()> {
+fn show(label: &str, result: Result<usize, ExampleError>, timings: &TimingReport) {
+    println!("{label}: {result:?}");
+    match timings.root() {
+        Some(root) => print(root, 0),
+        None => println!("no timing recorded"),
+    }
+}
+
+fn main() {
     let input = b"layerfs telemetry";
 
     let (result, timings) = Timing::record("object.create", |root| {
         let object = construct(input, root.child("canonical.construct"))?;
         save(&object, root.child("storage.save"))
     });
-    show("measured", result, &timings)?;
-    println!();
-    timings.write_json(io::stdout())?;
+    show("measured", result, &timings);
 
-    let (failed, failed_timings) = Timing::record("object.create", |root| {
+    let (result, timings) = Timing::record("object.create", |root| {
         let object = construct(b"", root.child("canonical.construct"))?;
         save(&object, root.child("storage.save"))
     });
-    println!();
-    show("early return", failed, &failed_timings)?;
+    show("early return", result, &timings);
 
-    let (disabled_result, disabled_timings) = Timing::disabled("object.create", |root| {
+    let (result, timings) = Timing::disabled("object.create", |root| {
         let object = construct(input, root.child("canonical.construct"))?;
         save(&object, root.child("storage.save"))
     });
-    println!();
-    println!(
-        "disabled: {disabled_result:?} (root present: {})",
-        disabled_timings.has_root()
-    );
-    disabled_timings.write_json(io::stdout())
+    show("disabled", result, &timings);
 }

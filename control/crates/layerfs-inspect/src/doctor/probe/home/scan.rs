@@ -151,12 +151,7 @@ fn store(home: &Path, name: &str, scanned: &mut Scanned, findings: &mut Findings
                 paths::project_dir(home, name, &project).display()
             );
             let reason = "no proven remedy (D6): `project delete` removes the entry, and no proof test covers it yet";
-            let finding = Finding::new(entity, message, reason).candidate(
-                "project.delete_unrecorded",
-                "project.delete",
-                "project",
-                &full,
-            );
+            let finding = Finding::new(entity, message, reason);
             findings.add(finding);
         }
     }

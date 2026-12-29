@@ -62,6 +62,12 @@ fn read_allowlist_covers_read_methods_and_refuses_writes() {
     for write in [
         "file.write",
         "file.edit",
+        "file.mkdir",
+        "file.rm",
+        "file.cp",
+        "file.mv",
+        "file.apply",
+        "file.missing",
         "branch.fork",
         "branch.remove",
         "branch.merge",
@@ -70,6 +76,63 @@ fn read_allowlist_covers_read_methods_and_refuses_writes() {
     ] {
         let code = read_code(&home, write, "app", SdkValue::map([]));
         assert_eq!(code, "Unsupported", "must reject {write}");
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn file_methods_must_be_classified_before_routing() {
+    use layerfs_home::reply::events::Events;
+    use layerfs_store::admin::record::store::StoreRecord;
+    use layerfs_store::admin::route::{call::store_call, resolve::Target};
+    use layerfs_store::data::{file::FileOp, StoreOp};
+
+    let home = home("classification");
+    let record = StoreRecord::from_record(
+        "bench",
+        SdkValue::map([
+            ("kind", SdkValue::text("sqlite")),
+            ("machine", SdkValue::text("linux-host")),
+        ]),
+    );
+    let target = Target {
+        store: "bench".into(),
+        project: "app".into(),
+        store_ref: record.store_ref().unwrap().clone(),
+        record,
+    };
+    let run = |method| {
+        let op = FileOp {
+            method,
+            args: Vec::new(),
+        };
+        let op = StoreOp::File(&op);
+        let mut sink = |_| {};
+        let err = store_call(&home, &mut Events::new(&mut sink), &target, &op).unwrap_err();
+        (op.is_write(), err)
+    };
+    let (_, missing) = run("file.missing");
+    assert_eq!(missing.code, "UnknownMethod");
+    assert_eq!(missing.message, "no Store method file.missing");
+    assert_eq!(missing.detail, SdkValue::Null);
+    assert!(home.read_dir().unwrap().next().is_none());
+    for method in READS.into_iter().filter(|m| m.starts_with("file.")) {
+        let (write, err) = run(method);
+        assert_ne!(err.code, "UnknownMethod", "missing {method}");
+        assert!(!write, "{method}");
+    }
+    for method in [
+        "file.write",
+        "file.edit",
+        "file.mkdir",
+        "file.rm",
+        "file.cp",
+        "file.mv",
+        "file.apply",
+    ] {
+        let (write, err) = run(method);
+        assert_ne!(err.code, "UnknownMethod", "missing {method}");
+        assert!(write, "{method}");
     }
     let _ = std::fs::remove_dir_all(&home);
 }
@@ -99,6 +162,17 @@ fn read_arguments_are_bounded() {
         SdkValue::map([("commit", SdkValue::text("abc"))])
     ));
     assert!(refused("commit.get", SdkValue::map([])));
+    let attempt = || {
+        (
+            "attempt",
+            SdkValue::text("0123456789abcdef0123456789abcdef"),
+        )
+    };
+    assert!(!refused("commit.get", SdkValue::map([attempt()])));
+    assert!(refused(
+        "commit.get",
+        SdkValue::map([attempt(), ("commit", SdkValue::text("abc"))])
+    ));
 
     assert!(!refused("branch.list", SdkValue::map([("name", main())])));
     assert!(refused(
@@ -476,5 +550,4 @@ fn postgresql_read_checks_and_all_file_writes_match_allowlist() {
             "PostgreSQL write::header should accept {file_write}"
         );
     }
-    let _ = read::route_counts();
 }

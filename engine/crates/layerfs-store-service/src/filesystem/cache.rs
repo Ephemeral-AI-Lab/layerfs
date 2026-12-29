@@ -6,8 +6,9 @@
 use crate::lookup as args;
 use crate::store::{PortError, StorePorts};
 use layerfs_content::{
-    compare::{DirectoryMemo, EntryFacts, TreeTable},
+    compare::DirectoryMemo,
     file::{mapping::FILE_STATE_CANONICAL_BYTES, FileView},
+    filesystem::tree::entries::{EntryFacts, TreeTable},
     filesystem::{
         name::path::PathName,
         tree::{directory::read::lookup, pages::DirectoryRoot},
