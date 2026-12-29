@@ -323,6 +323,10 @@ fn nospace_during_foldback() {
     println!("WB3 fold_nospace: writer fsync after {synced:?}");
     drop(big);
     fs::remove_file(mount.join("big.bin")).unwrap();
+    // A newly dirtied page after space returns must survive alongside the
+    // late append and the edit already published by the other Workspace.
+    fs::write(mount.join("after.txt"), b"space recovered\n").unwrap();
+    set(&mut model, "after.txt", b"space recovered\n");
     let (done, answers) = commit_through(&rig, d.a.token, 3, "fold_nospace: after removal");
     println!(
         "WB3 fold_nospace: answers {answers:?} conflict {:?}",
