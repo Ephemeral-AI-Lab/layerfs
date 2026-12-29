@@ -83,7 +83,7 @@ impl Pin {
 pub struct Claim {
     pub prior: Option<Op>,
     pub(crate) stack: Option<LayerStackId>,
-    id: String,
+    op: Op,
 }
 
 /// Begins operation `call` (a delete) at `phase` on the record of project
@@ -103,8 +103,8 @@ pub fn begin(home: &Path, store: &str, name: &str, call: &str, phase: &str) -> R
     // A refused delete must leave an interrupted Init recoverable. Carry
     // its one claim through a crash during the lookup, never a chain of
     // delete claims. Only a receipt can authorize retrying admission.
-    let prior = held.and_then(|op| match op.name() {
-        INIT => Some(op),
+    let prior = held.as_ref().and_then(|op| match op.name() {
+        INIT => Some(op.clone()),
         DELETE => Op::decode(op.args().get("init")?).filter(|saved| saved.name() == INIT),
         _ => None,
     });
@@ -113,17 +113,15 @@ pub fn begin(home: &Path, store: &str, name: &str, call: &str, phase: &str) -> R
         None => SdkValue::Null,
     };
     let op = Op::begin(call, phase, args)?;
-    let claim = Claim {
-        prior,
-        stack: record.stack_id(),
-        id: op.id().to_owned(),
-    };
+    let stack = record.stack_id();
     holding(record, &op).write(home)?;
-    Ok(Some(Pin::Claimed(claim)))
+    if let Some(old) = held.filter(|op| op.name() == DELETE) {
+        Op::clear_ended_in_process(old.id());
+    }
+    Ok(Some(Pin::Claimed(Claim { prior, stack, op })))
 }
 
-/// Pin a local Stack in the existing identity field before the transaction.
-/// Worker and PostgreSQL installs learn their Stack in the reply.
+/// Pin the proposed Stack in the existing identity field before dispatch.
 pub fn install(
     home: &Path,
     store: &str,
@@ -168,6 +166,7 @@ pub fn publish(
                 "Init claim changed after install",
             ));
         }
+        crate::admin::stage::stage!("project.init", "Publishing", false);
         project.write(home)
     };
     write().map_err(|mut error| {
@@ -199,7 +198,7 @@ impl Claim {
         }
         record
             .op()
-            .filter(|op| op.name() == DELETE && op.id() == self.id && op.mine())
+            .filter(|op| op.name() == DELETE && op.id() == self.op.id() && op.mine())
     }
 
     fn current(&self, home: &Path, store: &str, name: &str) -> Result<(ProjectRecord, Op)> {
@@ -227,6 +226,17 @@ impl Claim {
         name: &str,
         unknown: Option<&str>,
     ) -> Result<()> {
+        self.settle(home, store, name, unknown)
+            .inspect_err(|error| {
+                // A failed home write cannot keep this process Busy with itself.
+                // A replacement already owns a different operation.
+                if error.code != "Conflict" {
+                    self.op.end_in_process();
+                }
+            })
+    }
+
+    fn settle(&self, home: &Path, store: &str, name: &str, unknown: Option<&str>) -> Result<()> {
         let _lock = home::take(home)?;
         let (record, op) = self.current(home, store, name)?;
         if let Some(init) = &self.prior {

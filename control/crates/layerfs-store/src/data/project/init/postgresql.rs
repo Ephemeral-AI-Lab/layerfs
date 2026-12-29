@@ -7,11 +7,11 @@ use crate::admin::open::args::PgSelection;
 use crate::admin::record::identity as stores;
 use crate::admin::record::identity::Identity;
 use crate::data::project::init::sqlite::ProjectAdd;
+use layerfs_history::LayerStackId;
 use layerfs_home::record::token::random;
 use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_protocol::sdk::hex;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
-use std::path::Path;
 use std::sync::{atomic::AtomicBool, Arc};
 
 /// Makes the schema `postgresql` names as an empty Store with
@@ -82,6 +82,14 @@ pub fn add_project(request: &PgProjectAdd) -> Outcome {
 
 /// [`add_project`], checking `stop` between phases and per 8 MiB chunk.
 pub fn add_project_stoppable(request: &PgProjectAdd, stop: Option<Arc<AtomicBool>>) -> Outcome {
+    install(request, stop, super::sqlite::new_stack()?)
+}
+
+pub(super) fn install(
+    request: &PgProjectAdd,
+    stop: Option<Arc<AtomicBool>>,
+    stack: LayerStackId,
+) -> Outcome {
     let add = &request.add;
     let (store, name) = (add.store.as_str(), add.name.as_str());
     let identity = stores::identity(&add.open())?;
@@ -90,12 +98,7 @@ pub fn add_project_stoppable(request: &PgProjectAdd, stop: Option<Arc<AtomicBool
     }
     let deadline = crate::data::project::init::worker::deadline(add.timeout_ms)?;
     let counters = Arc::new(layerfs_project::InitCounters::new());
-    let postgresql = &request.postgresql;
-    let source = add.source.as_path();
-    let (added, stack) = run(
-        source, postgresql, &identity, name, deadline, stop, counters,
-    )?;
-    let added = added.map_err(|failure| {
+    let added = run(request, &identity, stack, deadline, stop, counters)?.map_err(|failure| {
         crate::data::project::init::sqlite::add_failure(failure.error, None, name, store)
     })?;
     Ok(SdkValue::map([
@@ -107,30 +110,28 @@ pub fn add_project_stoppable(request: &PgProjectAdd, stop: Option<Arc<AtomicBool
             "root",
             SdkValue::text(hex(added.branch.effective_root.as_bytes())),
         ),
-        ("stack", SdkValue::text(hex(&stack))),
+        ("stack", SdkValue::text(hex(stack.as_slice()))),
     ]))
 }
 
 type Added = Result<layerfs_project::store::AddedProject, Box<layerfs_project::store::AddFailure>>;
 
 fn run(
-    source: &Path,
-    postgresql: &PgSelection,
+    add: &PgProjectAdd,
     identity: &Identity,
-    name: &str,
+    stack: LayerStackId,
     deadline: std::time::Instant,
     stop: Option<Arc<AtomicBool>>,
     counters: Arc<layerfs_project::InitCounters>,
-) -> Result<(Added, Vec<u8>), SdkRefusal> {
+) -> Result<Added, SdkRefusal> {
     use crate::backend::postgresql::open::selection;
-    use layerfs_history::{BranchId, HistoryName, LayerStackId};
+    use layerfs_history::{BranchId, HistoryName};
     use layerfs_project::store::{AddRequest, ProjectApi};
     let history = |text: &str| HistoryName::new(text).map_err(layerfs_home::reply::outcome::failed);
-    let stack =
-        LayerStackId::from_authority(crate::data::project::init::worker::sixteen(random()?));
+    let postgresql = &add.postgresql;
     let branch = BranchId::from_authority(crate::data::project::init::worker::sixteen(random()?));
     let request = AddRequest {
-        source: source.to_path_buf(),
+        source: add.add.source.clone(),
         store: layerfs_persistence::StoreSelection::Postgres(selection(
             postgresql.url()?,
             &postgresql.schema()?,
@@ -139,7 +140,7 @@ fn run(
         binding: identity.binding.clone(),
         cursor_key: identity.cursor_key,
         stack,
-        stack_name: history(name)?,
+        stack_name: history(&add.add.name)?,
         branch,
         branch_name: history("main")?,
         scope_seed: random()?,
@@ -149,5 +150,5 @@ fn run(
     let (added, _) = layerfs_telemetry::timer::Timing::disabled("store.add_project", |timer| {
         ProjectApi::new().add_project_with_stop(request, stop, timer, counters)
     });
-    Ok((added, stack.to_bytes().to_vec()))
+    Ok(added)
 }

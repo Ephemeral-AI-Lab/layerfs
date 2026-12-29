@@ -198,9 +198,10 @@ whole, with as many bindings as its `namespace_ref_count`, or not at all
 ([`climb.rs`](../../../../core/crates/layerfs-content/src/compare/climb.rs)):
 one descent of both inode tables for their folders, then one of the folders'
 listings, a demand for each level. Both this check and read-ahead borrow
-the names in each directory demand from the current window. The reads of
-a plan follow the depth of the tree and its changed pages, not the changed
-names (layerfs-project#448).
+the names in each directory demand from the current window. While choosing
+those windows, read-ahead borrows the paths of active walk frames and owns
+only the paths it builds for further descent. The reads of a plan follow the
+depth of the tree and its changed pages (layerfs-project#448).
 `Plan::make` gives the same plan and checks one name after another; the merge
 uses it. In both, a page that fails is the plan's failure.
 

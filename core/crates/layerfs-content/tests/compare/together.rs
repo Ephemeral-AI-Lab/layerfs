@@ -386,6 +386,27 @@ fn a_page_read_ahead_lists_the_same_pairs_in_fewer_demands() {
     assert!(together * 3 <= alone, "{together} demands, {alone} without");
 }
 
+#[test]
+fn resumed_read_ahead_respects_scope_when_returning_to_an_ancestor() {
+    let trees = changed(2, 3, 6);
+    let plan = trees.plan(&trees.hints).unwrap();
+    let resume = Some("/p000/s001/f0004");
+    let scope = Some("/p000/s001");
+
+    // The current folder has two names from the resume point. A window of
+    // three continues through the parent into the next folder if in scope.
+    let sibling = trees.files[12].1;
+    let value = trees.left.value(&trees.reader, sibling).unwrap().unwrap();
+    trees.reader.lost.borrow_mut().insert(value.content_root);
+    let page = trees.page(&plan, resume, scope, 1, true).unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].0, "/p000/s001/f0005");
+    assert!(matches!(
+        trees.page(&plan, resume, None, 1, true),
+        Err(ContentError::MissingObject)
+    ));
+}
+
 /// Reading ahead asks for names and inodes one side may not have; on trees
 /// with nothing lost that is never a failure, and never another answer.
 #[test]

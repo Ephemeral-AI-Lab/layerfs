@@ -82,7 +82,7 @@ fn projects_on(
 /// The listing a worker-backed Store sends (T4.5c): the worker runs the
 /// same listing under its own root. A listing whose answer was lost is
 /// `Unknown`, naming the Store it listed (spec §10 A6).
-fn on_worker(
+pub(crate) fn on_worker(
     worker: &mut Worker,
     store: &str,
     record: &StoreRecord,
