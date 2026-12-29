@@ -20,8 +20,8 @@ use std::sync::Arc;
 /// Root is excluded; links count by path and symlinks are never followed.
 /// A path hidden by a `project.hide_path` marker is not part of the visible
 /// tree, so it and its descendants are not counted. Logical bytes are the
-/// pinned publication's recorded total (regular files, once per inode) less
-/// the length of each hidden file with one link that the walk reached: the
+/// pinned publication's recorded total (regular files, once per path) less
+/// the length of each hidden regular file path that the walk reached: the
 /// whole visible tree when counting completes, the recorded total less the
 /// hidden files seen so far when it stops at its bound. The walk lists
 /// folders in frontier order ([`Level`]), so a count that stops at its
@@ -64,7 +64,7 @@ pub fn count(
         }
         if seen.hidden(&path).is_some() {
             let value = &entry.value;
-            if value.kind == InodeKind::RegularFile && value.namespace_ref_count <= 1 {
+            if whole && value.kind == InodeKind::RegularFile {
                 hidden.push(value.content_root);
             }
             if hidden.len() == HIDDEN_WINDOW {

@@ -221,6 +221,35 @@ fn hidden_paths_count_as_the_ordered_walk_less_the_markers() {
     );
 }
 
+#[test]
+fn whole_tree_size_subtracts_each_hidden_hard_link() {
+    let fixture = support::Fixture::new("level-walk-links", |source| {
+        std::fs::create_dir(source.join("dir")).unwrap();
+        let file = source.join("a");
+        std::fs::write(&file, b"abc").unwrap();
+        std::fs::hard_link(&file, source.join("dir/b")).unwrap();
+        std::fs::hard_link(&file, source.join("dir/c")).unwrap();
+        4
+    });
+    let check = |path: &str, files, bytes| {
+        let stats = fixture.call("project.stats", vec![("path", SdkValue::text(path))]);
+        assert_eq!(stats.get("complete"), Some(&SdkValue::Bool(true)));
+        assert_eq!(stats.get_int("files"), Some(files), "{path}: {stats:?}");
+        assert_eq!(stats.get_int("logical"), Some(bytes), "{path}: {stats:?}");
+    };
+    let hide = |path: &str| {
+        fixture.call("project.hide_path", vec![("path", SdkValue::text(path))]);
+    };
+    check("/", 3, 9);
+    check("/dir", 2, 6);
+    hide("/a");
+    check("/", 2, 6);
+    check("/dir", 2, 6);
+    hide("/dir");
+    check("/", 0, 0);
+    fixture.cleanup();
+}
+
 /// Folders of `FILES` files each: one chunk of them lists more names than
 /// one inode read may take (1,024).
 const FOLDERS: usize = 20;

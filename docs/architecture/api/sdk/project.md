@@ -228,10 +228,11 @@ Branch's head (`main` by default) or, with `--at`, at one Commit of its
 history. A Commit pin on a named Branch must be on the current head's
 first-parent chain, and a Commit outside that chain returns `NotFound`.
 The counts describe the saved tree and exclude uncommitted Workspace changes.
-The root folder is excluded, hard links count per path and
-symlinks are not followed. `size` is the length the counted node records,
-less the files `project hide-path` hides that the walk reached (all of
-them when the count is complete). The walk is breadth first and
+The root folder is excluded and symlinks are not followed. Each hard
+link counts separately in both `file_count` and `size`. For the whole
+tree, `size` starts at the recorded total and subtracts the length of
+each file path hidden by `project hide-path` that the walk reaches.
+The walk is breadth first and
 takes the folders of its frontier up to 256 at a time, so a level of N
 folders takes N / 256 such chunks, rounded up. A chunk reads its
 folders' root pages in one Store read, lists up to 256 names (or 8 KiB
@@ -335,11 +336,11 @@ recorded logical bytes (one record read, no prescan; a worker sends it in
 its `prepare` event, and from a worker that sends none, an older build,
 `total` is null until `finalize`). With `path`, `total` is the file's
 length for a file, 0 for a symlink, and null until `finalize` for a folder
-(no record counts a folder; `project.stats` counts it). `total` is an estimate until `finalize`: a hard
-link's bytes are written once per path, so the export can exceed it and
-`total` follows `done` up (never below it); hidden paths are skipped, so
-the export can end below it; `finalize` sends `done == total`, the bytes
-written. `finalize`
+(no record counts a folder; `project.stats` counts it). The recorded
+total and the export both count a hard link's bytes once per path.
+Hidden paths are skipped, so the export can end below the estimate.
+When known, `total` stays at least as large as `done`. At `finalize`
+both equal the bytes written. `finalize`
 comes only once the folder is in place, and `export` events come at most
 every 200 ms ([`export/writer.rs`](../../../../control/crates/layerfs-store/src/data/project/export/writer.rs)).
 

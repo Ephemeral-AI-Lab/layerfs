@@ -228,10 +228,12 @@ first-parent chain. The Store checks a historical Commit through the indexed
 first-parent runs as the start of a one-record history page
 ([`project.rs`](../../../../engine/crates/layerfs-store-service/src/families/project.rs)).
 The tree walk is bounded by `MAXIMUM_QUERY_WORK`; when it runs out the
-answer says `complete: false` with a reason. `logical` of the whole tree
-is the pin's recorded total less each hidden file with one link that the
-walk reached, so a partial count subtracts only the hidden files seen so
-far; below a path it is the summed length of the visible files reached
+answer says `complete: false` with a reason. The pin's
+[logical size](../../core/filesystem-trees/updates.md#statisticsrs)
+counts each regular file once per path. For the whole tree, the walk
+subtracts the length of each hidden file path it reaches, including
+each hidden hard link. Below a folder it sums only the visible file
+paths it reaches
 ([`stats.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/tree/stats.rs)).
 
 The walk is breadth first, not the ordered `Walker` that diff, paged

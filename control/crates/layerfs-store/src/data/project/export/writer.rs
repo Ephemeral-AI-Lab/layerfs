@@ -1,8 +1,8 @@
 //! The one local writer: applies streamed records strictly into staging,
 //! counts them and emits `prepare`, `export` and `finalize` progress, each
 //! `{ phase, done, total }`: `done` the bytes written so far, `total` the
-//! pinned node's recorded logical bytes, raised to `done` when the export
-//! writes more (a hard link's bytes once per path), and the bytes written at
+//! pinned node's recorded logical bytes (once per path for hard links),
+//! raised to `done` when the export writes more, and the bytes written at
 //! `finalize` (below the estimate when hidden paths were skipped).
 use crate::data::project::init::staged;
 use crate::data::project::init::tree::{Reader, Record};

@@ -51,7 +51,7 @@ pub(super) struct PinnedSnapshot {
     pub(super) node: String,
     pub(super) root: String,
     /// Where the export's `total` starts: the bytes the node's record counts
-    /// (regular files once per inode, hidden ones included) for the whole
+    /// (regular files once per path, hidden ones included) for the whole
     /// tree, a file's length for one file, a symlink's 0, and none for a
     /// folder below the root (no record counts it; `total` follows `done`).
     pub(super) total: Option<u64>,
@@ -126,7 +126,7 @@ pub(super) fn pin_snapshot(
     };
     let label = format!("{branch}@{}", short(node));
     // the node's one record names its root and its recorded logical bytes
-    // (regular files once per inode), the export's `total` (H1)
+    // (regular files once per path), the export's `total` (H1)
     let (root, logical) = match lookup::node_record(&service.store, node)? {
         lookup::NodeRecord::Commit(record) => (record.root, record.meta.statistics.logical),
         lookup::NodeRecord::Layer(record) => (record.root, record.logical),
