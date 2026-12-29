@@ -293,15 +293,23 @@ fn sweep_orphan_link(home: &Path, parent: &Path, dir: &Path) -> std::result::Res
     // Keep the inode witness until the destination can be checked.
     let name = named(dir).map_err(|error| format!("{STORE_NAME}: {error}"))?;
     layerfs_home::names::StoreName::parse(&name).map_err(|error| error.message)?;
-    let store_dir = parent.join(name);
+    let store_dir = parent.join(&name);
     match std::fs::symlink_metadata(&store_dir) {
         Ok(meta) if meta.is_dir() => {}
-        Ok(_) => return Ok(()),
+        Ok(_) => return Err(format!("{} is not a Store directory", store_dir.display())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(format!("{}: {error}", store_dir.display())),
     }
     match std::fs::symlink_metadata(store_dir.join("record.json")) {
-        Ok(_) => return Ok(()),
+        // A blocked or unreadable record proves neither publication nor
+        // abandonment. Preserve both links until a later sweep can tell.
+        Ok(meta) if meta.is_file() => {
+            return crate::admin::record::store::StoreRecord::of(home, &name)
+                .and_then(|record| record.kind())
+                .map(drop)
+                .map_err(|error| error.message);
+        }
+        Ok(_) => return Err(format!("{name} has an invalid Store record")),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.to_string()),
     }

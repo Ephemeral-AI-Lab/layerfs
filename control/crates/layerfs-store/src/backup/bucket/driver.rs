@@ -42,7 +42,20 @@ pub struct Listed {
 /// Only this crate's providers implement [`Driver`]: the trait is sealed
 /// (#535 G2, #536 §9.4); a new provider is a folder under `bucket/`.
 pub(crate) mod sealed {
-    pub trait Sealed {}
+    use super::*;
+
+    pub trait Sealed {
+        /// The expected length and digest describe the physical request body.
+        /// Metadata may instead describe the file a manifest represents.
+        fn put(
+            &self,
+            name: &str,
+            path: &Path,
+            span: Option<Span>,
+            metadata: &Metadata,
+            expected: Option<(u64, [u8; 32])>,
+        ) -> Result<(), RemoteError>;
+    }
 }
 
 /// One remote. Each call sends each of its requests once; a sent request
@@ -59,7 +72,9 @@ pub trait Driver: sealed::Sealed + Send + Sync {
         path: &Path,
         span: Option<Span>,
         metadata: &Metadata,
-    ) -> Result<(), RemoteError>;
+    ) -> Result<(), RemoteError> {
+        self.put(name, path, span, metadata, None)
+    }
 
     /// Writes `name` (or `span` of it) to `out`; returns the bytes written.
     fn download_file(
@@ -140,4 +155,50 @@ pub fn open_span(path: &Path, span: Option<Span>) -> Result<(File, Span), Remote
         )));
     }
     Ok((file, span))
+}
+
+/// One physical object's digest, accumulated over the buffers actually
+/// delivered to the provider, including across multipart boundaries.
+pub(crate) struct UploadCheck {
+    left: u64,
+    want: [u8; 32],
+    hash: sha2::Sha256,
+}
+
+impl UploadCheck {
+    pub(crate) fn new(
+        span: Span,
+        expected: Option<(u64, [u8; 32])>,
+    ) -> Result<Option<Self>, RemoteError> {
+        let Some((left, want)) = expected else {
+            return Ok(None);
+        };
+        if span.length != left || (left == 0 && super::pieces::sha256(&[]) != want) {
+            return Err(Self::changed());
+        }
+        Ok(Some(Self {
+            left,
+            want,
+            hash: Default::default(),
+        }))
+    }
+
+    fn changed() -> RemoteError {
+        RemoteError::Integrity("upload source changed after hashing".to_owned())
+    }
+
+    /// Check before releasing the last buffer. A mismatched body never
+    /// reaches its declared Content-Length or the local rename.
+    pub(crate) fn update(&mut self, bytes: &[u8]) -> Result<(), RemoteError> {
+        use sha2::Digest;
+        self.left = self
+            .left
+            .checked_sub(bytes.len() as u64)
+            .ok_or_else(Self::changed)?;
+        self.hash.update(bytes);
+        if self.left == 0 && self.hash.finalize_reset()[..] != self.want {
+            return Err(Self::changed());
+        }
+        Ok(())
+    }
 }
