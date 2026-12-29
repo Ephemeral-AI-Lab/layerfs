@@ -190,6 +190,14 @@ impl Targets {
                 "mount target {shown} is already a mount point"
             )));
         }
+        #[cfg(target_os = "linux")]
+        if layerfs_fuse::mount::is_mount_point(&path)
+            .map_err(|error| refused(format!("mount target {shown}: {error}")))?
+        {
+            return Err(refused(format!(
+                "mount target {shown} is already a mount point"
+            )));
+        }
         let empty = std::fs::read_dir(target)
             .map(|mut entries| entries.next().is_none())
             .map_err(|error| refused(format!("mount target {shown}: {error}")))?;

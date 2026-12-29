@@ -7,8 +7,9 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::time::{Duration, Instant};
 
 /// Absolute deadlines apply to host protocol I/O. A Store producer is never
-/// cancelled merely because the peer stops reading.
-const INGRESS: Duration = Duration::from_secs(5);
+/// cancelled merely because the peer stops reading. `LAYERFS_TEST_HOST_INGRESS_MS`
+/// (hidden, for tests only) shortens the wait for a request.
+pub const INGRESS: Duration = Duration::from_secs(5);
 const EGRESS: Duration = Duration::from_secs(5);
 
 /// Serves one Unix connection on a reserved host worker thread: its hello
@@ -125,7 +126,8 @@ fn read_host_request(
     } else {
         HOST_MAX_REQUEST
     };
-    read_host_frame(socket, max, Some(Instant::now() + INGRESS))
+    let ingress = layerfs_machine::test_wait("LAYERFS_TEST_HOST_INGRESS_MS", INGRESS);
+    read_host_frame(socket, max, Some(Instant::now() + ingress))
         .ok()
         .flatten()
 }

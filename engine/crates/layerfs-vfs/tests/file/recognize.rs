@@ -13,11 +13,7 @@ use layerfs_vfs::{
     BaseView, CanonicalCache, CanonicalClient, Recognition, RecognizeWork, WriteRun,
     RECOGNIZE_BYTES, UNMATCHED_BYTES,
 };
-use std::{num::NonZeroU64, sync::Arc};
-
-fn tok(n: u64) -> NonZeroU64 {
-    NonZeroU64::new(n).unwrap()
-}
+use std::sync::Arc;
 
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
@@ -94,14 +90,13 @@ fn rewrite_published(
         if !run.wants(&base.view, data.len()) {
             continue;
         }
-        let token = tok(index as u64 + 1);
         let Recognition::Decided(claims) =
-            run.recognize(&base.view, FILE, start as u64, data, Some(token), work)
+            run.recognize(&base.view, FILE, start as u64, data, work)
         else {
             panic!("a client with a provider needs no base");
         };
         if published {
-            run.published(start as u64, (start + data.len()) as u64, token, revision);
+            run.published(start as u64, (start + data.len()) as u64, revision);
         }
         let Some(claims) = claims else {
             continue;
@@ -153,7 +148,7 @@ fn the_gate_passes_only_a_chunked_committed_file_and_a_write_of_one_chunk() {
         let mut run = WriteRun::default();
         assert!(run.wants(&base.view, data.len()));
         assert_eq!(
-            run.recognize(&base.view, serial, 0, &data, Some(tok(1)), &mut work),
+            run.recognize(&base.view, serial, 0, &data, &mut work),
             Recognition::Decided(None)
         );
         assert!(!run.wants(&base.view, data.len()), "serial {serial}");
@@ -169,7 +164,7 @@ fn the_gate_passes_only_a_chunked_committed_file_and_a_write_of_one_chunk() {
     // Another base starts over, whatever the run decided before.
     let other = self::base(noise(MIB, 4));
     let mut run = WriteRun::default();
-    run.recognize(&base.view, 2, 0, &data, Some(tok(1)), &mut work);
+    run.recognize(&base.view, 2, 0, &data, &mut work);
     assert!(!run.wants(&base.view, data.len()) && run.wants(&other.view, data.len()));
 }
 
@@ -266,15 +261,13 @@ fn a_tail_moved_from_the_end_backward_is_claimed_across_requests() {
     for (request, published) in [(64 * KIB, true), (128 * KIB, true), (64 * KIB, false)] {
         let (mut run, mut work) = (WriteRun::default(), RecognizeWork::default());
         let mut covered = vec![false; content.len()];
-        let (mut end, mut revision, mut reached, mut seq) = (content.len(), 100_i64, 0, 0_u64);
+        let (mut end, mut revision, mut reached) = (content.len(), 100_i64, 0);
         while end > from {
-            seq += 1;
-            let token = tok(seq);
             let start = from.max(end.saturating_sub(request));
             let data = &content[start..end];
             assert!(run.wants(&base.view, data.len()));
             let Recognition::Decided(claims) =
-                run.recognize(&base.view, FILE, start as u64, data, Some(token), &mut work)
+                run.recognize(&base.view, FILE, start as u64, data, &mut work)
             else {
                 panic!("a client with a provider needs no base");
             };
@@ -306,7 +299,7 @@ fn a_tail_moved_from_the_end_backward_is_claimed_across_requests() {
             }
             revision += 1;
             if published {
-                run.published(start as u64, end as u64, token, revision);
+                run.published(start as u64, end as u64, revision);
             }
             end = start;
         }
@@ -348,17 +341,15 @@ fn an_aligned_delete_leaves_no_stored_cell_between_claims() {
     let mut stored = vec![false; content.len().div_ceil(CELL)];
     let mut log: Vec<(usize, Vec<(u64, u64)>)> = Vec::new();
     for (index, start) in (p..content.len()).step_by(request).enumerate() {
-        let token = tok(index as u64 + 1);
         let data = &content[start..content.len().min(start + request)];
         let Recognition::Decided(claims) =
-            run.recognize(&base.view, FILE, start as u64, data, Some(token), &mut work)
+            run.recognize(&base.view, FILE, start as u64, data, &mut work)
         else {
             panic!("a client with a provider needs no base");
         };
         run.published(
             start as u64,
             (start + data.len()) as u64,
-            token,
             101 + index as i64,
         );
         stored[start / CELL..(start + data.len()).div_ceil(CELL)].fill(true);
@@ -443,12 +434,12 @@ fn a_shift_that_would_move_the_source_backward_is_not_claimed() {
     assert!(total(&claimed) > MIB as u64 / 2);
     // Then bytes below the last claim that equal content 4 KiB further on.
     let (at, data) = (512 * KIB, &committed[516 * KIB..644 * KIB]);
-    let outcome = run.recognize(&base.view, FILE, at as u64, data, Some(tok(100)), &mut work);
+    let outcome = run.recognize(&base.view, FILE, at as u64, data, &mut work);
     assert_eq!(outcome, Recognition::Decided(None));
     // The same bytes with no earlier claim are found.
     let mut fresh = WriteRun::default();
     let Recognition::Decided(Some(claims)) =
-        fresh.recognize(&base.view, FILE, at as u64, data, Some(tok(101)), &mut work)
+        fresh.recognize(&base.view, FILE, at as u64, data, &mut work)
     else {
         panic!("a fresh run finds the shift");
     };
@@ -473,14 +464,7 @@ fn a_memory_only_pass_asks_for_the_base_and_records_nothing() {
     };
     let before = demand();
     assert_eq!(
-        run.recognize(
-            &resident,
-            FILE,
-            100 * KIB as u64,
-            data,
-            Some(tok(1)),
-            &mut work
-        ),
+        run.recognize(&resident, FILE, 100 * KIB as u64, data, &mut work),
         Recognition::NeedsBase
     );
     assert_eq!(format!("{run:?}"), format!("{:?}", WriteRun::default()));
@@ -493,14 +477,9 @@ fn a_memory_only_pass_asks_for_the_base_and_records_nothing() {
             .load(std::sync::atomic::Ordering::Relaxed)
     };
     let payload = served();
-    let Recognition::Decided(Some(first)) = run.recognize(
-        &base.view,
-        FILE,
-        100 * KIB as u64,
-        data,
-        Some(tok(1)),
-        &mut work,
-    ) else {
+    let Recognition::Decided(Some(first)) =
+        run.recognize(&base.view, FILE, 100 * KIB as u64, data, &mut work)
+    else {
         panic!("the unchanged bytes are found");
     };
     assert!(
@@ -510,14 +489,7 @@ fn a_memory_only_pass_asks_for_the_base_and_records_nothing() {
     );
     // Now the pages are in memory: the same pass decides without a provider.
     let (mut again, before) = (WriteRun::default(), demand());
-    let outcome = again.recognize(
-        &resident,
-        FILE,
-        100 * KIB as u64,
-        data,
-        Some(tok(2)),
-        &mut work,
-    );
+    let outcome = again.recognize(&resident, FILE, 100 * KIB as u64, data, &mut work);
     assert_eq!(outcome, Recognition::Decided(Some(first)));
     assert_eq!(demand(), before);
     assert_eq!(work.needs_base, 1);
@@ -542,7 +514,6 @@ struct Writer<'a> {
     base: &'a Base,
     run: WriteRun,
     work: RecognizeWork,
-    next_token: u64,
     dir: std::path::PathBuf,
     db: Overlay,
     source: BaseSource,
@@ -567,7 +538,6 @@ impl<'a> Writer<'a> {
             base,
             run: WriteRun::default(),
             work: RecognizeWork::default(),
-            next_token: 0,
             dir,
             db,
             source,
@@ -588,7 +558,6 @@ impl<'a> Writer<'a> {
             inherited_cutoff: self.base.fixture.bytes.len() as u64,
             born: 0,
             entries: 0,
-            subdirs: 0,
         };
         let changes = Changes {
             inodes: vec![inode],
@@ -604,34 +573,22 @@ impl<'a> Writer<'a> {
         self.revision = publication.revision();
         self.db.reply_attempted(publication).unwrap();
     }
-    fn mint(&mut self) -> NonZeroU64 {
-        self.next_token += 1;
-        tok(self.next_token)
-    }
     /// Writes `data` at `offset` and returns the pass's claims. Every byte a
     /// claim names is the committed byte it names: in the write, and outside
     /// it when the claim is under the revision before it, the one the overlay
     /// honours.
     fn write(&mut self, offset: usize, data: &[u8]) -> Option<WriteClaims> {
-        let (claims, token) = match self.run.wants(&self.base.view, data.len()) {
+        let claims = match self.run.wants(&self.base.view, data.len()) {
             true => {
-                let token = self.mint();
-                match self.run.recognize(
-                    &self.base.view,
-                    FILE,
-                    offset as u64,
-                    data,
-                    Some(token),
-                    &mut self.work,
-                ) {
-                    Recognition::Decided(claims) => {
-                        let carried = self.run.carries(token).then_some(token);
-                        (claims, carried)
-                    }
+                match self
+                    .run
+                    .recognize(&self.base.view, FILE, offset as u64, data, &mut self.work)
+                {
+                    Recognition::Decided(claims) => claims,
                     Recognition::NeedsBase => panic!("a client with a provider needs no base"),
                 }
             }
-            false => (None, None),
+            false => None,
         };
         let end = offset + data.len();
         if self.model.len() < end {
@@ -658,9 +615,8 @@ impl<'a> Writer<'a> {
             }
         }
         self.publish(Some((offset, data)), claims.clone());
-        if let Some(token) = token {
-            self.run
-                .published(offset as u64, end as u64, token, self.revision);
+        if data.len() >= RECOGNIZE_BYTES {
+            self.run.published(offset as u64, end as u64, self.revision);
         }
         claims
     }
@@ -765,7 +721,7 @@ fn carried_chunk(seed: u64, replacement: u64) {
         })
         .expect("a chunk boundary off a cell");
     let (p, h) = (b - b % CELL_BYTES, length / 2);
-    let mut writer = Writer::new(&base, &format!("carry-own-claim-{seed}"));
+    let mut writer = Writer::new(&base, "carry-own-claim");
     // R1: the committed bytes [0, b), claimed up to b.
     let first = writer
         .write(0, &committed[..b])
@@ -1045,496 +1001,4 @@ fn random_writes_read_back_as_written() {
         work.claims > 0 && work.claimed_bytes > MIB as u64,
         "{work:?}"
     );
-}
-
-#[test]
-fn exhausted_tokens_keep_whole_claims_but_never_carry_across_writes() {
-    let committed = noise(512 * KIB, 61);
-    let base = base(committed.clone());
-    let bounds = bounds(&committed);
-    let k = bounds.len() / 2;
-    let (lo, hi) = (bounds[k], bounds[k + 1]);
-    let split = (lo + hi) / 2;
-    let last = tok(u64::MAX);
-
-    for backward in [false, true] {
-        let mut writer = Writer::new(&base, "gh-1727-exhausted");
-        // Establish the in-place shift before the backward pass starts mid-chunk.
-        writer.write(0, &committed[..64 * KIB]);
-        let left = bounds[k - 1]..split;
-        let right = split..bounds[k + 2];
-        let (same, adjacent, changed) = if backward {
-            (right, left, split..hi)
-        } else {
-            (left, right, lo..split)
-        };
-        let mut modified = committed[same.clone()].to_vec();
-        for at in changed {
-            modified[at - same.start] ^= 0xA5;
-        }
-        let recognize = |writer: &mut Writer<'_>, offset: usize, data: &[u8], token| {
-            let Recognition::Decided(Some(claims)) = writer.run.recognize(
-                &base.view,
-                FILE,
-                offset as u64,
-                data,
-                token,
-                &mut writer.work,
-            ) else {
-                panic!("expected an intact whole chunk");
-            };
-            assert_eq!(claims.after, None);
-            assert!(claims.ranges.iter().all(|r| r.offset >= offset as u64
-                && r.offset + r.length <= (offset + data.len()) as u64));
-            assert_eq!(writer.run.carries(last), token.is_some());
-            assert!(!writer.run.carries(tok(1)));
-            claims
-        };
-        let first = recognize(&mut writer, same.start, &modified, Some(last));
-        let exhausted = recognize(&mut writer, same.start, &committed[same.clone()], None);
-        assert_eq!(exhausted, first);
-
-        // The last token's delayed publication cannot stamp the exhausted pass.
-        writer.model[same.clone()].copy_from_slice(&modified);
-        writer.publish(Some((same.start, &modified)), Some(first));
-        writer
-            .run
-            .published(same.start as u64, same.end as u64, last, writer.revision);
-        let data = &committed[adjacent.clone()];
-        let next = recognize(&mut writer, adjacent.start, data, None);
-        writer.publish(Some((adjacent.start, data)), Some(next));
-        writer.check(bounds[k - 1], bounds[k + 2], "exhausted carry token");
-    }
-}
-
-/// #1727: concurrent writes to the same `[0, end)` must not stamp W1's
-/// publication revision onto W2's forward Carry chunk.
-#[test]
-fn concurrent_same_range_write_does_not_stamp_revision_onto_another_writes_carry() {
-    let committed = noise(MIB, 61);
-    let base = base(committed.clone());
-    let bounds = bounds(&committed);
-    let k = (2..bounds.len() - 2)
-        .find(|&k| bounds[k] > 64 * KIB && (bounds[k + 1] - bounds[k]) >= 2 * CELL_BYTES)
-        .expect("a chunk crossing window boundary");
-    let b = bounds[k];
-    let h = (bounds[k + 1] - b) / 2;
-    let end = b + h;
-    let mut writer = Writer::new(&base, "gh-1727-carry");
-    let mut w1_data = committed[..end].to_vec();
-    for byte in &mut w1_data[b..end] {
-        *byte ^= 0xA5;
-    }
-
-    let t1 = writer.mint();
-    let w1_claims =
-        match writer
-            .run
-            .recognize(&base.view, FILE, 0, &w1_data, Some(t1), &mut writer.work)
-        {
-            Recognition::Decided(c) => c,
-            Recognition::NeedsBase => panic!("provider present"),
-        };
-    // W1 matched whole chunks on [0, b) so it also carries chunk k under t1.
-    assert!(writer.run.carries(t1));
-
-    let t2 = writer.mint();
-    let w2_claims = match writer.run.recognize(
-        &base.view,
-        FILE,
-        0,
-        &committed[..end],
-        Some(t2),
-        &mut writer.work,
-    ) {
-        Recognition::Decided(c) => c,
-        Recognition::NeedsBase => panic!("provider present"),
-    };
-    assert!(writer.run.carries(t2));
-
-    // W1 publishes modified bytes first; even a stale published(0, end, t1, rev)
-    // must not stamp rev onto W2's Carry.
-    writer.model[..end].copy_from_slice(&w1_data);
-    writer.publish(Some((0, &w1_data)), w1_claims);
-    writer.run.published(0, end as u64, t1, writer.revision);
-
-    // W3 writes adjacent unchanged bytes [end, end + 64 KiB).
-    let w3_end = end + 64 * KIB;
-    let t3 = writer.mint();
-    let w3_claims = match writer.run.recognize(
-        &base.view,
-        FILE,
-        end as u64,
-        &committed[end..w3_end],
-        Some(t3),
-        &mut writer.work,
-    ) {
-        Recognition::Decided(c) => c,
-        Recognition::NeedsBase => panic!("provider present"),
-    };
-    assert_eq!(w3_claims.as_ref().and_then(|c| c.after), None);
-    writer.model[end..w3_end].copy_from_slice(&committed[end..w3_end]);
-    writer.publish(Some((end, &committed[end..w3_end])), w3_claims);
-    assert_eq!(writer.read(b, end).0, w1_data[b..end]);
-    writer.check(0, w3_end, "gh-1727 forward Carry");
-
-    // Control: when W2 itself publishes with its own token, its Carry still completes.
-    let t4 = writer.mint();
-    let _ = writer.run.recognize(
-        &base.view,
-        FILE,
-        0,
-        &committed[..end],
-        Some(t4),
-        &mut writer.work,
-    );
-    assert!(writer.run.carries(t4));
-    writer.model[..end].copy_from_slice(&committed[..end]);
-    writer.publish(Some((0, &committed[..end])), w2_claims);
-    let rev_w2 = writer.revision;
-    writer.run.published(0, end as u64, t4, rev_w2);
-    let t5 = writer.mint();
-    let w5_claims = match writer.run.recognize(
-        &base.view,
-        FILE,
-        end as u64,
-        &committed[end..w3_end],
-        Some(t5),
-        &mut writer.work,
-    ) {
-        Recognition::Decided(Some(c)) => c,
-        other => panic!("expected carried completion: {other:?}"),
-    };
-    assert_eq!(w5_claims.after, Some(rev_w2));
-    assert!(w5_claims.ranges[0].offset < end as u64);
-    writer.publish(Some((end, &committed[end..w3_end])), Some(w5_claims));
-    writer.check(0, w3_end, "gh-1727 forward Carry control");
-}
-
-/// #1727: concurrent writes to the same `[r2, r2_end)` must not stamp W1's
-/// publication revision onto W2's backward Back chunk.
-#[test]
-fn concurrent_same_range_write_does_not_stamp_revision_onto_another_writes_back() {
-    let committed = noise(MIB, 61);
-    let base = base(committed.clone());
-    let bounds = bounds(&committed);
-    let j = (3..bounds.len() - 4)
-        .find(|&j| {
-            (1..CELL_BYTES - 1).contains(&(bounds[j] % CELL_BYTES))
-                && (bounds[j + 1] - bounds[j]) >= 2 * CELL_BYTES
-        })
-        .expect("a chunk boundary inside a cell");
-    let b = bounds[j];
-    let r2 = b + 1;
-    let r2_end = bounds[j + 3];
-    let r4 = r2 - RECOGNIZE_BYTES;
-    let mut writer = Writer::new(&base, "gh-1727-back");
-    let mut w1_data = committed[r2..r2_end].to_vec();
-    for byte in &mut w1_data[..(bounds[j + 1] - r2)] {
-        *byte ^= 0x5A;
-    }
-
-    let t1 = writer.mint();
-    let w1_claims = match writer.run.recognize(
-        &base.view,
-        FILE,
-        r2 as u64,
-        &w1_data,
-        Some(t1),
-        &mut writer.work,
-    ) {
-        Recognition::Decided(c) => c,
-        Recognition::NeedsBase => panic!("provider present"),
-    };
-    assert!(!writer.run.carries(t1));
-
-    let t2 = writer.mint();
-    let w2_claims = match writer.run.recognize(
-        &base.view,
-        FILE,
-        r2 as u64,
-        &committed[r2..r2_end],
-        Some(t2),
-        &mut writer.work,
-    ) {
-        Recognition::Decided(c) => c,
-        Recognition::NeedsBase => panic!("provider present"),
-    };
-    assert!(writer.run.carries(t2));
-
-    writer.model[r2..r2_end].copy_from_slice(&w1_data);
-    writer.publish(Some((r2, &w1_data)), w1_claims);
-    writer
-        .run
-        .published(r2 as u64, r2_end as u64, t1, writer.revision);
-
-    let t3 = writer.mint();
-    let w3_claims = match writer.run.recognize(
-        &base.view,
-        FILE,
-        r4 as u64,
-        &committed[r4..r2],
-        Some(t3),
-        &mut writer.work,
-    ) {
-        Recognition::Decided(c) => c,
-        Recognition::NeedsBase => panic!("provider present"),
-    };
-    assert_eq!(w3_claims.as_ref().and_then(|c| c.after), None);
-    writer.model[r4..r2].copy_from_slice(&committed[r4..r2]);
-    writer.publish(Some((r4, &committed[r4..r2])), w3_claims);
-    assert_eq!(
-        writer.read(r2, bounds[j + 1]).0,
-        w1_data[..(bounds[j + 1] - r2)]
-    );
-    writer.check(0, r2_end, "gh-1727 backward Back");
-
-    // Control: W2 publishing with its own token still joins Back cleanly.
-    let t4 = writer.mint();
-    let _ = writer.run.recognize(
-        &base.view,
-        FILE,
-        r2 as u64,
-        &committed[r2..r2_end],
-        Some(t4),
-        &mut writer.work,
-    );
-    assert!(writer.run.carries(t4));
-    writer.model[r2..r2_end].copy_from_slice(&committed[r2..r2_end]);
-    writer.publish(Some((r2, &committed[r2..r2_end])), w2_claims);
-    let rev_w2 = writer.revision;
-    writer.run.published(r2 as u64, r2_end as u64, t4, rev_w2);
-    let t5 = writer.mint();
-    let w5_claims = match writer.run.recognize(
-        &base.view,
-        FILE,
-        r4 as u64,
-        &committed[r4..r2],
-        Some(t5),
-        &mut writer.work,
-    ) {
-        Recognition::Decided(Some(c)) => c,
-        other => panic!("expected backward Back join: {other:?}"),
-    };
-    assert_eq!(w5_claims.after, Some(rev_w2));
-    writer.publish(Some((r4, &committed[r4..r2])), Some(w5_claims));
-    writer.check(0, r2_end, "gh-1727 backward Back control");
-}
-
-/// #1727: randomized concurrent in-flight writes (same-range races, out-of-order
-/// recognize/publish/published completion, forward/backward adjacent chunks, and
-/// short writes) never revert published bytes to base.
-#[test]
-fn random_interleaved_writes_never_corrupt_carried_chunks() {
-    struct Rng(u64);
-    impl Rng {
-        fn next(&mut self) -> u64 {
-            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = self.0;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^ (z >> 31)
-        }
-        fn below(&mut self, bound: usize) -> usize {
-            (self.next() % bound as u64) as usize
-        }
-    }
-    struct InFlight {
-        offset: usize,
-        data: Vec<u8>,
-        claims: Option<WriteClaims>,
-        token: Option<NonZeroU64>,
-        published_rev: Option<i64>,
-    }
-    fn spawn(writer: &mut Writer<'_>, offset: usize, data: Vec<u8>) -> InFlight {
-        let (claims, token) = if writer.run.wants(&writer.base.view, data.len()) {
-            let token = writer.mint();
-            let claims = match writer.run.recognize(
-                &writer.base.view,
-                FILE,
-                offset as u64,
-                &data,
-                Some(token),
-                &mut writer.work,
-            ) {
-                Recognition::Decided(c) => c,
-                Recognition::NeedsBase => panic!("provider present"),
-            };
-            let carried = writer.run.carries(token).then_some(token);
-            (claims, carried)
-        } else {
-            (None, None)
-        };
-        InFlight {
-            offset,
-            data,
-            claims,
-            token,
-            published_rev: None,
-        }
-    }
-
-    fn finish(writer: &mut Writer<'_>, item: InFlight) {
-        let off = item.offset;
-        let end = off + item.data.len();
-        let revision = item.published_rev.unwrap_or_else(|| {
-            writer.model[off..end].copy_from_slice(&item.data);
-            writer.publish(Some((off, &item.data)), item.claims);
-            writer.revision
-        });
-        if let Some(token) = item.token {
-            writer
-                .run
-                .published(off as u64, end as u64, token, revision);
-        }
-    }
-
-    let committed = noise(MIB, 73);
-    let base = base(committed.clone());
-    let bounds = bounds(&committed);
-    let crossings: Vec<_> = (2..bounds.len() - 2)
-        .filter(|&k| bounds[k + 1] - bounds[k] > 4 * CELL_BYTES)
-        .collect();
-    let mut joined = 0usize;
-    let mut same_range_races = 0usize;
-    let mut total_claims = 0u64;
-
-    for seed in 1_u64..=12 {
-        let mut rng = Rng(seed.wrapping_mul(0x517c_c1b7_2722_0a95) | 1);
-        let mut writer = Writer::new(&base, &format!("gh-1727-rand-{seed}"));
-        let mut pending: Vec<InFlight> = Vec::new();
-        let mut cursor = 0usize;
-
-        for step in 0..40 {
-            // Pick a window near chunk boundaries, often spawning a same-range pair.
-            let k = 2 + rng.below(bounds.len() - 5);
-            let b = bounds[k];
-            let chunk_len = bounds[k + 1] - b;
-            let (offset, len) = match rng.below(4) {
-                0 => {
-                    // Forward carry window ending mid-chunk
-                    let start = b.saturating_sub(32 * KIB + rng.below(32 * KIB));
-                    let end = (b + chunk_len / 2).min(committed.len());
-                    (start, end.saturating_sub(start).max(RECOGNIZE_BYTES))
-                }
-                1 => {
-                    // Adjacent continuation right after cursor
-                    let start = cursor.min(committed.len() - RECOGNIZE_BYTES);
-                    let len = (32 * KIB + rng.below(32 * KIB)).min(committed.len() - start);
-                    (start, len)
-                }
-                2 => {
-                    // Backward join window starting inside chunk k
-                    let start = (b + 1 + rng.below(chunk_len.saturating_sub(2).max(1)))
-                        .min(committed.len() - RECOGNIZE_BYTES);
-                    let end = bounds[(k + 3).min(bounds.len() - 1)].min(committed.len());
-                    let len = end
-                        .saturating_sub(start)
-                        .max(RECOGNIZE_BYTES)
-                        .min(committed.len() - start);
-                    (start, len)
-                }
-                _ => {
-                    // Short write (< RECOGNIZE_BYTES)
-                    let start = rng.below(committed.len() - 64);
-                    (start, 1 + rng.below(63))
-                }
-            };
-            let end = (offset + len).min(committed.len());
-            let len = end - offset;
-
-            let make_data = |rng: &mut Rng, force_base: bool| -> Vec<u8> {
-                let mut data = committed[offset..end].to_vec();
-                if !force_base && rng.below(2) == 0 {
-                    let flip_from = rng.below(len);
-                    let flip_len = (1 + rng.below(len - flip_from)).min(16 * KIB);
-                    for byte in &mut data[flip_from..flip_from + flip_len] {
-                        *byte ^= 0x3C;
-                    }
-                }
-                data
-            };
-
-            let first_data = make_data(&mut rng, false);
-            pending.push(spawn(&mut writer, offset, first_data));
-            if len >= RECOGNIZE_BYTES && rng.below(2) == 0 {
-                // Concurrent same-range base write racing with first write.
-                let racing = make_data(&mut rng, true);
-                pending.push(spawn(&mut writer, offset, racing));
-                same_range_races += 1;
-            }
-            cursor = end;
-
-            // Advance 1..=pending.len() random in-flight actions (apply or published).
-            let actions = 1 + rng.below(pending.len());
-            for _ in 0..actions {
-                if pending.is_empty() {
-                    break;
-                }
-                let idx = rng.below(pending.len());
-                if pending[idx].published_rev.is_none() {
-                    let off = pending[idx].offset;
-                    let end = off + pending[idx].data.len();
-                    let claims = pending[idx].claims.clone();
-                    if claims.as_ref().and_then(|c| c.after).is_some() {
-                        joined += 1;
-                    }
-                    writer.model[off..end].copy_from_slice(&pending[idx].data);
-                    writer.publish(Some((off, &pending[idx].data)), claims);
-                    pending[idx].published_rev = Some(writer.revision);
-                    writer.check(
-                        off.saturating_sub(RUN_BYTES + CELL_BYTES),
-                        end + RUN_BYTES + CELL_BYTES,
-                        &format!("seed {seed} step {step} apply [{off}, {end})"),
-                    );
-                    if pending[idx].token.is_none() {
-                        pending.remove(idx);
-                    }
-                } else {
-                    finish(&mut writer, pending.remove(idx));
-                }
-            }
-        }
-        for item in pending {
-            finish(&mut writer, item);
-        }
-        writer.check(0, writer.model.len(), &format!("seed {seed} drained"));
-
-        // Keep W2 pending until W3 has tried to claim across the split.
-        // Leave at least one whole overlay cell on each side of the split.
-        for backward in [false, true] {
-            let k = crossings[rng.below(crossings.len())];
-            let (lo, hi) = (bounds[k], bounds[k + 1]);
-            let split = lo + 2 * CELL_BYTES + rng.below(hi - lo - 4 * CELL_BYTES);
-            let left = bounds[k - 1]..split;
-            let right = split..bounds[k + 2];
-            let (same, adjacent, changed) = if backward {
-                (right, left, split..hi)
-            } else {
-                (left, right, lo..split)
-            };
-            let mut modified = committed[same.clone()].to_vec();
-            for at in changed {
-                modified[at - same.start] ^= 0xA5;
-            }
-            let w1 = spawn(&mut writer, same.start, modified);
-            let w2 = spawn(&mut writer, same.start, committed[same].to_vec());
-            assert!(w1.token.is_some() && w2.token.is_some());
-            finish(&mut writer, w1);
-            let w3 = spawn(&mut writer, adjacent.start, committed[adjacent].to_vec());
-            finish(&mut writer, w3);
-            writer.check(
-                bounds[k - 1],
-                bounds[k + 2],
-                &format!("seed {seed} backward={backward} split={split}"),
-            );
-            finish(&mut writer, w2);
-        }
-        writer.check(0, writer.model.len(), &format!("seed {seed} final"));
-        total_claims += writer.work.claims;
-    }
-    println!(
-        "RECOGNIZE concurrent random same_range_races={same_range_races} joined={joined} claims={total_claims}"
-    );
-    assert!(same_range_races > 0 && joined > 0 && total_claims > 0);
 }

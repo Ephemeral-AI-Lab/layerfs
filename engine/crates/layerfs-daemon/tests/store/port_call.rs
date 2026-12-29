@@ -376,6 +376,40 @@ fn concurrent_same_range_writes_through_mount_request_keep_carried_chunks_isolat
     apply_write(r4 as u64, wc2);
     assert_eq!(&read_file()[r4..r2_end], &committed[r4..r2_end]);
 
+    // Vary the split and direction. Publish the delayed write last and
+    // compare every byte against the order actually applied by the owner.
+    let mut model = read_file();
+    for i in 0..24 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let split = b + 1 + (state as usize % (bounds[k + 1] - b - 1));
+        let left = 0..split;
+        let right = split..bounds[k + 1] + RECOGNIZE_BYTES;
+        let (same, next) = if i % 2 == 0 {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        let mut changed = committed[same.clone()].to_vec();
+        let index = if i % 2 == 0 { changed.len() - 1 } else { 0 };
+        changed[index] ^= 0x5a;
+        let recognize = |at: usize, bytes: &[u8]| {
+            wait(services.recognize(serial, at as u64, WriteData::from(bytes))).unwrap()
+        };
+        let first = recognize(same.start, &changed);
+        let delayed = recognize(same.start, &committed[same.clone()]);
+        apply_write(same.start as u64, first);
+        model[same.clone()].copy_from_slice(&changed);
+        let adjacent = recognize(next.start, &committed[next.clone()]);
+        apply_write(next.start as u64, adjacent);
+        model[next.clone()].copy_from_slice(&committed[next]);
+        assert!(read_file() == model, "interleaving {i} at {split}");
+        apply_write(same.start as u64, delayed);
+        model[same.clone()].copy_from_slice(&committed[same]);
+    }
+    assert!(read_file() == model);
+
     wait(services.close_file(mount, serial, handle)).unwrap();
     drop(services);
     bound.close().unwrap();

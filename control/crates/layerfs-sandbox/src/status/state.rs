@@ -9,9 +9,8 @@
 //! ([`SandboxRecord::has_runtime`]) is `broken` `missing`; a machine that
 //! is not ready makes it `blocked` (a machine start or stop closes the
 //! Sandboxes on it, one root, one build, 2026-12-09); a
-//! record of the retired docker backend is `broken` `unsupported`; a
-//! `reason` a live read recorded (`lost`, `not_answering`) is `broken`
-//! with it; anything else is `ready`. Every `fix` is `layerfs sandbox
+//! record of the retired docker backend is `broken` `unsupported`;
+//! anything else is `ready`. Every `fix` is `layerfs sandbox
 //! remove <sandbox>`. `unknown` is never derived from records: only
 //! `sandbox get` answers it, when its machine does not answer.
 //!
@@ -24,18 +23,9 @@ use layerfs_machine::record::machine::MachineRecord;
 use layerfs_protocol::sdk::SdkRefusal;
 use std::path::Path;
 
-/// The reasons a live read writes on a Sandbox's record, the only ones a
-/// record holds.
-pub const OBSERVED: [Reason; 2] = [Reason::Lost, Reason::NotAnswering];
-
 /// The `fix` of every broken Sandbox.
 pub fn remove_fix(sandbox: &str) -> String {
     format!("layerfs sandbox remove {}", shell_word(sandbox))
-}
-
-/// The reason a record's `reason` word names, when a record may hold it.
-fn observed(word: &str) -> Option<Reason> {
-    OBSERVED.into_iter().find(|reason| reason.word() == word)
 }
 
 impl SandboxRecord {
@@ -77,10 +67,7 @@ impl SandboxRecord {
         if self.retired() {
             return broken(Reason::Unsupported);
         }
-        match self.reason_word().and_then(observed) {
-            Some(reason) => broken(reason),
-            None => State::Ready,
-        }
+        State::Ready
     }
 
     /// The sentence behind a `blocked` or `broken` state, the long form's
@@ -111,12 +98,8 @@ impl SandboxRecord {
             Reason::Unsupported => "it was started by the retired docker backend; removing it \
                                     removes its records and leaves its container"
                 .to_owned(),
-            Reason::Lost => (self.error())
-                .unwrap_or("its machine says it does not run")
-                .to_owned(),
-            Reason::NotAnswering => (self.error())
-                .unwrap_or("its daemon admits no connection")
-                .to_owned(),
+            Reason::Lost => "its machine says it does not run".to_owned(),
+            Reason::NotAnswering => "its daemon admits no connection".to_owned(),
             other => other.word().to_owned(),
         }
     }
@@ -149,35 +132,25 @@ pub fn state(home: &Path, record: &SandboxRecord) -> Result<State, SdkRefusal> {
 /// The `fix` of a broken Workspace.
 pub fn unmount_fix(workspace: &str) -> String {
     format!(
-        "layerfs workspace unmount {workspace} --discard --force",
+        "layerfs workspace unmount {workspace}",
         workspace = shell_word(workspace)
     )
 }
 
-/// The state of Workspace `workspace` (its handle) from its daemon's
-/// `activity` and whether a failed kernel request stopped its FUSE mount:
-/// `idle` is `ready`; `attaching`, `committing` and `closing` are `busy`
-/// with `op.name` `mount`, `commit` and `unmount` (the daemon records no
-/// start time for them); a stopped mount is `broken` with no `fix`
-/// whatever its `activity` (`uncertain` keeps `unresolved`, every other
-/// activity is `failed`); when still serving, `uncertain` is `broken`
-/// `unresolved` and a local failure (`failed`, `local_failure`) `broken`
-/// `failed`, each fixed by a discarding, forced unmount. A word this build
-/// does not know is `unknown`.
-pub fn activity(activity: &str, stopped: bool, workspace: &str) -> State {
+/// The state of Workspace `workspace` from its daemon's `activity` and
+/// `broken` flag: broken, `failed` and `local_failure` are `failed`;
+/// `uncertain` is `unresolved`; idle is ready, others busy or `unknown`.
+pub fn activity(activity: &str, broken: bool, workspace: &str) -> State {
     let busy = |name: &str| State::Busy {
         name: name.to_owned(),
         phase: activity.to_owned(),
         started_ms: None,
     };
-    let broken = |reason| {
-        let fix = (!stopped).then(|| unmount_fix(workspace));
-        State::broken(reason, fix.as_deref())
-    };
+    let fix = unmount_fix(workspace);
     match activity {
-        "uncertain" => broken(Reason::Unresolved),
-        "failed" | "local_failure" => broken(Reason::Failed),
-        _ if stopped => State::broken(Reason::Failed, None),
+        _ if broken => State::broken(Reason::Failed, Some(&fix)),
+        "uncertain" => State::broken(Reason::Unresolved, Some(&fix)),
+        "failed" | "local_failure" => State::broken(Reason::Failed, Some(&fix)),
         "idle" => State::Ready,
         "attaching" => busy("mount"),
         "committing" => busy("commit"),

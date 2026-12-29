@@ -7,6 +7,7 @@
   run_tests.py load      the load tests, before a release or when asked
 
 A whole default or load run is two commands: this one, and the same with `--mount`.
+With Docker, tools/test_container.py runs both, and sets up all that is asked for below.
 
 `quick` finds the changed files with git: everything that differs from where this
 tree left `origin/main`, new files too (inside LayerFS that is the last sync from
@@ -285,8 +286,8 @@ def main():
         print(f"  off by default: {off}, load tests or tests run by hand")
     if args.tier == "quick":
         print("  not run: the parts that use what you changed; `default` runs them before the merge")
-    # quick may change nothing that mounts; any other run without a test is no pass
-    empty = not runner.passed and (keys or not args.mount)
+    # what quick runs may mount nothing; any other run without a test is no pass
+    empty = not runner.passed and (keys or not (args.tier == "quick" and args.mount))
     return int(bool(runner.failed or tools or empty))
 
 

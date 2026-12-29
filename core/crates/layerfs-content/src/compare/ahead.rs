@@ -16,12 +16,14 @@
 use std::collections::VecDeque;
 
 use super::changes::{DirtyNames, Plan};
-use super::climb::{bound_by, Recorded};
 use super::pages::READ_AHEAD_PAGES;
 use crate::error::ContentResult;
 use crate::filesystem::name::path::PathName;
+use crate::filesystem::tree::directory::read::{lookup_names, DirectoryReadWork};
 use crate::filesystem::tree::entries::{join, TreeTable};
 use crate::filesystem::tree::inode::read::{lookup_tables, InodeReadWork};
+use crate::filesystem::tree::pages::DirectoryRoot;
+use crate::object::inode_leaf::InodeKind;
 use crate::object::AuthenticatedObjects;
 
 /// What `inner` adds to `outer` when it is that path or lies below it.
@@ -63,22 +65,21 @@ pub(super) struct Folder<'a> {
     pub(super) children: VecDeque<(PathName, u64)>,
 }
 
-impl Folder<'_> {
-    /// The key of the folder's next window: itself and the next name.
-    pub(super) fn next(mut self) -> Option<(u64, PathName)> {
-        let (name, _) = self.take()?;
-        Some((self.serial, name))
-    }
+/// The first marked name, borrowed from the plan without advancing either side.
+pub(super) fn next_name<'a>(dirty: &mut [Option<DirtyNames<'a>>; 2]) -> Option<&'a PathName> {
+    dirty
+        .iter_mut()
+        .flatten()
+        .filter_map(|it| Some(it.peek()?.0))
+        .min()
+}
 
+impl<'a> Folder<'a> {
     /// The next name and the inode each side's plan has for it.
-    fn take(&mut self) -> Option<(PathName, [Option<u64>; 2])> {
-        let names = self.dirty.iter_mut().flatten();
-        let name = names
-            .filter_map(|dirty| Some(dirty.peek()?.0))
-            .min()?
-            .clone();
+    fn take(&mut self) -> Option<(&'a PathName, [Option<u64>; 2])> {
+        let name = next_name(&mut self.dirty)?;
         let serials = self.dirty.each_mut().map(|dirty| {
-            let (_, serial) = dirty.as_mut()?.next_if(|(next, _)| **next == name)?;
+            let (_, serial) = dirty.as_mut()?.next_if(|(next, _)| *next == name)?;
             Some(*serial)
         });
         Some((name, serials))
@@ -86,12 +87,12 @@ impl Folder<'_> {
 }
 
 /// Names of one folder that the walk reads together.
-pub(super) struct Window {
+pub(super) struct Window<'a> {
     folder: u64,
-    names: Vec<(PathName, [Option<u64>; 2])>,
+    names: Vec<(&'a PathName, [Option<u64>; 2])>,
 }
 
-impl Window {
+impl Window<'_> {
     /// The folder and the window's first name.
     pub(super) fn key(&self) -> Option<(u64, PathName)> {
         Some((self.folder, self.names.first()?.0.clone()))
@@ -107,7 +108,7 @@ pub(super) fn windows<'a>(
     bounds: Bounds<'_>,
     limit: usize,
     bytes: usize,
-) -> Vec<Window> {
+) -> Vec<Window<'a>> {
     let (mut windows, mut taken) = (Vec::new(), 0);
     while taken < limit {
         let Some(folder) = folders.last_mut() else {
@@ -161,29 +162,44 @@ pub(super) fn windows<'a>(
 pub(super) fn read(
     reader: &dyn AuthenticatedObjects,
     trees: [&TreeTable; 2],
-    windows: &[Window],
+    windows: &[Window<'_>],
 ) -> ContentResult<()> {
-    let (mut names, mut demands) = (Vec::new(), Vec::new());
+    let mut demands = Vec::new();
     for window in windows {
         for (side, tree) in trees.iter().enumerate() {
             demands.push((tree.table, window.folder));
-            for (name, serials) in &window.names {
-                demands.extend(serials[side].map(|serial| (tree.table, serial)));
-                names.push(Recorded {
-                    side,
-                    parent: window.folder,
-                    name: name.clone(),
-                    child: serials[side],
-                });
-            }
+            demands.extend(
+                window
+                    .names
+                    .iter()
+                    .filter_map(|(_, serials)| serials[side].map(|serial| (tree.table, serial))),
+            );
         }
     }
-    lookup_tables(
+    let values = lookup_tables(
         reader,
         &demands,
         READ_AHEAD_PAGES,
         &mut InodeReadWork::default(),
     )?;
-    bound_by(reader, trees, &names.iter().collect::<Vec<_>>())?;
+    drop(demands);
+    // Each folder precedes its children in the demand stream. Reuse its
+    // checked value instead of looking the folder up again for each window.
+    let mut names = Vec::new();
+    let mut at = 0;
+    for window in windows {
+        for side in 0..2 {
+            let folder = values[at].filter(|value| value.kind == InodeKind::Directory);
+            at += 1;
+            for (name, serials) in &window.names {
+                at += usize::from(serials[side].is_some());
+                if let Some(folder) = folder {
+                    names.push((DirectoryRoot(folder.content_root), *name));
+                }
+            }
+        }
+    }
+    drop(values);
+    lookup_names(reader, &names, &mut DirectoryReadWork::default())?;
     Ok(())
 }

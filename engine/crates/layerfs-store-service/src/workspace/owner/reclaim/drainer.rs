@@ -56,6 +56,12 @@ impl Reclaimer {
         drop(queue);
         self.work.notify_one();
     }
+    /// An active turn may still own disposals after releasing the job lock.
+    pub fn running(&self, namespace: i64) -> bool {
+        self.queue
+            .try_lock()
+            .map_or(true, |queue| queue.running == Some(namespace))
+    }
     /// Takes a closing Workspace out for good: on return the thread holds no
     /// reference to it. Waits at most for the step in progress. The caller
     /// holds no Workspace lock.
@@ -147,11 +153,8 @@ impl Drop for RunningGuard<'_> {
                         poisoned.into_inner()
                     }
                 };
-                if state.maintenance_error.is_none() {
-                    state.maintenance_error = Some(Arc::new(
-                        layerfs_overlay::OverlayError::Invalid("reclaim turn panicked"),
-                    ));
-                }
+                let cause = layerfs_overlay::OverlayError::Invalid("reclaim turn panicked");
+                shared.break_with(&mut state, super::super::jobs::OwnerError::Overlay(cause));
                 shared.leave(state);
             }
             // Drop `shared` before `queue.running` clears so `forget` returns only

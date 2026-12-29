@@ -161,8 +161,7 @@ impl Plan<'_, '_> {
             };
             after = Some(*last);
             for key in keys {
-                self.spill
-                    .replace(FRESH, key, Vec::new(), rank.to_be_bytes().to_vec())?;
+                self.spill.set_rank(key, rank)?;
                 rank += 1;
             }
         }

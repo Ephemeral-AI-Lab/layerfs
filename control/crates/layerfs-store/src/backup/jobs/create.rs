@@ -12,7 +12,7 @@ use crate::backend::sqlite::step_run::CHUNK;
 use crate::backup::bucket::record::{remote_error, BucketRecord};
 use crate::backup::bucket::{pieces, Driver, Metadata, RemoteError};
 use crate::backup::copy as remote;
-use crate::backup::copy::link::StoreLink;
+use crate::backup::copy::link::{StoreLink, SENDING};
 use layerfs_home::disk;
 use layerfs_home::disk::paths;
 use layerfs_home::lock::flock::{try_lock, unlock};
@@ -112,7 +112,16 @@ pub fn create_with(
     let object = remote::store_object(&file).map_err(|why| refused("InvalidInput", why))?;
     let local_steps = matches!(executor, Executor::Local);
     let executor = std::cell::RefCell::new(executor);
-    let _lease = lease::hold(&home, store)?;
+    // A move or replacement may have won while the executor was planned.
+    // Never stage or clean up on the strength of that earlier record alone.
+    stage!("backup.create", "BeforeLease", events.stopped());
+    let (_lease, admitted) = lease::claim(&home, store)?;
+    if admitted.store_ref()? != store_ref || admitted.binding() != record.binding() {
+        return Err(refused(
+            "Conflict",
+            format!("Store {store} moved or was replaced before backup admission"),
+        ));
+    }
     let _creating = Creating::take(&home, store)?;
     // a machine whose calls run here stages beside the Store; a worker's
     // copy comes here
@@ -160,6 +169,7 @@ pub fn create_with(
     let args = SdkValue::map([
         ("bucket", SdkValue::text(bucket)),
         ("file", SdkValue::text(&file)),
+        ("staged_on", SdkValue::text(&machine)),
     ]);
     let mut op = intent::begin_stop(
         &home,
@@ -211,8 +221,6 @@ pub fn create_with(
             return Err(stopped(Some("snapshot"), false, Some(&machine)));
         }
         if !local_steps {
-            intent::advance_stop(&home, store, &mut op, "send", Some(&stop_flag))
-                .map_err(|refusal| stop_as(&machine, op.phase(), false, refusal))?;
             let total = staged.get_int("bytes").map(|n| n as u64);
             shown.bytes(events, "send", 0, total);
             let stop = events.stop().clone();
@@ -234,6 +242,9 @@ pub fn create_with(
                 ));
             }
             stage!("backup.create", "AfterSend", events.stopped());
+            if events.stopped() {
+                return Err(stopped(Some("send"), false, Some(&machine)));
+            }
         }
         let heads = staged.get_text("heads").and_then(pieces::parse_hex32);
         let mut metadata = Metadata::from([
@@ -249,11 +260,8 @@ pub fn create_with(
         }
         // the bucket may have changed while the snapshot was made
         check(driver.as_ref(), &object, expected, &home_id)?;
-        // the `op` is at `hash` while the copy is hashed and moves to
-        // `upload` only with the link naming the copy, in one record write,
-        // so a kill and a stop while hashing both record `hash` (B9)
-        intent::advance_stop(&home, store, &mut op, "hash", Some(&stop_flag))
-            .map_err(|refusal| stop_as(&machine, op.phase(), false, refusal))?;
+        // Send and hash are progress only. The snapshot record names the
+        // staging machine until the upload and its digest are recorded.
         // the link names the copy before any request: a create killed after
         // the upload replaced the bucket's copy leaves that copy known
         let sent = std::sync::atomic::AtomicBool::new(false);
@@ -509,13 +517,8 @@ fn unchanged(
     let (Some(sha256), Some(heads)) = (link.sha256(), link.heads()) else {
         return Ok(None);
     };
-    // a failed create left `attempt` or `last_op`: the full path runs, and
-    // clears them when it works
-    let failed = record
-        .field(crate::admin::record::store::LAST_OP)
-        .and_then(|last| last.get_text("name"))
-        == Some(intent::BACKUP);
-    if link.sending(file).is_some() || heads.is_empty() || link.failed() || failed {
+    // Only this link's unfinished or failed transfer warrants a retry.
+    if link.to_record().get(SENDING).is_some() || heads.is_empty() || link.failed() {
         return Ok(None);
     }
     match super::list::heads_on(home, record.name(), executor) {
@@ -533,7 +536,11 @@ fn unchanged(
         .metadata
         .get(pieces::SHA256)
         .and_then(|s| pieces::parse_hex32(s));
-    if writer != Some(home_id) || held != Some(sha256) {
+    if writer != Some(home_id)
+        || held != Some(sha256)
+        || found.metadata.get(remote::HEADS) != Some(&heads)
+        || found.metadata.get(remote::object::BINDING) != record.binding().map(hex).as_ref()
+    {
         return Ok(None);
     }
     // a pieces layout's object is its manifest: the file's size is `BYTES`

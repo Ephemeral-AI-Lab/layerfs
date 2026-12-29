@@ -27,49 +27,15 @@ impl Scratch {
         options: super::Options<'_>,
         run: impl FnOnce(&mut Self) -> Result<T, crate::backend::error::BackendError>,
     ) -> Result<T, crate::backend::error::BackendError> {
-        let interrupt = self.0.get_interrupt_handle();
-        std::thread::scope(|scope| {
-            let (done, ended) = std::sync::mpsc::channel::<()>();
-            // admitted before the SQL runs: without the watcher no deadline or
-            // cancel could cut it, so a thread the OS refuses is Capacity
-            let watcher = if options.deadline.is_some() || options.cancelled.is_some() {
-                Some(
-                    std::thread::Builder::new()
-                        .name("layerfs-scratch-watch".into())
-                        .spawn_scoped(scope, move || loop {
-                            if options.check().is_err() {
-                                interrupt.interrupt();
-                                break;
-                            }
-                            let wait = options.deadline.map_or(
-                                std::time::Duration::from_millis(20),
-                                |deadline| {
-                                    deadline
-                                        .saturating_duration_since(std::time::Instant::now())
-                                        .min(std::time::Duration::from_millis(20))
-                                },
-                            );
-                            match ended.recv_timeout(wait) {
-                                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                                    break
-                                }
-                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                            }
-                        })
-                        .map_err(|_| crate::backend::error::BackendError::Capacity)?,
-                )
-            } else {
-                None
-            };
-            let result = run(self);
-            drop(done);
-            if watcher.is_some_and(|thread| thread.join().is_err()) {
-                return Err(crate::backend::error::BackendError::Cancelled);
-            }
-            // SQLite interruption itself is never evidence of data corruption.
-            options.check()?;
-            result
-        })
+        let result = options.watch_sqlite(
+            "layerfs-scratch-watch",
+            self.0.get_interrupt_handle(),
+            crate::backend::error::BackendError::Cancelled,
+            || run(self),
+        )?;
+        // SQLite interruption itself is never evidence of data corruption.
+        options.check()?;
+        result
     }
     pub fn clear(&mut self) -> ContentResult<()> {
         self.0.execute("DELETE FROM records", []).map_err(error)?;
@@ -138,5 +104,52 @@ impl IndexedEditBacking for Scratch {
                 .map_err(|_| ContentError::InvalidRecord("diagnostic scratch key"))
         })
         .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Scratch;
+    use crate::backend::error::BackendError;
+    use crate::diagnostic::Options;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn cancellation_between_statements_interrupts_the_next_scan() {
+        let mut scratch = Scratch::new().unwrap();
+        let stop = AtomicBool::new(false);
+        let options = Options {
+            cancelled: Some(&stop),
+            ..Options::default()
+        };
+        let result = scratch.observe(options, |scratch| {
+            scratch.0.execute_batch("SELECT 1").unwrap();
+            stop.store(true, Ordering::Relaxed);
+            // Synchronize on the actual idle interrupt, not a guessed sleep.
+            let end = Instant::now() + Duration::from_secs(5);
+            while !scratch.0.is_interrupted() {
+                assert!(Instant::now() < end, "watcher did not interrupt");
+                std::thread::yield_now();
+            }
+            // Starting a statement clears an idle SQLite interrupt. Verify the
+            // scan itself is cut, independently of observe's final flag check.
+            let error = scratch
+                .0
+                .query_row(
+                    "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL
+                     SELECT i+1 FROM seq WHERE i<1000000) SELECT sum(i) FROM seq",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap_err();
+            assert_eq!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::OperationInterrupted)
+            );
+            Ok(())
+        });
+        assert_eq!(result, Err(BackendError::Cancelled));
+        scratch.0.execute_batch("SELECT 1").unwrap();
     }
 }

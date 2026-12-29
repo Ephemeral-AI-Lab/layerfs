@@ -803,7 +803,7 @@ active.
 | Refusal | When | Next |
 | --- | --- | --- |
 | `Unavailable` | the Store's machine is stopped, records no worker, or its worker does not answer (the Store is `blocked`) | `fix: layerfs machine start <machine>` |
-| `Unavailable` | the machine's worker is of another build | `fix: layerfs machine start <machine>`, which replaces the worker and keeps the machine's Sandboxes |
+| `Unavailable` | the machine's worker is of another build | no `fix`: the message names `layerfs machine start <machine>` with the CLI meant, which replaces the worker and closes the Sandboxes on the machine |
 | `Unavailable` | the machine's record has no `vm_name` (the Store is `blocked`, `outdated`), or a live read found its VM gone (`blocked`, `missing`; LF14); it carries `blocked_by {machine, reason}` and nothing is dialled (LF10) | `fix`: the machine's own, `layerfs store remove <store> && … && layerfs machine remove <machine>` (UI2-8) |
 | `Busy` | a machine operation holds the machine, or a compaction of the Store runs here or in the worker; it carries `op` (`{name: compact, phase, started_at}`) | |
 | `InUse` | Workspaces of the Store are mounted (raised `MountsActive`) | |
@@ -943,7 +943,7 @@ Source: [`store.doctor`](../../../../api/crates/layerfs-api/src/families/store/s
 | `InvalidInput` | a bad name or option; a folder scope | [`guard/scope.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/scope.rs) |
 | `NotFound` | no Store of that name | [`store.rs`](../../../../control/crates/layerfs-store/src/admin/record/store.rs) |
 | `Busy`, `Unresolved` | another operation's `op`; an unresolved one is shown by `store get` and cleared by the call its `fix` names | [`intent.rs`](../../../../control/crates/layerfs-home/src/record/intent.rs) |
-| `Unavailable` | a stopped machine; a machine whose record has no `vm_name` or whose VM is gone, with `blocked_by {machine, reason: outdated | missing}` and the machine's fix (LF10, LF14); a server that does not answer | [`executor.rs`](../../../../control/crates/layerfs-store/src/admin/route/executor.rs), [`postgresql/open.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/open.rs) |
+| `Unavailable` | a stopped machine; a machine whose record has no `vm_name` or whose VM is gone, with `blocked_by {machine, reason: outdated \| missing}` and the machine's fix (LF10, LF14); a server that does not answer | [`executor.rs`](../../../../control/crates/layerfs-store/src/admin/route/executor.rs), [`postgresql/open.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/open.rs) |
 | `Unsupported` | new work on a removed platform's machine | [`service.rs`](../../../../control/crates/layerfs-store/src/admin/open/service.rs), [`guard/platform_policy.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/platform_policy.rs) |
 | `Unknown` | a step's answer was lost; an uncertain move or remove appends to `log/uncertain.jsonl`, and nothing is cleaned up on a guess | [`sqlite/family.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/family.rs) |
 

@@ -1,5 +1,6 @@
 //! Shared history transaction facade; backend owns acknowledgement and errors.
 use super::{super::provider::HistoryProvider, bindings::Parameters};
+use crate::backend::postgresql::{history::binding_append, session::transaction::Mode};
 use crate::backend::seam::{Param, Record};
 use crate::backend::{Column, Engine, HistoryStatements, Mechanics};
 use layerfs_history::HistoryResult;
@@ -129,8 +130,6 @@ impl HistoryProvider {
         &self,
         f: impl FnOnce(&Transaction<'_>) -> HistoryResult<T>,
     ) -> HistoryResult<T> {
-        use crate::backend::postgresql::session::transaction::Mode;
-
         match &self.engine {
             Engine::Postgres(session) => {
                 session.run_as(Mode::Statement, |b| f(&Transaction::new(b)))
@@ -185,6 +184,26 @@ impl HistoryProvider {
                 written
             }
             Engine::Postgres(session) => session.run(true, |b| f(&Transaction::new(b))),
+        }
+    }
+    /// One history write that needs nothing from the lane: binding hints and
+    /// file digests are lookup aids, and nothing of them needs publications
+    /// kept out while they are written. A hint block is only appended, a
+    /// digest row is replaced by an upsert, and a Save's construction reads
+    /// digests in one autocommit statement ([`Self::read_statement`]).
+    /// PostgreSQL runs it as a plain publication, fenced and under
+    /// `lock_timeout` but with no lane row ([`Mode::Admit`]), so no Branch
+    /// waits for it; inside a lane this thread holds it is a nested write
+    /// there, as before. SQLite has one writer, where it is [`Self::write`].
+    pub(crate) fn write_admit<T>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> HistoryResult<T>,
+    ) -> HistoryResult<T> {
+        match &self.engine {
+            Engine::Postgres(session) if binding_append::eligible(session)? => {
+                session.run_as(Mode::Admit, |b| f(&Transaction::new(b)))
+            }
+            _ => self.write(f),
         }
     }
     /// The mark's write: one fixed repeatable-read snapshot on PostgreSQL

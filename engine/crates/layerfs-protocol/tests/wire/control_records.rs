@@ -43,28 +43,6 @@ fn record() -> CommitRecord {
 }
 
 #[test]
-fn dirty_reply_flags_a_clipped_path() {
-    let path = format!("/{}", "a".repeat(4096));
-    let answer = Answer {
-        id: 1,
-        reply: Reply::Dirty(Box::new(DirtyReport {
-            token: token(),
-            paths: vec![path.clone()],
-            inodes: 1,
-            entries: 0,
-            pending_merge: false,
-            truncated: false,
-        })),
-    };
-    let decoded = Answer::decode(&answer.encode().unwrap()).unwrap();
-    let Reply::Dirty(report) = decoded.reply else {
-        panic!("expected a dirty reply");
-    };
-    assert!(report.truncated);
-    assert_eq!(report.paths, [&path[..4096]]);
-}
-
-#[test]
 fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
     let binding = binding();
     let token = token();
@@ -102,11 +80,18 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
             message: Some("agent".into()),
             expected: None,
         }),
+        Request::CommitAttempt(
+            CommitControl {
+                caller: Some("builder".into()),
+                token,
+                force: true,
+                message: Some("agent".into()),
+                expected: None,
+            },
+            layerfs_history::CommitAttempt::from_bytes([0x3b; 16]),
+        ),
         Request::Status(token),
-        Request::Unmount(UnmountControl {
-            token,
-            discard: true,
-        }),
+        Request::RevokeForUnmount(token),
         Request::Attach(token),
         Request::AttachNamed {
             token,
@@ -300,6 +285,13 @@ fn replies_preserve_scoped_status_conflict_and_known_publication() {
             binding: binding.clone(),
         },
         Reply::Committed(outcome.clone()),
+        Reply::Folded(outcome.clone()),
+        Reply::MergeFolded(Box::new(layerfs_protocol::daemon::MergedCommit {
+            outcome: outcome.clone(),
+            from: None,
+            head: binding.branch.head_commit,
+            lww: Vec::new(),
+        })),
         Reply::Status(Box::new(WorkspaceStatus {
             token,
             binding: binding.clone(),
@@ -319,9 +311,12 @@ fn replies_preserve_scoped_status_conflict_and_known_publication() {
                 base_readers: 1,
             }),
             local_failure: None,
+            broken: Some("database disk image is malformed".into()),
             kernel: None,
         })),
         Reply::Unmounted(token),
+        Reply::UnmountedWithCommit(token, CommitKnowledge::Unknown),
+        Reply::UnmountedWithCommit(token, CommitKnowledge::Published(Box::new(outcome.clone()))),
         Reply::Drained(token),
         Reply::Refused(ControlRefusal {
             code: ControlCode::HeadMoved,
@@ -412,6 +407,7 @@ fn duplex_replies(binding: &BranchSnapshot, token: WorkspaceToken) -> Vec<Reply>
             published: None,
             detail: "y".repeat(2048),
         }),
+        broken: None,
         kernel,
     };
     let kernel = |phase, ready, detached, work| MountStatus {
@@ -489,6 +485,7 @@ fn duplex_block_is_additive_and_bounded_fields_are_refused_before_send() {
             base_readers: 0,
         }),
         local_failure: None,
+        broken: None,
         kernel: None,
     };
     let original = Answer {

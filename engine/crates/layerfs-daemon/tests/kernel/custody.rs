@@ -125,7 +125,7 @@ fn kernel_forget_arrives_on_a_live_connection_with_its_exact_decrement() {
         h.engine(helper).namespaces == 1 && details(&h, helper) <= baseline
     });
     assert!(matches!(
-        h.try_unmount(helper).unwrap().reply,
+        h.release(helper).unwrap().reply,
         Reply::Unmounted(_)
     ));
     h.stop();
@@ -196,17 +196,9 @@ fn an_unmount_of_an_already_revoked_mount_keeps_exact_retained_custody() {
         "{kept}"
     );
     // Later operations answer with the same custody and attempt nothing.
-    for request in [
-        Request::Unmount(layerfs_protocol::daemon::UnmountControl {
-            token,
-            discard: true,
-        }),
-        Request::Attach(token),
-    ] {
-        match h.service.execute_control(&request) {
-            Err(Failure::Retained(again)) => assert_eq!(*again, custody, "{request:?}"),
-            other => panic!("{request:?}: {other:?}"),
-        }
+    match h.try_attach(token) {
+        Err(Failure::Retained(again)) => assert_eq!(*again, custody),
+        other => panic!("attach after revoke: {other:?}"),
     }
     assert!(h
         .service

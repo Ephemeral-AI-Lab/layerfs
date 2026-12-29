@@ -670,7 +670,6 @@ SHARED_PARTS = (
             "control/crates/layerfs-home/src/lock/home.rs",
             "control/crates/layerfs-machine/src/lifecycle/host.rs",
             "control/crates/layerfs-machine/src/route/host/client.rs",
-            "control/crates/layerfs-machine/src/setup/forward.rs",
             "control/crates/layerfs-machine/src/setup/tool.rs",
             "control/crates/layerfs-machine/src/setup/worker.rs",
             "control/crates/layerfs-sandbox/src/backend/namespaces/instance/create.rs",

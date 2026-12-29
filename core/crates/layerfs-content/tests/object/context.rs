@@ -669,6 +669,11 @@ fn inode_branches_check_fill_level_maximum_count_and_leaf_ranges() {
         validate(&branch(1, 100, 51, 99, left.id(), overlap.id()), &store),
         Err(ContentError::NonCanonicalOrdering)
     );
+    // An overlapping child with the wrong upper key fails its summary first.
+    assert_eq!(
+        validate(&branch(1, 100, 51, 100, left.id(), overlap.id()), &store),
+        Err(ContentError::InvalidRecord("inode child summary"))
+    );
 }
 
 #[test]

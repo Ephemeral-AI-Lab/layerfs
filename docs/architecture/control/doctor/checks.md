@@ -101,7 +101,7 @@ that reports a breach.
 | A daemon's Store session is usable | daemon | `daemon.store_session` |
 | A daemon dials its Store as the home records it | daemon | `daemon.login` |
 | Every recorded Workspace is listed by its daemon, and every listed one is recorded | workspace | `workspace.listed` |
-| No Workspace holds an uncertain outcome or a stopped mount | workspace | `workspace.activity` |
+| No Workspace is broken or holds an uncertain outcome | workspace | `workspace.activity` |
 | The Store's id and format match its record | store | `store.identity`, `store.format` |
 | No dead owner's `op` or leftover waits for a maintenance call | store | `store.leftovers` |
 | Every live mount holder this home owns has a Sandbox and Workspace | store | `store.mount_holders` |

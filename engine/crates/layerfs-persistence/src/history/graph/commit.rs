@@ -213,10 +213,15 @@ fn head_moved(
     request: &CommitRequest,
     branch: &layerfs_history::records::BranchRecord,
 ) -> HistoryError {
+    let (expected_head, expected_base) = match request.required_head {
+        Some(NodeId::Commit(head)) => (Some(head), request.expected_base),
+        Some(NodeId::Layer(base)) => (None, base),
+        None => (request.expected_head, request.expected_base),
+    };
     HistoryError::HeadMoved(Box::new(MovedState {
-        expected_head: request.expected_head,
+        expected_head,
         actual_head: branch.head_commit,
-        expected_base: request.expected_base,
+        expected_base,
         actual_base: branch.base_layer,
     }))
 }

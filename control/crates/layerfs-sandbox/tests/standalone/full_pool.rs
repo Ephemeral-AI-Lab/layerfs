@@ -26,7 +26,7 @@ use layerfs_protocol::{
 };
 use layerfs_sandbox::internal::{workspace, Control};
 use layerfs_sandbox::route::daemon::channel::operator;
-use layerfs_sandbox::route::daemon::channel::pool::{Controls, Dial, Heard};
+use layerfs_sandbox::route::daemon::channel::pool::{Controls, Dial};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::net::{SocketAddr, TcpStream};
@@ -232,13 +232,7 @@ fn many_callers_at_once_are_all_served() {
             let (dial, token, start) = (daemon.dial.clone(), daemon.token, start.clone());
             thread::spawn(move || {
                 start.wait();
-                // as a process does: one look first, whose connection it
-                // keeps when it can
-                let mut control = match dial.hello_kept(WAIT) {
-                    (Heard::Answered(_), Some(control)) => control,
-                    (Heard::Answered(_), None) => dial.open_waiting(WAIT).unwrap(),
-                    (heard, _) => panic!("{heard:?}"),
-                };
+                let mut control = dial.open_waiting(WAIT).unwrap();
                 for _ in 0..8 {
                     workspace(&mut control).status(token).unwrap();
                 }

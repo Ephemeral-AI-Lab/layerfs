@@ -447,6 +447,11 @@ impl Application {
                     Ok(request) => request,
                     Err(cause) => {
                         let received = Some(bytes.to_vec());
+                        // A client of another build is told so before the
+                        // close; the decode failure stays this connection's.
+                        if let Some(answer) = layerfs_protocol::daemon::version_refusal(bytes) {
+                            let _ = connection.send.send(&answer);
+                        }
                         let fence_error = connection.send.close().err();
                         return Err(ConnectionFailure {
                             slot,
@@ -838,7 +843,7 @@ fn capacity_report(
 /// The Workspace of a Commit request, observed or not.
 fn committed_token(request: &Request) -> Option<layerfs_protocol::daemon::WorkspaceToken> {
     match request {
-        Request::Commit(control) => Some(control.token),
+        Request::Commit(control) | Request::CommitAttempt(control, _) => Some(control.token),
         Request::Observed { request, .. } => committed_token(request),
         _ => None,
     }
@@ -848,7 +853,7 @@ fn committed_token(request: &Request) -> Option<layerfs_protocol::daemon::Worksp
 /// process gives freed heap memory back once quiet (layerfs-project#352).
 fn frees_memory(request: &Request) -> bool {
     match request {
-        Request::Commit(_) | Request::Unmount(_) | Request::ForceUnmount { .. } => true,
+        Request::Commit(_) | Request::CommitAttempt(_, _) | Request::DetachRevoked(_, _) => true,
         Request::Observed { request, .. } => frees_memory(request),
         _ => false,
     }

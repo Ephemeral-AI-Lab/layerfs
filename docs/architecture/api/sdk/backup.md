@@ -64,8 +64,8 @@ Node    await layerfs.backup.connect(name, url, { access_key, secret_key })
 | --- | --- | --- |
 | `name` | name | the bucket's name in this home |
 | `url` | text | the bucket's address: `r2://...`, or an S3 endpoint `http(s)://<host:port>/<bucket>/<prefix>` |
-| `access_key` option | text | the key's id; required; required |
-| `secret_key` option | content | the key's secret; required; the shell reads it from stdin with --key-stdin; required; shell `--key-stdin` |
+| `access_key` option | text | the key's id; required |
+| `secret_key` option | content | the key's secret; required; the shell reads it from stdin with `--key-stdin` |
 
 | Answer | Keys |
 | --- | --- |
@@ -210,11 +210,12 @@ to overwrite a copy this home did not last write there
 A Store unchanged since its link last moved that file (its heads, history
 and the paths its projects hide, are the link's, the rule a restore uses
 to replace a Store) is not sent again when the bucket still holds that copy,
-written by this home and with the link's sha256: the create stats the
+written by this home with the Store's binding and the link's sha256 and heads. The create stats the
 object once, records no `op`, sends no progress and answers
 `unchanged: true` with `outcome: "unchanged"` and the link's copy
-(#1240). Anything else, a recorded `sending`, a failed transfer the link records
-(`attempt`) or a failed create's `last_op` included, backs up as below; a failed stat is the call's answer. A
+(#1240). A recorded `sending` or failed transfer (`attempt`) on the link
+requires the full backup path. A Store-wide `last_op` alone does not.
+A failed stat is the call's answer. A
 `store upgrade` moves no head: a create after an upgrade alone answers
 `unchanged`, and a restore brings that copy to the latest format.
 `--file` defaults to the Store's name: `[A-Za-z0-9._-]`, at most 128, no
@@ -291,13 +292,17 @@ cooperatively on stop. `projects` lists the projects the restored file holds (th
 20); each project's record is rebuilt as `project init` writes it, and
 records of projects it lacks are removed
 ([`record/restored.rs`](../../../../control/crates/layerfs-store/src/data/project/record/restored.rs)).
-It writes only after a complete, checked download, and the install is one
-rename (for an existing Store) or hard link plus record write (for a new Store)
-under the home lock, recording `op` (`restore`, `install`, `op.args.staged`
-holding `(dev, ino)` plus the link metadata) before `install` and writing
+After a complete, verified download the home lock protects publication.
+For a new name, restore hard-links the file without overwriting a destination,
+writes project records, then publishes the Store record with the bucket link.
+A lost reply grants no overwrite permission. A retry that finds an existing
+Store must pass the replacement checks, including history coverage. Replacement
+records `op` (`restore`, `install`, `op.args.staged` holding `(dev, ino)` and
+link metadata), rechecks the binding, operation and link and runs `replaceable`
+under the Store lock before renaming the file. It then writes the
 project records before `ended::finished` drops `op`, clears any prior `last_op` for `backup.restore`, and sets the link (or returns `Stopped` with `committed: true` if interrupted while waiting on the Store lock after install, settling `op` into `last_op { outcome: "stopped" }` and writing the link via `intent::end_refusal`, or retiring `op` in-process if the Store lock stays held so the Store immediately reads `ready` and the next call that takes the record for an operation settles it via `settle::touch` into `last_op`). `restore::settle`
-compares `store.sqlite`'s `(dev, ino)` against `op.args.staged` (falling back
-to heads comparison on older records): before install (`!op.uncertain()`, absent target file, or mismatched `staged`) it drops `op` and writes
+compares `store.sqlite`'s `(dev, ino)` against `op.args.staged` (older records without this
+identity cannot establish a rename from heads): before install (`!op.uncertain()`, absent target file, or mismatched `staged`) it drops `op` and writes
 `attempt` (`"stopped in phase <phase>"` when stopped or resolved not installed
 via `op.args.staged` / absent target file, or `"its outcome is not known: its process ended in phase <phase>"`
 when `Unknown` before `install` or when a legacy record lacking `op.args.staged`
@@ -359,11 +364,11 @@ file over it is `Failed`. The message says how to upgrade the Store, and the
 | `InUse` | a process holds the Store, a Sandbox of it is recorded (the next field `sandboxes` names them; when no process holds it the `fix` removes them, as `store.move`'s), or its `-wal`/`-shm` exists |
 | `Conflict` | the Store changed since its last transfer through this bucket (a path hidden since included), has no link, or was replaced during the download; or `file` lacks what the Store holds (the message names the first 5 losses). The `fix` restores the file under a new name when a free one fits; a Store that changed during the download has none |
 | `Exists` | a Store of that name was made during the download |
-| `Stopped` | stopped by the caller (`detail { phase, committed, where }`: `committed: false` before `install` / `rename`, or `committed: true` if interrupted on post-install Store lock wait, settling `op` into `last_op { outcome: "stopped" }` and writing the link or retiring `op` in-process if the lock stays held; `where` is the Store's machine or target in-process host machine) |
+| `Stopped` | stopped by the caller (`detail { phase, committed, where }`: `committed: false` before `install` / `rename`, or `committed: true` after the new Store record appears or during the post-replacement Store lock wait. Only replacement needs recovery, settling `op` into `last_op { outcome: "stopped" }` and writing the link or retiring `op` in-process if the lock stays held; `where` is the Store's machine or target in-process host machine) |
 | `Busy` | another writer held the Store when the two were compared; nothing was replaced |
 | `Failed` | the download or its checks failed; the Store and the file could not be compared, as when the Store is of an older format (the message says how to upgrade it); the backup's binding is another Store's; the restored Store's projects cannot be read; the home moved (`home.move`) before the staging folder was made |
 | `Unavailable` | the OS refused to start the thread of the download: the transfer did not start, and nothing was downloaded |
-| any code, `detail.committed: true` | the Store was installed but its records were not all written: `Store <name> was replaced` (or `created`) `by the restore, but its records were not all written: …`; the restore is left uncertain for the next call to settle, and only when that write fails too does `detail.settle` say the record still names it |
+| record failure, `detail.committed: true` | the Store was installed but its records were not all written: `Store <name> was replaced` `by the restore, but its records were not all written: …`; the restore is left uncertain for the next call to settle, and only when that write fails too does `detail.settle` say the record still names it |
 
 ### backup.doctor
 

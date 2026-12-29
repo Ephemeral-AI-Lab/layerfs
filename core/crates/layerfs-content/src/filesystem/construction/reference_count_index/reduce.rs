@@ -20,7 +20,7 @@ pub(super) const RELEASE_ROWS: usize = 21;
 
 pub(crate) struct IndexedReducer<'s, 'b> {
     pub state: &'s SerialState<'b>,
-    pub(super) input: &'s dyn OperationInput,
+    pub(super) input: &'s OperationInput<'s>,
     pub(super) dropped: &'s dyn DroppedParents,
     pub work: ReferenceWork,
     /// Rows written: every pass must meet exactly this many.
@@ -41,7 +41,7 @@ pub(crate) struct Transition {
 impl<'s, 'b> IndexedReducer<'s, 'b> {
     pub fn new(
         state: &'s SerialState<'b>,
-        input: &'s dyn OperationInput,
+        input: &'s OperationInput<'s>,
         dropped: &'s dyn DroppedParents,
     ) -> Self {
         Self {

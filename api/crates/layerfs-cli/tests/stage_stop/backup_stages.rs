@@ -249,8 +249,8 @@ enum Into {
 
 /// One `backup.restore` case: the restore parked at `point` and stopped by
 /// `how`. A `SIGKILL` there leaves the Store before the commit point unless
-/// `committed`, its `last_op` at `phase` (a new Store before its install has
-/// no record at all); a `SIGINT` answers one of `coop`, its commit as
+/// `committed`. A replacement settles at `phase`. A new Store publishes its
+/// final link with its first record. A `SIGINT` answers one of `coop`, its commit as
 /// `coop_committed` says when it says.
 #[allow(clippy::too_many_arguments)]
 fn restore_case(
@@ -302,7 +302,18 @@ fn restore_case(
         assert!(!paths::store_record(&h.home, "fresh").exists(), "{point}");
     } else {
         // I1–I3: the Store is usable, on the side the commit says
-        let mut settled = restored(&h, &project, Some(&landed), None);
+        let phase = if into == Into::New {
+            let record = layerfs_api::home::read_record(&paths::store_record(&h.home, target))
+                .unwrap()
+                .unwrap();
+            assert!(record.get("op").is_none(), "{record:?}");
+            let link = record.get("backups").unwrap().get("b").unwrap();
+            assert_eq!(link.get_text("file"), Some("s"));
+            None
+        } else {
+            Some(landed.as_str())
+        };
+        let mut settled = restored(&h, &project, phase, None);
         settled.committed = committed;
         assert_settled_invariants(&h.home, target, &settled);
     }
@@ -434,17 +445,44 @@ macro_rules! restore_cases {
 
 const HOST: &str = HOST_MACHINE;
 
+#[test]
+fn a_replaced_store_is_not_sent_under_the_original_binding() {
+    let Some(remote) = remote() else {
+        not_run("LAYERFS_REMOTE_ENDPOINT / LAYERFS_REMOTE_BUCKET unset");
+        return;
+    };
+    let h = home(&remote, "replacement", HOST);
+    let mut parked = park(
+        &h.home,
+        &["backup", "create", "s", "b"],
+        "backup.create",
+        "BeforeLease",
+    );
+    call(&h.home, &["store", "remove", "s"]);
+    call(&h.home, &["store", "create", "s"]);
+    parked.go();
+    let ended = parked.ended();
+    assert_eq!(
+        ended.refusal().as_ref().and_then(|v| v.get_text("error")),
+        Some("Conflict"),
+        "{ended:?}"
+    );
+    assert_eq!(listed_sha256(&h.home), None);
+    call(&h.home, &["backup", "create", "s", "b"]);
+    assert!(listed_sha256(&h.home).is_some());
+}
+
 create_cases! {
     create_host_after_check: HOST, "AfterCheck", "check", &["check", "snapshot"], false => sigkill sigint;
     create_host_after_snapshot: HOST, "AfterSnapshot", "snapshot", &["snapshot", "upload"], false => sigkill sigint;
-    create_host_after_hash: HOST, "AfterHash", "hash", &["hash"], false => sigkill sigint;
+    create_host_after_hash: HOST, "AfterHash", "snapshot", &["hash"], false => sigkill sigint;
     create_host_after_announce: HOST, "AfterAnnounce", "upload", &["upload"], false => sigkill sigint;
     create_host_after_upload: HOST, "AfterUpload", "upload", &["upload"], true => sigkill sigint;
     create_worker_after_check: WORKER, "AfterCheck", "check", &["check", "snapshot"], false => sigkill sigint;
     create_worker_after_snapshot: WORKER, "AfterSnapshot", "snapshot", &["snapshot", "send"], false => sigkill sigint;
-    create_worker_during_send: WORKER, "DuringSend", "send", &["send"], false => sigkill sigint;
-    create_worker_after_send: WORKER, "AfterSend", "send", &["send", "upload"], false => sigkill sigint;
-    create_worker_after_hash: WORKER, "AfterHash", "hash", &["hash"], false => sigkill sigint;
+    create_worker_during_send: WORKER, "DuringSend", "snapshot", &["send"], false => sigkill sigint;
+    create_worker_after_send: WORKER, "AfterSend", "snapshot", &["send", "upload"], false => sigkill sigint;
+    create_worker_after_hash: WORKER, "AfterHash", "snapshot", &["hash"], false => sigkill sigint;
     create_worker_after_announce: WORKER, "AfterAnnounce", "upload", &["upload"], false => sigkill sigint;
     create_worker_after_upload: WORKER, "AfterUpload", "upload", &["upload"], true => sigkill sigint;
 }

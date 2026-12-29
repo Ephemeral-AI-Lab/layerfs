@@ -284,10 +284,8 @@ impl RequestServices for FilesystemPort {
         if let Err(fenced) = self.fenced(true) {
             return ready(Err(fenced));
         }
-        // Only a write whose recognition pass kept a carried chunk records its
-        // publication revision under that pass's nonzero u64 token.
-        // Tokens increase strictly from 1 to u64::MAX. Once saturated,
-        // the recognizer returns None and keeps no new carried chunks.
+        // Equal ranges can belong to different writes. Only the pass that
+        // installed the current slot may mark its chunks as published.
         let written = match &request.input {
             KernelInput::Write {
                 position: Position::At(offset),
@@ -335,8 +333,7 @@ impl RequestServices for FilesystemPort {
                 return Ok(data);
             };
             let (slots, route) = (self.0.recognizer(), self.0.workspace().route());
-            let ((mut run, token), mut work) =
-                (slots.take(route, serial), RecognizeWork::default());
+            let (mut run, mut work) = (slots.take(route, serial), RecognizeWork::default());
             if !run.wants(&base, data.len()) {
                 slots.put(route, serial, run, &work);
                 return Ok(data);
@@ -344,12 +341,12 @@ impl RequestServices for FilesystemPort {
             // Runs synchronously on the caller's thread, outside the owner job
             // and without SQL.
             let resident = base.with_client(self.0.resident());
-            let mut outcome = run.recognize(&resident, serial, offset, &data, token, &mut work);
+            let mut outcome = run.recognize(&resident, serial, offset, &data, &mut work);
             if outcome == Recognition::NeedsBase {
                 outcome = match self.fenced(true).and_then(|()| Ok(self.0.operation()?)) {
                     Ok(operation) => {
                         let admitted = base.with_client(operation.ports().fresh().client());
-                        run.recognize(&admitted, serial, offset, &data, token, &mut work)
+                        run.recognize(&admitted, serial, offset, &data, &mut work)
                     }
                     Err(refused) => {
                         slots.put(route, serial, run, &work);
@@ -357,13 +354,13 @@ impl RequestServices for FilesystemPort {
                     }
                 };
             }
-            let carried = token.filter(|&token| run.carries(token));
-            slots.put(route, serial, run, &work);
+            let carried = matches!(outcome, Recognition::Decided(_)) && run.carries();
+            let stamp = slots.put(route, serial, run, &work);
             let data = match outcome {
                 Recognition::Decided(Some(claims)) => data.claimed(claims),
                 _ => data,
             };
-            Ok(match carried {
+            Ok(match stamp.filter(|_| carried) {
                 Some(token) => data.carried(token),
                 None => data,
             })

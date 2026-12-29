@@ -6,7 +6,7 @@ use crate::dispatch::table::{a, call, opt, Call, MESSAGE};
 use crate::dispatch::{Context, Form, Policy};
 use layerfs_home::reply::outcome::Outcome;
 use layerfs_protocol::sdk::SdkValue;
-use layerfs_store::data::file::{write, FileWrite};
+use layerfs_store::data::file::{write_owned, FileWrite};
 use layerfs_store::data::Content as Body;
 
 /// The answer of every write but `file.edit`: `unchanged` when no Commit
@@ -78,5 +78,5 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         guard: guard(args),
     };
     let (home, events) = context.parts();
-    write(home, events, &request)
+    write_owned(home, events, request)
 }

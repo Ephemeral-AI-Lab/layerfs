@@ -40,7 +40,7 @@ pub use store::status::gc_audit as store_gc_audit;
 // places it with no lease, Store, write or intent check. A machine whose
 // calls run in this process (native macOS and Linux) admits the request
 // here and serves it on `Side::Home(home)`. Every other machine (docker,
-// Lima, forwarded too, Apple Container) is sent the worker operation
+// Lima, Apple Container) is sent the worker operation
 // `inspect` `{ kind, .. }` once, and its worker admits and serves it on
 // `Side::Worker(root)`.
 //

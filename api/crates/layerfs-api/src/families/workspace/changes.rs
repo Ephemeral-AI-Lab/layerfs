@@ -63,6 +63,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     let path = (args.get_text("path"))
         .or_else(|| carried.as_ref().and_then(|carried| carried.text("path")))
         .map(str::to_owned);
+    super::status::check_path(path.as_deref())?;
     let after = (carried.as_ref())
         .and_then(|carried| match carried.place() {
             SdkValue::Text(place) => Some(place.as_str()),

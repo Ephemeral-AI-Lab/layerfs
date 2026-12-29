@@ -136,6 +136,34 @@ fn a_copy_from_main_takes_its_bytes_and_folders() {
 }
 
 #[test]
+fn committed_copy_preserves_empty_files_links_and_window_edges() {
+    let fixture = Fixture::new("copy-at-edges", |source| {
+        let dir = source.join("dir");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("empty"), b"").unwrap();
+        fs::write(dir.join("one"), b"a").unwrap();
+        fs::hard_link(dir.join("one"), dir.join("alias")).unwrap();
+        let bytes = binary();
+        for len in [131_071, 131_072, 131_073] {
+            fs::write(dir.join(len.to_string()), &bytes[..len]).unwrap();
+        }
+        7
+    });
+    fixture.fork("feat");
+    let over = [("at", t("main")), ("overwrite", SdkValue::Bool(true))];
+    write(&fixture, "/dir/empty", b"old");
+    copy(&fixture, "/dir", "/dir", &over).unwrap();
+    assert!(differing(&fixture, "main", "/dir").is_empty());
+    write(&fixture, "/dir/alias", b"changed");
+    assert_eq!(text(&fixture, "/dir/one"), "changed");
+    copy(&fixture, "/dir/one", "/dir/alias", &over).unwrap();
+    assert_eq!(text(&fixture, "/dir/one"), "a");
+    copy(&fixture, "/dir/empty", "/dir/one", &over).unwrap();
+    assert_eq!(text(&fixture, "/dir/alias"), "");
+    fixture.cleanup();
+}
+
+#[test]
 fn a_copy_reads_one_commit_and_names_what_it_cannot_find() {
     let fixture = Fixture::new("copy-at-refused", |source| {
         fs::write(source.join("a.txt"), b"main\n").unwrap();

@@ -662,7 +662,8 @@ impl Page<'_> {
                         }
                     },
                 );
-                if result.is_ok() && count > 0 {
+                if count > 0 && (result.is_ok() || matches!(&result, Err(e) if e.code == "Binary"))
+                {
                     let mut item = vec![("path", SdkValue::text(&file))];
                     if options.count {
                         item.push(("count", SdkValue::Int(count)));

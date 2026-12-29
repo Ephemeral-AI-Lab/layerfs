@@ -55,8 +55,7 @@ pub(crate) struct Kept {
     pub observer: Option<SessionObserver>,
     /// The original owner, exactly as the stopping boundary left it.
     pub evidence: Evidence,
-    /// Abort effects as recorded where teardown stopped, including a normal
-    /// unmount's stalled connection. Absent when no abort was attempted.
+    /// Abort effects as recorded where teardown stopped.
     pub forced: Option<ForcedFacts>,
 }
 impl fmt::Debug for Kept {
@@ -71,15 +70,8 @@ impl fmt::Debug for Kept {
             .finish()
     }
 }
-/// What a retained entry owns. `Stalled` can still be ended by one forced
-/// unmount, and a `Forced` connection whose one detach the kernel refused
-/// can be asked for that detach again; every other owner is kept as it is.
+/// Only a refused detach can be retried. Its abort is never repeated.
 pub(crate) enum Evidence {
-    /// A normal unmount's drain that stopped at `Join` after its plain detach.
-    Stalled(Box<Undrained>),
-    /// A normal unmount's connection whose teardown unwound before `detach`
-    /// was attempted; neither detached nor aborted yet.
-    Interrupted(Box<KernelSession>),
     /// A forced teardown's connection, wherever its drain stopped (#538).
     Forced(Box<Undrained>),
     /// An undrained session, a drained receipt or a refused engine completion.
@@ -89,40 +81,15 @@ pub(crate) enum Evidence {
 impl fmt::Debug for Evidence {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Stalled(undrained) | Self::Forced(undrained) => undrained.fmt(f),
-            Self::Interrupted(session) => session.fmt(f),
+            Self::Forced(undrained) => undrained.fmt(f),
             Self::Other(owner) => owner.fmt(f),
         }
     }
 }
 impl Kept {
-    /// Whether one forced teardown may still finish this custody: either a
-    /// stalled normal unmount whose abort control is bound and unused, or a
-    /// pre-detach normal unmount whose teardown panicked before `detach`.
-    pub(crate) fn forceable(&self) -> bool {
-        let facts = self.observer.as_ref().map(SessionObserver::facts);
-        if self.forced.is_some() || self.ready.is_none() {
-            return false;
-        }
-        match &self.evidence {
-            Evidence::Stalled(_) => facts.is_some_and(|facts| {
-                facts.detached && facts.abort_bound && facts.aborted.is_none()
-            }),
-            Evidence::Interrupted(session) => {
-                session.abort_bound()
-                    && facts.is_some_and(|facts| !facts.detached && facts.aborted.is_none())
-            }
-            _ => false,
-        }
-    }
-    /// Pre-detach panicked normal unmount that preserved its live session and
-    /// retains its prior Commit custody rather than forcing from `Idle`.
-    pub(crate) fn interrupted(&self) -> bool {
-        matches!(self.evidence, Evidence::Interrupted(_)) && self.forceable()
-    }
     /// A forced teardown stopped at its one plain detach, which the kernel
     /// refused `EBUSY`: its abort is written and the mount still held. A
-    /// later unmount or force may ask for that detach again (#538).
+    /// later unmount may ask for that detach again (#538).
     pub(crate) fn retryable(&self) -> bool {
         matches!(self.evidence, Evidence::Forced(_))
             && self.stage == TeardownStage::Detach
@@ -142,7 +109,7 @@ impl Kept {
             detail: bounded(&self.detail),
             forced: self.forced.clone(),
             // What `teardown::forced::guard` and `take_retryable` admit.
-            force_admitted: self.forceable() || self.retryable(),
+            force_admitted: self.retryable(),
         }
     }
 }

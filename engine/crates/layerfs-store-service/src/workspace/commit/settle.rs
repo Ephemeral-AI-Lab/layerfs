@@ -1,6 +1,7 @@
 //! One exact local failure disposition, never a guessed history cleanup.
 use crate::store::{BoundWorkspace, CommitFailure};
 use crate::OwnerError;
+use layerfs_content::ObjectId;
 
 impl BoundWorkspace {
     /// One original job of the Commit thread. Admission is a readiness wait
@@ -13,12 +14,36 @@ impl BoundWorkspace {
     ) -> Result<T, OwnerError> {
         command(&self.owner, self.route())
     }
-    /// Keeps custody of a known publication or an uncertain outcome
-    /// ([`CommitFailure::uncertain`]: before the Publish phase only local
-    /// uncertainty counts); folds a definite nonpublication's capture back.
-    pub(super) fn settle_failure(&self, mut failure: CommitFailure) -> Box<CommitFailure> {
-        if failure.published.is_some() || failure.uncertain() {
+    /// Fold definite nonpublication, or a confirmed writeback publication
+    /// whose install definitely failed before changing the local view. In
+    /// the latter case the capture's candidate is already in history: only
+    /// the later edits may participate in the next merge. Keep the old
+    /// local root and every marker verdict. Never infer a publication from
+    /// a later lookup or repeat an install.
+    pub(super) fn settle_failure(
+        &self,
+        mut failure: CommitFailure,
+        fold: Option<(ObjectId, ObjectId)>,
+    ) -> Box<CommitFailure> {
+        // A revoked binding has no next local view to preserve.
+        if failure.uncertain() || self.owner.retired() {
             return Box::new(failure);
+        }
+        if failure.published.is_some() {
+            let Some((local_root, ours)) = fold else {
+                return Box::new(failure);
+            };
+            let Ok(mut pending) = self.pending.lock() else {
+                return Box::new(failure);
+            };
+            let merge = pending.get_or_insert_with(|| super::merge::PendingMerge {
+                local_root,
+                conflicted: Vec::new(),
+                marked: Default::default(),
+                verdicts: Vec::new(),
+                merge_base: None,
+            });
+            merge.merge_base = Some(ours);
         }
         let Some(capture) = failure.capture else {
             failure.locally_settled = true;

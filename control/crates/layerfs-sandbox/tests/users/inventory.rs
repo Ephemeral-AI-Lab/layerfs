@@ -68,16 +68,16 @@ fn home() -> PathBuf {
     );
     record(
         &paths::sandbox_record(&home, "a"),
-        r#"{"v":1,"layout":4,"name":"a","machine":"dev","daemons":[{"store":"shop","state":"started"}]}"#,
+        r#"{"v":1,"layout":5,"name":"a","machine":"dev","daemons":[{"store":"shop","state":"started"}]}"#,
     );
     record(
         &paths::sandbox_record(&home, "b"),
-        &r#"{"v":1,"layout":4,"name":"b","machine":"HOST_MACHINE","daemons":[{"store":"docs","state":"started"}]}"#
+        &r#"{"v":1,"layout":5,"name":"b","machine":"HOST_MACHINE","daemons":[{"store":"docs","state":"started"}]}"#
             .replace("HOST_MACHINE", layerfs_home::names::HOST_MACHINE),
     );
     record(
         &paths::sandbox_record(&home, "c"),
-        r#"{"v":1,"layout":4,"name":"c","machine":"dev","daemons":[{"store":"shop","state":"starting"}]}"#,
+        r#"{"v":1,"layout":5,"name":"c","machine":"dev","daemons":[{"store":"shop","state":"starting"}]}"#,
     );
     // b, on this computer, holds a Workspace of docs/web
     let id = "0b".repeat(32);
@@ -412,7 +412,7 @@ fn the_host_environment_holds_only_while_a_daemon_runs_and_is_never_removed_by_a
     let home = home();
     record(
         &paths::sandbox_record(&home, "host"),
-        &r#"{"v":1,"layout":4,"name":"host","machine":"HOST_MACHINE","daemons":[{"store":"docs","state":"started"}]}"#
+        &r#"{"v":1,"layout":5,"name":"host","machine":"HOST_MACHINE","daemons":[{"store":"docs","state":"started"}]}"#
             .replace("HOST_MACHINE", HOST_MACHINE),
     );
     // no daemon record, no process, no start holding its turn: idle
@@ -426,7 +426,7 @@ fn the_host_environment_holds_only_while_a_daemon_runs_and_is_never_removed_by_a
     let holders = || MACHINE.host_holders(&home, HOST_MACHINE).unwrap();
     assert_eq!(holders(), ["Sandbox b"]);
     // a start holds its turn: it runs, and holds both
-    let turn = home.join("sandbox/host/serve.lock");
+    let turn = home.join("sandbox/.host.lock");
     let file = std::fs::File::create(&turn).unwrap();
     assert!(layerfs_home::lock::flock::try_lock(&file, true).unwrap());
     let checks = [

@@ -245,7 +245,7 @@ EOF
 layerfs workspace mount --caller <caller> <project> <task> --sandbox <sandbox> --name <task> || exit
 layerfs workspace exec --caller <caller> <sandbox>:<task> '<build and test> > $HOME/<task>.log 2>&1; rc=$?; tail -40 $HOME/<task>.log; exit $rc'
 rc=$?
-layerfs workspace unmount --caller <caller> <sandbox>:<task> --discard
+layerfs workspace unmount --caller <caller> <sandbox>:<task>
 exit $rc
 ```
 

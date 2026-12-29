@@ -6,6 +6,33 @@
 use super::places::{line, merges};
 use super::*;
 
+#[test]
+fn fresh_serials_cover_partial_and_full_key_windows() {
+    for count in [63, 64, 65, 128, 129] {
+        let pool = Pool::default();
+        let base = Model::new();
+        let mut ours = base.fork(10_000, 2_000_000);
+        let mut theirs = base.fork(20_000, 3_000_000);
+        ours.write("/ours", "ours");
+        for i in 0..count {
+            theirs.write(&format!("/added-{i:03}"), &format!("{i}"));
+        }
+        let roots = roots(&pool, &base, &ours, &theirs);
+        theirs.clock = 2_000_000;
+        theirs.write("/ours", "ours");
+        let expected = dump(&pool, tree(&pool, &theirs, None));
+        for walk in [WalkSide::Ours, WalkSide::Theirs] {
+            let merged = merge(&pool, roots, walk, RulesFrom::Ours).unwrap();
+            assert_eq!(
+                dump(&pool, merged.outcome.root),
+                expected,
+                "{count} {walk:?}"
+            );
+            assert!(merged.outcome.conflicts.is_empty());
+        }
+    }
+}
+
 /// Generates a tree and what is done to it.
 struct Generator {
     random: Random,

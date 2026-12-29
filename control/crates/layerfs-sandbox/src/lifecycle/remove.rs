@@ -22,12 +22,11 @@
 //! is the safe outcome, a tombstone would prove a live mount dead.
 use super::super::family::named;
 use super::super::record::{self, SandboxRecord};
-use super::super::route::direct;
 use super::super::status::list::handle;
 use super::create::remove_folder;
-use crate::route::machine::send::{on_machine, Local};
+use crate::route::machine::send::{on_machine_guarded, Local, LocalHeld};
 use crate::route::machine::Call;
-use layerfs_home::disk;
+use layerfs_home::disk::{self, paths};
 use layerfs_home::lock::entity::EntityLock;
 use layerfs_home::record::intent::Op;
 use layerfs_home::record::settle::{self as core, Decision, Hold, Reach};
@@ -110,8 +109,9 @@ pub fn remove(
     events: &mut Events<'_>,
     request: &RemoveRequest,
     local: Local,
+    local_held: LocalHeld,
 ) -> Result<Removed> {
-    removed(home, events, request, local).map_err(|refusal| {
+    removed(home, events, request, local, local_held).map_err(|refusal| {
         // an unknown outcome stays as it is: its record keeps the intent
         let status = match request.force || refusal.code == "Unknown" {
             true => None,
@@ -213,14 +213,18 @@ fn removed(
     events: &mut Events<'_>,
     request: &RemoveRequest,
     local: Local,
+    local_held: LocalHeld,
 ) -> Result<Removed> {
     let home = home.to_path_buf();
     let name = request.name.as_str();
+    layerfs_home::names::SandboxName::parse(name)?;
+    let turn = record::discovery::guard(&paths::sandbox_dir(&home, name))?;
     let _ = settle_dead(&home, name)?;
     let found = named(&home, name)?;
-    // the built-in host environment is never removed; a first use that
-    // never recorded its environment leaves a record `remove` may forget
-    if crate::record::built_ins::is_host(name) && found.environment().is_some() {
+    // Protect a current host environment. Explicit removal may forget an
+    // interrupted first use or obsolete records, without stopping a runtime.
+    if crate::record::built_ins::is_host(name) && found.environment().is_some() && !found.outdated()
+    {
         return Err(refused(
             "InvalidInput",
             "host is the built-in host environment and is never removed: unmount its Workspaces \
@@ -232,7 +236,16 @@ fn removed(
             "its container of the retired docker backend was not touched: {}",
             super::super::record::reopen::container_fix(container.as_deref())
         );
-        return forget(&home, events, name, container, Worker::Ask, local);
+        return forget(
+            &home,
+            events,
+            name,
+            container,
+            Worker::Ask,
+            local,
+            local_held,
+            &turn,
+        );
     }
     // a Sandbox on a machine whose record has no 2.0 name (RV3 FAIL 1), or
     // whose VM a live read found missing: nothing on that machine is
@@ -248,28 +261,63 @@ fn removed(
             ),
             false => missing_vm(machine, None),
         };
-        return forget(&home, events, name, first, Worker::Skip, local);
+        return forget(
+            &home,
+            events,
+            name,
+            first,
+            Worker::Skip,
+            local,
+            local_held,
+            &turn,
+        );
     }
     // a record of an earlier layout (3: one project, one daemon) is never
     // migrated: its records go, and its worker forgets its own (D8)
     if found.outdated() && !found.retired() {
-        let first = "its record is of an earlier build (one project, one daemon), so only its \
-                     records were removed and no signal was sent: its daemon, if it still runs, \
+        let first = "its record is of an earlier build whose records layout this build does not \
+                     run, so only its records were removed and no signal was sent: its daemon, if it still runs, \
                      was not stopped"
             .to_owned();
-        return forget(&home, events, name, first, Worker::Ask, local);
+        return forget(
+            &home,
+            events,
+            name,
+            first,
+            Worker::Ask,
+            local,
+            local_held,
+            &turn,
+        );
     }
     if let Some(unnamed) = foreign(&home, &found)? {
-        return forget(&home, events, name, unnamed, Worker::Ask, local);
+        return forget(
+            &home,
+            events,
+            name,
+            unnamed,
+            Worker::Ask,
+            local,
+            local_held,
+            &turn,
+        );
     }
     // a local record this build does not read (RV3 FAIL 2, 3): its
     // identity cannot be checked, so nothing is signalled and no Store or
-    // daemon is resolved. A forwarded record is not local (records layout
-    // 4: a daemon entry names the forward): it goes on to its worker below
-    if let Some(daemon) = found.daemon().filter(|_| !direct::forwarded(&found)) {
+    // daemon is resolved
+    if let Some(daemon) = found.daemon() {
         if let Some(why) = crate::record::reopen::unread(daemon) {
             let first = crate::lifecycle::serve::unread_left(daemon, &why);
-            return forget(&home, events, name, first, Worker::Ask, local);
+            return forget(
+                &home,
+                events,
+                name,
+                first,
+                Worker::Ask,
+                local,
+                local_held,
+                &turn,
+            );
         }
     }
     let force = request.force;
@@ -312,29 +360,7 @@ fn removed(
         Some((_, handle)) => handle.clone(),
         None => format!("{name}:{path}"),
     };
-    let mut held = None;
-    // a Sandbox reached directly keeps its Workspace records here: its
-    // worker is told which it holds (#535 G4), and its commands' records
-    // are settled here (D-10: `Busy`, or cancelled first with `force`)
-    if direct::forwarded(&record) {
-        let settled = crate::exec::remote::settle(events, (&home, &record), None, force)
-            .and_then(|()| direct::held(&home, &record));
-        match settled {
-            Ok(paths) => held = Some(paths),
-            Err(refusal) => {
-                let _lock = layerfs_home::lock::home::take(&home)?;
-                let _sandbox = record::lock(&home, name)?;
-                if let Some(now) = SandboxRecord::read(&home, name)? {
-                    match &created {
-                        Some(created) => now.with_op(created),
-                        None => now.without_op(),
-                    }
-                    .write(&home)?;
-                }
-                return Err(shown(refusal, &handle_of));
-            }
-        }
-    }
+    let held = None;
     if first == "cancel" {
         if events.stopped() {
             return stopped_before_stop(&home, name, record.machine(), &op.at("cancel"));
@@ -363,15 +389,25 @@ fn removed(
                         crate::lifecycle::force_remove::local_host(&home_dir, &sandbox_name)
                     })
                     .and_then(|host| {
-                        crate::lifecycle::force_remove::close(
+                        crate::lifecycle::force_remove::close_held(
                             &host,
                             held_paths.as_deref().unwrap_or(&[]),
+                            &record::discovery::sandbox_dir(&host)?,
+                            &turn,
                         )
                     })
             })
             .unwrap_or_else(Err)
     } else {
-        on_machine(&home, events, &record, Call::Close { force, held }, local)
+        on_machine_guarded(
+            &home,
+            events,
+            &record,
+            Call::Close { force, held },
+            local,
+            Some(local_held),
+            &turn,
+        )
     };
     let _lock = layerfs_home::lock::home::take(&home)?;
     // on `native` the Sandbox's own side removed the folder already
@@ -386,7 +422,7 @@ fn removed(
         // remain. Its daemon may still run, so no tombstone is written
         Ok(value) if value.get_text("kind") == Some("Forgotten") && value.get("left").is_some() => {
             phase(events, "delete", None);
-            direct::release(&home, &record);
+            let _ = crate::lifecycle::registry::forget(&record.dir(&home));
             remove_folder(&dir)?;
             done(events);
             let left = match value.get("left") {
@@ -397,7 +433,15 @@ fn removed(
         }
         Ok(value) => {
             phase(events, "delete", None);
-            direct::release(&home, &record);
+            let _ = crate::lifecycle::registry::forget(&record.dir(&home));
+            // A worker may have died after removing its record folder but
+            // before its reply. Once a close proves runtime death, the caller
+            // independently re-reads its home Workspace records and finishes
+            // every Store's binding-scoped discard before this folder goes.
+            let caller_left = match value.get_text("kind") {
+                Some("Closed") => crate::lifecycle::mount_intents::discard_home(&home, &record),
+                _ => Vec::new(),
+            };
             // only a close that stopped the runtime proves its mounts dead;
             // a retired docker record its side forgot left its container
             let unretired = match value.get_text("kind") {
@@ -421,7 +465,14 @@ fn removed(
                 }
                 _ => Vec::new(),
             };
-            let left = left.into_iter().chain(unretired).collect();
+            let left = left
+                .into_iter()
+                .chain(caller_left.iter().filter_map(|item| match item {
+                    SdkValue::Text(text) => Some(text.clone()),
+                    _ => None,
+                }))
+                .chain(unretired)
+                .collect();
             done(events);
             Ok(Removed::Stopped { unmounted, left })
         }
@@ -432,7 +483,7 @@ fn removed(
         // daemon keys) inspected no runtime, so no tombstone is written
         Err(refusal) if refusal.code == "NoSuchSandbox" => {
             phase(events, "delete", None);
-            direct::release(&home, &record);
+            let _ = crate::lifecycle::registry::forget(&record.dir(&home));
             let reclaimed: Vec<String> = match refusal.detail.get("left") {
                 Some(SdkValue::List(items)) => texts(items).map(str::to_owned).collect(),
                 _ => Vec::new(),
@@ -441,7 +492,18 @@ fn removed(
                 true => retire_home(&home, &record, &dir),
                 false => None,
             };
-            let left = reclaimed.into_iter().chain(unretired).collect();
+            let caller_left = match refusal.detail.get_bool("containerGone") {
+                true => crate::lifecycle::mount_intents::discard_home(&home, &record),
+                false => Vec::new(),
+            };
+            let left = reclaimed
+                .into_iter()
+                .chain(caller_left.iter().filter_map(|item| match item {
+                    SdkValue::Text(text) => Some(text.clone()),
+                    _ => None,
+                }))
+                .chain(unretired)
+                .collect();
             remove_folder(&dir)?;
             done(events);
             Ok(Removed::AlreadyGone { left })
@@ -564,6 +626,7 @@ fn foreign(home: &Path, record: &SandboxRecord) -> Result<Option<String>> {
 /// `left`, says what was left. No retired tombstone is written: a worker
 /// that keeps its record, or one that forgot it without stopping it,
 /// proves nothing.
+#[allow(clippy::too_many_arguments)]
 fn forget(
     home: &Path,
     events: &mut Events<'_>,
@@ -571,6 +634,8 @@ fn forget(
     first: String,
     worker: Worker,
     local: Local,
+    local_held: LocalHeld,
+    turn: &layerfs_store::data::project::record::discovery::Guard,
 ) -> Result<Removed> {
     let record = {
         let _lock = layerfs_home::lock::home::take(home)?;
@@ -586,7 +651,7 @@ fn forget(
         // the record of a Sandbox on a machine whose calls run in this
         // process is the folder removed below
         (true, _) | (_, Worker::Skip) => None,
-        _ => on_machine(
+        _ => on_machine_guarded(
             home,
             events,
             &record,
@@ -595,6 +660,8 @@ fn forget(
                 held: None,
             },
             local,
+            Some(local_held),
+            turn,
         )
         .err()
         .filter(|refusal| refusal.code != "NoSuchSandbox")
@@ -605,7 +672,7 @@ fn forget(
     let dir = record.dir(home);
     {
         let _sandbox = record::lock(home, name)?;
-        direct::release(home, &record);
+        let _ = crate::lifecycle::registry::forget(&record.dir(home));
     }
     remove_folder(&dir)?;
     done(events);

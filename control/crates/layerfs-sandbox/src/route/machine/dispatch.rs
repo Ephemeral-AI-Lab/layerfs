@@ -59,11 +59,40 @@ pub fn unclosing(host: Host, call: Call) -> Outcome {
     self::call(host, call, &Unclosing)
 }
 
+/// [`unclosing`] for a native create whose caller already owns `turn`.
+#[doc(hidden)]
+pub fn unclosing_held(
+    host: Host,
+    call: Call,
+    turn: &layerfs_store::data::project::record::discovery::Guard,
+) -> Outcome {
+    checked(&host.message)?;
+    match call {
+        Call::Create { platform, place } => {
+            let directory = crate::record::discovery::sandbox_dir(&host)?;
+            crate::lifecycle::serve::create_held(
+                &host,
+                platform.as_deref(),
+                place.as_ref(),
+                &directory,
+                turn,
+            )
+        }
+        _ => unclosing(host, call),
+    }
+}
+
 /// The drain [`unclosing`] passes, which no Close ever reaches.
 struct Unclosing;
 
 impl crate::lifecycle::serve::WorkspaceDrain for Unclosing {
-    fn drain(&self, _host: &Host, _path: &str) {}
+    fn drain(
+        &self,
+        _host: &Host,
+        _path: &str,
+        _turn: &layerfs_store::data::project::record::discovery::Guard,
+    ) {
+    }
 }
 
 /// `sandbox.list_workspaces`: the daemons' read model without its history

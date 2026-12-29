@@ -25,6 +25,25 @@ use std::time::{Duration, Instant};
 const BINDING: &[u8] = b"postgresql-held";
 const CURSOR: [u8; 32] = [78; 32];
 
+/// A table held against its readers by [`Held::hold`].
+struct Holder {
+    free: mpsc::Sender<()>,
+    thread: JoinHandle<()>,
+}
+
+impl Holder {
+    /// Waits until the hold's time is over.
+    fn ended(self) {
+        self.thread.join().unwrap();
+    }
+
+    /// Ends the hold now.
+    fn free(self) {
+        let _ = self.free.send(());
+        self.thread.join().unwrap();
+    }
+}
+
 /// A Store with one project, whose Branch `work` the first read asks for.
 struct Held {
     schema: pg::Schema,
@@ -72,18 +91,20 @@ impl Held {
         found.branch.and_then(|branch| branch.head_commit)
     }
 
-    /// Holds `table` for `time` against every reader of it.
-    fn hold(&self, table: &str, time: Duration) -> JoinHandle<()> {
+    /// Holds `table` for `time`, or until it is freed, against every reader
+    /// of it.
+    fn hold(&self, table: &str, time: Duration) -> Holder {
         let (mut admin, (held, told)) = (self.schema.admin(), mpsc::channel());
         let lock = format!("BEGIN; LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE");
-        let holder = std::thread::spawn(move || {
+        let (free, freed) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
             admin.batch_execute(&lock).unwrap();
             held.send(()).unwrap();
-            std::thread::sleep(time);
+            let _ = freed.recv_timeout(time);
             admin.batch_execute("COMMIT").unwrap();
         });
         told.recv().unwrap();
-        holder
+        Holder { free, thread }
     }
 }
 
@@ -146,7 +167,7 @@ fn a_first_read_slower_than_the_check_may_be_is_the_answer_of_its_call() {
     let after = sent(&reader);
     assert_eq!((after.0 - before.0, after.1 - before.1), (1, 1), "once");
     assert_eq!(reader.diagnostics().unwrap().connects, 1);
-    holder.join().unwrap();
+    holder.ended();
 }
 
 #[test]
@@ -164,7 +185,7 @@ fn a_refused_check_does_not_wait_for_the_first_read() {
     assert!(!reader.storage.current(Some(&held.first)), "refused");
     assert!(started.elapsed() < Duration::from_secs(2), "at once");
     assert!(held.read(&reader).unwrap_err().unknown(), "it is closed");
-    holder.join().unwrap();
+    holder.free();
 }
 
 #[test]
@@ -180,7 +201,7 @@ fn a_check_not_answered_in_time_closes_the_session() {
     assert!(!reader.storage.current(Some(&held.first)), "no answer");
     assert!((READER_CHECK_TIMEOUT..time).contains(&started.elapsed()));
     assert!(held.read(&reader).unwrap_err().unknown(), "it is closed");
-    holder.join().unwrap();
+    holder.free();
 }
 
 #[test]
@@ -210,7 +231,7 @@ fn a_connection_that_ends_leaves_the_first_read_unknown_and_unsent_again() {
     assert_eq!((after.0 - before.0, after.1 - before.1), (1, 1), "once");
     assert!(!reader.storage.usable(), "it is closed");
     ender.join().unwrap();
-    holder.join().unwrap();
+    holder.free();
 }
 
 #[test]

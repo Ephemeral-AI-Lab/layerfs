@@ -1,7 +1,6 @@
-//! The `workspace` family: each call goes to its Sandbox's machine, or,
-//! for a Sandbox whose daemon this host reaches (#535 G4), straight to its
-//! daemon; an exec always runs through the Sandbox's runtime, in its
-//! machine. A mount names its project and starts that Store's daemon in
+//! The `workspace` family: each call goes to its Sandbox's machine; an exec
+//! runs through the Sandbox's runtime there. A mount names its project and
+//! starts that Store's daemon in
 //! the Sandbox when none runs there (records layout 4).
 use layerfs_home::names::{WorkspaceAt, WorkspaceName, WorkspaceRef};
 use layerfs_home::reply::events::Events;
@@ -10,8 +9,7 @@ use layerfs_home::reply::outcome::{refused, with_fix, Outcome};
 use layerfs_machine::route::Unreached;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::family::sandbox_of;
-use layerfs_sandbox::record::{SandboxRecord, WorkspaceRecord, WorkspaceScope};
-use layerfs_sandbox::route::direct;
+use layerfs_sandbox::record::{SandboxRecord, WorkspaceScope};
 use layerfs_sandbox::route::machine::send::{on_machine, reach, Asked};
 use layerfs_sandbox::route::machine::{Call, Message};
 use std::path::{Path, PathBuf};
@@ -120,6 +118,8 @@ pub struct CommitRequest {
     /// The Commit the Branch's head must be: its id, or a prefix of 8 or
     /// more of its characters, resolved in the Store (F-hist's resolver).
     pub expected: Option<String>,
+    /// Optional fresh 128-bit lookup identity, in hexadecimal.
+    pub attempt: Option<String>,
     /// Who makes the Commit (#1104).
     pub caller: Option<String>,
     /// Whether the call asked for its long form, whose `timings` a traced
@@ -130,15 +130,11 @@ pub struct CommitRequest {
     pub scope: Option<WorkspaceScope>,
 }
 
-/// `workspace.unmount(ws, { discard, force })`.
+/// `workspace.unmount(ws)`.
 #[derive(Clone, Debug, Default)]
 pub struct UnmountRequest {
     /// The Workspace.
     pub ws: String,
-    /// `discard`, when sent.
-    pub discard: Option<bool>,
-    /// `force`, when sent.
-    pub force: Option<bool>,
     /// The Workspaces a folder scope binds the call to (D4): the side that
     /// keeps the Workspace's record refuses any other.
     pub scope: Option<WorkspaceScope>,
@@ -271,9 +267,6 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
             name, None,
         ));
     }
-    if let Ok(project_ref) = layerfs_home::names::ProjectRef::parse(project) {
-        layerfs_store::admin::record::settle::settle_dead(&home, project_ref.store.as_str())?;
-    }
     let (store, dial_revision, k, added, _host_mount) = {
         let _lock = layerfs_home::lock::home::take(&home)?;
         // a stopped host machine takes no mount of any Store; a stop from
@@ -303,7 +296,7 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
         let k = layerfs_sandbox::lifecycle::workspaces_k(&home, &record)?;
         let added = record.daemon_of(&target.store).is_none();
         if added {
-            let entry = layerfs_sandbox::record::DaemonEntry::starting(&target.store, k);
+            let entry = layerfs_sandbox::record::DaemonEntry::pending(&target.store);
             record.with_daemon_entry(entry).write(&home)?;
         }
         let dial_revision = target.record.dial_revision().map(str::to_owned);
@@ -445,33 +438,19 @@ fn host_target(request: &MountRequest) -> Result<Option<String>> {
 }
 
 /// The Workspace `ws` names, as every call but mount starts: the home, the
-/// Sandbox's record, the Workspace's path (or name), the directory an exec
-/// on a Sandbox this host reaches runs in, and whether it reaches the
-/// Sandbox's daemon.
+/// Sandbox's record and the Workspace's path (or name).
 pub(crate) struct At {
     pub(crate) home: PathBuf,
     pub(crate) record: SandboxRecord,
     pub(crate) path: String,
-    pub(crate) directory: Option<String>,
-    pub(crate) forwarded: bool,
-    /// The Workspace's record in the home, for an exec or a cancel on a
-    /// Sandbox this host reaches: this home keeps the command's record too.
-    pub(crate) workspace: Option<WorkspaceRecord>,
     /// The Workspaces a folder scope binds the call to (D4).
     pub(crate) scope: Option<WorkspaceScope>,
 }
 
 /// Starts a call on `ws`: a status (`reads`) is not refused while an
-/// intent holds the Sandbox; an exec (`exec`) on a Sandbox whose daemon
-/// this host reaches has its directory checked here. `scope` is the
-/// Workspaces a folder scope binds it to (D4), sent to the worker that
-/// keeps its record.
-pub(crate) fn at(
-    home: &Path,
-    ws: &str,
-    (reads, exec): (bool, bool),
-    scope: Option<&WorkspaceScope>,
-) -> Result<At> {
+/// intent holds the Sandbox. `scope` is the Workspaces a folder scope binds
+/// it to (D4), sent to the worker that keeps its record.
+pub(crate) fn at(home: &Path, ws: &str, reads: bool, scope: Option<&WorkspaceScope>) -> Result<At> {
     let home = home.to_path_buf();
     let ws = WorkspaceRef::parse(ws)?;
     // every Workspace has a name: the path form of the handle is gone
@@ -502,186 +481,98 @@ pub(crate) fn at(
         }
     }
     // a path, or a name the Sandbox's side resolves to its path
-    let mut path = ws.at.as_str().to_owned();
-    let (mut directory, mut workspace) = (None, None);
-    let forwarded = direct::forwarded(&record);
-    // an exec runs through the Sandbox's runtime, in its machine, even when
-    // this host reaches its daemon: its directory is checked here, where
-    // its Workspace records are (#535 G4)
-    if forwarded && exec {
-        let (found, kept) = crate::route::direct::exec_directory(&home, &record, ws.at.as_str())?;
-        if let Some(id) = kept.id() {
-            layerfs_home::log::calls::note_workspace_id(id);
-        }
-        path = found;
-        directory = Some(path.clone());
-        workspace = Some(kept);
-    }
+    let path = ws.at.as_str().to_owned();
     layerfs_home::log::calls::note_workspace(&ws.to_string());
     layerfs_home::log::calls::note_sandbox(record.name());
     Ok(At {
         home,
         record,
         path,
-        directory,
-        forwarded,
-        workspace,
         scope: scope.cloned(),
     })
 }
 
-/// Runs `call` with `message` on the Workspace: straight to its daemon
-/// when this host reaches it, else through its machine.
+/// Runs `call` with `message` on the Workspace through its machine.
 fn changing(events: &mut Events<'_>, at: At, call: Call, message: Message) -> Outcome {
-    match at.forwarded {
-        true => crate::route::direct::call(&at.home, events, &at.record, call, message),
-        false => on_machine(
-            &at.home,
-            events,
-            &at.record,
-            Asked {
-                call,
-                message,
-                image: None,
-                start: None,
-                project: None,
-                scope: at.scope.clone(),
-            },
-            crate::route::dispatch::call,
-        ),
-    }
+    on_machine(
+        &at.home,
+        events,
+        &at.record,
+        Asked {
+            call,
+            message,
+            image: None,
+            start: None,
+            project: None,
+            scope: at.scope.clone(),
+        },
+        crate::route::dispatch::call,
+    )
 }
 
 /// `workspace.commit`: the Workspace's changes as one Commit.
 pub fn commit(home: &Path, events: &mut Events<'_>, request: &CommitRequest) -> Outcome {
-    let at = at(home, &request.ws, (false, false), request.scope.as_ref())?;
+    let attempt = match request.attempt.as_deref() {
+        Some(text) => layerfs_protocol::sdk::commit_attempt(text)
+            .ok_or_else(|| refused("InvalidInput", "attempt must be 32 hexadecimal digits"))?,
+        None => {
+            let random = layerfs_home::record::token::random()?;
+            layerfs_history::CommitAttempt::from_slice(&random[..16]).expect("16 random bytes")
+        }
+    };
+    let at = at(home, &request.ws, false, request.scope.as_ref())?;
+    let id = layerfs_protocol::sdk::hex(attempt.as_slice());
+    events.phase("commit", None, None, vec![("attempt", SdkValue::text(&id))]);
     let call = Call::Commit {
+        attempt: Some(attempt),
         path: Some(at.path.clone()),
         force: request.force,
         expected: request.expected.clone(),
         caller: request.caller.clone(),
         detail: request.detail,
     };
-    changing(events, at, call, request.message.clone())
+    changing(events, at, call, request.message.clone()).map_err(|refusal| {
+        let mut refusal = broken_fix(refusal, &request.ws);
+        if refusal.code == "Unknown" || refusal.detail.get_bool("attempted") {
+            let value = SdkValue::text(&id);
+            refusal.detail =
+                layerfs_home::disk::with_field(refusal.detail, "attempt", value.clone());
+            refusal = layerfs_home::reply::outcome::with_next(refusal, "attempt", value);
+        }
+        refusal
+    })
 }
 
-/// A refused `workspace.unmount` of `ws` with its `fix`. Uncommitted changes
-/// (`Dirty`): committing them is the fix that keeps them, replacing any fix
-/// the refusal brought. A write refused at
-/// write-out that no Commit has reported (phase `unmount:writeback`): the
-/// Commit reports it, and the unmount can follow; discard drops it. A Mac's
-/// client that did not write back what it holds (`unmount:flush`): once
-/// nothing writes there the unmount can pass, and a Commit, which flushes for
-/// itself, keeps the changes when it does not; a discard after it asks for
-/// nothing. A
-/// process that holds the mount (`Busy` at phase `unmount:kernel`): see
-/// [`held_fix`]. `discard` is whether the refused call discarded; `nfs`
-/// whether the Workspace's Sandbox serves it over NFS (its record's route).
-pub fn unmount_fix(refusal: SdkRefusal, ws: &str, discard: bool, nfs: bool) -> SdkRefusal {
-    let ws = shell_word(ws);
-    let commit = format!("layerfs workspace commit {ws}");
-    if refusal.code == "Dirty" {
-        return with_fix(refusal, commit);
-    }
+/// A refusal of an operation on `ws` because the Workspace is broken, with
+/// unmount it needs; any other refusal as it came.
+pub fn broken_fix(refusal: SdkRefusal, ws: &str) -> SdkRefusal {
     match refusal.detail.get_text("phase") {
-        Some("unmount:writeback") => {
-            let discard = format!("layerfs workspace unmount {ws} --discard");
-            let fix =
-                format!("{commit} # reports it once; then unmount. To drop it instead: {discard}");
-            with_fix(refusal, fix)
+        Some(layerfs_sandbox::route::daemon::refusal::BROKEN) => {
+            let ws = shell_word(ws);
+            with_fix(refusal, format!("layerfs workspace unmount {ws}"))
         }
-        Some("unmount:flush") => {
-            let again = format!("layerfs workspace unmount {ws}");
-            let fix = format!(
-                "{again} # once no program writes there. If it is refused again: {commit} keeps the \
-                 changes so far, then {again} --discard drops what was written after it"
-            );
-            with_fix(refusal, fix)
-        }
-        Some("unmount:kernel") if refusal.code == "Busy" => held_fix(refusal, &ws, discard, nfs),
         _ => refusal,
     }
 }
 
-/// A Workspace a process holds, with its `fix`; `ws` is already a shell
-/// word. Over NFS (macOS) one forced client unmount ends the Workspace and
-/// leaves the holder running; it drops uncommitted changes with no `Dirty`
-/// check, also ones the holder writes after this refusal, so the fix always
-/// names `--discard --force`, after the Commit that keeps the changes when
-/// the call did not discard. Over FUSE the kernel refuses the forced detach
-/// while the holder lives, and without an abort control the forced attempt
-/// keeps the Workspace retained, so the fix names no `--force`: commit to
-/// keep the changes, stop the holder, then unmount.
-fn held_fix(mut refusal: SdkRefusal, ws: &str, discard: bool, nfs: bool) -> SdkRefusal {
-    let commit = format!("layerfs workspace commit {ws}");
-    if nfs {
-        refusal.message.push_str(
-            "; a forced unmount ends the Workspace, leaves the holding process running \
-             and drops every uncommitted change, including any written after this refusal",
-        );
-        let force = format!("layerfs workspace unmount {ws} --discard --force");
-        return match discard {
-            true => with_fix(refusal, force),
-            false => with_fix(refusal, format!("{commit} && {force}")),
-        };
-    }
-    refusal.message.push_str(
-        "; stop the process that holds the mount (an open file, a shell in its folder), \
-         then unmount again: a forced unmount cannot end the Workspace while it runs",
-    );
-    let fix = match discard {
-        true => format!("layerfs workspace unmount {ws} --discard # once that process has stopped"),
-        false => format!(
-            "{commit} # keeps the changes; once that process has stopped: layerfs workspace unmount {ws}"
-        ),
-    };
-    with_fix(refusal, fix)
-}
-
-/// `workspace.unmount`: the Workspace's terminal unmount. On a Sandbox
-/// this host reaches directly, this home keeps the Workspace's command
-/// records: they are settled here first (refused `Busy`, or cancelled with
-/// `force`); every other side settles its own.
+/// `workspace.unmount`: the Workspace's terminal unmount.
 pub fn unmount(home: &Path, events: &mut Events<'_>, request: &UnmountRequest) -> Outcome {
-    let at = at(home, &request.ws, (false, false), request.scope.as_ref())?;
-    if at.forwarded {
-        let dir = at.record.dir(&at.home);
-        let by_path = at.path.starts_with('/');
-        let kept =
-            (layerfs_sandbox::record::discovery::workspaces(&dir)?.into_iter()).find(|(_, w)| {
-                match by_path {
-                    true => w.path() == Some(at.path.as_str()),
-                    false => w.name() == Some(at.path.as_str()),
-                }
-            });
-        if let Some(id) = kept.as_ref().and_then(|(_, w)| w.id()) {
-            let force = request.force == Some(true);
-            layerfs_sandbox::exec::remote::settle(events, (&at.home, &at.record), Some(id), force)?;
-        }
-    }
+    let at = at(home, &request.ws, false, request.scope.as_ref())?;
     let call = Call::Unmount {
         path: Some(at.path.clone()),
-        discard: request.discard,
-        force: request.force,
     };
-    let discard = request.discard == Some(true);
-    let nfs = at.record.route() == Some("nfs");
     changing(events, at, call, Message::Absent)
-        .map_err(|refusal| unmount_fix(refusal, &request.ws, discard, nfs))
 }
 
 /// `workspace.status`: the Workspace's state; it starts no machine (P4).
 pub fn status(home: &Path, events: &mut Events<'_>, request: &StatusRequest) -> Outcome {
-    let at = at(home, &request.ws, (true, false), request.scope.as_ref())?;
+    let at = at(home, &request.ws, true, request.scope.as_ref())?;
     let call = Call::Status {
         path: Some(at.path.clone()),
         under: request.path.clone(),
         after: request.after.clone(),
         limit: request.limit,
     };
-    if at.forwarded {
-        return crate::route::direct::call(&at.home, events, &at.record, call, Message::Absent);
-    }
     let asked = Asked {
         scope: at.scope.clone(),
         ..Asked::from(call)

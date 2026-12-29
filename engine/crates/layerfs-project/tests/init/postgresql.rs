@@ -77,6 +77,20 @@ fn source(root: &Path) -> PathBuf {
 }
 
 fn add(store: StoreSelection, source: &Path, name: &str) -> Result<AddedProject, InitError> {
+    add_with_branch(
+        store,
+        source,
+        name,
+        BranchId::from_authority([name.len() as u8 + 100; 16]),
+    )
+}
+
+fn add_with_branch(
+    store: StoreSelection,
+    source: &Path,
+    name: &str,
+    branch: BranchId,
+) -> Result<AddedProject, InitError> {
     let request = AddRequest {
         source: source.to_path_buf(),
         store,
@@ -84,7 +98,7 @@ fn add(store: StoreSelection, source: &Path, name: &str) -> Result<AddedProject,
         cursor_key: CURSOR,
         stack: LayerStackId::from_authority([name.len() as u8; 16]),
         stack_name: HistoryName::new(name).unwrap(),
-        branch: BranchId::from_authority([name.len() as u8 + 100; 16]),
+        branch,
         branch_name: HistoryName::new("main").unwrap(),
         scope_seed: [29; 32],
         commands: layerfs_project::CommandUser::default(),
@@ -95,6 +109,46 @@ fn add(store: StoreSelection, source: &Path, name: &str) -> Result<AddedProject,
     })
     .0
     .map_err(|failure| failure.error)
+}
+
+/// A collision on the first Branch happens after the Stack insert. A
+/// second add with the same project name and identity must still work.
+fn check_rollback(store: StoreSelection, source: &Path, occupied: BranchId) {
+    let failed = add_with_branch(store.clone(), source, "other", occupied);
+    assert!(
+        matches!(
+            failed,
+            Err(InitError::Project(layerfs_project::ProjectError::History(
+                layerfs_history::HistoryError::Integrity("Branch name")
+            )))
+        ),
+        "{failed:?}"
+    );
+    let added = add(store, source, "other").unwrap();
+    assert_eq!(added.branch.branch.stack, added.initialized.stack.id);
+    assert_eq!(
+        added.branch.branch.base_layer,
+        added.initialized.stack.head_layer
+    );
+    assert_eq!(added.branch.effective_root, added.initialized.root);
+}
+
+#[test]
+fn sqlite_failed_first_branch_rolls_back_the_project() {
+    let fixture = crate::support::Fixture::new(1);
+    let store = StoreSelection::Sqlite(
+        PersistenceConfig::sqlite(fixture.path.join("atomic.sqlite"))
+            .with_sqlite_profile(SqlitePersistenceProfile::Normal),
+    );
+    ProjectApi::new()
+        .create_store(CreateRequest {
+            store: store.clone(),
+            policy: StoragePolicy::frozen_default(),
+            catalog: catalog(),
+        })
+        .unwrap();
+    let first = add(store.clone(), &fixture.source, "app").unwrap();
+    check_rollback(store, &fixture.source, first.branch.branch.id);
 }
 
 fn read(storage: &Storage, root: layerfs_content::ObjectId, path: &str) -> Vec<u8> {
@@ -191,7 +245,7 @@ fn a_folder_inits_into_postgresql_with_the_root_sqlite_gives() {
     let other = scratch.path.join("other");
     fs::create_dir_all(&other).unwrap();
     fs::write(other.join("README"), b"other").unwrap();
-    add(postgresql(), &other, "other").unwrap();
+    check_rollback(postgresql(), &other, on_postgresql.branch.branch.id);
 
     // A fresh session reads both projects and the files back.
     let opened = PostgresHandles::open_read_only(&selection, BINDING, CURSOR).unwrap();

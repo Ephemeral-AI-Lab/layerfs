@@ -7,6 +7,7 @@ use super::format::{classify, read_header, refusal, with_suffix, Header};
 use super::step::{error, Chain, Context, Shipped};
 use super::verify;
 use crate::backend::sqlite::lane::writer_admission::Writer;
+use crate::backend::sqlite::lifecycle::identity::FileIdentity;
 use crate::upgrade::{
     run as run_chain, FormatEvidence, UpgradeError, UpgradeOutcome, UpgradeReport, UpgradeRequest,
     UpgradeWork, SQLITE_LATEST,
@@ -18,6 +19,36 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
+// POSIX releases a process's fcntl locks on *any* close of that inode.
+// Keep raw header readers out of this process's exclusive SQLite upgrade,
+// including through aliases. Other Stores and parallel readers stay independent.
+// No filesystem or database work runs under this mutex.
+struct Access(Option<FileIdentity>, bool);
+
+static ACTIVE: Mutex<Vec<(Option<FileIdentity>, bool)>> = Mutex::new(Vec::new());
+
+impl Access {
+    fn enter(path: &Path, exclusive: bool) -> Result<Self, UpgradeError> {
+        let file = FileIdentity::capture(path)
+            .map_err(|e| UpgradeError::Failed(format!("reading {}: {e}", path.display())))?;
+        let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if active.iter().any(|a| a.0 == file && (exclusive || a.1)) {
+            return Err(UpgradeError::Busy("Store format is in use".to_owned()));
+        }
+        active.push((file, exclusive));
+        Ok(Self(file, exclusive))
+    }
+}
+
+impl Drop for Access {
+    fn drop(&mut self) {
+        let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = active.iter().position(|a| *a == (self.0, self.1)) {
+            active.swap_remove(index);
+        }
+    }
+}
+
 /// [`crate::upgrade::sqlite_format_evidence`].
 pub(crate) fn evidence(path: &Path) -> Result<FormatEvidence, UpgradeError> {
     evidence_through::<Shipped>(path)
@@ -25,6 +56,7 @@ pub(crate) fn evidence(path: &Path) -> Result<FormatEvidence, UpgradeError> {
 
 /// [`evidence`] as `C`'s steps read the Store.
 pub(crate) fn evidence_through<C: Chain>(path: &Path) -> Result<FormatEvidence, UpgradeError> {
+    let _access = Access::enter(path, false)?;
     let (application_id, user_version) = read_header(path)?;
     let header = classify(application_id, user_version);
     let variant = match header {
@@ -104,15 +136,17 @@ fn first_read(connection: &Connection) -> Result<i64, UpgradeError> {
 /// [`crate::upgrade::upgrade_sqlite`].
 pub(crate) fn upgrade(
     path: &Path,
+    expected_binding: Option<&[u8]>,
     request: &UpgradeRequest<'_>,
     phase: &mut dyn FnMut(&'static str),
 ) -> Result<UpgradeReport, UpgradeError> {
-    upgrade_through::<Shipped>(path, request, phase)
+    upgrade_through::<Shipped>(path, expected_binding, request, phase)
 }
 
 /// [`upgrade`] through `C`'s steps.
 pub(crate) fn upgrade_through<C: Chain>(
     path: &Path,
+    expected_binding: Option<&[u8]>,
     request: &UpgradeRequest<'_>,
     phase: &mut dyn FnMut(&'static str),
 ) -> Result<UpgradeReport, UpgradeError> {
@@ -120,6 +154,7 @@ pub(crate) fn upgrade_through<C: Chain>(
         phase("check");
         return Err(UpgradeError::Stopped);
     }
+    let _access = Access::enter(path, true)?;
     // The exclusive connection keeps its WAL index in heap memory and never
     // opens a `-shm`; one already here (a read-only session cannot remove
     // its sidecars when it closes) is not left by this run.
@@ -211,6 +246,7 @@ pub(crate) fn upgrade_through<C: Chain>(
         let result = transaction::<C>(
             cleanup.connection.as_ref().expect("open connection"),
             application_id,
+            expected_binding,
             request,
             phase,
             stop_watcher,
@@ -301,6 +337,7 @@ enum Done {
 fn transaction<C: Chain>(
     connection: &Connection,
     application_id: i64,
+    expected_binding: Option<&[u8]>,
     request: &UpgradeRequest<'_>,
     phase: &mut dyn FnMut(&'static str),
     stop_watcher: impl FnOnce(),
@@ -315,7 +352,24 @@ fn transaction<C: Chain>(
     if let Some(refused) = refusal(header, user_version, C::FLOOR) {
         return Err(refused);
     }
-    if header == Header::Schema(SQLITE_LATEST) {
+    // A delayed worker request can reach a replacement at the same path.
+    // Check on this connection before even settling abandoned intents.
+    let current = header == Header::Schema(SQLITE_LATEST);
+    let binding: Vec<u8> = if current && expected_binding.is_none() {
+        Vec::new()
+    } else {
+        connection
+            .query_row("SELECT binding_key FROM history_meta WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .map_err(|e| error(e, "reading the binding"))?
+    };
+    if expected_binding.is_some_and(|expected| expected != binding.as_slice()) {
+        return Err(UpgradeError::Busy(
+            "the Store was replaced before the upgrade".to_owned(),
+        ));
+    }
+    if current {
         connection
             .execute_batch("ROLLBACK")
             .map_err(|e| error(e, "ROLLBACK"))?;
@@ -329,11 +383,6 @@ fn transaction<C: Chain>(
     let settled = verify::settle_dead_intents(connection)?;
     let before = verify::values(connection)?;
     let rows_before = verify::rows(connection)?;
-    let binding: Vec<u8> = connection
-        .query_row("SELECT binding_key FROM history_meta WHERE id=1", [], |r| {
-            r.get(0)
-        })
-        .map_err(|e| error(e, "reading the binding"))?;
     #[cfg(feature = "store-fault")]
     crate::backend::fault::stage("store.upgrade:AfterCheck", &|| {
         request.cancel.load(Ordering::SeqCst)

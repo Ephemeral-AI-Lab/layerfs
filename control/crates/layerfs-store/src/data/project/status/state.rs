@@ -1,12 +1,11 @@
 //! A project's state (call surface 2.0): `ready`, `busy` (an Init or a
 //! delete runs: `op`), `blocked` (its Store, or that Store's machine, is
-//! not ready: `blocked_by`) or `broken` `unresolved` (a delete, or an Init,
-//! that stopped part-way, fixed by `layerfs project delete <project>`). A
-//! project is never `stopped` or `unknown`.
+//! not ready: `blocked_by`) or `broken` (an interrupted operation or an
+//! unusable record). A project is never `stopped` or `unknown`.
 //!
 //! In order: the operation the project's record holds ([`held`]); the
 //! Store's records-only state, which blocks the project when it is not
-//! ready; the Store's own list, which hides a project it does not list and
+//! ready; then the Store's list and the record's completeness.
 use crate::admin::record::store::StoreRecord;
 use crate::admin::status::state::Machines;
 use crate::data::project::delete::run::Intent;
@@ -23,7 +22,7 @@ use std::path::Path;
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
-/// `broken` `unresolved` for project `store`/`name`, with its fix.
+/// Resume an explicit delete of project `store`/`name`.
 pub fn unresolved(store: &str, name: &str) -> State {
     let fix = format!(
         "layerfs project delete {store}/{name}",
@@ -48,7 +47,10 @@ pub fn held(store: &str, name: &str, record: &ProjectRecord) -> Option<State> {
             started_ms: op.started_ms(),
         }),
         (Standing::Running, _) | (Standing::Stale, DELETE) => None,
-        (_, INIT) | (Standing::Unresolved, DELETE) => Some(unresolved(store, name)),
+        // An Init can publish after we read the record or the Store's
+        // list. Neither is proof that only a home entry would be deleted.
+        (_, INIT) => Some(State::broken(Reason::Unresolved, None)),
+        (Standing::Unresolved, DELETE) => Some(unresolved(store, name)),
         _ => None,
     }
 }
@@ -94,9 +96,6 @@ pub fn derive(
         Listing::Unread(reason) => Some(State::blocked_by("store", store_name, reason)),
         Listing::Hidden => None,
         Listing::Skipped | Listing::Listed(_) => {
-            // a record this build cannot use is `broken` `failed` (c7),
-            // after the Store's block and before the delete intent: the
-            // record exists, so its entry (not a bare folder) is the fix
             if let Err(refusal) = record.ready(home, store) {
                 let fix = refusal.detail.get_text(FIX);
                 return Some(State::broken(Reason::Failed, fix));

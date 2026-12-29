@@ -10,7 +10,7 @@
 //! consumer's.
 
 use crate::error::{ContentError, ContentResult};
-use crate::filesystem::construction::input::view::{OperationInput, ResidentInput, StreamedInput};
+use crate::filesystem::construction::input::view::OperationInput;
 use crate::filesystem::construction::input::{
     check_operation_input, PreparedDirectoryStreams, PreparedRows,
 };
@@ -82,15 +82,7 @@ pub fn build_filesystem(
     input: &impl PreparedRows,
     backing: Option<&mut dyn OrderingBacking>,
 ) -> ContentResult<FilesystemResult> {
-    if input.base().is_some() {
-        return Err(ContentError::InvalidRecord("initial build base"));
-    }
-    run(
-        objects,
-        &ResidentInput::new(input),
-        backing,
-        &FilesystemPhases::disabled(),
-    )
+    build_filesystem_timed(objects, input, backing, &FilesystemPhases::disabled())
 }
 
 /// Builds a new filesystem while recording the caller's coarse phase scopes.
@@ -103,7 +95,7 @@ pub fn build_filesystem_timed(
     if input.base().is_some() {
         return Err(ContentError::InvalidRecord("initial build base"));
     }
-    run(objects, &ResidentInput::new(input), backing, phases)
+    run(objects, &OperationInput::Resident(input), backing, phases)
 }
 
 /// Applies one complete update to a checked immutable base root.
@@ -112,15 +104,7 @@ pub fn update_filesystem(
     input: &impl PreparedRows,
     backing: Option<&mut dyn OrderingBacking>,
 ) -> ContentResult<FilesystemResult> {
-    if input.base().is_none() {
-        return Err(ContentError::InvalidRecord("update base root"));
-    }
-    run(
-        objects,
-        &ResidentInput::new(input),
-        backing,
-        &FilesystemPhases::disabled(),
-    )
+    update_filesystem_timed(objects, input, backing, &FilesystemPhases::disabled())
 }
 
 /// Applies one complete update while recording the caller's coarse phase scopes.
@@ -133,7 +117,7 @@ pub fn update_filesystem_timed(
     if input.base().is_none() {
         return Err(ContentError::InvalidRecord("update base root"));
     }
-    run(objects, &ResidentInput::new(input), backing, phases)
+    run(objects, &OperationInput::Resident(input), backing, phases)
 }
 
 /// Builds from stable streamed directory headers/changes without resident rows.
@@ -155,7 +139,7 @@ pub fn build_filesystem_streamed_timed(
     if input.base().is_some() {
         return Err(ContentError::InvalidRecord("initial build base"));
     }
-    run(objects, &StreamedInput::new(input), backing, phases)
+    run(objects, &OperationInput::Streamed(input), backing, phases)
 }
 
 /// Applies stable streamed changes through the existing canonical driver.
@@ -177,7 +161,7 @@ pub fn update_filesystem_streamed_timed(
     if input.base().is_none() {
         return Err(ContentError::InvalidRecord("update base root"));
     }
-    run(objects, &StreamedInput::new(input), backing, phases)
+    run(objects, &OperationInput::Streamed(input), backing, phases)
 }
 
 /// Builds with serial state in the caller's distinct filesystem attempt scope.
@@ -212,7 +196,7 @@ pub fn build_filesystem_streamed_backed_timed(
     }
     run_state(
         objects,
-        &StreamedInput::new(input),
+        &OperationInput::Streamed(input),
         ordering,
         Some(records),
         phases,
@@ -251,7 +235,7 @@ pub fn update_filesystem_streamed_backed_timed(
     }
     run_state(
         objects,
-        &StreamedInput::new(input),
+        &OperationInput::Streamed(input),
         ordering,
         Some(records),
         phases,
@@ -272,7 +256,7 @@ pub fn update_filesystem_streamed_backed_counted(
     let mut logical = LogicalTransitions::default();
     let built = run_state(
         objects,
-        &StreamedInput::new(input),
+        &OperationInput::Streamed(input),
         None,
         Some(records),
         &FilesystemPhases::disabled(),
@@ -295,7 +279,7 @@ pub fn update_filesystem_backed(
     }
     run_state(
         objects,
-        &ResidentInput::new(input),
+        &OperationInput::Resident(input),
         None,
         Some(records),
         &FilesystemPhases::disabled(),
@@ -305,7 +289,7 @@ pub fn update_filesystem_backed(
 
 fn run(
     objects: &mut FilesystemObjects<'_>,
-    input: &dyn OperationInput,
+    input: &OperationInput<'_>,
     backing: Option<&mut dyn OrderingBacking>,
     phases: &FilesystemPhases<'_>,
 ) -> ContentResult<FilesystemResult> {
@@ -314,7 +298,7 @@ fn run(
 
 fn run_state<'b>(
     objects: &mut FilesystemObjects<'_>,
-    input: &dyn OperationInput,
+    input: &OperationInput<'_>,
     backing: Option<&'b mut dyn OrderingBacking>,
     state_backing: Option<&mut dyn IndexedEditBacking>,
     phases: &FilesystemPhases<'_>,
@@ -357,7 +341,7 @@ fn run_state<'b>(
 
 fn run_body<'b>(
     objects: &mut FilesystemObjects<'_>,
-    input: &dyn OperationInput,
+    input: &OperationInput<'_>,
     backing: Option<&mut (dyn OrderingBacking + 'b)>,
     state: &SerialState<'_>,
     phases: &FilesystemPhases<'_>,
@@ -778,7 +762,7 @@ fn run_body<'b>(
 /// building: its bindings are accounted by the walk that dropped it. Only a
 /// declared-new parent can be in that state - an existing directory that is not
 /// rebound keeps the record it already has.
-fn unreachable_parents(input: &dyn OperationInput, state: &SerialState<'_>) -> ContentResult<()> {
+fn unreachable_parents(input: &OperationInput<'_>, state: &SerialState<'_>) -> ContentResult<()> {
     let limit = usize::try_from(input.resources().ordering_bytes / 1024).unwrap_or(usize::MAX);
     let root = input.root_serial();
     let mut rows = input.directories()?;
@@ -809,7 +793,7 @@ fn unreachable_parents(input: &dyn OperationInput, state: &SerialState<'_>) -> C
 
 fn register_values(
     reducer: &mut ReferenceReducer<'_, '_>,
-    input: &dyn OperationInput,
+    input: &OperationInput<'_>,
     unreachable: &dyn DroppedParents,
 ) -> ContentResult<()> {
     let mut serials = input.new_inodes()?;
@@ -835,7 +819,7 @@ fn register_values(
 fn note_retained_binding(
     reducer: &mut OperationReducer<'_, '_, '_, '_>,
     initial_counts: Option<&SerialState<'_>>,
-    input: &dyn OperationInput,
+    input: &OperationInput<'_>,
     serial: u64,
 ) -> ContentResult<()> {
     if let Some(counts) = initial_counts {

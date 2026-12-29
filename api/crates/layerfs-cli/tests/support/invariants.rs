@@ -96,7 +96,6 @@ fn cli_call(
             "workspace".into(),
             "unmount".into(),
             arg_text(args, "workspace").into(),
-            "--discard".into(),
             "--json".into(),
         ],
         "store.doctor" => vec![

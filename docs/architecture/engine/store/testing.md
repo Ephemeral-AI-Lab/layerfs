@@ -197,7 +197,8 @@ of failing when the feature is absent, so the same harness covers both a
 trust-authenticated scratch server and a fully provisioned one:
 
 - `postgresql_phase_attribution` and `postgresql_round_trips` read
-  `pg_stat_statements` for their server-side statement deltas. The library must
+  `pg_stat_statements` for their server-side statement deltas (the first only
+  measures, so its cases run in the load tier). The library must
   be preloaded (`shared_preload_libraries` includes `pg_stat_statements`) and
   the test database must allow `CREATE EXTENSION pg_stat_statements`. Without
   it both print `NOT_RUN: pg_stat_statements is not preloaded (E55000 …)`;

@@ -122,11 +122,20 @@ pub(crate) struct Spill<'r> {
 /// The merge's own records kept in memory, within [`HELD_BYTES`].
 #[derive(Default)]
 struct Held {
-    rows: BTreeMap<EditRecordKey, Vec<u8>>,
+    rows: BTreeMap<EditRecordKey, HeldValue>,
     bytes: usize,
     /// Kinds with a record in the records: only these are read there.
     spilled: std::collections::BTreeSet<u32>,
 }
+
+// Ranking fills an empty point after admission. Keep its eight bytes inside
+// the charged entry, without allocating or moving the spill boundary.
+enum HeldValue {
+    Bytes(Vec<u8>),
+    Rank([u8; 8]),
+}
+
+const _: () = assert!(size_of::<HeldValue>() == size_of::<Vec<u8>>());
 
 impl<'r> Spill<'r> {
     pub(crate) fn new(records: &'r mut dyn IndexedEditBacking) -> Self {
@@ -156,7 +165,10 @@ impl<'r> Spill<'r> {
         let key = EditRecordKey { kind, key };
         let held = self.held.borrow();
         if let Some(value) = held.rows.get(&key) {
-            return Ok(Some(value.clone()));
+            return Ok(Some(match value {
+                HeldValue::Bytes(bytes) => bytes.clone(),
+                HeldValue::Rank(rank) => rank.to_vec(),
+            }));
         }
         if !held.spilled.contains(&kind) {
             return Ok(None);
@@ -172,6 +184,9 @@ impl<'r> Spill<'r> {
         let key = EditRecordKey { kind, key };
         let mut held = self.held.borrow_mut();
         if let Some(value) = held.rows.remove(&key) {
+            let HeldValue::Bytes(value) = value else {
+                return Err(malformed());
+            };
             held.bytes -= HELD_ENTRY + value.len();
             return Ok(Some(value));
         }
@@ -190,7 +205,7 @@ impl<'r> Spill<'r> {
         let mut held = self.held.borrow_mut();
         if held.bytes + HELD_ENTRY + value.len() <= HELD_BYTES {
             held.bytes += HELD_ENTRY + value.len();
-            if held.rows.insert(key, value).is_some() {
+            if held.rows.insert(key, HeldValue::Bytes(value)).is_some() {
                 return Err(malformed());
             }
             return Ok(());
@@ -198,6 +213,26 @@ impl<'r> Spill<'r> {
         held.spilled.insert(kind);
         drop(held);
         self.change(key, EditRecordExpected::Missing, Some(value))
+    }
+
+    /// Assign a fresh point its rank exactly once, in either location.
+    pub(super) fn set_rank(&self, key: [u8; 32], rank: u64) -> ContentResult<()> {
+        let key = EditRecordKey {
+            kind: FRESH + self.offset,
+            key,
+        };
+        if let Some(current) = self.held.borrow_mut().rows.get_mut(&key) {
+            if !matches!(current, HeldValue::Bytes(bytes) if bytes.is_empty()) {
+                return Err(malformed());
+            }
+            *current = HeldValue::Rank(rank.to_be_bytes());
+            return Ok(());
+        }
+        self.change(
+            key,
+            EditRecordExpected::ExactBytes(Vec::new()),
+            Some(rank.to_be_bytes().to_vec()),
+        )
     }
 
     /// Replaces a record whose current bytes are `old`.
@@ -212,6 +247,9 @@ impl<'r> Spill<'r> {
         let key = EditRecordKey { kind, key };
         let mut held = self.held.borrow_mut();
         if let Some(current) = held.rows.get_mut(&key) {
+            let HeldValue::Bytes(current) = current else {
+                return Err(malformed());
+            };
             if *current != old {
                 return Err(malformed());
             }
@@ -253,20 +291,10 @@ impl<'r> Spill<'r> {
         } else {
             Vec::new()
         };
-        let held = self.held.borrow();
-        let start = EditRecordKey {
-            kind,
-            key: after.unwrap_or([0; 32]),
-        };
-        let mut keys: Vec<[u8; 32]> = held
-            .rows
-            .range(start..)
-            .map(|(key, _)| *key)
-            .take_while(|key| key.kind == kind)
-            .filter(|key| Some(key.key) != after)
-            .take(64)
-            .map(|key| key.key)
-            .collect();
+        let mut keys = key_window(&self.held.borrow().rows, kind, after);
+        if spilled.is_empty() {
+            return Ok(keys);
+        }
         // A spilled window that is full ends before keys it did not return;
         // held keys past its last are left for the next window.
         let bound = (spilled.len() == 64).then(|| spilled[63]);
@@ -334,23 +362,27 @@ impl IndexedEditBacking for Resident {
         Ok(EditRecordApply::Applied)
     }
     fn keys_after(&mut self, kind: u32, after: Option<[u8; 32]>) -> ContentResult<Vec<[u8; 32]>> {
-        Ok(self.window(kind, after).take(64).collect())
+        Ok(key_window(&self.0, kind, after))
     }
 }
 
-impl Resident {
-    fn window(&self, kind: u32, after: Option<[u8; 32]>) -> impl Iterator<Item = [u8; 32]> + '_ {
-        let start = EditRecordKey {
-            kind,
-            key: after.unwrap_or([0; 32]),
-        };
-        self.0
-            .range(start..)
-            .map(|(key, _)| *key)
-            .take_while(move |key| key.kind == kind)
-            .filter(move |key| Some(key.key) != after)
-            .map(|key| key.key)
-    }
+/// Both in-memory maps already hold unique keys in record order.
+fn key_window<V>(
+    rows: &BTreeMap<EditRecordKey, V>,
+    kind: u32,
+    after: Option<[u8; 32]>,
+) -> Vec<[u8; 32]> {
+    let start = EditRecordKey {
+        kind,
+        key: after.unwrap_or([0; 32]),
+    };
+    rows.range(start..)
+        .map(|(key, _)| key)
+        .take_while(|key| key.kind == kind)
+        .filter(|key| Some(key.key) != after)
+        .take(64)
+        .map(|key| key.key)
+        .collect()
 }
 
 /// Entries of one chunk: each a 4-byte length and its bytes.
@@ -511,7 +543,7 @@ impl SpillStack {
                     .take(STACK, pair(self.id, slot))?
                     .ok_or_else(malformed)?;
                 self.top = decode_chunk(&bytes)?;
-                self.bytes = self.top.iter().map(|entry| 4 + entry.len()).sum();
+                self.bytes = bytes.len();
             }
         }
         let entry = self.top.pop();
