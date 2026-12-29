@@ -38,14 +38,22 @@ def tail_metrics(times):
     ]
 
 
-def screen(before, after, output, tail=False):
+def digest(path):
+    sha = hashlib.sha256()
+    with path.open("rb") as binary:
+        while chunk := binary.read(256 * 1024):
+            sha.update(chunk)
+    return sha.hexdigest()
+
+
+def screen(before, after, output, tail=False, pairs=False):
     os.sched_setaffinity(0, range(16))
     if os.sched_getaffinity(0) != set(range(16)):
         raise SystemExit("need CPUs 0-15")
     cells = [TAIL] if tail else list(product((1000, 10000, 100000), (1, 4, 16)))
     with output.open("x", buffering=1) as log:
         for label, path in (("A", before), ("B", after)):
-            print("#", label, hashlib.sha256(path.read_bytes()).hexdigest(), file=log)
+            print("#", label, digest(path), file=log)
         rows = csv.writer(log, lineterminator="\n")
         rows.writerow("trial entries clients pair arm root wall_us peak_KiB end_KiB "
                       "batches ids bytes p50_us p95_us p99_us".split() + (EXTRA if tail else []))
@@ -54,7 +62,8 @@ def screen(before, after, output, tail=False):
         for trial, candidate in (("AA", before), ("AB", after)):
             for size, clients in cells:
                 ratios = []
-                for pair, order in enumerate(("AB", "BA", "AB"), 1):
+                orders = ("AB", "BA", "AB")
+                for pair, order in enumerate(orders, 1):
                     arms = {}
                     for label in order:
                         path = before if label == "A" else candidate
@@ -85,6 +94,10 @@ def screen(before, after, output, tail=False):
                             raise SystemExit(f"root or object demand changed at {key}")
                         arms[label] = (wall, peak, metrics[2])
                     ratios.append([b / a for a, b in zip(arms["A"], arms["B"])])
+                if pairs:
+                    for number, (order, ratios_for_pair) in enumerate(zip(orders, ratios), 1):
+                        print(trial, size, clients, number, order,
+                              *(f"{ratio:.4f}" for ratio in ratios_for_pair), flush=True)
                 print(trial, size, clients, *(f"{statistics.median(column):.4f}"
                       for column in zip(*ratios)), flush=True)
 
@@ -92,7 +105,8 @@ def screen(before, after, output, tail=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tail", action="store_true", help="100k entries, 16 clients, 640 waves")
+    parser.add_argument("--pairs", action="store_true", help="show each B/A ratio with launch order")
     parser.add_argument("paths", type=Path, nargs=3, metavar="PATH")
     options = parser.parse_args()
     signal.alarm(120)
-    screen(*(p.resolve() for p in options.paths), tail=options.tail)
+    screen(*(p.resolve() for p in options.paths), tail=options.tail, pairs=options.pairs)

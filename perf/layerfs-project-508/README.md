@@ -58,6 +58,17 @@ means smaller. Keep the raw CSV, including failed runs. A partial file or
 nonzero exit is ineligible. Each probe has 15 seconds and the screen has
 two minutes. No automatic retry. Three pairs are for screening only.
 
+Add `--pairs` to either command to print the pair number, launch order and
+three B/A ratios before each median. For example, `2 BA` means B ran first
+in pair two. B is still the numerator. If both AB pairs slow down while BA
+speeds up, inspect run order before attributing the median to a change.
+Without this flag the output is unchanged. The CSV always keeps both arms.
+
+The launcher hashes each executable in 256 KiB chunks. This bounds its
+temporary memory even when the release binary is large. The lookup probe
+reads its own Linux memory counters after exec. Launcher memory is separate
+from the RSS reported in this directory.
+
 ## Recorded screen
 
 [Raw pairs and executable hashes](data.csv) from a LayerFS Docker Sandbox,
