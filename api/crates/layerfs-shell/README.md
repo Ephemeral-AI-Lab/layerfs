@@ -10,8 +10,9 @@ the original name and the proposed new name, including any extension.
 The [desktop entry](#open-in-desktop-file-explorer) can request a LayerFS
 folder in File Explorer when the same user's registered component and
 desktop support it. The [ordinary writable UNC path](../../../docs/architecture/api/sdk/windows-nfs.md#renaming-through-windows)
-uses the Windows filesystem handler directly. This package installs no class,
-drive, service or menu. The CLI and SDK call table
+uses the Windows filesystem handler directly. The same opener can receive
+[that root](#open-the-unc-root-in-file-explorer) through its input pipe.
+This package installs no class, drive, service or menu. The CLI and SDK call table
 have no new command. See the [architecture](../../../docs/architecture/api/front-ends/README.md#windows-shell-view).
 
 ## Build the Windows components
@@ -110,9 +111,57 @@ pub fn rename_window(
   delivery, drain the export and request Commit separately using the
   [controller sequence](../../../docs/architecture/api/sdk/windows-nfs.md#one-write-and-commit).
 
+## Open the UNC root in File Explorer
+
+Use the existing `layerfs-explorer.exe --open` only when the controller can
+share the exact root with this user's desktop. The path is private. Explorer
+can display it and may remember it in history. Keep the root out of process
+arguments and logs. Keep credentials out of the opener's environment and
+inherited handles.
+
+In the same ordinary desktop logon, write the complete root from the live
+[UNC offer](../../../docs/architecture/api/sdk/windows-nfs.md) as one UTF-8
+line to the opener's stdin pipe. End the line with LF, close the pipe and
+wait for the request result. This Python example assumes a verified
+absolute `opener` path and a `root` held in memory.
+
+```python
+import os
+import subprocess
+
+allowed = {
+    "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
+    "PROGRAMDATA", "TEMP", "TMP", "PROCESSOR_ARCHITECTURE",
+}
+request = subprocess.run(
+    [opener, "--open"],
+    env={key: value for key, value in os.environ.items() if key.upper() in allowed},
+    input=(root + "\n").encode("utf-8"),
+    close_fds=True,
+    timeout=8,
+    check=True,
+)
+```
+
+Use the mount's unmodified root, including the private final component.
+Do not append a separator or a subdirectory. The controller must verify
+ownership and keep the attachment live. A successful request (exit 0)
+means Windows accepted the folder identifier. Check that the right folder
+opened. On timeout or failure inspect the original mount and desktop before
+taking further action. Never send an automatic second request.
+
+This opens the ordinary filesystem folder. Windows handles edits according
+to the mount's permissions. No LayerFS folder registration or drive letter
+is needed. The separate `--check` switch verifies marker registration
+and applies only to the registered workflow. The opener does not wait
+for a tab to close. Close all clients,
+verify release and follow the [Commit sequence](../../../docs/architecture/api/sdk/windows-nfs.md#one-write-and-commit)
+separately. This entry does not change how the address bar parses pasted
+text. It cannot run in session 0.
+
 ## Open in desktop File Explorer
 
-This experimental entry needs a running **interactive Windows desktop** in
+The registered marker entry needs a running **interactive Windows desktop** in
 the same ordinary user logon. The test host must already have the exact x64
 per-user folder registration for this build. No component writes registration
 or installs an Explorer command. Keep the files and the private directory

@@ -1,6 +1,6 @@
 // Only this executable's own noninteractive windows receive test input.
 #include "host.h"
-#include "explorer.h"
+#include "unc.h"
 #include <thread>
 struct OwnModal {
     DWORD thread;
@@ -491,9 +491,9 @@ int run() {
     Inspection controls(host);
     return controls.run();
 }
-// Standalone association probe for an empty test marker. No window, broker,
-// registration change or manual COM creation. An ordinary folder is a failure.
-static int checkBinding() {
+// The marker must bind to the registered class. A live UNC offer must
+// bind to the ordinary filesystem folder without that registration.
+static int checkBinding(bool unc) {
     ACTCTX_SECTION_KEYED_DATA key{};
     key.cbSize = sizeof(key);
     bridge::Session session;
@@ -501,7 +501,7 @@ static int checkBinding() {
         FindActCtxSectionGuid(0, nullptr, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION,
                               &kFolder, &key))
         return 134;
-    if (!route::registered())
+    if (!unc && !route::registered())
         return 12;
     char raw[4 * MAX_PATH]{};
     if (!std::fgets(raw, sizeof(raw), stdin))
@@ -513,6 +513,8 @@ static int checkBinding() {
     wchar_t marker[MAX_PATH]{};
     if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, raw, -1, marker, MAX_PATH))
         return 10;
+    if (unc)
+        return route::unc::bind(marker) ? 0 : 13;
     return route::bind(marker) ? 0 : 13;
 }
 int wmain(int argc, wchar_t** argv) {
@@ -522,13 +524,14 @@ int wmain(int argc, wchar_t** argv) {
     if (argc == 2 && wstring_view(argv[1]) == L"--session-zero")
         return desktop::shell() ? 136 : 0;
     const bool probe = argc == 2 && wstring_view(argv[1]) == L"--binding";
-    if (argc != 1 && !probe)
+    const bool unc = argc == 2 && wstring_view(argv[1]) == L"--unc-binding";
+    if (argc != 1 && !probe && !unc)
         return 64;
     if (FAILED(OleInitialize(nullptr)))
         return 121;
     int status = 122;
     try {
-        status = probe ? checkBinding() : run();
+        status = (probe || unc) ? checkBinding(unc) : run();
     } catch (...) {
         status = 123;
     }

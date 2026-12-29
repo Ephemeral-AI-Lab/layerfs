@@ -62,6 +62,47 @@ def refuse_private_view(programs, work):
     print("CHECK desktop private_host_refused=1 edits=0", flush=True)
 
 
+def check_unc_input(run):
+    # All inputs are synthetic. Session 0 must stop before any filesystem
+    # lookup, even for the two valid endpoint shapes.
+    key = "0123456789abcdef" * 2
+    public = r"\\127.0.1.254\layerfs"
+    writer = public + "\\" + key
+    reader = rf"\\127.0.254.1\{key}"
+    for case, path in [("writer", writer), ("reader", reader)]:
+        denied = run("unc-" + case, "layerfs-explorer.exe", ["--open"], [path])
+        assert denied.returncode == 11 and not denied.stdout and not denied.stderr, case
+    bad = [
+        public,
+        writer + "\\src",
+        writer + "\\..",
+        writer + ":data",
+        writer + "\\",
+        writer[:-1],
+        writer + "a",
+        writer[:-1] + "g",
+        writer.upper(),
+        reader.upper(),
+        reader.replace("254", "255", 1),
+        reader.replace("254", "025", 1),
+        reader.replace("254", "0", 1),
+        reader.replace("254", "1x", 1),
+        reader.replace("127.0.", "192.0.", 1),
+        reader.replace("127.0.254.1", "127.0.254.0"),
+        reader.replace("127.0.254.1", "127.0.254.255"),
+        reader.replace("127.0.254.1", "localhost"),
+        writer.replace("layerfs", "other"),
+        writer.replace("layerfs", "layerfs\\layerfs"),
+        "\\\\?\\UNC\\" + reader[2:],
+        writer + "\n" + reader,
+        reader + "\0ignored",
+    ]
+    for index, path in enumerate(bad):
+        denied = run(f"bad-unc-{index}", "layerfs-explorer.exe", ["--open"], [path])
+        assert denied.returncode == 10 and not denied.stdout and not denied.stderr, index
+    print(f"CHECK UNC roots=2 rejected={len(bad)} session_zero=refused", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checks", type=Path, required=True, help="trusted checks directory from build_windows.py")
@@ -121,6 +162,7 @@ def main():
     bad = run("bad-marker", "layerfs-explorer.exe", ["--open"], [r"\\localhost\not-a-marker"])
     assert bad.returncode == 10 and not bad.stdout and not bad.stderr
     print("CHECK desktop missing=1 bad_marker=1 edits=0 markers=0", flush=True)
+    check_unc_input(run)
     refuse_private_view(programs, work)
     if args.registered:
         edits(run, markers, ["registered-"])

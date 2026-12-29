@@ -151,6 +151,13 @@ at the root, in a subdirectory and between directories on the same
 attachment. A same-directory rename cannot replace an existing entry.
 Shell path resolution and interactive Explorer require separate checks.
 
+The [desktop opener](../../../../api/crates/layerfs-shell/README.md#open-the-unc-root-in-file-explorer)
+accepts the private root from a trusted controller. It can supply the
+directory attributes to the Shell when parsing the text alone returns
+`0x80070057`. It does not install a handler for pasted paths. Choose this
+only when Explorer may see and remember the root. The caller still owns
+the attachment through client closure.
+
 Choose the operation before attempting a change. To use the explicit
 same-directory CLI request on a separate file, pass two relative paths.
 Write the private JSON to its input pipe exactly as for the other calls.
@@ -238,10 +245,19 @@ a hard timeout below 120 seconds. Never reuse a mutated fixture.
 | Case | Required loopback slots for TCP and UDP port 111 |
 | --- | --- |
 | `cli_unc_commit_restart` | 143, 144 |
+| `cli_unc_shell_binding` | 143, 144 |
 | `cli_unc_rename_restart` | 145, 146 |
 | `cli_unc_concurrent` | 147, 148, 149 |
 | `cli_unc_crash` | 150, 151, 152, 153 |
 | `cli_unc_loss_before_idle_unmount` | 154, 155, 156 |
+
+For `cli_unc_shell_binding`, also build the [Shell test hosts](../../../../api/crates/layerfs-shell/README.md#build-the-windows-components)
+and set `LAYERFS_TEST_UNC_VIEW` to the trusted absolute path of
+`checks/registered-view.exe`. Its `--unc-binding` check uses the system
+filesystem folder without a LayerFS class registration. In a private
+non-elevated session 0 it checks the writable root, then the new read-only
+root after Commit and service restart. It never calls the desktop opener.
+Record interactive Explorer acceptance separately.
 
 A slot `n` defaults to `127.0.n.n`. The test owner may select a fresh
 address range with `LAYERFS_TEST_UNC_OCTET=m`, a decimal from 1 through 254.

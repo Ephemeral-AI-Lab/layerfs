@@ -128,6 +128,30 @@ cover explicit activation, label notifications, folder callbacks, retained
 references, a nested close and private host refusal. Desktop acceptance
 requires an interactive run.
 
+#### Direct UNC root
+
+A trusted controller can give the [existing opener](../../../../api/crates/layerfs-shell/src/native/explorer.cpp)
+the exact root of its live Windows UNC attachment through a private pipe.
+The [root check](../../../../api/crates/layerfs-shell/src/native/unc.h)
+matches the two spellings in [the offer](../../../../engine/crates/layerfs-protocol/src/daemon/windows_nfs.rs).
+It checks syntax only. The controller owns the receipt and must verify the
+binding and allow this desktop to see the path. The opener checks the
+ordinary desktop session before accessing the root.
+
+The NFS redirector may accept a path while the Shell returns `0x80070057`
+when parsing that text. The opener reads the directory attributes and supplies
+[filesystem bind data](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nn-shobjidl_core-ifilesystembinddata)
+on the first parse. It rejects reparse points, compares the resulting
+absolute item identifier to the exact path, then binds that identifier
+without the context. Only the system filesystem folder reporting the same
+path can reach the open request. The desktop must still match.
+
+This path uses ordinary Windows I/O and no marker or broker. The registered
+marker workflow above keeps its existing activation and edit checks.
+A successful Shell request proves neither desktop navigation nor client
+closure. The [caller instructions](../../../../api/crates/layerfs-shell/README.md#open-the-unc-root-in-file-explorer)
+cover visibility, ownership and release.
+
 ### The layerfs command
 
 ```text

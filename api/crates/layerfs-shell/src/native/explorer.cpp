@@ -1,26 +1,26 @@
-// Foreground only. The system Shell opens one verified PIDL. The owner
-// separately waits for its view in Explorer before admitting any edit.
+// The system Shell opens one verified PIDL. Only a registered marker
+// has a broker that can confirm activation and handle edits.
 #include "channel.h"
-#include "explorer.h"
+#include "unc.h"
 #include <fcntl.h>
 #include <io.h>
 
 namespace {
-int admit(DWORD shell) {
+int admit(DWORD shell, bool unc) {
     bridge::Session session;
     if (!shell || !session.init() || !session.session)
         return 11;
-    return route::registered() ? 0 : 12;
+    return unc || route::registered() ? 0 : 12;
 }
 
-int openInExplorer(LPCWSTR marker) {
+int openInExplorer(LPCWSTR path, bool unc) {
     const auto shell = desktop::shell();
-    if (int error = admit(shell))
+    if (int error = admit(shell, unc))
         return error;
-    auto target = route::bind(marker);
+    auto target = unc ? route::unc::bind(path) : route::bind(path);
     if (!target)
         return 13;
-    if (shell != desktop::shell() || !route::registered())
+    if (shell != desktop::shell() || (!unc && !route::registered()))
         return 14;
     SHELLEXECUTEINFOW se{};
     se.cbSize = sizeof(se);
@@ -34,7 +34,7 @@ int openInExplorer(LPCWSTR marker) {
 
 int wmain(int argc, wchar_t** argv) {
     if (argc == 2 && wstring_view(argv[1]) == L"--check")
-        return admit(desktop::shell());
+        return admit(desktop::shell(), false);
     if (argc != 2 || wstring_view(argv[1]) != L"--open" ||
         GetFileType(GetStdHandle(STD_INPUT_HANDLE)) != FILE_TYPE_PIPE ||
         _setmode(_fileno(stdin), _O_BINARY) == -1)
@@ -49,15 +49,18 @@ int wmain(int argc, wchar_t** argv) {
             return 10;
         input[n++] = static_cast<char>(c);
     }
-    wchar_t marker[MAX_PATH]{}, id[39]{};
-    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, input, -1, marker, MAX_PATH) ||
-        !stageId(marker, id) || std::fgetc(stdin) != EOF || std::ferror(stdin))
+    wchar_t path[MAX_PATH]{}, id[39]{};
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, input, -1, path, MAX_PATH) ||
+        std::fgetc(stdin) != EOF || std::ferror(stdin))
+        return 10;
+    const bool unc = route::unc::root(path);
+    if (!unc && !stageId(path, id))
         return 10;
     if (FAILED(OleInitialize(nullptr)))
         return 16;
     int code = 17;
     try {
-        code = openInExplorer(marker);
+        code = openInExplorer(path, unc);
     } catch (...) {
     }
     OleUninitialize();

@@ -136,6 +136,46 @@ impl Offered {
 #[test]
 #[ignore = "needs an ordinary Windows Client for NFS session, TCP/UDP 111, a provisioned CLI and daemon, and a private PostgreSQL Store"]
 fn cli_unc_commit_restart() {
+    commit_restart(|_| {});
+}
+
+#[test]
+#[ignore = "needs the Windows UNC fixture and registered-view.exe from the Shell test build in a private session 0"]
+fn cli_unc_shell_binding() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let probe = PathBuf::from(std::env::var_os("LAYERFS_TEST_UNC_VIEW").unwrap());
+    assert!(probe.is_absolute() && probe.is_file());
+    commit_restart(|offer| {
+        let mut child = Command::new(&probe)
+            .arg("--unc-binding")
+            .env_remove("LAYERFS_TEST_POSTGRES_URL")
+            .env_remove("LAYERFS_ROOT")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let sent = writeln!(child.stdin.take().unwrap(), "{}", offer.root.display());
+        let limit = Instant::now() + Duration::from_secs(8);
+        let status =
+            layerfs_os::process::wait(limit, Duration::from_millis(10), || child.try_wait());
+        if !matches!(status, Ok(Some(_))) {
+            if child.kill().is_ok() {
+                child.wait().unwrap();
+            }
+            panic!("UNC binding probe did not exit cleanly");
+        }
+        let result = child.wait_with_output().unwrap();
+        assert!(sent.is_ok() && result.stdout.is_empty());
+        assert_eq!(result.status.code(), Some(0));
+        assert!(result.stderr == b"view=0 ");
+        println!("CHECK CLI bound the exact UNC root to the filesystem folder");
+    });
+}
+
+fn commit_restart(check: impl Fn(&Offered)) {
     assert_eq!(
         std::env::var("LAYERFS_TEST_WINDOWS_UNC").as_deref(),
         Ok("default-ids")
@@ -164,6 +204,7 @@ fn cli_unc_commit_restart() {
     file.sync_all().unwrap();
     drop(file);
     a.verify(&bytes);
+    check(&a);
     first.run(&a.receipt, &["commit", &a.ws], Some("Busy"));
     let wrong = with_field(
         a.receipt.clone(),
@@ -191,6 +232,7 @@ fn cli_unc_commit_restart() {
     assert_eq!(b.head, head);
     b.status(&next);
     b.verify(&bytes);
+    check(&b);
     let mut observer = client::Client::connect((b.host, b.port).into(), ANON, ANON);
     let parent = observer.mnt(&format!("/{}", b.share));
     assert_eq!(observer.touch(&parent, b"denied", 0o644).err(), Some(30));
