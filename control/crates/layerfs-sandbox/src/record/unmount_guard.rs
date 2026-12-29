@@ -171,6 +171,19 @@ pub(crate) fn observed(path: &std::path::Path) -> Result<Option<SdkValue>, SdkRe
 /// Consulted before token lookup, including when another process removed
 /// the Workspace record. Does not acquire the Sandbox guard or dial daemon.
 fn inspect(path: &std::path::Path) -> Result<Option<SdkValue>, SdkRefusal> {
+    Ok(idle_record(path)?.map(project_witness))
+}
+
+/// A recovery probe may outlive its authority. Compare the stored fields,
+/// never the time-dependent diagnostics produced by `project_witness`.
+pub fn witness(
+    state: &SandboxState,
+    token: WorkspaceToken,
+) -> Result<Option<SdkValue>, SdkRefusal> {
+    idle_record(&record(state, token))
+}
+
+fn idle_record(path: &std::path::Path) -> Result<Option<SdkValue>, SdkRefusal> {
     let Some(value) = observed(path)? else {
         return Ok(None);
     };
@@ -181,17 +194,22 @@ fn inspect(path: &std::path::Path) -> Result<Option<SdkValue>, SdkRefusal> {
     // Publication may have completed between our read and lease acquisition.
     let latest = observed(path)?;
     match latest {
-        Some(latest) if latest.get_text("state") != Some("Unmounting") => Ok(Some(latest)),
-        None => Ok(None),
-        Some(_) if available.is_none() => Err(progress(&value, true)),
-        Some(value) => {
-            let error = progress(&value, false);
-            let value = with_field(value, "state", SdkValue::text("Retained"));
-            let value = with_field(value, "code", SdkValue::text(error.code));
-            let value = with_field(value, "message", SdkValue::text(error.message));
-            Ok(Some(with_field(value, "detail", error.detail)))
+        Some(latest) if available.is_none() && latest.get_text("state") == Some("Unmounting") => {
+            Err(progress(&latest, true))
         }
+        value => Ok(value),
     }
+}
+
+pub fn project_witness(value: SdkValue) -> SdkValue {
+    if value.get_text("state") != Some("Unmounting") {
+        return value;
+    }
+    let error = progress(&value, false);
+    let value = with_field(value, "state", SdkValue::text("Retained"));
+    let value = with_field(value, "code", SdkValue::text(error.code));
+    let value = with_field(value, "message", SdkValue::text(error.message));
+    with_field(value, "detail", error.detail)
 }
 /// Refuses while an unmount of the Workspace whose unmount record is
 /// `record` is in flight (`Unmounting`, its lease held by its caller): the
@@ -315,6 +333,18 @@ pub fn terminalize_missing(
     token: WorkspaceToken,
     deadline: std::time::Instant,
 ) -> Result<(), SdkRefusal> {
+    recover_terminal(state, path, token, deadline, None, None)
+}
+
+/// Finish a missing token or resume its saved release under the generation lease.
+pub fn recover_terminal(
+    state: &SandboxState,
+    path: &str,
+    token: WorkspaceToken,
+    deadline: std::time::Instant,
+    saved: Option<&SdkValue>,
+    turn: Option<layerfs_store::data::project::record::discovery::Guard>,
+) -> Result<(), SdkRefusal> {
     let file = record(state, token);
     let Some(_lease) = lease(&file.with_extension("unmount-lock"), true)? else {
         return Ok(());
@@ -328,6 +358,16 @@ pub fn terminalize_missing(
             .is_some_and(|record| record.store() != Some(state.store.as_str()))
     {
         return Ok(());
+    }
+    drop(turn);
+    if let Some(saved) = saved {
+        if saved != &value {
+            return Err(refused("Unknown", "unmount receipt changed"));
+        }
+        let wait = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .ok_or_else(|| refused("Capacity", "force wait expired"))?;
+        receipts::resume(state, token, wait)?;
     }
     if value.get_text("state") != Some("Unmounted") {
         terminal(

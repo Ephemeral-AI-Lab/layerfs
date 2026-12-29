@@ -17,7 +17,8 @@ use layerfs_daemon::workspace::{
 use layerfs_daemon::OwnerError;
 use layerfs_history::{BranchId, CommitOutcome, HistoryName, LayerStackId, WorkspaceId};
 use layerfs_protocol::daemon::{
-    Activity, CommitControl, ControlCode, Reply, Request, WorkspaceToken,
+    Activity, CommitControl, ControlCode, DetachDisposition, ForcedCleanup, Reply, Request,
+    WorkspaceToken,
 };
 use layerfs_vfs::{Operation, Outcome, Position, Time};
 use std::path::PathBuf;
@@ -632,10 +633,13 @@ fn nfs_definite_refusal_allows_only_a_fresh_ticket_to_retry_detach() {
         Reply::Revoked(token, 2)
     );
     assert!(call(Request::DetachRevoked(token, 1)).is_err());
-    assert!(matches!(
-        call(Request::DetachRevoked(token, 2)),
-        Ok(Reply::ForceUnmounted(_))
-    ));
+    let Reply::ForceUnmounted(pending) = call(Request::DetachRevoked(token, 2)).unwrap() else {
+        panic!("expected a pending detach receipt");
+    };
+    assert_eq!(pending.token, token);
+    assert_eq!(pending.outcome.facts.detach, DetachDisposition::Detached);
+    assert_eq!(pending.outcome.cleanup, ForcedCleanup::Held);
+    assert_eq!(pending.outcome.work.loops_joined, 0);
     let deadline = Instant::now() + Duration::from_secs(5);
     while overlay.try_exists().unwrap() {
         assert!(Instant::now() < deadline);

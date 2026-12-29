@@ -301,3 +301,100 @@ fn unknown_commit_cannot_be_repaired_by_another_control_call() {
         fixture.cleanup();
     }
 }
+
+/// A completed helper refusal leaves the export in custody. The real Store
+/// answers the Commit after that refusal, before a fresh detach ticket.
+#[cfg(target_os = "linux")]
+#[test]
+fn publication_before_retry_revoke_survives_nfs_detach() {
+    use crate::history_gate::{gated, Point};
+    use layerfs_daemon::workspace::{ExportServing, ExportServingConfig, Failure, Helper, Mounter};
+    use layerfs_protocol::daemon::{CommitKnowledge, DetachDisposition};
+    use std::time::{Duration, Instant};
+
+    let fixture = installed::Fixture::new(1, "nfs-retry");
+    let mut side = None;
+    let store = store_with_history(&fixture, &Gate::new(), |writer| {
+        let (catalog, hold) = gated(
+            Arc::new(writer),
+            Point::BeforeInstall,
+            Duration::from_secs(20),
+        );
+        side = Some(hold);
+        Arc::new(catalog)
+    });
+    let hold = side.unwrap();
+    let owner = Owner::start(
+        &fixture.directory.join("overlay.sqlite"),
+        layerfs_overlay::ProfileConfig::default(),
+        OwnerConfig::default(),
+    )
+    .unwrap();
+    let mounts = fixture.directory.join("mounts");
+    std::fs::create_dir(&mounts).unwrap();
+    let mounter = Mounter {
+        mount: Helper(vec!["true".into()]),
+        force: Helper(vec![
+            "sh".into(),
+            "-c".into(),
+            r#"if test ! -f "$1"; then touch "$1"; echo busy >&2; exit 1; fi"#.into(),
+            "force".into(),
+            fixture.directory.join("once").display().to_string(),
+        ]),
+        flush: Some(Helper(vec!["true".into()])),
+    };
+    let export = Arc::new(ExportServing::start(ExportServingConfig::new(
+        mounts, 501, 20, mounter,
+    )));
+    let service = Service::with_export(store, &owner, export);
+    let call = |request| service.execute_control(&request).unwrap().reply;
+    let Reply::Bound { token, .. } = call(Request::Mount {
+        workspace: WorkspaceId::from_authority([94; 32]).unwrap(),
+        branch: fixture.branch,
+    }) else {
+        panic!("bind failed")
+    };
+    edit(&service, token, 1, b'x');
+    assert!(matches!(call(Request::Attach(token)), Reply::Ready(_)));
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            drop(service.execute_control(&Request::Commit(CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            })));
+        });
+        assert!(hold.entered(Duration::from_secs(5)));
+        let Err(Failure::Retained(kept)) = service.unmount(token) else {
+            panic!("expected a refused first detach");
+        };
+        let facts = kept.forced.unwrap();
+        assert_eq!(facts.commit, CommitKnowledge::Unknown);
+        assert_eq!(facts.detach, DetachDisposition::Busy);
+        assert!(!hold.expired() && !worker.is_finished());
+        hold.release();
+        worker.join().unwrap();
+    });
+    let Reply::Status(state) = call(Request::Status(token)) else {
+        panic!("missing status")
+    };
+    let published = state.published.expect("known publication");
+    let Reply::ForceUnmounted(done) = service.unmount(token).unwrap().reply else {
+        panic!("expected a detached receipt");
+    };
+    assert_eq!(done.outcome.facts.detach, DetachDisposition::Detached);
+    let end = Instant::now() + Duration::from_secs(5);
+    while service.workspaces() != Some(0) {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(service);
+    owner.stop().unwrap();
+    fixture.cleanup();
+    assert_eq!(
+        done.outcome.facts.commit,
+        CommitKnowledge::Published(Box::new(published))
+    );
+}

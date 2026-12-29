@@ -952,6 +952,69 @@ impl Custody {
     }
 }
 
+#[test]
+fn publication_before_retry_revoke_survives_fuse_detach() {
+    published_retry(false);
+}
+
+#[test]
+fn publication_between_retry_exchanges_survives_fuse_detach() {
+    published_retry(true);
+}
+
+fn published_retry(stage_first: bool) {
+    fusectl::mount();
+    let mut side = None;
+    let fx = Fx::wrapped("late-retry", |handles, _| {
+        let (catalog, hold) = history_gate::gated(handles, Point::BeforeInstall, LIMIT);
+        side = Some(hold);
+        Arc::new(catalog)
+    });
+    let hold = Hold::History(side.unwrap());
+    let (case, _guard) = Custody::start(fx);
+    let harness = &case.fx.harness;
+    let token = case.token;
+    let holder = fs::File::open(&case.directory).unwrap();
+    let running = commit(harness.service.clone(), token, None);
+    assert!(hold.entered());
+    let Ended::Retained(kept) = force(harness, token) else {
+        panic!("detached despite an open directory");
+    };
+    let facts = kept.forced.unwrap();
+    assert_eq!(facts.abort, AbortDisposition::Written);
+    assert_eq!(facts.detach, DetachDisposition::Busy);
+    assert_eq!(facts.commit, CommitKnowledge::Unknown);
+    drop(holder);
+    let call = |req| harness.service.execute_control(&req).unwrap().reply;
+    let revoke = || {
+        assert_eq!(
+            call(Request::RevokeForUnmount(token)),
+            Reply::Revoked(token, 2)
+        )
+    };
+    if stage_first {
+        revoke();
+    }
+    assert!(!hold.expired() && !running.is_finished());
+    hold.release();
+    running.join().unwrap();
+    let published = harness.status(token).published.expect("known publication");
+    if !stage_first {
+        revoke();
+    }
+    let Reply::ForceUnmounted(done) = call(Request::DetachRevoked(token, 2)) else {
+        panic!("expected a detached receipt");
+    };
+    assert_eq!(done.outcome.facts.detach, DetachDisposition::Detached);
+    within("retry cleanup", || harness.service.workspaces() == Some(0));
+    departed(harness, &case.directory, &case.connection, token);
+    case.fx.finish(true);
+    assert_eq!(
+        done.outcome.facts.commit,
+        CommitKnowledge::Published(Box::new(published))
+    );
+}
+
 /// The broken mount can be forced without changing an unknown result.
 #[test]
 fn fp32_force_of_a_broken_mount_preserves_unknown_publication() {

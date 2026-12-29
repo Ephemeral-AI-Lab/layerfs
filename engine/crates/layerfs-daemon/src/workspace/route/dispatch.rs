@@ -357,16 +357,6 @@ impl Service {
         if let Some(published) = published {
             if let Ok(mut entries) = self.entries.lock() {
                 if let Ok(binding) = bound_mut(&mut entries, token) {
-                    // Control may be terminating commands between its two
-                    // exchanges. Preserve an outcome that became known then.
-                    if let Some(retired) = &mut binding.retirement {
-                        if retired.staged.is_some() {
-                            retired.staged =
-                                Some(layerfs_protocol::daemon::CommitKnowledge::Published(
-                                    Box::new(published.clone()),
-                                ));
-                        }
-                    }
                     binding.published = Some(published);
                     if let Some(Ok(snapshot)) = &snapshot {
                         binding.snapshot = snapshot.clone();
