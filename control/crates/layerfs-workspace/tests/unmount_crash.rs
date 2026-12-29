@@ -3,7 +3,7 @@
 //! replaced; a lost answer before the teardown restores that prior.
 //!
 //! Nothing runs: a stand-in daemon answers Hello and Status, records what it
-//! was sent, and drops the connection on a ForceUnmount when the scenario
+//! was sent, and drops the connection on a DetachRevoked when the scenario
 //! asks for a lost answer.
 //!
 //! The stand-in's Status also stands for a mount a failed kernel request
@@ -45,7 +45,7 @@ const MOUNT: &str = "/workspaces/1";
 type Sent = Arc<Mutex<Vec<&'static str>>>;
 
 /// What the stand-in answers a Status probe with, and what it does with a
-/// ForceUnmount.
+/// DetachRevoked.
 #[derive(Clone, Copy, Default)]
 struct Mode {
     complete: bool,
@@ -334,10 +334,6 @@ fn serve(stream: TcpStream, mode: Arc<Mutex<Mode>>, seen: Sent) {
                 } else {
                     Reply::Refused(refused(ControlCode::Invalid, "force:admission"))
                 }
-            }
-            Request::Unmount(_) => {
-                note("unmount");
-                Reply::Refused(refused(ControlCode::Invalid, "unmount:admission"))
             }
             Request::EndSession => Reply::SessionEnded,
             _ => break,
@@ -651,7 +647,7 @@ fn cleanup(home: &Path) {
 /// A crash after the daemon completed the force (the machine died before
 /// `finish`): the next call's refresh returns `Missing`, and the machine
 /// writes the detached terminal instead of restoring the forceable prior.
-/// It never sends an Unmount or ForceUnmount.
+/// It never sends another revocation or detach.
 #[test]
 fn crashed_after_success_restores_terminal_not_prior() {
     let (home, sent, mode, record) = mounted("success");
@@ -963,6 +959,15 @@ fn exact_id_repeats_pending_receipt_through_name_reuse_until_cleanup_is_proven()
     };
     unmount_guard::prune(&state).unwrap();
     assert!(!file.exists());
+    // A delayed missing reply must not recreate the pruned generation's lock.
+    unmount_guard::terminalize_missing(
+        &state,
+        MOUNT,
+        token(),
+        std::time::Instant::now() + Duration::from_secs(1),
+    )
+    .unwrap();
+    assert!(!file.with_extension("unmount-lock").exists());
     assert_eq!(by_id().unwrap_err().code, "NotMounted");
     assert!(live.exists());
     assert_eq!(*sent.lock().unwrap(), ["revoke", "force", "release"]);
@@ -974,7 +979,7 @@ fn concurrent_unmount_joins_the_exact_owner_without_dispatch() {
     use layerfs_sandbox::record::unmount_guard;
     let (home, sent, _, _) = mounted("join");
     let state = layerfs_sandbox::lifecycle::registry::sandbox(&host(&home)).unwrap();
-    let owner = unmount_guard::begin(&state, token(), MOUNT, true).unwrap();
+    let owner = unmount_guard::begin(&state, token(), MOUNT).unwrap();
     let worker = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(80));
         let answer = SdkValue::map([
@@ -997,7 +1002,7 @@ fn crash_after_detach_witness_requires_an_exact_staged_status() {
     use layerfs_sandbox::record::unmount_guard;
     let (home, sent, mode, _) = mounted("staged");
     let state = layerfs_sandbox::lifecycle::registry::sandbox(&host(&home)).unwrap();
-    let mut abandoned = unmount_guard::begin(&state, token(), MOUNT, true).unwrap();
+    let mut abandoned = unmount_guard::begin(&state, token(), MOUNT).unwrap();
     unmount_guard::detaching(&mut abandoned).unwrap();
     drop(abandoned);
     assert_eq!(unmount(&home).unwrap_err().code, "Unknown");
@@ -1062,7 +1067,7 @@ fn crash_after_receipt_before_unlink_can_resume_a_refused_release() {
     use layerfs_sandbox::record::unmount_guard;
     let (home, sent, mode, _) = mounted("before-unlink");
     let state = layerfs_sandbox::lifecycle::registry::sandbox(&host(&home)).unwrap();
-    let owner = unmount_guard::begin(&state, token(), MOUNT, true).unwrap();
+    let owner = unmount_guard::begin(&state, token(), MOUNT).unwrap();
     let answer = SdkValue::map([
         ("kind", SdkValue::text("Unmounted")),
         ("commit", SdkValue::text("unknown")),
@@ -1087,7 +1092,7 @@ fn crash_after_json_unlink_leaves_a_reclaimable_receipt() {
     use layerfs_sandbox::record::unmount_guard;
     let (home, sent, _, file) = mounted("after-unlink");
     let state = layerfs_sandbox::lifecycle::registry::sandbox(&host(&home)).unwrap();
-    let owner = unmount_guard::begin(&state, token(), MOUNT, true).unwrap();
+    let owner = unmount_guard::begin(&state, token(), MOUNT).unwrap();
     let answer = SdkValue::map([
         ("kind", SdkValue::text("Unmounted")),
         ("commit", SdkValue::text("unknown")),

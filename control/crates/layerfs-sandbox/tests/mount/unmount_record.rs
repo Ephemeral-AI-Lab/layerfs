@@ -3,7 +3,7 @@
 use layerfs_history::WorkspaceId;
 use layerfs_protocol::daemon::{
     AbortDisposition, CommitKnowledge, ControlCode, ControlRefusal, DetachDisposition, ForcedFacts,
-    Request, TeardownCustody, TeardownStage, UnmountControl, WorkspaceToken,
+    Request, TeardownCustody, TeardownStage, WorkspaceToken,
 };
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::record::unmount_guard::{
@@ -179,10 +179,7 @@ fn a_retained_answer_carries_its_stage_into_the_record() {
     };
     let failure = |stage: TeardownStage| {
         Box::new(OperationFailure {
-            request: Request::Unmount(UnmountControl {
-                token,
-                discard: true,
-            }),
+            request: Request::DetachRevoked(token, 1),
             cause: OperationCause::Retained(Box::new(TeardownCustody {
                 token,
                 stage,
@@ -227,10 +224,7 @@ fn a_forced_detach_refused_busy_is_sent_again() {
     };
     let failure = |stage: TeardownStage, detach: Option<DetachDisposition>| {
         Box::new(OperationFailure {
-            request: Request::ForceUnmount {
-                token,
-                relinquish_unknown: false,
-            },
+            request: Request::DetachRevoked(token, 1),
             cause: OperationCause::Retained(Box::new(TeardownCustody {
                 token,
                 stage,
@@ -280,10 +274,9 @@ fn a_forced_detach_refused_busy_is_sent_again() {
         finish(&attempt, "/w", &Err(refusal), false, false).unwrap();
         let kept = discovery::load(&file).unwrap();
         assert_eq!(retryable(&kept), expected, "{label}: {kept:?}");
-        assert_eq!(admits(&kept, false), expected, "{label}: {kept:?}");
         // Already forced: no second force replaces it, only the retry.
         assert!(!forceable(&kept), "{label}: {kept:?}");
-        assert_eq!(admits(&kept, true), expected, "{label}: {kept:?}");
+        assert_eq!(admits(&kept), expected, "{label}: {kept:?}");
         drop(attempt);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -301,10 +294,7 @@ fn the_advice_names_a_later_force_only_when_the_daemon_admits_one() {
     };
     let message = |stage: TeardownStage, detach: Option<DetachDisposition>, admitted: bool| {
         layerfs_sandbox::route::daemon::refusal::failure(Box::new(OperationFailure {
-            request: Request::ForceUnmount {
-                token,
-                relinquish_unknown: false,
-            },
+            request: Request::DetachRevoked(token, 1),
             cause: OperationCause::Retained(Box::new(TeardownCustody {
                 token,
                 stage,
@@ -454,10 +444,7 @@ fn a_refusal_before_any_effect_keeps_no_record() {
     for phase in ["unmount:drain", "unmount:flush", "unmount:writeback"] {
         let refusal =
             layerfs_sandbox::route::daemon::refusal::failure(Box::new(OperationFailure {
-                request: Request::Unmount(UnmountControl {
-                    token,
-                    discard: false,
-                }),
+                request: Request::RevokeForUnmount(token),
                 cause: OperationCause::Remote(ControlRefusal {
                     code: ControlCode::Failed,
                     phase: phase.into(),

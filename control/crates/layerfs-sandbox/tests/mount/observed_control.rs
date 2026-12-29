@@ -3,8 +3,7 @@ use layerfs_content::ObjectId;
 use layerfs_history::{CommitOutcome, WorkspaceId};
 use layerfs_protocol::{
     daemon::{
-        Answer, Call, CommitControl, ControlCode, ControlRefusal, Reply, Request, UnmountControl,
-        WorkspaceToken,
+        Answer, Call, CommitControl, ControlCode, ControlRefusal, Reply, Request, WorkspaceToken,
     },
     duplex,
     sdk::SdkValue,
@@ -194,18 +193,19 @@ fn an_untraced_observation_refuses_a_traced_reply() {
     worker.join().unwrap();
 }
 #[test]
-fn unmount_force_selects_one_original_request_without_unknown_relinquishment() {
+fn detach_sends_the_ticket_returned_by_revocation() {
     let (mut control, worker) = pair(|mut channel| {
-        for force in [false, true] {
+        for (ticket, busy) in [(7, false), (9, true)] {
             let call = Call::decode(channel.receive.receive().unwrap()).unwrap();
-            let reply = if force {
-                assert_eq!(
-                    call.request,
-                    Request::ForceUnmount {
-                        token: token(),
-                        relinquish_unknown: false
-                    }
-                );
+            assert_eq!(call.request, Request::RevokeForUnmount(token()));
+            let answer = Answer {
+                id: call.id,
+                reply: Reply::Revoked(token(), ticket),
+            };
+            channel.send.send(&answer.encode().unwrap()).unwrap();
+            let call = Call::decode(channel.receive.receive().unwrap()).unwrap();
+            assert_eq!(call.request, Request::DetachRevoked(token(), ticket));
+            let reply = if busy {
                 Reply::Refused(ControlRefusal {
                     code: ControlCode::Busy,
                     phase: "force:admission".into(),
@@ -214,14 +214,6 @@ fn unmount_force_selects_one_original_request_without_unknown_relinquishment() {
                     detail: "original owner retained".into(),
                 })
             } else {
-                // The plain facade unmount discards uncommitted changes.
-                assert_eq!(
-                    call.request,
-                    Request::Unmount(UnmountControl {
-                        token: token(),
-                        discard: true,
-                    })
-                );
                 Reply::Unmounted(token())
             };
             channel
@@ -230,15 +222,14 @@ fn unmount_force_selects_one_original_request_without_unknown_relinquishment() {
                 .unwrap();
         }
     });
+    let mut api = layerfs_sandbox::internal::workspace(&mut control);
+    let ticket = api.revoke_for_unmount(token()).unwrap();
     assert_eq!(
-        layerfs_sandbox::internal::workspace(&mut control)
-            .unmount(token(), false)
-            .unwrap(),
+        api.detach_revoked(token(), ticket).unwrap(),
         layerfs_sandbox::Unmounted::Closed
     );
-    let failure = layerfs_sandbox::internal::workspace(&mut control)
-        .unmount(token(), true)
-        .unwrap_err();
+    let ticket = api.revoke_for_unmount(token()).unwrap();
+    let failure = api.detach_revoked(token(), ticket).unwrap_err();
     assert!(
         matches!(failure.cause, layerfs_sandbox::OperationCause::Remote(ref cause) if cause.code == ControlCode::Busy && cause.phase == "force:admission")
     );

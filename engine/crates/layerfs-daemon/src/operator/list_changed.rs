@@ -73,7 +73,6 @@ pub(crate) fn changed(service: &Service, args: &SdkValue) -> Answer {
             partial: true,
             next: None,
             held: false,
-            elsewhere: false,
         };
         return Ok(answer(found, [&word, &phase, &since]));
     }

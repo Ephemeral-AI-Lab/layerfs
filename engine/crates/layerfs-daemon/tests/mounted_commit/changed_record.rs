@@ -96,7 +96,6 @@ fn a_damaged_block_of_recorded_names_counts_as_missing() {
         }
         assert_eq!(mounted.answer(None, None), (expected.to_vec(), false, None));
         assert_eq!(mounted.pages(1), expected);
-        assert_eq!(mounted.refused(), ["/a/b/file"]);
     }
     mounted.commit();
     mounted.end();

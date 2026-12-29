@@ -365,7 +365,7 @@ enum Ended {
 }
 /// One forced terminal unmount, attempted once.
 fn force(harness: &Harness, token: WorkspaceToken) -> Ended {
-    match harness.try_force(token, false) {
+    match harness.try_unmount(token) {
         Ok(done) => match &done.reply {
             Reply::ForceUnmounted(closed) => {
                 assert_eq!(closed.token, token);
@@ -380,36 +380,14 @@ fn force(harness: &Harness, token: WorkspaceToken) -> Ended {
 /// Every later terminal or attach call on a retained entry, each once.
 fn later(harness: &Harness, token: WorkspaceToken) -> Vec<(&'static str, TeardownCustody)> {
     [
-        (
-            "ForceUnmount",
-            Request::ForceUnmount {
-                token,
-                relinquish_unknown: false,
-            },
-        ),
-        (
-            "ForceUnmount(relinquish_unknown)",
-            Request::ForceUnmount {
-                token,
-                relinquish_unknown: true,
-            },
-        ),
-        (
-            "Unmount",
-            Request::Unmount(layerfs_protocol::daemon::UnmountControl {
-                token,
-                discard: true,
-            }),
-        ),
-        ("Attach", Request::Attach(token)),
+        ("Unmount", harness.try_unmount(token)),
+        ("Attach", harness.try_attach(token)),
     ]
     .into_iter()
-    .map(
-        |(name, request)| match harness.service.execute_control(&request) {
-            Err(Failure::Retained(custody)) => (name, *custody),
-            other => panic!("{name} on a retained entry: {}", brief(&other)),
-        },
-    )
+    .map(|(name, result)| match result {
+        Err(Failure::Retained(custody)) => (name, *custody),
+        other => panic!("{name} on a retained entry: {}", brief(&other)),
+    })
     .collect()
 }
 /// A custody stopped at the one detach: aborted and still mounted.
@@ -466,7 +444,7 @@ fn abandon(rig: Rig) {
 /// directory, or one open descriptor) in the mount; Force aborts the
 /// connection and its one plain detach is refused by the kernel. Later
 /// calls ask for the detach again; after the holder exits, force (descriptor
-/// case) or a normal unmount (working-directory case) finishes it.
+/// case) or a direct force request (working-directory case) finishes it.
 fn held_reference(name: &'static str, label: &str, mode: &str) {
     fusectl::mount();
     let rig = Rig::new(label);
@@ -612,36 +590,33 @@ fn held_reference(name: &'static str, label: &str, mode: &str) {
     );
     // Once the holder is gone, a later unmount re-attempts the detach and
     // completes the teardown: the mount row and the connection's own
-    // directory are removed and the Workspace answers Unmounted.
-    // The descriptor case recovers by force, answered `ForceUnmounted`; the
-    // working-directory case by a normal unmount, answered `Unmounted`.
-    let by_force = mode == "descriptor";
-    let recovered = if by_force {
+    // directory are removed. Exercise ticketed and direct recovery.
+    let ticketed = mode == "descriptor";
+    let recovered = if ticketed {
         let service = &rig.harness.service;
-        for ticket in 1..=2 {
+        for ticket in 3..=4 {
             let ack = service
                 .execute_control(&Request::RevokeForUnmount(token))
                 .unwrap();
             assert_eq!(ack.reply, Reply::Revoked(token, ticket));
         }
         assert!(matches!(
-            service.execute_control(&Request::DetachRevoked(token, 1)),
+            service.execute_control(&Request::DetachRevoked(token, 3)),
             Err(Failure::Rejected(ControlCode::Invalid, _))
         ));
         assert_eq!(row(&ready.directory), Some(before_row.clone()));
-        service.execute_control(&Request::DetachRevoked(token, 2))
+        service.execute_control(&Request::DetachRevoked(token, 4))
     } else {
         rig.harness.try_unmount(token)
     };
     let unmounted = match &recovered {
-        Ok(done) if by_force => matches!(
+        Ok(done) => matches!(
             &done.reply,
             Reply::ForceUnmounted(closed)
                 if closed.token == token
                     && closed.outcome.facts.abort == AbortDisposition::Written
                     && closed.outcome.facts.detach == DetachDisposition::Detached
         ),
-        Ok(done) => done.reply == Reply::Unmounted(token),
         Err(failure) => {
             println!("{name}: recovery failure: {}", brief(failure));
             false
@@ -660,10 +635,10 @@ fn held_reference(name: &'static str, label: &str, mode: &str) {
     println!(
         "{name} after_holder_exit: holder_exit={:?} {signals:?} recovery={} mount_row=None own_connection={}",
         exit.code(),
-        if by_force { "ForceUnmounted" } else { "Unmounted" },
+        if ticketed { "ticketed" } else { "direct" },
         connection.exists()
     );
-    if by_force {
+    if ticketed {
         within("the ticketed retry retires its generation", || {
             matches!(
                 rig.harness.service.execute_control(&Request::Status(token)),
@@ -677,7 +652,7 @@ fn held_reference(name: &'static str, label: &str, mode: &str) {
         assert_eq!(replacement.token.workspace, token.workspace);
         assert_ne!(replacement.token.namespace, token.namespace);
         assert!(matches!(
-            rig.harness.try_force(token, false),
+            rig.harness.try_unmount(token),
             Err(Failure::Rejected(ControlCode::Invalid, _))
         ));
         passed(
@@ -720,7 +695,7 @@ fn fp33_a_held_descriptor_leaves_the_mount_aborted_and_retained() {
 /// reference of that call when the product makes its one detach keeps the
 /// mount busy, and the teardown then stops `Retained` at `Detach`. Both ends
 /// FP-22-FS, in this container's single mount namespace: a reference in A
-/// gives the truthful normal Busy on A and never holds sibling B; Force on A
+/// never holds sibling B. Force on A
 /// leaves A aborted and mounted, the holder alive and B serving.
 #[test]
 fn fp22_a_reference_in_a_never_holds_b_and_force_on_a_signals_no_process() {
@@ -751,31 +726,6 @@ fn fp22_a_reference_in_a_never_holds_b_and_force_on_a_signals_no_process() {
     let a_row = row(&a.directory).expect("A's mount row");
     let b_row = row(&b.directory).expect("B's mount row");
 
-    // Normal Unmount of A: the kernel's reversible answer, nothing else.
-    let busy = match rig.harness.try_unmount(a.token) {
-        Err(Failure::Kernel(refusal)) => (refusal.code, refusal.phase),
-        other => panic!("{name}: Unmount of A beside its holder: {}", brief(&other)),
-    };
-    let probed = rig.harness.status(a.token);
-    let served = holder.ask("probe");
-    checks.that(
-        busy == (ControlCode::Busy, "unmount:kernel")
-            && probed.kernel.as_ref().map(|kernel| kernel.phase) == Some(MountPhase::Ready)
-            && probed.activity == Activity::Idle
-            && served == "errno 2 ENOENT",
-        || {
-            format!(
-                "{name}: normal Unmount of A: {busy:?}, then phase {:?}, activity {:?}, holder call {served:?}",
-                probed.kernel.as_ref().map(|kernel| kernel.phase),
-                probed.activity
-            )
-        },
-    );
-    println!(
-        "{name} normal_unmount_of_a={busy:?} a_phase_after={:?} holder_call={served:?}",
-        probed.kernel.as_ref().map(|kernel| kernel.phase)
-    );
-
     let b_before = work(&rig, b.token);
     let custody = match force(&rig.harness, a.token) {
         Ended::Retained(custody) => *custody,
@@ -796,7 +746,7 @@ fn fp22_a_reference_in_a_never_holds_b_and_force_on_a_signals_no_process() {
     });
 
     // B is another connection: untouched by A's abort, still serving an
-    // ordinary process, and its normal unmount succeeds beside A's holder.
+    // ordinary process, and its unmount succeeds beside A's holder.
     let mut writer = Proc::bash(
         "write on B after Force on A",
         root(&b),
@@ -843,7 +793,7 @@ fn fp22_a_reference_in_a_never_holds_b_and_force_on_a_signals_no_process() {
         || format!("{name}: after B's unmount: holder alive={still}, {receipt}"),
     );
     println!(
-        "{name} normal_unmount_of_b=Unmounted drained={} holder_alive={still} a_mount_row=unchanged:{}",
+        "{name} unmount_of_b=ForceUnmounted drained={} holder_alive={still} a_mount_row=unchanged:{}",
         receipt.contains("Drained"),
         row(&a.directory).as_deref() == Some(a_row.as_str())
     );

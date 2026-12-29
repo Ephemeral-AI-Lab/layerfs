@@ -2,8 +2,8 @@
 //! failures a Commit reports.
 //!
 //! On a writeback mount the kernel holds dirty pages of files open for
-//! writing and writes them out later. Before a Commit, a status (through
-//! [`layerfs_protocol::daemon::Request::Drain`]) and a normal unmount, the
+//! writing and writes them out later. Before Commit or status (through
+//! [`layerfs_protocol::daemon::Request::Drain`]), the
 //! daemon drains: every regular file the mount holds open through a writable
 //! handle is opened through the mount by a name the kernel itself gave it
 //! (overlay `kernel/names.rs`: recorded at LOOKUP, READDIRPLUS, CREATE,
@@ -27,13 +27,7 @@
 //! refused WRITE, that the writer's own `fsync`, `msync` or `close` consumed
 //! before any drain.
 //!
-//! A normal unmount, after its drain and dirty check, refuses `Failed` (phase
-//! `unmount:writeback`) while the record holds a failure the next Commit
-//! would report: a view with no change left would otherwise end the record
-//! unseen. The record stays. A Commit reports it, clears it and publishes
-//! nothing, and the unmount can follow; a discard or forced unmount drops it.
-//! A failure recorded between that check and the detach ends with the mount,
-//! as a change written there does.
+//! Destructive unmount drops the record along with uncommitted writes.
 //!
 //! The walk follows the name's chain from the mount directory one
 //! component at a time with `openat`: each directory `O_PATH |
@@ -67,7 +61,7 @@
 //! is the report that cannot be missed. It comes once for a write-out that
 //! had ended by then.
 use super::{
-    registry::{attachable, bound, bound_mut},
+    registry::{bound, bound_mut},
     Failure, Service, Success,
 };
 use crate::store::BoundWorkspace;
@@ -116,10 +110,7 @@ impl Service {
     /// first: its caller sends no unmount after this refusal, and a fresh
     /// binding's overlay file must not stay behind. A binding no kernel
     /// ever served holds only what its bind wrote (its marker frontier's
-    /// whiteouts), no user work, so it is released with discard and
-    /// `released: false` means only a close that failed. One served before
-    /// is released as a normal unmount without discard would, and kept with
-    /// `released: false` when it has changes.
+    /// whiteouts). Never implicitly release a previously served binding.
     pub(crate) fn refuse_writeback(
         &self,
         token: WorkspaceToken,
@@ -143,20 +134,8 @@ impl Service {
         phase: &str,
         message: &str,
     ) -> Result<Success, Failure> {
-        let discard = {
-            let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
-            let binding = bound(&entries, token)?;
-            attachable(token, binding)?;
-            !binding.attached
-        };
-        let control = layerfs_protocol::daemon::UnmountControl { token, discard };
-        let released = matches!(
-            self.unmount(control),
-            Ok(Success {
-                reply: Reply::Unmounted(_),
-                ..
-            })
-        );
+        let workspace = self.claim_unattached(token, true)?;
+        let released = self.finish_unattached(token, workspace).is_ok();
         Ok(Success::reply(Reply::SdkRefused(SdkRefusal {
             code: "Unsupported".into(),
             message: message.into(),
@@ -172,7 +151,7 @@ impl Service {
     pub(crate) fn drain_request(&self, token: WorkspaceToken) -> Result<Success, Failure> {
         crate::telemetry::timed("drain", |_| {
             self.drain(token, "drain")?;
-            self.flush_client(token, "drain", false)
+            self.flush_client(token, "drain")
         })?;
         Ok(Success::reply(Reply::Drained(token)))
     }
@@ -209,29 +188,6 @@ impl Service {
             "commit:writeback",
             format!(
                 "the kernel's write-out of {} file(s) was refused since the last Commit: {listed}",
-                failed.len(),
-            ),
-        ))
-    }
-    /// A normal unmount's check, after its drain and dirty check: a recorded
-    /// write-out failure the next Commit would report refuses it `Failed`
-    /// (phase `unmount:writeback`). The record is left for that Commit.
-    pub(crate) fn refuse_unreported(&self, token: WorkspaceToken) -> Result<(), Failure> {
-        let (workspace, failed) = self.recorded_writeout_failures(token)?;
-        if failed.is_empty() {
-            return Ok(());
-        }
-        let failed = self.reportable(token, &workspace, failed)?;
-        if failed.is_empty() {
-            return Ok(());
-        }
-        let listed = self.listed(&workspace, &failed);
-        Err(Failure::kernel(
-            ControlCode::Failed,
-            "unmount:writeback",
-            format!(
-                "the kernel's write-out of {} file(s) was refused and no Commit has reported it; \
-                 a Commit reports it and clears it, an unmount with discard drops it: {listed}",
                 failed.len(),
             ),
         ))
@@ -513,20 +469,6 @@ impl Service {
             client.kernel_write_handles(route)
         })?;
         Ok(serials.into_iter().collect())
-    }
-    /// The serials the write-out record holds, left there.
-    fn recorded_writeout_failures(
-        &self,
-        token: WorkspaceToken,
-    ) -> Result<(Arc<BoundWorkspace>, Vec<u64>), Failure> {
-        let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
-        let binding = bound(&entries, token)?;
-        let failed = match &binding.kernel {
-            #[cfg(target_os = "linux")]
-            super::kernel::Kernel::Ready(attached) => attached.session.writeout_failures(),
-            _ => Vec::new(),
-        };
-        Ok((binding.workspace.clone(), failed))
     }
     /// After a Commit read the record: marks `named` and keeps only the marks
     /// of `running` (`KernelSession::settle_writeouts`).

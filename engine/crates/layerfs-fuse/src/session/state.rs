@@ -162,11 +162,6 @@ impl KernelSession {
     pub fn record_writeout_failure(&self, serial: u64) {
         self.writeouts.refused(serial);
     }
-    /// The serials whose write-out failed since the last take, in order,
-    /// left in the record.
-    pub fn writeout_failures(&self) -> Vec<u64> {
-        self.writeouts.pending()
-    }
     /// A drain's `fsync` of `serial` succeeded: no refusal's mark on it
     /// stands any longer.
     pub fn writeout_flushed(&self, serial: u64) {
@@ -273,6 +268,7 @@ pub enum AttachPhase {
     Spawn,
     Serving,
     Receipt,
+    Abort,
 }
 /// What remains of a failed attach after its one owned disposal attempt.
 #[derive(Debug)]

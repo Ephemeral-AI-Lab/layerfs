@@ -20,19 +20,38 @@ use std::{
 type ReleasedExport = Option<(WorkspaceToken, layerfs_nfs::Released)>;
 type Finish = Box<dyn FnOnce(&Service) -> Result<Success, Failure> + Send>;
 
+/// Until detach, only a running Commit can inherit the close. Once
+/// scheduled, exactly one owner (that Commit or a worker) takes it.
+#[derive(Default)]
+enum Cleanup {
+    #[default]
+    Ready,
+    Committing,
+    Pending(Finish),
+}
+
 /// A revoked binding retains its existing capacity slot until final close.
 /// Only the admitted Commit can inherit teardown, never a later caller.
 #[derive(Default)]
 pub(crate) struct Retirement {
-    waiting: bool,
-    /// Public revocation promises prompt detach even when closing a large
-    /// SQLite file takes time. Internal closes can still finish inline.
-    pub(crate) deferred: bool,
+    cleanup: Cleanup,
+    /// Public revocation always has a nonzero ticket, even after detach
+    /// consumes the staged knowledge. Internal closes can finish inline.
     pub(crate) ticket: u64,
     pub(crate) staged: Option<layerfs_protocol::daemon::CommitKnowledge>,
-    finish: Option<Finish>,
     pub(crate) detached: Option<Box<layerfs_protocol::daemon::Reply>>,
     pub(crate) failure: Option<String>,
+}
+
+/// The kernel identifies an Attach. Only Commit has subphases. Failure
+/// provenance affects diagnostics, never admission: even a conflict with
+/// no publication can fail locally while invalidating the mounted view.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Work {
+    Idle,
+    Commit(&'static str),
+    Mount,
+    Broken { local: bool },
 }
 
 pub(crate) struct Binding {
@@ -40,17 +59,12 @@ pub(crate) struct Binding {
     pub kernel: Kernel,
     pub workspace: Arc<BoundWorkspace>,
     pub snapshot: BranchSnapshot,
-    pub activity: Activity,
-    /// The phase of the admitted operation `activity` names (`attach`;
-    /// `flush`, `drain`, `publish`, `invalidate`; `close`), empty when none
-    /// runs.
-    pub phase: &'static str,
-    /// When `activity` began, in ms since the epoch.
+    pub(super) work: Work,
     pub since_ms: i64,
     pub epoch: u64,
     pub published: Option<CommitOutcome>,
     /// The last admitted Attach asked for the kernel writeback cache: its
-    /// Commits, status and normal unmount drain first.
+    /// Commit and status drain first.
     pub writeback: bool,
     /// A kernel connection or export ever served this binding: until then
     /// its overlay holds only what its bind wrote.
@@ -74,31 +88,46 @@ pub(super) fn broken(cause: String) -> Failure {
 impl Binding {
     /// Checked with the registry lock held through the movement of the
     /// kernel owner and revoke(), which consumes the staged ticket.
-    pub(crate) fn check_detach(&self, ticket: Option<u64>) -> Result<(), Failure> {
-        let staged = self.retirement.as_ref().filter(|r| r.staged.is_some());
-        if staged.map(|r| r.ticket) != ticket {
-            return Err(Failure::Rejected(
+    pub(crate) fn check_detach(
+        &self,
+        ticket: u64,
+    ) -> Result<&layerfs_protocol::daemon::CommitKnowledge, Failure> {
+        self.retirement
+            .as_ref()
+            .filter(|r| r.ticket == ticket)
+            .and_then(|r| r.staged.as_ref())
+            .ok_or(Failure::Rejected(
                 ControlCode::Invalid,
                 "stale detach ticket",
-            ));
-        }
-        Ok(())
+            ))
     }
 
-    pub(crate) fn revoke(&mut self) {
+    pub(crate) fn revoke(&mut self) -> &mut Retirement {
         self.workspace.revoke_publication();
+        let committing = matches!(self.work, Work::Commit(_));
+        self.enter(Work::Mount);
+        self.epoch = self.epoch.saturating_add(1);
         let retired = self.retirement.get_or_insert(Retirement {
-            waiting: self.activity == Activity::Committing,
+            cleanup: if committing {
+                Cleanup::Committing
+            } else {
+                Cleanup::Ready
+            },
             ..Retirement::default()
         });
         retired.staged = None;
-        self.enter(Activity::Closing);
+        retired
+    }
+
+    pub(super) fn retain_custody(&mut self) {
+        self.enter(Work::Broken {
+            local: self.published.is_some(),
+        });
         self.epoch = self.epoch.saturating_add(1);
     }
 
     /// Why this Workspace is broken, if it is: a failed kernel request
-    /// stopped its FUSE mount, or its overlay failed for good. Only a
-    /// discarding or forced unmount ends it.
+    /// stopped its FUSE mount, or its overlay failed for good.
     pub(crate) fn broken(&self) -> Option<String> {
         if let Some(retired) = &self.retirement {
             if retired.failure.is_some()
@@ -128,19 +157,31 @@ impl Binding {
         }
         self.kernel.stopped_by().or_else(|| self.workspace.broken())
     }
-    /// Enters `activity` at its first phase; its start time moves only when
-    /// the activity changes.
-    pub(super) fn enter(&mut self, activity: Activity) {
-        if self.activity != activity {
+    pub(super) fn enter(&mut self, work: Work) {
+        if self.work != work {
             self.since_ms = now_ms();
         }
-        self.activity = activity;
-        self.phase = match activity {
-            Activity::Attaching => "attach",
-            Activity::Committing => "flush",
-            Activity::Closing => "close",
+        self.work = work;
+    }
+
+    pub(super) fn activity(&self) -> Activity {
+        match self.work {
+            Work::Idle => Activity::Idle,
+            Work::Commit(_) => Activity::Committing,
+            Work::Mount if matches!(self.kernel, Kernel::Attaching) => Activity::Attaching,
+            Work::Mount => Activity::Closing,
+            Work::Broken { local: true } => Activity::LocalFailure,
+            Work::Broken { local: false } => Activity::Uncertain,
+        }
+    }
+
+    pub(super) fn phase(&self) -> &'static str {
+        match self.work {
+            Work::Commit(phase) => phase,
+            Work::Mount if matches!(self.kernel, Kernel::Attaching) => "attach",
+            Work::Mount => "close",
             _ => "",
-        };
+        }
     }
 }
 /// This moment in ms since the epoch (0 before it).
@@ -267,7 +308,7 @@ impl Service {
         let workspace = {
             let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
             let value = bound(&entries, token)?;
-            if value.retirement.is_some() || value.activity == Activity::Closing {
+            if value.retirement.is_some() || value.activity() == Activity::Closing {
                 return Err(Failure::Rejected(ControlCode::Busy, "Workspace is closing"));
             }
             value.workspace.clone()
@@ -302,10 +343,9 @@ impl Service {
     pub(super) fn is_ending(&self) -> bool {
         self.ending.load(Ordering::Acquire)
     }
-    pub(super) fn admit(
+    pub(super) fn admit_commit(
         &self,
         token: WorkspaceToken,
-        activity: Activity,
     ) -> Result<Arc<BoundWorkspace>, Failure> {
         let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
         let value = bound_mut(&mut entries, token)?;
@@ -313,7 +353,7 @@ impl Service {
             return Err(broken(cause));
         }
         idle(value)?;
-        value.enter(activity);
+        value.enter(Work::Commit("flush"));
         value.epoch = value.epoch.saturating_add(1);
         Ok(value.workspace.clone())
     }
@@ -378,9 +418,9 @@ impl Service {
             let mut closing = std::mem::take(&mut *entries);
             closing.retain(|id, entry| {
                 let keep = matches!(entry, Entry::Bound(binding)
-                if binding.activity == Activity::Committing
+                if matches!(binding.work, Work::Commit(_))
                     || binding.retirement.as_ref().is_some_and(|r| {
-                        r.waiting || r.detached.is_some()
+                        matches!(r.cleanup, Cleanup::Committing) || r.detached.is_some()
                     }));
                 if keep {
                     entries.insert(*id, std::mem::replace(entry, Entry::Binding));
@@ -419,13 +459,7 @@ impl Service {
             }
         }
         binding.kernel = Kernel::Retained(Box::new(kept));
-        let activity = if binding.published.is_some() {
-            Activity::LocalFailure
-        } else {
-            Activity::Uncertain
-        };
-        binding.enter(activity);
-        binding.epoch = binding.epoch.saturating_add(1);
+        binding.retain_custody();
     }
 
     /// After confirmed detach, give the terminal operation to the Commit
@@ -433,6 +467,7 @@ impl Service {
     pub(crate) fn after_detach(
         &self,
         token: WorkspaceToken,
+        inline: bool,
         pending: Success,
         finish: impl FnOnce(&Service) -> Result<Success, Failure> + Send + 'static,
     ) -> Result<Success, Failure> {
@@ -442,20 +477,21 @@ impl Service {
             drop(entries);
             return finish(self);
         };
+        let inherited = matches!(retired.cleanup, Cleanup::Committing);
         // The FUSE session already released the directory. Retain a path
         // reservation while a Commit might still perform path-based I/O.
         // NFS releases it itself after its export has shut down.
         #[cfg(target_os = "linux")]
-        if !retired.waiting && matches!(binding.kernel, Kernel::Leaving(_)) {
+        if !inherited && matches!(binding.kernel, Kernel::Leaving(_)) {
             binding.target = None;
         }
-        if !retired.deferred && !retired.waiting && !binding.workspace.cleanup_may_block() {
-            drop(entries);
-            return finish(self);
-        }
         retired.detached = Some(Box::new(pending.reply.clone()));
-        retired.finish = Some(Box::new(finish));
-        let inherited = retired.waiting;
+        if inline && !inherited && !binding.workspace.cleanup_may_block() {
+            drop(entries);
+            return finish(self)
+                .inspect_err(|err| self.retirement_failed(token, err.wire().detail));
+        }
+        retired.cleanup = Cleanup::Pending(Box::new(finish));
         drop(entries);
         if !inherited {
             // A running maintenance step can own the overlay mutex. At most
@@ -493,13 +529,18 @@ impl Service {
             ))?;
         let workspace = binding.workspace.clone();
         drop(entries);
-        self.after_detach(token, Success::reply(pending.clone()), move |service| {
-            workspace.close().map_err(|error| match error {
-                crate::store::CloseError::Intent(error) => Failure::History(error),
-                _ => Failure::Rejected(ControlCode::Failed, "release ownership changed"),
-            })?;
-            service.depart(token, Success::reply(pending), true)
-        })
+        self.after_detach(
+            token,
+            false,
+            Success::reply(pending.clone()),
+            move |service| {
+                workspace.close().map_err(|error| match error {
+                    crate::store::CloseError::Intent(error) => Failure::History(error),
+                    _ => Failure::Rejected(ControlCode::Failed, "release ownership changed"),
+                })?;
+                service.depart(token, Success::reply(pending), true)
+            },
+        )
     }
 
     fn finish_retirement(&self, token: WorkspaceToken) {
@@ -508,32 +549,38 @@ impl Service {
             return;
         };
         let Some(retired) = &mut binding.retirement else {
+            // Only an unsettled Commit can arrive before revocation.
+            binding.retain_custody();
             return;
         };
-        retired.waiting = false;
-        let finish = retired.finish.take();
+        let Cleanup::Pending(finish) = std::mem::take(&mut retired.cleanup) else {
+            // Commit ended first. Detach now owns the close.
+            return;
+        };
         #[cfg(target_os = "linux")]
-        if finish.is_some() && matches!(binding.kernel, Kernel::Leaving(_)) {
+        if matches!(binding.kernel, Kernel::Leaving(_)) {
             binding.target = None;
         }
         drop(entries);
-        if let Some(finish) = finish {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.guard_custody(token, || finish(self))
-            }));
-            let detail = match result {
-                Ok(Ok(_)) => return,
-                Ok(Err(error)) => error.wire().detail,
-                Err(_) => "deferred cleanup panicked".into(),
-            };
-            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            if let Ok(binding) = bound_mut(&mut entries, token) {
-                if let Some(retired) = &mut binding.retirement {
-                    if !binding.workspace.release_pending() {
-                        retired.detached = None;
-                    }
-                    retired.failure = Some(detail);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.guard_custody(token, || finish(self))
+        }));
+        let detail = match result {
+            Ok(Ok(_)) => return,
+            Ok(Err(error)) => error.wire().detail,
+            Err(_) => "deferred cleanup panicked".into(),
+        };
+        self.retirement_failed(token, detail);
+    }
+
+    fn retirement_failed(&self, token: WorkspaceToken, detail: String) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(binding) = bound_mut(&mut entries, token) {
+            if let Some(retired) = &mut binding.retirement {
+                if !binding.workspace.release_pending() {
+                    retired.detached = None;
                 }
+                retired.failure = Some(detail);
             }
         }
     }
@@ -595,19 +642,8 @@ impl Service {
                 helper_ended: false,
             }));
         }
-        if matches!(
-            binding.activity,
-            Activity::Committing | Activity::Attaching | Activity::Closing
-        ) {
-            // Forced admission requires `(LocalFailure, Some(published))` or
-            // `(Uncertain, _)`: never set `LocalFailure` without publication.
-            let activity = if binding.published.is_some() {
-                Activity::LocalFailure
-            } else {
-                Activity::Uncertain
-            };
-            binding.enter(activity);
-            binding.epoch = binding.epoch.saturating_add(1);
+        if matches!(binding.work, Work::Commit(_) | Work::Mount) {
+            binding.retain_custody();
         }
     }
 }
@@ -622,28 +658,9 @@ pub(super) struct CommitGuard<'a> {
 
 impl Drop for CommitGuard<'_> {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
+        if self.armed {
+            self.service.finish_retirement(self.token);
         }
-        let mut entries = self
-            .service
-            .entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let Ok(binding) = bound_mut(&mut entries, self.token) else {
-            return;
-        };
-        if binding.retirement.is_none() {
-            binding.enter(if binding.published.is_some() {
-                Activity::LocalFailure
-            } else {
-                Activity::Uncertain
-            });
-            binding.epoch = binding.epoch.saturating_add(1);
-            return;
-        }
-        drop(entries);
-        self.service.finish_retirement(self.token);
     }
 }
 
@@ -678,9 +695,9 @@ impl Drop for CustodyGuard<'_> {
 }
 
 pub(super) fn idle(value: &Binding) -> Result<(), Failure> {
-    match value.activity {
-        Activity::Idle => Ok(()),
-        Activity::Uncertain | Activity::LocalFailure => Err(Failure::Custody(Box::new(
+    match value.work {
+        Work::Idle => Ok(()),
+        Work::Broken { .. } => Err(Failure::Custody(Box::new(
             layerfs_protocol::daemon::ControlRefusal {
                 code: ControlCode::Unknown,
                 phase: "admission".into(),

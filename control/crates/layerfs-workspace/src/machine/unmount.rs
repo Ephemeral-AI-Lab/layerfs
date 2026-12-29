@@ -74,7 +74,7 @@ fn unmount_inner(
         if let Some((store, handed)) = reclaim_if_gone(host, &directory, |record| {
             record.store() == Some(host.store.as_str()) && record.path() == Some(path)
         })? {
-            return values::unmounted_reclaimed(&store, &handed);
+            return Ok(values::unmounted_reclaimed(&store, &handed));
         }
     }
     use layerfs_sandbox::record::{discovery, unmount_guard};
@@ -102,7 +102,7 @@ fn unmount_inner(
             }
             let forgotten = discovery::forget_orphan_held(host, path, true, &directory, turn)?;
             return match forgotten {
-                true => values::unmounted(&Unmounted::Closed),
+                true => Ok(values::unmounted(&Unmounted::Closed)),
                 false => Err(refusal),
             };
         }
@@ -145,7 +145,7 @@ fn unmount_inner(
         }
         match discovery::recovery_status(&state, token, remaining()?)? {
             None => {
-                unmount_guard::terminalize_missing(&state, path, target, deadline)?;
+                unmount_guard::terminalize_missing(&state, path, token, deadline)?;
                 return prior()?.as_ref().map_or_else(
                     || Err(layerfs_home::reply::outcome::refused("NotMounted", path)),
                     unmount_guard::repeat,
@@ -165,7 +165,7 @@ fn unmount_inner(
                         workspace(control).resume_release(token)
                     })?
                     .map_err(refusal::failure)?;
-                unmount_guard::terminalize_missing(&state, path, target, deadline)?;
+                unmount_guard::terminalize_missing(&state, path, token, deadline)?;
                 return prior()?
                     .as_ref()
                     .map_or_else(|| unmount_guard::repeat(value), unmount_guard::repeat);
@@ -195,7 +195,7 @@ fn unmount_inner(
             }
             _ => {}
         }
-        if staged.is_none() && !unmount_guard::admits(value, true) {
+        if staged.is_none() && !unmount_guard::admits(value) {
             return unmount_guard::repeat(value);
         }
     }
@@ -208,7 +208,7 @@ fn unmount_inner(
         (value, _) => {
             if let Some(value) = value? {
                 let proven = staged.is_some() && value.get_text("attempt") == staged;
-                if !proven && !unmount_guard::admits(&value, true) {
+                if !proven && !unmount_guard::admits(&value) {
                     return unmount_guard::repeat(&value);
                 }
             }
@@ -229,7 +229,7 @@ fn unmount_inner(
         ));
     }
     let wsid = layerfs_protocol::sdk::hex(&token.workspace.to_bytes());
-    let mut attempt = unmount_guard::begin(&state, token, path, true)?;
+    let mut attempt = unmount_guard::begin(&state, token, path)?;
     drop(guard);
     // The reserved slot serves one operation per connection. Release it
     // while stopping the command groups. Only a positive acknowledgement
@@ -275,7 +275,7 @@ fn unmount_inner(
     let mut detach_recorded = false;
     let mut sent = false;
     let mut unanswered = false;
-    let outcome = (|| {
+    let outcome: Outcome = (|| {
         let result = state.controls.dial().recovery(remaining()?, |control| {
             unmount_guard::detaching(&mut attempt)?;
             detach_recorded = true;
@@ -299,7 +299,7 @@ fn unmount_inner(
             }
             refusal::failure(failure)
         };
-        values::unmounted(&result.map_err(answered)?)
+        Ok(values::unmounted(&result.map_err(answered)?))
     })();
     let outcome = match outcome {
         // Only an admission refusal may be folded: the daemon answers

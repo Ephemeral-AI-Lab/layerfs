@@ -1,24 +1,13 @@
-//! Copied mount namespaces and normal unmount (issues #426, #460).
-//!
-//! Real kernel mount, staging, hook-free. After Attach, `unshare -m` makes a
-//! second mount namespace that holds a copy of the Workspace mount, the way an
-//! engine or VM agent outside a Sandbox can. The daemon's plain detach then
-//! succeeds in its own namespace while the superblock lives on in the copy.
-//! Removing the private mount directory before joining detaches the copy too,
-//! ending the connection without an abort. If removal is denied, the bounded
-//! Join wait and its single abort remain the fallback, with original failures
-//! retained through later operations.
-//!
-//! The safety rule of `support/fusectl.rs` binds this file: nothing here
-//! writes under `/sys/fs/fuse/connections` or reads another connection.
+//! ForceUnmount with a real FUSE connection and a private copy of the mount.
+//! The abort precedes the drain and detach. A failed write or a receiver
+//! that will not join must leave the mount in place with the original facts.
+//! Only the product writes its own abort control (see support/kernel/fusectl.rs).
 #![cfg(target_os = "linux")]
 #[path = "../support/kernel/abort_write.rs"]
 mod abort_write;
 #[path = "../support/kernel/directory_remove.rs"]
 mod directory_remove;
-#[allow(dead_code)]
-#[path = "../support/kernel/fusectl.rs"]
-mod fusectl;
+use mounted::fusectl;
 #[path = "../support/kernel/hold_loop.rs"]
 mod hold_loop;
 #[allow(dead_code)]
@@ -35,8 +24,7 @@ mod mounted;
 mod rig;
 use layerfs_daemon::workspace::Failure;
 use layerfs_protocol::daemon::{
-    AbortDisposition, CommitKnowledge, DetachDisposition, Reply, Request, TeardownStage,
-    UnmountControl,
+    AbortDisposition, CommitKnowledge, DetachDisposition, Reply, TeardownStage,
 };
 use mounted::{mount_entry, until};
 use rig::{root, Rig};
@@ -54,8 +42,7 @@ static MOUNTS: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 /// Every bounded readiness or completion observation of the test.
 const WAIT: Duration = Duration::from_secs(5);
-/// The bounded waits of a teardown that is staged so that it cannot drain:
-/// long enough for the loops that do end, short because each is waited out.
+/// Deadline for the deliberately held receiver.
 const DRAIN_WAIT: Duration = Duration::from_millis(400);
 
 /// Runs in its own private copy of the mount namespace, so it holds a copy of
@@ -135,7 +122,7 @@ impl Drop for Copy {
 }
 
 #[test]
-fn a_normal_unmount_retires_a_copied_mount_before_join_without_abort() {
+fn force_retires_a_copied_mount_after_aborting_the_connection() {
     let _mounts = MOUNTS.read().unwrap();
     fusectl::mount();
     let rig = Rig::new("stalled-join");
@@ -145,16 +132,17 @@ fn a_normal_unmount_retires_a_copied_mount_before_join_without_abort() {
     let connection = fusectl::own(&ready);
     let mut copy = Copy::spawn(root(&ready));
 
-    // The directory removal retires the copied mount before the join barrier.
-    let done = match rig.harness.try_unmount(token) {
-        Ok(done) => done,
-        Err(failure) => panic!("normal unmount of a copied mount: {failure:?}"),
+    let done = rig.harness.try_unmount(token).unwrap();
+    let Reply::ForceUnmounted(receipt) = done.reply else {
+        panic!("expected forced teardown");
     };
-    println!("STALLED plain unmount={:?}", done.reply);
-    assert_eq!(done.reply, Reply::Unmounted(token));
+    assert_eq!(receipt.token, token);
+    assert_eq!(receipt.outcome.facts.abort, AbortDisposition::Written);
+    assert_eq!(receipt.outcome.facts.detach, DetachDisposition::Detached);
     let drained = done.kernel.as_ref().expect("drain receipt");
-    assert!(drained.forced.is_none(), "unexpected abort: {drained:?}");
-    assert!(drained.clean(), "{drained:?}");
+    assert!(drained.removed.is_ok(), "{drained:?}");
+    assert_eq!(drained.work.active, 0);
+    assert_eq!(drained.work.retained, 0);
     assert!(
         mount_entry(&ready.directory).is_none(),
         "the daemon's mount row remains"
@@ -189,14 +177,10 @@ fn rejected_abort(errno: Option<u32>, disposition: AbortDisposition, detail: &st
     let (send, receive) = mpsc::channel();
     let hold = errno.is_none().then(hold_loop::pause);
     let thread = thread::spawn(move || {
-        directory_remove::deny();
         if let Some(errno) = errno {
             abort_write::deny_write(descriptor, errno);
         }
-        let result = service.execute_control(&Request::Unmount(UnmountControl {
-            token,
-            discard: true,
-        }));
+        let result = service.unmount(token);
         send.send(result).unwrap();
     });
     let result = receive.recv_timeout(Duration::from_secs(15)).unwrap();
@@ -207,8 +191,7 @@ fn rejected_abort(errno: Option<u32>, disposition: AbortDisposition, detail: &st
     };
     // Capture later replies before releasing the copied mount. No operation
     // may retry the denied write or infer success from a later observation.
-    let again = rig.harness.try_unmount(token);
-    let forced = rig.harness.try_force(token, false);
+    let forced = rig.harness.try_unmount(token);
     let evidence = rig.harness.service.retained_kernel(token).unwrap().unwrap();
     if hold.is_some() {
         // A stalled Join alone cannot establish that the abort really ran.
@@ -221,6 +204,14 @@ fn rejected_abort(errno: Option<u32>, disposition: AbortDisposition, detail: &st
     drop(hold);
     assert!(copy.leave());
     drop(copy);
+    // Neither a failed abort nor an incomplete drain authorizes detach.
+    // Release the fixture's own mount before stopping the retained service.
+    assert!(mount_entry(&ready.directory).is_some());
+    assert!(Command::new("umount")
+        .arg(&ready.directory)
+        .status()
+        .unwrap()
+        .success());
     until("retained connection loops joined", || {
         let work = rig.harness.status(token).kernel.unwrap().work.unwrap();
         work.loops_configured != 0 && work.loops_joined == work.loops_configured
@@ -237,19 +228,17 @@ fn rejected_abort(errno: Option<u32>, disposition: AbortDisposition, detail: &st
     assert_eq!(custody.stage, stage, "{custody:?}");
     let facts = custody.forced.as_ref().expect("attempted abort facts");
     assert_eq!(facts.abort, disposition);
-    assert_eq!(facts.detach, DetachDisposition::Detached);
+    assert_eq!(facts.detach, DetachDisposition::NotAttempted);
     assert_eq!(facts.commit, CommitKnowledge::Absent);
     assert_eq!(facts.fenced, 0);
     assert!(custody.detail.contains(detail), "{custody:?}");
     assert!(evidence.contains("forced: Some(Forced"), "{evidence}");
-    for result in [again, forced] {
-        let Err(Failure::Retained(later)) = result else {
-            panic!("retained custody changed: {result:?}");
-        };
-        assert_eq!(later.stage, custody.stage);
-        assert_eq!(later.detail, custody.detail);
-        assert_eq!(later.forced, custody.forced);
-    }
+    let Err(Failure::Retained(later)) = forced else {
+        panic!("retained custody changed: {forced:?}");
+    };
+    assert_eq!(later.stage, custody.stage);
+    assert_eq!(later.detail, custody.detail);
+    assert_eq!(later.forced, custody.forced);
 }
 
 #[test]
@@ -302,16 +291,10 @@ fn later_failure(stage: TeardownStage) {
     }
     drop(operation);
     let service = rig.harness.service.clone();
-    let result = thread::spawn(move || {
-        directory_remove::deny();
-        service.execute_control(&Request::Unmount(UnmountControl {
-            token,
-            discard: true,
-        }))
-    })
-    .join()
-    .unwrap();
-    let again = rig.harness.try_force(token, false);
+    let result = thread::spawn(move || service.unmount(token))
+        .join()
+        .unwrap();
+    let again = rig.harness.try_unmount(token);
     assert!(copy.leave());
     drop(copy);
     rig.harness.stop_retained();
@@ -319,12 +302,12 @@ fn later_failure(stage: TeardownStage) {
     rig.fixture.cleanup();
     if stage == TeardownStage::Revoke {
         // #469: the panic broke the Workspace, whose kernel references go
-        // with its file, so the discarding unmount ends it; nothing is left
+        // with its file, so the forced unmount ends it; nothing is left
         // to force.
         let Ok(done) = result else {
             panic!("expected the broken Workspace to end: {result:?}");
         };
-        assert_eq!(done.reply, Reply::Unmounted(token));
+        assert!(matches!(done.reply, Reply::ForceUnmounted(done) if done.token == token));
         assert!(again.is_err(), "{again:?}");
         return;
     }
@@ -347,7 +330,7 @@ fn later_failure(stage: TeardownStage) {
 }
 
 #[test]
-fn a_stalled_unmount_of_a_workspace_broken_before_revoke_ends_it() {
+fn force_ends_a_workspace_broken_before_revoke() {
     later_failure(TeardownStage::Revoke);
 }
 
@@ -357,13 +340,17 @@ fn stalled_abort_facts_survive_close_failure() {
 }
 
 #[test]
-fn stalled_abort_facts_survive_a_second_drain_stop() {
+fn abort_facts_survive_a_receiver_that_will_not_join() {
     let _mounts = MOUNTS.write().unwrap();
-    rejected_abort(None, AbortDisposition::Written, "Some(Written)");
+    rejected_abort(
+        None,
+        AbortDisposition::Written,
+        "forced drain stopped at Join",
+    );
 }
 
 #[test]
-fn a_failed_directory_removal_survives_the_successful_abort_fallback() {
+fn a_failed_directory_removal_survives_a_successful_forced_detach() {
     let _mounts = MOUNTS.read().unwrap();
     fusectl::mount();
     let rig = Rig::with_drain_wait("stalled-removal-error", DRAIN_WAIT);
@@ -374,15 +361,12 @@ fn a_failed_directory_removal_survives_the_successful_abort_fallback() {
     let service = rig.harness.service.clone();
     let done = thread::spawn(move || {
         directory_remove::deny();
-        service.execute_control(&Request::Unmount(UnmountControl {
-            token,
-            discard: true,
-        }))
+        service.unmount(token)
     })
     .join()
     .unwrap()
     .unwrap();
-    assert_eq!(done.reply, Reply::Unmounted(token));
+    assert!(matches!(done.reply, Reply::ForceUnmounted(done) if done.token == token));
     let drained = done.kernel.as_ref().expect("drain receipt");
     assert_eq!(
         drained.removed.as_ref().unwrap_err().raw_os_error(),

@@ -9,7 +9,7 @@ use crate::sdk::support;
 use layerfs_content::filesystem::PathName;
 use layerfs_daemon::workspace::Service;
 use layerfs_history::{BranchId, HistoryName, LayerStackId, WorkspaceId};
-use layerfs_protocol::daemon::{CommitControl, Reply, Request, UnmountControl};
+use layerfs_protocol::daemon::{CommitControl, Reply, Request};
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_vfs::{Operation, Outcome, Position, Time};
 use std::{fs, sync::Barrier};
@@ -138,10 +138,7 @@ fn commit_together(
     for token in tokens {
         fixture
             .service
-            .execute_control(&Request::Unmount(UnmountControl {
-                token: *token,
-                discard: true,
-            }))
+            .execute_control(&Request::ReleaseUnattached(*token))
             .unwrap();
     }
     replies
@@ -266,12 +263,7 @@ fn unmount_during_capture_retires_on_return_and_unwind() {
         let service = &fixture.service;
         if let Some(stale) = previous.replace(token) {
             assert_ne!(stale, token);
-            assert!(service
-                .execute_control(&Request::ForceUnmount {
-                    token: stale,
-                    relinquish_unknown: true,
-                })
-                .is_err());
+            assert!(service.unmount(stale).is_err());
             assert!(service.operation(token).is_ok());
         }
         let (entered, held) = mpsc::channel();

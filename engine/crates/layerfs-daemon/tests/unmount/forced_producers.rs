@@ -340,7 +340,7 @@ impl Fx {
         let flat = model::canonical(operation.client(), root);
         assert!(operation.ports().failure().unwrap().is_none());
         drop(operation);
-        let closed = self.harness.try_unmount(token).unwrap();
+        let closed = self.harness.release(token).unwrap();
         assert_eq!(closed.reply, Reply::Unmounted(token));
         flat
     }
@@ -451,17 +451,7 @@ fn departed(
     assert!(mount_entry(directory).is_none());
     assert!(!Path::new(directory).exists());
     within("own connection directory removed", || !connection.exists());
-    for request in [
-        Request::ForceUnmount {
-            token,
-            relinquish_unknown: true,
-        },
-        Request::Unmount(layerfs_protocol::daemon::UnmountControl {
-            token,
-            discard: true,
-        }),
-        Request::Status(token),
-    ] {
+    for request in [Request::RevokeForUnmount(token), Request::Status(token)] {
         assert!(
             matches!(
                 harness.service.execute_control(&request),

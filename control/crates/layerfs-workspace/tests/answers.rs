@@ -290,6 +290,7 @@ fn a_kept_bind_after_a_refused_writeback_attach_names_the_workspace() {
     assert_eq!(released, refused(true));
     let kept = still_bound(refused(false), "box", &bound);
     assert_eq!(kept.code, "Unsupported");
+    assert!(kept.message.contains("release failed"));
     let id = "ab".repeat(32);
     assert!(
         kept.message
@@ -305,6 +306,7 @@ fn a_kept_bind_after_a_refused_writeback_attach_names_the_workspace() {
     // the host environment is never removed: its refusal names no such fix
     // and says its daemon releases the Workspace only when it exits
     let host = still_bound(refused(false), "host", &bound);
+    assert!(host.message.contains("release failed"));
     assert_eq!(host.detail.get_text("fix"), None, "{host:?}");
     assert!(
         host.message.contains("stays bound in the host environment")
@@ -433,7 +435,7 @@ fn unmount_preserves_an_unknown_commit_with_or_without_kernel_facts() {
             cleanup: ForcedCleanup::Gone,
         })),
     ] {
-        let answer = answers::unmounted(&unmounted(&result).unwrap());
+        let answer = answers::unmounted(&unmounted(&result));
         assert_eq!(answer.get_text("commit"), Some("unknown"));
         assert_eq!(
             answer.get_text("warning"),
@@ -503,7 +505,7 @@ fn logical_detach_reports_pending_cleanup_and_unknown_publication() {
     use layerfs_protocol::daemon::CommitKnowledge;
     use layerfs_sandbox::Unmounted;
     use layerfs_workspace::machine::values::unmounted;
-    let raw = unmounted(&Unmounted::Pending(CommitKnowledge::Unknown)).unwrap();
+    let raw = unmounted(&Unmounted::Pending(CommitKnowledge::Unknown));
     let answer = answers::unmounted(&raw);
     assert_eq!(answer.get_text("cleanup"), Some("held"));
     assert_eq!(answer.get_text("commit"), Some("unknown"));

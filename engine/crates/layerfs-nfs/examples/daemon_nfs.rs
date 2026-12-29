@@ -7,7 +7,7 @@
 //! Workspace control requests the daemon's control connection answers:
 //! Mount and Attach (`BOUND`, `READY <port> <dir>`); the client mount, flush
 //! and unmount are the helpers named by `LAYERFS_NFS_MOUNT`,
-//! `LAYERFS_NFS_FLUSH`, `LAYERFS_NFS_UNMOUNT` and `LAYERFS_NFS_FORCE`
+//! `LAYERFS_NFS_FLUSH` and `LAYERFS_NFS_FORCE`
 //! (`{port}`, `{export}`, `{dir}` replaced), as in the daemon; the mount
 //! helper must mount `127.0.0.1:{export}`, the only path the export accepts.
 //! `LAYERFS_NFS_LOOKUPS` sets the export's reference bound. Then, whenever a trigger file appears:
@@ -15,13 +15,13 @@
 //! holdings (`STATUS …`); `<work-dir>.commit` runs a control Commit
 //! (`COMMITTED …`) and serves an independent view of the committed Branch
 //! read-only on `<view-port>` (`VIEW …`); `<work-dir>.unmount` runs a
-//! control Unmount without discard (`UNMOUNT …`), and on success stops.
+//! ticketed unmount that discards uncommitted changes, then stops on success.
 #[allow(dead_code)]
 #[path = "../tests/support/rig.rs"]
 mod rig;
 use layerfs_daemon::workspace::{ExportServing, ExportServingConfig, Helper, Mounter};
 use layerfs_history::WorkspaceId;
-use layerfs_protocol::daemon::{CommitControl, Reply, Request, UnmountControl};
+use layerfs_protocol::daemon::{CommitControl, Reply, Request};
 use std::{net::TcpListener, path::PathBuf, sync::Arc, time::Duration};
 
 fn main() {
@@ -47,9 +47,6 @@ fn main() {
     };
     if let Some(mount) = helper("LAYERFS_NFS_MOUNT") {
         mounter.mount = mount;
-    }
-    if let Some(unmount) = helper("LAYERFS_NFS_UNMOUNT") {
-        mounter.unmount = unmount;
     }
     if let Some(force) = helper("LAYERFS_NFS_FORCE") {
         mounter.force = force;
@@ -144,13 +141,10 @@ fn main() {
         if trigger("unmount").exists() {
             drop(std::fs::remove_file(trigger("unmount")));
             let held = service.export_held(token);
-            match service.execute_control(&Request::Unmount(UnmountControl {
-                token,
-                discard: false,
-            })) {
+            match service.unmount(token) {
                 Ok(success) => {
                     println!("UNMOUNT {:?} held_before={held:?}", success.reply);
-                    if matches!(success.reply, Reply::Unmounted(_)) {
+                    if matches!(success.reply, Reply::ForceUnmounted(_)) {
                         break;
                     }
                 }

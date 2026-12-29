@@ -16,7 +16,7 @@ mod support;
 use layerfs_content::filesystem::PathName;
 use layerfs_daemon::workspace::Service;
 use layerfs_history::{BranchId, HistoryName, LayerStackId, WorkspaceId};
-use layerfs_protocol::daemon::{CommitControl, Reply, Request, UnmountControl, WorkspaceToken};
+use layerfs_protocol::daemon::{CommitControl, Reply, Request, WorkspaceToken};
 use layerfs_vfs::{Operation, Outcome, Position, Time};
 use std::time::{Duration, Instant};
 
@@ -61,13 +61,7 @@ fn fixture(label: &str) -> Fixture {
     Fixture { sdk, service }
 }
 
-/// Mounts Workspace `id` on the lane and writes a new `SIZE`-byte file
-/// `/new<id>.bin` through the daemon's operation, without committing.
-fn written(fixture: &Fixture, id: u8) -> WorkspaceToken {
-    written_of(fixture, id, SIZE / WRITE)
-}
-
-/// `written` with a file of `writes` windows.
+/// Mounts and writes a file of the requested number of windows.
 fn written_of(fixture: &Fixture, id: u8, writes: usize) -> WorkspaceToken {
     workload(fixture, id, writes, 1)
 }
@@ -100,10 +94,6 @@ fn workload(fixture: &Fixture, id: u8, writes: usize, files: usize) -> Workspace
     };
     write_overlay(fixture, token, id, writes, files);
     token
-}
-
-fn write_file(fixture: &Fixture, token: WorkspaceToken, id: u8, writes: usize) {
-    write_overlay(fixture, token, id, writes, 1);
 }
 
 fn write_overlay(fixture: &Fixture, token: WorkspaceToken, id: u8, writes: usize, files: usize) {
@@ -207,13 +197,9 @@ fn an_unmount_after_a_commit_runs_none_of_its_reclamation() {
         answered,
         "the Status probe ran queued reclamation (jobs, rows)"
     );
-    // The checked unmount: its dirty check is the first job after the Commit.
     let closed = fixture
         .service
-        .execute_control(&Request::Unmount(UnmountControl {
-            token,
-            discard: false,
-        }))
+        .execute_control(&Request::ReleaseUnattached(token))
         .unwrap();
     assert_eq!(closed.reply, Reply::Unmounted(token));
     drop(closed);
@@ -256,117 +242,10 @@ fn a_released_hold_hands_the_queue_to_the_reclaim_thread() {
     drop(operation);
     let closed = fixture
         .service
-        .execute_control(&Request::Unmount(UnmountControl {
-            token,
-            discard: false,
-        }))
+        .execute_control(&Request::ReleaseUnattached(token))
         .unwrap();
     assert_eq!(closed.reply, Reply::Unmounted(token));
     drop(closed);
-    fixture.cleanup();
-}
-
-fn unmount(fixture: &Fixture, token: WorkspaceToken, discard: bool) -> Reply {
-    fixture
-        .service
-        .execute_control(&Request::Unmount(UnmountControl { token, discard }))
-        .unwrap()
-        .reply
-}
-
-#[test]
-fn unmount_names_captured_and_later_paths_and_says_the_list_may_be_short() {
-    let fixture = fixture("unmount-captured");
-    let token = written_of(&fixture, 85, 1);
-    let operation = fixture.service.operation(token).unwrap();
-    let route = operation.workspace().route();
-    let capture = operation.overlay().capture(route).unwrap();
-
-    let Reply::Dirty(report) = unmount(&fixture, token, false) else {
-        panic!("an in-flight capture was closed as clean");
-    };
-    assert_eq!(report.paths, vec!["/new85.bin".to_owned()], "{report:?}");
-    assert!(report.truncated, "{report:?}");
-
-    write_file(&fixture, token, 86, 1);
-    let Reply::Dirty(report) = unmount(&fixture, token, false) else {
-        panic!("changes after capture were closed as clean");
-    };
-    assert_eq!(
-        report.paths,
-        vec!["/new85.bin".to_owned(), "/new86.bin".to_owned()]
-    );
-    assert!(report.truncated, "{report:?}");
-
-    operation.overlay().resolve_failed(route, capture).unwrap();
-    drop(operation);
-    assert_eq!(unmount(&fixture, token, true), Reply::Unmounted(token));
-    fixture.cleanup();
-}
-
-/// A Commit that failed while an unmount held the Workspace leaves its capture
-/// folding back (`consolidating`) with the fold queued: the active counts are
-/// 0, yet the changes are there. The checked unmount refuses it, and the
-/// refusal hands the queue to the reclaim thread, so the fold does not wait
-/// for a later job.
-#[test]
-fn a_failed_commits_folding_capture_refuses_and_the_refusal_folds_it() {
-    let fixture = fixture("unmount-folding");
-    let token = written(&fixture, 83);
-    let operation = fixture.service.operation(token).unwrap();
-    let route = operation.workspace().route();
-    let roster = fixture.sdk.owner.client();
-    // The interleaving behind the review finding: another unmount's hold is
-    // live while the failed Commit resolves its capture.
-    let other = roster.hold_maintenance(route).unwrap();
-    let capture = operation.overlay().capture(route).unwrap();
-    operation.overlay().resolve_failed(route, capture).unwrap();
-    let state = operation.overlay().state(route).unwrap();
-    assert!(state.consolidating.is_some(), "{state:?}");
-    assert_eq!((state.dirty_inodes, state.dirty_directory_entries), (0, 0));
-    let held = fixture.maintenance();
-    let Reply::Dirty(report) = unmount(&fixture, token, false) else {
-        panic!("a folding capture was closed as clean");
-    };
-    assert!(report.truncated, "{report:?}");
-    assert_eq!(fixture.maintenance(), held, "held (jobs, rows)");
-    // Observations hand nothing over, so only the ending hold folds it.
-    let folded = || {
-        operation
-            .overlay()
-            .observe_state(route)
-            .unwrap()
-            .consolidating
-            .is_none()
-    };
-    drop(other);
-    until("the released hold's fold", folded);
-    // The refusal alone: a fold queued and not handed over is refused, and
-    // the refusal's own hold, ending, hands it over.
-    let capture = operation.overlay().capture(route).unwrap();
-    operation
-        .overlay()
-        .call_deferred(route, move |db| db.resolve_failed_capture(capture))
-        .unwrap();
-    std::thread::sleep(Duration::from_millis(20));
-    assert!(!folded(), "a deferred job's fold ran");
-    let before = fixture.maintenance();
-    assert!(matches!(unmount(&fixture, token, false), Reply::Dirty(_)));
-    until("the refusal's fold", folded);
-    assert!(
-        fixture.maintenance().0 > before.0,
-        "the refusal ran no step"
-    );
-    let state = operation.overlay().state(route).unwrap();
-    assert!(state.dirty_inodes > 0, "{state:?}");
-    // Folded: the report names the path again.
-    let Reply::Dirty(report) = unmount(&fixture, token, false) else {
-        panic!("the folded change was closed as clean");
-    };
-    assert_eq!(report.paths, vec!["/new83.bin".to_owned()]);
-    assert!(!report.truncated, "{report:?}");
-    drop(operation);
-    assert_eq!(unmount(&fixture, token, true), Reply::Unmounted(token));
     fixture.cleanup();
 }
 
@@ -389,7 +268,11 @@ fn an_unmount_while_the_reclaim_thread_drains_is_clean() {
     until("the thread is at work", || {
         fixture.maintenance().0 > answered.0
     });
-    assert_eq!(unmount(&fixture, token, false), Reply::Unmounted(token));
+    let closed = fixture
+        .service
+        .execute_control(&Request::ReleaseUnattached(token))
+        .unwrap();
+    assert_eq!(closed.reply, Reply::Unmounted(token));
     let roster = fixture.sdk.owner.client();
     let gone = || {
         roster
