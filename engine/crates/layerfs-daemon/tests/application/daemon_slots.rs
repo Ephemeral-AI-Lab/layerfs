@@ -55,10 +55,50 @@ struct Daemon {
     directory: PathBuf,
 }
 
+fn fixture_mounts(table: &str) -> impl DoubleEndedIterator<Item = String> + '_ {
+    table.lines().filter_map(|line| {
+        let (fields, fs) = line.split_once(" - ")?;
+        let kind = fs.split(' ').next()?;
+        if kind != "fuse" && !kind.starts_with("fuse.") {
+            return None;
+        }
+        // Decode backslashes last so a literal octal escape is not decoded twice.
+        Some(
+            fields
+                .split(' ')
+                .nth(4)?
+                .replace(r"\040", " ")
+                .replace(r"\011", "\t")
+                .replace(r"\012", "\n")
+                .replace(r"\134", "\\"),
+        )
+    })
+}
+
+#[test]
+fn reserved_slot_mount_paths_preserve_literal_escapes() {
+    let table = r"1 0 0:1 / /tmp/a\040b\134040c\011d\012e rw - fuse.layerfs fuse rw";
+    assert_eq!(
+        fixture_mounts(table).next().unwrap(),
+        "/tmp/a b\\040c\td\ne"
+    );
+}
+
 impl Drop for Daemon {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // An Attach reply may be lost. After the daemon exits, no new mount
+        // can appear under this fixture's private mount home.
+        #[cfg(target_os = "linux")]
+        if let Ok(table) = fs::read_to_string("/proc/self/mountinfo") {
+            let home = self.directory.join("mounts");
+            for target in fixture_mounts(&table).rev() {
+                if Path::new(&target).starts_with(&home) {
+                    let _ = Command::new("umount").args(["-l", "--", &target]).output();
+                }
+            }
+        }
         let _ = fs::remove_dir_all(&self.directory);
     }
 }
@@ -482,7 +522,11 @@ fn hello_phase(address: SocketAddr, phase: DaemonPhase) -> Connection {
 
 /// Starts the real executable with an installed Store, so it reports
 /// ControlReady: the phase where the reserved slot is the recovery class.
-fn start_ready(label: &str) -> Daemon {
+fn start_ready(
+    label: &str,
+    connections: u16,
+    route: KernelRoute,
+) -> (Daemon, layerfs_history::BranchId) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let directory = std::env::temp_dir().join(format!(
@@ -493,7 +537,10 @@ fn start_ready(label: &str) -> Daemon {
     let _ = fs::remove_dir_all(&directory);
     private_directory(&directory);
     let mounts = directory.join("mounts");
-    private_directory(&mounts);
+    // The FUSE daemon creates a traversable mount home for its command user.
+    if route != KernelRoute::Fuse {
+        private_directory(&mounts);
+    }
     let identity = fs::metadata(&directory).unwrap();
 
     // Build an installed Store at this daemon's own path. Init only seals;
@@ -504,6 +551,7 @@ fn start_ready(label: &str) -> Daemon {
     fs::copy(&fixture.project.store.path, &store_path).unwrap();
     let mut manifest = fixture.project.manifest.clone();
     manifest.daemon_sqlite = Some("3.50.4".to_owned());
+    let branch = layerfs_history::BranchId::from_bytes(manifest.branch).unwrap();
     fixture.cleanup();
     fs::set_permissions(&store_path, fs::Permissions::from_mode(0o600)).unwrap();
 
@@ -511,13 +559,21 @@ fn start_ready(label: &str) -> Daemon {
         listen: "127.0.0.1:0".into(),
         private_key: SERVER_PRIVATE,
         control_peer: duplex::public_key(&CLIENT_PRIVATE).unwrap(),
-        route: KernelRoute::Nfs,
+        route,
         overlay: directory.join("overlay.sqlite").display().to_string(),
         mounts: mounts.display().to_string(),
-        command_uid: identity.uid(),
-        command_gid: identity.gid(),
+        command_uid: if route == KernelRoute::Fuse {
+            501
+        } else {
+            identity.uid()
+        },
+        command_gid: if route == KernelRoute::Fuse {
+            20
+        } else {
+            identity.gid()
+        },
         limits: DaemonLimits {
-            connections: CONNECTIONS,
+            connections,
             handshake_ms: 60_000,
             idle_ttl_ms: 60_000,
             request_deadline_ms: 60_000,
@@ -567,11 +623,104 @@ fn start_ready(label: &str) -> Daemon {
     reader.join().unwrap();
     child.address = line
         .strip_prefix("LAYERFS_DAEMON_LISTEN ")
-        .unwrap_or_else(|| panic!("unexpected daemon startup line: {line:?}"))
+        .unwrap_or_else(|| {
+            panic!(
+                "unexpected daemon startup line: {line:?}, stderr: {}",
+                fs::read_to_string(&child.stderr).unwrap_or_default()
+            )
+        })
         .trim()
         .parse()
         .unwrap();
-    child
+    (child, branch)
+}
+
+#[test]
+fn reserved_slot_revokes_and_detaches_with_all_32_connections_held() {
+    saturated_detach(KernelRoute::Nfs);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires root and /dev/fuse in a private mount namespace"]
+fn reserved_slot_detaches_live_fuse_with_all_32_connections_held() {
+    host::shared_control();
+    saturated_detach(KernelRoute::Fuse);
+}
+
+fn saturated_detach(route: KernelRoute) {
+    use crate::lifetime::exchange;
+    let (daemon, branch) = start_ready("saturated", 32, route);
+    let mut holders: Vec<_> = (0..32).map(|_| hello_ready(daemon.address)).collect();
+    let workspace = layerfs_history::WorkspaceId::from_authority([71; 32]).unwrap();
+    let bound = exchange(&mut holders[0], 2, Request::Mount { workspace, branch });
+    let Reply::Bound { token, .. } = bound else {
+        panic!("bind: {bound:?}")
+    };
+    let mounted = |directory: &str| {
+        fixture_mounts(&fs::read_to_string("/proc/self/mountinfo").unwrap())
+            .any(|path| path == directory)
+    };
+    let directory = if route == KernelRoute::Fuse {
+        let attached = exchange(&mut holders[0], 3, Request::Attach(token));
+        let Reply::Ready(ready) = attached else {
+            panic!("attach: {attached:?}")
+        };
+        assert!(mounted(&ready.directory));
+        let file = Path::new(&ready.directory).join("dirty.txt");
+        fs::write(&file, b"discard me").unwrap();
+        assert_eq!(fs::read(file).unwrap(), b"discard me");
+        Some(ready.directory)
+    } else {
+        None
+    };
+    let recover = |request| {
+        let mut connection = hello_phase(daemon.address, DaemonPhase::Recovery);
+        let reply = exchange(&mut connection, 2, request);
+        assert!(connection.receive.receive().is_err());
+        reply
+    };
+    let started = Instant::now();
+    let revoked = recover(Request::RevokeForUnmount(token));
+    let Reply::Revoked(actual, ticket) = revoked else {
+        panic!("revoke: {revoked:?}")
+    };
+    assert_eq!(actual, token);
+    let detached = recover(Request::DetachRevoked(token, ticket));
+    if let Some(directory) = directory {
+        let Reply::ForceUnmounted(done) = detached else {
+            panic!("detach: {detached:?}")
+        };
+        assert_eq!(done.token, token);
+        assert_eq!(
+            done.outcome.facts.detach,
+            layerfs_protocol::daemon::DetachDisposition::Detached
+        );
+        assert!(!mounted(&directory), "still mounted: {directory}");
+    } else {
+        assert!(
+            matches!(&detached, Reply::Unmounted(actual) | Reply::UnmountPending(actual, layerfs_protocol::daemon::CommitKnowledge::Absent) if *actual == token),
+            "{detached:?}"
+        );
+    }
+    eprintln!("reserved revoke and detach: {:?}", started.elapsed());
+    for id in 2.. {
+        let status = exchange(&mut holders[1], id, Request::Status(token));
+        match status {
+            Reply::Refused(r) if r.code == ControlCode::Missing => break,
+            Reply::Refused(r)
+                if r.code == ControlCode::Busy && started.elapsed() < Duration::from_secs(5) =>
+            {
+                thread::yield_now()
+            }
+            Reply::Status(s)
+                if s.broken.is_some() && started.elapsed() < Duration::from_secs(5) =>
+            {
+                thread::yield_now()
+            }
+            other => panic!("expected retirement after detach: {other:?}"),
+        }
+    }
 }
 
 /// Once the daemon is ControlReady, a full pool admits one connection into
@@ -579,7 +728,7 @@ fn start_ready(label: &str) -> Daemon {
 /// anything else with `Capacity` and a close (#547 slice 3).
 #[test]
 fn reserved_slot_serves_recovery_and_refuses_everything_else() {
-    let daemon = start_ready("recovery");
+    let (daemon, _) = start_ready("recovery", CONNECTIONS, KernelRoute::Nfs);
     // Hold every pool slot idle; `idle_ttl` is large, so no reclamation runs.
     // Each holder's Hello reply shows the daemon opened its Store and reports
     // ControlReady. None is dropped first: a dropped client's slot comes free

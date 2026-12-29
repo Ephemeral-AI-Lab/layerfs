@@ -57,7 +57,7 @@ use layerfs_daemon::{
 };
 use layerfs_history::{CommitOutcome, HistoryCatalog, HistoryError, WorkspaceId};
 use layerfs_overlay::CleanupState;
-use layerfs_persistence::SqliteHandles;
+use layerfs_persistence::{PostgresHandles, PostgresSelection, SqliteHandles, StoreSelection};
 use layerfs_protocol::daemon::{
     AbortDisposition, Activity, CommitKnowledge, ControlCode, DetachDisposition, ForcedCleanup,
     ForcedOutcome, MountWork, Reply, Request, TeardownCustody, WorkspaceToken,
@@ -242,7 +242,9 @@ impl Fx {
     }
     /// The Store as `rig::Rig` opens it.
     fn plain(label: &str) -> Self {
-        let fixture = Self::fixture(label);
+        Self::open_fixture(Self::fixture(label))
+    }
+    fn open_fixture(fixture: installed::Fixture) -> Self {
         let store = open_store(
             fixture.config.clone(),
             installed::BINDING,
@@ -261,7 +263,12 @@ impl Fx {
         label: &str,
         history: impl FnOnce(Arc<SqliteHandles>, &Path) -> Arc<dyn HistoryCatalog>,
     ) -> Self {
-        let fixture = Self::fixture(label);
+        Self::wrapped_fixture(Self::fixture(label), history)
+    }
+    fn wrapped_fixture(
+        fixture: installed::Fixture,
+        history: impl FnOnce(Arc<SqliteHandles>, &Path) -> Arc<dyn HistoryCatalog>,
+    ) -> Self {
         let config = || fixture.config.clone();
         let handles = Arc::new(
             SqliteHandles::open_writable(config(), installed::BINDING, installed::CURSOR).unwrap(),
@@ -631,6 +638,17 @@ fn detach_while_a_commit_is_held(name: &'static str, label: &str, point: Option<
             (fx, Hold::History(side.expect("gate")), None)
         }
     };
+    check_detach(name, point, fx, hold, gate, None);
+}
+
+fn check_detach(
+    name: &str,
+    point: Option<Point>,
+    fx: Fx,
+    hold: Hold,
+    gate: Option<Arc<Gate>>,
+    postgres: Option<&PostgresSelection>,
+) {
     let ready = fx.harness.mount(1);
     let _guard = Mounted(ready.directory.clone());
     let token = ready.token;
@@ -680,18 +698,24 @@ fn detach_while_a_commit_is_held(name: &'static str, label: &str, point: Option<
         ended.released
     );
     departed(&fx.harness, &ready.directory, &connection, token);
-    let observer = SqliteHandles::open_read_only(
-        fx.fixture.config.clone(),
-        installed::BINDING,
-        installed::CURSOR,
-    )
-    .unwrap();
-    let observed = observer
-        .history
-        .branch_snapshot(fx.harness.branch)
+    let observed = match postgres {
+        Some(selection) => {
+            PostgresHandles::open_read_only(selection, installed::BINDING, installed::CURSOR)
+                .unwrap()
+                .history
+                .branch_snapshot(fx.harness.branch)
+        }
+        None => SqliteHandles::open_read_only(
+            fx.fixture.config.clone(),
+            installed::BINDING,
+            installed::CURSOR,
+        )
         .unwrap()
-        .unwrap();
-    drop(observer);
+        .history
+        .branch_snapshot(fx.harness.branch),
+    }
+    .unwrap()
+    .unwrap();
     if let Some(tree) = tree {
         let published = fx.published(observed.effective_root);
         assert_same(&tree, &published, name);
@@ -731,6 +755,160 @@ fn fp32_force_detaches_while_a_commit_is_held_before_its_local_install() {
         "fp32-install",
         Some(Point::BeforeInstall),
     );
+}
+
+/// Crash the process that owns the Store, overlay and FUSE service. The
+/// parent never opens the child's overlay or resumes its Workspace.
+#[test]
+fn daemon_death_after_detach_preserves_only_published_changes() {
+    check_detached_death(None);
+}
+
+fn check_detached_death(postgres_url: Option<&str>) {
+    use layerfs_persistence::CompactRequest;
+    use std::os::unix::process::ExitStatusExt;
+
+    const CHILD: &str = "LAYERFS_TEST_DETACHED_COMMIT_POINT";
+    if let Ok(stage) = std::env::var(CHILD) {
+        let point = match stage.as_str() {
+            "before" => Point::BeforePublication,
+            "after" => Point::BeforeInstall,
+            _ => panic!("unexpected stage"),
+        };
+        let (fx, hold) = if let Some(url) = postgres_url {
+            let schema = std::env::var("LAYERFS_TEST_DEATH_SCHEMA").unwrap();
+            let selection = PostgresSelection::new(url, &schema);
+            let handles =
+                PostgresHandles::open_writable(&selection, installed::BINDING, installed::CURSOR)
+                    .unwrap();
+            let fixture = installed::Fixture::new(0, "pg-death-child");
+            postgres::gated_fixture(fixture, &selection, handles, point)
+        } else {
+            let mut fixture = Fx::fixture("death-child");
+            fixture.config.path = std::env::temp_dir().join("store/store.sqlite");
+            let mut side = None;
+            let fx = Fx::wrapped_fixture(fixture, |handles, _| {
+                let (catalog, hold) = history_gate::gated(handles, point, LIMIT);
+                side = Some(hold);
+                Arc::new(catalog)
+            });
+            (fx, side.unwrap())
+        };
+        let (case, _guard) = Custody::start(fx);
+        let harness = &case.fx.harness;
+        let running = commit(harness.service.clone(), case.token, None);
+        assert!(hold.entered(WAIT));
+        let (outcome, done) = forced(&stage, harness, case.token);
+        assert!(completed(&outcome, &done));
+        assert_eq!(outcome.facts.commit, CommitKnowledge::Unknown);
+        assert!(row(&case.directory).is_none());
+        assert!(!running.is_finished() && !hold.expired());
+        fs::write(std::env::temp_dir().join("detached"), []).unwrap();
+        thread::sleep(WAIT);
+        panic!("parent did not kill the detached service");
+    }
+
+    for stage in ["before", "after"] {
+        let mut command = Process::new(std::env::current_exe().unwrap());
+        let (fixture, pg) = if let Some(url) = postgres_url {
+            let (fixture, selection, handles) =
+                postgres::pg_fixture(url, &format!("death_{stage}"));
+            drop(handles);
+            command.env("LAYERFS_TEST_DEATH_SCHEMA", &selection.schema);
+            (fixture, Some(selection))
+        } else {
+            (Fx::fixture("death-parent"), None)
+        };
+        let mut child = command
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, stage)
+            .env("TMPDIR", &fixture.directory)
+            .spawn()
+            .unwrap();
+        let marker = fixture.directory.join("detached");
+        within("service detached with Commit held", || {
+            assert!(child.try_wait().unwrap().is_none());
+            marker.exists()
+        });
+        let compact = |op| {
+            SqliteHandles::open_writable(
+                fixture.config.clone(),
+                installed::BINDING,
+                installed::CURSOR,
+            )
+            .unwrap()
+            .compact(&CompactRequest {
+                op_id: [op; 16],
+                ..CompactRequest::default()
+            })
+        };
+        // SQLite must refuse a swap while the old file is still open.
+        // A PostgreSQL session fences the swap only during publication.
+        let live = pg.is_none().then(|| compact(50));
+        child.kill().unwrap();
+        assert_eq!(child.wait().unwrap().signal(), Some(9));
+        let fx = if let Some(selection) = pg {
+            let handles =
+                PostgresHandles::open_writable(&selection, installed::BINDING, installed::CURSOR)
+                    .unwrap();
+            let result = handles.compact(&CompactRequest {
+                op_id: [51; 16],
+                ..CompactRequest::default()
+            });
+            handles.close();
+            result.unwrap();
+            let store = open_store(
+                StoreSelection::Postgres(selection),
+                installed::BINDING,
+                installed::CURSOR,
+                2,
+                2 * 1024 * 1024,
+                ReservationBlocks::default(),
+            )
+            .unwrap();
+            Fx::over(fixture, store)
+        } else {
+            let live = live.unwrap();
+            assert!(
+                matches!(
+                    live,
+                    Err(HistoryError::Busy
+                        | HistoryError::Conflict("Store sidecar remains after seal"))
+                ),
+                "{live:?}"
+            );
+            compact(51).unwrap();
+            Fx::open_fixture(fixture)
+        };
+        let ready = fx.harness.mount(2);
+        let guard = Mounted(ready.directory.clone());
+        let mount = root(&ready);
+        let model = fx.fixture.directory.join("expected");
+        fs::create_dir(&model).unwrap();
+        base_tree(&model);
+        if stage == "after" {
+            let changed = Process::new("bash")
+                .current_dir(&model)
+                .args(["-c", CHANGES])
+                .output()
+                .unwrap();
+            passed(&changed, "published tree");
+        }
+        let mut expected = host(&model);
+        let mut actual = host(mount);
+        // Independent model construction and kernel writes use different clocks.
+        for node in expected.values_mut().chain(actual.values_mut()) {
+            node.mtime = (0, 0);
+        }
+        assert_same(&expected, &actual, stage);
+        fx.harness.unmount(&ready);
+        drop(guard);
+        fx.finish(true);
+    }
 }
 
 /// What a custody case has when its Commit is about to be attempted.
@@ -873,3 +1051,6 @@ fn fp32_force_of_a_broken_mount_preserves_unknown_publication() {
     case.fx.finish(true);
     checks.done(name);
 }
+
+#[path = "forced_postgres.rs"]
+mod postgres;
