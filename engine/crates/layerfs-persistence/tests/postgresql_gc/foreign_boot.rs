@@ -202,4 +202,13 @@ fn a_foreign_boots_init_is_not_judged_dead_by_compaction() {
         .unwrap()
         .get(0);
     assert_eq!(kept, 1, "the foreign boot's Init working row is kept");
+    let intent_kept: i64 = schema
+        .client()
+        .query_one(
+            "SELECT count(*) FROM gc_intent WHERE op_id = $1 AND state <> 'done'",
+            &[&vec![168u8; 16]],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(intent_kept, 1, "the matching Init intent stays live");
 }
