@@ -37,4 +37,6 @@ pub use unmount::{DirtyReport, UnmountControl};
 #[cfg(windows)]
 mod windows_nfs;
 #[cfg(windows)]
-pub use windows_nfs::{WindowsNfsControl, WindowsNfsEndpoint, WindowsNfsReply, WindowsNfsStep};
+pub use windows_nfs::{
+    WindowsCommit, WindowsNfsControl, WindowsNfsEndpoint, WindowsNfsReply, WindowsNfsStep,
+};

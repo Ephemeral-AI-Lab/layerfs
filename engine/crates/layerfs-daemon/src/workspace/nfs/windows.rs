@@ -12,12 +12,16 @@ use crate::workspace::{kernel::Kernel, registry::bound_mut, Failure, Service};
 use layerfs_nfs::{ExportConfig, Released, Server};
 use layerfs_overlay::KernelMount;
 use layerfs_protocol::daemon::{
-    Activity, ControlCode, Reply, TeardownStage, WindowsNfsControl, WindowsNfsEndpoint,
-    WindowsNfsReply, WindowsNfsStep, WorkspaceToken,
+    Activity, ControlCode, Reply, TeardownStage, WindowsCommit, WindowsNfsControl,
+    WindowsNfsEndpoint, WindowsNfsReply, WindowsNfsStep, WorkspaceToken,
 };
 use std::{
     net::{SocketAddr, TcpListener},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
 };
 
 /// Enforced at the NFS procedure boundary, independently of the client.
@@ -292,8 +296,84 @@ pub(crate) struct Direct {
     mount: KernelMount,
     target: Target,
     server: Server,
+    // A replaced client view that could not be confirmed permits observation
+    // and verified closure, never another live Commit or rename.
+    stale: AtomicBool,
 }
+impl crate::workspace::registry::Binding {
+    pub(in crate::workspace) fn windows_writer(
+        &self,
+        request: &WindowsCommit,
+    ) -> Result<&Arc<Direct>, Failure> {
+        self.pending_nfs
+            .as_ref()
+            .filter(|active| {
+                matches!(self.kernel, Kernel::Attaching)
+                    && active.target == Target::Unc
+                    && active.mount.owner_id() == request.mount
+                    && !active.server.read_only()
+                    && !request.control.force
+            })
+            .ok_or(Failure::Rejected(
+                ControlCode::Invalid,
+                "expected the current writable UNC export",
+            ))
+    }
+}
+
 impl Service {
+    /// Admit only the exact writable offer. No server or Windows I/O runs
+    /// under the registry lock. Other Workspaces can prepare independently.
+    pub(in crate::workspace) fn admit_windows_commit(
+        &self,
+        request: &WindowsCommit,
+    ) -> Result<(Arc<BoundWorkspace>, Arc<Direct>), Failure> {
+        let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+        let binding = bound_mut(&mut entries, request.control.token)?;
+        let active = binding.windows_writer(request)?;
+        if active.stale.load(Ordering::Acquire) {
+            return Err(Failure::Rejected(
+                ControlCode::Busy,
+                "verify client closure after the previous install",
+            ));
+        }
+        if binding.activity != Activity::Attaching {
+            crate::workspace::registry::idle(binding)?;
+            return Err(Failure::Rejected(
+                ControlCode::Busy,
+                "UNC attachment not active",
+            ));
+        }
+        let active = active.clone();
+        binding.enter(Activity::Committing);
+        binding.epoch = binding.epoch.saturating_add(1);
+        Ok((binding.workspace.clone(), active))
+    }
+
+    /// A merge can replace an open inode or directory. Forget implicit
+    /// descriptors before acknowledging installation, as for the Unix export.
+    pub(in crate::workspace) fn installed_windows_export(
+        &self,
+        token: WorkspaceToken,
+    ) -> Result<bool, Failure> {
+        let active = {
+            let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+            crate::workspace::registry::bound(&entries, token)?
+                .pending_nfs
+                .clone()
+        };
+        let Some(active) = active else {
+            return Ok(false);
+        };
+        active.stale.store(true, Ordering::Release);
+        active.server.installed().map_err(|error| {
+            kernel_failure(ControlCode::Failed, "commit:invalidate", error.to_string())
+        })?;
+        active.observe_new_grant(token)?;
+        active.stale.store(false, Ordering::Release);
+        Ok(true)
+    }
+
     pub(in crate::workspace) fn windows_nfs_control(
         &self,
         control: WindowsNfsControl,
@@ -321,7 +401,10 @@ impl Service {
                     ));
                 };
                 if matches!(control.step, WindowsNfsStep::ForRename(_)) {
-                    if active.server.read_only() || !active.server.serving() {
+                    if active.stale.load(Ordering::Acquire)
+                        || active.server.read_only()
+                        || !active.server.serving()
+                    {
                         return Err(Failure::Rejected(
                             ControlCode::Invalid,
                             "a live writable UNC export is required",
@@ -376,6 +459,10 @@ impl Service {
                         ));
                     }
                     let active = binding.pending_nfs.take().expect("checked under admission");
+                    let active = Arc::try_unwrap(active).map_err(|shared| {
+                        binding.pending_nfs = Some(shared);
+                        Failure::Rejected(ControlCode::Busy, "Windows export in use")
+                    })?;
                     WindowsNfs {
                         service: self,
                         token,
@@ -430,10 +517,11 @@ impl Service {
                             "Windows NFS admission changed",
                         ));
                     }
-                    binding.pending_nfs = Some(Box::new(Direct {
+                    binding.pending_nfs = Some(Arc::new(Direct {
                         mount,
                         target,
                         server: active.server.take().expect("prepared export"),
+                        stale: AtomicBool::new(false),
                     }));
                 }
                 WindowsNfsReply {
@@ -445,5 +533,106 @@ impl Service {
             }
         };
         Ok(Success::reply(Reply::WindowsNfs(reply)))
+    }
+}
+
+impl Direct {
+    // Closing the export's descriptors does not release Windows' cached
+    // misses, data and attributes. For a replacement only, let the original
+    // UNC client go idle. Then one open of the same private root must obtain
+    // a fresh grant. No workspace detach, tree walk or second Commit.
+    // The controller owns every client and must quiesce them until the
+    // answer. Another client could send UMNT or obtain a grant too.
+    fn observe_new_grant(&self, token: WorkspaceToken) -> Result<(), Failure> {
+        let server = &self.server;
+        let failed = |why| kernel_failure(ControlCode::Failed, "commit:invalidate", why);
+        let host = WindowsNfsEndpoint::unc_host(token);
+        let share = server
+            .path()
+            .strip_prefix('/')
+            .ok_or_else(|| failed("invalid UNC export"))?;
+        let root = || {
+            layerfs_os::windows_nfs::private_root(host, share)
+                .map_err(|_| failed("Windows could not open the private root after install"))
+        };
+        // Observe only replies later than the close. Never treat the count
+        // as authorization to unmount, discard or delete anything.
+        drop(root()?);
+        let retired = server.unmount_replies();
+        let until = Instant::now() + Duration::from_secs(23);
+        let wait = |changed: &dyn Fn() -> bool, reason| {
+            while !changed() {
+                if Instant::now() >= until || !server.serving() {
+                    return Err(failed(reason));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Ok(())
+        };
+        wait(
+            &|| server.unmount_replies() > retired,
+            "Windows client idle not observed after install",
+        )?;
+        let granted = server.mount_replies();
+        let _root = root()?;
+        wait(
+            &|| server.mount_replies() > granted,
+            "no fresh Windows grant after install",
+        )?;
+        if !server.serving() {
+            return Err(failed("Windows export stopped after install"));
+        }
+        Ok(())
+    }
+
+    /// The owner has paused all writers through the answer. A successful
+    /// grant is necessary to address the client, never proof of write-out.
+    pub(in crate::workspace) fn prepare_commit(
+        &self,
+        token: WorkspaceToken,
+        writers: layerfs_os::windows_nfs::Writers<'_>,
+    ) -> Result<(), Failure> {
+        const PHASE: &str = "commit:flush";
+        let server = &self.server;
+        let host = WindowsNfsEndpoint::unc_host(token);
+        if !server.mount_replied() || !server.serving() || server.local_addr().ip() != host {
+            return Err(kernel_failure(
+                ControlCode::Busy,
+                PHASE,
+                "no live UNC grant",
+            ));
+        }
+        let share = server.path().strip_prefix('/').ok_or(Failure::Rejected(
+            ControlCode::Invalid,
+            "invalid UNC export",
+        ))?;
+        layerfs_os::windows_nfs::flush_writers(host, share, writers).map_err(|error| {
+            let code = match error.kind() {
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported => {
+                    ControlCode::Invalid
+                }
+                _ if error.raw_os_error() == Some(32) => ControlCode::Busy,
+                _ => ControlCode::Failed,
+            };
+            kernel_failure(
+                code,
+                PHASE,
+                format!(
+                    "Windows UNC writer preparation failed ({:?})",
+                    error.raw_os_error()
+                ),
+            )
+        })?;
+        server
+            .close_files()
+            .map_err(|failure| kernel_failure(ControlCode::Failed, PHASE, failure.to_string()))?;
+        if !server.serving() {
+            return Err(kernel_failure(
+                ControlCode::Failed,
+                PHASE,
+                "UNC export stopped",
+            ));
+        }
+        Ok(())
     }
 }

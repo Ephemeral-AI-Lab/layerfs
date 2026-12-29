@@ -43,7 +43,8 @@ transcript. The call trace records the stdin switch and byte count.
 | `instance` | Daemon incarnation from the first authenticated Hello. |
 | `workspace` | Controller-generated fresh Workspace ID, without the `host:` prefix. Keep it for the lifetime of this binding. |
 | `namespace` | Omit for mount. Then supply the positive integer returned by Bind. |
-| `mount` | Omit for mount. Then keep the returned nonzero decimal **string**. Observing, renaming and confirming closure require it. |
+| `mount` | Omit for mount. Keep the returned nonzero decimal **string** for observation, rename, live Commit and closure. |
+| `flush_files` | Optional on Commit alone. The [live procedure](#commit-on-a-live-writable-export) requires the complete nonempty list of quiesced files. |
 
 Each key, instance and Workspace ID is 32 bytes encoded as 64 lower-case
 hex digits, excluding all-zero values. Unknown or duplicate fields are
@@ -97,8 +98,8 @@ The controller must capture the first answer with `--detail` privately.
    binding. Never resend a mutation or the close request.
 5. Run `unmount $ws --confirm-unc-closed --controller-stdin --json`.
    This drains only the [export](../../engine/daemon/control-calls.md#letterless-unc).
-   Expect `outcome=export_closed` and `unmounted=false`. A Commit before a
-   successful drain is refused with `Busy`.
+   Expect `outcome=export_closed` and `unmounted=false`. Without explicit
+   [client preparation](#commit-on-a-live-writable-export) an earlier Commit returns `Busy`.
 6. Run `commit $ws --controller-stdin --detail --json`. A message is
    optional. Keep the returned Commit ID. The call publishes the Workspace
    frontier to its Branch. A lost reply leaves publication uncertain.
@@ -111,6 +112,56 @@ The controller must capture the first answer with `--detail` privately.
    the exact Commit and bytes, then verify client closure, drain and unmount.
    A dead endpoint or a different instance reports `Unavailable`. Local
    overlays retained after a crash are evidence. They are never replayed.
+
+## Commit on a live writable export
+
+Use this experimental procedure only when one trusted controller owns the
+entire client and writer set. The service and the client must run in the same local
+Windows logon, on the same Windows Client for NFS. Establish actual access
+through the returned UNC root before starting.
+
+1. Pause access through the answer. Finish application writes, close all
+   writable handles and account for each file that may have buffered bytes.
+   Close readers too when a peer may advance the Branch. A replacement
+   needs the Windows client to go idle. Exclude memory mappings, other
+   clients, untracked writers and changes with no live file path. If the scope is uncertain, keep custody and do
+   not request a live Commit. The daemon cannot discover omitted writers.
+2. Add `"flush_files":["report.txt","sub/notes.txt"]` to a copy of the private
+   envelope, naming **all** such files. Use an array of distinct, existing
+   regular files relative to the original writable offer, with ASCII names
+   and slash separators. The manifest must fit one control record. File
+   bytes never travel in that record. Do not put the manifest on argv.
+3. Run `commit $ws --controller-stdin --detail --json` once. The daemon
+   [opens and flushes](../../engine/bridge/README.md#windows-attachment-records)
+   the listed files through Windows while NFS is still serving. An invalid
+   mount or name, conflicting writer or failed flush refuses this Commit
+   before capture. This list defines client preparation only. Commit
+   captures the entire published Workspace frontier, including metadata.
+4. Keep the same token, mount and path. Inspect the answer and installed
+   head before allowing further edits. The next Commit requires its own
+   complete writer set. A lost answer leaves the outcome unknown.
+   Never replay the operation. Continue using the original envelope
+   without `flush_files` for status and the separate verified drain and
+   clean unmount in steps 4, 5 and 7 above.
+
+This boundary covers the named files under those ownership assumptions.
+It gives no volume-wide flush or power-loss guarantee. An ordinary
+unchanged Commit can return the existing head. If a merge installs a
+different tree, Windows can still answer from its old name and data caches.
+The [service](../../engine/kernel-routes/nfs.md#windows-tcp-export) waits for
+a later UMNT and a new private grant on this same UNC. Only replacements
+have this extra wait. Allow for client I/O and up to 23 seconds of
+observation, including for a conflicting merge that installs markers.
+This requires the original trusted, single-client setup.
+
+A refusal while resolving a previous Commit can include
+`previous_publication` and `previous_commit`. Those fields identify only
+the earlier operation. A failure after publication can include `publication=committed` and the
+known `commit` even though the call failed. Inspect that head with an
+independent reader. A failed observation keeps live Commit and controller
+rename blocked on the affected offer. Keep applications paused, verify
+closure and drain before opening another view. A lost answer remains
+unknown. An independently observed head cannot settle the original reply.
 
 ## If the foreground daemon dies
 
@@ -245,6 +296,14 @@ a hard timeout below 120 seconds. Never reuse a mutated fixture.
 | Case | Required loopback slots for TCP and UDP port 111 |
 | --- | --- |
 | `cli_unc_commit_restart` | 143, 144 |
+| `online::two_commits_one_unc` | 177 through 180 |
+| `online::peer_io_during_drain` | 181 through 184 |
+| `online::client_after_merged_install` | 185, 186 |
+| `online::merged_nested_directory_and_attributes` | 187, 188 |
+| `online::outcomes::published_but_client_still_in_use` | 189 through 191 |
+| `online::outcomes::conflict_then_resolution` | 192 through 195 |
+| `online::outcomes::lost_live_reply_stays_unknown` | 196 through 198 |
+| `online::outcomes::explicit_discard_only_after_close` | 199, 200 |
 | `cli_unc_shell_binding` | 143, 144 |
 | `cli_unc_rename_restart` | 145, 146 |
 | `cli_unc_concurrent` | 147, 148, 149 |
@@ -265,6 +324,17 @@ In that case check every `127.0.m.n` on both transports before starting.
 The test reserves two bytes of each new random Workspace ID for its
 preflighted address. A collision fails the case. No other address is tried.
 This input belongs to the test harness alone.
+
+The [same-export cases](../../../../api/crates/layerfs-api/tests/windows_workspace/online.rs)
+check refused preparation, two separate Commit IDs and one unchanged
+answer on the same mount. They also check peer I/O between the post-close
+UMNT sample and its later increase, the independent reader and a moved
+head. The first two compare the published bytes again after a service
+restart. The client checks include a cached miss and a multi-page directory
+with additions, removals and new bytes. The [outcome cases](../../../../api/crates/layerfs-api/tests/windows_workspace/windows_outcomes.rs)
+check conflict resolution, known publication with a retained reader,
+interrupted receipt of the SDK answer and explicit SDK discard after
+closure. The CLI never discards implicitly.
 
 The [native cases](../../../../api/crates/layerfs-api/tests/windows_workspace/live.rs)
 use a new PostgreSQL fixture per case, an owned daemon and the built-in

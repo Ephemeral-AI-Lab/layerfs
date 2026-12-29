@@ -247,6 +247,20 @@ paths. Unknown reply tags fail decoding. Deploy the controller and service
 together. Debug formatting omits the path. Status and ObserveUnc omit the endpoint.
 The controller checks the token, mount, UNC mode and writable access.
 
+Windows request `0xe1` carries the shared Commit settings, exact mount
+number and a counted list of private relative file names. Its reply uses
+the ordinary Commit result. The [codec](../../../../engine/crates/layerfs-protocol/src/daemon/windows_nfs.rs)
+rejects a forced request, zero identity, empty list or invalid framing.
+Debug output omits the names. No earlier record authorizes a live Commit.
+
+The [Windows file operations](../../../../engine/crates/layerfs-os/src/windows_nfs.rs)
+validate components and pin parents without delete sharing. They reject
+reparse points. For [live Commit](../../api/sdk/windows-nfs.md#commit-on-a-live-writable-export)
+the service opens each existing file for writing with read sharing only.
+It calls `File::sync_all` on each Windows NFS file while holding all listed
+opens, then releases the handles. A failed open or sync stops preparation.
+The controller keeps applications paused separately. A server-side overlay database never receives this call.
+
 [The audited rename operation](../../../../engine/crates/layerfs-os/src/windows_rename.rs)
 opens a synchronous file or directory on that exact share under the current
 user. It holds every parent below the share, including the private

@@ -44,12 +44,25 @@ impl Controller {
     /// A controller provides the Store alias and a fresh Workspace id even
     /// before Bind. A bound request pins the original positive namespace.
     pub fn read(source: &str) -> Result<Self, SdkRefusal> {
+        let (who, _) = Self::parse(source, false)?;
+        Ok(who)
+    }
+
+    /// Only Commit accepts the private, complete set of quiesced writers.
+    pub fn for_commit(source: &str) -> Result<(Self, Option<Vec<String>>), SdkRefusal> {
+        Self::parse(source, true)
+    }
+
+    fn parse(source: &str, commit: bool) -> Result<(Self, Option<Vec<String>>), SdkRefusal> {
         let value = layerfs_home::json::parse(source).map_err(|_| invalid())?;
         let SdkValue::Map(fields) = &value else {
             return Err(invalid());
         };
         // The home parser already rejects duplicate names.
         for (name, _) in fields {
+            if commit && name == "flush_files" {
+                continue;
+            }
             if !matches!(
                 name.as_str(),
                 "port"
@@ -79,7 +92,21 @@ impl Controller {
             ),
             _ => return Err(invalid()),
         };
-        Ok(Self {
+        let files = match value.get("flush_files") {
+            None => None,
+            Some(SdkValue::List(names)) if mount.is_some() && !names.is_empty() => {
+                let mut files = Vec::new();
+                for name in names {
+                    match name {
+                        SdkValue::Text(path) if !path.is_empty() => files.push(path.clone()),
+                        _ => return Err(invalid()),
+                    }
+                }
+                Some(files)
+            }
+            _ => return Err(invalid()),
+        };
+        let who = Self {
             port: value
                 .get_int("port")
                 .and_then(|n| u16::try_from(n).ok())
@@ -93,7 +120,8 @@ impl Controller {
             id: WorkspaceId::from_authority(bytes(&value, "workspace")?).map_err(|_| invalid())?,
             namespace,
             mount,
-        })
+        };
+        Ok((who, files))
     }
 
     pub fn handle(&self) -> String {

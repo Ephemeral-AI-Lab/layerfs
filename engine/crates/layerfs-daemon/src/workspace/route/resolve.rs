@@ -3,7 +3,7 @@
 //! retry: nothing is resent. A record whose publication outcome the attempt
 //! could not determine stays for the next request, which only reads again.
 use super::super::{
-    registry::{bound_mut, CustodyGuard},
+    registry::{bound_mut, Binding, CustodyGuard},
     Failure, Service,
 };
 use crate::store::Resolution;
@@ -65,9 +65,31 @@ impl Service {
             .map(|drained| drained.unflushed)
     }
     pub(super) fn resolve_custody(&self, token: WorkspaceToken) -> Result<(), Failure> {
+        self.resolve_checked(token, |_binding| {
+            #[cfg(windows)]
+            if _binding.pending_nfs.is_some() {
+                // Preserve retained knowledge instead of turning it into Busy.
+                super::super::registry::idle(_binding)?;
+                return Err(Failure::Rejected(
+                    ControlCode::Busy,
+                    "Windows NFS export still active",
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    // An old receipt must not settle retained custody for a later export.
+    // Check the attachment in the same critical section as taking custody.
+    pub(super) fn resolve_checked(
+        &self,
+        token: WorkspaceToken,
+        check: impl FnOnce(&Binding) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
         let (workspace, before) = {
             let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
             let value = bound_mut(&mut entries, token)?;
+            check(value)?;
             let before = value.activity;
             if !matches!(before, Activity::Uncertain | Activity::LocalFailure)
                 || !value.workspace.has_retained()
@@ -94,11 +116,22 @@ impl Service {
         let value = bound_mut(&mut entries, token)?;
         value.epoch = value.epoch.saturating_add(1);
         match result {
-            Ok(Some(_)) => {
+            Ok(Some(_resolved)) => {
                 value.snapshot = workspace.snapshot().map_err(Failure::Workspace)?;
                 value.published = None;
-                value.enter(Activity::Idle);
+                value.enter(value.after_commit());
                 custody.disarm();
+                // A new Windows request can be refused while reconciling
+                // the previous Commit. Preserve which operation published.
+                #[cfg(windows)]
+                if value.pending_nfs.is_some() {
+                    return invalidated.map_err(|cause| {
+                        let mut previous = cause.wire();
+                        previous.phase = "resolve".into();
+                        previous.published = _resolved.outcome;
+                        Failure::Custody(Box::new(previous))
+                    });
+                }
                 invalidated
             }
             Ok(None) => {

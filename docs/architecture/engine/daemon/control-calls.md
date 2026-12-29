@@ -90,9 +90,9 @@ and port only in its initial reply. A writable UNC offer also allows the
 authenticated ForRename query below. The binding holds the server and
 engine mount.
 
-Both activity and kernel phase stay `Attaching`. There is no Ready receipt,
-drive letter or public host registration. A Commit or another attachment
-is refused while this stage is active. A normal close can report dirty
+Between calls both activity and kernel phase stay `Attaching`. There is no
+Ready receipt, drive letter or public host registration. Another attachment
+and an ordinary Commit are refused while this stage is active. A normal close can report dirty
 paths first. A direct client must finish all its requests and close its
 connections before its controller sends Finish with the exact token and
 mount number. A mismatched number leaves the current endpoint alone.
@@ -189,11 +189,28 @@ being registered. An expired budget refuses the seal, even if the last
 reply is complete when the waiting thread wakes.
 Only this mode may end idle redirector sockets. The daemon cannot check
 client memory or prove there are no other Windows users of the share.
-A successful drain and revoke returns to Idle. Only then may Commit run.
+A successful drain and revoke returns to Idle for ordinary Commit.
 If an admitted drain fails, the daemon interrupts the export and keeps
 the binding as Uncertain. This applies to a truncated record on a drive or UNC
 export even after the client disconnected. A retained binding cannot
 Commit. Terminal unmount and overlay cleanup remain separate.
+
+An explicit [prepared Commit](../../api/sdk/windows-nfs.md#commit-on-a-live-writable-export)
+requires a live writable UNC grant with the same token and mount.
+The registry moves this binding alone to Committing. The daemon verifies
+client write-out and closes eligible implicit descriptors outside the
+registry lock. A definite preparation failure restores Attaching. The
+shared Commit path owns capture, publication, installation and the
+original reply. Settlement returns to Attaching. Unknown or locally
+unsettled outcomes keep custody. A later resolution also preserves the
+attachment. A Commit never sends ClosedUnc or revokes the engine mount.
+Validation of the complete writer list and matching receipt precedes
+resolution. Admission and resolution refusals keep the identity of any
+earlier publication separate from a new attempt.
+When a merge replaces the live root the daemon waits for a [fresh client
+grant](../kernel-routes/nfs.md#windows-tcp-export) outside the registry
+lock. A failed observation prevents another live Commit or ForRename on
+that offer while leaving observation and verified closure available.
 
 The [Windows CLI](../../api/sdk/windows-nfs.md) uses a separate authenticated
 connection per call.

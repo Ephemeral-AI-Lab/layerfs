@@ -837,6 +837,8 @@ fn capacity_report(
 fn committed_token(request: &Request) -> Option<layerfs_protocol::daemon::WorkspaceToken> {
     match request {
         Request::Commit(control) => Some(control.token),
+        #[cfg(windows)]
+        Request::WindowsCommit(value) => Some(value.control.token),
         Request::Observed { request, .. } => committed_token(request),
         _ => None,
     }
@@ -847,6 +849,8 @@ fn committed_token(request: &Request) -> Option<layerfs_protocol::daemon::Worksp
 fn frees_memory(request: &Request) -> bool {
     match request {
         Request::Commit(_) | Request::Unmount(_) | Request::ForceUnmount { .. } => true,
+        #[cfg(windows)]
+        Request::WindowsCommit(_) => true,
         Request::Observed { request, .. } => frees_memory(request),
         _ => false,
     }

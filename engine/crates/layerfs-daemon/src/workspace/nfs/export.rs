@@ -613,6 +613,10 @@ impl Service {
         shown: layerfs_content::ObjectId,
         installed: layerfs_content::ObjectId,
     ) -> Result<bool, Failure> {
+        #[cfg(windows)]
+        if self.installed_windows_export(token)? {
+            return Ok(true);
+        }
         let (server, directory) = {
             let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
             match &super::super::registry::bound(&entries, token)?.kernel {

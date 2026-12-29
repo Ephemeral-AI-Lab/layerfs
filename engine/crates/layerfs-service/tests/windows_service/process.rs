@@ -270,6 +270,52 @@ fn private_control_validates_frames_and_redacts_the_export() {
 }
 
 #[test]
+fn windows_commit_records_require_the_exact_export_and_redact_names() {
+    use layerfs_protocol::daemon::WindowsCommit;
+    let token = WorkspaceToken {
+        workspace: WorkspaceId::from_authority([72; 32]).unwrap(),
+        namespace: 3,
+    };
+    let Request::Commit(control) = publish(token) else {
+        unreachable!()
+    };
+    let live = WindowsCommit {
+        control,
+        mount: 27,
+        files: vec!["private-stage/first".into(), "private-other".into()],
+    };
+    let call = |request| Call {
+        id: 3,
+        request: Request::WindowsCommit(Box::new(request)),
+    };
+    let valid = call(live.clone());
+    assert!(!format!("{valid:?}").contains("private-"));
+    let mut record = valid.encode().unwrap();
+    assert_eq!(record[13], 0xe1);
+    assert_eq!(Call::decode(&record).unwrap().request, valid.request);
+    assert!(Call::decode(&record[..record.len() - 1]).is_err());
+    record.push(0);
+    assert!(Call::decode(&record).is_err());
+    for files in [vec![], vec![String::new()], vec!["a".repeat(65536)]] {
+        assert!(call(WindowsCommit {
+            files,
+            ..live.clone()
+        })
+        .encode()
+        .is_err());
+    }
+    assert!(call(WindowsCommit {
+        mount: 0,
+        ..live.clone()
+    })
+    .encode()
+    .is_err());
+    let mut forced = live;
+    forced.control.force = true;
+    assert!(call(forced).encode().is_err());
+}
+
+#[test]
 fn case_aliases_of_the_overlay_are_not_separate_mount_homes() {
     use layerfs_daemon::application::windows::serve;
     let name = format!("LayerFs-Alias-{}", std::process::id());

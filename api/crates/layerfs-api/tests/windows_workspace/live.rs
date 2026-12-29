@@ -13,6 +13,9 @@ use std::io::Write;
 use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 use std::path::PathBuf;
 
+#[path = "online.rs"]
+mod online;
+
 struct Offered {
     receipt: SdkValue,
     ws: String,
@@ -107,6 +110,10 @@ impl Offered {
 
     fn drain(&self, daemon: &Daemon, witness: &str) {
         self.observe_client(daemon, witness);
+        self.close_verified_export(daemon);
+    }
+
+    fn close_verified_export(&self, daemon: &Daemon) {
         let closed = daemon.run(
             &self.receipt,
             &["unmount", &self.ws, "--confirm-unc-closed"],

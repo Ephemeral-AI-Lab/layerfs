@@ -265,18 +265,23 @@ the reason), and the custody stays.
 
 ### Windows direct client
 
-The Windows [attachment stage](../daemon/control-calls.md#windows-direct-nfs)
-permits Commit only after the synchronous direct client has finished and
-the daemon has verified release and revoked the engine mount. NFSv3
-COMMIT leaves the Branch unchanged. The controller still has to call
-LayerFS Commit explicitly. A fresh binding reads the installed head,
-including after loss of a later uncommitted edit. An interrupted Commit
-with a lost answer still has an unknown outcome. No Windows system-client
-write-back boundary or same-mount Commit is claimed.
+An ordinary Commit waits for the [attachment owner](../daemon/control-calls.md#windows-direct-nfs)
+to finish and the daemon to drain and revoke the export. Until then
+it returns Busy. The binding survives the drain. Only a terminal
+unmount ends it. NFSv3 COMMIT leaves the Branch unchanged.
 
-The [Windows UNC controller](../../api/sdk/windows-nfs.md#one-write-and-commit)
-checks delivery and closes the attachment before the explicit Commit.
-This drain preserves the binding. Only a separate clean unmount ends it.
+On a writable UNC offer the trusted [Windows controller](../../api/sdk/windows-nfs.md#commit-on-a-live-writable-export)
+can instead request write-out of its complete, quiesced set of named
+files. The Windows client can send data throughout this preparation.
+After a successful synchronous flush the server closes eligible implicit
+descriptors and the shared engine waits for the usual reply frontier.
+Publication includes all captured changes. The names never filter the
+overlay. Later mutations use the next generation. An installed merge
+closes stale server descriptors. A replacement also requires [Windows client
+idle and a new grant](../kernel-routes/nfs.md#windows-tcp-export) through
+the same UNC. A failure here preserves known publication in the refusal.
+Missing answers and retained Commit custody have the same meaning on both paths.
+
 Two simultaneous exports have separate overlays. Closing one export
 does not end its peer. After a daemon loss the reader binds the same
 Branch under a fresh identity. The retained overlay files are never

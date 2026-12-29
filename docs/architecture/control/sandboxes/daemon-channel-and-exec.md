@@ -87,7 +87,7 @@ Hello. The Windows path does not start a machine, create a Sandbox or open the
 Unix connection pool. A logical bind supplies a Workspace token.
 [windows_nfs](../../../../control/crates/layerfs-sandbox/src/route/daemon/workspace/windows.rs)
 requests a direct export or an export with loopback discovery. The private
-endpoint is delivered to the controller. Status stays Attaching without a Ready
+endpoint is delivered to the controller. Between operations the offer remains Attaching without a Ready
 receipt. Neither endpoint delivery nor the first MOUNT reply establishes a
 Windows drive mapping.
 
@@ -102,6 +102,15 @@ An optional ObserveUnc sample carries a reply count and no endpoint. The
 channel rejects a different token, mount or reply kind. Probes can affect
 the count, so the caller remains responsible for checking its writers.
 The Rust controller API does not install or start the Windows NFS client.
+
+[commit_unc](../../../../control/crates/layerfs-sandbox/src/route/daemon/workspace/commit.rs)
+requests one prepared Commit for an exact writable UNC mount. The controller
+must pause all writes and supply the [complete file list](../../api/sdk/windows-nfs.md#commit-on-a-live-writable-export).
+The answer follows the existing Commit and conflict contract. Ordinary
+Commit keeps its previous admission rules. Both calls leave teardown to
+the owner. When the daemon reports publication alongside a local failure,
+the Windows caller keeps the publication kind and known Commit ID. Loss of
+the reply leaves the operation uncertain. The channel sends no replacement.
 
 The [Windows CLI](../../api/sdk/windows-nfs.md) supplies its
 [authority](../../../../control/crates/layerfs-workspace/src/route/windows/authority.rs)

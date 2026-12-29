@@ -9,7 +9,8 @@ use layerfs_content::merge::{Conflict, ConflictKind};
 use layerfs_history::BranchSnapshot;
 use layerfs_overlay::Capture;
 use layerfs_protocol::daemon::{
-    Activity, ConflictReport, ControlCode, MergedCommit, MountPlace, Reply, Request, WorkspaceToken,
+    Activity, CommitControl, ConflictReport, ControlCode, MergedCommit, MountPlace, Reply, Request,
+    WorkspaceToken,
 };
 use layerfs_storage::Save;
 use layerfs_store_service::lookup::{no_branch as missing_branch, no_project as missing_project};
@@ -18,6 +19,21 @@ use layerfs_store_service::store::{
     CommitError, CommitFailure, CommitOptions, CommitSuccess, NamedBindRequest,
 };
 use std::sync::Arc;
+
+fn capture(
+    control: &CommitControl,
+) -> impl FnOnce(&BoundWorkspace, bool) -> Result<CommitSuccess, Box<CommitFailure>> + '_ {
+    |workspace, writeback| {
+        workspace.commit_captured(&CommitOptions {
+            force: control.force,
+            message: control.message.clone(),
+            caller: control.caller.clone(),
+            expected: control.expected,
+            writeback,
+        })
+    }
+}
+
 /// The reply of a Commit with a known result.
 fn committed(commit: &CommitSuccess) -> Reply {
     match (&commit.history, &commit.merge) {
@@ -148,15 +164,9 @@ impl Service {
             }),
             Request::Status(token) => self.status(*token),
             Request::Cleanup(token) => self.cleanup(*token),
-            Request::Commit(control) => self.commit(control.token, |workspace, writeback| {
-                workspace.commit_captured(&CommitOptions {
-                    force: control.force,
-                    message: control.message.clone(),
-                    caller: control.caller.clone(),
-                    expected: control.expected,
-                    writeback,
-                })
-            }),
+            Request::Commit(control) => self.commit(control.token, capture(control)),
+            #[cfg(windows)]
+            Request::WindowsCommit(request) => self.windows_commit(request),
             Request::Unmount(control) => self.unmount(*control),
             Request::ForceUnmount {
                 token,
@@ -332,11 +342,50 @@ impl Service {
         self.drain_for_resolution(token, "commit:drain")?;
         self.resolve_custody(token)?;
         let workspace = self.admit(token, Activity::Committing)?;
+        let custody = CustodyGuard::arm(self, token);
+        self.commit_admitted(token, workspace, custody, Activity::Idle, run)
+    }
+
+    #[cfg(windows)]
+    fn windows_commit(
+        &self,
+        request: &layerfs_protocol::daemon::WindowsCommit,
+    ) -> Result<Success, Failure> {
+        let token = request.control.token;
+        let writers = layerfs_os::windows_nfs::validate_writers(&request.files).map_err(|_| {
+            Failure::Rejected(ControlCode::Invalid, "invalid Windows UNC writer list")
+        })?;
+        self.resolve_checked(token, |binding| binding.windows_writer(request).map(|_| ()))?;
+        let (workspace, active) = self.admit_windows_commit(request)?;
         let mut custody = CustodyGuard::arm(self, token);
+        let prepared = active.prepare_commit(token, writers);
+        drop(active);
+        if let Err(failure) = prepared {
+            self.settle_activity(token, Activity::Attaching);
+            custody.disarm();
+            return Err(failure);
+        }
+        self.commit_admitted(
+            token,
+            workspace,
+            custody,
+            Activity::Attaching,
+            capture(&request.control),
+        )
+    }
+
+    fn commit_admitted(
+        &self,
+        token: WorkspaceToken,
+        workspace: Arc<BoundWorkspace>,
+        mut custody: CustodyGuard<'_>,
+        restore: Activity,
+        run: impl FnOnce(&BoundWorkspace, bool) -> Result<CommitSuccess, Box<CommitFailure>>,
+    ) -> Result<Success, Failure> {
         // NFS route: what the client buffered is written back first, as a
         // FUSE write has already reached the Workspace when it returned.
         if let Err(failure) = self.flush_export(token) {
-            self.settle_activity(token, Activity::Idle);
+            self.settle_activity(token, restore);
             custody.disarm();
             return Err(failure);
         }
@@ -346,7 +395,7 @@ impl Service {
         let writeback = match self.drain_for_commit(token) {
             Ok(writeback) => writeback,
             Err(failure) => {
-                self.settle_activity(token, Activity::Idle);
+                self.settle_activity(token, restore);
                 custody.disarm();
                 return Err(failure);
             }
@@ -409,7 +458,7 @@ impl Service {
                     binding.enter(if unreleased {
                         Activity::LocalFailure
                     } else {
-                        Activity::Idle
+                        restore
                     });
                     binding.published = if unreleased {
                         commit.history.clone()
@@ -420,7 +469,7 @@ impl Service {
                 Err(failed) => {
                     binding.published = failed.published.clone();
                     binding.enter(if failed.locally_settled && !unreleased {
-                        Activity::Idle
+                        restore
                     } else if failed.published.is_some() {
                         Activity::LocalFailure
                     } else {

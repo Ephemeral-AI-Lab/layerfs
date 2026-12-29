@@ -107,6 +107,24 @@ count, which may follow the send. Buffered successors still prevent a seal.
 Neither a probe nor a later increment identifies the client or proves the
 last handle has closed.
 
+After a [prepared Windows Commit](../../api/sdk/windows-nfs.md#commit-on-a-live-writable-export)
+installs a different tree, Windows may still serve stale content and both
+positive and negative name lookups. Listing the directory can leave old
+attributes for a removed name. The Windows service closes the implicit
+server descriptors and observes one client idle cycle. It opens and closes
+the private root, samples completed UMNT replies and waits for an increase.
+It then samples completed private grants and opens the same private root
+once. A later successful private MNT or child LOOKUP must be observed.
+The two waits share a 23-second observation budget. They hold neither
+the Workspace registry nor a Store writer. This uses no directory scan,
+synthetic edit or platform settings change.
+
+The trusted controller owns all access and must keep other clients out
+through the answer. The counters alone cannot establish who sent a request.
+The engine mount, export, path and Workspace token stay in place.
+A failed observation blocks further live Commit and controller rename on
+the offer. It never authorizes a detach, retry, discard or deletion.
+
 A separate [UNC controller](../daemon/control-calls.md#letterless-unc)
 can close after checking its writers even when the Windows redirector keeps
 idle TCP sockets. Before an idle stream attempts a nonblocking read it

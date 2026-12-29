@@ -215,7 +215,7 @@ struct Shared {
     #[cfg(windows)]
     worker_failed: AtomicBool,
     #[cfg(windows)]
-    mount_replied: AtomicBool,
+    mount_replies: AtomicU64,
     #[cfg(windows)]
     granting: AtomicU64,
     #[cfg(windows)]
@@ -364,7 +364,7 @@ impl Server {
             #[cfg(windows)]
             worker_failed: AtomicBool::new(false),
             #[cfg(windows)]
-            mount_replied: AtomicBool::new(false),
+            mount_replies: AtomicU64::new(0),
             #[cfg(windows)]
             granting: AtomicU64::new(0),
             #[cfg(windows)]
@@ -408,7 +408,15 @@ impl Server {
     /// This alone proves neither a drive mapping nor a flush.
     #[cfg(windows)]
     pub fn mount_replied(&self) -> bool {
-        self.shared.mount_replied.load(Ordering::Acquire)
+        self.shared.has_granted()
+    }
+
+    /// Completed private MNT or UNC child LOOKUP grants for this export.
+    /// A controller can observe a new grant after client idle. Like UMNT,
+    /// the count identifies neither a process nor an authorized detach.
+    #[cfg(windows)]
+    pub fn mount_replies(&self) -> u64 {
+        self.shared.mount_replies.load(Ordering::Acquire)
     }
 
     /// A Workspace grant is being sent or has completed. The controller
@@ -763,7 +771,9 @@ fn connection(stream: TcpStream, shared: &Shared, standing: &Standing) {
         // Buffered data still owns the next record and prevents a seal.
         #[cfg(windows)]
         stream.completed(records.buffered(), || match observed {
-            mount::Answer::Grant => shared.mount_replied.store(true, Ordering::Release),
+            mount::Answer::Grant => {
+                shared.mount_replies.fetch_add(1, Ordering::Release);
+            }
             mount::Answer::Unmount => {
                 shared.unmount_replies.fetch_add(1, Ordering::Release);
             }
@@ -828,7 +838,7 @@ fn answer(
             #[cfg(windows)]
             shared.directory.as_ref(),
             #[cfg(windows)]
-            shared.mount_replied.load(Ordering::Acquire),
+            shared.has_granted(),
             call.procedure,
             &mut arguments,
             &mut out,

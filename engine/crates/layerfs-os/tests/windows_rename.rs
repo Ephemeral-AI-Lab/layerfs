@@ -121,3 +121,53 @@ fn an_unlisted_share_on_the_unc_loopback_range_is_required_before_open() {
         );
     }
 }
+
+#[test]
+fn validate_the_entire_writer_set_before_any_open() {
+    use layerfs_os::windows_nfs::validate_writers;
+    assert!(validate_writers(&[]).is_err());
+    for bad in [
+        "",
+        "..",
+        "../here",
+        "C:/logs",
+        r"\\server\share\log",
+        "/root",
+        "COM1",
+        "a/NUL.txt",
+        "trailing.",
+        "a//b",
+        "file:stream",
+        "ABC/ONE",
+    ] {
+        assert!(validate_writers(&["abc/one".into(), bad.into()]).is_err());
+    }
+    validate_writers(&["abc/one".into(), "abc/two with spaces.txt".into()]).unwrap();
+}
+
+#[test]
+fn idle_observation_requires_the_exact_private_root() {
+    use layerfs_os::windows_nfs::private_root;
+    use std::net::Ipv4Addr;
+    let host = Ipv4Addr::new(127, 0, 1, 1);
+    let private = "a".repeat(32);
+    let share = format!("layerfs/{private}");
+    for bad in [
+        &private,
+        &format!("{share}/"),
+        &format!("other/{private}"),
+        &format!("{share}/.."),
+        &format!("{share}/folder"),
+    ] {
+        assert_eq!(
+            private_root(host, bad).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+    assert_eq!(
+        private_root(Ipv4Addr::LOCALHOST, &share)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+}

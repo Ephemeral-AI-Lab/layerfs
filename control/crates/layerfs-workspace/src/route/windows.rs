@@ -8,9 +8,10 @@ pub use super::request::{
 
 use self::authority::Controller;
 use crate::machine::values;
+use layerfs_history::CommitOutcome;
 use layerfs_home::names::ProjectRef;
 use layerfs_home::reply::outcome::{refused, with_next, Outcome};
-use layerfs_protocol::daemon::{CommitControl, WindowsNfsStep};
+use layerfs_protocol::daemon::{CommitControl, ControlCode, WindowsCommit, WindowsNfsStep};
 use layerfs_protocol::sdk::{hex, SdkValue};
 use layerfs_sandbox::route::daemon::refusal::failure;
 use layerfs_sandbox::OperationCause;
@@ -116,22 +117,67 @@ pub fn status(source: &str, ws: &str, observe_unc: bool) -> Outcome {
     })
 }
 
-/// Commit never declares client closure or detaches. The daemon owns
-/// admission and still refuses an active UNC export with Busy.
+/// Commit never declares client closure or detaches. An active UNC export
+/// requires explicit preparation of every writer. Without that request the
+/// daemon still refuses a live Commit with Busy.
 pub fn commit(source: &str, ws: &str, message: Option<&str>, caller: Option<&str>) -> Outcome {
-    let who = Controller::read(source)?;
+    let (who, files) = Controller::for_commit(source)?;
     let token = who.binding(ws)?;
     who.run(|api| {
         let branch = api.status(token).map_err(failure)?.binding.branch;
-        let reply = api
-            .commit_with(CommitControl {
-                token,
-                force: false,
-                expected: None,
-                message: message.map(str::to_owned),
-                caller: caller.map(str::to_owned),
-            })
-            .map_err(failure)?;
+        let control = CommitControl {
+            token,
+            force: false,
+            expected: None,
+            message: message.map(str::to_owned),
+            caller: caller.map(str::to_owned),
+        };
+        let reply = match files {
+            Some(files) => api.commit_unc(WindowsCommit {
+                control,
+                mount: who.mount()?,
+                files,
+            }),
+            None => api.commit_with(control),
+        }
+        .map_err(|error| {
+            let remote = match &error.cause {
+                OperationCause::Remote(why) => Some((
+                    why.code,
+                    matches!(why.phase.as_str(), "resolve" | "admission"),
+                    why.published.clone(),
+                )),
+                _ => None,
+            };
+            let mut why = failure(error);
+            if let Some((code, prior, publication)) = remote {
+                match code {
+                    ControlCode::Invalid => why.code = "InvalidInput".into(),
+                    ControlCode::Unknown => {
+                        why = with_next(why, "outcome", SdkValue::text("unknown"))
+                    }
+                    _ => (),
+                }
+                if let Some(known) = publication {
+                    let (outcome, id) = match known {
+                        CommitOutcome::Committed { record, .. } => ("committed", Some(record.id)),
+                        CommitOutcome::UpToDate { head, .. } => ("unchanged", head),
+                    };
+                    let (state, commit) = if prior {
+                        ("previous_publication", "previous_commit")
+                    } else {
+                        ("publication", "commit")
+                    };
+                    why = with_next(why, state, SdkValue::text(outcome));
+                    why = with_next(
+                        why,
+                        commit,
+                        SdkValue::opt_text(id.map(|id| hex(id.as_slice()))),
+                    );
+                }
+            }
+            why
+        })?;
         let answer = values::commit(&reply)?;
         let answer = layerfs_home::disk::with_field(
             answer,

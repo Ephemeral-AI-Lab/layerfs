@@ -95,6 +95,8 @@ pub(crate) fn request_token(request: &Request) -> Option<WorkspaceToken> {
     match request {
         #[cfg(windows)]
         Request::WindowsNfs(control) => Some(control.token),
+        #[cfg(windows)]
+        Request::WindowsCommit(value) => Some(value.control.token),
         Request::Commit(control) => Some(control.token),
         Request::Unmount(control) => Some(control.token),
         Request::Status(token)

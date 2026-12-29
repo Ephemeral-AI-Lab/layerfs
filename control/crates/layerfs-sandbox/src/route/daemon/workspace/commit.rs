@@ -54,6 +54,20 @@ impl WorkspaceApi<'_> {
         answered(request, reply)
     }
 
+    /// Commit once on an active UNC export. The caller exclusively owns
+    /// the client, has paused all writes and supplies the complete set.
+    /// Preparation failure leaves the export attached. A lost reply cannot
+    /// authorize another publication.
+    #[cfg(windows)]
+    pub fn commit_unc(
+        &mut self,
+        value: layerfs_protocol::daemon::WindowsCommit,
+    ) -> Result<CommitReply, Box<OperationFailure>> {
+        let request = Request::WindowsCommit(Box::new(value));
+        let reply = self.exchange(request.clone())?;
+        answered(request, reply)
+    }
+
     /// [`Self::commit_with`] traced under the nonzero `scope`: the same one
     /// Commit, and the daemon's telemetry of it when it sent any. The daemon
     /// also writes the observation's records to its log.

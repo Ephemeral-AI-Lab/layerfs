@@ -24,4 +24,6 @@ pub mod share;
 #[cfg(windows)]
 pub mod windows_drive;
 #[cfg(windows)]
+pub mod windows_nfs;
+#[cfg(windows)]
 pub mod windows_rename;

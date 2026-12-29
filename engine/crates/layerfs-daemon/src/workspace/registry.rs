@@ -21,7 +21,7 @@ pub(crate) struct Binding {
     pub kernel: Kernel,
     /// A Windows direct attachment stays under the binding's admission.
     #[cfg(windows)]
-    pub pending_nfs: Option<Box<super::nfs::windows::Direct>>,
+    pub pending_nfs: Option<Arc<super::nfs::windows::Direct>>,
     pub workspace: Arc<BoundWorkspace>,
     pub snapshot: BranchSnapshot,
     pub activity: Activity,
@@ -44,6 +44,15 @@ pub(crate) struct Binding {
     pub target: Option<super::kernel::Reserved>,
 }
 impl Binding {
+    /// A settled Commit returns admission to the owner of the attachment.
+    /// A Windows offer stays live until its separate, verified close.
+    pub(super) fn after_commit(&self) -> Activity {
+        #[cfg(windows)]
+        if self.pending_nfs.is_some() {
+            return Activity::Attaching;
+        }
+        Activity::Idle
+    }
     /// Enters `activity` at its first phase; its start time moves only when
     /// the activity changes.
     pub(super) fn enter(&mut self, activity: Activity) {

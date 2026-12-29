@@ -13,6 +13,69 @@ use std::fmt;
 // Keep both Windows record directions clear of the shared Commit and
 // unmount records. The operation byte inside an attachment is independent.
 pub(super) const ATTACHMENT_TAG: u8 = 0xe0;
+pub(super) const COMMIT_TAG: u8 = 0xe1;
+
+/// An explicit same-export Commit. The trusted controller has quiesced
+/// every writer and names the complete set of files needing write-out.
+/// Windows must open and flush each file before engine capture.
+#[derive(Clone, Eq, PartialEq)]
+pub struct WindowsCommit {
+    /// The normal, non-forced Commit. Its token identifies the binding.
+    pub control: super::CommitControl,
+    /// Exactly the writable UNC attachment returned to this controller.
+    pub mount: u64,
+    /// Existing regular files relative to that attachment. Private.
+    pub files: Vec<String>,
+}
+
+impl fmt::Debug for WindowsCommit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WindowsCommit")
+            .field("token", &self.control.token)
+            .field("mount", &self.mount)
+            .field("count", &self.files.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl WindowsCommit {
+    fn check(&self) -> Result<(), ControlError> {
+        mount(self.mount)?;
+        if self.control.force || self.files.is_empty() || self.files.iter().any(String::is_empty) {
+            return Err(ControlError("Windows Commit preparation"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn put(&self, out: &mut Writer) -> Result<(), ControlError> {
+        self.check()?;
+        super::commit::put_commit_control(out, &self.control)?;
+        out.put(&self.mount.to_be_bytes())?;
+        let count = u16::try_from(self.files.len()).map_err(|_| ControlError("writer count"))?;
+        out.put(&count.to_be_bytes())?;
+        for file in &self.files {
+            out.blob(file.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn read(input: &mut Reader<'_>) -> Result<Self, ControlError> {
+        let control = super::commit::commit_control(input)?;
+        let mount = u64::from_be_bytes(input.array()?);
+        let count = u16::from_be_bytes(input.array()?);
+        let mut files = Vec::new();
+        for _ in 0..count {
+            files.push(input.text(crate::wire::LIMIT)?);
+        }
+        let value = Self {
+            control,
+            mount,
+            files,
+        };
+        value.check()?;
+        Ok(value)
+    }
+}
 
 /// One operation on a bound Workspace.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

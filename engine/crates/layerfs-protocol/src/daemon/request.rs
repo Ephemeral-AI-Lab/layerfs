@@ -75,6 +75,11 @@ impl Call {
                 out.byte(super::windows_nfs::ATTACHMENT_TAG)?;
                 control.put(&mut out)?;
             }
+            #[cfg(windows)]
+            Request::WindowsCommit(value) => {
+                out.byte(super::windows_nfs::COMMIT_TAG)?;
+                value.put(&mut out)?;
+            }
             Request::EndSession => out.byte(8)?,
             Request::Hello(value) => {
                 out.byte(7)?;
@@ -263,6 +268,10 @@ impl Call {
             #[cfg(windows)]
             super::windows_nfs::ATTACHMENT_TAG => {
                 Request::WindowsNfs(super::WindowsNfsControl::read(&mut input)?)
+            }
+            #[cfg(windows)]
+            super::windows_nfs::COMMIT_TAG => {
+                Request::WindowsCommit(Box::new(super::WindowsCommit::read(&mut input)?))
             }
             8 => Request::EndSession,
             7 => Request::Hello(crate::daemon::hello::request(&mut input)?),
@@ -513,6 +522,9 @@ pub enum Request {
     /// Prepare or finish the Windows direct TCP stage of an NFS attachment.
     #[cfg(windows)]
     WindowsNfs(super::WindowsNfsControl),
+    /// Prepare the named writers and Commit on a live Windows UNC export.
+    #[cfg(windows)]
+    WindowsCommit(Box<super::WindowsCommit>),
     /// Execute one ordinary control once and report its existing numeric work
     /// to the daemon's diagnostic sink. No observation preference is retained.
     /// Nested observations, Hello and EndSession are invalid.

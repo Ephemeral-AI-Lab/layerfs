@@ -401,5 +401,7 @@ fn operation_code(operation: &Request) -> u64 {
         Request::Drain(_) => 20,
         #[cfg(windows)]
         Request::WindowsNfs(_) => 0xe0,
+        #[cfg(windows)]
+        Request::WindowsCommit(_) => 2,
     }
 }

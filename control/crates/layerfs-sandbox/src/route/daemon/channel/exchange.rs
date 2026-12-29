@@ -247,6 +247,11 @@ fn matches_reply(request: &Request, reply: &Reply) -> bool {
             Reply::Bound { token, binding },
         ) => token.workspace == *workspace && binding.branch.name.as_str() == branch,
         (Request::MountNamedPlaced { .. }, Reply::SdkRefused(_)) => true,
+        #[cfg(windows)]
+        (
+            Request::WindowsCommit(_),
+            Reply::Committed(_) | Reply::MergeCommitted(_) | Reply::Conflict(_),
+        ) => true,
         (
             Request::Commit(_),
             Reply::Committed(_) | Reply::MergeCommitted(_) | Reply::Conflict(_),

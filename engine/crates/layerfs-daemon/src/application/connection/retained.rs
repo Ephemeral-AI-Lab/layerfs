@@ -287,6 +287,8 @@ fn kind(request: &layerfs_protocol::daemon::Request) -> &'static str {
         Request::Attach(_) | Request::AttachNamed { .. } | Request::AttachWith { .. } => "attach",
         #[cfg(windows)]
         Request::WindowsNfs(_) => "nfs-tcp",
+        #[cfg(windows)]
+        Request::WindowsCommit(_) => "commit",
         Request::Drain(_) => "drain",
         Request::Locate(_) => "locate",
         Request::Cleanup(_) => "cleanup",

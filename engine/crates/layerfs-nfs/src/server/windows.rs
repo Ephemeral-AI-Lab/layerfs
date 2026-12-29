@@ -10,6 +10,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+impl Shared {
+    pub(super) fn has_granted(&self) -> bool {
+        self.mount_replies.load(Ordering::Acquire) != 0
+    }
+}
+
 pub(super) fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>) {
     while !shared.stopping.load(Ordering::Acquire) {
         let result = {

@@ -91,7 +91,7 @@ pub(crate) const CALL: Call = call(
     "commit",
     &[a("workspace", Text)],
     &[MESSAGE, super::CONTROLLER],
-    "commit this Windows Workspace after closing and verifying its export",
+    "commit after verified closure or with all quiesced writers in controller flush_files",
     run,
 )
 .form(&FORM)

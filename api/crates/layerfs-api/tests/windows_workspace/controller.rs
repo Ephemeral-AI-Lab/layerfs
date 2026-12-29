@@ -124,6 +124,23 @@ impl Daemon {
     }
 
     pub fn run(&self, input: &SdkValue, args: &[&str], error: Option<&str>) -> SdkValue {
+        self.command(input, args, error, WAIT)
+    }
+
+    /// A live replacement has a separate bounded wait for Windows idle.
+    pub fn install(&self, input: &SdkValue, args: &[&str], error: Option<&str>) -> SdkValue {
+        assert_eq!(args[0], "commit");
+        assert!(input.get("flush_files").is_some());
+        self.command(input, args, error, WAIT + Duration::from_secs(23))
+    }
+
+    fn command(
+        &self,
+        input: &SdkValue,
+        args: &[&str],
+        error: Option<&str>,
+        budget: Duration,
+    ) -> SdkValue {
         let cli = PathBuf::from(std::env::var_os("LAYERFS_TEST_CLI").unwrap());
         assert!(cli.is_absolute() && cli.is_file());
         let mut child = Command::new(cli)
@@ -147,7 +164,7 @@ impl Daemon {
             .unwrap()
             .write_all(json::print(input).as_bytes())
             .unwrap();
-        let limit = Instant::now() + WAIT;
+        let limit = Instant::now() + budget;
         while child.try_wait().unwrap().is_none() {
             if Instant::now() >= limit {
                 let _ = child.kill();
