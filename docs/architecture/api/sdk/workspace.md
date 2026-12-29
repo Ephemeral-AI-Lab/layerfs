@@ -828,7 +828,7 @@ of an older build answers one status read with no `next_cursor`.
 
 ```text
 layerfs workspace doctor <sandbox>:<name>
-layerfs.workspace.doctor("sandbox>:<name")
+layerfs.workspace.doctor("<sandbox>:<name>")
 ```
 
 Check whether the daemon lists the Workspace, whether its root is mounted and whether it is broken or retains an uncertain outcome or custody: a broken Workspace (a mount a failed kernel request stopped, or an overlay that failed) is an error whose evidence names the cause (`broken`).

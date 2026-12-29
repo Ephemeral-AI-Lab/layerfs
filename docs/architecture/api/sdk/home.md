@@ -12,7 +12,7 @@ call to list or remove it. `home.doctor` is one of
 
 | | |
 | --- | --- |
-| Source | [`crates/layerfs-api/src/families/home`](../../../../api/crates/layerfs-api/src/families/home) (one file per call), [`src/home/get.rs`](../../../../control/crates/layerfs-inspect/src/home/get.rs), [`src/home/relocate.rs`](../../../../control/crates/layerfs-inspect/src/home/relocate.rs), [`src/home/tree.rs`](../../../../control/crates/layerfs-inspect/src/home/tree.rs), [`src/log/calls.rs`](../../../../control/crates/layerfs-home/src/log/calls.rs), [`layerfs-home/src/record/generation.rs`](../../../../control/crates/layerfs-home/src/record/generation.rs) |
+| Source | [`crates/layerfs-api/src/families/home`](../../../../api/crates/layerfs-api/src/families/home) (one file per call), [`src/home/get.rs`](../../../../control/crates/layerfs-inspect/src/home/get.rs), [`src/home/relocate.rs`](../../../../control/crates/layerfs-inspect/src/home/relocate.rs), [`src/tree/build.rs`](../../../../control/crates/layerfs-inspect/src/tree/build.rs), [`src/log/calls.rs`](../../../../control/crates/layerfs-home/src/log/calls.rs), [`layerfs-home/src/record/generation.rs`](../../../../control/crates/layerfs-home/src/record/generation.rs) |
 | Runs by default | the caller's process; `doctor` also asks each running machine's worker. `init`, `get`, `doctor` and `move` are not opened by the dispatcher (`Call.opens` is false): `init` opens the home itself, the others never do. `get`, `log`, `clear_log` and `move` are `quiet`: they write no call-log line |
 | Design | [Home](../../control/home/README.md), [opening a home](../../control/home/README.md#opening-a-home), [Doctors](../../control/doctor/README.md) |
 | Clients | `layerfs.home` is this family (`layerfs.home.get()`, `layerfs.home.init()`); a client's home is the one given to `client()` and is no field of it |
@@ -168,7 +168,7 @@ description, socket, candidates`. It needs no home; a build without the
 were `machine.platforms`, removed with no alias.
 
 **`--with tree`** adds `tree: { machines, stores, buckets }` from the home's
-records only ([`tree.rs`](../../../../control/crates/layerfs-inspect/src/home/tree.rs)):
+records only ([`tree/build.rs`](../../../../control/crates/layerfs-inspect/src/tree/build.rs)):
 it dials nothing, and is null unless the home is ready.
 
 | Node | Long form | Short form |
@@ -373,7 +373,7 @@ Node    await layerfs.home.move(to)
 
 The supported way to move a home, such as a legacy `~/.layerfs` into
 `~/.layerfs/home`, the default home since 2026-11-28
-([opening a home](../../control/home/README.md#the-default-home)). Under
+([opening a home](../../control/home/README.md#the-root-and-its-home)). Under
 the home lock it renames the home's own top-level entries (`moved`:
 LayerFS's names and the integration folders `runtime/`, `job/`, `stat/`,
 `preset/`) one by one into `<to>`, `layerfs.json` last, so `<to>` may sit
