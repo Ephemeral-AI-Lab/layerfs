@@ -259,7 +259,7 @@ pub(super) struct Counts {
 }
 
 struct DirFrame {
-    rel: Vec<u8>,
+    end: usize,
     value: InodeValue,
     prior: Option<InodeValue>,
     after: Option<PathName>,
@@ -369,8 +369,15 @@ pub(super) fn stream_snapshot(
         flush_part(&mut part, on_part)?;
         return Ok(counts);
     }
+    // Visibility sees the entire path. Records start just after the
+    // selected folder. Each open frame keeps only its end in this buffer.
+    let mut path = start.prefix.clone();
+    if !path.is_empty() {
+        path.push(b'/');
+    }
+    let base = path.len();
     let mut stack = vec![DirFrame {
-        rel: Vec::new(),
+        end: base,
         value: start.value,
         prior: start
             .prior
@@ -414,11 +421,12 @@ pub(super) fn stream_snapshot(
                 .collect::<Vec<_>>()
                 .into_iter();
         }
+        path.truncate(frame.end);
         let Some(Child { name, value, prior }) = frame.pending.next() else {
             let finished = stack.pop().expect("active directory frame");
             emit_meta(
                 &memo,
-                &finished.rel,
+                &path[base..],
                 &finished.value,
                 None,
                 &mut part,
@@ -427,24 +435,12 @@ pub(super) fn stream_snapshot(
             continue;
         };
         let value = value.ok_or_else(|| lookup::failed("missing bound inode"))?;
-        let mut rel = Vec::with_capacity(frame.rel.len() + 1 + name.as_bytes().len());
-        rel.extend_from_slice(&frame.rel);
-        if !rel.is_empty() {
-            rel.push(b'/');
+        if path.len() > base {
+            path.push(b'/');
         }
-        rel.extend_from_slice(name.as_bytes());
-        // A hidden entry is omitted; a hidden directory's subtree with it, as
-        // the read surface omits it and the marker hides everything below it.
-        let mut prefixed;
-        let full = if start.prefix.is_empty() {
-            rel.as_slice()
-        } else {
-            prefixed = Vec::with_capacity(start.prefix.len() + 1 + rel.len());
-            prefixed.extend_from_slice(&start.prefix);
-            prefixed.push(b'/');
-            prefixed.extend_from_slice(&rel);
-            prefixed.as_slice()
-        };
+        path.extend_from_slice(name.as_bytes());
+        let full = path.as_slice();
+        let rel = &full[base..];
         if pinned.visibility.hidden_relative(full).is_some() {
             continue;
         }
@@ -456,9 +452,9 @@ pub(super) fn stream_snapshot(
         });
         if value.kind == InodeKind::Directory {
             counts.directories += 1;
-            push_record(Record::Directory { path: &rel }, &mut part, on_part)?;
+            push_record(Record::Directory { path: rel }, &mut part, on_part)?;
             stack.push(DirFrame {
-                rel,
+                end: path.len(),
                 value,
                 prior: prior.filter(|entry| entry.kind == InodeKind::Directory),
                 after: None,
@@ -468,7 +464,7 @@ pub(super) fn stream_snapshot(
             continue;
         }
         let leaf = Leaf {
-            rel: &rel,
+            rel,
             value: &value,
             prior,
             file: None,
@@ -537,7 +533,12 @@ fn emit_leaf(
             counts.bytes += emit_file(cached, rel, view, part, on_part)?;
         }
     }
-    emit_entry_meta(pinned, memo, rel, value, prior, part, on_part)
+    let time = pinned
+        .comparison
+        .as_ref()
+        .map(|comparison| comparison.file_time(memo, value, prior))
+        .transpose()?;
+    emit_meta(memo, rel, value, time, part, on_part)
 }
 
 fn portable(reader: &dyn AuthenticatedObjects, value: &InodeValue) -> Result<PortableMetadata> {
@@ -548,23 +549,6 @@ fn portable(reader: &dyn AuthenticatedObjects, value: &InodeValue) -> Result<Por
         &mut AttributeReadWork::default(),
     )
     .map_err(lookup::content)
-}
-
-fn emit_entry_meta(
-    pinned: &PinnedSnapshot,
-    reader: &dyn AuthenticatedObjects,
-    rel: &[u8],
-    value: &InodeValue,
-    prior: Option<InodeValue>,
-    part: &mut Vec<u8>,
-    on_part: &mut dyn FnMut(&[u8]) -> Result<()>,
-) -> Result<()> {
-    let time = pinned
-        .comparison
-        .as_ref()
-        .map(|comparison| comparison.file_time(reader, value, prior))
-        .transpose()?;
-    emit_meta(reader, rel, value, time, part, on_part)
 }
 
 fn emit_meta(

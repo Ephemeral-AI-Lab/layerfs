@@ -21,6 +21,7 @@ use layerfs_content::{
     AuthenticatedObjects, ContentResult, ObjectId,
 };
 use layerfs_protocol::sdk::SdkRefusal;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// Names and inode demands acquired together, bounded independently of the tree.
@@ -300,13 +301,13 @@ impl<'a> Walker<'a> {
         self.next_leaving(&|_| false)
     }
 
-    /// [`Self::next`] of a caller that skips the folders `excluded` names,
-    /// so none of them is read ahead.
+    /// Leave out excluded entries after checking their bindings but before
+    /// making a frame. The same predicate keeps them out of read-ahead.
     fn next_leaving(
         &mut self,
-        excluded: &dyn Fn(&str) -> bool,
+        excluded: &impl Fn(&str) -> bool,
     ) -> Result<Option<(String, EntryFacts)>, SdkRefusal> {
-        if let Some(top) = self.top.take() {
+        if let Some(top) = self.top.take().filter(|(path, _)| !excluded(path)) {
             return Ok(Some(top));
         }
         loop {
@@ -329,6 +330,9 @@ impl<'a> Walker<'a> {
             };
             let path = layerfs_content::filesystem::tree::entries::join(&frame.path, &name);
             let value = value.ok_or_else(|| args::failed("missing bound inode"))?;
+            if excluded(&path) {
+                continue;
+            }
             let entry = EntryFacts { serial, value };
             if value.kind == InodeKind::Directory
                 && self.within.as_deref().is_none_or(|w| agrees(w, &path))
@@ -464,6 +468,7 @@ impl<'a> Walker<'a> {
         let names = windows.iter().flat_map(|(_, window)| &window.entries);
         let serials: Vec<u64> = names.map(|(_, serial)| *serial).collect();
         let mut values = self.snap.tree.values(reader, &serials)?.into_iter();
+        drop(serials);
         let pages = windows.into_iter().map(|(folder, window)| {
             let entries = (window.entries.into_iter())
                 .zip(values.by_ref())
@@ -483,7 +488,10 @@ impl<'a> Walker<'a> {
             if frame.pending.len() == 0 {
                 continue;
             }
-            let mut open = vec![(frame.path.clone(), frame.pending.as_slice().iter())];
+            let mut open = vec![(
+                Cow::Borrowed(frame.path.as_str()),
+                frame.pending.as_slice().iter(),
+            )];
             while let Some((path, children)) = open.last_mut() {
                 if folders.len() == count {
                     return folders;
@@ -500,7 +508,7 @@ impl<'a> Walker<'a> {
                     continue;
                 }
                 match self.ahead.get(serial) {
-                    Some(page) => open.push((path, page.entries.iter())),
+                    Some(page) => open.push((Cow::Owned(path), page.entries.iter())),
                     None => folders.push((*serial, value.content_root)),
                 }
             }
@@ -567,10 +575,6 @@ pub fn walk_excluding_after<'a>(
         walker.stack.pop();
     }
     while let Some((path, entry)) = walker.next_leaving(&excluded)? {
-        if excluded(&path) {
-            walker.skip(&path);
-            continue;
-        }
         if !visit(&path, entry)? {
             break;
         }

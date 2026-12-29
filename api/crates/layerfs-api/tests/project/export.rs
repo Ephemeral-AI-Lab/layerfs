@@ -2100,6 +2100,14 @@ fn path_exports_one_folder_file_or_symlink() {
     ok(&home, "store.create", &[("name", t("shop"))]);
     let source = tempdir("path-src");
     let big = populate_sample(&source);
+    // Cross the listing window, then pop nested frames before shorter siblings.
+    let nested = source.join("window");
+    std::fs::create_dir_all(nested.join("a/long-folder/empty")).unwrap();
+    std::fs::write(nested.join("a/long-folder/leaf"), "deep").unwrap();
+    for n in 0..65 {
+        std::fs::write(nested.join(format!("entry-{n:02}")), [n as u8]).unwrap();
+    }
+    std::fs::write(nested.join("z"), "last").unwrap();
     ok(
         &home,
         "project.init",
@@ -2140,6 +2148,12 @@ fn path_exports_one_folder_file_or_symlink() {
     let last = last.get("progress").unwrap();
     assert_eq!(last.get_text("phase"), Some("finalize"));
     assert_eq!(last.get_int("total"), res.get_int("size"));
+
+    let window = out_parent.join("window");
+    let result = export(&window, "/window", &mut Vec::new()).unwrap();
+    assert_eq!(result.get_int("file_count"), Some(67));
+    assert_eq!(result.get_int("dir_count"), Some(3));
+    assert_same_tree(&nested, &window);
 
     // a folder below a read-only one, into an existing empty folder
     let sub = out_parent.join("sub");
@@ -2195,7 +2209,7 @@ fn path_exports_one_folder_file_or_symlink() {
     // `/` is the whole tree
     let whole = out_parent.join("whole");
     let res = export(&whole, "/", &mut Vec::new()).unwrap();
-    assert_eq!(res.get_int("file_count"), Some(9));
+    assert_eq!(res.get_int("file_count"), Some(9 + 67));
     assert_same_tree(&source, &whole);
 
     // nothing but the destinations: no staging folder is left

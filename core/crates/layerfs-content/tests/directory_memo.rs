@@ -108,3 +108,27 @@ fn listing_uses_the_same_allocations_as_already_contiguous_names() {
     assert_eq!(borrowed, direct);
     assert_eq!(end - middle, middle - start);
 }
+
+#[test]
+fn checking_resident_rows_allocates_only_the_source_cursors() {
+    use layerfs_content::filesystem::construction::input::RowSource;
+    use layerfs_content::filesystem::{check_input, scope_for_seed, FilesystemInput};
+
+    let input = FilesystemInput {
+        base: None,
+        scope: scope_for_seed([3; 32]),
+        root_serial: 1,
+        directories: &[],
+        inodes: &[],
+        new_inodes: &[1],
+        resources: Default::default(),
+    };
+    let before = ALLOCATIONS.get();
+    drop(input.directories().unwrap());
+    drop(input.inodes().unwrap());
+    drop(input.new_inodes().unwrap());
+    let opened = ALLOCATIONS.get();
+    check_input(&input).unwrap();
+    let checked = ALLOCATIONS.get();
+    assert_eq!(checked - opened, opened - before);
+}
