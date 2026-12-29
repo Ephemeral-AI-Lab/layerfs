@@ -336,17 +336,32 @@ fn the_worker_refuses_an_upgrade_of_a_store_another_process_holds() {
     let lease = paths::lease_dir(&fixture.root, "shop").join(holder.id().to_string());
     std::fs::write(&lease, "1\n").unwrap();
     use layerfs_store::backend::sqlite::step_request::{StepFrame, StoreStep};
-    let frame = StepFrame::on("shop", StoreStep::Remove);
-    let result = layerfs_store::backend::sqlite::step_run::run(&fixture.root, &frame);
-    assert_eq!(result.unwrap_err().code, "InUse");
+    for step in [
+        StoreStep::Snapshot,
+        StoreStep::Install,
+        StoreStep::Retire,
+        StoreStep::PrepareRemove,
+        StoreStep::Remove,
+    ] {
+        let frame = StepFrame::on("shop", step);
+        let result = layerfs_store::backend::sqlite::step_run::run(&fixture.root, &frame);
+        assert_eq!(result.unwrap_err().code, "InUse");
+        assert_eq!(file_state(&fixture.root), before);
+    }
     // the worker op alone
     let args = SdkValue::map([
         ("store", t("shop")),
         ("store_record", store_record(&fixture.home)),
         ("op", t("op-lease-1")),
     ]);
-    let refusal = route::call(&fixture.endpoint, WORKER_OP, args, &mut |_| {}).unwrap_err();
-    assert_eq!(refusal.code, "InUse", "{refusal:?}");
+    // A PID-only opener predates the shared guard. Both generations of
+    // caller must be refused by the current worker.
+    assert_ne!(WORKER_OP, "store.upgrade");
+    for op in ["store.upgrade", WORKER_OP] {
+        let refusal = route::call(&fixture.endpoint, op, args.clone(), &mut |_| {}).unwrap_err();
+        assert_eq!(refusal.code, "InUse", "{refusal:?}");
+        assert_eq!(file_state(&fixture.root), before);
+    }
     // and through the home
     let (outcome, events) = upgrade(&fixture.home);
     let _ = holder.kill();

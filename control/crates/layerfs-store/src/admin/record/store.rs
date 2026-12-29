@@ -8,7 +8,7 @@ use crate::admin::record::intent;
 use crate::backup::copy::link::StoreLink;
 use layerfs_home::disk::{self, paths, read_record, with_field, write_entity};
 use layerfs_home::lock::entity::{self, EntityLock};
-use layerfs_home::record::intent::{self as op, Op, Standing};
+use layerfs_home::record::intent::{self as op, Op};
 use layerfs_home::reply::outcome::shell_word;
 use layerfs_home::reply::outcome::{failed, refused, with_fix, with_next};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -459,16 +459,39 @@ impl StoreRecord {
     /// `op` on the Store (`Busy`). Dead Store `op`s do not block calls.
     pub fn unblocked(&self) -> Result<()> {
         match self.op() {
-            Some(op) if intent::blocks(&op) => self.refuse(&op),
+            Some(op) if intent::exclusive(op.name()) || op.phase() == intent::WORKER_CLOSE => {
+                self.refuse(&op)
+            }
             _ => Ok(()),
         }
+    }
+
+    /// Recheck after settlement under the Store lock. An operation that
+    /// arrived meanwhile may need recovery, even if its process just died.
+    /// Only settlement can consume its evidence.
+    pub(crate) fn require_settled(&self) -> Result<()> {
+        let Some(held) = self.op() else {
+            return Ok(());
+        };
+        self.refuse(&held)?;
+        if held.phase() == intent::WORKER_CLOSE {
+            return Err(refused(
+                "InUse",
+                format!("Store {} has a pending host worker close fence", self.name),
+            ));
+        }
+        Err(crate::admin::record::settle::busy(
+            self.name(),
+            &held,
+            "its process ended and it is not settled yet",
+        ))
     }
 
     /// Refuses a new operation while a live process's `op` holds the Store
     /// (`Busy`), whatever the operation. Dead Store `op`s do not refuse.
     pub fn unheld(&self) -> Result<()> {
         match self.op() {
-            Some(op) if op.standing() == Standing::Running => self.refuse(&op),
+            Some(op) => self.refuse(&op),
             _ => Ok(()),
         }
     }
@@ -476,10 +499,7 @@ impl StoreRecord {
     /// The refusal a running `op` makes of a new operation (`Busy`), with
     /// `next.op` set for the caller.
     fn refuse(&self, op: &Op) -> Result<()> {
-        if op.standing() != Standing::Running {
-            return Ok(());
-        }
-        op.blocks("store", &self.name, "store get", "store remove")
+        op.blocks_while_running("store", &self.name)
             .map_err(|refusal| with_next(refusal, op::FIELD, intent::shown(op)))
     }
 
@@ -660,6 +680,7 @@ pub(crate) fn forget_unread(
             format!("Store {name}'s record changed meanwhile; nothing was removed"),
         ));
     }
+    now.require_settled()?;
     (related.store_idle)(home, name)?;
     std::fs::remove_file(paths::store_record(home, name)).map_err(failed)?;
     let projects = paths::store_dir(home, name).join("project");

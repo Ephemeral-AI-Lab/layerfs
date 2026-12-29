@@ -9,7 +9,7 @@ use crate::admin::stage::stage;
 use crate::backup::copy::link::StoreLink;
 use crate::data::project::record::project::ProjectRecord;
 use crate::data::project::record::restored::{self, records, Found, Restored};
-use layerfs_home::disk::{self, paths};
+use layerfs_home::disk::paths;
 use layerfs_home::record::intent::Op;
 use layerfs_home::record::settle::Decision;
 use layerfs_home::reply::outcome::failed;
@@ -41,29 +41,13 @@ fn staged_identity(args: &SdkValue) -> Option<(u64, u64)> {
     Some((parse_u64(staged.get("dev"))?, parse_u64(staged.get("ino"))?))
 }
 
-enum InstallState {
-    After,
-    BeforeKnown,
-    BeforeUnknown,
-}
-
-fn settled_state(destination: &Path, op: &Op) -> Result<InstallState> {
-    // A legacy or malformed intent cannot prove a rename. The current
-    // heads may have changed independently of this restore.
-    let Some(staged) = staged_identity(op.args()) else {
-        return Ok(if op.uncertain() {
-            InstallState::BeforeUnknown
-        } else {
-            InstallState::BeforeKnown
-        });
+// Only the staged file itself proves installation. Matching history or
+// two absent identities cannot authorize a project index rebuild.
+fn installed(destination: &Path, staged: Option<(u64, u64)>) -> Result<bool> {
+    let Some(identity) = staged else {
+        return Ok(false);
     };
-    Ok(if file_identity_if_exists(destination)? == Some(staged) {
-        InstallState::After
-    } else if op.phase() == "install" || !op.uncertain() {
-        InstallState::BeforeKnown
-    } else {
-        InstallState::BeforeUnknown
-    })
+    Ok(file_identity_if_exists(destination)? == Some(identity))
 }
 
 fn settled_link(record: &StoreRecord, bucket: &str, file: &str, op: &Op) -> Option<StoreLink> {
@@ -131,10 +115,7 @@ impl Rebuild {
     /// call after it ends (S3); a lease or mount then goes on
     /// (`settle::settle_dead`, #373 review F7).
     pub(crate) fn refuse_live(&self, home: &Path, ended: &Op) -> Result<()> {
-        if !matches!(
-            settled_state(&self.restored.file, ended)?,
-            InstallState::After
-        ) {
+        if !installed(&self.restored.file, staged_identity(ended.args()))? {
             return Err(settle::busy(
                 &self.store,
                 ended,
@@ -188,55 +169,43 @@ pub(crate) fn settle(home: &Path, record: &StoreRecord, op: &Op) -> settle::Deci
     };
     let file = op.args().get_text("file").unwrap_or_else(|| record.name());
     let destination = paths::store_file(home, record.name());
-    let state = settled_state(&destination, op)?;
-    let left = if op.phase() != "check" || op.uncertain() {
-        vec![settle::Leftover {
-            kind: settle::Kind::RestoreStaging,
-            on: machine.to_owned(),
-            by: op.id().to_owned(),
-            at: disk::now_ms(),
-        }]
-    } else {
-        Vec::new()
-    };
-    let stopped = match state {
-        InstallState::BeforeKnown => true,
-        InstallState::BeforeUnknown => false,
-        InstallState::After => {
-            let identity = crate::admin::record::identity::identity_in(record)?;
-            let (found_projects, found_sqlite) =
-                restored::projects_in_diagnostic(&destination, &identity)?;
-            let sqlite = (op.args().get_text("sqlite"))
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or(found_sqlite);
-            let projects = Rebuild {
-                store: record.name().to_owned(),
-                restored: Restored {
-                    identity,
-                    file: destination.clone(),
-                    sqlite,
-                },
-                found: found_projects,
-            };
-            stage!("backup.restore", "SettleDecided", false);
-            let record = match settled_link(record, bucket, file, op) {
-                Some(link) => record.clone().with_link(bucket, &link),
-                None => record.clone(),
-            };
-            return Ok(Decision::After(settle::Settled {
-                record,
-                left,
-                projects: Some(projects),
-            }));
-        }
-    };
+    let staged = staged_identity(op.args());
+    if installed(&destination, staged)? {
+        let identity = crate::admin::record::identity::identity_in(record)?;
+        let (found_projects, found_sqlite) =
+            restored::projects_in_diagnostic(&destination, &identity)?;
+        let sqlite = (op.args().get_text("sqlite"))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or(found_sqlite);
+        let projects = Rebuild {
+            store: record.name().to_owned(),
+            restored: Restored {
+                identity,
+                file: destination.clone(),
+                sqlite,
+            },
+            found: found_projects,
+        };
+        stage!("backup.restore", "SettleDecided", false);
+        let record = match settled_link(record, bucket, file, op) {
+            Some(link) => record.clone().with_link(bucket, &link),
+            None => record.clone(),
+        };
+        return Ok(Decision::After(settle::Settled {
+            record,
+            left: Vec::new(),
+            projects: Some(projects),
+        }));
+    }
+    // Only an install with a recorded identity can rule out an uncertain rename.
+    let stopped = !op.uncertain() || (staged.is_some() && op.phase() == "install");
     let message = super::ended::attempt_message_known(op, stopped);
     let link =
         StoreLink::with_attempt(record.link(bucket), file, intent::word(op.name()), &message);
     Ok(Decision::Before(settle::Settled {
         record: record.clone().with_link(bucket, &link),
-        left,
+        left: Vec::new(),
         projects: None,
     }))
 }

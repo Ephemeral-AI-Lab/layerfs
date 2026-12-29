@@ -168,11 +168,12 @@ pub(crate) fn begin_maintenance_stoppable<T>(
     let _lock = layerfs_home::lock::home::take_stoppable(home, stop)?;
     let _store = store::lock_stoppable(home, name, stop)?;
     let record = StoreRecord::of(home, name)?;
-    if record
-        .op()
-        .is_some_and(|held| held.phase() == intent::WORKER_CLOSE)
+    // A caller may have reserved this exact intent through intent::begin.
+    if op.phase() == intent::WORKER_CLOSE
+        || record.field(op::FIELD) != Some(op.to_record())
+        || !op.mine()
     {
-        record.unheld()?;
+        record.require_settled()?;
     }
     record.admit_machine(home)?;
     let answer = check(&record)?;
@@ -250,7 +251,7 @@ pub(crate) fn advance_stop(
 }
 
 /// Ends a move, a remove or a create that failed or stopped at `phase` after
-/// writing `op`: a certain failure drops it (or puts back `previous`); a
+/// writing `op`: a certain failure drops it; a
 /// cooperative stop settles it into `last_op`; an uncertain one keeps it,
 /// marked uncertain, and is logged to `log/uncertain.jsonl`. An end that
 /// could not be written is answered ([`intent::unended`]) for the caller
@@ -262,22 +263,11 @@ pub fn ended(
     phase: &str,
     refusal: &SdkRefusal,
     uncertain: bool,
-    previous: Option<&Op>,
 ) -> Result<()> {
-    ended_with(
-        home,
-        name,
-        op,
-        phase,
-        refusal,
-        uncertain,
-        previous,
-        |r, _| r,
-    )
+    ended_with(home, name, op, phase, refusal, uncertain, |r, _| r)
 }
 
 /// [`ended`], applying `extra` under the Store's lock on definite outcomes.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn ended_with(
     home: &Path,
     name: &str,
@@ -285,11 +275,10 @@ pub(crate) fn ended_with(
     phase: &str,
     refusal: &SdkRefusal,
     uncertain: bool,
-    previous: Option<&Op>,
     extra: impl FnOnce(StoreRecord, &Op) -> StoreRecord,
 ) -> Result<()> {
     let op = op.clone().at(phase);
-    intent::end_refusal(home, name, &op, refusal, uncertain, previous, extra)
+    intent::end_refusal(home, name, &op, refusal, uncertain, extra)
 }
 
 /// `{ phase, done, total }` (#536 §10b): `done` and `total` are bytes

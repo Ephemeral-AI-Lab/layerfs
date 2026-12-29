@@ -102,7 +102,7 @@ impl BoundWorkspace {
         options: &CommitOptions,
         via: layerfs_history::CommitVia,
     ) -> Result<CommitSuccess, Box<CommitFailure>> {
-        layerfs_persistence::one_call(|| self.commit_captured_once(options, (via, None)))
+        self.commit_captured_identified(options, via, None)
     }
     /// Use the caller's lookup identity for this Workspace publication.
     pub fn commit_captured_attempt(
@@ -110,9 +110,15 @@ impl BoundWorkspace {
         options: &CommitOptions,
         attempt: Option<layerfs_history::CommitAttempt>,
     ) -> Result<CommitSuccess, Box<CommitFailure>> {
-        layerfs_persistence::one_call(|| {
-            self.commit_captured_once(options, (layerfs_history::CommitVia::Workspace, attempt))
-        })
+        self.commit_captured_identified(options, layerfs_history::CommitVia::Workspace, attempt)
+    }
+    pub(crate) fn commit_captured_identified(
+        &self,
+        options: &CommitOptions,
+        via: layerfs_history::CommitVia,
+        attempt: Option<layerfs_history::CommitAttempt>,
+    ) -> Result<CommitSuccess, Box<CommitFailure>> {
+        layerfs_persistence::one_call(|| self.commit_captured_once(options, (via, attempt)))
     }
     fn commit_captured_once(
         &self,

@@ -261,7 +261,7 @@ fn an_upgrade_whose_end_is_not_written_says_so_among_its_warnings() {
         home,
         Some("shop"),
         Box::new(|op: &str, stream: &mut TcpStream| {
-            if op == "store.upgrade" {
+            if op == "store.upgrade_fenced" {
                 phase_frame(stream, "commit");
                 let answer = SdkValue::map([
                     ("outcome", t("upgraded")),
@@ -315,7 +315,7 @@ fn an_upgrade_refusal_whose_end_is_not_written_carries_detail_settle() {
         home,
         Some("shop"),
         Box::new(|op: &str, stream: &mut TcpStream| {
-            if op == "store.upgrade" {
+            if op == "store.upgrade_fenced" {
                 phase_frame(stream, "check");
                 refused_frame(stream, "Failed", "the conversion failed", SdkValue::Null);
             }
@@ -382,7 +382,7 @@ fn a_lost_upgrade_reply_cannot_downgrade_the_recovery_point() {
         home,
         Some("shop"),
         Box::new(|op: &str, stream: &mut TcpStream| {
-            if op == "store.upgrade" {
+            if op == "store.upgrade_fenced" {
                 phase_frame(stream, "verify");
             }
         }),
@@ -412,7 +412,7 @@ fn an_unknown_upgrade_is_left_at_the_phase_it_reached() {
         home,
         Some("shop"),
         Box::new(|op: &str, stream: &mut TcpStream| {
-            if op == "store.upgrade" {
+            if op == "store.upgrade_fenced" {
                 phase_frame(stream, "verify");
                 phase_frame(stream, "commit");
                 // the connection closes with no answer: `Unknown`
@@ -456,7 +456,7 @@ fn a_stop_is_not_held_up_by_a_phase_write_before_the_commit_point() {
         home,
         Some("shop"),
         Box::new(|op: &str, stream: &mut TcpStream| {
-            if op == "store.upgrade" {
+            if op == "store.upgrade_fenced" {
                 phase_frame(stream, "convert");
                 phase_frame(stream, "verify");
                 let detail =
@@ -510,7 +510,7 @@ fn upgrade_progress_does_not_rewrite_the_recovery_point() {
         home,
         Some("shop"),
         Box::new(|op: &str, stream: &mut TcpStream| {
-            if op == "store.upgrade" {
+            if op == "store.upgrade_fenced" {
                 phase_frame(stream, "verify");
                 phase_frame(stream, "commit");
                 let answer = SdkValue::map([

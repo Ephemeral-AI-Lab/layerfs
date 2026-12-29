@@ -87,8 +87,6 @@ pub fn restore(
                 format!("Store {store} is a PostgreSQL database"),
             ));
         }
-        handoff::recover_stoppable(&home, store, intent::RESTORE, None, Some(&stop_flag))
-            .map_err(|r| stop_as(Some(&where_machine), "check", false, r))?;
         let caller = leftovers::Caller::before(related);
         leftovers::clean(&home, store, caller, Some(&stop_flag))
             .map_err(|r| stop_as(Some(&where_machine), "check", false, r))?;
@@ -125,7 +123,6 @@ pub fn restore(
             worker,
             Some(&stop_flag),
             |current| {
-                current.unheld()?;
                 let machine = current.machine()?;
                 if machine != here_name {
                     return Err(refused(
@@ -145,7 +142,6 @@ pub fn restore(
             &initial_op,
             worker.as_ref(),
             Some(related),
-            None,
             Some(&stop_flag),
         )
         .map_err(|r| stop_as(Some(&where_machine), "check", false, r))?;
@@ -196,7 +192,6 @@ pub fn restore(
                         &initial_op,
                         &refusal,
                         false,
-                        None,
                         |record, _| record,
                     ),
                 };
@@ -317,26 +312,20 @@ fn run(
     let (loaded, download) = shown
         .transfer_with(
             events,
-            || remote::load::fetch(driver, file, &staged, cursor),
-            |phase| {
+            || remote::load::fetch(driver, file, &staged, cursor, existing.is_none()),
+            |_phase| {
                 stage!(
-                    when phase == "verify",
+                    when _phase == "verify",
                     "backup.restore",
                     "AfterDownload",
                     stop_flag.load(std::sync::atomic::Ordering::SeqCst)
                 );
                 stage!(
-                    when phase == "install",
+                    when _phase == "install",
                     "backup.restore",
                     "AfterVerify",
                     stop_flag.load(std::sync::atomic::Ordering::SeqCst)
                 );
-                if phase == "install" {
-                    if let Some(op) = op.as_mut() {
-                        intent::advance_stop(home, store, op, "install", Some(&stop_flag))
-                            .map_err(|r| stop_as(where_machine, op.phase(), false, r))?;
-                    }
-                }
                 Ok(())
             },
         )?
@@ -395,15 +384,15 @@ fn run(
         file: staged.clone(),
         sqlite: loaded.sqlite.clone().unwrap_or(sqlite),
     };
-    // what each project's record becomes is decided under the home lock the
-    // record writes take, and before the install: a record that cannot be
-    // rebuilt refuses the restore with the Store not yet installed, rather
-    // than installing one and leaving a record short
+    // Record one complete install intent before reporting install. The
+    // home lock protects publication, and recovery checks the inode.
     if let Some(op) = op.as_mut() {
-        if op.phase() != "install" {
-            intent::advance_stop(home, store, op, "install", Some(&stop_flag))
-                .map_err(|r| stop_as(where_machine, op.phase(), false, r))?;
-        }
+        stage!("backup.restore", "AfterVerify", events.stopped());
+        let args = install_args(bucket, file, pinned.identity, &loaded);
+        let next = op.clone().with_args(args).at("install").as_uncertain();
+        intent::replace_stop(home, store, op.id(), Some(&next), Some(&stop_flag))
+            .map_err(|r| stop_as(where_machine, op.phase(), false, r))?;
+        *op = next;
     }
     shown.phase(events, "install");
     let _lock = layerfs_home::lock::home::take_stoppable(home, Some(&stop_flag))
@@ -419,17 +408,8 @@ fn run(
     if events.stopped() {
         return Err(stopped(Some("install"), false, where_machine));
     }
-    let install_record = match op.as_mut() {
-        Some(op) => {
-            let args = install_args(bucket, file, pinned.identity, &loaded);
-            // from here a killed restore may or may not have replaced the Store:
-            // its `op` is uncertain, so a gone owner leaves it unresolved
-            let next = op.clone().with_args(args).at("install").as_uncertain();
-            intent::replace_stop(home, store, op.id(), Some(&next), Some(&stop_flag))
-                .map_err(|r| stop_as(where_machine, "install", false, r))?;
-            *op = next;
-            record
-        }
+    let install_record = match existing {
+        Some(_) => record,
         None => record.with_link(bucket, &link),
     };
     stage!("backup.restore", "BeforeInstall", events.stopped());

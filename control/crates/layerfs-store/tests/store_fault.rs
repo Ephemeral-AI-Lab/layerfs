@@ -387,7 +387,7 @@ fn worker_upgrade_panic_stops_watcher_and_leaves_unresolved() {
                     let _ = read_frame(&mut stream);
                     let _ = write_frame(&mut stream, &Hello::own().to_frame());
                     if let Ok(Some(req)) = read_frame(&mut stream) {
-                        if req.get_text("op") == Some("store.upgrade") {
+                        if req.get_text("op") == Some("store.upgrade_fenced") {
                             let progress = SdkValue::map([(
                                 "event",
                                 SdkValue::map([(
@@ -650,7 +650,7 @@ fn upgrade_copy(copy: thread_limit::Copy) {
                     let _ = read_frame(&mut stream);
                     let _ = write_frame(&mut stream, &Hello::own().to_frame());
                     if let Ok(Some(req)) = read_frame(&mut stream) {
-                        if req.get_text("op") == Some("store.upgrade") {
+                        if req.get_text("op") == Some("store.upgrade_fenced") {
                             served.fetch_add(1, Ordering::AcqRel);
                             let progress = SdkValue::map([(
                                 "event",

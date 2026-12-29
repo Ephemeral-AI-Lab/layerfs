@@ -334,6 +334,36 @@ fn a_lost_close_stays_fenced_until_release_is_verified_without_replay() {
 }
 
 #[test]
+fn a_lost_close_blocks_other_maintenance_without_replay() {
+    let home = new_home();
+    let home = &home.paths.home;
+    let peer = ProofChild::start(home, "lost");
+    let request = &[("store", STORE)];
+    assert_eq!(
+        call(home, "store.remove", request).unwrap_err().code,
+        "Unknown"
+    );
+    let fence = active_intent(home);
+    // An old or partially written lease has no start time. Its live
+    // PID still prevents clearing the close or sending it a second time.
+    let path = paths::lease_dir(home, STORE).join(peer.0.id().to_string());
+    fs::write(path, b"0\n").unwrap();
+    for op in ["store.compact", "store.upgrade"] {
+        let refusal = call(home, op, request).unwrap_err();
+        assert_eq!(refusal.code, "InUse");
+        assert_eq!(
+            refusal.detail.get("worker").and_then(|v| v.get_int("pid")),
+            Some(i64::from(peer.0.id()))
+        );
+        assert_eq!(active_intent(home), fence);
+    }
+    drop(peer);
+    call(home, "store.compact", request).unwrap();
+    assert_eq!(active_intent(home), SdkValue::Null);
+    assert!(paths::store_file(home, STORE).is_file());
+}
+
+#[test]
 fn the_same_pid_with_a_different_start_is_not_the_worker_holder() {
     let home = new_home();
     let home = &home.paths.home;

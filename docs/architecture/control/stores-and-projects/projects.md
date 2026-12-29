@@ -95,8 +95,12 @@ lock, is never taken for one; a symlink, a file and an entry on record
 | Progress | `{phase, done, total}`: `check`, `send` (bytes, worker route only), `install`, `record` | same |
 | Lease | this process holds the Store's lease for the whole Init, on every route | same |
 | Lost answer | `Unknown`; a later listing can find the committed project even without a home record | same |
-| Stop on the worker route | read after the send and again before the Init request is sent: `Stopped { phase: send \| install, committed: false }`, the sent copy is discarded (recorded `init_staged` if the discard is not certain) and the home entry goes. A copy neither discarded nor recorded (or an entry that cannot be removed) still answers `Stopped`, with that failure beside it (`; settling its entry failed too: …`, `detail.settle { code, message }`), and keeps the entry, its `op` uncertain and no longer this process's, for another process's call to settle (`stopped_with`, the mark by `settle_init`; when even the mark cannot be written, the `op` stays this process's until it ends; layerfs-project#373 B7, review 1). An Init already sent is never cancelled: it runs to its answer | [`run.rs`](../../../../control/crates/layerfs-store/src/data/project/init/run.rs) |
+| Stop on the worker route | read after the send and again before the Init request is sent: `Stopped { phase: send \| install, committed: false }`, the sent copy is discarded (recorded `init_staged` if the discard is not certain) and the home entry goes. A copy neither discarded nor recorded (or an entry that cannot be removed) still answers `Stopped`, with that failure beside it (`; settling its entry failed too: …`, `detail.settle { code, message }`), and keeps the entry, its Init owner released (`owner: null`), for another process's call to settle (`stopped_with`, the mark by `settle_init`; when even the mark cannot be written, the `op` stays this process's until it ends; layerfs-project#373 B7, review 1). An Init already sent is never cancelled: it runs to its answer | [`run.rs`](../../../../control/crates/layerfs-store/src/data/project/init/run.rs) |
 | PostgreSQL | the schema's URL is the call's and never stored | [`postgresql.rs`](../../../../control/crates/layerfs-store/src/data/project/init/postgresql.rs) |
+
+New Init records omit the uncertainty flag. A live owner holds the claim.
+A released owner or a dead process leaves an unresolved Init until recovery
+checks the Store. Readers still accept an explicit flag from older records.
 
 A repeated Init from the same folder reads one named snapshot of `main`.
 It answers `unchanged` only for the Stack in the caller's record. A stale
@@ -104,9 +108,23 @@ record or missing Branch cannot authorize a fork or adopt a new Stack.
 The worker handles this check in the read-only mode of `project.settle`,
 leaving its discovery record alone.
 
-A dead Init `op` is settled by the next write or maintenance call through
-the settle core ([`record/settle.rs`](../../../../control/crates/layerfs-store/src/data/project/record/settle.rs)
-`settle_project`). Only a torn Init without a recorded Stack can complete
+The next write or maintenance call resolves a dead Init and a legacy
+incomplete entry through the same Store lookup and comparison in
+[`settle_project`](../../../../control/crates/layerfs-store/src/data/project/record/settle.rs).
+Local SQLite Init pins its proposed Stack in the install claim before the
+Store transaction. One final home write publishes both manifests, the folder
+and creation time and clears the claim. Failure of that write returns
+`Unknown`. A later local lookup can remove the uninstalled reservation only
+when the Store confirms there is no Stack by that name. A different Stack
+or missing `main` on a pinned Stack refuses repair. A worker reply reporting
+absence cannot retire a pinned reservation.
+
+Each Init requires a fresh directory. The caller compares the full install
+record under the home lock before publishing, including when two callers
+share a PID. Delete keeps an interrupted Init in its claim until admission.
+A refusal without a delete receipt restores the Init and its copy address.
+
+Only a torn Init without a recorded Stack can complete
 a legacy publication missing `main`. The fork uses the Stack ID and the
 result must still name that Stack. An incomplete SQLite record without an
 operation can recover manifests only for its own Stack with a published
@@ -116,7 +134,7 @@ Init whose host caller died but which still reads its copy holds it: the
 worker's `project.settle` answers `held`, and the settle refuses `Busy` and
 keeps the `op` and the copy. The copy of an Init that did not reach the Store
 is recorded `init_staged` before its entry goes; when that record cannot be
-written the entry stays (its `op` uncertain) and the call answers the
+written the entry stays with its Init owner released and the call answers the
 failure. `project delete` answers `entry_removed` only when it removed an
 entry; a staged copy it cleaned alone leaves its refusal.
 
@@ -141,7 +159,7 @@ entry; a staged copy it cleaned alone leaves its refusal.
 | A request holds at most 8 MiB of records | same, `CHUNK` |
 | One attempt per part; after the first failure no new part is sent, parts in flight are waited for, and that failure is the copy's. A certain failure discards the copy with one more request; a lost part answer leaves the copy and names it | [`parts.rs`](../../../../control/crates/layerfs-store/src/data/project/init/parts.rs) |
 | A copy that may remain (a lost part answer during `send`, an `Unavailable` worker after staging, or a lost answer of the Init itself) is named in the home's `log/uncertain.jsonl`: `{ at, call: "project.init", store, project, machine, copy, phase: "send" \| "install", deadline, message }`, `deadline` being when the lost request went out plus the Init's `timeoutMs`. A `send` `Unknown` (or `install` `Unavailable` with a staged copy) records an `init_staged` entry in Store `leftovers` before dropping the home entry, cleaned by `project delete`, `store compact`, `store move` or `store remove`. While an uncertain or dead-owner `project.init` entry remains, write and maintenance calls forward-settle it against Store truth (deleting the home entry if no stack exists, forward-forking `main` from `head_layer` if missing and completing the record, or stripping dead `op`), while read calls (`project.get`/`list`/`export`, `store.get`/`list`, doctors) leave it untouched ([`settle.rs`](../../../../control/crates/layerfs-store/src/data/project/record/settle.rs), [Leftovers](../doctor/checks.md#leftovers)) | [`send.rs`](../../../../control/crates/layerfs-store/src/data/project/init/send.rs) `log_left`, [`parts.rs`](../../../../control/crates/layerfs-store/src/data/project/init/parts.rs), [`run.rs`](../../../../control/crates/layerfs-store/src/data/project/init/run.rs), [`settle.rs`](../../../../control/crates/layerfs-store/src/data/project/record/settle.rs) |
-| The worker writes into `<root>/incoming/init-<id>`, takes no lease and opens no Store; paths stay inside the staging folder and go through no link; the folder is removed on every outcome it knows | [`staged.rs`](../../../../control/crates/layerfs-store/src/data/project/init/staged.rs) |
+| New copies use the 16 hex digits of the Init operation ID. Recovery always uses the recorded copy ID because older copies have independent IDs. The worker writes into `<root>/incoming/init-<id>`, takes no lease and opens no Store; paths stay inside the staging folder and go through no link; the folder is removed on every outcome it knows | [`staged.rs`](../../../../control/crates/layerfs-store/src/data/project/init/staged.rs) |
 | Carried: kind, permission bits, mtime, link target, file bytes. Not carried: owners, access times, extended attributes, hard links. A file's copy has as its access time a hash of what git compares of the source's file with its index ([project init](../../engine/project-init/README.md)) | [`tree.rs`](../../../../control/crates/layerfs-store/src/data/project/init/tree.rs) |
 
 Each worker frame (`project.stage`, `project.init`, `project.export`,
@@ -208,9 +226,20 @@ A fresh delete with a live name but no home record or only a name in the
 record refuses `Unresolved`. Even a dead Init requires a recorded
 Stack identity or a matching delete receipt before retiring a live Stack.
 So does a local listing whose Stack conflicts with the record. The caller
-cannot infer the intended identity from the current name alone. A confirmed
-marker leaves a `marked` receipt until entry cleanup succeeds, then unlinks
-it directly. A legacy `done` receipt finishes local cleanup without another
+cannot infer the intended identity from the current name alone. The caller keeps the
+`pending` receipt through marker publication and admission release, then
+unlinks it directly after successful entry cleanup. If the caller dies
+before unlink, the next explicit delete checks the same Stack and reuses
+the saved admission identity. A retry holding the project claim reuses its
+durable admission receipt without rewriting it. A missing identity or
+missing entry still requires a write. A second caller in the same process
+must respect a live claim. Successful unlink ends the claim. The caller
+does not open the name again because a different Init can already own it.
+After an error, even after partial entry removal, ending the claim, marking
+it uncertain and clearing an unlisted entry all require the exact delete
+operation ID under the home lock. A shared process ID cannot authorize them.
+Only deferred or failed entry removal writes
+`marked` so the next call can finish cleanup without another admission. A legacy `done` receipt finishes local cleanup without another
 Store call. Repeating a completed delete with no entry or live name answers
 `NotFound`. Without a matching index, reimporting a live name answers
 `Exists`. A retry with a matching record and the same folder can return

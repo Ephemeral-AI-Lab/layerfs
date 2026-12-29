@@ -19,7 +19,7 @@
 //! ([`Op::end_in_process`]) while the failure says the record still names
 //! it ([`unended`]).
 use crate::admin::record::store::{self, StoreRecord};
-use layerfs_home::record::intent::{self, Op, Standing};
+use layerfs_home::record::intent::{self, Op};
 use layerfs_home::reply::outcome::refused;
 use layerfs_home::reply::time;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -174,13 +174,6 @@ pub fn exclusive(name: &str) -> bool {
     !matches!(name, COMPACT | BACKUP)
 }
 
-/// Only a running operation blocks Store leases or Store calls; a dead
-/// Store `op` settles to `last_op` on the next call that takes the record
-/// for an operation.
-pub fn blocks(op: &Op) -> bool {
-    op.standing() == Standing::Running && (exclusive(op.name()) || op.phase() == WORKER_CLOSE)
-}
-
 /// The word a state's `op.name` shows for operation `name`: `move`,
 /// `remove`, `compact`, `upgrade`, `backup` or `restore` (`create` while a
 /// Store is made on a machine); any other name by its last word.
@@ -237,20 +230,7 @@ pub fn begin_stop(
     let op = Op::begin(name, phase, args)?;
     let _store = store::lock_stoppable(home, store, stop)?;
     let record = StoreRecord::of(home, store)?;
-    record.unheld()?;
-    if let Some(held) = record.op() {
-        if held.phase() == WORKER_CLOSE {
-            return Err(layerfs_home::reply::outcome::refused(
-                "InUse",
-                format!("Store {store} has a pending host worker close fence"),
-            ));
-        }
-        return Err(crate::admin::record::settle::busy(
-            store,
-            &held,
-            "its process ended and it is not settled yet",
-        ));
-    }
+    record.require_settled()?;
     record
         .with(intent::FIELD, op.to_record().clone())
         .write(home)?;
@@ -381,8 +361,8 @@ pub(crate) fn ended_here(store: &str, op: &Op, result: Result<()>) -> Result<()>
 
 /// Ends active `op` on Store `store` after a refusal: `uncertain` leaves `op`
 /// unowned and uncertain; `"Stopped"` settles `op` (at `refusal`'s phase when
-/// present) into `last_op` (`"stopped"`); any other refusal drops `op` or
-/// restores `previous`. Applies `extra` under the Store's lock on definite
+/// present) into `last_op` (`"stopped"`); any other refusal drops `op`.
+/// Applies `extra` under the Store's lock on definite
 /// outcomes while `op.id()` still holds the record. Every end waits for the
 /// Store's lock as any record write does, bounded and never stopped (B6): a
 /// holder that keeps it for a moment no longer leaves the `op` owned by this
@@ -397,7 +377,6 @@ pub(crate) fn end_refusal(
     op: &Op,
     refusal: &SdkRefusal,
     uncertain: bool,
-    previous: Option<&Op>,
     extra: impl FnOnce(StoreRecord, &Op) -> StoreRecord,
 ) -> Result<()> {
     if uncertain {
@@ -419,10 +398,7 @@ pub(crate) fn end_refusal(
         let target = stopped.as_ref().unwrap_or(op);
         let next = match &stopped {
             Some(stopped) => record.settle_op_as(stopped, "stopped", layerfs_home::disk::now_ms()),
-            None => match previous {
-                Some(prev) => record.with(intent::FIELD, prev.to_record().clone()),
-                None => record.without(intent::FIELD),
-            },
+            None => record.without(intent::FIELD),
         };
         extra(next, target).write(home)
     })();

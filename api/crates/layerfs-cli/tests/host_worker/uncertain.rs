@@ -110,7 +110,14 @@ fn an_uncertain_outcome_is_recorded_before_its_answer_and_outlives_the_worker() 
     // it outlives drain and a replacement worker (the host machine has no
     // worker node, so no doctor lists it: layerfs-project#227 §1.1)
     drain(&f.home);
-    ok(path, &["file", "write", "shop/api", "work", "/v"], b"v\n");
+    let later = ok(path, &["file", "write", "shop/api", "work", "/v"], b"v\n");
+    // Resolve the earlier publication after worker replacement and branch movement.
+    let found = ok(path, &["commit", "get", "shop/api", "--attempt", &id], b"");
+    assert_eq!(
+        found.get_text("commit"),
+        Some(later.get_text("parent").unwrap())
+    );
+    assert_ne!(found.get_text("commit"), later.get_text("commit"));
     let records = retained(path);
     assert_eq!(records.len(), 1);
     let report = json::print(&SdkValue::List(records));
@@ -151,6 +158,13 @@ fn a_record_that_cannot_be_written_is_reported_and_never_wedges_drain_or_stop() 
         (!f.home.paths.socket.exists()).then_some(())
     });
     assert!(began.elapsed() < Duration::from_secs(10));
+    // As in faulted(), start the replacement before arming the worker-only fault.
+    ok(
+        path,
+        &["file", "write", "shop/api", "work", "/warm-2"],
+        b"w\n",
+    );
+    assert!(f.home.ping().get_bool("faults"));
     // machine stop reports what its drain listed, and start works again
     let unknown = uncertain_write(&f, "/x");
     let id = detail(&unknown).get_text("request_id").unwrap().to_owned();

@@ -493,12 +493,81 @@ fn a_move_here_stopped_between_install_and_record_is_cleared_by_a_new_move_here(
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// The record's `last_transfer.retired`.
-fn retired(home: &Path) -> Option<SdkValue> {
-    record(home)
-        .get("last_transfer")
-        .and_then(|last| last.get("retired"))
-        .cloned()
+/// Read the copy evidence without settling or opening the Store.
+fn retired(home: &Path) -> bool {
+    crate::invariants::transfer_retired(&record(home))
+}
+
+#[test]
+fn retirement_matches_only_the_source_copy_and_keeps_legacy_history_readable() {
+    let (home, root) = home_with_shop();
+    call_ok(
+        &home,
+        "store.move",
+        &[("store", t("shop")), ("machine", t("box"))],
+    );
+    let saved = record(&home);
+    let last = saved.get("last_transfer").unwrap();
+    let id = last.get_text("by").unwrap();
+    assert_eq!(last.get("retired"), Some(&SdkValue::Bool(true)));
+    let check = |patched: SdkValue, expected: SdkValue| {
+        let path = paths::store_record(&home, "shop");
+        write_record(&path, &patched).unwrap();
+        let status = call_ok(
+            &home,
+            "store.get",
+            &[("store", t("shop")), ("detail", SdkValue::Bool(true))],
+        );
+        let shown = status.get("last_transfer").unwrap();
+        assert_eq!(shown.get("retired"), Some(&expected));
+        assert_eq!(shown.get("by"), None);
+        assert_eq!(record(&home), patched);
+    };
+    for (kind, on, by, expected) in [
+        ("store_copy", HOST_MACHINE, id, false),
+        ("store_copy", HOST_MACHINE, "earlier", true),
+        ("partial", HOST_MACHINE, id, true),
+        ("store_copy", "other", id, true),
+    ] {
+        let row = SdkValue::map([("kind", t(kind)), ("on", t(on)), ("by", t(by))]);
+        let patched = home::with_field(saved.clone(), "leftovers", SdkValue::List(vec![row]));
+        check(patched, SdkValue::Bool(expected));
+    }
+    // The compatibility bit is not authority. Missing evidence remains
+    // unknown even when the cached value says cleanup finished.
+    check(
+        home::with_field(saved.clone(), "leftovers", t("malformed")),
+        SdkValue::Null,
+    );
+    for row in [
+        SdkValue::map([("kind", t("store_copy")), ("on", t(HOST_MACHINE))]),
+        SdkValue::map([("kind", t("store_copy")), ("by", t(id))]),
+        SdkValue::map([
+            ("kind", t("store_copy")),
+            ("by", t(id)),
+            ("on", SdkValue::Int(1)),
+        ]),
+        SdkValue::map([("on", t(HOST_MACHINE)), ("by", t(id))]),
+        SdkValue::map([("kind", t("")), ("on", t(HOST_MACHINE)), ("by", t(id))]),
+    ] {
+        check(
+            home::with_field(saved.clone(), "leftovers", SdkValue::List(vec![row])),
+            SdkValue::Null,
+        );
+    }
+    for expected in [false, true] {
+        let legacy = SdkValue::map([
+            ("from", t(HOST_MACHINE)),
+            ("to", t("box")),
+            ("retired", SdkValue::Bool(expected)),
+        ]);
+        check(
+            home::with_field(saved.clone(), "last_transfer", legacy),
+            SdkValue::Bool(expected),
+        );
+    }
+    std::fs::remove_dir_all(home).unwrap();
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
@@ -517,7 +586,7 @@ fn a_transfer_stopped_at_retire_leaves_a_usable_store_and_the_next_one_deletes_t
     assert_eq!(op.get_text("phase"), Some("retire"));
     assert_eq!(op.get("uncertain"), Some(&SdkValue::Bool(false)));
     assert_eq!(record(&home).get_text("machine"), Some("box"));
-    assert_eq!(retired(&home), Some(SdkValue::Bool(false)));
+    assert!(!retired(&home));
     assert!(paths::store_file(&home, "shop").exists());
     assert!(paths::store_file(&root, "shop").exists());
     // the Store is in use on `box` as usual: the intent holds nothing
@@ -571,7 +640,7 @@ fn a_transfer_stopped_at_retire_leaves_a_usable_store_and_the_next_one_deletes_t
         Some(layerfs_home::names::HOST_MACHINE)
     );
     assert_eq!(now.get("op"), None);
-    assert_eq!(retired(&home), Some(SdkValue::Bool(true)));
+    assert!(retired(&home));
     assert_eq!(
         std::fs::read(paths::store_file(&home, "shop")).unwrap(),
         bytes
@@ -672,7 +741,7 @@ fn a_transfer_stopped_at_retire_leaves_a_usable_store_and_the_next_one_deletes_t
     );
     call_ok(&home, "store.move", &push);
     assert_eq!(record(&home).get_text("machine"), Some("box"));
-    assert_eq!(retired(&home), Some(SdkValue::Bool(true)));
+    assert!(retired(&home));
     assert_eq!(
         std::fs::read(paths::store_file(&root, "shop")).unwrap(),
         bytes
@@ -716,8 +785,28 @@ fn a_transfer_stopped_at_retire_leaves_a_usable_store_and_the_next_one_deletes_t
 }
 
 #[test]
+fn move_keeps_its_source_when_the_staging_slot_cannot_be_cleared() {
+    let (home, root) = home_with_shop();
+    let slot = paths::store_dir(&home, "shop").join("store.sqlite.backup");
+    std::fs::create_dir(&slot).unwrap();
+    let args = [("store", t("shop")), ("machine", t("box"))];
+    assert_eq!(call(&home, "store.move", &args).unwrap_err().0, "Failed");
+    assert!(paths::store_file(&home, "shop").is_file());
+    assert!(!paths::store_file(&root, "shop").exists());
+    std::fs::remove_dir(slot).unwrap();
+    call_ok(&home, "store.move", &args);
+    assert!(paths::store_file(&root, "shop").is_file());
+    std::fs::remove_dir_all(home).unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn a_move_here_leaves_no_store_folder_on_the_worker_and_follows_no_symlink_out_of_it() {
     let (home, root) = home_with_shop();
+    let here = paths::store_dir(&home, "shop");
+    let snapshot = here.join("store.sqlite.backup");
+    let fetched = here.join("backup.staging");
+    std::fs::write(&snapshot, b"old local backup").unwrap();
     call_ok(
         &home,
         "store.move",
@@ -727,6 +816,9 @@ fn a_move_here_leaves_no_store_folder_on_the_worker_and_follows_no_symlink_out_o
     // and a symlink out of the folder
     let folder = paths::store_dir(&root, "shop");
     assert!(folder.join("store.sqlite").exists());
+    assert!(!snapshot.exists());
+    std::fs::write(folder.join("store.sqlite.backup"), b"old worker backup").unwrap();
+    std::fs::write(&fetched, b"old fetched snapshot").unwrap();
     write_record(
         &paths::project_record(&root, "shop", "api"),
         &SdkValue::map([("name", t("api"))]),
@@ -749,6 +841,7 @@ fn a_move_here_leaves_no_store_folder_on_the_worker_and_follows_no_symlink_out_o
         "the worker keeps nothing of the Store"
     );
     assert_eq!(std::fs::read(outside.join("keep")).unwrap(), b"kept");
+    assert!(!fetched.exists());
     // the home's records stay with the Store on native
     assert!(paths::store_record(&home, "shop").exists());
     assert!(paths::project_record(&home, "shop", "api").exists());
@@ -768,6 +861,58 @@ fn a_move_here_leaves_no_store_folder_on_the_worker_and_follows_no_symlink_out_o
     std::fs::remove_dir_all(home).unwrap();
     let _ = std::fs::remove_dir_all(root);
     let _ = std::fs::remove_dir_all(outside);
+}
+
+#[test]
+fn remove_prefers_the_installed_move_proof_in_either_order_on_both_machines() {
+    for local in [true, false] {
+        for stale_first in [true, false] {
+            let (home, root) = home_with_shop();
+            let host = layerfs_home::names::HOST_MACHINE;
+            let push = [("store", t("shop")), ("machine", t("box"))];
+            let pull = [("store", t("shop")), ("machine", t(host))];
+            if !local {
+                call_ok(&home, "store.move", &push);
+            }
+            let route = if local { &push } else { &pull };
+            stopped_at(&home, "store.move", route, "retire");
+            let saved = record(&home);
+            let Some(SdkValue::List(entries)) = saved.get("leftovers") else {
+                panic!("missing installed copy");
+            };
+            let current = entries[0].clone();
+            assert_eq!(current.get_text("kind"), Some("store_copy"));
+            let stale = home::with_field(current.clone(), "by", t("old"));
+            let set = |other| {
+                let mut items = vec![current.clone(), other];
+                if stale_first {
+                    items.reverse();
+                }
+                let patched = home::with_field(record(&home), "leftovers", SdkValue::List(items));
+                write_record(&paths::store_record(&home, "shop"), &patched).unwrap();
+            };
+            set(stale.clone());
+            let remove = [("store", t("shop"))];
+            let (code, why) = call(&home, "store.remove", &remove).unwrap_err();
+            assert_eq!(code, "Conflict");
+            assert!(why.contains("layerfs store compact shop"), "{why}");
+            assert!(paths::store_file(&home, "shop").exists());
+            assert!(paths::store_file(&root, "shop").exists());
+
+            set(home::with_field(stale.clone(), "by", t("")));
+            let (code, why) = call(&home, "store.remove", &remove).unwrap_err();
+            assert_eq!(code, "Conflict");
+            assert!(why.contains("original operation ID"), "{why}");
+            assert!(!why.contains("compact"), "{why}");
+
+            set(home::with_field(stale, "kind", t("partial")));
+            call_ok(&home, "store.remove", &remove);
+            assert!(!paths::store_file(&home, "shop").exists());
+            assert!(!paths::store_file(&root, "shop").exists());
+            std::fs::remove_dir_all(home).unwrap();
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
 }
 
 #[test]
@@ -813,17 +958,27 @@ fn opposite_move_settles_dead_op_without_deleting_leftover_and_remove_cleans_bot
     call_ok(&home, "store.move", &push);
 
     // 3. A move here stopped at retire names native and leaves the copy on `box`.
-    // A `store.remove` whose cleanup of `box` loses its answer records
-    // `leftover: "box"`, so a second call still cleans both sides.
+    // A remove that loses its reply keeps the original move proof on the
+    // Store. Its own intent never creates a second copy identity.
     stopped_at(&home, "store.move", &pull, "retire");
     assert_eq!(
         record(&home).get_text("machine"),
         Some(layerfs_home::names::HOST_MACHINE)
     );
-    assert_eq!(retired(&home), Some(SdkValue::Bool(false)));
+    assert!(!retired(&home));
     assert!(paths::store_file(&root, "shop").exists());
 
-    // A proxy answers the worker's hello and drops the request: `Unknown`.
+    let before = record(&home);
+    let copies = before.get("leftovers").unwrap();
+    let SdkValue::List(entries) = copies else {
+        panic!("missing original move proof");
+    };
+    assert!(entries.iter().any(|entry| {
+        entry.get_text("on") == Some("box")
+            && entry.get_text("kind") == Some("store_copy")
+            && entry.get_text("by").is_some_and(|id| !id.is_empty())
+    }));
+    // A proxy answers the worker's hello and drops the request.
     let real_addr: std::net::SocketAddr = read_record(&paths::worker_record(&home, "box"))
         .unwrap()
         .unwrap()
@@ -872,12 +1027,10 @@ fn opposite_move_settles_dead_op_without_deleting_leftover_and_remove_cleans_bot
         .cloned()
         .expect("an unresolved remove intent");
     assert_eq!(remove_op.get_text("name"), Some("store.remove"));
-    assert_eq!(
-        remove_op
-            .get("args")
-            .and_then(|args| args.get_text("leftover")),
-        Some("box")
-    );
+    let args = remove_op.get("args").unwrap();
+    assert!(args.get("leftover").is_none());
+    assert!(args.get("leftovers").is_none());
+    assert_eq!(record(&home).get("leftovers"), Some(copies));
     // Under R8 (`intent::leave`), an `Unknown` ending writes `owner: null` (already gone).
     // If a live `owner` map is still present, mark its `pid_start` gone as a killed process would.
     if let Some(owner) = remove_op
@@ -917,7 +1070,7 @@ fn retire_failure_reports_authority_switched_to_target_and_source_unretired() {
     call_ok(&home, "store.move", &push);
 
     // A move here that reaches `retire` has already written `machine: native` and
-    // `last_transfer.retired: false`; make the source's folder undeletable so
+    // a source copy entry. Make the source's folder undeletable so
     // retiring it fails.
     let refusal = layerfs_api::call(
         Some(crate::root::root_of(&home)),
@@ -977,7 +1130,7 @@ fn retire_failure_reports_authority_switched_to_target_and_source_unretired() {
         record(&home).get_text("machine"),
         Some(layerfs_home::names::HOST_MACHINE)
     );
-    assert_eq!(retired(&home), Some(SdkValue::Bool(false)));
+    assert!(!retired(&home));
 
     std::fs::remove_dir_all(home).unwrap();
     let _ = std::fs::remove_dir_all(root);
@@ -991,10 +1144,10 @@ fn a_move_to_the_machine_already_holding_the_store_touches_nothing() {
     let (home, root) = home_with_shop();
     let push = [("store", t("shop")), ("machine", t("box"))];
     // a push stopped at retire: the record names `box`, native keeps its
-    // copy, `last_transfer` says it is not retired, the intent is certain
+    // copy, the leftover names it, the intent is certain
     stopped_at(&home, "store.move", &push, "retire");
     assert_eq!(record(&home).get_text("machine"), Some("box"));
-    assert_eq!(retired(&home), Some(SdkValue::Bool(false)));
+    assert!(!retired(&home));
     assert!(paths::store_file(&home, "shop").exists());
     let path = paths::store_record(&home, "shop");
 
@@ -1029,7 +1182,7 @@ fn a_move_to_the_machine_already_holding_the_store_touches_nothing() {
         "the unchanged answer deleted native's copy"
     );
     assert!(paths::store_file(&root, "shop").exists());
-    assert_eq!(retired(&home), Some(SdkValue::Bool(false)));
+    assert!(!retired(&home));
     let settled = record(&home);
     assert_eq!(settled.get("op"), None);
     assert_eq!(settled.get("last_op"), None);
@@ -1073,7 +1226,7 @@ fn a_move_to_the_machine_already_holding_the_store_refuses_a_running_intent_befo
         paths::store_file(&home, "shop").exists(),
         "a refused move deleted native's copy"
     );
-    assert_eq!(retired(&home), Some(SdkValue::Bool(false)));
+    assert!(!retired(&home));
     assert_eq!(
         std::fs::read(&path).unwrap(),
         before,
@@ -1346,7 +1499,7 @@ fn a_stop_after_the_workers_retire_delete_is_sent_reports_the_copy_retired() {
     assert_eq!(answer.get_text("outcome"), Some("moved"), "{answer:?}");
     let now = record(&home);
     assert_eq!(now.get_text("machine"), Some(HOST_MACHINE));
-    assert_eq!(retired(&home), Some(SdkValue::Bool(true)));
+    assert!(retired(&home));
     assert!(now.get("op").is_none(), "{now:?}");
     let left = match now.get("leftovers") {
         Some(SdkValue::List(items)) => items.len(),
@@ -1539,7 +1692,7 @@ fn restarting_cleanup_preserves_a_same_binding_replacement_on_either_machine() {
         assert_eq!(result.unwrap_err().code, "Conflict");
         assert_eq!(std::fs::read(old).unwrap(), expected);
         assert!(live.exists());
-        assert_eq!(retired(&home), Some(SdkValue::Bool(false)));
+        assert!(!retired(&home));
         std::fs::remove_dir_all(home).unwrap();
         std::fs::remove_dir_all(guest).unwrap();
     }

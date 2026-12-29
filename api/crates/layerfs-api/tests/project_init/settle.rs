@@ -126,6 +126,87 @@ fn setup_local_home(tag: &str) -> (PathBuf, PathBuf, ObjectId) {
 }
 
 #[test]
+fn incomplete_and_interrupted_entries_recover_the_same_published_stack() {
+    use layerfs_store::data::project::record::settle::{settle_project, SettleOutcome};
+    let (home, folder, _) = setup_local_home("repair-published");
+    let seed = ProjectRecord::read(&home, "shop", "seed").unwrap().unwrap();
+    let stack = seed.stack_id().expect("published Stack");
+    let incomplete = ProjectRecord::found(
+        "shop",
+        "seed",
+        t(&layerfs_protocol::sdk::hex(stack.as_slice())),
+    );
+    assert_eq!(incomplete.stack_id(), Some(stack));
+    assert!(!complete(&incomplete));
+    let dead = incomplete.clone().with(FIELD, dead_init_op(SdkValue::Null));
+    for record in [incomplete, dead] {
+        record.write(&home).unwrap();
+        assert_eq!(
+            settle_project(&home, "shop", "seed").unwrap(),
+            SettleOutcome::Settled { forked_main: false }
+        );
+        let repaired = ProjectRecord::read(&home, "shop", "seed").unwrap().unwrap();
+        assert_eq!(repaired.stack_id(), seed.stack_id());
+        assert!(repaired.op().is_none());
+        assert!(complete(&repaired));
+        assert_eq!(
+            settle_project(&home, "shop", "seed").unwrap(),
+            SettleOutcome::Unchanged
+        );
+    }
+    layerfs_api::close_idle(Duration::ZERO);
+    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn a_local_install_claim_only_recovers_its_own_stack() {
+    use layerfs_store::data::project::record::settle::{settle_project, SettleOutcome};
+    let (home, folder, _) = setup_local_home("local-install-claim");
+    let seed = ProjectRecord::read(&home, "shop", "seed").unwrap().unwrap();
+    let stack = seed.stack_id().unwrap();
+    let pin = |name: &str, id: LayerStackId| {
+        let args = SdkValue::map([("folder", t("/src"))]);
+        write_torn_init_record(&home, "shop", name, args);
+        ProjectRecord::read(&home, "shop", name)
+            .unwrap()
+            .unwrap()
+            .with("stack", t(&layerfs_protocol::sdk::hex(id.as_slice())))
+            .write(&home)
+            .unwrap();
+    };
+    pin("seed", stack);
+    assert_eq!(
+        settle_project(&home, "shop", "seed").unwrap(),
+        SettleOutcome::Settled { forked_main: false }
+    );
+    let repaired = ProjectRecord::read(&home, "shop", "seed").unwrap().unwrap();
+    assert!(complete(&repaired));
+    assert_eq!(repaired.stack_id(), Some(stack));
+    assert!(repaired.op().is_none());
+
+    let other = LayerStackId::from_authority([77; 16]);
+    pin("absent", other);
+    assert_eq!(
+        settle_project(&home, "shop", "absent").unwrap(),
+        SettleOutcome::RemovedEntry
+    );
+    pin("seed", other);
+    assert_eq!(
+        settle_project(&home, "shop", "seed").unwrap_err().code,
+        "Conflict"
+    );
+    let result = call_pairs(&home, "project.delete", &[("project", t("shop/seed"))]);
+    assert_eq!(result.unwrap_err().0, "Unresolved");
+    assert!(has_main_branch(
+        &OpenArgs::of_record(&home, "shop", &StoreRecord::of(&home, "shop").unwrap()).unwrap(),
+        "seed"
+    ));
+    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn unidentified_init_cannot_authorize_a_different_stack() {
     let (home, folder, _) = setup_local_home("unidentified-delete");
     write_torn_init_record(&home, "shop", "seed", SdkValue::Null);
@@ -325,6 +406,32 @@ fn worker_sqlite_skips_precreate_on_failure_and_settles_missing_main() {
 
     move_store_file(&home, &root, "shop");
     place_store(&home, "shop", "box");
+
+    // A refused delete must leave the worker Init and its staging address
+    // available to the next explicit settlement.
+    let copy = "0102030405060711";
+    let stage = root.join("incoming").join(format!("init-{copy}"));
+    std::fs::create_dir_all(&stage).unwrap();
+    write_torn_init_record(
+        &home,
+        "shop",
+        "seed",
+        SdkValue::map([
+            ("folder", t(&seed_dir.display().to_string())),
+            ("copy", t(copy)),
+            ("machine", t("box")),
+        ]),
+    );
+    let seed = || ProjectRecord::read(&home, "shop", "seed").unwrap().unwrap();
+    let before = seed().op().unwrap();
+    let error = call_pairs(&home, "project.delete", &[("project", t("shop/seed"))]).unwrap_err();
+    assert_eq!(error.0, "Unresolved");
+    assert_eq!(seed().op(), Some(before));
+    assert!(stage.is_dir());
+    let again = ok(&home, "project.init", init_args("shop/seed", &seed_dir));
+    assert!(again.get_bool("unchanged"));
+    assert!(complete(&seed()));
+    assert!(!stage.exists());
 
     // 1) Pre-creation fix: colliding init in worker fails BEFORE creating `<root>/store/shop/project/taken/`.
     let worker_store = StoreRecord::of(&home, "shop").unwrap();

@@ -162,6 +162,11 @@ fn case(machine: &'static str, point: &str, phase: &str, committed: bool, coop: 
                 let op = rec.get("op").unwrap_or_else(|| panic!("{point}: {rec:?}"));
                 assert_eq!(op.get_text("name"), Some("project.init"), "{rec:?}");
                 assert_eq!(op.get_text("phase"), Some(phase), "{rec:?}");
+                if machine == HOST_MACHINE && phase == "install" {
+                    assert!(rec.get_text("stack").is_some(), "{rec:?}");
+                    assert!(rec.get("manifest").is_none(), "{rec:?}");
+                    assert!(rec.get("installed").is_none(), "{rec:?}");
+                }
             }
         }
         Some(ended) => {

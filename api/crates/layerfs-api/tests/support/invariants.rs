@@ -182,12 +182,7 @@ pub fn assert_settled_invariants_with(
         );
     }
     if let Some(retired) = expect.retired {
-        let rec_retired = record.get("last_transfer").and_then(|lt| lt.get("retired"));
-        assert_eq!(
-            rec_retired,
-            Some(&SdkValue::Bool(retired)),
-            "I2 record last_transfer.retired mismatch: {record:?}"
-        );
+        assert_eq!(transfer_retired(&record), retired, "{record:?}");
     }
 
     assert_last_op(&got, &record, expect);
@@ -208,6 +203,25 @@ pub fn assert_settled_invariants_with(
     }
 
     check_mount(home, store, expect.mount, call);
+}
+
+/// Check the raw move evidence independently of the status projection.
+pub fn transfer_retired(record: &SdkValue) -> bool {
+    let last = record.get("last_transfer").expect("transfer history");
+    let id = last.get_text("by").expect("move identity");
+    assert!(!id.is_empty());
+    let from = last.get_text("from").expect("source machine");
+    let retired = match record.get("leftovers") {
+        Some(SdkValue::List(items)) => !items.iter().any(|item| {
+            item.get_text("kind") == Some("store_copy")
+                && item.get_text("on") == Some(from)
+                && item.get_text("by") == Some(id)
+        }),
+        None => true,
+        _ => panic!("invalid move evidence: {record:?}"),
+    };
+    assert_eq!(last.get("retired"), Some(&SdkValue::Bool(retired)));
+    retired
 }
 
 fn assert_store_ready(got: &SdkValue, store: &str) {

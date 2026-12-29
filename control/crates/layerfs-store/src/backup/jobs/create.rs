@@ -169,7 +169,6 @@ pub fn create_with(
     let args = SdkValue::map([
         ("bucket", SdkValue::text(bucket)),
         ("file", SdkValue::text(&file)),
-        ("staged_on", SdkValue::text(&machine)),
     ]);
     let mut op = intent::begin_stop(
         &home,
@@ -190,7 +189,6 @@ pub fn create_with(
         };
         crate::backend::sqlite::family::step(&home, &mut executor.borrow_mut(), &frame)
     };
-    let mut staged_any = false;
     let result = (|| {
         if events.stopped() {
             return Err(stopped(Some("check"), false, Some(&machine)));
@@ -203,7 +201,6 @@ pub fn create_with(
         intent::advance_stop(&home, store, &mut op, "snapshot", Some(&stop_flag))
             .map_err(|refusal| stop_as(&machine, op.phase(), false, refusal))?;
         shown.phase(events, "snapshot");
-        staged_any = true;
         let staged = {
             let mut exec_guard = executor.borrow_mut();
             let exec: &mut crate::admin::route::executor::Executor = &mut exec_guard;
@@ -260,11 +257,9 @@ pub fn create_with(
         }
         // the bucket may have changed while the snapshot was made
         check(driver.as_ref(), &object, expected, &home_id)?;
-        // Send and hash are progress only. The snapshot record names the
-        // staging machine until the upload and its digest are recorded.
-        // the link names the copy before any request: a create killed after
-        // the upload replaced the bucket's copy leaves that copy known
-        let sent = std::sync::atomic::AtomicBool::new(false);
+        // Send and hash are progress only. The next backup owns the
+        // fixed staging slots under backup.lock. Record the digest before
+        // sending so a lost upload reply still identifies our object.
         let mut announce = |bytes: u64, sha256: &[u8; 32]| {
             stage!(
                 "backup.create",
@@ -289,7 +284,6 @@ pub fn create_with(
                 }
             })?;
             op = uploading;
-            sent.store(true, std::sync::atomic::Ordering::Release);
             stage!(
                 "backup.create",
                 "AfterAnnounce",
@@ -306,7 +300,7 @@ pub fn create_with(
             })?
             // a panic: `Uncertain` once `sending` was recorded, else `Local`
             .map_err(|panic| {
-                if sent.load(std::sync::atomic::Ordering::Acquire) {
+                if op.phase() == "upload" {
                     RemoteError::Uncertain(panic.0)
                 } else {
                     RemoteError::Local(panic.0)
@@ -326,29 +320,29 @@ pub fn create_with(
             })?;
         Ok((moved, heads))
     })();
-    let mut staged_left = false;
     if !local_steps {
         if let Err(error) = std::fs::remove_file(&local) {
             if error.kind() != std::io::ErrorKind::NotFound {
-                staged_left = true;
+                disk::log_swept(&home, "backup_staging", &local, &Err(error.to_string()));
             }
         }
     }
-    if staged_any && step(StoreStep::Unstage).is_err() {
-        staged_left = true;
+    // The snapshot intent precedes staging, even if the worker lost its answer.
+    if matches!(op.phase(), "snapshot" | "upload") {
+        if let Err(error) = step(StoreStep::Unstage) {
+            disk::log_swept(
+                &home,
+                "backup_staging",
+                Path::new(&machine),
+                &Err(error.message),
+            );
+        }
     }
     let (moved, heads) = match result {
         Ok(done) => done,
         Err(refusal) => {
-            let ended = super::ended::create_failed(
-                &home,
-                store,
-                &op,
-                (bucket, &file),
-                &machine,
-                staged_left,
-                &refusal,
-            );
+            let ended =
+                super::ended::failed(&home, store, &op, (bucket, &file, "create"), &refusal);
             return Err(intent::with_settle(refusal, ended));
         }
     };
@@ -359,15 +353,8 @@ pub fn create_with(
     {
         if refusal.code == "Stopped" {
             let stop_refusal = stopped(Some(op.phase()), true, Some(&machine));
-            let ended = super::ended::create_failed(
-                &home,
-                store,
-                &op,
-                (bucket, &file),
-                &machine,
-                staged_left,
-                &stop_refusal,
-            );
+            let ended =
+                super::ended::failed(&home, store, &op, (bucket, &file, "create"), &stop_refusal);
             return Err(intent::with_settle(stop_refusal, ended));
         }
         return Err(super::ended::uploaded(refusal, bucket, &file, &object));
@@ -402,14 +389,18 @@ fn stop_as(machine: &str, phase: &str, committed: bool, refusal: SdkRefusal) -> 
 
 /// What a killed create left of Store `store` in this process's home (on
 /// the machine whose calls run here), removed by a
-/// restore that replaces it (spec v20): its two staged snapshots in the
+/// move or a restore that replaces it: its two staged snapshots in the
 /// home, under the create lock taken without waiting. The caller holds the
 /// Store's lease. A create that runs keeps them; nothing here fails the
 /// restore, and each removal is a line of `log/sweep.jsonl`.
 pub(crate) fn stale_here(home: &Path, store: &str) {
-    let Ok(_creating) = Creating::take(home, store) else {
-        return;
-    };
+    let _ = clear_staging(home, store);
+}
+
+/// Before moving, keep the source authoritative if its staging bytes
+/// cannot be retired. A restore in place may defer cleanup to the next backup.
+pub(crate) fn clear_staging(home: &Path, store: &str) -> Result<()> {
+    let _creating = Creating::take(home, store)?;
     let mut file = paths::store_file(home, store).into_os_string();
     file.push(".backup");
     let dir = paths::store_dir(home, store);
@@ -417,9 +408,13 @@ pub(crate) fn stale_here(home: &Path, store: &str) {
         match std::fs::remove_file(&path) {
             Ok(()) => disk::log_swept(home, "backup_staging", &path, &Ok(None)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => disk::log_swept(home, "backup_staging", &path, &Err(error.to_string())),
+            Err(error) => {
+                disk::log_swept(home, "backup_staging", &path, &Err(error.to_string()));
+                return Err(failed(error));
+            }
         }
     }
+    Ok(())
 }
 
 /// One create of a Store at a time in a home, since each stages its snapshot
