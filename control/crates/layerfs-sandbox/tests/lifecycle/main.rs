@@ -11,7 +11,6 @@ mod machine_close;
 mod place_evidence;
 #[path = "../support/script.rs"]
 mod script;
-mod settle_beside;
 mod shown_owner;
 mod uncertain_failure;
 mod unreachable_store;

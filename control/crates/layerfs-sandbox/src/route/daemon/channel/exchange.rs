@@ -195,6 +195,18 @@ impl Control {
         self.connection
     }
 }
+
+fn is_commit_reply(reply: &Reply) -> bool {
+    matches!(
+        reply,
+        Reply::Committed(_)
+            | Reply::MergeCommitted(_)
+            | Reply::Folded(_)
+            | Reply::MergeFolded(_)
+            | Reply::Conflict(_)
+    )
+}
+
 fn matches_reply(request: &Request, reply: &Reply) -> bool {
     // only a traced request is answered with telemetry, around the reply it
     // would have had; without it when the two do not fit one record
@@ -241,19 +253,9 @@ fn matches_reply(request: &Request, reply: &Reply) -> bool {
             Reply::Bound { token, binding },
         ) => token.workspace == *workspace && binding.branch.name.as_str() == branch,
         (Request::MountNamedPlaced { .. }, Reply::SdkRefused(_)) => true,
-        (
-            request,
-            Reply::Committed(_)
-            | Reply::MergeCommitted(_)
-            | Reply::Folded(_)
-            | Reply::MergeFolded(_)
-            | Reply::Conflict(_),
-        ) => match request {
-            Request::Commit(_) | Request::CommitAttempt(_, _) => true,
-            #[cfg(windows)]
-            Request::WindowsCommit(_) => true,
-            _ => false,
-        },
+        (Request::Commit(_) | Request::CommitAttempt(_, _), reply) => is_commit_reply(reply),
+        #[cfg(windows)]
+        (Request::WindowsCommit(_), reply) => is_commit_reply(reply),
         (Request::Status(token), Reply::Status(status)) => *token == status.token,
         (
             Request::Attach(token)

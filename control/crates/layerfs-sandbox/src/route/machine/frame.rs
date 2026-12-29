@@ -81,6 +81,7 @@ fn fields(call: &Call, sent: &Message, sandbox: Option<&str>) -> Vec<(&'static s
                 fields.push(("generation", text(generation)));
             }
         }
+        Call::CloseClaim(generation) => fields.push(("claim_generation", text(generation))),
         Call::Close { force, held } => {
             fields.push(("force", SdkValue::Bool(*force)));
             if let Some(held) = held {
@@ -338,6 +339,9 @@ fn call(op: Op, more: &SdkValue, attempt: Option<layerfs_history::CommitAttempt>
             platform: text("platform"),
             place: text("place_machine").zip(text("generation")),
         },
+        Op::SandboxClose if more.get("claim_generation").is_some() => {
+            Call::CloseClaim(text("claim_generation").unwrap_or_default())
+        }
         Op::SandboxClose => Call::Close {
             force: more.get_bool("force"),
             held: match more.get("held") {
@@ -480,7 +484,6 @@ impl Started {
             runtime_id: text("runtime_id"),
             network: text("network"),
             control: value.get("control").cloned(),
-            existing: value.get_bool("existing"),
         }
     }
 
@@ -500,9 +503,6 @@ impl Started {
                 .as_ref()
                 .map(|network| ("network", SdkValue::text(network))),
         );
-        if self.existing {
-            fields.push(("existing", SdkValue::Bool(true)));
-        }
         fields.extend(self.control.clone().map(|keys| ("control", keys)));
         map(fields)
     }

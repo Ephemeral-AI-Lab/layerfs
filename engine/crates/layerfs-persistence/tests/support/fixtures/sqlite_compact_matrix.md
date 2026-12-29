@@ -139,7 +139,7 @@
 | AC-48 | both | E2 | covered | compact.rs#nine_percent_wholly_dead_bytes_take_the_none_path; compact.rs#ten_percent_wholly_dead_bytes_rebuild_at_the_threshold; compact.rs#thirty_percent_wholly_dead_bytes_rebuild_above_the_threshold; compact.rs#an_empty_store_takes_the_none_path; compact.rs#a_capacity_failure_leaves_the_store_unchanged | 9/10/30 percent, empty-store zeroReason, capacity abort; verify-failure and re-refine arms are partial. |
 | AC-49 | both | E2 | executed | this runner #arm_mount_during_compaction_is_busy; this runner #arm_commit_during_rebuild; admission.rs#a_concurrent_mount_and_branch_remove_have_one_winner | SQLite half executed: a mount during compact is `BusyOp` with the compaction; compaction returns `MountsActive` when the mount wins; a Commit racing the rebuild gets `StaleStore` or lands, and its retry is never lost. The PG Phase A/Phase C arms are T12.3b. |
 | AC-50 | both | E2 | covered | allowed.rs#a_scope_refuses_every_call_it_does_not_cover; gc.rs#the_four_gc_calls_take_ids_only | Folder scope refuses the four calls; the admin profile is the only allowance. |
-| AC-51 | both | E2 | executed | this runner #arm_status_phases; compact_report_status.rs#a_live_read_shows_the_sidecar_phase_and_state_and_remembers_a_leftover; crash.rs#crash_before_seal | The op sidecar records mark/build/verify/install (runner); T10 projects it through store.status, and the named control test asserts the phase, state and phases list. |
+| AC-51 | both | E2 | executed | this runner #arm_status_phases; compact_report_status.rs#a_live_read_shows_the_sidecar_phase_and_state_and_remembers_a_leftover; crash.rs#crash_before_seal | The op sidecar records invariant phase=compact and projects as coarse mark for an admitted run with no saved step (runner); T10 projects it through store.status, and the named control test asserts legacy phase, state and phases list. |
 | AC-52 | both | E2 | covered | fixtures.rs#the_sqlite_compaction_receipts_match_the_golden_transcript; sqlite_compact_golden.json; compact_report_status.rs#the_report_is_flat_with_byte_totals_named_bytes | Every section 11 field pinned with units and sampling point (golden) and rendered by the T10 wire-shape test; markBytes is a metric, not a result field, and PostgreSQL records it as `compact.mark_bytes`; `deadBytesRefined` is the bound on every path, because the mark leaves no payload sweep to refine it (#42 A10). |
 | AC-53 | both | E2 | partial | export.rs#export_omits_a_path_hidden_by_hide_path; gc.rs#project_hide_path_checks_its_path_grammar_then_reports_markers | One hidden-path export case is named; the full read-surface table (read/stat/list/glob/diff/revision/edit/grep/blame/cp/apply) is not executed. |
 | AC-54 | both | E2 | partial | restore_install.rs#a_folder_made_unprivate_during_the_download_is_refused_before_the_install; restored_records.rs#a_restored_project_reads_as_a_sandbox_reads_it | Restore install guards and restored records are named; restore before/after a removal and the stale-entry listing arm are partial. The restore-window arm needs a lock-capable filesystem (ext4/xfs/btrfs), so on this Sandbox it reports Unsupported while the other two cases pass. |
@@ -154,13 +154,13 @@
 
 - AC-33 / AC-59: `arm_checkpoint_busy` - a live reader makes
   `wal_checkpoint(TRUNCATE)` report busy, the compaction refuses `Busy`,
-  leaves no `.compact`, `.compact-visited` or `.compact-op`, and the WAL is
+  leaves no `.lfs-rebuild-*` scratch or `.compact-op`, and the WAL is
   never unlinked; the next run rebuilds at `G -> G+1`.
 - AC-33 / AC-46: `arm_sidecar_at_install` - a `-mj*` super-journal placed
   at install is `Conflict("Store sidecar at install")` with no artifact,
   no op and an unchanged generation.
-- AC-51: `arm_status_phases` - stop points at mark, build, verify and install
-  record the same phase in `<store>.compact-op`; every phase is observed.
+- AC-51: `arm_status_phases` - stop points before seal, in build, verify and
+  rename all record `phase=compact` and read coarse `mark` from the marker.
 - AC-55: `arm_error_codes` - exact `Exists("unrecorded compaction artifact")` and
   `Capacity("disk space")` texts, with no artifact after the capacity abort.
 - AC-59: `arm_seal` - a successful seal leaves no sidecar, reports the main-file
@@ -232,8 +232,8 @@ T10 (merged from main after this branch forked) projects `<store>.compact-op`
 through `store.status`: `op {id, name, phase, started, uncertain}`, the
 busy/unresolved `state` and the backend `phases`. The named control tests
 in AC-51 and AC-52 assert that projection and the snake_case section 11
-render; the runner still asserts the recorded SQLite phases directly, so
-AC-51 does not depend on the projection alone.
+render; the runner asserts the raw `phase=compact` line and its coarse
+`mark` projection directly, alongside `store.status`.
 
 ## Run environment
 
@@ -263,15 +263,15 @@ AC-51 does not depend on the projection alone.
   `/var/tmp`), rustc 1.85.1, `SqlitePersistenceProfile::Disposable`
   (WAL/OFF), `CARGO_TARGET_DIR=/tmp/target-t123c`.
 - Verified here: `sqlite_compact` `matrix` (1 test); the persistence suites
-  `sqlite_compact` (43), `sqlite_compact_crash` (24),
-  `sqlite_compact_fixtures` (1), `admission` (31), `path_removal` (4),
-  `branch_removal` (4), `project_delete` (4), `epoch_fence` (7),
+  `sqlite_compact` (47), `sqlite_compact_crash` (24),
+  `sqlite_compact_fixtures` (1), `admission` (32), `path_removal` (4),
+  `branch_removal` (7), `project_delete` (4), `epoch_fence` (7),
   `gc_backfill` (5), `kept_objects` (11); the Store-service path suites
   `sdk_path_merge_removal` (7), `sdk_mount_bind_failure` (1),
   `sdk_path_whiteouts` (10), `sdk_path_hidden_semantics` (4),
   `sdk_path_removal` (5); and the `layerfs-control
-  project_delete_worker` (15), the `layerfs-store
-  project_delete` (32), `compact_report_status` (7) and the
+  project_delete_worker` (19), the `layerfs-store
+  project_delete` (38), `compact_report_status` (7) and the
   PostgreSQL AC-44 suite `postgresql_compact` (38 tests; AC-44's nine are
   `a_fully_privileged_role_compacts`,
   `a_role_without_create_on_the_database_is_refused_as_unsupported`,

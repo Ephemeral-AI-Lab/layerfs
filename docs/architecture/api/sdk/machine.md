@@ -601,8 +601,8 @@ settles no intent.
 It answers `outcome: "started"` with `closed`, the Sandboxes it closed
 (always present on a start that replaced a worker, `[]` when there were
 none), and `left`, one sentence for each Sandbox it skipped or could not
-close (a Sandbox folder whose record cannot be read, one an operation in
-another process holds). It is never refused because Sandboxes exist or
+close (the built-in host environment, or a Sandbox folder whose record
+cannot be read). It is never refused because Sandboxes exist or
 Workspaces are mounted on the machine: they are ephemeral, and an admitted
 Store write still finishes as the worker's drain lets it. Leftovers of
 earlier builds (a Sandbox folder with no record or an unreadable one, the

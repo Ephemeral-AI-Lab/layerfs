@@ -256,6 +256,10 @@ through the returned UNC root before starting.
    without `flush_files` for status and the separate verified drain and
    clean unmount in steps 4, 5 and 7 above.
 
+The [control channel](../../../../control/crates/layerfs-sandbox/src/route/daemon/channel/exchange.rs)
+checks both ordinary and Windows Commit replies against the same set of
+outcomes. An unrelated reply fails the exchange.
+
 A `Folded` or `MergeFolded` reply preserves the known Branch outcome
 and a `warning`. The Workspace still has its previous base and local
 edits. Inspect the Branch separately before deciding what to do with the

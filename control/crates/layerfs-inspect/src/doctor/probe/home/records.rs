@@ -151,14 +151,11 @@ pub(super) fn check(home: &Path, scanned: &Scanned, findings: &mut Findings) {
     worker_directory(home, findings);
 }
 
-/// Sandboxes: their intents, and the Store and machine they name.
+/// Sandboxes: the Store and machine they name.
 fn sandboxes(scanned: &Scanned, findings: &mut Findings) {
     for sandbox in &scanned.sandboxes {
         let name = sandbox.name();
         let entity = ("sandbox", name);
-        if let Some(op) = sandbox.op() {
-            intent(entity, &op, findings);
-        }
         // records layout 4: each daemon's Store must have a record
         for store in sandbox.stores() {
             if !scanned.store_names.contains(store.as_str()) {

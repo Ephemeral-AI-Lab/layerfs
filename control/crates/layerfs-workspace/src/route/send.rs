@@ -122,15 +122,9 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
             layerfs_sandbox::route::machine::dispatch::unclosing,
         )?;
     }
-    layerfs_sandbox::family::settle_dead_any(&home, name)?;
     let record = sandbox_of(&home, name)?;
-    // refused while a live create or remove holds the Sandbox, or an
-    // incomplete create left it without a runtime
-    record.free()?;
     if record.id().is_none() {
-        return Err(layerfs_sandbox::family::incomplete_create_refusal(
-            name, None,
-        ));
+        return Err(layerfs_sandbox::family::incomplete_create_refusal(name));
     }
     let (store, dial_revision, k, added, _host_mount) = {
         let _lock = layerfs_home::lock::home::take(&home)?;
@@ -143,11 +137,8 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
         target.record.unblocked()?;
         let _sandbox = layerfs_sandbox::record::lock(&home, name)?;
         let record = sandbox_of(&home, name)?;
-        record.free()?;
         if record.id().is_none() {
-            return Err(layerfs_sandbox::family::incomplete_create_refusal(
-                name, None,
-            ));
+            return Err(layerfs_sandbox::family::incomplete_create_refusal(name));
         }
         layerfs_sandbox::lifecycle::store_allowed(&home, record.machine(), &target)?;
         if request.writeback && record.route() == Some("nfs") {
@@ -330,20 +321,12 @@ pub(crate) fn at(home: &Path, ws: &str, reads: bool, scope: Option<&WorkspaceSco
             ),
         ));
     }
-    if !reads {
-        layerfs_sandbox::family::settle_dead_any(&home, &ws.sandbox)?;
-    }
     let record = sandbox_of(&home, &ws.sandbox)?;
-    // a status only reads; every other call settles dead remove ops first
-    // and refuses a live op or an incomplete create
-    if !reads {
-        record.free()?;
-        if record.id().is_none() {
-            return Err(layerfs_sandbox::family::incomplete_create_refusal(
-                &ws.sandbox,
-                None,
-            ));
-        }
+    // A status only reads; every other call refuses an incomplete create.
+    if !reads && record.id().is_none() {
+        return Err(layerfs_sandbox::family::incomplete_create_refusal(
+            &ws.sandbox,
+        ));
     }
     // a path, or a name the Sandbox's side resolves to its path
     let path = ws.at.as_str().to_owned();

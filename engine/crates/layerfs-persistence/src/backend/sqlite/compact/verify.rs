@@ -4,8 +4,6 @@ use super::build::Built;
 use super::build::{cache_kib, CACHE_KIB};
 use super::lengths::PackLengths;
 use super::op::stop_at;
-use super::op::visited_path;
-use super::op::RunOp;
 use super::repack::rewritten_row;
 use super::repack::REWRITTEN;
 use super::staged::PackScan;
@@ -103,6 +101,29 @@ pub(crate) fn open_immutable(path: &Path) -> HistoryResult<Connection> {
 pub(crate) fn live_tuple(session: &Arc<Session>) -> HistoryResult<MarkTuple> {
     session
         .run::<_, BackendError>(false, |tx| {
+            // A legacy SQL `gc_op` row (an older build or a PostgreSQL-shaped row
+            // in the file) is never carried across a rebuild: refuse `Busy`
+            // under the lane before judging any leftover.
+            let has_gc_op = tx.query(
+                "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='gc_op'",
+                vec![],
+            )?;
+            let has_gc_op = has_gc_op
+                .first()
+                .ok_or(BackendError::Integrity)?
+                .get::<i64>(0)?
+                != 0;
+            if has_gc_op {
+                let legacy = tx.query("SELECT EXISTS(SELECT 1 FROM gc_op WHERE id=1)", vec![])?;
+                if legacy
+                    .first()
+                    .ok_or(BackendError::Integrity)?
+                    .get::<i64>(0)?
+                    != 0
+                {
+                    return Err(BackendError::Busy);
+                }
+            }
             let rows = tx.query(TUPLE_SQL, vec![])?;
             let row = rows.first().ok_or(BackendError::Integrity)?;
             Ok(MarkTuple {
@@ -291,7 +312,7 @@ struct Scan {
 
 /// The staged Store and the mark a verification reads it against.
 pub(crate) struct VerifyInput<'a> {
-    pub(crate) store: &'a Path,
+    pub(crate) visited: &'a Path,
     pub(crate) built: &'a Built,
     /// Every pack of the sealed Store and its stored length.
     pub(crate) lengths: &'a mut PackLengths,
@@ -307,13 +328,9 @@ pub(crate) struct VerifyInput<'a> {
 /// doctor stay separate commands (§7 step 6), so this pass reads no payload
 /// except the packs the build wrote again, which [`super::repack::verify`]
 /// reads back and hashes.
-pub(crate) fn verify(
-    input: VerifyInput<'_>,
-    request: &CompactRequest,
-    op: &RunOp,
-) -> HistoryResult<()> {
+pub(crate) fn verify(input: VerifyInput<'_>, request: &CompactRequest) -> HistoryResult<()> {
     let VerifyInput {
-        store,
+        visited,
         built,
         lengths,
         mark,
@@ -354,14 +371,7 @@ pub(crate) fn verify(
     // The objects, the packs and the packs written again: the row counts the
     // mark fixes, the sums the totals row must equal and every locator's
     // pack, in two forward scans.
-    let staged = scan_packs(
-        &connection,
-        &visited_path(store),
-        built,
-        lengths,
-        mark,
-        request,
-    )?;
+    let staged = scan_packs(&connection, visited, built, lengths, mark, request)?;
     if request.stopped() {
         return Err(HistoryError::Stopped);
     }
@@ -391,7 +401,7 @@ pub(crate) fn verify(
     if counted(scanned.history)? != mark.history().len() as u64 {
         return Err(HistoryError::Integrity("staged Store history count"));
     }
-    stop_at(request, CompactFailpoint::DuringVerify, op, store)?;
+    stop_at(request, CompactFailpoint::DuringVerify)?;
     if file_heads_digest(&connection)? != mark.live_heads_digest() {
         return Err(HistoryError::Conflict(
             "staged Store live heads differ from the mark",
