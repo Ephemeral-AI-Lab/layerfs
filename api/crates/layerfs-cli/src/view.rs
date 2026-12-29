@@ -179,8 +179,9 @@ fn items(value: &SdkValue) -> &[SdkValue] {
 /// The command line given, quoted for a shell, without the options `drop`
 /// and their values (an option name also written with `_`, as the parser
 /// takes it) and with the words `add`: before a `--` that ends the options
-/// (every family but `file`, where `--` marks only the next word), else at
-/// the end. What reads the next page.
+/// (every family but `file`, where `--` marks only the next word, so a
+/// trailing `--` with no word after it is dropped), else at the end. What
+/// reads the next page.
 fn again(call: &Call, words: &[String], drop: &[&str], add: &[String]) -> String {
     let named =
         |word: &str| word.starts_with("--") && drop.contains(&word.replace('_', "-").as_str());
@@ -197,12 +198,14 @@ fn again(call: &Call, words: &[String], drop: &[&str], add: &[String]) -> String
         if std::mem::take(&mut expect_value) || rest || std::mem::take(&mut literal) {
             line.push(quote(word));
         } else if word == "--" {
-            rest = call.family != "file";
-            literal = !rest;
-            if rest {
+            if call.family != "file" {
+                rest = true;
                 line.extend_from_slice(add);
+                line.push(word.clone());
+            } else if idx + 1 < words.len() {
+                literal = true;
+                line.push(word.clone());
             }
-            line.push(word.clone());
         } else if named(word) {
             skip = true;
         } else if !word.split_once('=').is_some_and(|(word, _)| named(word)) {
