@@ -29,6 +29,10 @@ fn within(value: u64, width: usize) -> bool {
 /// The reason an identity was reached.
 pub(in crate::gc) const LOGICAL: u8 = 1;
 pub(in crate::gc) const BASE: u8 = 2;
+/// In [`Row::kind`]: previously walked as [`BASE`]-only, now promoted to
+/// [`LOGICAL`] so its logical references are walked without repeating `kept`
+/// or `edge.base`.
+pub(in crate::gc) const PROMOTED: u8 = LOGICAL | BASE;
 
 /// One identity a wave reached and has not located yet.
 #[derive(Clone, Copy)]
@@ -65,8 +69,8 @@ pub(in crate::gc) fn edges_by_bytes(left: &Edge, right: &Edge) -> Ordering {
 pub(in crate::gc) struct Row {
     pub(in crate::gc) location: ObjectLocation,
     pub(in crate::gc) rank: u64,
-    /// Why the walk first reached it ([`LOGICAL`], [`BASE`] or both); zero
-    /// in a list of what a pack holds.
+    /// Why the walk visits it ([`LOGICAL`], [`BASE`], or [`PROMOTED`] when a
+    /// [`BASE`]-only object is later reached logically); zero in a pack list.
     pub(in crate::gc) kind: u8,
 }
 

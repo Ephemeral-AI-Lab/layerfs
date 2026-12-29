@@ -201,6 +201,7 @@ layerfs-persistence	diagnostic	overwrite::a_deadline_interrupts_a_running_scratc
 layerfs-persistence	diagnostic	overwrite::cancellation_interrupts_scratch_publication_analysis_and_joins	1.1
 layerfs-persistence	diagnostic	overwrite::local_merges_late_publication_and_separate_stacks_have_exact_counts	0.5
 layerfs-persistence	gc	admission::a_release_refused_busy_is_deleted_by_the_next_write	2.0
+layerfs-persistence	gc_mark	delta_base_random::random_delta_trees_are_marked_as_a_simple_model_marks_them	2.5
 layerfs-persistence	gc_mark	kept_node_closure::a_closure_in_batches_keeps_what_one_statement_keeps	3.9
 layerfs-persistence	gc_mark	kept_node_closure::a_closure_wider_than_its_memory_keeps_every_root	5.5
 layerfs-persistence	gc_mark	kept_objects_bounded::a_mark_that_sorts_through_files_keeps_the_same_set	0.8
@@ -410,6 +411,7 @@ layerfs-persistence	postgresql_gc	compact_fixtures::every_postgresql_failpoint_l
 layerfs-persistence	postgresql_gc	compact_fixtures::the_live_heads_digest_vector_is_the_sqlite_literal	1.1
 layerfs-persistence	postgresql_gc	compact_fixtures::the_rebuild_report_and_markers_hold_on_postgresql	3.1
 layerfs-persistence	postgresql_gc	compact_fixtures::two_digest_rows_of_one_dead_root_are_both_collected	0.8
+layerfs-persistence	postgresql_gc	delta_base_children::compaction_reclaims_the_children_of_a_delta_base_only_object_on_postgresql	2.5
 layerfs-persistence	postgresql_gc	fence::a_release_behind_a_concurrent_writer_is_stamped_after_its_row	0.9
 layerfs-persistence	postgresql_gc	mark::a_mark_looks_up_the_delta_bases_of_a_pack_together	1.1
 layerfs-persistence	postgresql_gc	mark::a_mark_reads_metadata_packs_longer_than_32_kib_ahead	0.8
@@ -775,6 +777,7 @@ layerfs-store-service	commit_race	lost_before_lane::a_reply_lost_before_the_lane
 layerfs-store-service	commit_race	races::concurrent_commits_of_distinct_files_on_one_head	2.6
 layerfs-store-service	commit_race	races::concurrent_commits_of_one_path_land_once	1.1
 layerfs-store-service	commit_race	races::identical_new_objects_published_by_several_sessions	2.6
+layerfs-store-service	commit_race	recommit_after_compaction::old_bytes_committed_after_a_compaction_dropped_them_read_back_whole	6.1
 layerfs-store-service	compare	diff_entries::a_paged_difference_plans_once	1.6
 layerfs-store-service	compare	diff_entries::the_same_changes_cost_the_same_in_a_small_and_a_large_tree	0.8
 layerfs-store-service	compare	diff_pages::cursor_pages_without_hunks_pay_for_their_own_entries	0.8
