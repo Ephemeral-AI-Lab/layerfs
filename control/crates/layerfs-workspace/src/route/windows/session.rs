@@ -184,6 +184,17 @@ impl WindowsNfsSession {
         ]))
     }
 
+    /// Transfer the original child to this controller's loss observer.
+    /// Stop issuing calls first. Keep the runtime private and stable and
+    /// retain each original UNC offer. This consumes the session, releasing
+    /// its guard and directory pins. It neither kills the process nor proves
+    /// that it exited. Use the same child to verify an abnormal exit before
+    /// observing late unmounts. For ordinary idle shutdown use [Self::finish].
+    #[must_use]
+    pub fn into_service_process(self) -> Child {
+        self.child
+    }
+
     /// Release the controller guard once. Success requires this process
     /// to exit zero with its idle marker. No client close or replay is
     /// implied by a timeout. Retain all runtime files.

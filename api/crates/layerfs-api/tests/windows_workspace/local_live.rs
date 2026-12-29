@@ -292,3 +292,76 @@ pub(super) fn mounts(root: &Path, views: &[&Offered]) -> Vec<[u8; 16]> {
         })
         .collect()
 }
+
+#[test]
+#[ignore = "private NTFS root, Windows NFS, abnormal exit of the test's own service"]
+fn public_service_loss() {
+    use std::{
+        fs,
+        net::{TcpListener, UdpSocket},
+        time::Instant,
+    };
+    assert_eq!(
+        std::env::var("LAYERFS_TEST_WINDOWS_UNC").as_deref(),
+        Ok("default-ids")
+    );
+    let (root, initial) = provision(&new_root());
+    let runtime = directory();
+    let (service, driver) = Daemon::local(&root, runtime.join("first"), 192).separate();
+    let mut live = Offered::with_controller(&driver, 192, true, driver.config.clone());
+    assert_eq!(live.head, initial);
+    let registration = mounts(&root, &[&live]);
+    live.write("receipt.txt", b"published");
+    let head = live.online(&driver, &["receipt.txt"], "saved");
+    assert_ne!(head, initial);
+    live.write("private.bin", b"lost");
+    live.check("private.bin", Some(b"lost"));
+
+    let owner = service.process_id();
+    let mut failed = super::fixture::Process(service.into_service_process());
+    assert_eq!(failed.0.id(), owner);
+    // Releasing the idle guard alone cannot terminate a live Workspace.
+    std::thread::sleep(Duration::from_millis(1300));
+    assert!(matches!(
+        layerfs_nfs::LostUnc::after_exit(&mut failed.0, &live.root, live.port),
+        Err(e) if e.kind() == std::io::ErrorKind::Other
+    ));
+    live.check("private.bin", Some(b"lost"));
+    live.status(&driver);
+    println!("CHECK SDK transfer retained original child and refused live recovery");
+    failed.terminate();
+    let since = Instant::now();
+    let lost = layerfs_nfs::LostUnc::after_exit(&mut failed.0, &live.root, live.port).unwrap();
+    {
+        let _tcp = TcpListener::bind((live.host, 111)).unwrap();
+        let _udp = UdpSocket::bind((live.host, 111)).unwrap();
+    }
+    driver.run(&live.receipt, &["status", &live.ws], Some("Unavailable"));
+    let path = live.backing(&driver);
+    let original = fs::read(&path).unwrap();
+    assert!(!original.is_empty());
+    assert_eq!(mounts(&root, &[&live]), registration);
+    println!("CHECK SDK NOT_CLEANED lost overlay, original registration retained");
+
+    let mut fresh = Daemon::local(&root, runtime.join("restart"), 193);
+    let read = Offered::with_controller(&fresh, 193, false, fresh.config.clone());
+    assert_eq!(read.head, head);
+    read.check("receipt.txt", Some(b"published"));
+    read.check("private.bin", None);
+    assert_eq!(mounts(&root, &[&live, &read])[0], registration[0]);
+    println!("CHECK SDK new service saw only committed bytes before old drain");
+    read.drain(&fresh, "receipt.txt");
+    lost.wait().unwrap();
+    let elapsed = since.elapsed();
+    println!(
+        "CHECK SDK old UMNT and UMNTALL with new drain in {} ms",
+        elapsed.as_millis()
+    );
+    assert!(elapsed < Duration::from_secs(23));
+    let _old_data = TcpListener::bind((live.host, live.port)).unwrap();
+    read.end(&fresh);
+    fresh.process.finish().unwrap();
+    assert!(fs::read(&path).unwrap() == original);
+    assert_eq!(mounts(&root, &[&live]), registration);
+    println!("CHECK SDK new registration released, lost registration and overlay preserved");
+}

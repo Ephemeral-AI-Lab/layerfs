@@ -122,6 +122,11 @@ keeps both the child handle and the guard through the last Workspace
 call. A [guarded idle close](../../engine/daemon/README.md#windows-foreground-startup)
 requires the service's exact marker and exit zero from that process.
 No launch failure or timeout triggers a substitute process or a replay.
+On loss, after stopping calls, the Rust owner can instead consume the
+session with `into_service_process` to retain the exact child for
+[exit verification](../../api/sdk/windows-nfs.md#if-the-foreground-daemon-dies).
+This releases the controller guard and directory pins. It cannot certify
+a clean close, release a GC registration or remove any files.
 
 The [Windows CLI](../../api/sdk/windows-nfs.md) supplies its
 [authority](../../../../control/crates/layerfs-workspace/src/route/windows/authority.rs)

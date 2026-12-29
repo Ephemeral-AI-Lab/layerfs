@@ -271,7 +271,12 @@ unknown. An independently observed head cannot settle the original reply.
 ## If the foreground daemon dies
 
 The trusted Rust controller owns the original process and the private mount
-answer. After observing an abnormal exit on that child, call
+answer. On suspected loss stop all calls and retain every original
+offer. With `WindowsNfsSession` use `let mut child = session.into_service_process();`
+to transfer that same child once. This consumes the session and releases
+its guard and directory pins. Keep all paths private and stable. The
+transfer neither kills the child nor proves a loss. Use `finish` for a
+normal idle shutdown. For each affected offer verify an abnormal exit with
 [`layerfs_nfs::LostUnc::after_exit`](../../../../engine/crates/layerfs-nfs/src/discovery/lost.rs)
 with `&mut child`, the original UNC root as a `&Path` and the original NFS
 port. This is a Windows library operation in the parent. The CLI cannot
@@ -393,7 +398,7 @@ The default cases check inputs, logs and the short response without a
 Store. For a system case set `LAYERFS_TEST_CLI` and `LAYERFS_TEST_DAEMON`
 to verified absolute paths for `layerfs.exe` and `layerfs-service.exe`.
 Use a fresh private temporary directory and a separate isolated fixture.
-For both `local_live` cases and `online::public_peer_io_during_drain` set
+For all `local_live` cases and `online::public_peer_io_during_drain` set
 `LAYERFS_TEST_NTFS_ROOT` to a fresh
 private NTFS folder. Put the test caller beside the matching service.
 Those cases use the public CLI to create the Store, project and Branch.
@@ -421,6 +426,7 @@ a hard timeout below 120 seconds. Never reuse a mutated fixture.
 | `cli_unc_commit_restart` | 143, 144 |
 | `local_live::public_store_restart` | 189, 190 |
 | `local_live::missing_terminal_reply` | 191, 192 |
+| `local_live::public_service_loss` | 193, 194 |
 | `online::two_commits_one_unc` | 177 through 180 |
 | `online::peer_io_during_drain` | 181 through 184 |
 | `online::public_peer_io_during_drain` | 181 through 184 |
