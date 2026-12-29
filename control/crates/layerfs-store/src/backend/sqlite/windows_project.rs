@@ -59,7 +59,8 @@ impl Ready {
         let path = paths::project_record(home, project.store.as_str(), project.project.as_str());
         let _pin = Record::pin(&path).map_err(private)?;
         let record = disk::read_record(&path)?.ok_or_else(invalid)?;
-        if record.get_text("store") != Some(project.store.as_str())
+        if record.get_int("v") != Some(disk::RECORD_VERSION)
+            || record.get_text("store") != Some(project.store.as_str())
             || record.get_text("name") != Some(project.project.as_str())
             || record.get_text("route") != Some(ROUTE)
             || record.get("op").is_some()
@@ -71,8 +72,11 @@ impl Ready {
             StoreManifest::decode(bytes(&record, "installed")?).map_err(|_| invalid())?;
         let mut expected = manifest.clone();
         expected.daemon_sqlite = None;
+        // A live local add writes both versions from the same engine.
+        // Verify the redundant history lookup key too.
         if manifest.profile != StoreProfile::Normal
-            || manifest.daemon_sqlite.is_none()
+            || manifest.daemon_sqlite.as_ref() != Some(&manifest.host_sqlite)
+            || record.get_text("stack") != Some(hex(&manifest.stack).as_str())
             || manifest.binding != local.binding
             || manifest.cursor_key != local.cursor
             || Some(manifest.locator.as_str()) != local.file.to_str()
@@ -294,6 +298,12 @@ pub fn init(home: &Path, project: &ProjectRef, folder: &str, timeout: Option<i64
         let _record = Record::pin(&file).map_err(private)?;
         Ok(ready)
     };
-    let ready=save().map_err(|_|with_next(refused("Unresolved","the project and main Branch were published but their home record is unconfirmed. Preserve the Store"),"commit",SdkValue::text(hex(layer.as_slice()))))?;
+    let ready = save().map_err(|_| {
+        let failure = refused(
+            "Unresolved",
+            "the project and main Branch were published but their home record is unconfirmed. Preserve the Store",
+        );
+        with_next(failure, "commit", SdkValue::text(hex(layer.as_slice())))
+    })?;
     Ok(ready.answer(project, false))
 }

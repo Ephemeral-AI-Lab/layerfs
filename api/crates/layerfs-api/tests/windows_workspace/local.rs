@@ -206,3 +206,91 @@ fn store_project_and_branch() {
     assert!(installed(&home, &project).is_ok());
     println!("CHECK swapped Store and project records refused, original still available");
 }
+
+/// Each inconsistency has a complete independent CLI-created Store and
+/// exactly one altered field. Keep every original and altered record in
+/// the isolated test directory. Nothing may be repaired during admission.
+#[test]
+#[ignore = "fresh private NTFS, matching native CLI and SDK"]
+fn inconsistent_local_records() {
+    use layerfs_protocol::provision::manifest::StoreManifest;
+    let temp = new_root();
+    let project = ProjectRef::parse("store/windows").unwrap();
+    let mut unexpected = Vec::new();
+    for label in [
+        "stack",
+        "installed",
+        "sqlite",
+        "project_version",
+        "store_version",
+        "leftovers",
+    ] {
+        let dir = temp.join(label);
+        fs::create_dir(&dir).unwrap();
+        let (root, _) = provision(&dir);
+        let home = disk::root::home(Some(&root)).unwrap();
+        assert!(installed(&home, &project).is_ok());
+        let path = if matches!(label, "sqlite" | "store_version" | "leftovers") {
+            paths::store_record(&home, "store")
+        } else {
+            paths::project_record(&home, "store", "windows")
+        };
+        let record = disk::read_record(&path).unwrap().unwrap();
+        let original = fs::read(&path).unwrap();
+        let saved = dir.join("before.json");
+        let mut before = fs::File::create_new(&saved).unwrap();
+        std::io::Write::write_all(&mut before, &original).unwrap();
+        drop(before);
+        let (key, value) = match label {
+            "stack" => {
+                let mut stack = record.get_text("stack").unwrap().to_owned();
+                let tail = stack.pop().unwrap();
+                stack.push(if tail == '0' { '1' } else { '0' });
+                ("stack", SdkValue::text(stack))
+            }
+            "installed" => {
+                let Some(SdkValue::Bytes(bytes)) = record.get("installed") else {
+                    panic!("installed record")
+                };
+                let mut manifest = StoreManifest::decode(bytes).unwrap();
+                let mut version = manifest.host_sqlite.clone();
+                version.push('1');
+                manifest.daemon_sqlite = Some(version);
+                ("installed", SdkValue::Bytes(manifest.encode().unwrap()))
+            }
+            "sqlite" => ("sqlite", SdkValue::text("")),
+            "leftovers" => (
+                "leftovers",
+                SdkValue::List(vec![SdkValue::map([("kind", SdkValue::text("unknown"))])]),
+            ),
+            _ => ("v", SdkValue::Int(disk::RECORD_VERSION + 1)),
+        };
+        disk::write_record(&path, &disk::with_field(record, key, value)).unwrap();
+        let changed = fs::read(&path).unwrap();
+        assert!(changed != original);
+        if let Err(error) = installed(&home, &project) {
+            assert_eq!(error.code, "InvalidInput", "{label}");
+            let runtime = dir.join("service");
+            let failure = layerfs_api::WindowsNfsSession::start(&root, "store/windows", &runtime)
+                .err()
+                .expect("service must refuse the invalid record");
+            assert_eq!(failure.code, "InvalidInput", "{label}");
+            assert!(!runtime.exists() && !dir.join("service.guard").exists());
+            cli(
+                &root,
+                &["branch", "fork", "store/windows", "refused"],
+                Some("InvalidInput"),
+            );
+            println!("CHECK refused inconsistent {label} before launch");
+        } else {
+            unexpected.push(label);
+        }
+        assert!(fs::read(&path).unwrap() == changed);
+        assert!(fs::read(saved).unwrap() == original);
+    }
+    assert!(
+        unexpected.is_empty(),
+        "accepted inconsistent fields {unexpected:?}"
+    );
+    println!("CHECK six isolated records retained, no repair or service startup");
+}

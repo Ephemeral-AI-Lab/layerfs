@@ -70,10 +70,21 @@ pub fn create(home: &Path, name: &StoreName) -> Outcome {
     let cursor = random()?;
     let _dir = Directory::create(&dir).map_err(private)?;
     let file = paths::store_file(home, name);
-    let sealed=ProjectApi::new().create_store(CreateRequest{
-        store:selection(&file),policy:StoragePolicy::frozen_default(),
-        catalog:HistoryCatalogConfig{binding_key:binding.to_vec(),cursor_key:cursor,incarnation:1}
-    }).map_err(|_|refused("Unresolved","Store creation did not finish. Preserve the directory and examine the result before further operations"))?;
+    let request = CreateRequest {
+        store: selection(&file),
+        policy: StoragePolicy::frozen_default(),
+        catalog: HistoryCatalogConfig {
+            binding_key: binding.to_vec(),
+            cursor_key: cursor,
+            incarnation: 1,
+        },
+    };
+    let sealed = ProjectApi::new().create_store(request).map_err(|_| {
+        refused(
+            "Unresolved",
+            "Store creation did not finish. Preserve the directory and examine the result before further operations",
+        )
+    })?;
     let version = sealed.sqlite_version;
     let record = StoreRecord::from_record(
         name,
@@ -91,8 +102,15 @@ pub fn create(home: &Path, name: &StoreName) -> Outcome {
     let _store = Store::open(&file).map_err(private)?;
     let record_path = paths::store_record(home, name);
     let _slot = Directory::fresh(&record_path).map_err(private)?;
-    record.write(home).and_then(|()|Record::pin(&record_path).map_err(private)).map_err(|_|refused(
-        "Unresolved","the Store is sealed but the private Store record is unconfirmed. Retain both files"))?;
+    record
+        .write(home)
+        .and_then(|()| Record::pin(&record_path).map_err(private))
+        .map_err(|_| {
+            refused(
+                "Unresolved",
+                "the Store is sealed but the private Store record is unconfirmed. Retain both files",
+            )
+        })?;
     Ok(SdkValue::map([
         ("outcome", SdkValue::text("created")),
         ("store", SdkValue::text(name)),
@@ -117,7 +135,17 @@ impl Local {
         let name = name.as_str();
         let pin = Record::pin(&paths::store_record(home, name)).map_err(private)?;
         let record = StoreRecord::of(home, name)?;
+        // A live add can postdate creation. Its SQLite version need not
+        // match the version that originally created the Store.
+        let version = record.text("sqlite").ok_or_else(invalid)?;
         if record.kind()? != StoreKind::Sqlite
+            || record.field("v") != Some(&SdkValue::Int(disk::RECORD_VERSION))
+            || record
+                .field(crate::admin::record::store::LEFTOVERS)
+                .is_some()
+            || version.is_empty()
+            || version.len() > 64
+            || !version.bytes().all(|byte| byte.is_ascii_graphic())
             || record.text("name") != Some(name)
             || record.text("machine") != Some(MACHINE)
             || record.text("route") != Some(ROUTE)

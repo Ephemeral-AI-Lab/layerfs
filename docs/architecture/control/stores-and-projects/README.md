@@ -31,7 +31,13 @@ the project's home record. The home lock covers recording, with publication
 handled by the shared engine. Unconfirmed recording after publication
 returns `Unresolved` with the known Commit. Reopening checks private
 records under pinned parents, compares the locator and authority, and
-resolves the named main Branch and genesis in the live catalog. A repeat
+resolves the named main Branch and genesis in the live catalog.
+Both records require the current format. An active operation or recorded
+leftovers block admission. A Store records its creation SQLite version,
+which can differ from a later project add. For that local add the two
+manifest versions must agree with each other and its stack must match
+both the home lookup field and the catalog. A mismatch stops the open
+before any new service, fork or self-repair. A repeat
 Init with the identical folder spelling reports `unchanged` only after
 these checks. It never reimports a changed tree.
 
