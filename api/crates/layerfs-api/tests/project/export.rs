@@ -1997,6 +1997,87 @@ fn killed_export_staging_is_swept_without_touching_unrelated_or_live_dirs() {
     }
 }
 
+// The output callback checks cancellation at a part boundary. A later
+// file in the same directory page must not fail an earlier full part.
+#[test]
+fn export_observes_a_later_body_failure_only_after_earlier_parts() {
+    let home = private_home("ordered-home");
+    ok(&home, "store.create", &[("name", t("shop"))]);
+    let source = tempdir("ordered-src");
+    let parent = tempdir("ordered-out");
+    for folder in ["short", "full"] {
+        let dir = source.join(folder);
+        std::fs::create_dir(&dir).unwrap();
+        for i in 0..31 {
+            std::fs::write(dir.join(format!("{i:02}")), vec![i as u8; 64 << 10]).unwrap();
+        }
+        std::fs::write(dir.join("x"), vec![31; 56 << 10]).unwrap();
+        if folder == "full" {
+            std::fs::write(dir.join("y"), vec![32; 8 << 10]).unwrap();
+        }
+        std::fs::write(dir.join("z"), b"last").unwrap();
+    }
+    ok(
+        &home,
+        "project.init",
+        &[
+            ("project", t("shop/app")),
+            ("folder", t(source.to_str().unwrap())),
+        ],
+    );
+    // Only the shared last file is small. Damage its declared length in
+    // this scratch Store, leaving the directory and inode lookups intact.
+    let change_length = |delta: i64| {
+        let db = rusqlite::Connection::open(paths::store_file(&home, "shop")).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE object_location SET canonical_length=canonical_length+?1
+                 WHERE role=?2 AND canonical_length<1024",
+                rusqlite::params![delta, layerfs_content::ObjectRole::WholeFile.code()],
+            )
+            .unwrap(),
+            1
+        );
+    };
+    change_length(1);
+    let dest = parent.join("result");
+    let export = |path: &str, cancel: bool| {
+        let stop = layerfs_api::Stop::new();
+        layerfs_api::call_with_stop(
+            Some(crate::root::root_of(&home)),
+            "project.export",
+            SdkValue::map([
+                ("project", t("shop/app")),
+                ("destination", t(dest.to_str().unwrap())),
+                ("path", t(path)),
+            ]),
+            &mut |event| {
+                if cancel && phase_of(&event).as_deref() == Some("export") {
+                    stop.request();
+                }
+            },
+            &stop,
+        )
+    };
+    let damaged = export("/full", false).unwrap_err();
+    assert_ne!(damaged.code, "Stopped");
+    let short = export("/short", true).unwrap_err();
+    assert_eq!(short.code, damaged.code);
+    assert_eq!(short.message, damaged.message);
+    // With y, payload alone reaches 2 MiB. Even though y and z fit
+    // together in 128 KiB, the stop at the flush comes before z.
+    let full = export("/full", true).unwrap_err();
+    assert_eq!(full.code, "Stopped");
+    assert_eq!(full.detail.get_text("phase"), Some("export"));
+    assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
+    change_length(-1);
+    export("/full", false).unwrap();
+    assert_same_tree(&source.join("full"), &dest);
+    for dir in [home, source, parent] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 #[test]
 fn cooperative_stop_before_and_at_export_commit() {
     let home = private_home("stop-commit-home");

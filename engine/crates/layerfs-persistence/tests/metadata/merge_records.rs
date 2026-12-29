@@ -321,6 +321,41 @@ fn a_merge_past_the_resident_bound_answers_as_a_resident_one() {
     assert!(names(t.path()).is_empty());
 }
 
+/// Different kinds share the resident budget. A replacement charges only
+/// its growth, and the first byte reaching the limit opens the spill file.
+#[test]
+fn co_resident_kinds_spill_at_the_exact_byte_limit() {
+    let t = Temp::new("merge-records-limit");
+    let scratch = MergeScratch::local(t.path().to_path_buf());
+    let mut records = scratch.begin();
+    // The backing charges 48 bytes per key in addition to the payload.
+    let step = 64 * 1024;
+    let payload = vec![7; step - 48];
+    for n in 1..RESIDENT_BYTES / step {
+        let change = put(u8::try_from(n).unwrap(), &payload);
+        let applied = records.apply(vec![change]).unwrap();
+        assert_eq!(applied, EditRecordApply::Applied);
+    }
+    let other = key(2, 1);
+    let mut expected = EditRecordExpected::Missing;
+    for len in payload.len() - 1..=payload.len() + 1 {
+        let value = vec![8; len];
+        let change = EditRecordChange {
+            key: other,
+            expected,
+            value: Some(value.clone()),
+        };
+        let applied = records.apply(vec![change]).unwrap();
+        assert_eq!(applied, EditRecordApply::Applied);
+        assert_eq!(records.work().spills, u64::from(len >= payload.len()));
+        assert_eq!(records.get(other).unwrap().as_ref(), Some(&value));
+        expected = EditRecordExpected::ExactBytes(value);
+    }
+    assert_eq!(records.get(key(1, 1)).unwrap(), Some(payload));
+    assert_eq!(records.end().spills, 1);
+    assert!(names(t.path()).is_empty());
+}
+
 /// A key of `kind` numbered `n`, in key order.
 fn wide(kind: u32, n: u32) -> EditRecordKey {
     let mut key = [0; 32];
