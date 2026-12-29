@@ -1,7 +1,7 @@
 //! The pending merge base across the Workspace's own lifecycle: a fold-back
 //! that conflicts and is resolved while another Workspace publishes, a
 //! fold-back conflict settled by a forced Commit followed by an ordinary
-//! merge, a normal unmount that resolves the custody and a remount, and a
+//! merge, a normal unmount after the fold and a remount, and a
 //! discarding unmount while the merge base is pending.
 use crate::{
     append, bounded_commit, bounded_unmount, check, clean, commit_through, conflict_of, count, del,
@@ -282,24 +282,24 @@ fn pending_merge_base_discard_remount() {
     assert!(problems.is_empty(), "s4: {problems:#?}");
 }
 
-/// Published, not installed; a discarding unmount while the late descriptor
-/// is still held is refused by the kernel as busy. The Workspace keeps its
-/// publication's custody (`LocalFailure`, not ready), so the next Commit
-/// resolves it instead of failing over it, and the unmount succeeds once
-/// the descriptor is closed.
+/// A busy discard preserves the second merge base and stays idle.
 #[test]
-fn busy_discard_keeps_the_published_custody() {
+fn busy_discard_after_same_call_fold() {
     let (rig, b, d) = setup("wb4-busy-discard", &scratch, &line1);
     let state = || rig.harness.status(d.a.token).activity;
-    assert_eq!(state(), Activity::LocalFailure, "published, not installed");
+    assert_eq!(
+        state(),
+        Activity::Idle,
+        "fold completed in the publishing Commit"
+    );
     let busy = bounded_unmount(&rig, d.a.token, true, "s5 discard, descriptor held");
     let text = refusal_text(&busy);
     assert!(
         text.contains("Busy") && text.contains("unmount:kernel"),
         "the kernel holds the mount: {text}"
     );
-    assert_eq!(state(), Activity::LocalFailure, "custody kept: {text}");
-    // The next Commit resolves the custody; it is not refused over it.
+    assert_eq!(state(), Activity::Idle, "no pending repair: {text}");
+    // A fresh Commit starts without installing the earlier publication.
     let next = bounded_commit(&rig, d.a.token, "s5 Commit, descriptor held");
     println!("WB4 s5: {} activity {:?}", refusal_text(&next), state());
     assert_ne!(state(), Activity::Uncertain, "{}", refusal_text(&next));

@@ -24,9 +24,7 @@ impl OwnerClient {
         root: u64,
         names: bool,
     ) -> Result<layerfs_overlay::KernelMount, OwnerError> {
-        self.call(route, ServiceClass::General, None, move |db| {
-            db.create_kernel_mount_named(root, names)
-        })
+        self.serving(route, move |db| db.create_kernel_mount_named(root, names))
     }
     pub fn kernel_close_file(
         &self,
@@ -44,18 +42,14 @@ impl OwnerClient {
         route: Route,
         job: Box<KernelReadVisit>,
     ) -> Result<std::sync::Arc<layerfs_vfs::KernelReadOutcome>, OwnerError> {
-        self.call(route, ServiceClass::General, None, move |db| {
-            Ok(Arc::new(job.perform(db)))
-        })
+        self.serving(route, move |db| Ok(Arc::new(job.perform(db))))
     }
     pub fn kernel_read_visit(
         &self,
         route: Route,
         job: Box<KernelDataVisit>,
     ) -> Result<std::sync::Arc<layerfs_vfs::KernelWindow>, OwnerError> {
-        self.call(route, ServiceClass::General, None, move |db| {
-            job.perform(db).map(Arc::new)
-        })
+        self.serving(route, move |db| job.perform(db).map(Arc::new))
     }
     pub fn kernel_mutate_visit(
         &self,
@@ -114,9 +108,7 @@ impl OwnerClient {
         route: Route,
         visit: KernelDirectoryVisit,
     ) -> Result<std::sync::Arc<layerfs_vfs::KernelDirectoryWindow>, OwnerError> {
-        self.call(route, ServiceClass::General, None, move |db| {
-            visit.perform(db).map(Arc::new)
-        })
+        self.serving(route, move |db| visit.perform(db).map(Arc::new))
     }
     pub fn kernel_directory_attributes(
         &self,
@@ -124,7 +116,7 @@ impl OwnerClient {
         scope: KernelDirectoryAttributeScope,
         candidates: Vec<KernelDirectoryAttributeCandidate>,
     ) -> Result<Vec<KernelDirectoryAttribute>, OwnerError> {
-        self.call(route, ServiceClass::General, None, move |db| {
+        self.serving(route, move |db| {
             db.read_kernel_directory_attributes(scope, &candidates)
         })
     }
@@ -134,9 +126,7 @@ impl OwnerClient {
         offer: KernelCookieOffer,
         names: Vec<impl AsRef<[u8]> + Send + 'static>,
     ) -> Result<(), OwnerError> {
-        self.call(route, ServiceClass::General, None, move |db| {
-            db.publish_kernel_cookies(&offer, &names)
-        })
+        self.serving(route, move |db| db.publish_kernel_cookies(&offer, &names))
     }
     pub fn kernel_directory_close(
         &self,

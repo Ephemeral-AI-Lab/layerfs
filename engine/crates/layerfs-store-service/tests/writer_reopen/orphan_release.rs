@@ -55,9 +55,17 @@ fn an_orphan_whose_release_was_never_executed_is_still_released() {
     // transaction (C Z; its BEGIN batch came before the `1`), then the
     // bounded release transaction: BEGIN + SET LOCAL + attempt
     // (C C C T D C Z), the delete (2 D C Z), COMMIT (C Z).
+    // PostgreSQL 18 reports the read transaction's setting reset at COMMIT.
+    let expected = if reports_transaction_status(&rig.store) {
+        "1tTZCSZCCCTDCZ2DCZCZ"
+    } else {
+        "1tTZCZCCCTDCZ2DCZCZ"
+    };
     assert_eq!(
-        kinds[prepare..prepare + 19].iter().collect::<String>(),
-        "1tTZCZCCCTDCZ2DCZCZ",
+        kinds[prepare..prepare + expected.len()]
+            .iter()
+            .collect::<String>(),
+        expected,
         "the flight: {kinds:?}"
     );
 

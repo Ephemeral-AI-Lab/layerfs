@@ -199,7 +199,8 @@ impl StoreOp<'_> {
                 .opt("after", r.after.as_deref())
                 .int("limit", Some(r.limit)),
             Self::GetCommit(r) => args
-                .text("commit", &r.commit)
+                .opt("commit", r.commit.as_deref())
+                .opt("attempt", r.attempt.as_deref())
                 .opt("branch", r.branch.as_deref()),
             Self::Fork(r) => args
                 .text("name", &r.name)

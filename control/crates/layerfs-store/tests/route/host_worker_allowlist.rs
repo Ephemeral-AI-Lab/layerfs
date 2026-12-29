@@ -162,6 +162,17 @@ fn read_arguments_are_bounded() {
         SdkValue::map([("commit", SdkValue::text("abc"))])
     ));
     assert!(refused("commit.get", SdkValue::map([])));
+    let attempt = || {
+        (
+            "attempt",
+            SdkValue::text("0123456789abcdef0123456789abcdef"),
+        )
+    };
+    assert!(!refused("commit.get", SdkValue::map([attempt()])));
+    assert!(refused(
+        "commit.get",
+        SdkValue::map([attempt(), ("commit", SdkValue::text("abc"))])
+    ));
 
     assert!(!refused("branch.list", SdkValue::map([("name", main())])));
     assert!(refused(

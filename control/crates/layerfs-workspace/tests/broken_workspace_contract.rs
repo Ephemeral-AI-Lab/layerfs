@@ -1,6 +1,6 @@
 //! Acceptance checks for broken-Workspace refusals, `unmount_guard`
 //! non-persistence of `workspace:broken`, and consistent `broken`/`failed`/
-//! `--discard --force` status projections.
+//! destructive unmount status projections.
 use layerfs_content::ObjectId;
 use layerfs_history::{
     BranchId, BranchRecord, BranchSnapshot, CommitId, HistoryName, LayerId, LayerStackId,
@@ -36,7 +36,7 @@ const DAEMON_PRIVATE: [u8; 32] = [0x21; 32];
 const DAEMON_INSTANCE: [u8; 32] = [0x31; 32];
 const MOUNT: &str = "/workspaces/agent";
 const CAUSE: &str = "database disk image is malformed";
-const EXPECTED_FIX: &str = "layerfs workspace unmount s1:agent --discard --force";
+const EXPECTED_FIX: &str = "layerfs workspace unmount s1:agent";
 
 type Sent = Arc<Mutex<Vec<&'static str>>>;
 
@@ -156,15 +156,11 @@ fn serve(stream: TcpStream, seen: &Sent) {
                 note("attach");
                 Reply::Refused(broken_refusal())
             }
-            Request::Unmount(control) if control.discard => {
-                note("discard");
-                Reply::Unmounted(control.token)
+            Request::RevokeForUnmount(token) => {
+                note("revoke");
+                Reply::Revoked(token, 17)
             }
-            Request::Unmount(_) => {
-                note("unmount");
-                Reply::Refused(broken_refusal())
-            }
-            Request::ForceUnmount { token, .. } => {
+            Request::DetachRevoked(token, 17) => {
                 note("force");
                 Reply::Unmounted(token)
             }
@@ -320,27 +316,13 @@ fn assert_broken_refusal_with_fix(refused: &SdkRefusal, context: &str) {
 }
 
 #[test]
-fn broken_refusals_match_contract_and_unmount_guard_allows_discard_force() {
+fn broken_workspace_refuses_commit_and_allows_unmount() {
     let (home, sent) = mounted();
 
-    // 1. Plain unmount without --discard/--force is refused with workspace:broken
-    //    and must NOT be stored as a terminal unmount guard.
-    let plain_unmount = dispatch::call(
-        host(&home),
-        Call::Unmount {
-            path: Some(MOUNT.to_owned()),
-            discard: Some(false),
-            force: None,
-        },
-    )
-    .expect_err("plain unmount of broken Workspace must be refused");
-    let plain_with_fix = send::unmount_fix(plain_unmount, "s1:agent", false, false);
-    assert_broken_refusal_with_fix(&plain_with_fix, "plain unmount");
-
-    // 2. Commit reaches the daemon (not blocked by unmount_guard) and gets the same refusal.
     let commit_err = dispatch::call(
         host(&home),
         Call::Commit {
+            attempt: None,
             path: Some(MOUNT.to_owned()),
             force: None,
             expected: None,
@@ -361,20 +343,18 @@ fn broken_refusals_match_contract_and_unmount_guard_allows_discard_force() {
     let attach_with_fix = send::broken_fix(attach_refused, "s1:agent");
     assert_broken_refusal_with_fix(&attach_with_fix, "attach");
 
-    // 4. Subsequent --discard --force reaches the daemon (not blocked by unmount_guard) and succeeds.
+    // 4. Subsequent reaches the daemon (not blocked by unmount_guard) and succeeds.
     let forced = dispatch::call(
         host(&home),
         Call::Unmount {
             path: Some(MOUNT.to_owned()),
-            discard: Some(true),
-            force: Some(true),
         },
     );
     assert!(
         forced.is_ok(),
-        "--discard --force after workspace:broken refusal must succeed: {forced:?}"
+        "Unmount after workspace:broken refusal must succeed: {forced:?}"
     );
-    assert_eq!(*sent.lock().unwrap(), ["unmount", "commit", "force"]);
+    assert_eq!(*sent.lock().unwrap(), ["commit", "revoke", "force"]);
 
     SANDBOXES
         .lock()

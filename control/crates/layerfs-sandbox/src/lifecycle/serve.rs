@@ -412,6 +412,7 @@ pub fn close_held(
     turn: &Guard,
 ) -> Outcome {
     let id = host.sandbox()?.to_owned();
+    crate::record::unmount_guard::preflight(directory)?;
     if let Some(outdated) = crate::record::discovery::outdated(directory)? {
         let (docker, daemon) = outdated.obsolete_worker();
         // a layout 3 daemon record with no runtime is the docker backend's
@@ -923,8 +924,18 @@ pub fn reclaim_daemon_handed(
     let workspaces = (records.into_iter())
         .filter(|(_, workspace)| workspace.store() == Some(store))
         .collect::<Vec<_>>();
+    for (json, _) in &workspaces {
+        crate::record::unmount_guard::in_flight(&json.with_extension("unmount"))?;
+    }
     // each one's mount intent, ended once its daemon is stopped or proven gone
-    let bound = (workspaces.iter())
+    // Only a readable owner can prove the matching retired generation
+    // stopped. Include its intent, never its path, in reclamation.
+    let retired = if found.is_some() {
+        crate::record::unmount_guard::retired_by(&directory, store)?
+    } else {
+        Vec::new()
+    };
+    let mut bound = (workspaces.iter())
         .filter_map(|(path, workspace)| {
             crate::lifecycle::mount_intents::recorded_bound(workspace).map(|bound| {
                 crate::lifecycle::mount_intents::Bound {
@@ -972,7 +983,11 @@ pub fn reclaim_daemon_handed(
         owner.delete().map_err(refusal::wire)?;
         // its owner is stopped and its folder gone: each mount intent is
         // ended once, as a Sandbox's close ends a drained Workspace's
+        bound.extend(retired.iter().map(|receipt| receipt.intent.clone()));
         handed = crate::lifecycle::mount_intents::end_reclaimed(host, store, &bound);
+        for receipt in retired {
+            receipt.collect()?;
+        }
     }
     // Every record that names a mount this daemon lost goes: the Workspace
     // record and the unmount record beside it, so a path with no daemon left
@@ -980,11 +995,12 @@ pub fn reclaim_daemon_handed(
     // Store (#538). So does each one's group of commands.
     let runtime = crate::lifecycle::registry::environment(host).ok();
     for (path, workspace) in &workspaces {
-        let _ = std::fs::remove_file(path.with_extension("unmount"));
-        let _ = std::fs::remove_file(path);
-        if let (Some(runtime), Some(id)) = (&runtime, workspace.id()) {
-            runtime.forget_workspace(id);
+        if let Some(wsid) = workspace.id() {
+            crate::exec::settle::settle(&directory, id, Some(wsid), true)?;
+            crate::record::discovery::cleanup_commands(runtime.as_deref(), wsid)?;
         }
+        let _sandbox = crate::record::lock_in(&directory, id)?;
+        crate::record::discovery::forget_records(path)?;
     }
     crate::lifecycle::registry::forget_daemon(&directory, store)?;
     crate::record::discovery::forget_daemon(&directory, store)?;

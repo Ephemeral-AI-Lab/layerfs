@@ -30,6 +30,7 @@ mod workspace;
 
 pub use daemon::{DaemonRecord, Local};
 pub use entry::DaemonEntry;
+pub(crate) use sandbox::lock_within;
 pub use sandbox::{
     incomplete_create_refusal, lock, lock_in, mount_place, sandbox, sandboxes, SandboxRecord,
     LAYOUT,

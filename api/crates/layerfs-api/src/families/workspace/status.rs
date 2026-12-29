@@ -24,6 +24,8 @@ const FORM: Form = Form::of(
         "op",
         "reason",
         "fix",
+        "warning",
+        "published",
     ],
     &[
         "changes",
@@ -34,6 +36,8 @@ const FORM: Form = Form::of(
         "op",
         "reason",
         "fix",
+        "warning",
+        "published",
         "branch",
         "commit",
         "base_layer",

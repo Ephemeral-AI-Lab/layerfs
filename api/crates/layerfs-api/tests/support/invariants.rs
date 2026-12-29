@@ -540,11 +540,7 @@ fn check_mount(home: &Path, store: &str, check: MountCheck<'_>, call: CallFn<'_>
     impl Drop for Cleanup<'_, '_> {
         fn drop(&mut self) {
             if let Some(ws) = self.ws.take() {
-                let _ = (self.call)(
-                    self.home,
-                    "workspace.unmount",
-                    &[("workspace", t(&ws)), ("discard", SdkValue::Bool(true))],
-                );
+                let _ = (self.call)(self.home, "workspace.unmount", &[("workspace", t(&ws))]);
                 wait_host_daemon_exit(self.home, self.store);
             }
             if let Some(branch) = self.branch.take() {
@@ -598,15 +594,8 @@ fn check_mount(home: &Path, store: &str, check: MountCheck<'_>, call: CallFn<'_>
         }
     }
     guard.ws = None;
-    (guard.call)(
-        home,
-        "workspace.unmount",
-        &[
-            ("workspace", t(&ws_handle)),
-            ("discard", SdkValue::Bool(true)),
-        ],
-    )
-    .unwrap_or_else(|e| panic!("I1 workspace.unmount {ws_handle}: {e:?}"));
+    (guard.call)(home, "workspace.unmount", &[("workspace", t(&ws_handle))])
+        .unwrap_or_else(|e| panic!("I1 workspace.unmount {ws_handle}: {e:?}"));
     wait_host_daemon_exit(home, store);
     if let Some(tmp) = guard.branch.take() {
         (guard.call)(

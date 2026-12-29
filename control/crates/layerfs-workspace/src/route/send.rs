@@ -118,6 +118,8 @@ pub struct CommitRequest {
     /// The Commit the Branch's head must be: its id, or a prefix of 8 or
     /// more of its characters, resolved in the Store (F-hist's resolver).
     pub expected: Option<String>,
+    /// Optional fresh 128-bit lookup identity, in hexadecimal.
+    pub attempt: Option<String>,
     /// Who makes the Commit (#1104).
     pub caller: Option<String>,
     /// Whether the call asked for its long form, whose `timings` a traced
@@ -128,15 +130,11 @@ pub struct CommitRequest {
     pub scope: Option<WorkspaceScope>,
 }
 
-/// `workspace.unmount(ws, { discard, force })`.
+/// `workspace.unmount(ws)`.
 #[derive(Clone, Debug, Default)]
 pub struct UnmountRequest {
     /// The Workspace.
     pub ws: String,
-    /// `discard`, when sent.
-    pub discard: Option<bool>,
-    /// `force`, when sent.
-    pub force: Option<bool>,
     /// The Workspaces a folder scope binds the call to (D4): the side that
     /// keeps the Workspace's record refuses any other.
     pub scope: Option<WorkspaceScope>,
@@ -517,105 +515,47 @@ fn changing(events: &mut Events<'_>, at: At, call: Call, message: Message) -> Ou
 
 /// `workspace.commit`: the Workspace's changes as one Commit.
 pub fn commit(home: &Path, events: &mut Events<'_>, request: &CommitRequest) -> Outcome {
+    let attempt = match request.attempt.as_deref() {
+        Some(text) => layerfs_protocol::sdk::commit_attempt(text)
+            .ok_or_else(|| refused("InvalidInput", "attempt must be 32 hexadecimal digits"))?,
+        None => {
+            let random = layerfs_home::record::token::random()?;
+            layerfs_history::CommitAttempt::from_slice(&random[..16]).expect("16 random bytes")
+        }
+    };
     let at = at(home, &request.ws, false, request.scope.as_ref())?;
+    let id = layerfs_protocol::sdk::hex(attempt.as_slice());
+    events.phase("commit", None, None, vec![("attempt", SdkValue::text(&id))]);
     let call = Call::Commit {
+        attempt: Some(attempt),
         path: Some(at.path.clone()),
         force: request.force,
         expected: request.expected.clone(),
         caller: request.caller.clone(),
         detail: request.detail,
     };
-    changing(events, at, call, request.message.clone())
-        .map_err(|refusal| broken_fix(refusal, &request.ws))
+    changing(events, at, call, request.message.clone()).map_err(|refusal| {
+        let mut refusal = broken_fix(refusal, &request.ws);
+        if refusal.code == "Unknown" || refusal.detail.get_bool("attempted") {
+            let value = SdkValue::text(&id);
+            refusal.detail =
+                layerfs_home::disk::with_field(refusal.detail, "attempt", value.clone());
+            refusal = layerfs_home::reply::outcome::with_next(refusal, "attempt", value);
+        }
+        refusal
+    })
 }
 
 /// A refusal of an operation on `ws` because the Workspace is broken, with
-/// the discarding forced unmount it needs; any other refusal as it came.
+/// unmount it needs; any other refusal as it came.
 pub fn broken_fix(refusal: SdkRefusal, ws: &str) -> SdkRefusal {
     match refusal.detail.get_text("phase") {
         Some(layerfs_sandbox::route::daemon::refusal::BROKEN) => {
             let ws = shell_word(ws);
-            with_fix(
-                refusal,
-                format!("layerfs workspace unmount {ws} --discard --force"),
-            )
+            with_fix(refusal, format!("layerfs workspace unmount {ws}"))
         }
         _ => refusal,
     }
-}
-
-/// A refused `workspace.unmount` of `ws` with its `fix`. Uncommitted changes
-/// (`Dirty`): committing them is the fix that keeps them, replacing any fix
-/// the refusal brought. A write refused at
-/// write-out that no Commit has reported (phase `unmount:writeback`): the
-/// Commit reports it, and the unmount can follow; discard drops it. A Mac's
-/// client that did not write back what it holds (`unmount:flush`): once
-/// nothing writes there the unmount can pass, and a Commit, which flushes for
-/// itself, keeps the changes when it does not; a discard after it asks for
-/// nothing. A
-/// process that holds the mount (`Busy` at phase `unmount:kernel`): see
-/// [`held_fix`]. `discard` is whether the refused call discarded; `nfs`
-/// whether the Workspace's Sandbox serves it over NFS (its record's route).
-pub fn unmount_fix(refusal: SdkRefusal, ws: &str, discard: bool, nfs: bool) -> SdkRefusal {
-    let refusal = broken_fix(refusal, ws);
-    let ws = shell_word(ws);
-    let commit = format!("layerfs workspace commit {ws}");
-    if refusal.code == "Dirty" {
-        return with_fix(refusal, commit);
-    }
-    match refusal.detail.get_text("phase") {
-        Some("unmount:writeback") => {
-            let discard = format!("layerfs workspace unmount {ws} --discard");
-            let fix =
-                format!("{commit} # reports it once; then unmount. To drop it instead: {discard}");
-            with_fix(refusal, fix)
-        }
-        Some("unmount:flush") => {
-            let again = format!("layerfs workspace unmount {ws}");
-            let fix = format!(
-                "{again} # once no program writes there. If it is refused again: {commit} keeps the \
-                 changes so far, then {again} --discard drops what was written after it"
-            );
-            with_fix(refusal, fix)
-        }
-        Some("unmount:kernel") if refusal.code == "Busy" => held_fix(refusal, &ws, discard, nfs),
-        _ => refusal,
-    }
-}
-
-/// A Workspace a process holds, with its `fix`; `ws` is already a shell
-/// word. Over NFS (macOS) one forced client unmount ends the Workspace and
-/// leaves the holder running; it drops uncommitted changes with no `Dirty`
-/// check, also ones the holder writes after this refusal, so the fix always
-/// names `--discard --force`, after the Commit that keeps the changes when
-/// the call did not discard. Over FUSE the kernel refuses the forced detach
-/// while the holder lives, and without an abort control the forced attempt
-/// keeps the Workspace retained, so the fix names no `--force`: commit to
-/// keep the changes, stop the holder, then unmount.
-fn held_fix(mut refusal: SdkRefusal, ws: &str, discard: bool, nfs: bool) -> SdkRefusal {
-    let commit = format!("layerfs workspace commit {ws}");
-    if nfs {
-        refusal.message.push_str(
-            "; a forced unmount ends the Workspace, leaves the holding process running \
-             and drops every uncommitted change, including any written after this refusal",
-        );
-        let force = format!("layerfs workspace unmount {ws} --discard --force");
-        return match discard {
-            true => with_fix(refusal, force),
-            false => with_fix(refusal, format!("{commit} && {force}")),
-        };
-    }
-    refusal.message.push_str(
-        "; stop the process that holds the mount (an open file, a shell in its folder), \
-         then unmount again: a forced unmount cannot end the Workspace while it runs",
-    );
-    let fix = match discard {
-        true => format!("layerfs workspace unmount {ws} --discard # once that process has stopped"),
-        false => format!(
-            "{commit} # keeps the changes; once that process has stopped: layerfs workspace unmount {ws}"
-        ),
-    };
-    with_fix(refusal, fix)
 }
 
 /// `workspace.unmount`: the Workspace's terminal unmount.
@@ -623,13 +563,8 @@ pub fn unmount(home: &Path, events: &mut Events<'_>, request: &UnmountRequest) -
     let at = at(home, &request.ws, false, request.scope.as_ref())?;
     let call = Call::Unmount {
         path: Some(at.path.clone()),
-        discard: request.discard,
-        force: request.force,
     };
-    let discard = request.discard == Some(true);
-    let nfs = at.record.route() == Some("nfs");
     changing(events, at, call, Message::Absent)
-        .map_err(|refusal| unmount_fix(refusal, &request.ws, discard, nfs))
 }
 
 /// `workspace.status`: the Workspace's state; it starts no machine (P4).

@@ -47,7 +47,7 @@ pub const OPS: [(Op, &str); 10] = [
     (Op::Exec, "workspace.exec"),
     (Op::ExecCancel, "workspace.cancel"),
     (Op::Commit, "workspace.commit"),
-    (Op::Unmount, "workspace.unmount"),
+    (Op::Unmount, "workspace.destroy"),
     (Op::Status, "backend.daemon.workspace.status"),
 ];
 
@@ -212,18 +212,17 @@ pub enum Call {
         path: Option<String>,
         force: Option<bool>,
         expected: Option<String>,
+        /// Lookup identity assigned before dispatch.
+        attempt: Option<layerfs_history::CommitAttempt>,
         /// Who makes the Commit (#1104).
         caller: Option<String>,
         /// Whether the call asked for its long form: the Commit is traced
         /// and its answer has `timings` (layerfs-project#343).
         detail: bool,
     },
-    /// `workspace.unmount(path, { discard, force })`.
-    Unmount {
-        path: Option<String>,
-        discard: Option<bool>,
-        force: Option<bool>,
-    },
+    /// Destructive unmount has its own operation name. Legacy requests
+    /// without explicit consent to destroy must fail at the wire boundary.
+    Unmount { path: Option<String> },
     /// A Workspace's status, its changes listed at or below folder `under`
     /// when it names one (call surface 2.0); given `after` (the `next` of
     /// an earlier status) or `limit`, one page of those changes.
