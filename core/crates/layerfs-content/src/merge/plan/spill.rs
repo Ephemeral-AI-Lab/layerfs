@@ -177,19 +177,23 @@ impl<'r> Spill<'r> {
         let kind = kind + self.offset;
         let key = EditRecordKey { kind, key };
         let held = self.held.borrow();
-        if let Some(value) = held.rows.get(&key) {
+        let bytes = if let Some(value) = held.rows.get(&key) {
             let bytes: &[u8] = match value {
                 HeldValue::Bytes(bytes) => bytes,
                 HeldValue::Rank(rank) => rank,
             };
-            return decode(Cow::Borrowed(bytes)).map(Some);
-        }
-        if !held.spilled.contains(&kind) {
-            return Ok(None);
-        }
-        drop(held);
-        let bytes = self.records.borrow_mut().get(key)?;
-        bytes.map(|bytes| decode(Cow::Owned(bytes))).transpose()
+            Cow::Borrowed(bytes)
+        } else {
+            if !held.spilled.contains(&kind) {
+                return Ok(None);
+            }
+            drop(held);
+            let Some(bytes) = self.records.borrow_mut().get(key)? else {
+                return Ok(None);
+            };
+            Cow::Owned(bytes)
+        };
+        decode(bytes).map(Some)
     }
 
     /// Reads a record and releases it from memory: a chunk read once. A
