@@ -578,6 +578,35 @@ fn concurrent_point_and_batch_hits_share_the_warm_inode_pages() {
     assert_eq!(reader.1.work(), expected);
 }
 
+#[test]
+fn alternating_inode_leaves_keep_the_hot_root() {
+    use layerfs_content::filesystem::tree::entries::TreeTable;
+
+    let (session, _, serials) = wide(200);
+    let table = TreeTable::open(&session.store, FilesystemRootId(session.root)).unwrap();
+    let ids = [serials[0], serials[199]];
+    let reader = |budget| Keeping(Some(&session.store), DecodedPages::new(budget));
+    let warm = reader(192_000);
+    let values = table.values(&warm, &ids).unwrap();
+    let full = warm.1.work();
+    assert_eq!(full.pages, 3);
+
+    // One byte short, the newly touched root must outlive the previous leaf.
+    for (budget, misses, evictions) in [(full.charged, 3, 0), (full.charged - 1, 5, 3)] {
+        let mut pages = reader(budget);
+        for i in [0, 1, 0, 1] {
+            assert_eq!(table.value(&pages, ids[i]).unwrap(), values[i]);
+        }
+        let work = pages.1.work();
+        assert_eq!((work.misses, work.evictions), (misses, evictions));
+        assert!(work.charged <= budget);
+
+        pages.0 = None;
+        assert_eq!(table.value(&pages, u64::MAX).unwrap(), None);
+        assert_eq!(pages.1.work().hits, work.hits + 1);
+    }
+}
+
 /// Decoded folder and inode pages fill what the pages of file mappings leave
 /// of one budget, and release their own oldest, never a mapping page (#412).
 #[test]
