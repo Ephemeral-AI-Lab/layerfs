@@ -272,7 +272,7 @@ pub fn retired(home: &Path, name: &str, id: &str) -> Result<()> {
     if now.op().is_some_and(|held| held.id() == id) {
         now = now.finish_op(intent::MOVE);
     } else {
-        now = now.clear_last_op_for(intent::MOVE);
+        return Err(refused("Conflict", "move ownership changed"));
     }
     now = settle::remove_leftover(now, id);
     // the copy this call cleared or replaced is no longer on that machine

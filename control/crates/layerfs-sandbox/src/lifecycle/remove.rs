@@ -434,6 +434,14 @@ fn removed(
         Ok(value) => {
             phase(events, "delete", None);
             let _ = crate::lifecycle::registry::forget(&record.dir(&home));
+            // A worker may have died after removing its record folder but
+            // before its reply. Once a close proves runtime death, the caller
+            // independently re-reads its home Workspace records and finishes
+            // every Store's binding-scoped discard before this folder goes.
+            let caller_left = match value.get_text("kind") {
+                Some("Closed") => crate::lifecycle::mount_intents::discard_home(&home, &record),
+                _ => Vec::new(),
+            };
             // only a close that stopped the runtime proves its mounts dead;
             // a retired docker record its side forgot left its container
             let unretired = match value.get_text("kind") {
@@ -457,7 +465,14 @@ fn removed(
                 }
                 _ => Vec::new(),
             };
-            let left = left.into_iter().chain(unretired).collect();
+            let left = left
+                .into_iter()
+                .chain(caller_left.iter().filter_map(|item| match item {
+                    SdkValue::Text(text) => Some(text.clone()),
+                    _ => None,
+                }))
+                .chain(unretired)
+                .collect();
             done(events);
             Ok(Removed::Stopped { unmounted, left })
         }
@@ -477,7 +492,18 @@ fn removed(
                 true => retire_home(&home, &record, &dir),
                 false => None,
             };
-            let left = reclaimed.into_iter().chain(unretired).collect();
+            let caller_left = match refusal.detail.get_bool("containerGone") {
+                true => crate::lifecycle::mount_intents::discard_home(&home, &record),
+                false => Vec::new(),
+            };
+            let left = reclaimed
+                .into_iter()
+                .chain(caller_left.iter().filter_map(|item| match item {
+                    SdkValue::Text(text) => Some(text.clone()),
+                    _ => None,
+                }))
+                .chain(unretired)
+                .collect();
             remove_folder(&dir)?;
             done(events);
             Ok(Removed::AlreadyGone { left })

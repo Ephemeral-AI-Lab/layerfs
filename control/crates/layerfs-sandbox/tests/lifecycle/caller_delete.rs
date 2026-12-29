@@ -3,7 +3,7 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 use layerfs_home::disk::paths;
 use layerfs_home::reply::outcome::Outcome;
-use layerfs_protocol::sdk::{SdkValue, SdkRefusal};
+use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::route::machine::{Call, Host, Started};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -99,14 +99,10 @@ fn a_caller_record_deleted_after_start_closes_the_new_runtime_once() {
         name: "deleted".to_owned(),
         ..Default::default()
     };
-    let refusal: SdkRefusal = layerfs_sandbox::family::create_on(
-        &home,
-        &mut events,
-        &request,
-        deleted_record,
-    )
-    .err()
-    .expect("the deleted caller record refuses the create");
+    let refusal: SdkRefusal =
+        layerfs_sandbox::family::create_on(&home, &mut events, &request, deleted_record)
+            .err()
+            .expect("the deleted caller record refuses the create");
     assert_eq!(refusal.code, "NoSuchSandbox", "{refusal:?}");
     assert_eq!(CLOSES.load(Ordering::SeqCst), 1);
     assert!(!paths::sandbox_record(&home, "deleted").exists());
@@ -122,14 +118,9 @@ fn a_deleted_caller_record_never_closes_an_existing_runtime() {
         name: "existing".to_owned(),
         ..Default::default()
     };
-    let refusal = layerfs_sandbox::family::create_on(
-        &home,
-        &mut events,
-        &request,
-        existing_record,
-    )
-    .err()
-    .expect("the deleted caller record refuses the create");
+    let refusal = layerfs_sandbox::family::create_on(&home, &mut events, &request, existing_record)
+        .err()
+        .expect("the deleted caller record refuses the create");
     assert_eq!(refusal.code, "NoSuchSandbox", "{refusal:?}");
     assert_eq!(EXISTING_CLOSES.load(Ordering::SeqCst), 0);
     assert!(!paths::sandbox_record(&home, "existing").exists());

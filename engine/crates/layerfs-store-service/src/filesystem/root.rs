@@ -319,33 +319,34 @@ pub fn find(
 
 /// A guard's checked paths share one parent listing per immutable tree.
 /// A missing parent or a non-directory has no listing, even for later names.
-pub(super) fn find_sibling<'a>(
+pub(super) fn find_siblings<'a>(
     reader: &dyn AuthenticatedObjects,
-    tree: &TreeTable,
+    trees: [&TreeTable; 2],
     path: &'a str,
-    previous: &mut Option<(&'a str, Option<DirectoryRoot>)>,
-) -> Result<Option<EntryFacts>, SdkRefusal> {
-    let Some((prefix, leaf)) = path.rsplit_once('/').filter(|(_, n)| !n.is_empty()) else {
-        return find(reader, tree, path);
+    previous: &mut Option<(&'a str, [Option<DirectoryRoot>; 2])>,
+) -> Result<[Option<EntryFacts>; 2], SdkRefusal> {
+    let split = path
+        .rsplit_once('/')
+        .and_then(|(prefix, leaf)| Some((prefix, PathName::new(leaf).ok()?)));
+    let Some((prefix, name)) = split else {
+        return Ok([find(reader, trees[0], path)?, find(reader, trees[1], path)?]);
     };
-    let Ok(name) = PathName::new(leaf) else {
-        return find(reader, tree, path);
-    };
-    let listing = match *previous {
-        Some((parent, listing)) if parent == prefix => listing,
-        _ => {
-            // The empty prefix of a top-level name resolves to the root.
-            let listing = find(reader, tree, prefix)?
+    let mut listings = [None; 2];
+    let mut entries = [None; 2];
+    // Finish the head lookup before even opening the previous parent.
+    for (side, tree) in trees.into_iter().enumerate() {
+        listings[side] = match *previous {
+            Some((parent, roots)) if parent == prefix => roots[side],
+            _ => find(reader, tree, prefix)?
                 .filter(|entry| entry.value.kind == InodeKind::Directory)
-                .map(|entry| DirectoryRoot(entry.value.content_root));
-            *previous = Some((prefix, listing));
-            listing
+                .map(|entry| DirectoryRoot(entry.value.content_root)),
+        };
+        if let Some(root) = listings[side] {
+            entries[side] = child(reader, tree, root, &name)?;
         }
-    };
-    let Some(root) = listing else {
-        return Ok(None);
-    };
-    child(reader, tree, root, &name)
+    }
+    *previous = Some((prefix, listings));
+    Ok(entries)
 }
 
 /// Resolve one binding of a directory already reached in this snapshot.

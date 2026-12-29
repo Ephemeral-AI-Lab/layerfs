@@ -12,9 +12,7 @@ use layerfs_os::process::LocalProcess;
 use layerfs_protocol::sdk::{hex, SdkValue};
 use layerfs_sandbox::lifecycle::force_remove::local_host;
 use layerfs_sandbox::lifecycle::serve;
-use layerfs_sandbox::record::{
-    discovery, mount_place, DaemonRecord, Local, WorkspaceRecord,
-};
+use layerfs_sandbox::record::{discovery, mount_place, DaemonRecord, Local, WorkspaceRecord};
 use layerfs_sandbox::route::machine::Host;
 use layerfs_store::admin::open::args::OpenArgs;
 use layerfs_store::admin::open::service::with_service;
@@ -50,12 +48,7 @@ fn local(name: &str, directory: &Path, process: Option<LocalProcess>) -> DaemonR
 
 struct NoDrain;
 impl serve::WorkspaceDrain for NoDrain {
-    fn drain(
-        &self,
-        _: &Host,
-        _: &str,
-        _: &layerfs_store::data::project::record::discovery::Guard,
-    ) {
+    fn drain(&self, _: &Host, _: &str, _: &layerfs_store::data::project::record::discovery::Guard) {
     }
 }
 
@@ -152,7 +145,9 @@ fn forced_close_ends_recorded_mount_intent_without_a_daemon_answer() {
     child.wait().unwrap();
     write_record(
         &records.join("record.json"),
-        &local(&given, &run, Some(ended)).of_store("shop", 4).to_record(),
+        &local(&given, &run, Some(ended))
+            .of_store("shop", 4)
+            .to_record(),
     )
     .unwrap();
     let point = folder.join("workspaces").join("w");
@@ -175,7 +170,11 @@ fn forced_close_ends_recorded_mount_intent_without_a_daemon_answer() {
         ..base
     };
     let answer = serve::close(&host, true, &[], &NoDrain).unwrap();
-    assert_eq!(answer.get("left"), Some(&SdkValue::List(Vec::new())), "{answer:?}");
+    assert_eq!(
+        answer.get("left"),
+        Some(&SdkValue::List(Vec::new())),
+        "{answer:?}"
+    );
     with_service(&open, |service| {
         assert!(service
             .store

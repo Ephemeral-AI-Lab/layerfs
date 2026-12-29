@@ -19,7 +19,7 @@ use super::changes::{DirtyNames, Plan};
 use super::pages::READ_AHEAD_PAGES;
 use crate::error::ContentResult;
 use crate::filesystem::name::path::PathName;
-use crate::filesystem::tree::directory::read::{lookup_directories, DirectoryReadWork};
+use crate::filesystem::tree::directory::read::{lookup_names, DirectoryReadWork};
 use crate::filesystem::tree::entries::{join, TreeTable};
 use crate::filesystem::tree::inode::read::{lookup_tables, InodeReadWork};
 use crate::filesystem::tree::pages::DirectoryRoot;
@@ -194,12 +194,12 @@ pub(super) fn read(
             for (name, serials) in &window.names {
                 at += usize::from(serials[side].is_some());
                 if let Some(folder) = folder {
-                    names.push((DirectoryRoot(folder.content_root), (*name).clone()));
+                    names.push((DirectoryRoot(folder.content_root), *name));
                 }
             }
         }
     }
     drop(values);
-    lookup_directories(reader, &names, &mut DirectoryReadWork::default())?;
+    lookup_names(reader, &names, &mut DirectoryReadWork::default())?;
     Ok(())
 }

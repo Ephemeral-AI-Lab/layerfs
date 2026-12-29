@@ -264,11 +264,12 @@ impl Sandbox {
 
     /// Forgets the commands of Workspace `workspace`, which is gone: a
     /// namespaces Sandbox's group of them. A host-process Sandbox keeps none.
-    pub fn forget_workspace(&self, workspace: &str) {
+    pub fn forget_workspace(&self, workspace: &str) -> std::io::Result<()> {
         match self {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Process(_) => {
                 let _ = workspace;
+                Ok(())
             }
             #[cfg(target_os = "linux")]
             Self::Namespaces(sandbox) => sandbox.forget_workspace(workspace),

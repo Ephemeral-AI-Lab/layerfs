@@ -161,7 +161,7 @@ def measure(build, size):
     finally:
         try:
             if mounted:
-                layerfs("workspace", "unmount", "host:w", "--discard")
+                layerfs("workspace", "unmount", "host:w")
                 mounted = False
         finally:
             stop_daemons(home)  # the daemon outlives its last mount

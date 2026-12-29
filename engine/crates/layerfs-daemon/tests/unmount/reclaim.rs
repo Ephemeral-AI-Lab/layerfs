@@ -69,6 +69,22 @@ fn written(fixture: &Fixture, id: u8) -> WorkspaceToken {
 
 /// `written` with a file of `writes` windows.
 fn written_of(fixture: &Fixture, id: u8, writes: usize) -> WorkspaceToken {
+    workload(fixture, id, writes, 1)
+}
+
+#[test]
+fn failed_attach_release_never_returns_pending() {
+    let fixture = fixture("release-unattached");
+    let token = workload(&fixture, 1, 1, 1);
+    let reply = fixture
+        .service
+        .execute_control(&Request::ReleaseUnattached(token))
+        .unwrap();
+    assert_eq!(reply.reply, Reply::Unmounted(token));
+    assert!(fixture.service.operation(token).is_err());
+}
+
+fn workload(fixture: &Fixture, id: u8, writes: usize, files: usize) -> WorkspaceToken {
     let bound = fixture
         .service
         .execute_control(&Request::Mount {
@@ -82,11 +98,15 @@ fn written_of(fixture: &Fixture, id: u8, writes: usize) -> WorkspaceToken {
     let Reply::Bound { token, .. } = bound.reply else {
         panic!("binding: {:?}", bound.reply);
     };
-    write_file(fixture, token, id, writes);
+    write_overlay(fixture, token, id, writes, files);
     token
 }
 
 fn write_file(fixture: &Fixture, token: WorkspaceToken, id: u8, writes: usize) {
+    write_overlay(fixture, token, id, writes, 1);
+}
+
+fn write_overlay(fixture: &Fixture, token: WorkspaceToken, id: u8, writes: usize, files: usize) {
     {
         let operation = fixture.service.operation(token).unwrap();
         let route = operation.workspace().route();
@@ -110,6 +130,13 @@ fn write_file(fixture: &Fixture, token: WorkspaceToken, id: u8, writes: usize) {
             operation.overlay().reply_attempted(publication).unwrap();
             stat
         };
+        for n in 1..files {
+            apply(Operation::Create {
+                parent: view.root_serial(),
+                name: PathName::new(&format!("sibling-{id}-{n}")).unwrap(),
+                mode: 0o644,
+            });
+        }
         let serial = apply(Operation::Create {
             parent: view.root_serial(),
             name: PathName::new(&format!("new{id}.bin")).unwrap(),
@@ -375,5 +402,105 @@ fn an_unmount_while_the_reclaim_thread_drains_is_clean() {
     std::thread::sleep(Duration::from_millis(20));
     assert_eq!(fixture.maintenance(), stopped, "a step ran after unmount");
     assert!(roster.maintenance_failure().unwrap().is_none());
+    fixture.cleanup();
+}
+
+#[test]
+#[ignore = "paired release measurement, run alone on Linux"]
+#[cfg(target_os = "linux")]
+fn terminal_overlay_cost() {
+    fn kib(field: &str) -> u64 {
+        std::fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix(field))
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+    let fixture = fixture("terminal-cost");
+    let fds = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+    let writes = std::env::var("LAYERFS_BENCH_WRITES")
+        .map(|s| s.parse().unwrap())
+        .unwrap_or(8);
+    let cycles = std::env::var("LAYERFS_BENCH_CYCLES")
+        .map(|s| s.parse().unwrap())
+        .unwrap_or(24_u8);
+    let files = std::env::var("LAYERFS_BENCH_FILES")
+        .map(|s| s.parse().unwrap())
+        .unwrap_or(1);
+    for id in 1..=cycles {
+        let token = workload(&fixture, id, writes, files);
+        let backing = fixture
+            .sdk
+            .host
+            .directory
+            .join(format!("{}.sqlite", token.namespace));
+        assert!(backing.is_file());
+        let start = Instant::now();
+        if id % 2 == 0 {
+            let done = fixture
+                .service
+                .execute_control(&Request::Commit(CommitControl {
+                    caller: None,
+                    token,
+                    force: false,
+                    message: None,
+                    expected: None,
+                }))
+                .unwrap();
+            assert!(matches!(done.reply, Reply::Committed(_)));
+        }
+        let commit = start.elapsed().as_micros();
+        let before = fixture.maintenance();
+        let start = Instant::now();
+        let ack = fixture
+            .service
+            .execute_control(&Request::RevokeForUnmount(token))
+            .unwrap();
+        let Reply::Revoked(revoked, ticket) = ack.reply else {
+            panic!("not revoked")
+        };
+        assert_eq!(revoked, token);
+        let result = fixture
+            .service
+            .execute_control(&Request::DetachRevoked(token, ticket))
+            .unwrap();
+        assert!(matches!(
+            result.reply,
+            Reply::Unmounted(t) | Reply::UnmountPending(t, _) if t == token
+        ));
+        drop(result);
+        let elapsed = start.elapsed().as_micros();
+        let deadline = start + Duration::from_secs(10);
+        while fixture.service.workspaces() != Some(0) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_micros(50));
+        }
+        while fixture
+            .sdk
+            .owner
+            .client()
+            .observe_cleanup(None, token.namespace, token.workspace.to_bytes())
+            .unwrap()
+            != layerfs_overlay::CleanupState::Gone
+        {
+            assert!(Instant::now() < deadline, "backing held after departure");
+            std::thread::sleep(Duration::from_micros(50));
+        }
+        assert!(!backing.try_exists().unwrap());
+        let drained = start.elapsed().as_micros();
+        assert_eq!(before, fixture.maintenance());
+        assert!(fixture.service.operation(token).is_err());
+        eprintln!(
+            "COST {id} {commit} {elapsed} {} {} {} {drained}",
+            kib("VmRSS:"),
+            kib("VmHWM:"),
+            fds()
+        );
+    }
     fixture.cleanup();
 }

@@ -240,21 +240,29 @@ fn started_on(
                     },
                 ));
             };
-            match finish_started(&home, events, request, machine, record.clone(), prior, started) {
+            match finish_started(
+                &home,
+                events,
+                request,
+                machine,
+                record.clone(),
+                prior,
+                started,
+            ) {
                 Ok(created) => Ok(created),
                 Err(refusal) if existing => Err(refusal),
-                Err(refusal) => match close_started(
-                    &home, events, &record, local, local_held, &turn,
-                ) {
-                    Ok(()) => Err(refusal),
-                    Err(close) => Err(SdkRefusal {
-                        message: format!(
-                            "{}; closing the runtime it started also failed: {}",
-                            refusal.message, close.message
-                        ),
-                        ..refusal
-                    }),
-                },
+                Err(refusal) => {
+                    match close_started(&home, events, &record, local, local_held, &turn) {
+                        Ok(()) => Err(refusal),
+                        Err(close) => Err(SdkRefusal {
+                            message: format!(
+                                "{}; closing the runtime it started also failed: {}",
+                                refusal.message, close.message
+                            ),
+                            ..refusal
+                        }),
+                    }
+                }
             }
         }
         Err(refusal) if refusal.code == "Stopped" => {

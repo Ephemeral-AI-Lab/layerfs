@@ -2,7 +2,7 @@
 //!
 //! `exec` runs `bash -c <command>` as the Sandbox's command identity in the
 //! Workspace directory and returns the exit code and output when it ends; the
-//! daemon is not involved. A local Sandbox
+//! daemon is consulted at admission only. A local Sandbox
 //! (`layerfs_sandbox::Sandbox::Process`) runs the same commands as
 //! processes of this kernel. Each command has an exec id, a stop handle and,
 //! on the side that keeps its Workspace's record, a record while it runs
@@ -12,7 +12,7 @@ use layerfs_home::reply::values::required;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::exec::id::ExecId;
 use layerfs_sandbox::exec::output::{Place, Spool};
-use layerfs_sandbox::lifecycle::registry::{sandbox, SandboxState};
+use layerfs_sandbox::lifecycle::registry::{sandbox, SandboxState, SESSION_END};
 use layerfs_sandbox::record::exec::{ExecRecord, Running};
 use layerfs_sandbox::route::machine::Host;
 use layerfs_sandbox::{ExecExit, ExecSlot, Stop};
@@ -142,11 +142,39 @@ pub fn exec(host: &Host, exec: &Exec<'_>) -> Outcome {
         Some(id) => ExecId::parse(id)?,
         None => ExecId::mint()?,
     };
-    let directory = state.directory(path)?;
-    let workspace = layerfs_protocol::sdk::hex(&state.token(path)?.workspace.to_bytes());
+    let mount = state.workspace(path)?;
+    let token = mount.bound.token;
+    let directory = mount.ready.directory;
+    let workspace = layerfs_protocol::sdk::hex(&token.workspace.to_bytes());
+    // A cached Ready receipt alone does not prove the Workspace is still
+    // usable. This observation never drains a writeback mount.
+    let status = layerfs_sandbox::internal::workspace(&mut *state.controls.lend()?)
+        .status(token)
+        .map_err(layerfs_sandbox::route::daemon::refusal::failure)?;
+    if let Some(cause) = status.broken {
+        return Err(SdkRefusal {
+            code: "Failed".to_owned(),
+            message: format!("Workspace broken: {cause}"),
+            detail: SdkValue::map([
+                (
+                    "phase",
+                    SdkValue::text(layerfs_sandbox::route::daemon::refusal::BROKEN),
+                ),
+                ("broken", SdkValue::Bool(true)),
+                ("cause", SdkValue::text(cause)),
+            ]),
+        });
+    }
     let start = start_folder(&directory, exec.cwd)?;
     // a Sandbox with no runtime is refused before any record is made
     let runtime = state.runtime()?;
+    // Reopening the Sandbox may leave an idle connection in this CLI's
+    // pool. Release it before spawn so commands waiting for each other
+    // cannot occupy every daemon slot. Workers keep their shared pool.
+    if layerfs_store::admin::open::cache::is_one_shot() {
+        let deadline = std::time::Instant::now() + SESSION_END;
+        state.controls.end_idle(deadline);
+    }
     let place = layerfs_sandbox::exec::output::folder(
         &layerfs_sandbox::backend::select::scratch(runtime),
         &workspace,
@@ -161,7 +189,17 @@ pub fn exec(host: &Host, exec: &Exec<'_>) -> Outcome {
         exec.caller,
         command,
     );
-    let running = Running::start(&state.directory, &state.id, &record)?;
+    let running = {
+        // No process may register between revocation and final settlement.
+        // A launch already registered is cancelled at its spawn callback.
+        use layerfs_sandbox::record::{discovery, unmount_guard};
+        let _turn = discovery::guard(&state.directory)?;
+        if discovery::workspace_token(&state, path)? != Some(token) {
+            return Err(refused("NotMounted", path));
+        }
+        unmount_guard::check(&state, path)?;
+        Running::start(&state.directory, &state.id, &record)?
+    };
     let mut handle: Option<Stop> = None;
     let mut spawned = |stop: &Stop| {
         handle = Some(stop.clone());

@@ -99,8 +99,7 @@ impl ChangeWriter {
         counts: &mut PlanCounts,
     ) -> ContentResult<()> {
         self.flush(spill)?;
-        let mut header = self.count.to_be_bytes().to_vec();
-        header.extend_from_slice(&self.chunks.to_be_bytes());
+        let header = [self.count.to_be_bytes(), self.chunks.to_be_bytes()].concat();
         if spill.get(HEADER, single(self.parent))?.is_some() {
             return Err(ContentError::InvalidRecord("merge directory written twice"));
         }

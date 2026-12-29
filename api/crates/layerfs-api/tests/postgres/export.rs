@@ -66,6 +66,21 @@ fn postgresql_single_file_export() {
     );
 }
 
+#[test]
+fn postgresql_historical_copy_before_export() {
+    check_export(
+        "historical",
+        |source| {
+            let files = source.join("files");
+            fs::create_dir(&files).unwrap();
+            for i in 0..65 {
+                fs::write(files.join(format!("{i:02}")), [i as u8; 4096]).unwrap();
+            }
+        },
+        true,
+    );
+}
+
 fn check_export(tag: &str, populate: impl FnOnce(&Path), copy: bool) {
     let Ok(url) = std::env::var("LAYERFS_TEST_POSTGRES_URL") else {
         eprintln!("NOT_RUN: LAYERFS_TEST_POSTGRES_URL is unset");
@@ -89,7 +104,7 @@ fn check_export(tag: &str, populate: impl FnOnce(&Path), copy: bool) {
             ("password", t(&db.pg.password)),
         ],
     );
-    ok(
+    let initial = ok(
         &home,
         "project.init",
         &[
@@ -109,12 +124,55 @@ fn check_export(tag: &str, populate: impl FnOnce(&Path), copy: bool) {
             &[project.clone(), ("name", t("work"))],
         );
     }
+    let historical = tag == "historical";
+    let changed = historical.then(|| {
+        ok(
+            &home,
+            "file.write",
+            &[
+                project.clone(),
+                ("branch", t("work")),
+                ("path", t("/files/64")),
+                ("content", t("changed")),
+            ],
+        )
+    });
     with_service(&open, |service| {
         let total = || {
             let work = service.opened.diagnostics().unwrap();
             work.writer.round_trips + work.readers.iter().map(|r| r.round_trips).sum::<u64>()
         };
         let before = total();
+        if let Some(changed) = changed.as_ref() {
+            let commit = initial.get_text("commit").unwrap();
+            ok(
+                &home,
+                "file.cp",
+                &[
+                    project.clone(),
+                    ("branch", t("work")),
+                    ("path", t("/files")),
+                    ("to", t("/copied")),
+                    ("from", t(commit)),
+                ],
+            );
+            let copied = total();
+            ok(
+                &home,
+                "project.export",
+                &[
+                    project.clone(),
+                    ("branch", t("work")),
+                    ("at", t(commit)),
+                    ("path", t("/files")),
+                    ("build_against", t(changed.get_text("commit").unwrap())),
+                    ("destination", t(dest.to_str().unwrap())),
+                ],
+            );
+            assert_eq!(copied - before, 153, "isolated historical file.cp");
+            assert_eq!(total() - copied, 35, "export at the original commit");
+            return Ok(());
+        }
         if tag == "single" {
             ok(
                 &home,
@@ -161,6 +219,8 @@ fn check_export(tag: &str, populate: impl FnOnce(&Path), copy: bool) {
     .unwrap();
     if tag == "single" {
         assert_eq!(fs::read(&dest).unwrap(), b"one");
+    } else if historical {
+        check_tree(&source.join("files"), &dest);
     } else {
         check_tree(&source, &dest);
     }

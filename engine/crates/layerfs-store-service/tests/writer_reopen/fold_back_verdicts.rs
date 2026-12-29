@@ -1,33 +1,20 @@
-//! #278 §1 (spec v2 §8, "fold-back carries"): a pending conflicted merge's
-//! marker verdicts survive a writeback fold-back.
-//!
-//! A writeback Workspace resolves its conflicted file while the head moves
-//! again, and commits: the Commit merges, its marker check reads the
-//! resolved file and keeps an unmarked verdict for it, and it publishes, but
-//! its reply is lost after the server committed. A row then lands over a
-//! path the merge changed, so the retained Commit's resolution finds the
-//! publication and folds the capture back for an ordinary merged Commit
-//! (`resolve.rs`, `merge_from_capture`). The next Commit checks the still
-//! pending conflicted path by the verdict the fold-back carried: no file is
-//! read. Each marker check is a `markers` timing node of the Commit, with
-//! one `markers.read` node per file it read.
-//!
-//! PostgreSQL only: a lost reply needs a server. Needs
-//! `LAYERFS_TEST_POSTGRES_URL`; NOT_RUN without it.
+//! A late kernel reference refuses installation after a confirmed
+//! publication. The same call must preserve the previous marker verdicts
+//! and the second merge base without another history lookup.
 use crate::adversary;
-use crate::fault_proxy;
-
 use adversary::{apply, verdict, write, Op, Service, TestStore, Verdict};
-use fault_proxy::{Fault, FaultProxy};
+use layerfs_content::filesystem::PathName;
 use layerfs_history::BranchId;
+use layerfs_overlay::KernelMount;
 use layerfs_store_service::store::{
     BoundWorkspace, CommitError, CommitFailure, CommitOptions, CommitSuccess,
 };
 use layerfs_store_service::telemetry::{mark_phases, Recording};
 use layerfs_telemetry::timer::TimingNode;
-use std::{cell::Cell, rc::Rc};
+use layerfs_vfs::{KernelReadDecision, KernelReadOperation, VisitFacts};
+use std::{cell::Cell, rc::Rc, sync::Arc};
 
-const SEED: &[(&str, &[u8])] = &[("/seed", b"seed\n")];
+const SEED: &[(&str, &[u8])] = &[("/t.txt", b"original\n")];
 
 type Committed = Result<CommitSuccess, Box<CommitFailure>>;
 
@@ -42,30 +29,7 @@ fn count(node: &TimingNode, name: &str) -> usize {
 /// One writeback Commit: its result, the marker checks it ran and the
 /// files they read.
 fn commit(workspace: &BoundWorkspace) -> (Committed, usize, usize) {
-    commit_armed(workspace, None)
-}
-
-/// [`commit`], arming `proxy` with `target` as its publication starts: the
-/// messages before it (the head and merge reads) vary by a row from one
-/// Branch to the next, the publication's do not.
-fn commit_armed(
-    workspace: &BoundWorkspace,
-    arm: Option<(&FaultProxy, Option<(u64, Fault)>)>,
-) -> (Committed, usize, usize) {
     let recording = Recording::start();
-    let armed = Rc::new(Cell::new(false));
-    if let Some((proxy, target)) = arm {
-        // SAFETY: the mark runs only inside this Commit, on this thread,
-        // and is removed before `proxy` can go.
-        let proxy: &'static FaultProxy = unsafe { &*(proxy as *const FaultProxy) };
-        let seen = armed.clone();
-        mark_phases(Some(Box::new(move |name, end| {
-            if matches!(name, "publish" | "publish.fused") && !end && !seen.get() {
-                seen.set(true);
-                proxy.arm(target);
-            }
-        })));
-    }
     let result = workspace.commit_captured(&CommitOptions {
         caller: None,
         force: false,
@@ -73,17 +37,45 @@ fn commit_armed(
         expected: None,
         writeback: true,
     });
-    mark_phases(None);
-    assert_eq!(
-        armed.get(),
-        arm.is_some(),
-        "armed as the publication started"
-    );
     let reports = recording.finish();
     let roots: Vec<_> = reports.iter().filter_map(|report| report.root()).collect();
     let checks = roots.iter().map(|root| count(root, "markers")).sum();
     let reads = roots.iter().map(|root| count(root, "markers.read")).sum();
     (result, checks, reads)
+}
+
+/// The file at `/name` as the kernel looks it up: one reference on `mount`.
+fn look_up(workspace: &BoundWorkspace, mount: KernelMount, name: &str) -> u64 {
+    let operation = workspace.operation().unwrap();
+    let root = mount.root_serial();
+    let mut facts = Arc::new(VisitFacts::default());
+    loop {
+        let visit = operation
+            .workspace()
+            .kernel_read_visit(
+                operation.resident(),
+                mount,
+                root,
+                None,
+                KernelReadOperation::Lookup {
+                    parent: root,
+                    name: PathName::new(name).unwrap(),
+                },
+                facts.clone(),
+            )
+            .unwrap();
+        let seen = operation
+            .overlay()
+            .kernel_observe_visit(operation.workspace().route(), Box::new(visit))
+            .unwrap();
+        match &seen.decision {
+            Some(KernelReadDecision::Value(found)) => return found.inode.serial,
+            Some(KernelReadDecision::Needs(needs)) => Arc::make_mut(&mut facts)
+                .supply(&operation.workspace().base().unwrap(), needs, None)
+                .unwrap(),
+            other => panic!("lookup of {name}: {other:?}"),
+        }
+    }
 }
 
 /// Up to the Commit under test, on a new Branch `name`: `/a.txt` conflicted
@@ -112,85 +104,93 @@ fn ready(store: &TestStore, service: &Service, name: &str) -> (BoundWorkspace, B
 
 #[test]
 fn a_writeback_fold_back_carries_the_pending_verdicts() {
-    fold_back("foldverdicts", false);
+    fold_back(TestStore::sqlite("foldverdicts", SEED), false, false);
 }
 
 /// The files the merge marked are carried too: one that gets its block back
 /// after the fold-back and is renamed is still refused, at its new path.
 #[test]
 fn a_writeback_fold_back_carries_the_marked_files() {
-    fold_back("foldmarked", true);
+    fold_back(TestStore::sqlite("foldmarked", SEED), true, false);
 }
 
-fn fold_back(label: &str, renamed: bool) {
-    let Some(store) = TestStore::postgres(label, SEED) else {
-        return;
-    };
-    let (url, _) = store.postgres.clone().unwrap();
-    let (proxy, proxied) = FaultProxy::start(&url);
-    let selection = store.with_lock_timeout(&store.selection_via(&proxied), 10_000);
-    let index = proxy.pids().len();
-    let service = Service::open(&store, selection);
-    proxy.pids()[index].expect("the writer's backend");
+#[test]
+fn a_later_delete_of_a_published_file_is_not_resurrected() {
+    fold_back(TestStore::sqlite("folddelete", SEED), false, true);
+}
 
-    // Two twins of the Commit under test: the first prepares the path's
-    // statements on the writer, the second counts its publication's server
-    // messages, so the armed run can drop the writer's reply to its
-    // `COMMIT`.
-    let mut k = 0_u64;
-    for twin in ["twin-a", "twin-b"] {
-        let (workspace, _) = ready(&store, &service, twin);
-        let counted = twin == "twin-b";
-        let (result, checks, reads) = commit_armed(&workspace, counted.then_some((&proxy, None)));
-        if counted {
-            let window = proxy.disarm();
-            // The writer's last `ReadyForQuery`: the one after its `COMMIT`.
-            // Messages of other sessions (the install's reads) follow it.
-            let at = window
-                .log
-                .iter()
-                .rposition(|&(connection, kind)| connection == index && kind == 'Z')
-                .expect("the writer's last reply");
-            assert_eq!(window.log[at - 1], (index, 'C'), "its `COMMIT`");
-            k = at as u64;
-        }
-        assert!(matches!(verdict(&result), Verdict::Committed(_)), "{twin}");
-        assert_eq!((checks, reads), (1, 1), "{twin}: the resolved file read");
-        service.unmount(workspace);
+#[test]
+fn postgres_writeback_keeps_marker_verdicts_and_later_deletes() {
+    for (label, renamed, delete) in [
+        ("foldverdicts", false, false),
+        ("foldmarked", true, false),
+        ("folddelete", false, true),
+    ] {
+        let Some(store) = TestStore::postgres(label, SEED) else {
+            return;
+        };
+        fold_back(store, renamed, delete);
     }
+}
 
+fn fold_back(store: TestStore, renamed: bool, delete: bool) {
+    let service = store.open();
     let (workspace, branch) = ready(&store, &service, "armed");
-    let (first, checks, reads) = commit_armed(&workspace, Some((&proxy, Some((k, Fault::Drop)))));
-    let window = proxy.disarm();
-    let kinds: String = window.log.iter().map(|(_, kind)| *kind).collect();
-    assert!(
-        window.fired.is_some(),
-        "the fault fired: {k} twin messages; armed {} {kinds} {:?}",
-        window.seen,
-        verdict(&first)
-    );
-    assert!(
-        matches!(verdict(&first), Verdict::Unknown(_)),
-        "lost reply: {:?}",
-        verdict(&first)
-    );
-    assert_eq!((checks, reads), (1, 1), "the resolved file read once");
-    assert!(workspace.has_retained(), "the unknown Commit is retained");
-    // A row over `/t.txt`, which the merge changed, written after the
-    // capture: the publication cannot be installed under it. Its bytes are
-    // the head's, so the merge after the fold-back is clean.
+    let workspace = Rc::new(workspace);
+    let operation = workspace.operation().unwrap();
+    let route = workspace.route();
+    let mount = operation
+        .overlay()
+        .kernel_mount_named(route, 1, true)
+        .unwrap();
+    let late = workspace.clone();
+    let serial = Rc::new(Cell::new(None));
+    let seen = serial.clone();
+    mark_phases(Some(Box::new(move |name, end| {
+        if name == "install" && !end {
+            seen.set(Some(look_up(&late, mount, "t.txt")));
+        }
+    })));
+    let (first, checks, reads) = commit(&workspace);
+    mark_phases(None);
+    let failed = first.unwrap_err();
+    assert!(matches!(failed.error, CommitError::LiveConflict { .. }));
+    assert!(failed.published.is_some() && failed.locally_settled);
+    assert!(workspace.broken().is_none());
+    assert_eq!((checks, reads), (1, 1));
+    operation
+        .overlay()
+        .kernel_forget(route, mount, serial.get().unwrap(), 1)
+        .unwrap();
+    operation.overlay().kernel_revoke(route, mount).unwrap();
+    drop(operation);
+    let workspace = Rc::try_unwrap(workspace).ok().unwrap();
     write(&workspace, "/t.txt", b"their t\n");
-    let resolution = workspace
-        .resolve_retained()
-        .unwrap_or_else(|unresolved| panic!("{unresolved:?}"))
-        .expect("a retained Commit");
-    assert!(resolution.outcome.is_none(), "folded back for a merge");
-    assert!(!workspace.has_retained());
     assert_eq!(
         workspace.pending_conflicts().unwrap(),
         Some(vec!["/a.txt".to_owned()]),
         "the fold-back keeps the conflicted path"
     );
+    if delete {
+        // The captured candidate includes the resolved file. A sibling
+        // removes it while this mount writes unrelated bytes after capture.
+        let other = service.bind(branch);
+        apply(&other, &Op::Unlink("/a.txt".into())).unwrap();
+        assert!(matches!(verdict(&commit(&other).0), Verdict::Committed(_)));
+        service.unmount(other);
+        write(&workspace, "/later", b"later");
+        assert!(matches!(
+            verdict(&commit(&workspace).0),
+            Verdict::Committed(_)
+        ));
+        let tree = store.tree(branch);
+        assert!(!tree.contains_key("/a.txt"));
+        assert_eq!(tree["/later"], adversary::Node::File(b"later".to_vec()));
+        assert_eq!(tree["/t.txt"], adversary::Node::File(b"their t\n".to_vec()));
+        service.unmount(workspace);
+        service.stop();
+        return;
+    }
     if renamed {
         const BLOCK: &[u8] = b"<<<<<<< a\nours\n=======\ntheirs\n>>>>>>> b\n";
         write(&workspace, "/a.txt", BLOCK);
@@ -221,5 +221,7 @@ fn fold_back(label: &str, renamed: bool) {
     }
     service.unmount(workspace);
     service.stop();
-    assert!(store.no_open_transaction());
+    if store.postgres.is_some() {
+        assert!(store.no_open_transaction());
+    }
 }

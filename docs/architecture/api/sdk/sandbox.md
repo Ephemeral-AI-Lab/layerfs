@@ -239,7 +239,7 @@ Reading never clears an `op`.
 Each Workspace is named by its handle `workspace` (`<sandbox>:<name>`), its
 `branch`, the exec ids `running` in it now and, when not ready, its `state`
 (`busy` with `op.name` `mount`, `commit` or `unmount`; `broken` with
-`fix: layerfs workspace unmount <workspace> --discard --force`: `reason: failed`
+`fix: layerfs workspace unmount <workspace>`: `reason: failed`
 for a broken Workspace (a failed kernel request stopped its FUSE mount, or its
 overlay failed; its uncommitted changes are lost) whatever its activity,
 else `unresolved` for `uncertain` and `failed` otherwise, matching

@@ -282,15 +282,29 @@ impl Dial {
             .map_err(hello_failed)?;
         match hello {
             Reply::Hello(status)
-                if matches!(
-                    status.phase,
-                    DaemonPhase::ControlReady | DaemonPhase::Recovery
-                ) =>
+                if status.instance == self.instance
+                    && matches!(
+                        status.phase,
+                        DaemonPhase::ControlReady | DaemonPhase::Recovery
+                    ) =>
             {
                 Ok((control, fence))
             }
             _ => Err(refused("StaleSandbox", "saved daemon is not ControlReady")),
         }
+    }
+
+    /// One recovery operation, outside the pool. End an ordinary session
+    /// under the same fence. A reserved peer already closes after the reply.
+    pub fn recovery<T>(
+        &self,
+        within: Duration,
+        call: impl FnOnce(&mut Control) -> T,
+    ) -> Result<T, SdkRefusal> {
+        let (mut control, _fence) = self.open_within(within)?;
+        let result = call(&mut control);
+        end_session(control);
+        Ok(result)
     }
 
     /// [`Dial::open_waiting`], waiting at most `wait`.
@@ -398,12 +412,14 @@ impl Controls {
         &self.dial
     }
 
-    /// The connections of a Sandbox whose first connection is `first`.
-    pub fn new(first: Control, dial: Dial) -> Self {
+    /// A recovery-only reopen has no pooled connection. A reserved
+    /// connection must never be put into the pool.
+    pub fn new(first: impl Into<Option<Control>>, dial: Dial) -> Self {
+        let first = first.into();
         Self {
             pool: Mutex::new(Pool {
-                idle: vec![first],
-                open: 1,
+                open: usize::from(first.is_some()),
+                idle: first.into_iter().collect(),
                 limit: CONNECTIONS,
                 lowered: None,
             }),

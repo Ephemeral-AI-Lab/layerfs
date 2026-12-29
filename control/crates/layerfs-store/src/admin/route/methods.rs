@@ -2,7 +2,7 @@
 //! engine arguments: snake_case to the engine's camelCase, an absent option not
 //! sent. The engine method is the 2.0 call's own name. Both routes send these
 //! (in this process, or in a `store.call` frame to the Store's worker).
-use crate::admin::route::call::store_call;
+use crate::admin::route::call::classified_call;
 use crate::admin::route::resolve::target;
 use crate::data::branch::{BranchFork, BranchMerge, BranchPublish, BranchRemove};
 use crate::data::commit::{CommitGet, CommitPage, DiffPage};
@@ -150,29 +150,31 @@ impl StoreOp<'_> {
 
     /// Whether this Store operation mutates project or Store state (and thus settles torn inits).
     pub fn is_write(&self) -> bool {
+        self.write_access() == Some(true)
+    }
+
+    // Routing must distinguish an unknown file method from a known read.
+    pub(super) fn write_access(&self) -> Option<bool> {
         match self {
             Self::HidePath(_)
             | Self::Fork(_)
             | Self::Merge(_)
             | Self::Publish(_)
-            | Self::BranchRemove(_) => true,
-            Self::File(op) => matches!(
-                op.method,
-                "file.apply"
-                    | "file.cp"
-                    | "file.edit"
-                    | "file.mkdir"
-                    | "file.mv"
-                    | "file.rm"
-                    | "file.write"
-            ),
+            | Self::BranchRemove(_) => Some(true),
+            Self::File(op) => match op.method {
+                "file.apply" | "file.cp" | "file.edit" | "file.mkdir" | "file.mv" | "file.rm"
+                | "file.write" => Some(true),
+                "file.read" | "file.stat" | "file.list" | "file.glob" | "file.grep"
+                | "file.history" | "file.blame" => Some(false),
+                _ => None,
+            },
             Self::Statistics
             | Self::ProjectStats(_)
             | Self::ListBranches { .. }
             | Self::Branches { .. }
             | Self::ListCommits(_)
             | Self::GetCommit(_)
-            | Self::Diff(_) => false,
+            | Self::Diff(_) => Some(false),
         }
     }
 
@@ -197,7 +199,8 @@ impl StoreOp<'_> {
                 .opt("after", r.after.as_deref())
                 .int("limit", Some(r.limit)),
             Self::GetCommit(r) => args
-                .text("commit", &r.commit)
+                .opt("commit", r.commit.as_deref())
+                .opt("attempt", r.attempt.as_deref())
                 .opt("branch", r.branch.as_deref()),
             Self::Fork(r) => args
                 .text("name", &r.name)
@@ -246,7 +249,8 @@ pub(crate) fn on_project(
     op: StoreOp<'_>,
 ) -> Outcome {
     let target = target(home, project)?;
-    if op.is_write()
+    let access = op.write_access();
+    if access == Some(true)
         && matches!(
             crate::data::project::record::settle::settle_project(
                 home,
@@ -261,7 +265,7 @@ pub(crate) fn on_project(
             format!("no project {project}"),
         ));
     }
-    store_call(home, events, &target, &op)
+    classified_call(home, events, &target, &op, access)
 }
 
 /// `refusal` with the fields its caller's next call needs, flat beside it

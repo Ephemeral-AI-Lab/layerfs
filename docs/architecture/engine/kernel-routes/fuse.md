@@ -112,7 +112,7 @@ caller; a mount nobody uses after the failure gets no line. The doctor
 reports the same cause as [`workspace.activity`](../../control/doctor/checks.md), and the stopped
 mount makes the Workspace broken (`Binding::broken`, from `Kernel::stopped_by`): `workspace status`
 (from `WorkspaceStatus.broken`) and `sandbox get` (from the list's `broken`) read it as `broken`,
-`reason: failed`, `fix: layerfs workspace unmount <ws> --discard --force` (#1426, #469,
+`reason: failed`, `fix: layerfs workspace unmount <ws>` (#1426, #469,
 [Control calls](../daemon/control-calls.md#broken-workspaces), [`workspace.status`](../../api/sdk/workspace.md#workspacestatus), [`sandbox.get`](../../api/sdk/sandbox.md#sandboxget)). Both take only
 the innermost cause: the outer errors print the request, which can hold file
 bytes.

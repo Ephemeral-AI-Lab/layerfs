@@ -410,7 +410,10 @@ fn a_namespaces_daemon_uses_the_same_exact_process_evidence() {
 
 #[test]
 fn a_gone_process_is_reclaimed_by_placement_without_dialling() {
-    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = listener.local_addr().unwrap();
     let connections = Arc::new(AtomicUsize::new(0));
@@ -430,7 +433,7 @@ fn a_gone_process_is_reclaimed_by_placement_without_dialling() {
 
 #[test]
 fn a_stopped_live_process_is_kept_by_look_placement_and_orphan_cleanup() {
-    use nix::sys::signal::{Signal, kill};
+    use nix::sys::signal::{kill, Signal};
     use nix::unistd::Pid;
     let nothing = TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -454,7 +457,10 @@ fn a_stopped_live_process_is_kept_by_look_placement_and_orphan_cleanup() {
 
 #[test]
 fn orphan_cleanup_reclaims_a_gone_process_without_dialling() {
-    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = listener.local_addr().unwrap();
     let connections = Arc::new(AtomicUsize::new(0));
@@ -498,7 +504,19 @@ fn cached_controls(held: Option<i64>) -> Controls {
                     },
                 }),
                 Request::Sdk(sdk) if sdk.method == "sandbox.doctor_workspaces" => match held {
-                    Some(total) => Reply::Sdk(SdkValue::map([("total", SdkValue::Int(total))])),
+                    Some(total) => Reply::Sdk(SdkValue::map([
+                        ("total", SdkValue::Int(total)),
+                        (
+                            "workspaces",
+                            SdkValue::List(
+                                (0..total)
+                                    .map(|n| {
+                                        SdkValue::map([("workspace", t(&format!("{n:064x}")))])
+                                    })
+                                    .collect(),
+                            ),
+                        ),
+                    ])),
                     None => Reply::SdkRefused(SdkRefusal {
                         code: "Busy".to_owned(),
                         message: "control registry admission busy".to_owned(),
@@ -507,7 +525,11 @@ fn cached_controls(held: Option<i64>) -> Controls {
                 },
                 _ => break,
             };
-            if channel.send.send(&Answer { id: call.id, reply }.encode().unwrap()).is_err() {
+            if channel
+                .send
+                .send(&Answer { id: call.id, reply }.encode().unwrap())
+                .is_err()
+            {
                 break;
             }
         }
@@ -532,13 +554,10 @@ fn cache_daemon(fixture: &Fixture, controls: Controls) {
     let value = discovery::daemon_record(&fixture.folder, "docs")
         .unwrap()
         .unwrap();
-    let daemon = layerfs_sandbox::record::reopen::recorded_daemon(
-        &fixture.host,
-        HOST_ENVIRONMENT,
-        &value,
-    )
-    .unwrap()
-    .stopped();
+    let daemon =
+        layerfs_sandbox::record::reopen::recorded_daemon(&fixture.host, HOST_ENVIRONMENT, &value)
+            .unwrap()
+            .stopped();
     let state = Arc::new(layerfs_sandbox::lifecycle::registry::SandboxState {
         id: HOST_ENVIRONMENT.to_owned(),
         store: "docs".to_owned(),
@@ -562,7 +581,7 @@ fn cache_daemon(fixture: &Fixture, controls: Controls) {
 
 #[test]
 fn cached_stopped_daemon_without_records_refuses_nonforce_close() {
-    use nix::sys::signal::{Signal, kill};
+    use nix::sys::signal::{kill, Signal};
     use nix::unistd::Pid;
     let nothing = TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -575,8 +594,8 @@ fn cached_stopped_daemon_without_records_refuses_nonforce_close() {
     record_process(&fixture, process, nothing);
     cache_daemon(&fixture, cached_controls(None));
     kill(Pid::from_raw(alive.id() as i32), Signal::SIGSTOP).unwrap();
-    let refusal = layerfs_sandbox::lifecycle::serve::close(&fixture.host, false, &[], &NoDrain)
-        .unwrap_err();
+    let refusal =
+        layerfs_sandbox::lifecycle::serve::close(&fixture.host, false, &[], &NoDrain).unwrap_err();
     assert_eq!(refusal.code, "Busy", "{refusal:?}");
     assert!(process.alive());
     assert!(fixture.folder.exists());
@@ -597,8 +616,8 @@ fn a_binding_known_only_to_the_daemon_blocks_nonforce_close() {
     let process = LocalProcess::observe(alive.id()).unwrap();
     record_process(&fixture, process, nothing);
     cache_daemon(&fixture, cached_controls(Some(1)));
-    let refusal = layerfs_sandbox::lifecycle::serve::close(&fixture.host, false, &[], &NoDrain)
-        .unwrap_err();
+    let refusal =
+        layerfs_sandbox::lifecycle::serve::close(&fixture.host, false, &[], &NoDrain).unwrap_err();
     assert_eq!(refusal.code, "MountsActive", "{refusal:?}");
     assert!(process.alive());
     assert!(fixture.folder.exists());
@@ -609,18 +628,13 @@ fn a_binding_known_only_to_the_daemon_blocks_nonforce_close() {
 
 struct NoDrain;
 impl layerfs_sandbox::lifecycle::serve::WorkspaceDrain for NoDrain {
-    fn drain(
-        &self,
-        _: &Host,
-        _: &str,
-        _: &layerfs_store::data::project::record::discovery::Guard,
-    ) {
+    fn drain(&self, _: &Host, _: &str, _: &layerfs_store::data::project::record::discovery::Guard) {
     }
 }
 
 #[test]
 fn close_never_reclaims_a_stopped_live_process() {
-    use nix::sys::signal::{Signal, kill};
+    use nix::sys::signal::{kill, Signal};
     use nix::unistd::Pid;
     let nothing = TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -640,7 +654,7 @@ fn close_never_reclaims_a_stopped_live_process() {
 
 #[test]
 fn cached_stopped_daemon_force_close_reports_undisclosed_bindings() {
-    use nix::sys::signal::{Signal, kill};
+    use nix::sys::signal::{kill, Signal};
     use nix::unistd::Pid;
     let nothing = TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -653,8 +667,8 @@ fn cached_stopped_daemon_force_close_reports_undisclosed_bindings() {
     record_process(&fixture, process, nothing);
     cache_daemon(&fixture, cached_controls(None));
     kill(Pid::from_raw(alive.id() as i32), Signal::SIGSTOP).unwrap();
-    let answer = layerfs_sandbox::lifecycle::serve::close(&fixture.host, true, &[], &NoDrain)
-        .unwrap();
+    let answer =
+        layerfs_sandbox::lifecycle::serve::close(&fixture.host, true, &[], &NoDrain).unwrap();
     let left = match answer.get("left") {
         Some(SdkValue::List(items)) => items,
         _ => panic!("close has no left list: {answer:?}"),
@@ -677,8 +691,8 @@ fn forced_close_reports_bindings_an_unreachable_live_daemon_could_not_disclose()
     let mut alive = running();
     let process = LocalProcess::observe(alive.id()).unwrap();
     record_process(&fixture, process, nothing);
-    let answer = layerfs_sandbox::lifecycle::serve::close(&fixture.host, true, &[], &NoDrain)
-        .unwrap();
+    let answer =
+        layerfs_sandbox::lifecycle::serve::close(&fixture.host, true, &[], &NoDrain).unwrap();
     let left = answer
         .get("left")
         .and_then(|left| match left {
@@ -695,7 +709,10 @@ fn forced_close_reports_bindings_an_unreachable_live_daemon_could_not_disclose()
 
 #[test]
 fn close_reclaims_a_gone_process_without_dialling() {
-    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = listener.local_addr().unwrap();
     let connections = Arc::new(AtomicUsize::new(0));
@@ -714,3 +731,27 @@ fn close_reclaims_a_gone_process_without_dialling() {
     assert_eq!(connections.load(Ordering::SeqCst), 0);
 }
 
+#[test]
+fn force_close_reports_a_binding_disclosed_only_by_the_daemon() {
+    let nothing = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let fixture = fixture("disclosed-force", Some(nothing));
+    std::fs::remove_dir_all(fixture.folder.join("workspace")).unwrap();
+    let mut alive = running();
+    let process = LocalProcess::observe(alive.id()).unwrap();
+    record_process(&fixture, process, nothing);
+    cache_daemon(&fixture, cached_controls(Some(1)));
+    let answer =
+        layerfs_sandbox::lifecycle::serve::close(&fixture.host, true, &[], &NoDrain).unwrap();
+    let left = match answer.get("left") {
+        Some(SdkValue::List(items)) => items,
+        _ => panic!("close has no left list: {answer:?}"),
+    };
+    assert!(left.iter().any(|item| {
+        matches!(item, SdkValue::Text(text) if text.contains("binding known") && text.contains("docs"))
+    }), "{answer:?}");
+    alive.wait().unwrap();
+    assert!(process.gone());
+}

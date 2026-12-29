@@ -115,6 +115,7 @@ fn a_connect_takes_no_project_record_over_from_a_killed_restore() {
     };
     let home = &fixture.home;
     let restore = orphan(home, true);
+    std::fs::write(restore.join("store-name"), b"pg").unwrap();
     let answer = fixture.connect().unwrap();
     assert_eq!(answer.get_text("outcome"), Some("connected"), "{answer:?}");
     let record = StoreRecord::read(home, "pg")
@@ -130,6 +131,20 @@ fn a_connect_takes_no_project_record_over_from_a_killed_restore() {
         "the killed restore's Store file stays in the PostgreSQL Store's folder"
     );
     assert!(!restore.exists(), "the ended restore folder stays");
+}
+
+#[test]
+fn a_link_without_the_restore_store_name_cannot_authorize_cleanup() {
+    let Some(fixture) = Fixture::new("unnamed") else {
+        return;
+    };
+    let home = &fixture.home;
+    let restore = orphan(home, true);
+    assert_eq!(fixture.connect().unwrap_err().code, "Exists");
+    assert!(StoreRecord::read(home, "pg").unwrap().is_none());
+    assert!(paths::project_record(home, "pg", "p").is_file());
+    assert!(paths::store_file(home, "pg").is_file());
+    assert!(restore.join("store.sqlite").is_file());
 }
 
 #[test]

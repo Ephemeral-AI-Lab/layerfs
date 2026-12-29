@@ -807,21 +807,22 @@ impl Service {
         &self,
         token: WorkspaceToken,
         relinquish_unknown: bool,
+        ticket: Option<u64>,
     ) -> Result<Success, Failure> {
-        if let Some(done) = self.close_unattached(token)? {
+        if let Some(done) = self.close_unattached(token, ticket)? {
             return Ok(done);
         }
         let (workspace, exported, commit, prior) = {
             let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
             let value = bound_mut(&mut entries, token)?;
+            value.check_detach(ticket)?;
             // Read before `take` drops the retained custody: a restartable
             // prior's Commit custody and fence must reach this attempt's
             // receipt, and `take` consumes the only copy (#538).
             let (commit, prior) =
                 super::super::teardown::forced::guard(value, token, relinquish_unknown)?;
             let exported = take(&mut value.kernel, MountPhase::Stopping)?;
-            value.enter(Activity::Closing);
-            value.epoch = value.epoch.saturating_add(1);
+            value.revoke();
             (value.workspace.clone(), exported, commit, prior)
         };
         self.guard_custody(token, || {
@@ -864,49 +865,60 @@ impl Service {
             }
             facts.detach = DetachDisposition::Detached;
             let exported = export_guard.disarm();
-            let work = self.teardown_export(token, &workspace, exported, Some(facts.clone()))?;
-            let kernel = self.closed(
+            let pending = Success::reply(Reply::ForceUnmounted(Box::new(ForceUnmounted {
                 token,
-                &workspace,
-                None,
-                Some(facts.clone()),
-                true,
-                &facts.commit,
-            )?;
-            let (cleanup, observation_failure) = match self
-                .owner
-                .observe_cleanup(None, token.namespace, token.workspace.to_bytes())
-                .map_err(Failure::Owner)
-            {
-                Ok(CleanupState::Held) => (ForcedCleanup::Held, None),
-                Ok(CleanupState::Queued) => (ForcedCleanup::Queued, None),
-                Ok(CleanupState::Gone) => (ForcedCleanup::Gone, None),
-                Ok(CleanupState::Live) => (
-                    ForcedCleanup::Unobserved,
-                    Some(Box::new(Failure::Rejected(
-                        ControlCode::Unknown,
-                        "closed Workspace remains live",
-                    ))),
-                ),
-                Err(error) => (ForcedCleanup::Unobserved, Some(Box::new(error))),
-            };
-            self.depart(
-                token,
-                Success {
-                    reply: Reply::ForceUnmounted(Box::new(ForceUnmounted {
-                        token,
-                        outcome: ForcedOutcome {
-                            facts,
-                            work,
-                            cleanup,
-                        },
-                    })),
-                    commit: None,
-                    observation_failure,
-                    kernel,
+                outcome: ForcedOutcome {
+                    facts: facts.clone(),
+                    work: work(&exported.server),
+                    cleanup: ForcedCleanup::Held,
                 },
-                true,
-            )
+            })));
+            self.after_detach(token, pending, move |service| {
+                let work =
+                    service.teardown_export(token, &workspace, exported, Some(facts.clone()))?;
+                let kernel = service.closed(
+                    token,
+                    &workspace,
+                    None,
+                    Some(facts.clone()),
+                    true,
+                    &facts.commit,
+                )?;
+                let (cleanup, observation_failure) = match service
+                    .owner
+                    .observe_cleanup(None, token.namespace, token.workspace.to_bytes())
+                    .map_err(Failure::Owner)
+                {
+                    Ok(CleanupState::Held) => (ForcedCleanup::Held, None),
+                    Ok(CleanupState::Queued) => (ForcedCleanup::Queued, None),
+                    Ok(CleanupState::Gone) => (ForcedCleanup::Gone, None),
+                    Ok(CleanupState::Live) => (
+                        ForcedCleanup::Unobserved,
+                        Some(Box::new(Failure::Rejected(
+                            ControlCode::Unknown,
+                            "closed Workspace remains live",
+                        ))),
+                    ),
+                    Err(error) => (ForcedCleanup::Unobserved, Some(Box::new(error))),
+                };
+                service.depart(
+                    token,
+                    Success {
+                        reply: Reply::ForceUnmounted(Box::new(ForceUnmounted {
+                            token,
+                            outcome: ForcedOutcome {
+                                facts,
+                                work,
+                                cleanup,
+                            },
+                        })),
+                        commit: None,
+                        observation_failure,
+                        kernel,
+                    },
+                    true,
+                )
+            })
         })
     }
 }

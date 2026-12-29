@@ -248,6 +248,52 @@ mod q78_settle_attempt_and_last_op {
         write_entity(&paths::store_record(home, "shop"), &raw).unwrap();
     }
 
+    #[test]
+    fn future_operation_keeps_its_evidence_until_a_reader_understands_it() {
+        let home = new_home("future-op");
+        write_store_with_op(&home, backup_op("store.future", "publish", true, None));
+        let before = StoreRecord::of(&home, "shop").unwrap();
+        let read = settle_dead(&home, "shop").unwrap().unwrap();
+        let after = StoreRecord::of(&home, "shop").unwrap();
+        assert_eq!(read.to_record(), before.to_record());
+        assert_eq!(after.to_record(), before.to_record());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn snapshot_cleanup_follows_the_original_worker_after_a_move() {
+        let home = new_home("snapshot-worker");
+        let op = backup_op(intent::BACKUP, "snapshot", false, None);
+        let args = disk::with_field(
+            op.get("args").unwrap().clone(),
+            "staged_on",
+            SdkValue::text("docker"),
+        );
+        write_store_with_op(&home, disk::with_field(op, "args", args));
+        let settled = settle_dead(&home, "shop").unwrap().unwrap();
+        let left = layerfs_store::admin::record::settle::leftovers(&settled);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].on, "docker");
+        assert_eq!(attempt_error(&settled), "stopped in phase snapshot");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn legacy_install_without_staged_identity_never_infers_a_rename_from_heads() {
+        let home = new_home("unproven-rename");
+        write_store_with_op(&home, backup_op(intent::RESTORE, "install", true, None));
+        let settled = settle_dead(&home, "shop").unwrap().unwrap();
+        assert_eq!(
+            attempt_error(&settled),
+            "its outcome is not known: its process ended in phase install"
+        );
+        assert_eq!(
+            std::fs::read(paths::store_file(&home, "shop")).unwrap(),
+            b"store"
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
     fn attempt_error(record: &StoreRecord) -> String {
         record
             .link("b1")
@@ -546,6 +592,22 @@ mod settle_core {
             Some("op-dead")
         );
         assert!(record.field(LAST_OP).is_none(), "{:?}", record.to_record());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_displaced_move_cannot_advance_to_install() {
+        let home = new_home("lost-move");
+        store(&home, HOST_MACHINE, None);
+        let mut op = intent::begin(&home, "shop", intent::MOVE, "send", SdkValue::Null).unwrap();
+        intent::clear(&home, "shop", &op).unwrap();
+        let next = intent::begin(&home, "shop", intent::BACKUP, "check", SdkValue::Null).unwrap();
+        let refusal = intent::advance(&home, "shop", &mut op, "install").unwrap_err();
+        assert_eq!(refusal.code, "Conflict");
+        assert_eq!(op.phase(), "send");
+        intent::clear(&home, "shop", &op).unwrap();
+        let record = StoreRecord::of(&home, "shop").unwrap();
+        assert_eq!(record.op().unwrap().id(), next.id());
         let _ = std::fs::remove_dir_all(&home);
     }
 

@@ -87,7 +87,7 @@ pub fn sqlite_upgrade_through<C: SqliteUpgradeChain>(
     request: &crate::upgrade::UpgradeRequest<'_>,
     phase: &mut dyn FnMut(&'static str),
 ) -> Result<crate::upgrade::UpgradeReport, crate::upgrade::UpgradeError> {
-    crate::backend::sqlite::upgrade::run::upgrade_through::<C>(path, request, phase)
+    crate::backend::sqlite::upgrade::run::upgrade_through::<C>(path, None, request, phase)
 }
 
 /// [`crate::upgrade::sqlite_format_evidence`] as the steps of `C` read it.

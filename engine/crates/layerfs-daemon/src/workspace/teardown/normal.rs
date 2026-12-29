@@ -15,10 +15,12 @@ impl Binding {
     /// replaces the activity. Never infer a publication from a later head.
     pub(super) fn closing_commit(&self) -> CommitKnowledge {
         match (self.activity, &self.published) {
-            (Activity::LocalFailure, Some(done)) => {
+            (Activity::Committing | Activity::LocalFailure, Some(done)) => {
                 CommitKnowledge::Published(Box::new(done.clone()))
             }
-            (Activity::Uncertain | Activity::LocalFailure, _) => CommitKnowledge::Unknown,
+            (Activity::Committing | Activity::Uncertain | Activity::LocalFailure, _) => {
+                CommitKnowledge::Unknown
+            }
             _ => CommitKnowledge::Absent,
         }
     }
@@ -51,7 +53,7 @@ impl Service {
         // A forced detach the kernel refused `EBUSY` is asked again before
         // the retained custody would answer: its holder may be gone (#538).
         #[cfg(target_os = "linux")]
-        if let Some(retry) = self.take_retryable(token)? {
+        if let Some(retry) = self.take_retryable(token, None)? {
             let mut custody = CustodyGuard::arm(self, token);
             let _hold = self.hold_maintenance(token);
             let outcome = self
@@ -64,12 +66,6 @@ impl Service {
             // A broken Workspace has lost its changes: only a discarding or
             // forced unmount ends it.
             self.refuse_broken(token)?;
-            // A writeback Commit published and not installed gets its one
-            // resolution first, after the drain; a discard drops it with the
-            // rest.
-            let unflushed = self.drain_for_resolution(token, "unmount:drain")?;
-            self.refuse_unflushed(token, unflushed, "unmount:drain")?;
-            self.resolve_published(token)?;
             // A writeback mount's dirty pages are changes too; discard and
             // forced teardown drop them instead.
             self.drain(token, "unmount:drain")?;
@@ -148,10 +144,8 @@ impl Service {
     }
     /// One short registry step: no effect unless the entry is idle and its
     /// kernel half is either absent or a serving connection with no request.
-    /// On a writeback mount a discard also admits a Commit published and
-    /// not installed: the publication stays in the Branch, and only the
-    /// local changes go. A default mount keeps refusing it. The activity the
-    /// entry had is returned: an unmount the kernel refuses restores it.
+    /// Discard may also close a broken Workspace. A kernel refusal
+    /// restores the original activity and publication knowledge.
     fn admit_unmount(
         &self,
         token: WorkspaceToken,
@@ -167,13 +161,12 @@ impl Service {
         if let Kernel::Retained(kept) = &value.kernel {
             return Err(Failure::Retained(Box::new(kept.custody(token))));
         }
-        let published = value.activity == Activity::LocalFailure && value.published.is_some();
         // A discard also ends a broken Workspace over the Commit custody it
         // kept: its local changes are lost, and the publication, if any,
         // stays in the Branch.
         let failed = matches!(value.activity, Activity::Uncertain | Activity::LocalFailure);
         let broken = failed && value.broken().is_some();
-        if !(discard && (value.writeback && published || broken)) {
+        if !(discard && broken) {
             idle(value)?;
         }
         let departure = match value.kernel {
@@ -299,25 +292,38 @@ impl Service {
         success: Success,
         detached: bool,
     ) -> Result<Success, Failure> {
-        if self
-            .entries
-            .lock()
-            .map(|mut entries| entries.remove(&token.workspace))
-            .is_err()
-        {
-            // The entry is past the kernel teardown when `detached` says so;
-            // the poison itself is still the deciding failure, but its phase
-            // must not make the machine restore a record it cannot dial.
-            return Err(Failure::After {
-                phase: close_phase(detached),
-                cause: Box::new(Failure::Poisoned),
-                original: Box::new(success),
-            });
+        // Keep the generation visible until Store close and checked
+        // namespace retirement finish. Remaining file pins are observable
+        // through the owner's exact (namespace, incarnation) cleanup slot.
+        let retirement = self.owner.retire_namespace(token.namespace);
+        let departed =
+            self.entries
+                .lock()
+                .map_err(|_| Failure::Poisoned)
+                .and_then(|mut entries| {
+                    let binding = bound_mut(&mut entries, token)?;
+                    if retirement.is_err()
+                        && binding.retirement.as_ref().is_some_and(|r| r.deferred)
+                    {
+                        return Ok(None);
+                    }
+                    Ok(entries.remove(&token.workspace))
+                });
+        let removed = match departed {
+            Ok(removed) => removed,
+            Err(cause) => {
+                return Err(Failure::After {
+                    phase: close_phase(detached),
+                    cause: Box::new(cause),
+                    original: Box::new(success),
+                });
+            }
+        };
+        if removed.is_some() {
+            drop(removed);
+            self.changes.bump();
         }
-        self.changes.bump();
-        if let Err(cause) = self.owner.retire_namespace(token.namespace) {
-            // The entry has departed. Report the owner failure while the
-            // caller records a terminal mount and keeps the original receipt.
+        if let Err(cause) = retirement {
             return Err(Failure::After {
                 phase: close_phase(true),
                 cause: Box::new(Failure::Owner(cause)),
@@ -355,15 +361,17 @@ impl Service {
             if let Ok(binding) = bound_mut(&mut entries, token) {
                 // A failure releasing the mount says nothing about the
                 // earlier Commit. A retry must report the original outcome.
+                if let Some(retired) = &mut binding.retirement {
+                    // The deferred worker publishes its own failure only after
+                    // handing back all custody to the registry.
+                    if !retired.deferred {
+                        retired.failure = Some(failure.wire().detail);
+                    }
+                }
                 binding.enter(match commit {
                     CommitKnowledge::Published(_) => Activity::LocalFailure,
                     CommitKnowledge::Unknown => Activity::Uncertain,
                     CommitKnowledge::Absent if failure.uncertain() => Activity::Uncertain,
-                    CommitKnowledge::Absent
-                        if binding.published.is_some() && binding.workspace.has_retained() =>
-                    {
-                        Activity::LocalFailure
-                    }
                     CommitKnowledge::Absent => Activity::Idle,
                 });
                 binding.epoch = binding.epoch.saturating_add(1);

@@ -149,7 +149,7 @@ pub fn state(home: &Path, record: &SandboxRecord) -> Result<State, SdkRefusal> {
 /// The `fix` of a broken Workspace.
 pub fn unmount_fix(workspace: &str) -> String {
     format!(
-        "layerfs workspace unmount {workspace} --discard --force",
+        "layerfs workspace unmount {workspace}",
         workspace = shell_word(workspace)
     )
 }

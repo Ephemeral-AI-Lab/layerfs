@@ -313,4 +313,3 @@ pub(crate) fn served(directory: &std::path::Path, store: &str) -> Result<Vec<Str
     names.sort();
     Ok(names)
 }
-
