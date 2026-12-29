@@ -484,6 +484,14 @@ struct Directory final : IShellFolder2,
             rows->ItemCount(SVGIO_ALLVIEW, &count) != S_OK || count < 0 ||
             static_cast<size_t>(count) != added)
             return E_FAIL;
+        // Direct keyboard navigation into the newly populated list.
+        // Focus alone grants no selection and never starts a rename.
+        if (count &&
+            rows->SelectItem(0, SVSI_FOCUSED | SVSI_ENSUREVISIBLE | SVSI_DESELECTOTHERS) != S_OK)
+            return E_ABORT;
+        int selected = -1;
+        if (rows->ItemCount(SVGIO_SELECTION, &selected) != S_OK || selected)
+            return E_ABORT;
         populated = true;
         return S_OK;
     }

@@ -78,7 +78,9 @@ pub fn rename_window(
 
 - With `with_windows_view()`, Windows provides F2 and the editor.
   The host waits for the empty marker's initial enumeration. It fills
-  the view with the controller's snapshot once. Only Enter on a focused
+  the view with the controller's snapshot once. A nonempty list starts
+  with focus on the first row and nothing selected. Press **Space** to
+  select the first item, then **F2** to edit. Only Enter on a focused
   editor with a single matching selection can submit. An unavailable
   view or an uncertain update ends the operation without switching
   modes. Omitting this method selects the component's own editor.
@@ -122,7 +124,8 @@ The last command requires an isolated, non-administrator Windows **session
 0** test fixture. Its test host accepts simulated input only inside its
 own focused child windows. It checks both views, the Windows rename
 command, file and folder edits, invalid input,
-selection identity, cancellation, occupied targets, lost answers and
+initial keyboard selection, an empty directory, cancellation, occupied
+targets, stale items, lost answers and
 controller closure and the withdrawal of rename permission after an
 uncertain outcome. Each view also opens and closes a generated 50,000-item
 snapshot. These are

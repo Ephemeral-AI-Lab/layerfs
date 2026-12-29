@@ -78,13 +78,19 @@ def main():
         and unsupported.stdout.splitlines() == [b"unsupported 1 opened 0"]
     )
     assert not list((work / "unsupported").glob("LayerFS-*"))
-    for case, count in [("close", 1), ("listing", 50_000), ("windows-close", 1), ("windows-listing", 50_000)]:
+    for case, count in [
+        ("close", 1),
+        ("listing", 50_000),
+        ("windows-empty", 0),
+        ("windows-close", 1),
+        ("windows-listing", 50_000),
+    ]:
         close = run(case, "shellcheck.exe", [], [case])
         expected = [f"opened 1 closed 1 edits 0 rows {count}".encode("ascii")]
         assert close.returncode == 0 and not close.stderr and close.stdout.splitlines() == expected
         markers(case)
     print(
-        "CHECK controller opened=1 closed=1 mutations=0 invalid_catalogs=6 large=50000 enumerated=1 rejected_unicode=1",
+        "CHECK controller opened=1 closed=1 mutations=0 invalid_catalogs=6 empty=0 large=50000 enumerated=1 rejected_unicode=1",
         flush=True,
     )
 
@@ -125,6 +131,7 @@ def main():
                 assert result.stdout.decode("ascii").splitlines() == expected, case
                 assert b"view=0 adapter=1 closed=1" in result.stderr, case
                 if system:
+                    assert b"initial_selected=0 space=1 home=1 keyboard_f2=1" in result.stderr, case
                     assert b"defview=1 dorename=1 unarmed=0" in result.stderr, case
                     assert b"f2=1 modal=0 checked=1" in result.stderr, case
                     if action == "batch":

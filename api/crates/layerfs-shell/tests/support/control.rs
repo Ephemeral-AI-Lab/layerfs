@@ -43,8 +43,12 @@ mod windows {
             println!("unsupported 1 opened 0");
             return;
         }
-        if matches!(action, "close" | "listing" | "local") {
-            let total = if action == "listing" { 50_000 } else { 1 };
+        if matches!(action, "close" | "listing" | "local" | "empty") {
+            let total = match action {
+                "listing" => 50_000,
+                "empty" => 0,
+                _ => 1,
+            };
             let entries = (0..total).map(|index| Entry {
                 name: format!("item-{index:05}.txt"),
                 directory: false,

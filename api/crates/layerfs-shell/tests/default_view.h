@@ -138,12 +138,45 @@ struct DefaultChecks {
                titled(L"LayerFS — A sibling already has this name") && find(taken) >= 0 &&
                find(from) >= 0 && !host.uncertain;
     }
+    // Exercise the initial keyboard path without injecting a selection through COM.
+    bool firstRow() {
+        pump(110);
+        int count = -1, index = -1, focus = -1, total = -1;
+        if (rows->ItemCount(SVGIO_ALLVIEW, &total) != S_OK || total < 1 ||
+            rows->ItemCount(SVGIO_SELECTION, &count) != S_OK || count != 0 ||
+            rows->GetFocusedItem(&focus) != S_OK || focus != 0 || !own(host.frame, GetFocus()) ||
+            !key(VK_SPACE, 0x390001) || rows->ItemCount(SVGIO_SELECTION, &count) != S_OK ||
+            count != 1 || rows->GetSelectedItem(-1, &index) != S_OK || index != 0)
+            return false;
+        if (total > 1 && (!key(VK_DOWN, 0x1500001) || rows->GetSelectedItem(-1, &index) != S_OK ||
+                          index != 1 || !key(VK_END, 0x14f0001) ||
+                          rows->GetSelectedItem(-1, &index) != S_OK || index != total - 1))
+            return false;
+        if (!key(VK_HOME, 0x1470001) || rows->ItemCount(SVGIO_SELECTION, &count) != S_OK ||
+            count != 1 || rows->GetSelectedItem(-1, &index) != S_OK || index != 0 ||
+            rows->GetFocusedItem(&focus) != S_OK || focus != index)
+            return false;
+        auto current = item(index);
+        wchar_t name[300]{};
+        STRRET value{};
+        if (!current ||
+            host.folder->GetDisplayNameOf(current.get(), SHGDN_INFOLDER, &value) != S_OK ||
+            FAILED(StrRetToBufW(&value, current.get(), name, 300)) || !key(VK_F2, 0x3c0001))
+            return false;
+        Edit edit{host.top, name, nullptr, 0};
+        EnumChildWindows(host.frame, find_editor, reinterpret_cast<LPARAM>(&edit));
+        return edit.n == 1 && own(host.frame, edit.window) && GetFocus() == edit.window &&
+               key(VK_ESCAPE, 0x10001) && !own(host.frame, edit.window) && find(name) >= 0;
+    }
     int run() {
         OwnModal guard;
         ComPtr<IShellFolder> bound;
         if (!host.system || FAILED(host.view.As(&rows)) || !rows ||
             FAILED(rows->GetFolder(IID_PPV_ARGS(&bound))) || bound.Get() != host.folder.Get())
             return 130;
+        if (!firstRow())
+            return 150;
+        fprintf(stderr, "initial_selected=0 space=1 home=1 keyboard_f2=1 ");
         SetActiveWindow(host.top);
         SetFocus(host.frame);
         pump(250);

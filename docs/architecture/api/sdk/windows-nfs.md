@@ -177,7 +177,9 @@ To offer F2 before any mutation, the trusted controller can open a
 [Windows Shell view](../front-ends/README.md#windows-shell-view) on one
 quiescent directory. Call `Directory::with_windows_view()` to request the
 Windows default folder view inside the companion. The controller chooses
-the view before opening and never switches on error.
+the view before opening and never switches on error. A nonempty
+Windows view starts with keyboard focus and no selection. Space selects
+the focused item for F2. Empty views have no rename target.
 Bind its callback to the original Workspace, mount
 and parent. Map a confirmed rename to `Decision::Renamed`, a definite
 `Exists` to `Occupied` and every uncertain answer to `Unconfirmed`.
