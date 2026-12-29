@@ -301,7 +301,7 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
         let k = layerfs_sandbox::lifecycle::workspaces_k(&home, &record)?;
         let added = record.daemon_of(&target.store).is_none();
         if added {
-            let entry = layerfs_sandbox::record::DaemonEntry::starting(&target.store, k);
+            let entry = layerfs_sandbox::record::DaemonEntry::pending(&target.store);
             record.with_daemon_entry(entry).write(&home)?;
         }
         let dial_revision = target.record.dial_revision().map(str::to_owned);

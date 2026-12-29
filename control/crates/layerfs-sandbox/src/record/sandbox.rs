@@ -6,17 +6,16 @@
 //! (`sandbox.create`); its success records the backend, kernel route,
 //! runtime id, platform, runtime and image and drops the `op` in one write.
 //! Each Store's daemon in it is one entry of `daemons`
-//! ([`super::DaemonEntry`]), written `starting` before the mount that starts
-//! it is sent. A remove records its `op` (`sandbox.remove`) before it stops
+//! ([`super::DaemonEntry`]), written before the mount that starts it is
+//! sent. A remove records its `op` (`sandbox.remove`) before it stops
 //! the runtime. On `native` the side that runs the Sandbox adds what
 //! reopens its environment (`environment`) to the same file, and each
 //! daemon's record and keys in `daemon/<store>/`. The name is the folder's:
 //! one read finds it. A record of layout 3 (one project and one daemon) is
 //! refused with a recreate message ([`SandboxRecord::current`]); nothing
 //! migrates it.
-//! Its state is derived (`crate::status::state`, call surface 2.0); the one part a
-//! live read writes is why it is broken (`reason`, with the sentence in
-//! `error`) when `sandbox get` found it lost or not answering.
+//! Its state is derived (`crate::status::state`, call surface 2.0); a live
+//! read notes only when it observed the record, beside it.
 //!
 //! The record is typed (layerfs-project#108): each known field has its
 //! type, and the codec here ([`SandboxRecord::from_record`],
@@ -109,8 +108,6 @@ enum Field {
     /// A namespaces Sandbox's own network: `lfs<id12> <address>/31`.
     Network(String),
     Environment(DaemonRecord),
-    Reason(String),
-    Error(String),
 }
 
 impl fields::Field for Field {
@@ -142,8 +139,6 @@ impl fields::Field for Field {
             "runtime_id" => Self::RuntimeId(text()?),
             "network" => Self::Network(text()?),
             "environment" => Self::Environment(DaemonRecord::decode(value)?),
-            "reason" => Self::Reason(text()?),
-            "error" => Self::Error(text()?),
             _ => return None,
         })
     }
@@ -169,8 +164,6 @@ impl fields::Field for Field {
             Self::RuntimeId(_) => "runtime_id",
             Self::Network(_) => "network",
             Self::Environment(_) => "environment",
-            Self::Reason(_) => "reason",
-            Self::Error(_) => "error",
         }
     }
 
@@ -195,9 +188,7 @@ impl fields::Field for Field {
             | Self::Backend(text)
             | Self::Route(text)
             | Self::RuntimeId(text)
-            | Self::Network(text)
-            | Self::Reason(text)
-            | Self::Error(text) => SdkValue::text(text),
+            | Self::Network(text) => SdkValue::text(text),
         }
     }
 }
@@ -422,11 +413,14 @@ impl SandboxRecord {
     /// the Sandbox (the mount succeeded, or was refused after placement),
     /// `Some(false)` that the mount was refused before any daemon started,
     /// `None` that its outcome is unknown; `added` that this mount wrote
-    /// the entry `starting`. A daemon that runs is recorded `started`, and
-    /// recorded anew (holding at most `workspaces`) when its entry is gone:
-    /// another mount that wrote it may have been refused and dropped it
-    /// meanwhile, and the Store must still read as in use. Only the mount
-    /// that added a `starting` entry drops it on a refusal. `dials` is the
+    /// the entry. A daemon that runs is recorded anew (holding at most
+    /// `workspaces`) when its entry is gone: another mount that wrote it may
+    /// have been refused and dropped it meanwhile, and the Store must still
+    /// read as in use. A successful mount records the entry's `workspaces`
+    /// limit; only the mount that added an entry drops it on a pre-placement
+    /// refusal, and only while that limit is still absent, so it cannot drop
+    /// an entry whose daemon another mount has already recorded running.
+    /// `dials` is the
     /// Store's `dial_revision` this mount carried, when its daemon is known
     /// to dial that one (the mount succeeded), which the entry then keeps.
     pub fn after_mount(
@@ -438,15 +432,18 @@ impl SandboxRecord {
     ) -> Option<Self> {
         match (runs, self.daemon_of(store)) {
             (Some(true), Some(entry))
-                if entry.is_starting() || dials.is_some_and(|now| entry.dials() != Some(now)) =>
+                if entry.workspaces() != Some(workspaces)
+                    || dials.is_some_and(|now| entry.dials() != Some(now)) =>
             {
-                Some(self.with_daemon_entry(entry.started().dialling(dials)))
+                Some(self.with_daemon_entry(
+                    entry.with_workspaces(workspaces).dialling(dials),
+                ))
             }
             (Some(true), None) => {
-                let entry = DaemonEntry::starting(store, workspaces).started();
+                let entry = DaemonEntry::new(store, workspaces);
                 Some(self.with_daemon_entry(entry.dialling(dials)))
             }
-            (Some(false), Some(entry)) if added && entry.is_starting() => {
+            (Some(false), Some(entry)) if added && entry.workspaces().is_none() => {
                 Some(self.without_daemon(store))
             }
             _ => None,
@@ -631,38 +628,6 @@ impl SandboxRecord {
             Field::Created(ms) => Some(*ms),
             _ => None,
         })
-    }
-
-    /// Why a live read found it broken (`lost`, `not_answering`), as recorded.
-    pub fn reason_word(&self) -> Option<&str> {
-        self.text(|f| match f {
-            Field::Reason(text) => Some(text),
-            _ => None,
-        })
-    }
-
-    /// The sentence behind its recorded `reason`.
-    pub fn error(&self) -> Option<&str> {
-        self.text(|f| match f {
-            Field::Error(text) => Some(text),
-            _ => None,
-        })
-    }
-
-    /// The record as a live read found it: broken for `reason` (a word)
-    /// with the sentence behind it, or, with none, not broken.
-    pub fn observed_as(mut self, broken: Option<(&str, &str)>) -> Self {
-        match broken {
-            Some((reason, error)) => {
-                self.fields.set(Field::Reason(reason.to_owned()));
-                self.fields.set(Field::Error(error.to_owned()));
-            }
-            None => {
-                self.fields.remove("reason");
-                self.fields.remove("error");
-            }
-        }
-        self
     }
 
     /// What reopens its environment, when its record keeps that

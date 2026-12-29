@@ -1,9 +1,9 @@
 //! The daemon entry a mount leaves in its Sandbox's home record (records
-//! layout 4, D6): a daemon that runs is recorded `started`, recorded anew
-//! when another mount's refusal dropped the `starting` entry it found, and
-//! only the mount that wrote `starting` drops it on its own refusal.
+//! layout 4, D6): a daemon that runs is recorded anew when another mount's
+//! refusal dropped the entry it found, and only the mount that added an
+//! entry drops it on its own refusal.
 use layerfs_home::json::{parse, print};
-use layerfs_sandbox::record::SandboxRecord;
+use layerfs_sandbox::record::{DaemonEntry, SandboxRecord};
 
 fn record(daemons: &str) -> SandboxRecord {
     let text = format!(r#"{{"layout":5,"name":"s1","machine":"linux-host","daemons":{daemons}}}"#);
@@ -16,44 +16,51 @@ fn daemons(record: &SandboxRecord) -> String {
 
 #[test]
 fn a_running_daemon_whose_entry_went_meanwhile_is_recorded_again() {
-    // A wrote `starting` and B found it (B added nothing); A was refused
+    // A added the entry and B found it (B added nothing); A was refused
     // before placement and dropped it; B's placement started the daemon
     let settled = record("[]").after_mount("shop", 8, (Some(true), false), None);
     let settled = settled.expect("a running daemon with no entry is recorded");
     assert_eq!(
         daemons(&settled),
-        r#"[{"store":"shop","workspaces":8,"state":"started"}]"#
+        r#"[{"store":"shop","workspaces":8}]"#
     );
     assert!(settled.daemon_of("shop").is_some());
 }
 
 #[test]
-fn a_mount_settles_only_its_own_starting_entry() {
-    let starting = r#"[{"store":"shop","workspaces":4,"state":"starting"}]"#;
-    // answered: started
-    let started = record(starting)
+fn a_mount_settles_only_the_entry_it_added() {
+    let entry = r#"[{"store":"shop"}]"#;
+    // success records K; a further successful mount changes nothing
+    let started = record(entry)
         .after_mount("shop", 4, (Some(true), true), None)
         .unwrap();
-    assert_eq!(
-        daemons(&started),
-        r#"[{"store":"shop","workspaces":4,"state":"started"}]"#
-    );
+    assert_eq!(daemons(&started), r#"[{"store":"shop","workspaces":4}]"#);
+    assert!(started
+        .after_mount("shop", 4, (Some(true), false), None)
+        .is_none());
     // refused before placement: the mount that added it drops it
-    let dropped = record(starting)
+    let dropped = record(entry)
         .after_mount("shop", 4, (Some(false), true), None)
         .unwrap();
     assert_eq!(daemons(&dropped), "[]");
-    // another mount's entry stays; an unknown outcome leaves it starting
-    assert!(record(starting)
+    // another mount's entry stays; an unknown outcome leaves it
+    assert!(record(entry)
         .after_mount("shop", 4, (Some(false), false), None)
         .is_none());
-    assert!(record(starting)
+    assert!(record(entry)
         .after_mount("shop", 4, (None, true), None)
         .is_none());
-    // a started entry is left as it is
-    let started = r#"[{"store":"shop","workspaces":4,"state":"started"}]"#;
-    assert!(record(started)
+}
+
+#[test]
+fn a_late_pre_placement_refusal_keeps_a_daemon_another_mount_recorded() {
+    let pending = record("[]").with_daemon_entry(DaemonEntry::pending("shop"));
+    let running = pending
         .after_mount("shop", 4, (Some(true), false), None)
+        .unwrap();
+    assert_eq!(daemons(&running), r#"[{"store":"shop","workspaces":4}]"#);
+    assert!(running
+        .after_mount("shop", 4, (Some(false), true), None)
         .is_none());
 }
 
@@ -66,9 +73,9 @@ fn a_mount_records_which_login_its_daemon_dials() {
         (record(daemons).after_mount("shop", 4, (runs, false), dials))
             .map(|record| self::daemons(&record))
     };
-    let started = r#"[{"store":"shop","workspaces":4,"state":"started"}]"#;
-    let first = r#"[{"store":"shop","workspaces":4,"state":"started","dials":"r1"}]"#;
-    let second = r#"[{"store":"shop","workspaces":4,"state":"started","dials":"r2"}]"#;
+    let started = r#"[{"store":"shop","workspaces":4}]"#;
+    let first = r#"[{"store":"shop","workspaces":4,"dials":"r1"}]"#;
+    let second = r#"[{"store":"shop","workspaces":4,"dials":"r2"}]"#;
     // a daemon started before the change was replaced, or a new one started
     assert_eq!(
         settle(started, Some(true), Some("r1")).as_deref(),

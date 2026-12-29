@@ -106,13 +106,17 @@ fn a_sandbox_killed_behind_controls_back_is_lost_until_removed() {
     };
     assert_eq!(got.get_text("state"), Some("broken"), "{got:?}");
     assert_eq!(got.get_text("reason"), Some("lost"), "{got:?}");
-    // the list reads the record alone, which the get wrote the reason to:
-    // it does not ask the machine
-    let listed = layerfs_home::json::print(&ok(&home, "sandbox.list", &[]));
-    assert!(
-        listed.contains("\"s1\"") && listed.contains("\"lost\""),
-        "{listed}"
-    );
+    // the records-only list does not retain the live read's lost reason
+    let listed = ok(&home, "sandbox.list", &[]);
+    let row = listed
+        .get("items")
+        .and_then(|items| match items {
+            SdkValue::List(items) => items.iter().find(|row| row.get_text("sandbox") == Some("s1")),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{listed:?}"));
+    assert_eq!(row.get_text("state"), Some("ready"), "{listed:?}");
+    assert_eq!(row.get("reason"), Some(&SdkValue::Null), "{listed:?}");
 
     // remove clears it, its dead Workspace with it: the record goes and
     // the name is free

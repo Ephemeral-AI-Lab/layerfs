@@ -187,9 +187,9 @@ worker's root:
   an environment) and, once started, its id, `backend`, kernel `route`
   (`fuse`, or `nfs` on a macOS `process` Sandbox), `runtime_id` and its
   `environment` (what reopens the runtime); one `daemons` entry per Store
-  a daemon of runs in it (`store`, `workspaces` its K, `state` `starting`
-  or `started`, written under the home lock before the mount that starts
-  it); and,
+  a daemon of runs in it (`store`, and once its daemon answers,
+  `workspaces` its K), written under the home lock before the mount that
+  starts it; and,
   while a `sandbox.create` or `sandbox.remove` runs or after one lost its
   answer, one `op` intent (`{id, name, phase, args, owner: {pid,
   pid_start, pid_boot}, started, updated, uncertain}`, #536 §7.1). Its
