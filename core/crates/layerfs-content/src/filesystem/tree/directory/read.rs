@@ -16,7 +16,7 @@ use crate::filesystem::objects::MAXIMUM_READ_DEMANDS;
 use crate::filesystem::tree::pages::decoded::{self, Decoded, Role};
 use crate::filesystem::tree::pages::finish::DirectoryRoot;
 use crate::filesystem::tree::pages::format::{
-    CompactDirectory, Format, Wire, DIRECTORY_LEAF_SERIAL_BYTES, NAME_LENGTH_BYTES,
+    CompactDirectory, Format, Wire, WireEntry, DIRECTORY_LEAF_SERIAL_BYTES, NAME_LENGTH_BYTES,
 };
 use crate::object::{AuthenticatedObjects, ObjectId};
 
@@ -483,30 +483,39 @@ fn is_leaf(page: &Pending) -> bool {
 
 /// Both read-ahead policies consume pages in stack order. A grouped demand
 /// contains only leaves, checked before use, so it cannot queue more children.
-fn visit_next(
+fn next_entries<'a>(
     waiting: &mut Vec<Pending>,
-    decoded: &Decoded,
+    decoded: &'a Decoded,
     after: Option<&[u8]>,
-    each: &mut impl FnMut(&PathName, u64) -> ContentResult<bool>,
-) -> ContentResult<bool> {
+) -> ContentResult<&'a [WireEntry<PathName, u64>]> {
     let (_, expected) = waiting.pop().expect("one queued page per decode");
     let wire = checked_binding(decoded, expected.as_ref(), None)?;
     let from = after.map_or(0, |cursor| {
         wire.entries
             .partition_point(|entry| entry.key.as_bytes() <= cursor)
     });
+    let entries = &wire.entries[from..];
     if wire.level == 0 {
-        for entry in &wire.entries[from..] {
-            if !each(&entry.key, entry.value.expect("directory leaf value"))? {
-                return Ok(false);
-            }
-        }
-    } else {
-        for entry in wire.entries[from..].iter().rev() {
-            let child = entry
-                .child
-                .ok_or(ContentError::InvalidRecord("directory child"))?;
-            waiting.push((child, Some((wire.level - 1, entry.key.clone()))));
+        return Ok(entries);
+    }
+    for entry in entries.iter().rev() {
+        let child = entry
+            .child
+            .ok_or(ContentError::InvalidRecord("directory child"))?;
+        waiting.push((child, Some((wire.level - 1, entry.key.clone()))));
+    }
+    Ok(&[])
+}
+
+fn visit_next(
+    waiting: &mut Vec<Pending>,
+    decoded: &Decoded,
+    after: Option<&[u8]>,
+    each: &mut impl FnMut(&PathName, u64) -> ContentResult<bool>,
+) -> ContentResult<bool> {
+    for entry in next_entries(waiting, decoded, after)? {
+        if !each(&entry.key, entry.value.expect("directory leaf value"))? {
+            return Ok(false);
         }
     }
     Ok(true)
