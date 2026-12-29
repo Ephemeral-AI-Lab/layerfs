@@ -13,8 +13,8 @@ use layerfs_history::{
     LayerStackRecord, NodeId, UnknownOutcomeState,
 };
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
-use layerfs_storage::port::PersistenceError;
-use std::sync::Arc;
+use layerfs_storage::{port::PersistenceError, StorageError};
+use std::{borrow::Borrow, sync::Arc};
 
 pub use layerfs_protocol::sdk::{commit_value, hex, layer_value, node_text, short, unhex};
 
@@ -277,6 +277,50 @@ pub fn bind_admission(refusal: &crate::store::BindRefusal) -> Option<SdkRefusal>
     Some(answer)
 }
 
+/// A refusal met before the call's `write`, the one step that publishes its
+/// change. Nothing is published there, so a failure whose own outcome is
+/// `Unknown` is a known `Failed` to the caller: `Unknown` is only for a write
+/// that may have happened.
+pub(crate) fn before(write: &str, mut refusal: SdkRefusal) -> SdkRefusal {
+    if refusal.code == "Unknown" {
+        refusal.code = "Failed".to_owned();
+        refusal.message = format!(
+            "the call failed before its {write}. Nothing was changed; retrying the call is safe ({})",
+            refusal.message
+        );
+    }
+    refusal
+}
+
+/// The Store failure that ended a merge or a publication before its head
+/// moved, with the Store's own cause. The caller passes it through
+/// [`before`], which knows a lost reply for a `Failed`.
+pub(crate) fn storage_failure(error: impl Borrow<StorageError>) -> SdkRefusal {
+    let error = error.borrow();
+    let code = match error {
+        StorageError::Busy => "Busy",
+        _ if error.is_unknown_outcome() => "Unknown",
+        _ if error.is_capacity_refusal() => "Capacity",
+        _ => "Failed",
+    };
+    refuse(code, error.to_string(), SdkValue::Null)
+}
+
+/// A walk of a merge or a publication that ended with `error`: the storage
+/// failure its Save or reader kept, else the error itself.
+pub(crate) fn walk_failure(kept: Option<StorageError>, error: ContentError) -> SdkRefusal {
+    kept.map_or_else(|| content(error), storage_failure)
+}
+
+/// [`storage_failure`] for a read or a serial reservation of a Store port.
+pub(crate) fn port_failure(error: &PortError) -> SdkRefusal {
+    match error {
+        PortError::Storage(error) => storage_failure(error),
+        PortError::History(error) => history(error.clone()),
+        other => failed(other),
+    }
+}
+
 /// A content failure as a refusal.
 pub fn content(error: ContentError) -> SdkRefusal {
     let code = match error {
@@ -354,6 +398,20 @@ pub fn project(store: &Arc<Store>, wanted: &str) -> Result<LayerStackRecord, Sdk
         store
             .published(|h| h.layer_stack_named(name))
             .map_err(published)
+    })
+}
+
+/// [`project`] for a merge or a publication. This is the call's first lookup,
+/// so it is the one that opens the Store's reader: a Store that is busy or
+/// full then answers so, and not `Unknown` as [`published`] does.
+pub(crate) fn project_to_move(
+    store: &Arc<Store>,
+    wanted: &str,
+) -> Result<LayerStackRecord, SdkRefusal> {
+    project_in(wanted, |name| {
+        store
+            .published(|h| h.layer_stack_named(name))
+            .map_err(|error| before("publication", port_failure(&error)))
     })
 }
 

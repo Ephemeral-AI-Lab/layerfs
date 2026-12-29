@@ -23,7 +23,7 @@
 //! element sorted by normalized path bytes instead of being left visible.
 
 use crate::filesystem::change::mutation::Mutation;
-use crate::store::{BoundWorkspace, CommitError, PortError, Store};
+use crate::store::{BoundWorkspace, CommitError, PortError, Store, StorePorts};
 use layerfs_content::compare::same_value;
 use layerfs_content::filesystem::tree::entries::join;
 use layerfs_content::filesystem::tree::entries::{list_directory, EntryFacts, TreeTable};
@@ -38,7 +38,7 @@ use layerfs_history::error::{RemovedPath, RemovedState};
 use layerfs_history::{BranchSnapshot, HistoryError, LayerStackId, NodeId, PathRemovalRecord};
 use layerfs_protocol::sdk::SdkRefusal;
 use layerfs_storage::port::PersistenceError;
-use layerfs_storage::Save;
+use layerfs_storage::{Save, StorageError};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -51,6 +51,8 @@ pub enum RemovalError {
     Ports(Arc<PortError>),
     /// The tree update was refused.
     Content(ContentError),
+    /// A read or a write of the tree update's Save failed: what it kept.
+    Storage(StorageError),
     /// The tree update's records failed (`Store::merge_records`).
     Records(PersistenceError),
     /// The marker names an entry this tree cannot whiteout: a path that is
@@ -65,12 +67,23 @@ impl From<ContentError> for RemovalError {
     }
 }
 
+impl RemovalError {
+    /// The cause `save` kept, when that is what ended the tree update.
+    fn with_save(self, save: &Save<'_>) -> Self {
+        match self {
+            Self::Content(_) => save.take_failure().map_or(self, Self::Storage),
+            _ => self,
+        }
+    }
+}
+
 /// The refusal a materialization failure is to a public call.
 pub fn refusal(error: RemovalError) -> SdkRefusal {
     match error {
         RemovalError::History(error) => crate::lookup::history(error),
         RemovalError::Ports(error) => crate::lookup::failed(error),
         RemovalError::Content(error) => crate::lookup::content(error),
+        RemovalError::Storage(error) => crate::lookup::storage_failure(error),
         RemovalError::Records(error) => crate::lookup::merge_failure(error),
         RemovalError::Unmaterializable(paths) => {
             crate::lookup::history(HistoryError::Removed(Box::new(RemovedState::new(paths))))
@@ -92,6 +105,7 @@ pub fn commit_error(error: RemovalError) -> CommitError {
             error,
             provider: None,
         },
+        RemovalError::Storage(error) => CommitError::Storage(error),
         RemovalError::Records(error) => CommitError::Storage(error.into()),
         RemovalError::Unmaterializable(paths) => {
             CommitError::History(HistoryError::Removed(Box::new(RemovedState::new(paths))))
@@ -410,8 +424,29 @@ pub fn derive_root(
     node: NodeId,
     root: FilesystemRootId,
 ) -> Result<FilesystemRootId, RemovalError> {
-    let paths = hidden_paths(store, stack, reader, root, node)?;
-    derived(store, reader, save, root, paths.into_iter().map(|p| p.path))
+    hidden_paths(store, stack, reader, root, node)
+        .and_then(|paths| derived(store, reader, save, root, paths.into_iter().map(|p| p.path)))
+        .map_err(|error| error.with_save(save))
+}
+
+/// [`derive_root`] for a merge or a publication, before its head moves. A
+/// failed read through `ports` is refused with its own cause.
+pub(super) fn derive_side(
+    store: &Arc<Store>,
+    stack: LayerStackId,
+    ports: &StorePorts,
+    save: &Save<'_>,
+    node: NodeId,
+    root: FilesystemRootId,
+) -> Result<FilesystemRootId, SdkRefusal> {
+    derive_root(store, stack, ports, save, node, root).map_err(|error| {
+        match (error, ports.failure()) {
+            (RemovalError::Ports(cause), _) | (RemovalError::Content(_), Ok(Some(cause))) => {
+                crate::lookup::port_failure(&cause)
+            }
+            (error, _) => refusal(error),
+        }
+    })
 }
 
 /// A Commit's candidate root with every entry it inherited unchanged from
@@ -428,17 +463,20 @@ pub(crate) fn materialize_commit(
 ) -> Result<FilesystemRootId, RemovalError> {
     // The candidate's objects are this Save's, not yet published: the Save
     // serves them, falling back to the Store for inherited ones.
-    let paths = hidden_in(found, save, base)?;
-    if paths.is_empty() {
-        return Ok(candidate);
-    }
-    let base_tree = TreeTable::open(save, base)?;
-    let next = TreeTable::open(save, candidate)?;
-    let mut remove = Vec::new();
-    for path in paths {
-        inherited(save, &base_tree, &next, path.path, &mut remove)?;
-    }
-    derived(store, save, save, candidate, remove.into_iter())
+    hidden_in(found, save, base)
+        .and_then(|paths| {
+            if paths.is_empty() {
+                return Ok(candidate);
+            }
+            let base_tree = TreeTable::open(save, base)?;
+            let next = TreeTable::open(save, candidate)?;
+            let mut remove = Vec::new();
+            for path in paths {
+                inherited(save, &base_tree, &next, path.path, &mut remove)?;
+            }
+            derived(store, save, save, candidate, remove.into_iter())
+        })
+        .map_err(|error| error.with_save(save))
 }
 
 /// The names left to compare in one folder, each with the serial it binds.
