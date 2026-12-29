@@ -4,7 +4,8 @@
 > This page describes the Windows Rust call table and its CLI. The controller
 > uses an existing Windows Client for NFS installation.
 
-The Windows build exposes `home.init`, `home.get` and five
+The Windows build exposes `home.init`, `home.get`, `store.create`,
+`project.init`, `branch.fork` and five
 [Workspace calls](../../../../api/crates/layerfs-api/src/families/workspace).
 A trusted controller owns the daemon, its private control channel and client
 lifetimes. The CLI is one process per call. The Windows Client for NFS opens
@@ -12,19 +13,49 @@ a letterless UNC share on the same host. It uses the existing
 [NFSv3 server](../../engine/kernel-routes/nfs.md) over loopback. There is no
 WSL, drive letter, Sandbox runtime, host worker or WinFsp in this path.
 
+## Prepare a new local Store
+
+Use a new private root on a fixed NTFS disk and an existing, stable, empty
+source folder outside it on that same disk. The root and descendants
+must grant inheritable full access only to this user and optionally
+SYSTEM. Never change a shared directory to meet this precondition.
+[Store admission](../../engine/store/sqlite.md) checks identity and
+permissions without changing them.
+
+With both paths prepared, use a non-elevated PowerShell session. These
+sample paths must be replaced with the caller's own private locations.
+
+```powershell
+$env:LAYERFS_ROOT = 'D:\private\sample'
+$env:LAYERFS_CALLER = 'example'
+.\layerfs.exe home init --detail --json
+.\layerfs.exe store create shop --detail --json
+.\layerfs.exe project init shop/web D:\private\empty --detail --json
+.\layerfs.exe branch fork shop/web work --detail --json
+```
+
+Stop at the first error. The matching Rust calls use `name` for Store
+creation, `project` and `folder` for Init, and `project` and `name` for
+fork. The optional Init timeout is positive milliseconds. A fork starts
+from main by default and accepts `from` and `at`. Supply `detail=true`
+to inspect the Normal profile. The [native call-table tests](../../../../api/crates/layerfs-api/tests/windows_workspace/local.rs)
+check refusals and the installed history in an isolated root. Keep an
+unresolved home or Store intact. This route does not import a nonempty
+host tree or manage remote Stores.
+
 ## Setup and authority
 
 Use a non-elevated process on a trusted test host with Windows Client for NFS
 enabled. Supply a [private home](../../control/home/README.md#windows-record-checks),
 a separate state directory, a PostgreSQL or installed private NTFS SQLite
-Normal Store and an existing project with
-a task Branch. The controller supplies a fresh authenticated
+Normal Store and an existing project with a task Branch. The controller supplies a fresh authenticated
 [daemon setup](../../engine/daemon/control-calls.md#windows-direct-nfs)
 on a private input pipe to `layerfs-service.exe --windows-nfs-stdin`.
 Ship the [foreground entry](../../engine/daemon/README.md#windows-foreground-startup)
 beside `layerfs.exe`. The controller starts it once and owns both pipes.
 It reads the loopback listener and obtains the process instance with an
-authenticated Hello. The five commands do not provision these inputs.
+authenticated Hello. The local creation calls above prepare the project.
+The controller still owns service launch and shutdown.
 [The test controller](../../../../api/crates/layerfs-api/tests/windows_workspace/controller.rs)
 shows the exchange. Its fixed test data is unsuitable for deployment.
 

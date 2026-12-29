@@ -3,3 +3,6 @@
 pub mod postgresql;
 #[cfg(unix)]
 pub mod sqlite;
+#[cfg(windows)]
+#[path = "sqlite/windows.rs"]
+pub mod sqlite;

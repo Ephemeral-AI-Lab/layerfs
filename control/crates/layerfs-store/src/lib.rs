@@ -10,9 +10,10 @@
 //! of its projects) comes from the caller ([`Related`]).
 //!
 //! Windows exposes the shared Store records, lock and intent vocabulary,
-//! PostgreSQL address checks and login resolution. Unix hosts additionally
-//! own worker leases, private directory sweeping, backups and local Store
-//! operations. Reading a record never enables those facilities on Windows.
+//! PostgreSQL address checks and login resolution. The native Windows
+//! SQLite path supports a new private Store, empty project and Branch fork.
+//! Unix hosts additionally own worker leases, directory sweeping, backups
+//! and the full import and Store surface.
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 

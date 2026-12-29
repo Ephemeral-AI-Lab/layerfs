@@ -111,7 +111,8 @@ pub struct Directory {
 }
 
 impl Directory {
-    fn check(path: &Path) -> io::Result<Self> {
+    /// Pin the existing private directory holding a local Store or its records.
+    pub fn check(path: &Path) -> io::Result<Self> {
         let name = local(path)?;
         let user = native::user()?;
         let mut handles = Vec::new();
@@ -145,6 +146,13 @@ impl Directory {
     fn parent(store: &Path) -> io::Result<Self> {
         local(store)?;
         Self::check(store.parent().ok_or_else(invalid)?)
+    }
+
+    /// Make one Store-owned directory. Never claim or remove an existing one.
+    pub fn create(path: &Path) -> io::Result<Self> {
+        let _parent = Self::parent(path)?;
+        std::fs::create_dir(path)?;
+        Self::check(path)
     }
 
     /// Check a fresh slot before create_new. Keep this guard through
@@ -287,6 +295,28 @@ impl Sidecars {
             }
         }
         Ok(())
+    }
+}
+
+/// A local Store or project record remains stable while its authority is read.
+pub struct Record {
+    _directory: Directory,
+    _file: File,
+}
+impl Record {
+    /// Open one unaliased record, refusing writers and delete sharing.
+    pub fn pin(path: &Path) -> io::Result<Self> {
+        let directory = Directory::parent(path)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .custom_flags(0x00200000)
+            .open(path)?;
+        directory.verify(&file, path)?;
+        Ok(Self {
+            _directory: directory,
+            _file: file,
+        })
     }
 }
 

@@ -4,6 +4,9 @@
 /// Describe one of the two available families.
 pub fn family(family: &str) -> Option<&'static str> {
     Some(match family {
+        "store" => "private SQLite Stores on this Windows host",
+        "project" => "empty projects in a native Windows Store",
+        "branch" => "fork a task Branch in a native project",
         "home" => "create or inspect this computer's LayerFS home",
         "workspace" => "control native Windows UNC exports of a provisioned daemon",
         _ => return None,
@@ -13,6 +16,15 @@ pub fn family(family: &str) -> Option<&'static str> {
 /// Describe an argument or flag in the Windows table.
 pub fn arg(call: &str, name: &str) -> Option<&'static str> {
     Some(match (call, name) {
+        ("store.create", "name") => "name for a new local NTFS Store",
+        ("project.init" | "branch.fork", "project") => {
+            "a local project written as <store>/<project>"
+        }
+        ("project.init", "folder") => "absolute path of an empty directory on the Store drive",
+        ("project.init", "timeout") => "time limit in milliseconds, default 3600000",
+        ("branch.fork", "name") => "name of the new task Branch",
+        ("branch.fork", "from") => "source Branch or Commit, default main",
+        ("branch.fork", "at") => "a Commit in the source history",
         ("workspace.mount", "project") => {
             "the controller's Store alias and the project in it, <store>/<project>"
         }
@@ -41,6 +53,9 @@ pub fn arg(call: &str, name: &str) -> Option<&'static str> {
 /// Examples assume a trusted controller owns stdin and captures stdout.
 pub fn example(call: &str) -> Option<&'static str> {
     Some(match call {
+        "store.create" => "layerfs store create shop --caller example",
+        "project.init" => r"layerfs project init shop/web D:\empty --caller example",
+        "branch.fork" => "layerfs branch fork shop/web work --caller example",
         "home.init" => "layerfs home init --caller example",
         "home.get" => "layerfs home get --caller example",
         "workspace.mount" => {

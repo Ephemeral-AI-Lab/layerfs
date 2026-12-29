@@ -16,6 +16,8 @@ use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 use std::path::PathBuf;
 use test_store::seed;
 
+#[path = "local_live.rs"]
+mod local_live;
 #[path = "online.rs"]
 mod online;
 #[path = "upgrade.rs"]

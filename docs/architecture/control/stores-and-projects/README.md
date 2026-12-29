@@ -15,6 +15,32 @@ this process has open, and moves or removes a sqlite Store's file.
 | Used by | [Sandboxes](../sandboxes/README.md), [Backups](../backups/README.md), [Doctor](../doctor/README.md), [API: store](../../api/sdk/store.md), [branch](../../api/sdk/branch.md), [commit](../../api/sdk/commit.md), [file](../../api/sdk/file.md), [project](../../api/sdk/project.md) |
 | Flows | [Call](../../flows/call.md), [Init](../../flows/init.md), [Commit](../../flows/commit.md) |
 
+## Native Windows project bootstrap
+
+The experimental [Windows SQLite backend](../../../../control/crates/layerfs-store/src/backend/sqlite/windows.rs)
+creates a new directory below the private home's `store` folder. It records
+`kind=sqlite`, `profile=normal`, `machine=native`, `route=windows-nfs` and
+fresh catalog authority. The route marker is mandatory. A WSL worker
+record cannot be adopted by this opener. A failed create never adopts or
+deletes a pre-existing Store directory. Preserve partial results.
+
+[Project Init](../../engine/project-init/README.md#native-windows-empty-project)
+accepts a stable empty folder on the same local NTFS disk. It persists the
+installed manifest, original folder, creation time and genesis Layer in
+the project's home record. The home lock covers recording, with publication
+handled by the shared engine. Unconfirmed recording after publication
+returns `Unresolved` with the known Commit. Reopening checks private
+records under pinned parents, compares the locator and authority, and
+resolves the named main Branch and genesis in the live catalog. A repeat
+Init with the identical folder spelling reports `unchanged` only after
+these checks. It never reimports a changed tree.
+
+[Branch fork](../../../../control/crates/layerfs-store/src/backend/sqlite/windows_fork.rs)
+uses the standard in-process Store method, including its Branch and Commit
+reference checks. It creates no overlay. No worker, implicit migration,
+new persistence profile or platform registration is involved. See the
+[Windows commands](../../api/sdk/windows-nfs.md#prepare-a-new-local-store).
+
 ## Picture
 
 ```text

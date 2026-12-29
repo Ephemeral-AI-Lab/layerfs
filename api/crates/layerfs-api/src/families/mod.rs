@@ -2,7 +2,8 @@
 //! 10); each family's `mod.rs` lists its calls.
 #[cfg(unix)]
 mod backup;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
+#[cfg_attr(windows, path = "branch/windows.rs")]
 mod branch;
 #[cfg(unix)]
 mod commit;
@@ -11,11 +12,13 @@ mod file;
 pub(crate) mod home;
 #[cfg(unix)]
 mod machine;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
+#[cfg_attr(windows, path = "project/windows.rs")]
 mod project;
 #[cfg(unix)]
 mod sandbox;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
+#[cfg_attr(windows, path = "store/windows.rs")]
 mod store;
 mod workspace;
 
@@ -29,12 +32,12 @@ pub fn families() -> Families {
             name: "home",
             list: home::calls,
         },
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         Family {
             name: "project",
             list: project::calls,
         },
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         Family {
             name: "branch",
             list: branch::calls,
@@ -63,7 +66,7 @@ pub fn families() -> Families {
             name: "machine",
             list: machine::calls,
         },
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         Family {
             name: "store",
             list: store::calls,

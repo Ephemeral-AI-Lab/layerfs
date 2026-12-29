@@ -13,6 +13,7 @@ mod controller;
 #[allow(dead_code)]
 mod fixture;
 mod live;
+mod local;
 #[path = "../../../../../control/crates/layerfs-sandbox/tests/support/windows_alias.rs"]
 mod windows_alias;
 
