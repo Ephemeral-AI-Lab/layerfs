@@ -80,11 +80,9 @@ impl Drop for Lease {
     }
 }
 
-/// Holds Store `store`'s lease for this process. Before taking the Store's
-/// lock it settles any dead Store `op` into `last_op`, then under the lock
-/// re-reads the Store's record: no record is `NoSuchStore`, and an operation
-/// running on it (by any live process, this one included) is `Busy`. Stale
-/// leases of the Store are removed there first ([`holders`]).
+/// Claims a lease under the Store lock. A live exclusive operation or
+/// worker-close fence refuses admission. Dead operations are left for
+/// explicit maintenance. Only stale PID leases are removed here.
 pub fn hold(home: &Path, store: &str) -> Result<Lease, SdkRefusal> {
     claim(home, store).map(|(lease, _)| lease)
 }
@@ -126,11 +124,44 @@ pub fn probe(root: &Path, store: &str) -> Result<EntityLock, SdkRefusal> {
     users_lock(root, store, false)
 }
 
-pub(crate) fn users_lock(
+/// One gate for conversion and live SQLite file steps. Only a raw piece
+/// read can reuse the snapshot's PID check. It still takes the users lock.
+pub(crate) enum Access {
+    Upgrade([u8; 32]),
+    File,
+    Piece,
+}
+
+pub(crate) fn exclusive(
     root: &Path,
     store: &str,
-    exclusive: bool,
+    access: Access,
 ) -> Result<EntityLock, SdkRefusal> {
+    let guard = users_lock(root, store, true)?;
+    let live = match access {
+        Access::Piece => return Ok(guard),
+        Access::File => read_holders(root, store)?.0,
+        Access::Upgrade(receipt) => {
+            // A lost reply needs proof that the request reached admission,
+            // even when a legacy holder ultimately refuses conversion.
+            guard.remember(&receipt)?;
+            let mut live = holders(root, store)?;
+            if held_here(root, store) {
+                live.push(std::process::id());
+            }
+            live
+        }
+    };
+    if !live.is_empty() {
+        return Err(refused(
+            "InUse",
+            format!("Store {store} is open on that machine in process(es) {live:?}"),
+        ));
+    }
+    Ok(guard)
+}
+
+fn users_lock(root: &Path, store: &str, exclusive: bool) -> Result<EntityLock, SdkRefusal> {
     layerfs_home::names::StoreName::parse(store)?;
     let dir = root.join("store");
     if !exclusive {
@@ -234,21 +265,26 @@ impl Owner {
         self.pid == std::process::id() && me() == Some((self.start, self.boot))
     }
 
+    // A fence names one PID. Other holders are checked separately for
+    // admission, never to establish whether this worker has released.
+    fn lease(&self, home: &Path, store: &str) -> Result<Option<LeaseFile>, SdkRefusal> {
+        let path = paths::lease_dir(home, store).join(self.pid.to_string());
+        read_lease(path, self.pid)
+    }
+
     /// Read-only observation of this exact live lease. A caller making an
     /// admission decision must already hold the Store lock.
     pub fn holds(&self, home: &Path, store: &str) -> Result<bool, SdkRefusal> {
-        Ok(leases(home, store)?
-            .iter()
-            .any(|lease| lease.alive && lease.owner.as_ref() == Some(self)))
+        Ok(self
+            .lease(home, store)?
+            .is_some_and(|lease| lease.alive && lease.owner.as_ref() == Some(self)))
     }
 
     /// Whether the exact previous owner released its lease or is proved dead.
     /// A live PID with an incomplete identity still blocks settlement.
     pub fn released(&self, home: &Path, store: &str) -> Result<bool, SdkRefusal> {
-        Ok(!leases(home, store)?.iter().any(|lease| {
-            lease.alive
-                && lease.pid == self.pid
-                && lease.owner.as_ref().is_none_or(|owner| owner == self)
+        Ok(!self.lease(home, store)?.is_some_and(|lease| {
+            lease.alive && lease.owner.as_ref().is_none_or(|owner| owner == self)
         }))
     }
 }
@@ -259,6 +295,28 @@ struct LeaseFile {
     alive: bool,
     owner: Option<Owner>,
     host_worker: bool,
+}
+
+fn read_lease(path: PathBuf, pid: u32) -> Result<Option<LeaseFile>, SdkRefusal> {
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        // its holder dropped it meanwhile
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(failed(e)),
+    };
+    let mut fields = text.split_ascii_whitespace().skip(1);
+    let start = fields.next().and_then(|s| s.parse().ok());
+    let boot = fields.next().and_then(|b| u128::from_str_radix(b, 16).ok());
+    let owner = start
+        .zip(boot)
+        .map(|(start, boot)| Owner { pid, start, boot });
+    Ok(Some(LeaseFile {
+        pid,
+        path,
+        alive: alive_as(pid, start, boot),
+        owner,
+        host_worker: text.split_ascii_whitespace().next_back() == Some(HOST_WORKER),
+    }))
 }
 
 /// Store `store`'s leases other than this process's. Read only.
@@ -282,26 +340,9 @@ fn leases(home: &Path, store: &str) -> Result<Vec<LeaseFile>, SdkRefusal> {
         if pid == std::process::id() {
             continue;
         }
-        let path = entry.path();
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            // its holder dropped it meanwhile
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(failed(e)),
-        };
-        let mut fields = text.split_ascii_whitespace().skip(1);
-        let start = fields.next().and_then(|s| s.parse().ok());
-        let boot = fields.next().and_then(|b| u128::from_str_radix(b, 16).ok());
-        let owner = start
-            .zip(boot)
-            .map(|(start, boot)| Owner { pid, start, boot });
-        found.push(LeaseFile {
-            pid,
-            path,
-            alive: alive_as(pid, start, boot),
-            owner,
-            host_worker: text.split_ascii_whitespace().next_back() == Some(HOST_WORKER),
-        });
+        if let Some(lease) = read_lease(entry.path(), pid)? {
+            found.push(lease);
+        }
     }
     found.sort_unstable_by_key(|lease| lease.pid);
     Ok(found)

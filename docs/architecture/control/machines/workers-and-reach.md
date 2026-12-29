@@ -723,6 +723,14 @@ wait for them: it reports `running_writes` and `running_writes_note` ("N
 writes still running; see worker.log") and, while a running write holds
 its Store, `InUse` naming the worker as a holder.
 
+For host-worker file mutations the client's 32-hex request ID is also the
+Commit attempt. The Store indexes it in the publication transaction. After
+a lost answer, use `layerfs commit get <store/project> --attempt <request_id>`
+to identify that publication even after the Branch advances. A miss is
+inconclusive. The write could still be running, have produced no new Commit,
+have run on an older worker, or its Commit could have been collected. Never
+resend based on a miss. This does not cover metadata calls or direct writes.
+
 Records (§8.5). Only an outcome the caller may not know is recorded: an
 engine `Unknown`, and a `Committed` answer the worker could not deliver.
 A definite refusal changed nothing and is never recorded. An engine

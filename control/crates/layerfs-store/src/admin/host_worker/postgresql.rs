@@ -118,12 +118,13 @@ pub fn serve(home: &Path, request: &SdkValue) -> Outcome {
 pub(crate) fn serve_write(
     home: &Path,
     request: &SdkValue,
-    (method, fields): (&str, &SdkValue),
+    (method, fields, request_id): (&str, &SdkValue, &str),
     source: Option<&mut dyn layerfs_store_service::methods::Source>,
 ) -> Outcome {
     harden();
     let invalid = || refused("InvalidInput", "invalid host PostgreSQL write request");
     let (store, revision, mut open, fields) = prepared(home, request, fields, &invalid, false)?;
+    let fields = super::stream::with_attempt(fields, method, request_id);
     let run_call = |service: &layerfs_store_service::StoreService| {
         let lease = admit(home, &store, revision)?;
         let call = || match source {

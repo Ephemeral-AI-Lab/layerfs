@@ -20,7 +20,7 @@ chooses by `StoreKind`. Every sqlite Store opens with the Normal profile
 | Call | Does | Refusals |
 | --- | --- | --- |
 | `store.create <s>` | an empty Store at `store/<s>/store.sqlite` on the machine whose calls run in this process (`layerfs_machine::in_process`, `macos-host` on macOS and `linux-host` on Linux) when no `--machine` is named; under the home lock a `store/<s>/` with no record is first swept as a killed new-Store restore's ([backups](../backups/README.md)) | `Exists` (also while project records no Store record names stay in `store/<s>/project/`: the refusal names what the folder holds, its project records and any Store file, never a cause it did not find, since a Store removed in part leaves the same; `store::unrecorded`); `Unsupported` on a host with no such machine |
-| `store.remove <s>` | settles any dead Store `op` into `last_op` + `leftovers`, deletes the file wherever it is (here or a worker `store.file remove`), its projects, and any leftover copies on other machines (`leftovers`, legacy `incoming_on`/`last_transfer.retired: false`, and `op.args.leftover` / `op.args.leftovers`, so a second remove finishes an interrupted one) | `InvalidInput` for PostgreSQL (`store disconnect` keeps its data); `InUse`; `Conflict` if the Store moved meanwhile; a live `op` `Busy`; a step lock another call holds past its wait `Busy`, naming the lock; a restore folder the sweep could not remove `Failed`, the records kept |
+| `store.remove <s>` | settles any dead Store `op` into `last_op` + `leftovers`, deletes the file wherever it is (here or a worker `store.file remove`), its projects, and any leftover copies on other machines (`leftovers`, legacy `incoming_on`/`last_transfer.retired: false`, and older remove arguments). New remove intents keep only the active machine. The Store retains its original move identities until removal finishes. An old machine name alone cannot authorize deletion | `InvalidInput` for PostgreSQL (`store disconnect` keeps its data); `InUse`; `Conflict` if the Store moved meanwhile; a live `op` `Busy`; a step lock another call holds past its wait `Busy`, naming the lock; a restore folder the sweep could not remove `Failed`, the records kept |
 
 ## Transfer (`sqlite/transfer/`)
 
@@ -40,12 +40,23 @@ Worker calls, repair, reconciliation, project operations and compact share a per
 through the last local lease. Upgrade and live file replacement, deletion
 or raw reads try it exclusively after closing an idle cache. The lock file
 survives Store removal. PID leases remain for older readers and host handoff.
+The same exclusive gate checks live PID leases at snapshot, install,
+retirement, removal and upgrade. Raw pieces keep their per-read users
+guard and copy fingerprint without a per-piece PID scan.
+
+Remote SQLite conversion uses `store.upgrade_fenced`. A current worker
+also accepts the old `store.upgrade` worker verb through the same gate.
+A caller never retries a refused conversion with the older verb. Upgrade
+the worker first. Drain older processes before sharing a root because a
+PID-only process can still open after the PID scan.
 
 Move uses the existing `store.file` envelope. Stat must report `guarded_copy`
 before transfer. The move supplies its operation ID in `store_record.placement`.
-The destructive wire steps `install-copy` and `remove-copy` have distinct names
-so legacy workers reject them. Use matching builds for maintenance. Old local
-clients sharing the home cannot enforce the new checks.
+Each placement step uses a distinct wire verb (`snapshot-copy`, `read-copy`,
+`write-copy`, `verify-copy`, `install-copy`, `entries-copy`, `remove-copy`).
+A worker reconnected after stat must understand that step or reject it. Backup
+reads and ordinary entry repair keep their original verbs. Use matching builds
+for maintenance. Old local clients sharing the home cannot enforce the checks.
 
 The existing step lock holds a fingerprint of the operation, copy state,
 directory identity, file identity, size and change time, including the WAL
@@ -88,10 +99,15 @@ the Store lock. A delayed cleanup cannot clear a newer owner's operation.
            on a worker target, the Entries step writes the project entries
            the worker keeps (best effort the same way: each project left,
            or a failed step, is a line of log/repair.jsonl);
-           record names the new machine; last_transfer {.., retired:false};
+           record names the new machine; last_transfer {.., by: op.id};
            leftovers appends {kind: "store_copy", on: from, by: op.id, at}
  retire    stop read a last time -> delete the source's copy (Retire here,
-           Remove on a worker) -> retired: true; leftovers entry and op dropped.
+           Remove on a worker) -> matching leftovers entry and op dropped.
+           store.get derives retired from the absence of the source store_copy
+           with this exact move ID. Transfer size also follows this ID.
+           The same update projects the retired flag for older readers.
+           On records with a move ID this flag never authorizes cleanup.
+           Older records without IDs keep their original flag.
            Once the delete is sent no stop is read: neither the worker's events
            nor the bookkeeping answer Stopped, which would report a deleted copy
            as kept (S2, B4); a record write that fails then answers retired: true
@@ -153,20 +169,15 @@ home or Store lock held, before the ones it holds for its `op`, and holds it
 until the Store's folder is gone. A contended step immediately refuses
 removal with `Busy` (the settle of a dead `op`, the init-staged and export-staging
 cleanup and the restore sweep below run before it, each releasing its locks).
-When the record names a `restore_staging` leftover it sweeps the home's ended
-restore folders first, under the home lock as every sweeper (a restore makes
+Removal checks the Store's restore folders directly, including those without
+a legacy `restore_staging` entry. It first sweeps under the home lock (a restore makes
 its folder and the folder's lock file under it), before anything is deleted
 or sent: a folder it could not remove (`log/sweep.jsonl` says why) answers
-`Failed` with nothing changed and keeps the records that name it, for the
-next `store remove`. Only this Store's folders count: a restore folder names
-its Store in its `store-name` file, and a folder naming another Store, or
-none, is swept and logged but does not hold this remove. A restore writes
-the name under the home lock before any download, and a sweep empties a
-folder before its name and lock go, so a folder this build leaves without
-one holds no Store's bytes (#373 review item 6; one an earlier build
-half-removed may, and is swept and logged like any other). Under its final home and Store
-locks it sweeps again when the record names one, so a folder recorded
-meanwhile goes too, then deletes the Store's folder, its Store file first
+`Failed` and keeps the Store for the next `store remove`. Only folders whose
+`store-name` names this Store participate. Other folders wait for a full
+restore sweep. The name is written before downloading and removed after
+the bytes. Under its final home and Store locks removal sweeps again for
+any interrupted restore since the first sweep, then deletes the Store's folder, its Store file first
 and its `record.json` last, so a folder that cannot all go keeps the record
 and the next `store remove` finishes it (a Store on a machine no call
 reaches goes the same way, by its records alone).
@@ -192,10 +203,10 @@ running on it is `InUse`
 
 | Case | What is kept | Cleared by |
 | --- | --- | --- |
-| a phase stops cooperatively (`Stopped`) | `last_op { name: "store.move", phase, at, outcome: "stopped" }` written under `intent::end_refusal` (plus `partial` on `to` at `send`/`verify`/`install`, `store_copy` on `to` at `record`, or `store_copy` on `from` + `last_transfer.retired: false` at `retire`, only when the stop came before the delete was sent; a stop after it does not end the move, which answers `moved`) | a moving `store move` (deletes leftover copies via `move_leftover::resolve`, which runs `leftovers::clean`, and clears `last_op` on success) or `store remove`; an `unchanged` `store move` to the current machine clears `last_op` (when `store.move`) and keeps leftover copies |
+| a phase stops cooperatively (`Stopped`) | `last_op { name: "store.move", phase, at, outcome: "stopped" }` written under `intent::end_refusal` (plus `partial` on `to` at `send`/`verify`/`install`, `store_copy` on `to` at `record`, or `store_copy` on `from` with the move ID at `retire`, only when the stop came before the delete was sent; a stop after it does not end the move, which answers `moved`) | a moving `store move` (deletes leftover copies via `move_leftover::resolve`, which runs `leftovers::clean`, and clears `last_op` on success) or `store remove`; an `unchanged` `store move` to the current machine clears `last_op` (when `store.move`) and keeps leftover copies |
 | a phase fails certain | whatever exists; `op` dropped without writing `last_op`; the refusal names the phase | — |
 | `Unknown`, or any failure at `record` (both copies exist) | both copies; `op` uncertain until the next call that takes the record for an operation; `log/uncertain.jsonl` | the next call that takes the Store's record for an operation settles `op` into `last_op` and appends `leftovers` (`store_copy` / `partial`); a moving `store move` or `store remove` deletes leftover copies (`unchanged` to the current machine settles any dead `op` + `leftovers`, clears `last_op` when it was `store.move`, and leaves the target intact) |
-| a retire that did not finish | the source's copy; `last_transfer.retired: false`; `leftovers` entry `store_copy` on `from` | the next `store move` that moves the Store (`unchanged` to the current machine keeps it) or `store remove` |
+| a retire that did not finish | the source's copy and its `leftovers` entry `store_copy` on `from` | the next `store move` that moves the Store (`unchanged` to the current machine keeps it) or `store remove` |
 | a move that failed certain at `send`, `verify` or `install` | the target's `store.sqlite.incoming` (push or pull); `leftovers` entry `partial` on `to` (legacy `incoming_on` still read) | the next `store move` that moves the Store (`unchanged` to the current machine keeps it) or `store remove` (on the host machine, cleaning `partial` deletes only `store.sqlite.incoming`, never `store.sqlite`; doctor reports its bytes) |
 
 The copy the record names is never touched, and nothing is deleted while

@@ -177,7 +177,15 @@ impl ProjectRecord {
     /// The operation this record holds while an Init or a delete of the
     /// project runs (`op`), if any.
     pub fn op(&self) -> Option<Op> {
-        Op::of(&self.fields)
+        let raw = self.fields.get(layerfs_home::record::intent::FIELD)?;
+        if raw.get_text("name") == Some(super::intent::INIT) && raw.get("uncertain").is_none() {
+            // Keep the Op view for diagnostics. A released owner is
+            // explicit, and a killed owner is detected by owner_alive().
+            let released = matches!(raw.get("owner"), Some(SdkValue::Null));
+            let fields = with_field(raw.clone(), "uncertain", SdkValue::Bool(released));
+            return Op::decode(&fields);
+        }
+        Op::decode(raw)
     }
 
     /// This record with `field` set to `value`.

@@ -357,6 +357,16 @@ fn commit_from(service: &StoreService, args: &SdkValue, changes: run::Changes<'_
         text(args, "branch"),
         changes,
         run::WriteOptions {
+            // Only the host worker supplies this private field. An invalid
+            // identity must not silently publish under another attempt.
+            attempt: match args.get("_host_attempt") {
+                None => None,
+                Some(SdkValue::Bytes(bytes)) => Some(
+                    layerfs_history::CommitAttempt::from_slice(bytes)
+                        .map_err(|_| invalid("host attempt must be 16 bytes"))?,
+                ),
+                Some(_) => return Err(invalid("host attempt must be 16 bytes")),
+            },
             message: args.get_text("message"),
             caller: args.get_text("caller"),
             expected: args.get_text("expected"),

@@ -100,7 +100,7 @@ impl Drop for Staging {
 /// none meets no folder appearing under it.
 pub fn downloading(home: &Path) -> Result<Option<std::path::PathBuf>> {
     for dir in folders(&home.join("store")) {
-        if let Some(lock) = lock_of(&dir) {
+        if let Ok(lock) = lock_of(&dir) {
             if !free(&dir, &lock)? {
                 return Ok(Some(dir));
             }
@@ -119,20 +119,15 @@ pub fn downloading(home: &Path) -> Result<Option<std::path::PathBuf>> {
 /// Each folder removed or not is a line of the home's `sweep.jsonl` (S4);
 /// answers how many ended folders are still there (F6).
 pub(crate) fn sweep(parent: &Path) -> usize {
-    sweep_counting(parent, |_| true)
+    sweep_counting(parent, None)
 }
 
-/// Like [`sweep`], but answers how many ended folders of Store `store` are
-/// still there: those whose [`STORE_NAME`] names it. Other Stores' folders
-/// are swept and logged alike but not counted (N3), and so is one that
-/// names no Store (#373 review item 6): a restore writes the name under
-/// the home lock that every sweeper takes, before any download, and this
-/// build removes it only after all the folder held ([`remove_folder`]), so
-/// a folder this build leaves without it holds no Store's bytes and keeps
-/// no Store from going. (One an earlier build half-removed may still hold
-/// a download; it is swept and logged like any other.)
+/// Sweep only folders naming this Store. An interrupted restore writes the
+/// name under the home lock before downloading and removes it after the
+/// bytes. Legacy lock-only folders can be swept without claiming any bytes.
+/// A missing name with payload is never evidence that this Store owns it.
 pub(crate) fn sweep_of(parent: &Path, store: &str) -> usize {
-    sweep_counting(parent, |dir| named(dir).is_ok_and(|name| name == store))
+    sweep_counting(parent, Some(store))
 }
 
 /// The Store restore folder `dir` names, when its [`STORE_NAME`] reads.
@@ -140,25 +135,50 @@ fn named(dir: &Path) -> std::io::Result<String> {
     let mut name = String::new();
     OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(dir.join(STORE_NAME))
         .and_then(|mut file| file.read_to_string(&mut name))?;
     Ok(name)
 }
 
-/// [`sweep`], answering how many ended folders `counts` (read before the
-/// folder goes) are still there.
-fn sweep_counting(parent: &Path, counts: impl Fn(&Path) -> bool) -> usize {
+/// Remove ended folders selected under the home lock, counting failures.
+fn sweep_counting(parent: &Path, store: Option<&str>) -> usize {
     let home = parent.parent().unwrap_or(parent);
     let mut left = 0;
     for dir in folders(parent) {
-        let Some(lock) = lock_of(&dir) else {
-            continue;
+        let counted = match store {
+            None => true,
+            Some(store) => match named(&dir) {
+                Ok(name) if name == store => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                _ => continue,
+            },
         };
-        let counted = counts(&dir);
+        let lock = match lock_of(&dir) {
+            Ok(lock) => lock,
+            Err(error) => {
+                // Drop removes the name before unlinking the lock. A folder
+                // still naming its Store may contain bytes we cannot sweep.
+                if counted && named(&dir).is_ok() {
+                    left += 1;
+                    disk::log_swept(home, "restore_staging", &dir, &Err(error.to_string()));
+                }
+                continue;
+            }
+        };
         let removed = match try_lock(&lock, true) {
             Ok(false) => continue,
             Ok(true) => {
+                // A nameless folder cannot block any Store. Only remove
+                // a lock-only shell, and check that under its lock.
+                if !counted
+                    && !std::fs::read_dir(&dir).is_ok_and(|mut entries| {
+                        entries.all(|entry| entry.is_ok_and(|e| e.file_name() == "lock"))
+                    })
+                {
+                    unlock(&lock);
+                    continue;
+                }
                 let removed =
                     sweep_orphan_link(home, parent, &dir).and_then(|()| remove_folder(&dir));
                 unlock(&lock);
@@ -166,7 +186,7 @@ fn sweep_counting(parent: &Path, counts: impl Fn(&Path) -> bool) -> usize {
             }
             Err(error) => Err(error.to_string()),
         };
-        left += usize::from(removed.is_err() && counted);
+        left += usize::from(counted && removed.is_err());
         disk::log_swept(home, "restore_staging", &dir, &removed.map(|()| None));
     }
     left
@@ -227,13 +247,12 @@ fn folders(parent: &Path) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
-/// The lock file of restore folder `dir`, when it can be opened.
-fn lock_of(dir: &Path) -> Option<File> {
+/// Open the restore folder's lock without following a substituted link.
+fn lock_of(dir: &Path) -> std::io::Result<File> {
     OpenOptions::new()
         .write(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(dir.join("lock"))
-        .ok()
 }
 
 /// Whether the lock of restore folder `dir` can be taken, so no restore

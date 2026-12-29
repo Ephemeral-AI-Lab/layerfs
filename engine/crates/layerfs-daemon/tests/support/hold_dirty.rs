@@ -76,6 +76,21 @@ pub fn hold_dirty_pages(mount: &Path) -> Result<Option<Held>, String> {
         raised = fs::write(&held.knob, "1");
     }
     if matches!(&raised, Err(e) if e.raw_os_error() == Some(nix::libc::EINVAL)) {
+        // WSL2 6.6.87.2 scales the input twice on min_ratio. On that
+        // kernel writing 1 to min_ratio_fine reads back as 1 percent.
+        // Only accept that exact reservation on a fresh device. A normal
+        // fine-grained write of 0.0001 percent is insufficient.
+        let fine = held.knob.with_file_name("min_ratio_fine");
+        if previous.trim() == "0"
+            && fs::read_to_string(&fine).is_ok_and(|s| s.trim() == "0")
+            && fs::write(&fine, "1").is_ok()
+        {
+            held.knob = fine;
+            held.previous = Some("0".to_owned());
+            if fs::read_to_string(&held.knob).is_ok_and(|s| s.trim() == "10000") {
+                return Ok(Some(held));
+            }
+        }
         eprintln!("NOT_RUN: dirty-page reservation (min_ratio write returned EINVAL)");
         return Ok(None);
     }

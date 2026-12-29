@@ -5,7 +5,7 @@
 //! drops `op` and writes what was tried to the link's `attempt`
 //! ([`crate::admin::status::get::ATTEMPT`]), which `store.get`'s `backups` section reads;
 //! an `Unknown` one leaves `op` uncertain for `settle` to turn into `last_op`
-//! (recording `attempt` and any `backup_staged` leftover) on the next call
+//! (recording `attempt` and any legacy remote staging) on the next call
 //! that takes the Store's record for an operation, such as the next
 //! `backup create`; a live read observes only (R4).
 use crate::admin::record::intent;
@@ -22,7 +22,7 @@ use std::sync::atomic::AtomicBool;
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// Decides a dead owner's `backup.create` intent from record truth without
-/// byte I/O, recording `attempt` and `BackupStaged` when past `check`.
+/// byte I/O. Legacy intents can name an earlier staging machine.
 pub(crate) fn settle(record: &StoreRecord, op: &Op) -> settle::Decided {
     let mut settled = record.clone().without(layerfs_home::record::intent::FIELD);
     if op.phase() == "check" && !op.uncertain() {
@@ -36,14 +36,12 @@ pub(crate) fn settle(record: &StoreRecord, op: &Op) -> settle::Decided {
         settled = settled.with_link(&bucket, &link);
     }
     let mut left = Vec::new();
-    if op.phase() != "check" && op.args().get("unstaged") != Some(&SdkValue::Bool(true)) {
-        let machine = match op.args().get_text("staged_on") {
-            Some(on) => on.to_owned(),
-            None => record.machine()?,
-        };
+    if let Some(on) = op.args().get_text("staged_on").filter(|_| {
+        op.phase() != "check" && op.args().get("unstaged") != Some(&SdkValue::Bool(true))
+    }) {
         left.push(settle::Leftover {
             kind: settle::Kind::BackupStaged,
-            on: machine,
+            on: on.to_owned(),
             by: op.id().to_owned(),
             at: now_ms(),
         });
@@ -191,7 +189,7 @@ pub(crate) fn restore_committed_stopped(
     link: &StoreLink,
     refusal: &SdkRefusal,
 ) -> Result<()> {
-    intent::end_refusal(home, store, op, refusal, false, None, |found, _| {
+    intent::end_refusal(home, store, op, refusal, false, |found, _| {
         found.with_link(bucket, link)
     })
 }
@@ -216,70 +214,11 @@ pub fn failed(
     refusal: &SdkRefusal,
 ) -> Result<()> {
     let uncertain = refusal.code == "Unknown";
-    intent::end_refusal(
-        home,
-        store,
-        op,
-        refusal,
-        uncertain,
-        None,
-        |found, settled| {
-            let message = attempt_for(settled, refusal);
-            let link = StoreLink::with_attempt(found.link(bucket), file, call, &message);
-            found.with_link(bucket, &link)
-        },
-    )
-}
-
-/// Like [`failed`] for `backup.create`, also recording `Kind::BackupStaged` in
-/// `leftovers` when unstaging failed (or marking `unstaged: true` on an
-/// `Unknown` `op` once staged snapshots are already gone). Answers as
-/// [`failed`] does.
-pub(crate) fn create_failed(
-    home: &Path,
-    store: &str,
-    op: &Op,
-    (bucket, file): (&str, &str),
-    machine: &str,
-    staged_left: bool,
-    refusal: &SdkRefusal,
-) -> Result<()> {
-    let uncertain = refusal.code == "Unknown";
-    let recorded = if uncertain && !staged_left && op.phase() != "check" {
-        Some(op.clone().with_args(with_field(
-            op.args().clone(),
-            "unstaged",
-            SdkValue::Bool(true),
-        )))
-    } else {
-        None
-    };
-    let op = recorded.as_ref().unwrap_or(op);
-    intent::end_refusal(
-        home,
-        store,
-        op,
-        refusal,
-        uncertain,
-        None,
-        |mut found, settled| {
-            let message = attempt_for(settled, refusal);
-            let link = StoreLink::with_attempt(found.link(bucket), file, "create", &message);
-            found = found.with_link(bucket, &link);
-            if staged_left {
-                found = settle::add_leftover(
-                    found,
-                    settle::Leftover {
-                        kind: settle::Kind::BackupStaged,
-                        on: machine.to_owned(),
-                        by: settled.id().to_owned(),
-                        at: now_ms(),
-                    },
-                );
-            }
-            found
-        },
-    )
+    intent::end_refusal(home, store, op, refusal, uncertain, |found, settled| {
+        let message = attempt_for(settled, refusal);
+        let link = StoreLink::with_attempt(found.link(bucket), file, call, &message);
+        found.with_link(bucket, &link)
+    })
 }
 
 /// The attempt error recorded when a gone owner left `op` unsettled.

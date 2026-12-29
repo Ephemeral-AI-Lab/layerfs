@@ -99,7 +99,6 @@ fn transfer(
             phase,
             refusal,
             uncertain,
-            None,
             |record, settled| {
                 let Some(kind) = leftover_kind else {
                     return record;
@@ -205,11 +204,6 @@ fn run(
         at("check", entries_where_held(&home, name))?;
         return Ok(unchanged(name, target));
     }
-    at(
-        "check",
-        handoff::recover_stoppable(&home, name, call, Some(target), Some(&stop_flag))
-            .map_err(|r| stop_check(r, record.sqlite_machine())),
-    )?;
     // first the copy an ended move left, which this call clears
     at(
         "check",
@@ -246,7 +240,6 @@ fn run(
         worker,
         Some(&stop_flag),
         |record| {
-            record.unheld()?;
             if sides(&home, record, target)? != Some((from.clone(), to.clone())) {
                 return Err(refused(
                     "Conflict",
@@ -266,7 +259,6 @@ fn run(
             &op,
             worker.as_ref(),
             Some(related),
-            None,
             Some(&stop_flag),
         )
         .map_err(|r| stop_check(r, Some(&from))),
@@ -277,6 +269,21 @@ fn run(
         settle_stoppable(&home, name, related, op, Some(&stop_flag))
             .map_err(|r| stop_check(r, Some(&from))),
     )?;
+    // Worker retirement clears its whole folder. Host retirement keeps
+    // the home, including any fixed staging slots left by a killed backup.
+    let dir = disk::paths::store_dir(&home, name);
+    for slot in ["backup.staging", "store.sqlite.backup"] {
+        match std::fs::symlink_metadata(dir.join(slot)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            _ => {
+                at(
+                    "check",
+                    crate::backup::jobs::create::clear_staging(&home, name),
+                )?;
+                break;
+            }
+        }
+    }
     stage!("store.move", "AfterCheck", events.stopped());
     phases(
         &home,
@@ -301,7 +308,7 @@ fn held_now(
     let _home = layerfs_home::lock::home::take_stoppable(home, stop)?;
     let _store = crate::admin::record::store::lock_stoppable(home, name, stop)?;
     let record = StoreRecord::of(home, name)?;
-    related.check_idle(home, name, Worker::holder(worker, home, name, &record)?)
+    related.check_idle(home, name, Worker::candidate(worker, home, &record)?)
 }
 
 /// The headroom a target keeps beyond the Store's bytes: at least 1 GiB,
@@ -670,7 +677,7 @@ fn phases(
             snapshot.get("sha256").cloned().unwrap_or_default(),
         ),
         ("heads", snapshot.get("heads").cloned().unwrap_or_default()),
-        ("retired", SdkValue::Bool(false)),
+        ("by", SdkValue::text(op.id())),
     ]);
     stage!("store.move", "BeforeRecord", events.stopped());
     let installed = match target {

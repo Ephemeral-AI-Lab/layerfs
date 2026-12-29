@@ -211,21 +211,36 @@ impl Op {
         show: &str,
         clear: &str,
     ) -> Result<(), SdkRefusal> {
+        self.check_owner(kind, entity, Some((show, clear)))
+    }
+
+    /// Refuse only a live owner. Store recovery handles uncertain outcomes
+    /// separately, so an owner's exit cannot change Busy into Unresolved
+    /// while building the refusal.
+    pub fn blocks_while_running(&self, kind: &str, entity: &str) -> Result<(), SdkRefusal> {
+        self.check_owner(kind, entity, None)
+    }
+
+    fn check_owner(
+        &self,
+        kind: &str,
+        entity: &str,
+        recovery: Option<(&str, &str)>,
+    ) -> Result<(), SdkRefusal> {
         let (name, id, phase, pid) = (self.name(), self.id(), self.phase(), self.pid());
         let shown = match kind {
             "store" => "Store",
             "sandbox" => "Sandbox",
             other => other,
         };
-        let mut refusal = match self.standing() {
-            Standing::Stale => return Ok(()),
-            Standing::Running => refused(
+        let mut refusal = match (self.owner_alive(), recovery) {
+            (true, _) => refused(
                 "Busy",
                 format!(
                     "{shown} {entity} is busy: {name} ({id}, phase {phase}) runs in process {pid}"
                 ),
             ),
-            Standing::Unresolved => refused(
+            (false, Some((show, clear))) if self.uncertain() => refused(
                 "Unresolved",
                 format!(
                     "{shown} {entity} has an unresolved {name} ({id}, phase {phase}): its outcome \
@@ -233,6 +248,7 @@ impl Op {
                      {clear} {entity}`"
                 ),
             ),
+            (false, _) => return Ok(()),
         };
         refusal.detail = SdkValue::map([
             (

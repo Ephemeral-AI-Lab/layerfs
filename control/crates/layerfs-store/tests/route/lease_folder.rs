@@ -84,6 +84,33 @@ fn a_lease_folder_that_cannot_be_made_leaves_no_holder() {
 }
 
 #[test]
+fn admission_keeps_an_operation_that_ended_after_recovery() {
+    use layerfs_home::record::intent::Op;
+    use layerfs_store::admin::record::store::StoreRecord;
+
+    for uncertain in [false, true] {
+        let home = Home::new();
+        let old = Op::begin(intent::RESTORE, "install", SdkValue::Null)
+            .unwrap()
+            .unowned();
+        let old = if uncertain { old.as_uncertain() } else { old };
+        let record = StoreRecord::of(&home.0, "shop")
+            .unwrap()
+            .with("op", old.to_record().clone());
+        record.write(&home.0).unwrap();
+        // Reads can still lease this Store. A remove cannot publish over
+        // the interrupted restore until explicit recovery resolves it.
+        drop(lease::hold(&home.0, "shop").unwrap());
+        let op = Op::begin(intent::REMOVE, "check", SdkValue::Null).unwrap();
+        let error = family::begin(&home.0, "shop", &op, related(), |_| Ok(())).unwrap_err();
+        assert_eq!(error.code, "Busy");
+        assert_eq!(error.detail.get_text("op"), Some(old.id()));
+        let after = StoreRecord::of(&home.0, "shop").unwrap();
+        assert_eq!(after.to_record(), record.to_record());
+    }
+}
+
+#[test]
 fn an_exclusive_operation_runs_in_this_process_once_the_fault_is_repaired() {
     let home = Home::new();
     let (folder, _) = hold_with_a_blocked_folder(&home);

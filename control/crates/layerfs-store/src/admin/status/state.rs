@@ -13,7 +13,6 @@
 //! not be made answers it (`live`).
 use crate::admin::record::intent;
 use crate::admin::record::store::{StoreRecord, StoreRef};
-use layerfs_home::record::intent::Standing;
 use layerfs_home::reply::outcome::shell_word;
 use layerfs_home::reply::state::{Reason, State};
 use layerfs_protocol::sdk::SdkRefusal;
@@ -41,14 +40,11 @@ pub type Machines<'a> = &'a dyn Fn(&Path, &str) -> Result<State>;
 /// Store ops settle into `last_op` and never read `broken` `unresolved`.
 pub fn held(record: &StoreRecord) -> Option<State> {
     let op = record.op()?;
-    match op.standing() {
-        Standing::Running => Some(State::Busy {
-            name: intent::word(op.name()).to_owned(),
-            phase: op.phase().to_owned(),
-            started_ms: op.to_record().get_int("started"),
-        }),
-        Standing::Unresolved | Standing::Stale => None,
-    }
+    op.owner_alive().then(|| State::Busy {
+        name: intent::word(op.name()).to_owned(),
+        phase: op.phase().to_owned(),
+        started_ms: op.started_ms(),
+    })
 }
 
 /// `broken` for `reason` on Store `record`, with its fix: a missing file

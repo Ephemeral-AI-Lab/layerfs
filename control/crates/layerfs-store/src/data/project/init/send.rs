@@ -100,12 +100,6 @@ pub fn log_left(home: &Path, left: &Left<'_>, message: &str) {
     );
 }
 
-/// A fresh copy id: 16 hex digits.
-pub fn new_id() -> Result<String> {
-    let bytes = layerfs_home::record::token::random()?;
-    Ok(layerfs_protocol::sdk::hex(&bytes[..8]))
-}
-
 /// Where copy `id` may stay on `machine` after an uncertain end.
 pub fn left(machine: &str, id: &str) -> String {
     format!("incoming/init-{id} under machine {machine}'s worker root")

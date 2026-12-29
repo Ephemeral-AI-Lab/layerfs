@@ -165,7 +165,7 @@ impl HostServer {
                 ("request_id", SdkValue::text(&held.request_id)),
                 ("state", SdkValue::text("draining")),
             ]);
-            super::connection::reply(&held.stream, &held.request_id, false, Err(refusal));
+            let _ = super::connection::reply(&held.stream, &held.request_id, false, Err(refusal));
             return;
         }
         activity.writes.held += 1;
@@ -257,23 +257,24 @@ impl HostServer {
             Err(refusal) if refusal.code == "Unknown" => Err(self.record_uncertain(held, refusal)),
             other => other,
         };
-        let delivered =
-            super::connection::reply(&held.stream, &held.request_id, held.traced, outcome.clone());
-        // Only an effect the caller may not know is kept: a Commit whose
-        // answer was lost. An uncertain outcome was recorded before its
-        // answer, and a refusal changed nothing.
-        if !delivered && committed(&outcome) {
-            let _ = self.keep(&held.request_id, "undelivered", &held.args, &outcome);
+        let Err(frame) =
+            super::connection::reply(&held.stream, &held.request_id, held.traced, outcome)
+        else {
+            return true;
+        };
+        // A caller killed before reading its ID still needs a discovery
+        // record. Unknown was already recorded before attempting delivery.
+        if let Some(value) = frame.get("ok").filter(|v| super::retained::committed(v)) {
+            self.keep(held, Ok(value));
         }
-        delivered
+        false
     }
 
     /// Records an uncertain outcome before its answer, once. When that
     /// fails, the answer says so (`recorded: false`) and the outcome is
     /// listed for the drain answer.
     fn record_uncertain(&self, held: &Held, mut refusal: SdkRefusal) -> SdkRefusal {
-        let outcome = Err(refusal.clone());
-        let recorded = self.keep(&held.request_id, "uncertain", &held.args, &outcome);
+        let recorded = self.keep(held, Err(&refusal));
         refusal.detail =
             layerfs_home::disk::with_field(refusal.detail, "recorded", SdkValue::Bool(recorded));
         if !recorded {
@@ -316,20 +317,24 @@ impl HostServer {
             ));
         }
         let mut reader = StreamReader::new(&held.stream);
-        crate::admin::host_worker::stream::serve(&self.home, &held.args, &mut reader)
+        crate::admin::host_worker::stream::serve(
+            &self.home,
+            &held.args,
+            &held.request_id,
+            &mut reader,
+        )
     }
 
     /// Writes one outcome's record, one attempt; on failure the outcome
     /// goes to the worker log, without content, and false is returned.
-    fn keep(&self, request_id: &str, kind: &str, args: &SdkValue, outcome: &Outcome) -> bool {
-        let Err(error) =
-            crate::admin::host_worker::retained::keep(&self.home, request_id, kind, args, outcome)
-        else {
+    fn keep(&self, held: &Held, outcome: Result<&SdkValue, &SdkRefusal>) -> bool {
+        let (request_id, args) = (&held.request_id, &held.args);
+        let Err(error) = super::retained::keep(&self.home, request_id, args, outcome) else {
             return true;
         };
-        let refusal = outcome.as_ref().err();
+        let refusal = outcome.err();
         log(&format!(
-            "could not keep the {kind} outcome of write {request_id} on {}/{} (path {}): {}; outcome {} {}",
+            "could not keep the outcome of write {request_id} on {}/{} (path {}): {}; outcome {} {}",
             args.get_text("store").unwrap_or_default(),
             args.get_text("project").unwrap_or_default(),
             args.get("fields")
@@ -351,12 +356,6 @@ impl Drop for Running<'_> {
     fn drop(&mut self) {
         self.0.lock().writes.running -= 1;
     }
-}
-
-fn committed(outcome: &Outcome) -> bool {
-    outcome
-        .as_ref()
-        .is_ok_and(|answer| answer.get_text("kind") == Some("Committed"))
 }
 
 /// Host worker write switch (S2.2): while the home's

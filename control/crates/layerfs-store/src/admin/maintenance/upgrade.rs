@@ -51,7 +51,7 @@ type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// The worker op that upgrades a sqlite Store on that machine:
 /// `{ store, store_record, op }`; its phases go out as events.
-pub const WORKER_OP: &str = "store.upgrade";
+pub const WORKER_OP: &str = "store.upgrade_fenced";
 /// The worker op that cancels a running upgrade there: `{ op }`.
 pub const CANCEL_OP: &str = "store.cancel";
 /// The worker op that reads a sqlite Store's format there: `{ store }`.
@@ -105,12 +105,8 @@ pub fn upgrade_with(
         return Err(stopped(Some("check"), false, where_machine.as_deref()));
     }
     let stop_flag = events.stop().share();
-    let initial_where = crate::admin::record::store::sqlite_machine(home, store);
-    // read before the locks only to refuse early with nothing written: a
-    // stopped machine is `Unavailable`, naming its start
-    handoff::recover_stoppable(home, store, intent::UPGRADE, None, Some(&stop_flag))
-        .map_err(|r| stop_as(initial_where.as_deref(), r))?;
     let seen = StoreRecord::of(home, store)?;
+    seen.admit_machine(home)?;
     let postgres = matches!(seen.store_ref()?, StoreRef::Postgres { .. });
     if let Executor::Worker(mut worker) = executor::plan(home, seen.store_ref()?)? {
         worker.ready()?;
@@ -127,7 +123,7 @@ pub fn upgrade_with(
     let op = Op::begin(intent::UPGRADE, "check", SdkValue::Null)?;
     // the record as re-read under the locks decides everything after:
     // where the run goes, the URL and schema, the session closed
-    let check = |record: &StoreRecord| record.unheld().map(|()| record.clone());
+    let check = |record: &StoreRecord| record.require_settled().map(|()| record.clone());
     let (record, worker) = if postgres {
         (
             crate::backend::postgresql::family::begin(home, store, &op, related, check)?,
@@ -152,7 +148,6 @@ pub fn upgrade_with(
         &op,
         worker.as_ref(),
         Some(related),
-        None,
         Some(&stop_flag),
     )
     .map_err(|r| stop_as(where_machine.as_deref(), r))?;
@@ -310,7 +305,6 @@ impl Run<'_> {
                     &self.op,
                     &refusal,
                     unknown,
-                    None,
                     |record, _| record,
                 );
                 Err(intent::with_settle(refusal, ended))
@@ -668,24 +662,7 @@ pub fn in_worker(
         ));
     }
     crate::admin::open::close::close(&file)?;
-    let users = lease::users_lock(root, store, true)?;
-    // Persist admission before conversion. A free lock alone cannot tell a
-    // completed request from one still waiting to enter this worker.
-    users.remember(&upgrade_receipt(op))?;
-    let holders = lease::holders(root, store)?;
-    if !holders.is_empty() || lease::held_here(root, store) {
-        let mut pids: Vec<String> = holders.iter().map(u32::to_string).collect();
-        if pids.is_empty() {
-            pids.push(std::process::id().to_string());
-        }
-        return Err(refused(
-            "InUse",
-            format!(
-                "Store {store} is open on that machine in process(es) {}",
-                pids.join(", ")
-            ),
-        ));
-    }
+    let _users = lease::exclusive(root, store, lease::Access::Upgrade(upgrade_receipt(op)))?;
     crate::admin::maintenance::compact::refuse_while_running(&file, store)?;
     let _lease = lease::hold_locked(root, store)?;
     let running = Running::register(op)?;

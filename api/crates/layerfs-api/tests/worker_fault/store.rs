@@ -338,6 +338,9 @@ fn a_send_unknown_records_init_staged_and_compact_cleans_it() {
         }),
         "expected init_staged leftover in StoreRecord: {visible:?}"
     );
+    let staged = visible.iter().find(|l| l.kind == "init_staged").unwrap();
+    let id = staged.by.as_deref().unwrap().strip_prefix("op-").unwrap();
+    assert_eq!(staged.copy.as_deref(), Some(id));
     assert!(!paths::project_dir(&placed.root, "shop", "web").exists());
 
     // `OpFault::Panic` was consumed by the failed `project.stage`; `store.compact` cleans it up.

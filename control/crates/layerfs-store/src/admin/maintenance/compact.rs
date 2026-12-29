@@ -5,10 +5,9 @@
 //! client reads the Store as `busy` while it runs (call surface 2.0): a
 //! marker beside the run's own record, written once the Store is this
 //! call's to compact, unchanged during progress and dropped when the run
-//! settled. A run that left its own record (its reply was lost, or a
-//! residue stayed) keeps the marker with no owner (`uncertain: true`), and
+//! settled. A lost reply keeps the marker unowned (`uncertain: true`), and
 //! a crash leaves the same; read-only calls read `ready` (compaction
-//! residue only warns in `store.doctor`), while the next call that takes the
+//! artifacts are the engine’s responsibility), while the next call that takes the
 //! record for an operation (or `store.compact`) settles it into `last_op`. The marker refuses
 //! nothing: the Store's own admission decides what runs beside a
 //! compaction, as before.
@@ -151,10 +150,9 @@ impl<'a> Marker<'a> {
         }
     }
 
-    /// The marker goes when the run settled (`left` false), and stays,
-    /// uncertain (`intent::leave`), when the run's own record may still
-    /// carry residue; `clear_leftover` removes any `compaction` residue
-    /// once confirmed absent.
+    /// The engine owns all residue. Keep the marker only for an uncertain
+    /// refusal. Older homes may still carry a duplicate leftover, which a
+    /// clean engine report retires without a second status request.
     fn settle(&mut self, left: bool, clear_leftover: bool, outcome: &Outcome) {
         let remove_compaction = |record: StoreRecord| {
             if clear_leftover {
@@ -166,41 +164,19 @@ impl<'a> Marker<'a> {
         if let Some(op) = self.op.clone() {
             let (home, store, op) = (self.home, self.store, &op);
             let ended = match outcome {
-                Ok(_) if !left => intent::finish_with(home, store, op, remove_compaction),
-                Ok(_) => intent::leave(home, store, op, "the compaction left a residue"),
+                Ok(_) => intent::finish_with(home, store, op, remove_compaction),
                 Err(refusal) => {
-                    let stopped = refusal.code == "Stopped";
-                    let uncertain = left && refusal.code != "Busy" && !stopped;
-                    intent::end_refusal(
-                        home,
-                        store,
-                        op,
-                        refusal,
-                        uncertain,
-                        None,
-                        |next, settled| {
-                            if stopped && left {
-                                let on = next.machine().unwrap_or_else(|_| "postgresql".to_owned());
-                                settle::add_leftover(
-                                    next,
-                                    settle::Leftover {
-                                        kind: settle::Kind::Compaction,
-                                        on,
-                                        by: settled.id().to_owned(),
-                                        at: settled.started_ms().unwrap_or(0),
-                                    },
-                                )
-                            } else {
-                                remove_compaction(next)
-                            }
-                        },
-                    )
+                    let uncertain = refusal.code == "Unknown"
+                        || (left && !matches!(refusal.code.as_str(), "Busy" | "Stopped"));
+                    intent::end_refusal(home, store, op, refusal, uncertain, |next, _| {
+                        remove_compaction(next)
+                    })
                 }
             };
             self.note(ended);
             return;
         }
-        let succeeded = outcome.is_ok() && !left;
+        let succeeded = outcome.is_ok();
         if !clear_leftover && !succeeded {
             return;
         }
@@ -221,25 +197,14 @@ impl<'a> Marker<'a> {
     }
 }
 
-/// Decides an interrupted compaction `op` from `<store>.compact-op` or PG
-/// `gc_op` without holding the Store lock, recording `Compaction` when
-/// artifacts remain. A run the engine reports `busy` still runs (S3). On the
+/// Read the engine's status for liveness and phase. Only the engine
+/// adopts the interrupted rebuild and accounts for its artifacts. On the
 /// lease and mount paths ([`Reach::Records`]) only a Store whose calls run in
 /// this process is read: a worker or a PostgreSQL server cannot tell there,
 /// and the next write call settles it (D2).
 pub(crate) fn settle(home: &Path, record: &StoreRecord, op: &Op, reach: Reach) -> settle::Decided {
     let store = record.name();
-    let settled = |has_residue: bool, on: String, phase: Option<&str>| {
-        let left = if has_residue {
-            vec![settle::Leftover {
-                kind: settle::Kind::Compaction,
-                on,
-                by: op.id().to_owned(),
-                at: op.started_ms().unwrap_or(0),
-            }]
-        } else {
-            Vec::new()
-        };
+    let settled = |phase: Option<&str>| {
         let record = match phase {
             Some(phase) => record.clone().with(
                 layerfs_home::record::intent::FIELD,
@@ -249,7 +214,7 @@ pub(crate) fn settle(home: &Path, record: &StoreRecord, op: &Op, reach: Reach) -
         };
         Ok(Decision::Before(Settled {
             record,
-            left,
+            left: Vec::new(),
             projects: None,
         }))
     };
@@ -263,7 +228,7 @@ pub(crate) fn settle(home: &Path, record: &StoreRecord, op: &Op, reach: Reach) -
     };
     let store_ref = record.store_ref()?;
     match store_ref {
-        StoreRef::Sqlite { machine, .. } => {
+        StoreRef::Sqlite { .. } => {
             let mut on = match executor::plan(home, store_ref) {
                 Ok(on) => on,
                 Err(refusal) => return Ok(Decision::CannotTell(refusal)),
@@ -280,8 +245,7 @@ pub(crate) fn settle(home: &Path, record: &StoreRecord, op: &Op, reach: Reach) -
                 .filter(|phase| layerfs_persistence::SQLITE_COMPACT_PHASES.contains(phase));
             match status.get_text("state") {
                 Some("busy") => running(),
-                Some("unresolved") => settled(true, machine.to_owned(), phase),
-                _ => settled(false, machine.to_owned(), phase),
+                _ => settled(phase),
             }
         }
         StoreRef::Postgres { .. } => {
@@ -291,7 +255,7 @@ pub(crate) fn settle(home: &Path, record: &StoreRecord, op: &Op, reach: Reach) -
             let url = crate::admin::record::store::url(record)?;
             match layerfs_persistence::postgresql_compact_status(&url, postgresql::connect::SCHEMA)
             {
-                Ok(None) => settled(false, "postgresql".to_owned(), None),
+                Ok(None) => settled(None),
                 Ok(Some(pg_op)) => {
                     let status = pg_op.status();
                     let phase = layerfs_persistence::POSTGRES_COMPACT_PHASES
@@ -299,8 +263,7 @@ pub(crate) fn settle(home: &Path, record: &StoreRecord, op: &Op, reach: Reach) -
                         .then_some(status.phase.as_str());
                     match status.state {
                         "busy" => running(),
-                        "unresolved" => settled(true, "postgresql".to_owned(), phase),
-                        _ => settled(false, "postgresql".to_owned(), phase),
+                        _ => settled(phase),
                     }
                 }
                 // the server's own error, never `Busy` (N10)
@@ -338,6 +301,13 @@ fn unanswered(
     refusal
 }
 
+/// A zero-byte artifact or a missing field is not proof of cleanup.
+fn clean_report(report: &SdkValue) -> bool {
+    report.get("residue_bytes") == Some(&SdkValue::Int(0))
+        && matches!(report.get("residue_artifacts"), Some(SdkValue::List(items)) if items.is_empty())
+        && report.get("residue_reason") == Some(&SdkValue::Null)
+}
+
 /// `store.compact(store)`: reclaim one Store's dead bytes, answering
 /// the report ([`crate::admin::maintenance::compact_report::compact_report`]). Each phase is sent to
 /// `events` as `{ phase, done, total }` — SQLite's `build` reports byte counts
@@ -370,9 +340,6 @@ pub fn compact_with(
             r
         }
     };
-    handoff::recover_stoppable(&home, store, intent::COMPACT, None, Some(&stop_flag))
-        .map_err(map_stop)
-        .inspect_err(note_refusal)?;
     let caller = crate::admin::record::leftovers::Caller::before(related);
     crate::admin::record::leftovers::clean(&home, store, caller, Some(&stop_flag))
         .map_err(map_stop)
@@ -393,25 +360,27 @@ pub fn compact_with(
     let executor = match (planned, &fenced) {
         (Ok(executor), _) => executor,
         (Err(refusal), None) => return Err(refusal),
-        (Err(refusal), Some((op, previous))) => {
-            let restored =
-                intent::replace(&home, store, op.id(), previous.as_ref()).map_err(|cause| {
-                    op.end_in_process();
-                    intent::unended(store, op, &cause)
-                });
+        (Err(refusal), Some(op)) => {
+            let restored = intent::clear(&home, store, op).map_err(|cause| {
+                op.end_in_process();
+                intent::unended(store, op, &cause)
+            });
             return Err(intent::with_settle(refusal, restored));
         }
     };
     // The marker is this home's, whichever machine runs the rebuild: it is
     // written here, beside the caller's record, never under a worker's root.
     let marker = match fenced {
-        Some((op, _)) => Marker::of(&home, store, Some(op)),
+        Some(op) => Marker::of(&home, store, Some(op)),
         None => Marker::begin(&home, store),
     };
     let (outcome, left, clear_leftover) = match executor {
         Executor::Local => {
             let outcome = compact_sqlite(&home, events, (store, IN_THIS_PROCESS), &record);
-            // the run's own record beside the Store says whether it settled
+            if let Ok(report) = &outcome {
+                let clean = clean_report(report);
+                return marker.end(false, clean, outcome);
+            }
             let path = paths::store_file(&home, store);
             let left = layerfs_persistence::compact_op_status(&path).is_some();
             (outcome, left, !left)
@@ -442,20 +411,12 @@ pub fn compact_with(
                 &stop_flag,
                 &mut |event| events.event(event),
             );
-            // the worker's record is not readable here: a lost answer, or a
-            // run that reports a residue, leaves the outcome unresolved
-            let left = match &outcome {
-                Ok(report) => report.get_int("residue_bytes").unwrap_or(0) > 0,
-                Err(refusal) => refusal.code == "Unknown",
-            };
-            let clear_leftover = outcome.is_ok() && !left;
-            (outcome, left, clear_leftover)
+            let clean = outcome.as_ref().is_ok_and(clean_report);
+            (outcome, false, clean)
         }
     };
     marker.end(left, clear_leftover, outcome)
 }
-
-type CompactFence = (Op, Option<Op>);
 
 /// Pin the record and fence local cache admission in the same transaction.
 /// A live host cache releases its exact lease behind the exclusive close phase.
@@ -463,25 +424,19 @@ fn prepare_compaction(
     home: &Path,
     name: &str,
     stop: Option<&AtomicBool>,
-) -> Result<(lease::Lease, StoreRecord, Option<CompactFence>), SdkRefusal> {
-    handoff::recover_stoppable(home, name, intent::COMPACT, None, stop)?;
+) -> Result<(lease::Lease, StoreRecord, Option<Op>), SdkRefusal> {
     let initial = StoreRecord::of(home, name)?;
     let worker = handoff::observe(home, &initial);
-    let (lease, record, op, previous, close_worker) = {
+    let (lease, record, op, close_worker) = {
         let _store = store::lock_stoppable(home, name, stop)?;
         let record = StoreRecord::of(home, name)?;
         record.admit_machine(home)?;
         record.unblocked()?;
+        handoff::check_fence(&record)?;
         if !handoff::local(home, &record)? {
             return Ok((lease::claim_unblocked_locked(home, name)?, record, None));
         }
-        let previous = record.op();
-        if previous
-            .as_ref()
-            .is_some_and(|op| op.standing() == layerfs_home::record::intent::Standing::Running)
-        {
-            record.unheld()?;
-        }
+        record.require_settled()?;
         let verified = Worker::holder(worker.as_ref(), home, name, &record)?;
         let unmatched = lease::unmatched_host_workers(home, name, verified)?;
         if !unmatched.is_empty() {
@@ -515,10 +470,10 @@ fn prepare_compaction(
             fenced.to_record().clone(),
         );
         record.write(home)?;
-        (lease, record, op, previous, close_worker)
+        (lease, record, op, close_worker)
     };
-    handoff::finish_stoppable(home, name, &op, close_worker, None, previous.as_ref(), stop)?;
-    Ok((lease, record, Some((op, previous))))
+    handoff::finish_stoppable(home, name, &op, close_worker, None, stop)?;
+    Ok((lease, record, Some(op)))
 }
 
 /// The worker operation that compacts a sqlite Store on its machine.
@@ -821,8 +776,12 @@ fn compact_postgresql(
             store, &receipt,
         ))
     })();
-    // the Store's own `gc_op` row says whether the run settled; when the
-    // server cannot say, only a lost reply leaves the outcome unknown
+    // The receipt is specific to this run. A new connection might
+    // already see a different owner's gc_op after the key was released.
+    if let Ok(report) = &outcome {
+        let clean = clean_report(report);
+        return marker.end(false, clean, outcome);
+    }
     let (left, clear_leftover) = match layerfs_persistence::postgresql_compact_status(&url, schema)
     {
         Ok(None) => (false, true),
@@ -830,10 +789,7 @@ fn compact_postgresql(
         Err(error) => {
             let unread = refused("Unavailable", format!("its run could not be read: {error}"));
             marker.note::<()>(Err(unread));
-            (
-                matches!(&outcome, Err(refusal) if refusal.code == "Unknown"),
-                false,
-            )
+            (false, false)
         }
     };
     marker.end(left, clear_leftover, outcome)

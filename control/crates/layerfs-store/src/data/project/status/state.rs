@@ -12,7 +12,6 @@ use crate::data::project::delete::run::Intent;
 use crate::data::project::frame::ListedProject;
 use crate::data::project::record::intent::{DELETE, INIT};
 use crate::data::project::record::project::ProjectRecord;
-use layerfs_home::record::intent::Standing;
 use layerfs_home::reply::outcome::refused;
 use layerfs_home::reply::outcome::shell_word;
 use layerfs_home::reply::outcome::FIX;
@@ -40,17 +39,15 @@ pub fn unresolved(store: &str, name: &str) -> State {
 /// gone owner's certain delete holds nothing.
 pub fn held(store: &str, name: &str, record: &ProjectRecord) -> Option<State> {
     let op = record.op()?;
-    match (op.standing(), op.name()) {
-        (Standing::Running, INIT | DELETE) => Some(State::Busy {
+    match op.name() {
+        INIT | DELETE if op.owner_alive() => Some(State::Busy {
             name: op.word().to_owned(),
             phase: op.phase().to_owned(),
             started_ms: op.started_ms(),
         }),
-        (Standing::Running, _) | (Standing::Stale, DELETE) => None,
-        // An Init can publish after we read the record or the Store's
-        // list. Neither is proof that only a home entry would be deleted.
-        (_, INIT) => Some(State::broken(Reason::Unresolved, None)),
-        (Standing::Unresolved, DELETE) => Some(unresolved(store, name)),
+        // An abandoned Init may already have published a live project.
+        INIT => Some(State::broken(Reason::Unresolved, None)),
+        DELETE if op.uncertain() => Some(unresolved(store, name)),
         _ => None,
     }
 }
