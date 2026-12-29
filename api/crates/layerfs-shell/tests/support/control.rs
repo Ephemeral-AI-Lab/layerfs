@@ -29,7 +29,11 @@ mod windows {
     pub(super) fn run() {
         let end = Instant::now() + Duration::from_secs(12);
         let mut input = io::stdin().lock().lines();
-        let action = input.next().unwrap().unwrap();
+        let request = input.next().unwrap().unwrap();
+        let (stock, action) = match request.strip_prefix("windows-") {
+            Some(s) => (true, s),
+            None => (false, request.as_str()),
+        };
         let path = std::env::current_exe().unwrap();
         let bin = path.parent().unwrap();
         if action == "unsupported" {
@@ -39,7 +43,7 @@ mod windows {
             println!("unsupported 1 opened 0");
             return;
         }
-        if matches!(action.as_str(), "close" | "listing" | "local") {
+        if matches!(action, "close" | "listing" | "local") {
             let total = if action == "listing" { 50_000 } else { 1 };
             let entries = (0..total).map(|index| Entry {
                 name: format!("item-{index:05}.txt"),
@@ -51,6 +55,11 @@ mod windows {
                 Directory::from_listing(bin, &private, rows).unwrap()
             } else {
                 Directory::open(bin, &private, entries).unwrap()
+            };
+            let owner = if stock {
+                owner.with_windows_view()
+            } else {
+                owner
             };
             let mut observations = 0;
             owner
@@ -81,7 +90,7 @@ mod windows {
             String::new()
         };
         assert!(matches!(
-            action.as_str(),
+            action,
             "batch" | "rename" | "unknown" | "cancel" | "conflict" | "reuse"
         ));
         let mut rows = String::new();
@@ -121,7 +130,7 @@ mod windows {
         let mut spec = view.0.stdin.take().unwrap();
         writeln!(
             spec,
-            "{}\n{action}\n{from}\n{to}",
+            "{}\n{request}\n{from}\n{to}",
             owner.marker().to_str().unwrap()
         )
         .unwrap();

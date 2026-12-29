@@ -3,8 +3,10 @@
 **Experimental, opt-in, x64 Windows.** A controller holding a writable
 [Windows UNC attachment](../../../docs/architecture/api/sdk/windows-nfs.md)
 can present one directory in a foreground window. Select an item, press
-**F2**, edit and press **Enter**. **Esc** cancels. For files the initial selection leaves the
-last suffix intact. A directory name is selected in full.
+**F2**, edit and press **Enter**. **Esc** cancels. The example below
+asks Windows for its default folder view and label editor (DefView).
+The controller can also keep the component's own view, which initially
+selects a file's base name or the entire name of a directory.
 
 Opening the ordinary NFS path in File Explorer still uses the Windows
 filesystem handler and may report error 17. This package does not install a
@@ -61,7 +63,7 @@ pub fn rename_window(
 ) -> io::Result<()> {
     let rows = fs::read_dir(parent)
         .map_err(|e| io::Error::new(e.kind(), "directory unavailable"))?;
-    let view = Directory::from_listing(binaries, scratch, rows)?;
+    let view = Directory::from_listing(binaries, scratch, rows)?.with_windows_view();
     view.show(|old, new| {
         let from = parent.join(old);
         let to = parent.join(new);
@@ -74,6 +76,12 @@ pub fn rename_window(
 }
 ```
 
+- With `with_windows_view()`, Windows provides F2 and the editor.
+  The host waits for the empty marker's initial enumeration. It fills
+  the view with the controller's snapshot once. Only Enter on a focused
+  editor with a single matching selection can submit. An unavailable
+  view or an uncertain update ends the operation without switching
+  modes. Omitting this method selects the component's own editor.
 - `Directory::open` also accepts a complete snapshot of ordinary files and
   directories from the controller. `show_while` lets the controller withdraw
   the view, for example when it loses the daemon. Its first callback must be
@@ -112,9 +120,12 @@ python -B api/crates/layerfs-shell/tests/check_windows.py --checks "$out/checks"
 
 The last command requires an isolated, non-administrator Windows **session
 0** test fixture. Its test host accepts simulated input only inside its
-own focused child windows. It checks file and folder edits, invalid input,
+own focused child windows. It checks both views, the Windows rename
+command, file and folder edits, invalid input,
 selection identity, cancellation, occupied targets, lost answers and
-controller closure. Its 50,000 names are a generated snapshot. These are
+controller closure and the withdrawal of rename permission after an
+uncertain outcome. Each view also opens and closes a generated 50,000-item
+snapshot. These are
 component checks without a live mount or a desktop Explorer process.
 The [NFS controller checks](../../../docs/architecture/api/sdk/windows-nfs.md)
 cover separate host and Store prerequisites.

@@ -3,7 +3,7 @@
 #include <io.h>
 int serve();
 namespace {
-int display() {
+int display(bool useDefault) {
     if (GetFileType(GetStdHandle(STD_INPUT_HANDLE)) != FILE_TYPE_PIPE ||
         _setmode(_fileno(stdin), _O_BINARY) == -1)
         return 64;
@@ -21,7 +21,7 @@ int display() {
     if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, data, -1, path, MAX_PATH))
         return 10;
     Host window;
-    auto code = window.open(path);
+    auto code = window.open(path, useDefault);
     if (code)
         return code;
     if (GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) == FILE_TYPE_PIPE) {
@@ -42,13 +42,14 @@ int wmain(int argc, wchar_t** argv) {
             return 76;
         }
     }
-    if (wstring_view(argv[1]) != L"--view")
+    const bool useDefault = wstring_view(argv[1]) == L"--defview";
+    if (!useDefault && wstring_view(argv[1]) != L"--view")
         return 64;
     if (FAILED(OleInitialize(nullptr)))
         return 27;
     int code = 28;
     try {
-        code = display();
+        code = display(useDefault);
     } catch (...) {
         code = 28;
     }

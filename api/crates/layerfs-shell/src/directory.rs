@@ -31,6 +31,7 @@ pub struct Directory {
     records: Receiver<Record>,
     names: BTreeMap<String, String>,
     finished: bool,
+    windows_view: bool,
 }
 impl Directory {
     /// Prepare a view from an authoritative listing. Both paths must be absolute
@@ -112,7 +113,17 @@ impl Directory {
             records,
             names,
             finished: false,
+            windows_view: false,
         })
+    }
+
+    /// Ask Windows to provide the default Shell folder view and F2 editor
+    /// in the foreground host. Applies to show and show_while only. Failure
+    /// to create the view ends the call. Opening an ordinary path in Explorer
+    /// still uses the system filesystem handler.
+    pub fn with_windows_view(mut self) -> Self {
+        self.windows_view = true;
+        self
     }
 
     /// The private marker for a native host that activates this folder. Give it
@@ -201,7 +212,12 @@ impl Directory {
         if self.finished {
             return Err(uncertain());
         }
-        let mut view = Owned(command(&self.bin)?.arg("--view").spawn()?);
+        let mode = if self.windows_view {
+            "--defview"
+        } else {
+            "--view"
+        };
+        let mut view = Owned(command(&self.bin)?.arg(mode).spawn()?);
         let mut path = view.0.stdin.take().ok_or_else(invalid)?;
         writeln!(path, "{}", self.marker.to_str().ok_or_else(invalid)?)?;
         path.flush()?;

@@ -78,7 +78,7 @@ def main():
         and unsupported.stdout.splitlines() == [b"unsupported 1 opened 0"]
     )
     assert not list((work / "unsupported").glob("LayerFS-*"))
-    for case, count in [("close", 1), ("listing", 50_000)]:
+    for case, count in [("close", 1), ("listing", 50_000), ("windows-close", 1), ("windows-listing", 50_000)]:
         close = run(case, "shellcheck.exe", [], [case])
         expected = [f"opened 1 closed 1 edits 0 rows {count}".encode("ascii")]
         assert close.returncode == 0 and not close.stderr and close.stdout.splitlines() == expected
@@ -88,48 +88,59 @@ def main():
         flush=True,
     )
 
-    for kind in ("F", "D"):
-        src, dst = ("plan.txt", "annual plan.txt") if kind == "F" else ("draft.v2", "final.v2")
-        for action in ("batch", "reuse", "unknown", "cancel", "conflict"):
-            case = f"{kind}-{action}"
-            spec = [action, src, dst]
-            rows = [f"{kind} {src}", f"{kind} second"]
-            answers = []
-            expected = []
-            ok = 0
-            if action == "batch":
-                spec.append("occupied")
-                rows.append("F occupied")
-                answers.append("exists")
-                expected.extend(["rename", src, "occupied"])
-            if action == "conflict":
-                rows.append(f"{kind} {dst}")
-                answers.append("exists")
-            if action != "cancel":
-                expected.extend(["rename", src, dst])
-            if action in ("batch", "reuse"):
-                answers.append("renamed")
-                ok = 1
-            if action == "reuse":
-                answers.extend(["renamed", "renamed"])
-                expected.extend(["rename", dst, src, "rename", "second", dst])
-                ok = 3
-            requests = len(expected) // 3
-            expected.append(f"done {len(rows)} {requests} {ok}")
-            result = run(case, "shellcheck.exe", [], [*spec, *rows, ".", *answers])
-            assert result.returncode == 0, (case, result.returncode)
-            assert result.stdout.decode("ascii").splitlines() == expected, case
-            assert b"browser=1 f2=1 foreign=1 modal=0 checked=1" in result.stderr, case
-            assert b"view=0 adapter=1 closed=1" in result.stderr, case
-            assert b"click=1 resized=1" in result.stderr
-            if action == "batch":
-                assert b"blur=1" in result.stderr
-            if kind == "F":
-                assert b"base_only=1" in result.stderr
-            if action == "reuse":
-                assert b"stale_rejected=1" in result.stderr
-            markers(case)
-            print("CHECK views", kind, action, len(rows), requests, ok, flush=True)
+    for system in (False, True):
+        for kind in ("F", "D"):
+            src, dst = ("plan.txt", "annual plan.txt") if kind == "F" else ("draft.v2", "final.v2")
+            for action in ("batch", "reuse", "unknown", "cancel", "conflict"):
+                key = "windows-" if system else ""
+                case = f"{key}{kind}-{action}"
+                spec = [key + action, src, dst]
+                rows = [f"{kind} {src}", f"{kind} second"]
+                answers = []
+                expected = []
+                ok = 0
+                if action == "batch":
+                    spec.append("occupied")
+                    rows.append("F occupied")
+                    answers.append("exists")
+                    expected.extend(["rename", src, "occupied"])
+                if action == "conflict":
+                    rows.append(f"{kind} {dst}")
+                    answers.append("exists")
+                if action != "cancel":
+                    expected.extend(["rename", src, dst])
+                if action in ("batch", "reuse"):
+                    answers.append("renamed")
+                    ok = 1
+                if action == "reuse":
+                    answers.extend(["renamed", "renamed"])
+                    expected.extend(["rename", dst, src, "rename", "second", dst])
+                    ok = 3
+                requests = len(expected) // 3
+                expected.append(f"done {len(rows)} {requests} {ok}")
+                result = run(case, "shellcheck.exe", [], [*spec, *rows, ".", *answers])
+                if result.returncode != 0:
+                    diagnostic = result.stderr.splitlines()[0] if result.stderr else b""
+                    raise AssertionError((case, result.returncode, diagnostic[:220]))
+                assert result.stdout.decode("ascii").splitlines() == expected, case
+                assert b"view=0 adapter=1 closed=1" in result.stderr, case
+                if system:
+                    assert b"defview=1 dorename=1 unarmed=0" in result.stderr, case
+                    assert b"f2=1 modal=0 checked=1" in result.stderr, case
+                    if action == "batch":
+                        assert b"invalid=5 occupied=1" in result.stderr, case
+                    assert b"blur=1 repeated=0" in result.stderr, case
+                else:
+                    assert b"browser=1 f2=1 foreign=1 modal=0 checked=1" in result.stderr, case
+                    assert b"click=1 resized=1" in result.stderr
+                    if action == "batch":
+                        assert b"blur=1" in result.stderr
+                    if kind == "F":
+                        assert b"base_only=1" in result.stderr
+                if action == "reuse":
+                    assert b"stale_rejected=1" in result.stderr
+                markers(case)
+                print("CHECK views", kind, key + action, len(rows), requests, ok, flush=True)
 
 
 if __name__ == "__main__":

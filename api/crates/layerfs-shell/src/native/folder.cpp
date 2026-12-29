@@ -1,6 +1,7 @@
 // LayerFS in-process Shell folder. No process launch, credentials or file mutation here.
 #include "client.h"
 #include <propvarutil.h>
+#include <atomic>
 namespace {
 LONG live = 0;
 LONG locks = 0;
@@ -223,12 +224,23 @@ struct Listing final : IEnumIDList, Counted {
 #include "medium.h"
 #include "operation.h"
 #include "view.h"
-struct Directory final : IShellFolder2, IPersistFolder2, IItemNameLimits, IFolderEdit, Counted {
+#include "defview.h"
+struct Directory final : IShellFolder2,
+                         IPersistFolder2,
+                         IItemNameLimits,
+                         IFolderEdit,
+                         IWindowsView,
+                         IShellFolderViewCB,
+                         Counted {
     Catalog listing;
     COUNTED_REFS
     PIDLIST_ABSOLUTE here = nullptr;
     wchar_t marker[39]{};
     bool linked = false;
+    bool populated = false;
+    std::atomic<bool> enumerated{false};
+    DWORD uiThread = 0;
+    NativeInput* pendingEdit = nullptr;
     ~Directory() { CoTaskMemFree(here); }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override {
         if (!out)
@@ -238,6 +250,10 @@ struct Directory final : IShellFolder2, IPersistFolder2, IItemNameLimits, IFolde
             *out = static_cast<IPersistFolder2*>(this);
         else if (id == IID_IUnknown || id == IID_IShellFolder || id == IID_IShellFolder2)
             *out = static_cast<IShellFolder2*>(this);
+        else if (id == IID_IShellFolderViewCB)
+            *out = static_cast<IShellFolderViewCB*>(this);
+        else if (id == __uuidof(IWindowsView))
+            *out = static_cast<IWindowsView*>(this);
         else if (id == __uuidof(IFolderEdit))
             *out = static_cast<IFolderEdit*>(this);
         else if (id == IID_IItemNameLimits)
@@ -391,12 +407,7 @@ struct Directory final : IShellFolder2, IPersistFolder2, IItemNameLimits, IFolde
             cmp = x.folder ? -1 : 1;
         return MAKE_HRESULT(SEVERITY_SUCCESS, 0, static_cast<USHORT>((cmp > 0) - (cmp < 0)));
     }
-    HRESULT STDMETHODCALLTYPE CreateViewObject(HWND, REFIID riid, void** out) override {
-        if (!out)
-            return E_POINTER;
-        *out = nullptr;
-        if (riid != IID_IShellView)
-            return E_NOINTERFACE;
+    HRESULT connectView() {
         if (!here || linked)
             return E_ACCESSDENIED;
         linked = true;
@@ -412,6 +423,100 @@ struct Directory final : IShellFolder2, IPersistFolder2, IItemNameLimits, IFolde
         } catch (...) {
             return E_OUTOFMEMORY;
         }
+        return S_OK;
+    }
+    // The private host chooses the view before attaching. Never switch modes
+    // after a failed activation or bind a second client to this directory.
+    HRESULT STDMETHODCALLTYPE CreateDefault(IShellView** out) override {
+        if (!out)
+            return E_POINTER;
+        *out = nullptr;
+        if (auto hr = connectView(); hr != S_OK)
+            return hr;
+        uiThread = GetCurrentThreadId();
+        SFV_CREATE spec{};
+        spec.cbSize = sizeof(spec);
+        spec.pshf = this;
+        spec.psfvcb = this;
+        return SHCreateShellFolderView(&spec, out);
+    }
+
+    HRESULT STDMETHODCALLTYPE MessageSFVCB(UINT msg, WPARAM, LPARAM) override {
+        if (msg != SFVM_BACKGROUNDENUMDONE)
+            return E_NOTIMPL;
+        enumerated = true;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Ready() override { return enumerated ? S_OK : S_FALSE; }
+
+    bool bound(IShellView* view, ComPtr<IFolderView2>& rows) {
+        ComPtr<IShellFolder> source;
+        return uiThread == GetCurrentThreadId() && view &&
+               SUCCEEDED(view->QueryInterface(IID_PPV_ARGS(&rows))) && rows &&
+               SUCCEEDED(rows->GetFolder(IID_PPV_ARGS(&source))) &&
+               source.Get() == static_cast<IShellFolder*>(this);
+    }
+
+    HRESULT STDMETHODCALLTYPE Populate(IShellView* view) override {
+        ComPtr<IFolderView2> rows;
+        ComPtr<IShellFolderView> list;
+        int count = -1;
+        if (!bound(view, rows) || !enumerated || populated ||
+            FAILED(view->QueryInterface(IID_PPV_ARGS(&list))) || !list ||
+            rows->ItemCount(SVGIO_ALLVIEW, &count) != S_OK || count ||
+            FAILED(rows->SetRedraw(FALSE)))
+            return E_FAIL;
+        // The local marker is empty. Supply exactly the controller's children
+        // to this view, independently of filesystem-path enumeration.
+        size_t added = 0;
+        for (const auto& entry : listing.entries) {
+            Id id;
+            id.domain = listing.domain;
+            static_cast<Entry&>(id) = entry;
+            Child child(id.marshal());
+            UINT index = UINT_MAX;
+            if (!child || list->AddObject(child.get(), &index) != S_OK)
+                break;
+            child.release();
+            ++added;
+        }
+        if (FAILED(rows->SetRedraw(TRUE)) || added != listing.entries.size() ||
+            rows->ItemCount(SVGIO_ALLVIEW, &count) != S_OK || count < 0 ||
+            static_cast<size_t>(count) != added)
+            return E_FAIL;
+        populated = true;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE Accept(IShellView* view, MSG* key) override {
+        ComPtr<IFolderView2> rows;
+        NativeInput edit;
+        if (!bound(view, rows) || !populated || pendingEdit)
+            return E_ABORT;
+        if (!edit.read(view, key, rows.Get()))
+            return E_INVALIDARG;
+        Id selected;
+        if (!selected.unmarshal(edit.original.get(), listing) || !selected.current(listing) ||
+            !_wcsicmp(selected.text, edit.text))
+            return E_INVALIDARG;
+        {
+            ActiveInput current(pendingEdit, edit);
+            if (view->TranslateAcceleratorW(key) == S_FALSE && !edit.received &&
+                IsChild(edit.frame, key->hwnd) && GetFocus() == key->hwnd) {
+                TranslateMessage(key);
+                DispatchMessageW(key);
+            }
+        }
+        return edit.publish(rows.Get());
+    }
+    HRESULT STDMETHODCALLTYPE CreateViewObject(HWND, REFIID riid, void** out) override {
+        if (!out)
+            return E_POINTER;
+        *out = nullptr;
+        if (riid != IID_IShellView)
+            return E_NOINTERFACE;
+        if (auto hr = connectView(); hr != S_OK)
+            return hr;
         auto view = new (std::nothrow) NativeView(this);
         if (!view)
             return E_OUTOFMEMORY;
@@ -445,6 +550,8 @@ struct Directory final : IShellFolder2, IPersistFolder2, IItemNameLimits, IFolde
             return E_POINTER;
         *out = nullptr;
         if (id == IID_IDataObject && here && count == 1 && kids) {
+            if (uiThread && (uiThread != GetCurrentThreadId() || !pendingEdit))
+                return E_NOINTERFACE;
             Id target;
             if (!target.unmarshal(kids[0], listing) || !ILIsEmpty(ILNext(kids[0])) ||
                 !target.current(listing))
@@ -477,6 +584,9 @@ struct Directory final : IShellFolder2, IPersistFolder2, IItemNameLimits, IFolde
         if (!changed)
             return E_POINTER;
         *changed = nullptr;
+        if (uiThread &&
+            (uiThread != GetCurrentThreadId() || !pendingEdit || !pendingEdit->received))
+            return E_ACCESSDENIED;
         Id selected;
         if (!here || !child || !selected.unmarshal(child, listing) || !ILIsEmpty(ILNext(child)) ||
             !dest || !leaf(dest) || !_wcsicmp(selected.text, dest) || !selected.current(listing))
@@ -513,11 +623,18 @@ struct Directory final : IShellFolder2, IPersistFolder2, IItemNameLimits, IFolde
             return E_ABORT;
         }
     }
-    HRESULT STDMETHODCALLTYPE SetNameOf(HWND, PCUITEMID_CHILD item, LPCWSTR name, SHGDNF,
-                                        PITEMID_CHILD* out) override {
+    HRESULT STDMETHODCALLTYPE SetNameOf(HWND sender, PCUITEMID_CHILD item, LPCWSTR name,
+                                        SHGDNF caller, PITEMID_CHILD* out) override {
         if (out)
             *out = nullptr;
 
+        if (sender) {
+            // The default view must submit through the existing one-shot
+            // transfer. The transfer calls back without a window.
+            if (uiThread != GetCurrentThreadId() || !pendingEdit)
+                return E_ABORT;
+            return pendingEdit->receive(this, sender, item, name, caller, out);
+        }
         Id from, to;
         if (!from.unmarshal(item, listing) || !name || !leaf(name) || !_wcsicmp(name, from.text))
             return E_INVALIDARG;

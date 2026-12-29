@@ -10,7 +10,8 @@ struct Host {
     ComPtr<IShellFolder> folder;
     ComPtr<IShellView> view;
     PIDLIST_ABSOLUTE root = nullptr;
-    bool initialized = false;
+    ComPtr<IWindowsView> system;
+    bool initialized = false, uncertain = false;
 
     Host() = default;
     Host(const Host&) = delete;
@@ -22,6 +23,7 @@ struct Host {
         }
         frame = nullptr;
         view.Reset();
+        system.Reset();
         folder.Reset();
         site.Reset();
         if (initialized)
@@ -68,7 +70,7 @@ struct Host {
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
 
-    int open(LPCWSTR marker) {
+    int open(LPCWSTR marker, bool useDefault = false) {
         wchar_t id[39]{};
         if (!marker || !stageId(marker, id))
             return 10;
@@ -126,6 +128,8 @@ struct Host {
         RECT rc{};
         FOLDERSETTINGS fs{FVM_DETAILS, FWF_SINGLESEL | FWF_NOBROWSERVIEWSTATE | FWF_NOGROUPING |
                                            FWF_FULLROWSELECT | FWF_SHOWSELALWAYS};
+        if (useDefault)
+            fs.fFlags |= FWF_NOENUMREFRESH | FWF_NOWEBVIEW;
         if (!GetClientRect(top, &rc) ||
             FAILED(CoCreateInstance(CLSID_ExplorerBrowser, nullptr, CLSCTX_INPROC_SERVER,
                                     IID_PPV_ARGS(&browser))) ||
@@ -141,24 +145,81 @@ struct Host {
             !site || FAILED(site->GetWindow(&inside)) || !owned(top, inside) ||
             !GetClientRect(inside, &rc))
             return 21;
-        if (FAILED(folder->CreateViewObject(inside, IID_PPV_ARGS(&view))) || !view)
+        if (useDefault) {
+            if (FAILED(folder.As(&system)) || !system || system->CreateDefault(&view) != S_OK ||
+                !view)
+                return 22;
+        } else if (FAILED(folder->CreateViewObject(inside, IID_PPV_ARGS(&view))) || !view)
             return 22;
         if (FAILED(view->CreateViewWindow(nullptr, &fs, site.Get(), &rc, &frame)) ||
             !owned(inside, frame))
             return 23;
         ComPtr<IShellFolder> source;
-        if (FAILED(view->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(&source))) ||
-            source.Get() != folder.Get())
+        if (useDefault) {
+            if (GetParent(frame) != inside)
+                return 24;
+            SetWindowTextW(top, L"LayerFS — Loading directory");
+        } else if (FAILED(view->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(&source))) ||
+                   source.Get() != folder.Get())
             return 24;
         ShowWindow(top, SW_SHOWNORMAL);
         ShowWindow(frame, SW_SHOWNOACTIVATE);
         UpdateWindow(top);
         if (FAILED(view->UIActivate(SVUIA_ACTIVATE_FOCUS)))
             return 25;
+        if (system) {
+            if (!awaitMarker() || system->Populate(view.Get()) != S_OK)
+                return 29;
+            SetWindowTextW(top, L"LayerFS — Rename");
+        }
         return 0;
     }
 
+    // DefView first enumerates the empty local marker. Adding the controller
+    // rows earlier causes Windows to reconcile both lists in a single UI
+    // message. Pump only until SFVM_BACKGROUNDENUMDONE and populate once.
+    bool awaitMarker() {
+        const auto until = GetTickCount64() + 4000;
+        for (;;) {
+            const auto now = GetTickCount64();
+            if (now >= until)
+                return false;
+            auto ready = system->Ready();
+            if (ready != S_FALSE)
+                return ready == S_OK;
+            MSG msg{};
+            if (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                if (msg.message == WM_QUIT)
+                    return false;
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            } else if (MsgWaitForMultipleObjectsEx(
+                           0, nullptr, static_cast<DWORD>(std::min<ULONGLONG>(50, until - now)),
+                           QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_FAILED) {
+                return false;
+            }
+        }
+    }
+
     void dispatch(MSG& msg) {
+        // DefView implements F2. Only its own edit control may confirm.
+        if (system && owned(frame, msg.hwnd) && msg.message == WM_KEYDOWN &&
+            msg.wParam == VK_RETURN) {
+            if (uncertain)
+                return;
+            const auto result = system->Accept(view.Get(), &msg);
+            const wchar_t* title = L"LayerFS — Name changed";
+            if (result == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS))
+                title = L"LayerFS — A sibling already has this name";
+            else if (result == E_INVALIDARG)
+                title = L"LayerFS — Choose another name in the same folder";
+            else if (result != S_OK) {
+                uncertain = true;
+                title = L"LayerFS — Check the directory before making more changes";
+            }
+            SetWindowTextW(top, title);
+            return;
+        }
         if (!owned(frame, msg.hwnd) || view->TranslateAcceleratorW(&msg) != S_OK) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -171,7 +232,7 @@ struct Host {
         for (;;) {
             DWORD pending = 0;
             if (!PeekNamedPipe(control, nullptr, 0, nullptr, &pending, nullptr))
-                return GetLastError() == ERROR_BROKEN_PIPE ? 0 : 26;
+                return !uncertain && GetLastError() == ERROR_BROKEN_PIPE ? 0 : 26;
             if (pending)
                 return 26;
             auto state =
@@ -180,7 +241,7 @@ struct Host {
                 return 26;
             for (int i = 0; i < 64 && PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE); ++i) {
                 if (msg.message == WM_QUIT)
-                    return static_cast<int>(msg.wParam);
+                    return uncertain ? 26 : static_cast<int>(msg.wParam);
                 dispatch(msg);
             }
         }

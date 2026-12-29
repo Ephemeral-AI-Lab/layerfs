@@ -76,6 +76,15 @@ struct __declspec(uuid("7A84E38B-84FE-42C0-89FD-56F45050366D")) IFolderEdit : IU
     virtual HRESULT STDMETHODCALLTYPE Submit(HWND, PCUITEMID_CHILD, LPCWSTR, PITEMID_CHILD*) = 0;
 };
 
+// Private to the foreground host. DefView supplies its own F2 editor and
+// calls SetNameOf synchronously. No credentials or attachment paths cross it.
+struct __declspec(uuid("ED4BAB37-3589-4D41-BF37-EB4CF8C11E44")) IWindowsView : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE CreateDefault(IShellView**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Ready() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Populate(IShellView*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Accept(IShellView*, MSG*) = 0;
+};
+
 struct CaseOrder {
     bool operator()(const wstring& a, const wstring& b) const {
         return _wcsicmp(a.c_str(), b.c_str()) < 0;

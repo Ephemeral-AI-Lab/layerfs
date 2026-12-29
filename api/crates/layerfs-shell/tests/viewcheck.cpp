@@ -102,6 +102,7 @@ static BOOL CALLBACK find_editor(HWND hwnd, LPARAM data) {
 static struct Scenario {
     std::vector<Entry> entries;
     wstring before, after, taken;
+    bool useDefault = false;
     bool batch = false, reuse = false;
     bool cancel = false, conflict = false, unknown = false;
     int picked = -1;
@@ -124,6 +125,10 @@ static struct Scenario {
         if (!line(action) || !line(before) || !line(after) || !leaf(before) || !leaf(after) ||
             !_wcsicmp(before.c_str(), after.c_str()))
             return false;
+        if (action.starts_with(L"windows-")) {
+            useDefault = true;
+            action.erase(0, 8);
+        }
         reuse = action == L"reuse";
         cancel = action == L"cancel";
         conflict = action == L"conflict";
@@ -153,6 +158,8 @@ static struct Scenario {
         return false;
     }
 } sample;
+
+#include "default_view.h"
 
 struct Inspection {
     Host& window;
@@ -474,9 +481,11 @@ int run() {
         !sample.read())
         return 99;
     Host host;
-    auto code = host.open(marker);
+    auto code = host.open(marker, sample.useDefault);
     if (code)
         return code;
+    if (sample.useDefault)
+        return DefaultChecks(host).run();
     Inspection controls(host);
     return controls.run();
 }

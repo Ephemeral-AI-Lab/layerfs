@@ -175,7 +175,10 @@ repeat the operation through another route.
 
 To offer F2 before any mutation, the trusted controller can open a
 [Windows Shell view](../front-ends/README.md#windows-shell-view) on one
-quiescent directory. Bind its callback to the original Workspace, mount
+quiescent directory. Call `Directory::with_windows_view()` to request the
+Windows default folder view inside the companion. The controller chooses
+the view before opening and never switches on error.
+Bind its callback to the original Workspace, mount
 and parent. Map a confirmed rename to `Decision::Renamed`, a definite
 `Exists` to `Occupied` and every uncertain answer to `Unconfirmed`.
 After an uncertain result close the view and inspect the attachment.
