@@ -4,16 +4,19 @@
 //! One call takes the Store's writer lane before it registers its admission
 //! intent, runs the T7.2 mark in the same exclusive window, seals the file
 //! (checkpoint, checked close, sidecar check and `(size, mtime, change
-//! counter)` capture), and then either stops on the §3 `none` path or builds
-//! `<store>.compact`, verifies it through an `immutable=1` URI, and renames it
-//! into place at `G → G+1`. The run's phase and mark tuple are kept beside the
-//! Store in `<store>.compact-op`, the SQLite equivalent of the PostgreSQL
-//! `gc_op` row (§11); the next `store.compact` judges a leftover by the Store
-//! generation (§9) and removes the artifact set it names. A record whose owner
-//! is provably live is not a leftover: the next call refuses `Busy` instead of
-//! adopting the state of a run that released the writer lane but has not yet
-//! settled, and a settle removes the record only while it still names the
-//! operation being settled.
+//! counter)` capture), and then either stops on the §3 `none` path or builds a
+//! per-run `<store>.lfs-rebuild-<catalog>-<op>-<nonce>.db` beside it, verifies
+//! it through an `immutable=1` URI, and renames it into place at `G → G+1`.
+//! `<store>.compact-op` keeps the v1 record with invariant `phase=compact`: one
+//! write at admission before any scratch (`returned=false`, no report) and one
+//! after verification before the rename carrying tuple, digest and
+//! `InstalledReport` (a conditional `returned` rewrite on unwind or failed
+//! settle aside). External status and live-owner `BusyOp` report that `compact`
+//! phase as coarse `mark` (an admitted run with no saved step), while legacy
+//! records read their recorded phase verbatim; legacy fixed scratch suffixes
+//! serve only legacy settlement and the unrecorded-stray refusal. A record
+//! whose owner is provably live is not a leftover: the next call refuses `Busy`
+//! and a settle removes the record only while it still names this operation.
 //!
 //! The T7.2 mark already resolves every logical reference and delta base, so
 //! the bytes of packs that hold no reached object are the refined dead bytes:

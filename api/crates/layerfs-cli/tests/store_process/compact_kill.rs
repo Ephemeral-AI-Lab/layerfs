@@ -58,13 +58,12 @@ fn gate_socket() -> PathBuf {
     ))
 }
 
-/// One crash point: the failpoint, the phase the run stood in,
-/// whether the rebuild is already installed at `G + 1`, and which staged
+/// One crash point: the failpoint, whether the rebuild is already installed
+/// at `G + 1` (the marker phase is coarse `mark` at every one), and which staged
 /// artifacts the kill leaves beside the Store.
 #[derive(Clone, Copy, Debug)]
 struct Arm {
     failpoint: &'static str,
-    phase: &'static str,
     installed: bool,
     target: bool,
     visited: bool,
@@ -112,7 +111,7 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// the run at `failpoint`, then `SIGKILL`s it. The gate keeps the wait from
 /// being a sleep, and a process that ends early (a refusal) fails the arm with
 /// its own stderr.
-fn crash_and_kill(home: &Path, failpoint: &'static str) {
+fn crash_and_kill(home: &Path, failpoint: &'static str) -> u32 {
     let gate = gate_socket();
     let _ = std::fs::remove_file(&gate);
     let listener = UnixListener::bind(&gate).expect("the crash gate socket");
@@ -162,6 +161,7 @@ fn crash_and_kill(home: &Path, failpoint: &'static str) {
     assert_eq!(ready[0], b'R', "the child stopped at the crash gate");
 
     // The real §9 crash: SIGKILL the process that performs the compaction.
+    let child_pid = child.id();
     child.kill().expect("SIGKILL the store.compact process");
     let status = child.wait().expect("the killed process exits");
     assert_eq!(
@@ -171,6 +171,26 @@ fn crash_and_kill(home: &Path, failpoint: &'static str) {
     );
     drop(stream);
     let _ = std::fs::remove_file(&gate);
+    child_pid
+}
+
+/// Every `<store>.lfs-rebuild-` entry beside the Store file (main scratch and sidecars), sorted.
+fn rebuild_entries(store: &Path) -> Vec<PathBuf> {
+    let name = store
+        .file_name()
+        .expect("store file name")
+        .to_string_lossy();
+    let prefix = format!("{name}.lfs-rebuild-");
+    let mut found = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(store.parent().expect("store parent")) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                found.push(entry.path());
+            }
+        }
+    }
+    found.sort();
+    found
 }
 
 /// The fixture: a Store, one project, a Branch whose commit writes a large
@@ -215,20 +235,46 @@ fn exercise(arm: Arm) {
     let store = home.join("store/s/store.sqlite");
     assert!(store.is_file(), "{}", store.display());
 
-    crash_and_kill(&home, arm.failpoint);
+    let child_pid = crash_and_kill(&home, arm.failpoint);
 
     // §9 crash state, read before any handle opens the Store: the exact
-    // artifact set beside the live file, and the sidecars the kill leaves.
+    // per-run `.lfs-rebuild-*` set beside the live file, raw `phase=compact`
+    // marker naming this owner, and the sidecars the kill leaves.
+    let rebuilds = rebuild_entries(&store);
+    let targets: Vec<&PathBuf> = rebuilds
+        .iter()
+        .filter(|p| p.file_name().unwrap().to_string_lossy().ends_with(".db"))
+        .collect();
+    let visits: Vec<&PathBuf> = rebuilds
+        .iter()
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with(".visited")
+        })
+        .collect();
     assert_eq!(
-        with_suffix(&store, ".compact").exists(),
-        arm.target,
-        "staged Store at {}",
+        targets.len(),
+        usize::from(arm.target),
+        "staged .db target count at {}: {rebuilds:?}",
         arm.failpoint
     );
     assert_eq!(
-        with_suffix(&store, ".compact-visited").exists(),
-        arm.visited,
-        "visited scratch at {}",
+        visits.len(),
+        usize::from(arm.visited),
+        "visited .visited count at {}: {rebuilds:?}",
+        arm.failpoint
+    );
+    assert_eq!(
+        rebuilds.len(),
+        targets.len() + visits.len(),
+        "no stray sidecars on scratch at {}",
+        arm.failpoint
+    );
+    assert!(
+        !with_suffix(&store, ".compact").exists(),
+        "legacy .compact never written at {}",
         arm.failpoint
     );
     assert!(
@@ -236,6 +282,21 @@ fn exercise(arm: Arm) {
         "op record at {}",
         arm.failpoint
     );
+    {
+        let marker = std::fs::read_to_string(with_suffix(&store, ".compact-op")).unwrap();
+        let phases: Vec<&str> = marker.lines().filter(|l| l.starts_with("phase=")).collect();
+        assert_eq!(phases, vec!["phase=compact"], "raw marker phase: {marker}");
+        assert!(
+            marker
+                .lines()
+                .any(|l| l == format!("owner_pid={child_pid}")),
+            "marker owner {child_pid}: {marker}"
+        );
+        assert!(
+            marker.lines().any(|l| l == "returned=0"),
+            "killed before returned write: {marker}"
+        );
+    }
     if arm.live_sidecars {
         assert!(
             with_suffix(&store, "-wal").exists(),
@@ -257,11 +318,14 @@ fn exercise(arm: Arm) {
             "sidecar {suffix} beside the Store at {}",
             arm.failpoint
         );
-        assert!(
-            !with_suffix(&with_suffix(&store, ".compact"), suffix).exists(),
-            "sidecar {suffix} beside the staged Store at {}",
-            arm.failpoint
-        );
+        for target in &targets {
+            assert!(
+                !with_suffix(target, suffix).exists(),
+                "sidecar {suffix} beside staged {} at {}",
+                target.display(),
+                arm.failpoint
+            );
+        }
     }
 
     // `store get --with live` (§11) reads the recorded run: a dead compaction
@@ -276,7 +340,7 @@ fn exercise(arm: Arm) {
         "s",
         &SettledExpect {
             call: "store.compact",
-            phase: Some(arm.phase),
+            phase: Some("mark"),
             committed: arm.installed,
             machine: Some(HOST_MACHINE),
             retired: None,
@@ -326,7 +390,12 @@ fn exercise(arm: Arm) {
         "{recovered:?}"
     );
 
-    // Nothing is left beside the Store, and the op record is settled.
+    // Nothing is left beside the Store (old or new scratch), and the marker is settled.
+    assert!(
+        rebuild_entries(&store).is_empty(),
+        "no .lfs-rebuild-* left at {}",
+        arm.failpoint
+    );
     for path in [
         with_suffix(&store, ".compact"),
         with_suffix(&store, ".compact-visited"),
@@ -396,12 +465,11 @@ fn exercise(arm: Arm) {
 }
 
 macro_rules! sigkill_at {
-    ($name:ident, $failpoint:literal, $phase:literal, $installed:literal, $target:literal, $visited:literal, $live_sidecars:literal) => {
+    ($name:ident, $failpoint:literal, $installed:literal, $target:literal, $visited:literal, $live_sidecars:literal) => {
         #[test]
         fn $name() {
             exercise(Arm {
                 failpoint: $failpoint,
-                phase: $phase,
                 installed: $installed,
                 target: $target,
                 visited: $visited,
@@ -413,49 +481,16 @@ macro_rules! sigkill_at {
 
 // The mark phase: the open session and admission intent at `BeforeSeal` (the
 // kill leaves the writer's WAL sidecars), the sealed Store at `AfterSeal`.
-sigkill_at!(
-    sigkill_before_seal,
-    "BeforeSeal",
-    "mark",
-    false,
-    false,
-    true,
-    true
-);
-sigkill_at!(
-    sigkill_after_seal,
-    "AfterSeal",
-    "mark",
-    false,
-    false,
-    true,
-    false
-);
+sigkill_at!(sigkill_before_seal, "BeforeSeal", false, false, true, true);
+sigkill_at!(sigkill_after_seal, "AfterSeal", false, false, true, false);
 // The build: immediately before the fresh file's first write, and after the
 // staged Store is built.
-sigkill_at!(
-    sigkill_before_load,
-    "BeforeLoad",
-    "build",
-    false,
-    false,
-    true,
-    false
-);
-sigkill_at!(
-    sigkill_after_build,
-    "AfterBuild",
-    "build",
-    false,
-    true,
-    true,
-    false
-);
+sigkill_at!(sigkill_before_load, "BeforeLoad", false, false, true, false);
+sigkill_at!(sigkill_after_build, "AfterBuild", false, true, true, false);
 // The verification and the install boundary.
 sigkill_at!(
     sigkill_during_verify,
     "DuringVerify",
-    "verify",
     false,
     true,
     true,
@@ -464,7 +499,6 @@ sigkill_at!(
 sigkill_at!(
     sigkill_before_install,
     "BeforeInstall",
-    "verify",
     false,
     true,
     true,
@@ -475,7 +509,6 @@ sigkill_at!(
 sigkill_at!(
     sigkill_after_install,
     "AfterInstall",
-    "install",
     true,
     false,
     true,
@@ -484,7 +517,6 @@ sigkill_at!(
 sigkill_at!(
     sigkill_during_settle,
     "DuringSettle",
-    "cleanup",
     true,
     false,
     false,

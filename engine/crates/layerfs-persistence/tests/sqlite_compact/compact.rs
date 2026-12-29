@@ -1,11 +1,12 @@
 //! #41 T8: the §7 SQLite rebuild. A compaction takes the writer lane, runs the
 //! mark, chooses `none`/`rebuild` from the wholly dead packs, builds and
-//! verifies `<store>.compact`, installs it at `G → G+1`, and leaves no
+//! verifies a per-run `.lfs-rebuild-*.db` file, installs it at `G → G+1`, and leaves no
 //! artifact; a recorded leftover is judged by the generation and removed by
 //! the next `store.compact`.
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::support;
 
+use crate::artifacts;
 use layerfs_content::{encode_whole_file_payload, FinalizedObject, ObjectId, ObjectRole};
 use layerfs_history::{
     AddLayerOutcome, AddLayerRequest, BranchId, CommitId, CommitMeta, CommitOutcome, CommitRequest,
@@ -890,8 +891,15 @@ fn a_build_failpoint_leaves_a_restartable_artifact() {
         matches!(error, layerfs_history::HistoryError::UnknownOutcome),
         "{error:?}"
     );
-    assert!(compact_path(&path).exists(), "the staged Store remains");
-    assert!(visited_path(&path).exists(), "the visited scratch remains");
+    let (targets, visits) = artifacts::scratch_main(&path);
+    assert_eq!(targets.len(), 1, "the staged .db Store remains");
+    assert_eq!(visits.len(), 1, "the .visited scratch remains");
+    assert!(!compact_path(&path).exists(), "no legacy .compact written");
+    assert!(
+        !visited_path(&path).exists(),
+        "no legacy .compact-visited written"
+    );
+    artifacts::assert_raw_phase_compact(&path);
     assert!(op_path(&path).exists(), "the op record remains");
 
     let reopened = reopen(&path);
@@ -903,6 +911,10 @@ fn a_build_failpoint_leaves_a_restartable_artifact() {
     let receipt = reopened.compact(&request(7)).unwrap();
     assert_eq!(receipt.path, CompactPath::Rebuild);
     assert_eq!(receipt.generation_after, before + 1);
+    assert!(
+        artifacts::rebuild_entries(&path).is_empty(),
+        "no new scratch after recovery"
+    );
     assert!(!compact_path(&path).exists());
     assert!(!visited_path(&path).exists());
     assert!(!op_path(&path).exists());
@@ -1268,7 +1280,8 @@ fn a_leftover_op_reports_its_phase_and_state() {
     let op = compact_op_status(&path).expect("the leftover op record is readable");
     assert_eq!(op.op_id, [21; 16]);
     assert_eq!(op.generation, i64::try_from(before).unwrap());
-    assert_eq!(op.phase, "build");
+    assert_eq!(op.phase, "mark", "phase=compact projects as coarse mark");
+    artifacts::assert_raw_phase_compact(&path);
     assert_eq!(op.owner_pid, Some(std::process::id()));
     assert!(op.started_ms > 0);
     assert!(
@@ -1281,7 +1294,7 @@ fn a_leftover_op_reports_its_phase_and_state() {
     let leftover = op.status(true);
     assert_eq!(leftover.id, "op-15151515151515151515151515151515");
     assert_eq!(leftover.name, "store.compact");
-    assert_eq!(leftover.phase, "build");
+    assert_eq!(leftover.phase, "mark");
     assert_eq!(leftover.started, op.started_ms);
     assert!(leftover.uncertain, "an unsettled record is uncertain");
     assert_eq!(leftover.state, "unresolved");
@@ -1294,7 +1307,21 @@ fn a_leftover_op_reports_its_phase_and_state() {
     let gone = op.status(false);
     assert!(gone.uncertain);
     assert_eq!(gone.state, "unresolved");
-    assert_eq!(gone.phase, "build");
+    assert_eq!(gone.phase, "mark");
+
+    // The committed compaction admission intent has nullable `phase = None`.
+    {
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        let phases: Vec<Option<String>> = connection
+            .prepare("SELECT phase FROM gc_intent WHERE kind = 'compaction'")
+            .unwrap()
+            .query_map([], |row| row.get::<_, Option<String>>(0))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        assert_eq!(phases, vec![None], "compaction intent phase stays NULL");
+        drop(connection);
+    }
 
     // The next run settles the recorded leftover: artifact, intent and op go.
     let reopened = reopen(&path);
@@ -1685,7 +1712,11 @@ fn refuse_live_owner(store: &Path) {
             assert_eq!(state.kind, GcIntentKind::Compaction);
             assert_eq!(state.scope_kind, GcScopeKind::Store);
             assert_eq!(state.entity, "store");
-            assert_eq!(state.phase.as_deref(), Some("install"));
+            assert_eq!(
+                state.phase.as_deref(),
+                Some("mark"),
+                "live-owner BusyOp uses coarse mark"
+            );
             assert_eq!(state.op, hex16(&first.op_id));
             assert!(!state.uncertain);
         }
@@ -1693,7 +1724,11 @@ fn refuse_live_owner(store: &Path) {
     }
     let recorded = compact_op_status(store).expect("the first run's record survives");
     assert_eq!(recorded.op_id, first.op_id, "the first op record is kept");
-    assert_eq!(recorded.phase, "install", "the first phase is unchanged");
+    assert_eq!(
+        recorded.phase, "mark",
+        "the first phase projects coarse mark"
+    );
+    artifacts::assert_raw_phase_compact(store);
     assert_eq!(recorded.owner_pid, Some(std::process::id()));
     // The record keeps the namespace this process wrote, so a probe in another
     // namespace never reads the owner as live.
@@ -2512,4 +2547,200 @@ fn a_refused_seal_cleans_up_under_the_writer_lane() {
     );
     competitor.join().unwrap();
     drop(held);
+}
+
+fn compact_object_bytes(handles: &SqliteHandles, id: ObjectId) -> Vec<u8> {
+    let storage = Storage::new(handles.storage.clone()).unwrap();
+    storage
+        .reader()
+        .unwrap()
+        .read_objects(&[id])
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("one object")
+}
+
+/// Legacy SQL `gc_op` row on a format-5 Store (layerfs-project#471 PR-6a):
+/// ordinary open/read and current upgrade leave it untouched; compaction
+/// refuses `Busy` before deleting abandoned Init rows, preserving the row,
+/// heads, totals and abandoned working rows; deleting it unblocks compaction.
+#[test]
+fn a_legacy_gc_op_row_refuses_compact_and_survives_open_and_upgrade() {
+    use layerfs_persistence::upgrade::{upgrade_sqlite, UpgradeOutcome, UpgradeRequest};
+    use std::sync::atomic::AtomicBool;
+
+    let temp = Temp::new("sqlite-compact-gc-op-blocker");
+    let path = temp.join("store.sqlite");
+    let config = PersistenceConfig::sqlite(path.clone())
+        .with_sqlite_profile(SqlitePersistenceProfile::Normal)
+        .with_sqlite_acquisition(SqliteAcquisitionSchema::Tables);
+    let handles = SqliteHandles::create(
+        config.clone(),
+        StoragePolicy::frozen_default(),
+        &HistoryCatalogConfig {
+            binding_key: BINDING.to_vec(),
+            cursor_key: [71; 32],
+            incarnation: 7,
+        },
+    )
+    .unwrap();
+    let live = filesystem_root(&handles, 1);
+    let stack = initialize(&handles, 1, live);
+    let live_bytes = compact_object_bytes(&handles, live);
+    let _dead = whole_file(&handles, b"dead");
+
+    // Abandoned Init row from a dead epoch: a normal compact would discard it.
+    {
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute(
+                "INSERT INTO init_operation(owner_epoch,phase,source_device,source_inode,stack_id,scope) \
+                 VALUES(999,1,zeroblob(8),zeroblob(8),zeroblob(16),zeroblob(32))",
+                [],
+            )
+            .unwrap();
+        let uv: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert!((96..=104).contains(&uv), "format 5 user_version: {uv}");
+        drop(connection);
+    }
+    assert_eq!(table_count(&path, "init_operation"), 1);
+    let before = generation(&handles);
+    let heads_before = layerfs_persistence::read_heads(&path).unwrap();
+    let totals_before = pack_totals_and_sums(&path);
+    drop(handles);
+
+    let gc_op_row = |path: &Path| -> (i64, String, i64) {
+        let connection =
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        connection
+            .query_row(
+                "SELECT generation,phase,started_ms FROM gc_op WHERE id=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+    };
+
+    {
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute(
+                "INSERT INTO gc_op(id,generation,phase,started_ms) VALUES(1,?1,'build',1)",
+                rusqlite::params![i64::try_from(before).unwrap()],
+            )
+            .unwrap();
+        drop(connection);
+    }
+    assert_eq!(table_count(&path, "gc_op"), 1);
+
+    // Ordinary open/read preserves the row.
+    let read_only = SqliteHandles::open_read_only(config.clone(), BINDING, [71; 32]).unwrap();
+    assert_eq!(generation(&read_only), before);
+    assert!(read_only.history.layer_stack(stack.id).unwrap().is_some());
+    drop(read_only);
+    let open_rw = SqliteHandles::open_writable(config.clone(), BINDING, [71; 32]).unwrap();
+    assert_eq!(table_count(&path, "gc_op"), 1);
+    assert_eq!(
+        gc_op_row(&path),
+        (i64::try_from(before).unwrap(), "build".to_owned(), 1)
+    );
+
+    // compact refuses Busy before touching abandoned Init rows, heads or totals.
+    let error = open_rw.compact(&request(0xb1)).unwrap_err();
+    assert!(
+        matches!(error, HistoryError::Busy),
+        "expected Busy, got {error:?}"
+    );
+    assert_eq!(table_count(&path, "gc_op"), 1, "gc_op row preserved");
+    assert_eq!(
+        gc_op_row(&path),
+        (i64::try_from(before).unwrap(), "build".to_owned(), 1)
+    );
+    assert_eq!(
+        table_count(&path, "init_operation"),
+        1,
+        "abandoned Init rows preserved by preflight Busy"
+    );
+    assert_eq!(
+        layerfs_persistence::read_heads(&path).unwrap(),
+        heads_before,
+        "heads unchanged"
+    );
+    assert_eq!(
+        pack_totals_and_sums(&path),
+        totals_before,
+        "totals unchanged"
+    );
+    assert!(!op_path(&path).exists(), "no marker written on Busy");
+    assert!(
+        artifacts::rebuild_entries(&path).is_empty(),
+        "no new scratch on Busy"
+    );
+    {
+        let check = SqliteHandles::open_writable(config.clone(), BINDING, [71; 32]).unwrap();
+        assert_eq!(generation(&check), before);
+        assert!(located(&check, live), "live root still readable at G");
+        drop(check);
+    }
+
+    // Current format upgrade leaves the `gc_op` row untouched.
+    let cancel = AtomicBool::new(false);
+    let report = upgrade_sqlite(
+        &path,
+        &UpgradeRequest {
+            cancel: &cancel,
+            failpoint: None,
+        },
+        &mut |_| {},
+    )
+    .expect("upgrade_sqlite on current Store");
+    assert_eq!(report.outcome, UpgradeOutcome::Current);
+    assert_eq!(table_count(&path, "gc_op"), 1);
+    assert_eq!(
+        gc_op_row(&path),
+        (i64::try_from(before).unwrap(), "build".to_owned(), 1)
+    );
+
+    // Removing the row unblocks compaction: abandoned rows cleaned and rebuild runs.
+    {
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute("DELETE FROM gc_op WHERE id=1", [])
+            .unwrap();
+        drop(connection);
+    }
+    let compact_handles = SqliteHandles::open_writable(config, BINDING, [71; 32]).unwrap();
+    let receipt = compact_handles.compact(&request(0xb2)).unwrap();
+    assert_eq!(receipt.path, CompactPath::Rebuild);
+    assert_eq!(receipt.generation_before, before);
+    assert_eq!(receipt.generation_after, before + 1);
+    assert!(receipt.residue.artifacts.is_empty());
+    assert_eq!(table_count(&path, "gc_op"), 0);
+    assert_eq!(
+        table_count(&path, "init_operation"),
+        0,
+        "abandoned Init rows now cleaned"
+    );
+    assert!(artifacts::rebuild_entries(&path).is_empty());
+    assert!(!op_path(&path).exists());
+    let final_handles = SqliteHandles::open_writable(
+        PersistenceConfig::sqlite(path.clone())
+            .with_sqlite_profile(SqlitePersistenceProfile::Normal)
+            .with_sqlite_acquisition(SqliteAcquisitionSchema::Tables),
+        BINDING,
+        [71; 32],
+    )
+    .unwrap();
+    assert!(located(&final_handles, live));
+    assert_eq!(compact_object_bytes(&final_handles, live), live_bytes);
+    assert!(final_handles
+        .history
+        .layer_stack(stack.id)
+        .unwrap()
+        .is_some());
+    clean(&final_handles);
 }

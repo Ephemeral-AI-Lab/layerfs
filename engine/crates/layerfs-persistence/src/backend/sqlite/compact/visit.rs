@@ -1,10 +1,10 @@
 //! §6.3 visited scratch: a SQLite compaction's visited set is a temp-file
 //! table the build attaches.
 //!
-//! The path is chosen after the walk, and a `none` decision drops the sink
-//! without creating a file. A `rebuild` calls [`VisitSink::finish`], which
-//! writes `<store>.compact-visited` (journal off, no sidecars) in one
-//! transaction: the `visited` rows as the mark lists them, in identity
+//! The path is chosen per run (`<store>.lfs-rebuild-*.visited`), and a `none`
+//! decision drops the sink without creating a file. A `rebuild` calls
+//! [`VisitSink::finish`], which creates that path exclusively (`create_new`,
+//! journal off, no sidecars) in one transaction: the `visited` rows as the mark lists them, in identity
 //! order, and the retained packs (`live_pack`) in pack order, so both tables
 //! are filled by appending and neither needs a sort or a second pass in SQL.
 //! A `visited` row is the object's whole locator, as the mark read it from
@@ -80,15 +80,13 @@ impl VisitSink {
             &mut dyn FnMut(&ObjectLocation, bool) -> HistoryResult<()>,
         ) -> HistoryResult<()>,
     ) -> HistoryResult<u64> {
-        if std::fs::symlink_metadata(&self.path).is_ok() {
-            return Err(HistoryError::Exists("staged compaction artifact"));
-        }
+        // Exclusive creation before `created`: a collision never sets `created`,
+        // so dropping this sink cannot delete a preexisting entry.
+        super::op::reserve_new_file(&self.path)?;
         self.created = true;
         let connection = Connection::open_with_flags(
             &self.path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(db_error)?;
         connection

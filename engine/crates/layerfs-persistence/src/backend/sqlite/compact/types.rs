@@ -8,17 +8,17 @@ use layerfs_storage::port::PersistenceError;
 /// database).
 pub(crate) const OP_SUFFIX: &str = ".compact-op";
 
-/// The fresh rebuild Store beside the live one.
+/// The legacy fresh rebuild suffix, kept for legacy settlement and the
+/// unrecorded-stray refusal only; new runs build a per-run `.lfs-rebuild-*.db`.
 pub(crate) const COMPACT_SUFFIX: &str = ".compact";
 
-/// The §6.3 visited scratch database.
+/// The legacy visited scratch suffix, for legacy settlement and stray refusal.
 pub(crate) const VISITED_SUFFIX: &str = ".compact-visited";
 
-/// The full SQLite artifact set of §9, without the variable `-mj*` journals:
-/// the fixed staged fresh file and visited artifact plus the incomplete op
-/// record (`.compact-op.tmp`), which an op write that died before its rename
-/// leaves. The fresh file is built with `journal_mode=OFF`, so a crash leaves a
-/// partial `.compact` with no rollback journal; the settle deletes it.
+/// The legacy fixed SQLite artifact suffixes, without the variable `-mj*`
+/// journals: the legacy staged file and visited names plus `.compact-op.tmp`.
+/// They are recognized only to settle a recorded legacy leftover and to refuse
+/// an unrecorded stray `Exists`; new runs never write them.
 pub(crate) const ARTIFACT_SUFFIXES: [&str; 7] = [
     COMPACT_SUFFIX,
     ".compact-journal",

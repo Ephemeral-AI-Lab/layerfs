@@ -200,7 +200,7 @@ when what the read found wrong changed, which moves the home's `generation`;
 there), which does not. The `live`
 section: `holders` (pids of other live processes holding the Store's lease;
 [`lease.rs`](../../../../control/crates/layerfs-store/src/admin/open/lease.rs)),
-`phases` (a running compaction's phases), `behind` (the buckets whose backup
+`phases` (the compaction's phase list; on SQLite `mark, build, verify, install, cleanup`), `behind` (the buckets whose backup
 heads differ from the Store's; null for PostgreSQL or unread heads),
 `server_version` and `latency_ms` (PostgreSQL only), and `gc_audit`, a sqlite
 Store's retained done operator-audit rows (layerfs-project#227 §5): the first
@@ -778,9 +778,15 @@ only byte-reclaiming call, with no confirm, force or dry run and no
 automatic collection ([`compact.rs`](../../../../control/crates/layerfs-store/src/admin/maintenance/compact.rs)).
 It records a `compact` operation in the Store's record while it runs and
 writes its own operation record beside the Store before the first
-checkpoint; it verifies the rebuilt Store and installs it by rename. A
-definite failure before the rename keeps the old Store and its generation;
-an installed-but-uncertain reply is reported, never deleted. A Store with
+checkpoint (`<store>.compact-op` on SQLite, v1 text with invariant
+`phase=compact`); it verifies the rebuilt Store and installs it by rename.
+On SQLite a new run writes that record once at admission before any scratch
+and once after verification with its report before rename (progress steps
+never rewrite it; `RunOp.returned` may still be marked on return), and uses
+per-run `<store>.lfs-rebuild-<catalog>-<op>-<nonce>.db` / `.visited` scratch
+cleaned before intent release and marker removal. A definite failure before
+the rename keeps the old Store and its generation; an installed-but-uncertain
+reply is reported, never deleted. A Store with
 less than 10% dead bytes is `unchanged`: the run marks only and writes
 nothing. On SQLite the dead bytes include the dead records inside packs the
 run keeps, and the rebuild writes each such pack again without them;
@@ -805,7 +811,7 @@ active.
 | `Unavailable` | the Store's machine is stopped, records no worker, or its worker does not answer (the Store is `blocked`) | `fix: layerfs machine start <machine>` |
 | `Unavailable` | the machine's worker is of another build | `fix: layerfs machine start <machine>`, which replaces the worker and keeps the machine's Sandboxes |
 | `Unavailable` | the machine's record has no `vm_name` (the Store is `blocked`, `outdated`), or a live read found its VM gone (`blocked`, `missing`; LF14); it carries `blocked_by {machine, reason}` and nothing is dialled (LF10) | `fix`: the machine's own, `layerfs store remove <store> && … && layerfs machine remove <machine>` (UI2-8) |
-| `Busy` | a machine operation holds the machine, or a compaction of the Store runs here or in the worker; it carries `op` (`{name: compact, phase, started_at}`) | |
+| `Busy` | a machine operation holds the machine, a compaction of the Store runs here or in the worker, or a legacy `gc_op` row (`id=1`) exists on a SQLite Store; a live compaction marker names `op` (`{name: compact, phase, started_at}`) with coarse `phase: mark` for a new SQLite run (`phase=compact` on disk, an admitted run with no saved step; old records keep their recorded phase); a `BusyOp` refusal of engine admission by a Store-scope compaction `gc_intent` (a mount, Init, merge or remove meeting a running compaction's intent) carries `detail.phase` `null` on new SQLite runs because `gc_intent.phase` is `NULL`, whereas a `BusyOp` derived from a leftover marker carries that marker's projected `phase` (coarse `mark` for `phase=compact`) | |
 | `InUse` | Workspaces of the Store are mounted (raised `MountsActive`) | |
 | `Stopped` | stopped by the caller before install (`detail { phase, committed: false, where }`, where `where` is the Store's machine for sqlite and `null` for PostgreSQL) | |
 | `Unresolved` | the engine's admission met a Store-scope GC intent (compaction) marked uncertain, with no `gc_op` row to settle it (PostgreSQL); it carries the intent's `{entity, phase, op}`. The flag alone decides, not the owner's liveness | no call clears this one: `store compact` meets the same intent again, and `store repair-mount-holders` reaches only project scope. An operator clears it at the engine: `gc_mark_uncertain` on the intent, then `gc_release` (or `gc_release_done`, which keeps a `done` audit row). The `fix` the refusal carries automatically (`layerfs store compact <store>`, from `with_store_fix`) does not apply to this case |

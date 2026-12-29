@@ -18,8 +18,8 @@ use super::lengths::PackLengths;
 use super::op::mark_returned;
 use super::op::now_ms;
 use super::op::remove_op_record;
+use super::op::scratch_paths;
 use super::op::stop_at;
-use super::op::visited_path;
 use super::op::InstalledReport;
 use super::op::RunOp;
 use super::receipt::receipt;
@@ -153,9 +153,9 @@ impl SqliteHandles {
                 return Err(HistoryError::Busy);
             }
 
-            // §5: discard abandoned init_* working rows left by dead owners,
-            // and refuse any live init/merge working rows with an explicit message.
-            prepare_working_rows(&session, &acquisition)?;
+            // §5: refuse a legacy `gc_op` row or live working rows and discard
+            // abandoned init_* working rows; read the run's scratch nonce once.
+            let nonce = prepare_working_rows(&session, &acquisition)?;
             drop(acquisition);
 
             // §7 step 1: the exclusive lane first, so the generation this run
@@ -165,9 +165,14 @@ impl SqliteHandles {
             let generation = u64::try_from(live.generation)
                 .map_err(|_| HistoryError::Integrity("Store generation"))?;
             metrics.generation_before = generation;
-            if let Some(installed) =
-                settle_leftover(&history, &store, generation, metrics, request.owner_live)?
-            {
+            if let Some(installed) = settle_leftover(
+                &history,
+                &store,
+                generation,
+                metrics,
+                request.owner_live,
+                &live.catalog_id,
+            )? {
                 // §9: a leftover judged at `G + 1` was installed; the record
                 // answered its §11 report, so this call returns it rather than
                 // re-deciding on the already rebuilt Store.
@@ -181,10 +186,12 @@ impl SqliteHandles {
             let source_reusable = source_free.saturating_mul(source_page);
 
             let op_id = request.op_id;
+            let (target, visited) = scratch_paths(&store, &live.catalog_id, &op_id, &nonce);
             // Spec 5.1: the operation intent is written inside the mark's one
             // write transaction, *before* the first checkpoint. A `none`
             // decision rolls that transaction back, so the intent (like the
-            // transient `kept_node` rows) never reaches the live Store.
+            // transient `kept_node` rows) never reaches the live Store. Its
+            // nullable phase stays `None`; older rows are never rewritten.
             let intent = GcIntent::operation(
                 op_id,
                 GcIntentKind::Compaction,
@@ -194,17 +201,15 @@ impl SqliteHandles {
             .owned(
                 request.owner_runtime.as_deref(),
                 request.owner_boot.as_deref(),
-            )
-            .with_phase(Some("mark"));
-            // The op record is written before the mark so a crash inside the
-            // mark transaction (which writes the §6.3 visited scratch before
-            // a rebuild's commit) leaves a *recorded* run for the next call to
-            // adopt, never an unrecorded staged name (§9). The mark phase
-            // overwrites it once the mark's tuple and digest are known.
+            );
+            // Marker write 1 of 2, under the lane before any scratch exists or
+            // the mark commits: identity, `phase=compact` (never changed by
+            // progress), `returned=false` and no report, so a crash inside the
+            // mark leaves a recorded run rather than an unrecorded name (§9).
             let mut op = RunOp {
                 op_id,
                 generation: live.generation,
-                phase: "admission".to_owned(),
+                phase: "compact".to_owned(),
                 started_ms: now_ms(),
                 owner_pid: request.owner_pid,
                 owner_pid_start: request.owner_pid_start,
@@ -238,45 +243,44 @@ impl SqliteHandles {
             // WAL frame survive the call. The visited scratch is the separate
             // temp database §6.3 allows; only a `rebuild` writes it, after the
             // decision and before that commit.
-            let decided =
-                history.mark_for_compaction(&visited_path(&store), &intent, |tx, mark| {
-                    let lengths = lengths.insert(PackLengths::new(mark.sort_space()));
-                    let mut after = i64::MIN;
-                    loop {
-                        if request.stopped() {
-                            return Err(HistoryError::Stopped);
-                        }
-                        let rows = tx.query(
-                            PACK_LENGTHS,
-                            vec![Param::I64(after), Param::I64(PACK_LENGTH_ROWS)],
-                        )?;
-                        for row in &rows {
-                            let length = u64::try_from(row.get::<i64>(1)?)
-                                .map_err(|_| HistoryError::Integrity("pack length"))?;
-                            after = row.get::<i64>(0)?;
-                            lengths.push(after, length)?;
-                        }
-                        if (rows.len() as i64) < PACK_LENGTH_ROWS {
-                            break;
-                        }
+            let decided = history.mark_for_compaction(&visited, &intent, |tx, mark| {
+                let lengths = lengths.insert(PackLengths::new(mark.sort_space()));
+                let mut after = i64::MIN;
+                loop {
+                    if request.stopped() {
+                        return Err(HistoryError::Stopped);
                     }
-                    let total = lengths.total();
-                    live_stored = lengths.stored(mark.objects().retained_packs())?;
-                    // A rebuild frees the wholly dead packs and, since it
-                    // writes partly dead packs again, the dead records the
-                    // mark found inside retained ones: both count towards
-                    // the 10%.
-                    let dead = total
-                        .saturating_sub(live_stored)
-                        .saturating_add(mark.objects().waste().dead_in_retained_packs_bytes());
-                    Ok(total > 0 && dead.saturating_mul(10) >= total)
-                });
+                    let rows = tx.query(
+                        PACK_LENGTHS,
+                        vec![Param::I64(after), Param::I64(PACK_LENGTH_ROWS)],
+                    )?;
+                    for row in &rows {
+                        let length = u64::try_from(row.get::<i64>(1)?)
+                            .map_err(|_| HistoryError::Integrity("pack length"))?;
+                        after = row.get::<i64>(0)?;
+                        lengths.push(after, length)?;
+                    }
+                    if (rows.len() as i64) < PACK_LENGTH_ROWS {
+                        break;
+                    }
+                }
+                let total = lengths.total();
+                live_stored = lengths.stored(mark.objects().retained_packs())?;
+                // A rebuild frees the wholly dead packs and, since it
+                // writes partly dead packs again, the dead records the
+                // mark found inside retained ones: both count towards
+                // the 10%.
+                let dead = total
+                    .saturating_sub(live_stored)
+                    .saturating_add(mark.objects().waste().dead_in_retained_packs_bytes());
+                Ok(total > 0 && dead.saturating_mul(10) >= total)
+            });
             let (mark, rebuild) = match decided {
                 Ok(decided) => decided,
                 Err(error) => {
                     // The rolled-back mark released nothing, and a sink that
                     // already finished leaves its scratch for us to drop.
-                    let _ = remove_scratch(&visited_path(&store));
+                    let _ = remove_scratch(&visited);
                     let _ = remove_op_record(&store, &op_id);
                     return Err(error);
                 }
@@ -284,12 +288,12 @@ impl SqliteHandles {
             let tuple = match live_tuple(&session) {
                 Ok(tuple) => tuple,
                 Err(error) => {
-                    abort_run(&history, &store, &op_id);
+                    abort_run(&history, &store, &live.catalog_id, &op_id);
                     return Err(error);
                 }
             };
             let Some(mut lengths) = lengths else {
-                abort_run(&history, &store, &op_id);
+                abort_run(&history, &store, &live.catalog_id, &op_id);
                 return Err(HistoryError::Integrity("pack lengths"));
             };
             let total = lengths.total();
@@ -306,13 +310,13 @@ impl SqliteHandles {
                 let (free, page) = match live_page_metrics(&session) {
                     Ok(metrics) => metrics,
                     Err(error) => {
-                        abort_before_install(&store, &op_id, false);
+                        abort_before_install(&store, &live.catalog_id, &op_id, false);
                         return Err(error);
                     }
                 };
                 metrics.end_phase();
                 if let Err(error) = remove_op_record(&store, &op_id) {
-                    abort_before_install(&store, &op_id, false);
+                    abort_before_install(&store, &live.catalog_id, &op_id, false);
                     return Err(error);
                 }
                 let _ = sync_directory(&store);
@@ -337,32 +341,28 @@ impl SqliteHandles {
             }
 
             // §7 step 2: a stop here leaves the open session, the writer lane,
-            // the committed intent, the visited scratch and the op record; the
+            // the committed intent, the visited scratch and the marker; the
             // live Store is at `G`. The admission record already names this
-            // run, its generation and its owner, which is all a later call
-            // judges a leftover by, and `store.status` reads its phase as
-            // `mark`; the mark's tuple and digest go out with the next write.
-            op.tuple = tuple.clone();
-            op.live_heads_digest = mark.live_heads_digest();
-            op.phase = "mark".to_owned();
+            // run, its generation and its owner (`phase=compact`, read as
+            // coarse `mark`), which is all a later call judges a leftover by.
             // §7 step 1: with the lane held, no writer can append while the
             // intent, the op record and the WAL are settled together.
             if let Err(error) = session.checkpoint_holding() {
-                abort_run(&history, &store, &op_id);
+                abort_run(&history, &store, &live.catalog_id, &op_id);
                 return Err(HistoryError::from(error));
             }
             metrics.end_phase();
-            stop_at(request, CompactFailpoint::BeforeSeal, &op, &store)?;
+            stop_at(request, CompactFailpoint::BeforeSeal)?;
             // the session still holds the intent here: a stop releases it
             // through the session, as the checkpoint failure above does (D5)
             if request.stopped() {
-                abort_run(&history, &store, &op_id);
+                abort_run(&history, &store, &live.catalog_id, &op_id);
                 return Err(HistoryError::Stopped);
             }
 
             // §7 step 2 onward: seal and rebuild. Only the session remains.
             // §5.1/§9: the admission intent is *not* released here. It is
-            // copied into `<store>.compact`, lives through the build and the
+            // copied into the run's fresh `.lfs-rebuild-*.db`, lives through the build and the
             // install, and the cleanup settle clears it on the installed Store;
             // a definite failure before the rename releases it with a raw
             // delete (the run no longer holds a session), and a crash leaves the
@@ -376,7 +376,7 @@ impl SqliteHandles {
                     // A definite failure before the seal: the live Store is
                     // unchanged, so its intent is released and the op record
                     // removed. A held clone elsewhere is `Busy`, never unknown.
-                    abort_before_install(&store, &op_id, true);
+                    abort_before_install(&store, &live.catalog_id, &op_id, true);
                     // The lane goes first: the other holder may have let go
                     // meanwhile, making this clone the last, and its close
                     // waits for the lane this thread holds (#776 S1).
@@ -399,48 +399,41 @@ impl SqliteHandles {
                     if !mapped.unknown() {
                         // Definite: nothing was installed, so the run leaves no
                         // op record and no live intent behind.
-                        abort_before_install(&store, &op_id, true);
+                        abort_before_install(&store, &live.catalog_id, &op_id, true);
                     }
                     return Err(mapped);
                 }
             };
             guard.put(writer);
             // §7 step 1.5: the sealed file is about to be read back.
-            stop_at(request, CompactFailpoint::BeforeSealRead, &op, &store)?;
+            stop_at(request, CompactFailpoint::BeforeSealRead)?;
 
             // §7 step 1.5's fence: the seal must not have moved the generation
             // or the heads the mark recorded.
             let (sealed_tuple, sealed_digest) = match sealed_state(&facts.path) {
                 Ok(state) => state,
                 Err(error) => {
-                    abort_before_install(&store, &op_id, true);
+                    abort_before_install(&store, &live.catalog_id, &op_id, true);
                     return Err(error);
                 }
             };
             if sealed_tuple != tuple {
-                abort_before_install(&store, &op_id, true);
+                abort_before_install(&store, &live.catalog_id, &op_id, true);
                 return Err(HistoryError::Conflict("the Store changed after the mark"));
             }
             if sealed_digest != mark.live_heads_digest() {
-                abort_before_install(&store, &op_id, true);
+                abort_before_install(&store, &live.catalog_id, &op_id, true);
                 return Err(HistoryError::Conflict(
                     "the Store heads changed after the mark",
                 ));
             }
-            stop_at(request, CompactFailpoint::AfterSeal, &op, &store)?;
+            stop_at(request, CompactFailpoint::AfterSeal)?;
             if request.stopped() {
-                abort_before_install(&store, &op_id, true);
+                abort_before_install(&store, &live.catalog_id, &op_id, true);
                 return Err(HistoryError::Stopped);
             }
 
             metrics.begin_phase(CompactPhase::Build);
-            op.phase = "build".to_owned();
-            if let Err(error) = op.write(&store) {
-                // A definite I/O failure after the seal: release the intent and
-                // drop the artifact set, so the next call does not meet BusyOp.
-                abort_before_install(&store, &op_id, true);
-                return Err(error);
-            }
             let capacity = request.failpoint == Some(CompactFailpoint::CapacityAtBuild);
             let mut build_bytes = |done: u64, total: u64| {
                 metrics.report_bytes("build", done, total);
@@ -449,6 +442,8 @@ impl SqliteHandles {
                 BuildInput {
                     facts: &facts,
                     tuple: &tuple,
+                    target: &target,
+                    visited: &visited,
                     synchronous,
                     payload_bytes: live_stored,
                     lengths: &mut lengths,
@@ -465,7 +460,7 @@ impl SqliteHandles {
                 // an artifact set a recorded run names (§9).
                 Err(HistoryError::UnknownOutcome) => return Err(HistoryError::UnknownOutcome),
                 Err(error) => {
-                    abort_before_install(&store, &op_id, true);
+                    abort_before_install(&store, &live.catalog_id, &op_id, true);
                     return Err(error);
                 }
             };
@@ -498,9 +493,8 @@ impl SqliteHandles {
                     mark.objects().len() as u64,
                 ))
                 .max(space.peak_bytes());
-            // §9/§11: record the installed outcome's totals now that the build
-            // produced them, so a crash after the rename still lets the next
-            // call answer the original report instead of re-deciding.
+            // Held in memory until marker write 2 after verification: a crash
+            // at `G` must never find a report it could replay at `G`.
             op.installed = Some(InstalledReport {
                 dead_bytes: dead,
                 logical_discarded: u64::try_from(tuple.canonical)
@@ -512,23 +506,18 @@ impl SqliteHandles {
                 peak_temp,
                 total_stored: total,
             });
-            stop_at(request, CompactFailpoint::AfterBuild, &op, &store)?;
-            stop_at(request, CompactFailpoint::AfterWalSwitch, &op, &store)?;
+            stop_at(request, CompactFailpoint::AfterBuild)?;
+            stop_at(request, CompactFailpoint::AfterWalSwitch)?;
             if request.stopped() {
-                abort_before_install(&store, &op_id, true);
+                abort_before_install(&store, &live.catalog_id, &op_id, true);
                 return Err(HistoryError::Stopped);
             }
             metrics.end_phase();
 
             metrics.begin_phase(CompactPhase::Verify);
-            op.phase = "verify".to_owned();
-            if let Err(error) = op.write(&store) {
-                abort_before_install(&store, &op_id, true);
-                return Err(error);
-            }
             if let Err(error) = verify(
                 VerifyInput {
-                    store: &store,
+                    visited: &visited,
                     built: &built,
                     lengths: &mut lengths,
                     mark: &mark,
@@ -537,27 +526,36 @@ impl SqliteHandles {
                     acquisition: acquisition_schema,
                 },
                 request,
-                &op,
             ) {
                 if matches!(error, HistoryError::UnknownOutcome) {
                     return Err(error);
                 }
-                abort_before_install(&store, &op_id, true);
+                abort_before_install(&store, &live.catalog_id, &op_id, true);
                 return Err(error);
             }
-            stop_at(request, CompactFailpoint::AfterVerify, &op, &store)?;
+            stop_at(request, CompactFailpoint::AfterVerify)?;
             metrics.end_phase();
 
             metrics.begin_phase(CompactPhase::Install);
+            // Marker write 2 of 2, after verification succeeds and before the
+            // rename and final sidecar check: persist tuple, live-heads digest
+            // and complete `InstalledReport` once, with checked syncs, so the
+            // Store is never replaced unless its report is durably staged.
+            op.tuple = tuple.clone();
+            op.live_heads_digest = mark.live_heads_digest();
+            if let Err(error) = op.write(&store) {
+                abort_before_install(&store, &live.catalog_id, &op_id, true);
+                return Err(error);
+            }
             if let Some(hook) = request.before_install_hook {
                 hook(&facts.path);
             }
-            if let Err(error) = install_fence(&facts, &tuple) {
-                abort_before_install(&store, &op_id, true);
+            if let Err(error) = install_fence(&facts, &built.target, &tuple) {
+                abort_before_install(&store, &live.catalog_id, &op_id, true);
                 return Err(error);
             }
             if let Err(error) = prepare_target(&built.target) {
-                abort_before_install(&store, &op_id, true);
+                abort_before_install(&store, &live.catalog_id, &op_id, true);
                 return Err(error);
             }
             // The sidecar check again, right before the rename:
@@ -565,33 +563,27 @@ impl SqliteHandles {
             // bypassed the lane in that window must not leave sidecars beside
             // the file the rename installs (#776 C3).
             if sidecar_present(&facts.path).is_some() {
-                abort_before_install(&store, &op_id, true);
+                abort_before_install(&store, &live.catalog_id, &op_id, true);
                 return Err(HistoryError::Conflict("Store sidecar at install"));
             }
-            stop_at(request, CompactFailpoint::BeforeInstall, &op, &store)?;
+            stop_at(request, CompactFailpoint::BeforeInstall)?;
             if request.stopped() {
-                abort_before_install(&store, &op_id, true);
+                abort_before_install(&store, &live.catalog_id, &op_id, true);
                 return Err(HistoryError::Stopped);
             }
 
             if std::fs::rename(&built.target, &facts.path).is_err() {
                 // Installed-but-uncertain: never delete the new Store as if
-                // nothing happened (§7 step 8, §9).
-                op.phase = "install".to_owned();
-                let _ = op.write(&store);
+                // nothing happened (§7 step 8, §9). Write 2 is already durable.
                 return Err(HistoryError::UnknownOutcome);
             }
             // §7 step 7: the rename happened; a crash before the directory
             // fsync leaves an installed-but-uncertain `G + 1`.
-            stop_at(request, CompactFailpoint::DuringRename, &op, &store)?;
-            if let Err(_error) = sync_directory(&facts.path) {
-                op.phase = "install".to_owned();
-                let _ = op.write(&store);
+            stop_at(request, CompactFailpoint::DuringRename)?;
+            if sync_directory(&facts.path).is_err() {
                 return Err(HistoryError::UnknownOutcome);
             }
-            op.phase = "install".to_owned();
-            let _ = op.write(&store);
-            stop_at(request, CompactFailpoint::AfterInstall, &op, &store)?;
+            stop_at(request, CompactFailpoint::AfterInstall)?;
             guard.release()?;
             // The writer lane is free from here: a second compaction can take
             // it while this run settles. `settle_leftover` judges that race by

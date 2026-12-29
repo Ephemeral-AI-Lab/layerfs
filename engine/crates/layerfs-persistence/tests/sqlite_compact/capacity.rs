@@ -769,15 +769,17 @@ impl FootprintSampler {
                             let Some(suffix) = suffix.strip_prefix('.') else {
                                 continue;
                             };
+                            let Some(rebuild) = suffix.strip_prefix("lfs-rebuild-") else {
+                                continue;
+                            };
                             let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
-                            if suffix == "compact" {
+                            if rebuild.ends_with(".db") {
                                 staged = staged.max(size);
-                            } else if suffix.starts_with("compact-journal")
-                                || suffix.starts_with("compact-mj")
+                            } else if rebuild.ends_with(".visited") {
+                                visited = visited.max(size);
+                            } else if rebuild.ends_with(".db-journal") || rebuild.contains(".db-mj")
                             {
                                 journal = journal.max(size);
-                            } else if suffix.starts_with("compact-visited") {
-                                visited = visited.max(size);
                             }
                         }
                     }

@@ -8,8 +8,10 @@ use crate::KeptWaste;
 use layerfs_content::ObjectId;
 use std::path::Path;
 
-/// The phases a SQLite compaction passes, in order (§11): a run that crashes
-/// leaves its record at the phase it reached.
+/// Progress phases of a SQLite compaction, in order. Progress events, elapsed
+/// metrics and `CompactStatus::phases` still report them, and a legacy record's
+/// phase reads back from this set; a new run's `.compact-op` instead keeps the
+/// invariant `phase=compact`, which external readers see as coarse `mark`.
 pub const SQLITE_COMPACT_PHASES: [&str; 5] = ["mark", "build", "verify", "install", "cleanup"];
 
 /// The PostgreSQL §8 compaction phases, in order: Phase M mark, Phase A
@@ -28,7 +30,8 @@ pub struct CompactStatus {
     pub id: String,
     /// The call that owns it: `store.compact`.
     pub name: &'static str,
-    /// The phase the run recorded.
+    /// The reported phase: coarse `mark` for a run that saves no step, or a
+    /// legacy record's recorded phase.
     pub phase: String,
     /// When the run started, in Unix milliseconds.
     pub started: i64,
@@ -86,7 +89,7 @@ pub enum CompactFailpoint {
     /// the retained rows are copied: the state a crash inside the bulk load
     /// leaves.
     DuringCopy,
-    /// After the fresh `<store>.compact` is built, indexed and switched to WAL.
+    /// After the fresh staged file is built, indexed and switched to WAL.
     AfterBuild,
     /// The fresh Store's first write meets a bounded filesystem (ENOSPC).
     CapacityAtBuild,
@@ -117,32 +120,6 @@ pub enum CompactFailpoint {
     /// stops, after the mark is committed and before the seal, so the
     /// cooperative stop there (D5) is exercised.
     StopBeforeSeal,
-}
-
-impl CompactFailpoint {
-    /// The phase the sidecar records for this stop point.
-    pub(crate) const fn phase(self) -> &'static str {
-        match self {
-            Self::BeforeSeal | Self::BeforeSealRead | Self::AfterSeal | Self::StopBeforeSeal => {
-                "mark"
-            }
-            Self::BeforeCopy
-            | Self::BeforeLoad
-            | Self::DuringCopy
-            | Self::AfterBuild
-            | Self::CapacityAtBuild
-            | Self::AfterWalSwitch => "build",
-            Self::DuringVerify | Self::AfterVerify | Self::BeforeInstall => "verify",
-            Self::DuringRename | Self::AfterInstall => "install",
-            // §11: the settle is its own `cleanup` phase, so a crash after the
-            // install and before the op is settled reads `cleanup`.
-            Self::DuringSettle => "cleanup",
-            Self::PostgresAfterMark => "mark",
-            Self::PostgresAfterBuild => "build",
-            Self::PostgresAfterSwap => "swap",
-            Self::PostgresAfterCleanup => "cleanup",
-        }
-    }
 }
 
 /// Reports whether a recorded owner is provably a live process of the

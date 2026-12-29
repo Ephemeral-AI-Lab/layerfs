@@ -1,17 +1,18 @@
 //! The `<store>.compact-op` sidecar record, its artifact paths and the crash failpoints.
 
+use super::types::db_error;
 use super::types::io_error;
 use super::types::MarkTuple;
 use super::types::ARTIFACT_SUFFIXES;
-use super::types::COMPACT_SUFFIX;
 use super::types::OP_SUFFIX;
-use super::types::VISITED_SUFFIX;
 use crate::gc::compact::CompactFailpoint;
 use crate::gc::compact::CompactKeptWaste;
 use crate::gc::compact::CompactRequest;
 use crate::gc::compact::OwnerLiveness;
 use layerfs_history::error::HistoryError;
 use layerfs_history::error::HistoryResult;
+use rusqlite::Connection;
+use rusqlite::OpenFlags;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
@@ -159,18 +160,40 @@ live_heads_digest={}\nreturned={}\n",
         text
     }
 
+    /// Durably replaces `.compact-op` by rename: stage `.compact-op.tmp`
+    /// without following a symlink, `sync_all` the staged file, rename, and
+    /// `sync_all` the parent directory. A pre-existing non-regular
+    /// `.compact-op.tmp` refuses `Integrity` untouched; a stale regular one is
+    /// removed before `create_new`. Every sync failure is propagated so no
+    /// caller replaces the live Store over a record whose durability is not
+    /// established.
     pub(crate) fn write(&self, store: &Path) -> HistoryResult<()> {
+        use std::io::Write as _;
         let path = op_path(store);
         let temporary = op_temporary_path(store);
-        std::fs::write(&temporary, self.encode()).map_err(io_error)?;
-        if let Ok(file) = std::fs::File::open(&temporary) {
-            let _ = file.sync_all();
+        match std::fs::symlink_metadata(&temporary) {
+            Ok(meta) if !meta.file_type().is_file() => {
+                return Err(HistoryError::Integrity(
+                    "compaction temporary record is not a regular file",
+                ));
+            }
+            Ok(_) => std::fs::remove_file(&temporary).map_err(io_error)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error(error)),
         }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary).map_err(io_error)?;
+        file.write_all(self.encode().as_bytes()).map_err(io_error)?;
+        file.sync_all().map_err(io_error)?;
+        drop(file);
         std::fs::rename(&temporary, &path).map_err(io_error)?;
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::File::open(parent).and_then(|directory| directory.sync_all());
-        }
-        Ok(())
+        super::install::sync_directory(store)
     }
 
     pub(crate) fn read(store: &Path) -> Option<Self> {
@@ -303,7 +326,8 @@ pub struct CompactOpStatus {
     pub op_id: [u8; 16],
     /// The generation the run started at.
     pub generation: i64,
-    /// The recorded phase: `admission`, `mark`, `build`, `verify` or `install`.
+    /// Coarse `mark` when the record holds `phase=compact` (an admitted run with
+    /// no saved step); a legacy record's phase string verbatim otherwise.
     pub phase: String,
     /// When the run started, in Unix milliseconds.
     pub started_ms: i64,
@@ -364,7 +388,7 @@ pub fn compact_op_status(store: &Path) -> Option<CompactOpStatus> {
     RunOp::read(store).map(|op| CompactOpStatus {
         op_id: op.op_id,
         generation: op.generation,
-        phase: op.phase,
+        phase: projected_phase(&op.phase),
         started_ms: op.started_ms,
         owner_pid: op.owner_pid,
         owner_pid_start: op.owner_pid_start,
@@ -389,14 +413,6 @@ pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(suffix);
     PathBuf::from(name)
-}
-
-pub(crate) fn compact_path(store: &Path) -> PathBuf {
-    with_suffix(store, COMPACT_SUFFIX)
-}
-
-pub(crate) fn visited_path(store: &Path) -> PathBuf {
-    with_suffix(store, VISITED_SUFFIX)
 }
 
 pub(crate) fn op_path(store: &Path) -> PathBuf {
@@ -434,6 +450,145 @@ pub(crate) fn artifact_paths(store: &Path) -> Vec<PathBuf> {
     paths
 }
 
+/// The phase an external reader sees for a stored `phase` value. New runs write
+/// invariant `phase=compact`, meaning an admitted run with no saved step, and
+/// read as coarse `mark`; a legacy record's phase is kept verbatim.
+pub(crate) fn projected_phase(phase: &str) -> String {
+    if phase == "compact" {
+        "mark".to_owned()
+    } else {
+        phase.to_owned()
+    }
+}
+
+/// This run's two scratch paths: `<store>.lfs-rebuild-<catalog>-<op>-<nonce>.db`
+/// and the matching `.visited`, direct siblings of the Store.
+pub(crate) fn scratch_paths(
+    store: &Path,
+    catalog_id: &[u8],
+    op_id: &[u8; 16],
+    nonce: &[u8; 16],
+) -> (PathBuf, PathBuf) {
+    let stem = format!(
+        ".lfs-rebuild-{}-{}-{}",
+        hex(catalog_id),
+        hex(op_id),
+        hex(nonce)
+    );
+    (
+        with_suffix(store, &format!("{stem}.db")),
+        with_suffix(store, &format!("{stem}.visited")),
+    )
+}
+
+/// Reserves `path` exclusively with `create_new`: a preexisting file,
+/// directory or symlink refuses once and is never deleted here.
+pub(crate) fn reserve_new_file(path: &Path) -> HistoryResult<()> {
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(file) => drop(file),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(HistoryError::Exists("staged compaction artifact"));
+        }
+        Err(error) => return Err(io_error(error)),
+    }
+    Ok(())
+}
+
+/// Reserves the fresh target exclusively and opens its load connection (no
+/// `CREATE` flag: SQLite opens the file this reservation just made).
+pub(crate) fn create_target(target: &Path) -> HistoryResult<Connection> {
+    reserve_new_file(target)?;
+    let connection = Connection::open_with_flags(
+        target,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(db_error)?;
+    connection
+        .busy_timeout(std::time::Duration::ZERO)
+        .map_err(db_error)?;
+    Ok(connection)
+}
+
+/// One directory entry matching this Store's new scratch naming for a catalog.
+pub(crate) struct ScratchMatch {
+    pub(crate) path: PathBuf,
+    pub(crate) regular: bool,
+}
+
+fn lower_hex_prefix(text: &str, len: usize) -> bool {
+    text.len() >= len
+        && text.is_char_boundary(len)
+        && text.as_bytes()[..len]
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+}
+
+/// `<prefix><32-hex op>-<32-hex nonce>(.db|.visited)[sidecar]`, exact match.
+fn scratch_entry_matches(file: &str, prefix: &str, op_hex: Option<&str>) -> bool {
+    let Some(rest) = file.strip_prefix(prefix) else {
+        return false;
+    };
+    if !lower_hex_prefix(rest, 32) || !rest[32..].starts_with('-') {
+        return false;
+    }
+    if let Some(want) = op_hex {
+        if &rest[..32] != want {
+            return false;
+        }
+    }
+    let after_op = &rest[33..];
+    if !lower_hex_prefix(after_op, 32) {
+        return false;
+    }
+    let tail = &after_op[32..];
+    let ext_len = if tail.starts_with(".db") {
+        3
+    } else if tail.starts_with(".visited") {
+        8
+    } else {
+        return false;
+    };
+    let side = &tail[ext_len..];
+    side.is_empty() || matches!(side, "-journal" | "-wal" | "-shm") || side.starts_with("-mj")
+}
+
+/// Enumerates only the Store's parent directory for new scratch entries of
+/// `catalog_id` (and `only_op` when given) and their `-journal`, `-wal`, `-shm`
+/// and `-mj*` sidecars. `regular` comes from `symlink_metadata`, never a follow;
+/// entries are sorted by path so callers visit them deterministically.
+pub(crate) fn matching_scratch(
+    store: &Path,
+    catalog_id: &[u8],
+    only_op: Option<&[u8; 16]>,
+) -> std::io::Result<Vec<ScratchMatch>> {
+    let Some(name) = store.file_name() else {
+        return Ok(Vec::new());
+    };
+    let prefix = format!(
+        "{}.lfs-rebuild-{}-",
+        name.to_string_lossy(),
+        hex(catalog_id)
+    );
+    let op_hex = only_op.map(|op| hex(op));
+    let parent = store.parent().unwrap_or_else(|| Path::new("."));
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(parent)? {
+        let entry = entry?;
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if scratch_entry_matches(&file, &prefix, op_hex.as_deref()) {
+            let path = entry.path();
+            let regular = std::fs::symlink_metadata(&path)?.file_type().is_file();
+            found.push(ScratchMatch { path, regular });
+        }
+    }
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(found)
+}
+
 /// Set by the real-process crash harness (T12.2's second arm): when present,
 /// a reached failpoint connects to this Unix socket, writes one readiness
 /// byte and blocks until the harness SIGKILLs the process. Production callers
@@ -458,15 +613,10 @@ pub(crate) fn crash_gate() -> HistoryResult<()> {
     Ok(())
 }
 
-/// A test-only crash stop: records the phase and leaves the state a crash
-/// would leave. `StopBeforeSeal` is no crash: at `BeforeSeal` it sets the
-/// run's own stop flag and the run goes on to its cooperative stop.
-pub(crate) fn stop_at(
-    request: &CompactRequest,
-    point: CompactFailpoint,
-    op: &RunOp,
-    store: &Path,
-) -> HistoryResult<()> {
+/// A test-only crash stop: leaves the state a crash would leave without
+/// writing the marker again. `StopBeforeSeal` is no crash: at `BeforeSeal` it
+/// sets the run's own stop flag and the run goes on to its cooperative stop.
+pub(crate) fn stop_at(request: &CompactRequest, point: CompactFailpoint) -> HistoryResult<()> {
     if request.failpoint == Some(CompactFailpoint::StopBeforeSeal)
         && point == CompactFailpoint::BeforeSeal
     {
@@ -478,9 +628,6 @@ pub(crate) fn stop_at(
     if request.failpoint != Some(point) {
         return Ok(());
     }
-    let mut stopped = op.clone();
-    stopped.phase = point.phase().to_owned();
-    stopped.write(store)?;
     #[cfg(unix)]
     crash_gate()?;
     Err(HistoryError::UnknownOutcome)

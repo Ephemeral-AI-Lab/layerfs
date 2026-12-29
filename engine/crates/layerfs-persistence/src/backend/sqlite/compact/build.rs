@@ -9,10 +9,10 @@
 //! bytes about four times over (measured), while this path writes them once.
 
 use super::lengths::PackLengths;
-use super::op::compact_path;
+use super::op::create_target;
 use super::op::hex;
+use super::op::reserve_new_file;
 use super::op::stop_at;
-use super::op::visited_path;
 use super::op::RunOp;
 use super::repack::Repacked;
 use super::space;
@@ -33,9 +33,8 @@ use layerfs_history::error::HistoryError;
 use layerfs_history::error::HistoryResult;
 use rusqlite::params;
 use rusqlite::Connection;
-use rusqlite::OpenFlags;
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// The bulk load's page cache: 64 MiB, so the retained packs stream through
@@ -147,6 +146,9 @@ pub(crate) fn table_present(connection: &Connection, name: &str) -> HistoryResul
 pub(crate) struct BuildInput<'a> {
     pub(crate) facts: &'a SealedFacts,
     pub(crate) tuple: &'a MarkTuple,
+    /// This run's fresh target and visited scratch paths (unique per run).
+    pub(crate) target: &'a Path,
+    pub(crate) visited: &'a Path,
     pub(crate) synchronous: i64,
     /// The stored bytes of the packs the mark retains: what the bulk load is
     /// about to write, known before the fresh file holds a row.
@@ -694,6 +696,8 @@ pub(crate) fn build(
     let BuildInput {
         facts,
         tuple,
+        target,
+        visited,
         synchronous,
         payload_bytes,
         lengths,
@@ -703,18 +707,16 @@ pub(crate) fn build(
     let cache = cache_kib(sorts, CACHE_KIB);
     let index_cache = cache_kib(sorts, INDEX_CACHE_KIB);
     let store = &facts.path;
-    let target = compact_path(store);
-    let visited = visited_path(store);
     // The mark already streamed the §6.3 visited set into `visited`; only the
     // staged Store is judged here. A missing scratch means the mark's table
     // did not survive its own transaction.
-    if std::fs::symlink_metadata(&target).is_ok() {
+    if std::fs::symlink_metadata(target).is_ok() {
         return Err(HistoryError::Exists("staged compaction artifact"));
     }
-    let visited_bytes = std::fs::metadata(&visited)
+    let visited_bytes = std::fs::metadata(visited)
         .map_err(|_| HistoryError::Integrity("visited scratch"))?
         .len();
-    stop_at(request, CompactFailpoint::BeforeCopy, op, store)?;
+    stop_at(request, CompactFailpoint::BeforeCopy)?;
     if request.stopped() {
         return Err(HistoryError::Stopped);
     }
@@ -722,30 +724,21 @@ pub(crate) fn build(
         // §7 step 3 on a bounded filesystem: the fresh file has already been
         // created when the write meets ENOSPC. The abort path removes it and
         // the live Store is unchanged.
-        std::fs::write(&target, b"staged").map_err(io_error)?;
+        reserve_new_file(target)?;
+        std::fs::write(target, b"staged").map_err(io_error)?;
         return Err(io_error(std::io::Error::from_raw_os_error(28)));
     }
 
     // A real-process crash arm stops here: the visited scratch is written and
     // the fresh file has not been created. `BeforeLoad` is the build's first
     // write, so the arm proves the crash before the staged name exists.
-    stop_at(request, CompactFailpoint::BeforeLoad, op, store)?;
+    stop_at(request, CompactFailpoint::BeforeLoad)?;
 
-    // §7 step 2: a raw connection on a new file. The source is attached
-    // `immutable=1` so the sealed file stays byte-identical and no sidecar
-    // appears beside it; the mark's scratch is attached from the same file the
-    // mark wrote.
-    let connection = Connection::open_with_flags(
-        &target,
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_CREATE
-            | OpenFlags::SQLITE_OPEN_URI
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(db_error)?;
-    connection
-        .busy_timeout(std::time::Duration::ZERO)
-        .map_err(db_error)?;
+    // §7 step 2: a raw connection on a fresh file reserved exclusively with
+    // `create_new`. The source is attached `immutable=1` so the sealed file
+    // stays byte-identical and no sidecar appears beside it; the mark's scratch
+    // is attached from the same file the mark wrote.
+    let connection = create_target(target)?;
     connection
         .execute("ATTACH DATABASE ?1 AS src", params![immutable_uri(store)])
         .map_err(db_error)?;
@@ -791,11 +784,11 @@ PRAGMA user_version={user_version};PRAGMA application_id={application_id};"
     // The fresh file now carries the schema and no rows: the state a crash
     // inside the bulk load leaves (the in-process arm tears this file, and the
     // next run removes the whole recorded set instead of trusting it).
-    stop_at(request, CompactFailpoint::DuringCopy, op, store)?;
+    stop_at(request, CompactFailpoint::DuringCopy)?;
     // The load appends the retained payload: size the file for it once, so
     // its page writes land inside the file instead of each moving its end.
     let page_bytes = u64::try_from(page_size).unwrap_or(0);
-    space::reserve(&target, payload_bytes, page_bytes)?;
+    space::reserve(target, payload_bytes, page_bytes)?;
     let target_tables = main_tables(&connection)?;
     let mut sealed = ReadAhead::open(store)?;
     let stopped_flag = std::sync::Mutex::new(false);
@@ -853,7 +846,7 @@ PRAGMA user_version={user_version};PRAGMA application_id={application_id};"
             drop(sealed);
             // §11 `peakTempBytes`: the repack step added its working tables to the
             // visited scratch, so the scratch is measured again after the load.
-            let visited_bytes = std::fs::metadata(&visited)
+            let visited_bytes = std::fs::metadata(visited)
                 .map_or(visited_bytes, |scratch| visited_bytes.max(scratch.len()));
 
             // §7 step 4: the secondary indexes and the immutability/logical triggers
@@ -960,9 +953,9 @@ WHERE sql IS NOT NULL AND substr(name,1,7)!='sqlite_' ORDER BY type,name",
                     return Err(HistoryError::Integrity("staged Store sidecar"));
                 }
             }
-            let target_bytes = space::trim(&target, u64::try_from(pages).unwrap_or(0), page_bytes)?;
+            let target_bytes = space::trim(target, u64::try_from(pages).unwrap_or(0), page_bytes)?;
             Ok(Built {
-                target,
+                target: target.to_path_buf(),
                 target_bytes,
                 // `pack` holds the payload unless the layout has `pack_unit` rows.
                 payload_in_pack: !target_tables.contains("pack_unit"),
