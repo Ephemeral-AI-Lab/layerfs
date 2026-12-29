@@ -5,7 +5,7 @@
 //! home lock and takes the folder's lock only after).
 use crate::fixture::call;
 use crate::gate::park;
-use layerfs_api::home::{paths, read_record, with_field, write_record};
+use layerfs_api::home::{lease, paths, read_record, with_field, write_record};
 use layerfs_home::names::HOST_MACHINE;
 use layerfs_protocol::sdk::SdkValue;
 use std::time::Duration;
@@ -70,6 +70,11 @@ fn a_kill_after_remove_admission_preserves_the_store_for_retry() {
     let op = record.get("op").unwrap();
     assert_eq!(op.get_text("phase"), Some("remove"));
     assert_eq!(op.get("uncertain"), Some(&SdkValue::Bool(true)));
+    // After handoff, the admitted remover excludes new readers independently
+    // of the worker. Probe before unlinking the record and its lock.
+    for _ in 0..16 {
+        assert_eq!(lease::hold(&home, "s").err().unwrap().code, "Busy");
+    }
     parked.sigkill();
     assert_eq!(std::fs::read(&file).unwrap(), before);
     call(&home, &["store", "remove", "s"]);

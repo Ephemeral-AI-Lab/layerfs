@@ -12,7 +12,6 @@ use crate::backend::sqlite::step_request::{StepFrame, StoreStep};
 use crate::Related;
 use layerfs_home::disk::{self, paths, with_field};
 use layerfs_home::record::intent::{self as op, Op};
-use layerfs_home::record::settle::Decision;
 use layerfs_home::reply::outcome::{failed, refused, stopped};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
@@ -64,24 +63,20 @@ pub fn visible(record: &StoreRecord) -> Vec<VisibleLeftover> {
     if let Some(op) = op.as_ref().filter(|op| {
         running_id.is_none() && op.phase() != intent::WORKER_CLOSE && intent::is_move(op.name())
     }) {
-        if let Ok(Decision::Before(settled) | Decision::After(settled)) =
-            crate::backend::sqlite::move_leftover::settle(record, op)
-        {
-            for left in settled.left {
-                let kind = left.kind.as_str();
-                if !items.iter().any(|e| {
-                    e.kind == kind && e.on == left.on && e.by.as_deref() == Some(left.by.as_str())
-                }) {
-                    items.push(VisibleLeftover {
-                        kind: kind.to_owned(),
-                        on: left.on,
-                        by: Some(left.by),
-                        at: Some(left.at),
-                        project: None,
-                        copy: None,
-                        bytes: None,
-                    });
-                }
+        if let Ok(Some(left)) = crate::backend::sqlite::move_leftover::residue(record, op) {
+            let kind = left.kind.as_str();
+            if !items.iter().any(|e| {
+                e.kind == kind && e.on == left.on && e.by.as_deref() == Some(left.by.as_str())
+            }) {
+                items.push(VisibleLeftover {
+                    kind: kind.to_owned(),
+                    on: left.on,
+                    by: Some(left.by),
+                    at: Some(left.at),
+                    project: None,
+                    copy: None,
+                    bytes: None,
+                });
             }
         }
     }

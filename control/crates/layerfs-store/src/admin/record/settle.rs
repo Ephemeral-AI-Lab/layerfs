@@ -88,30 +88,6 @@ impl Leftover {
     }
 }
 
-/// What a decision on a dead Store `op` writes besides `last_op`: the
-/// record (its `op` re-phased when the truth names a later phase), the
-/// leftovers the operation left.
-#[doc(hidden)]
-pub struct Settled {
-    /// Updated Store record to persist.
-    pub record: StoreRecord,
-    /// Leftover residue entries to record.
-    pub left: Vec<Leftover>,
-}
-
-impl Settled {
-    /// `record` unchanged, nothing left behind.
-    pub(crate) fn kept(record: &StoreRecord) -> Self {
-        Self {
-            record: record.clone(),
-            left: Vec::new(),
-        }
-    }
-}
-
-/// What a Store operation's `decide` answers.
-pub(crate) type Decided = Result<Decision<Settled>>;
-
 pub(crate) use super::leftovers::{
     clean_init_staged, discard_init_staged_copy, record_init_staged,
 };
@@ -170,20 +146,25 @@ pub(crate) fn remove_kind(record: StoreRecord, kind: Kind) -> StoreRecord {
     }
 }
 
-fn decide(record: &StoreRecord, op: &Op) -> Decided {
+/// Build the stopped record once. A worker close has no transfer residue:
+/// the exact worker lease is checked under the lock before publication.
+fn stopped(record: &StoreRecord, op: &Op) -> Result<StoreRecord> {
+    let finish = || record.clone().settle_op_as(op, "stopped", disk::now_ms());
     if op.phase() == intent::WORKER_CLOSE {
-        // The exact worker lease must be checked at publication.
-        return Ok(Decision::Before(Settled::kept(record)));
+        return Ok(finish());
     }
     match op.name() {
-        name if intent::is_move(name) => crate::backend::sqlite::move_leftover::settle(record, op),
-        intent::REMOVE => Ok(Decision::Before(removed(record, op))),
-        intent::CREATE => Ok(Decision::Before(Settled::kept(record))),
-        _ => Ok(Decision::CannotTell(busy(
+        name if intent::is_move(name) => {
+            let item = crate::backend::sqlite::move_leftover::residue(record, op)?;
+            Ok(item.into_iter().fold(finish(), add_leftover))
+        }
+        intent::REMOVE => Ok(removed(record, op).into_iter().fold(finish(), add_leftover)),
+        intent::CREATE => Ok(finish()),
+        _ => Err(busy(
             record.name(),
             op,
             "this version does not recognize the operation",
-        ))),
+        )),
     }
 }
 
@@ -237,13 +218,11 @@ fn recover(
             crate::admin::maintenance::upgrade::recover(home, &read, &op, reach)?,
             reach,
         )?,
-        _ => resolved(decide(&read, &op)?, reach)?.map(|change| {
-            let mut record = change.record.settle_op_as(&op, "stopped", disk::now_ms());
-            for item in change.left {
-                record = add_leftover(record, item);
-            }
-            record
-        }),
+        _ => match stopped(&read, &op) {
+            Ok(next) => Some(next),
+            Err(_) if reach == Reach::Records => None,
+            Err(error) => return Err(error),
+        },
     };
     let Some(record) = next else {
         return Ok(Some(read));
@@ -282,11 +261,11 @@ fn recover(
 /// Legacy removes duplicated machine names in their arguments. Retain an
 /// otherwise unrecorded address as a hint. A remove ID cannot identify a
 /// previous move's copy or turn a partial into an installed Store.
-fn removed(record: &StoreRecord, op: &Op) -> Settled {
+fn removed(record: &StoreRecord, op: &Op) -> Vec<Leftover> {
     let machine = record.machine().ok();
     let args = op.args();
     if args.get("leftover").is_none() && args.get("leftovers").is_none() {
-        return Settled::kept(record);
+        return Vec::new();
     }
     let pending = super::leftovers::pending_cleanups(record);
     let listed = match args.get("leftovers") {
@@ -306,23 +285,20 @@ fn removed(record: &StoreRecord, op: &Op) -> Settled {
     on.sort_unstable();
     on.dedup();
     let at = disk::now_ms();
-    Settled {
-        record: record.clone(),
-        left: (on.into_iter())
-            .filter(|on| Some(*on) != machine.as_deref())
-            .filter(|on| {
-                !pending.iter().any(|item| {
-                    item.on == *on && matches!(item.kind, Kind::StoreCopy | Kind::Partial)
-                })
-            })
-            .map(|on| Leftover {
-                kind: Kind::StoreCopy,
-                on: on.to_owned(),
-                by: String::new(),
-                at,
-            })
-            .collect(),
-    }
+    on.into_iter()
+        .filter(|on| Some(*on) != machine.as_deref())
+        .filter(|on| {
+            !pending
+                .iter()
+                .any(|item| item.on == *on && matches!(item.kind, Kind::StoreCopy | Kind::Partial))
+        })
+        .map(|on| Leftover {
+            kind: Kind::StoreCopy,
+            on: on.to_owned(),
+            by: String::new(),
+            at,
+        })
+        .collect()
 }
 
 /// Explicit recovery of a dead Store `op` from records (and

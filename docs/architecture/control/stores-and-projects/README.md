@@ -114,7 +114,10 @@ clears `last_op` while preserving any `last_op` from a different operation
 `unblocked` / `clear_last_op_for`, [`settle.rs`](../../../../control/crates/layerfs-store/src/admin/record/settle.rs)
 `settle_dead` / `touch`). Ordinary opens, worker admission and mounts
 read the published location and check live ownership without resolving a
-past operation. Old and new records keep their pending evidence, including
+past operation. Diagnostics and explicit maintenance derive the same optional
+move residue from the recorded machine and route. Only a source still named
+by the record can imply new residue. Publication already records the old
+copy. An unreadable route grants no cleanup rights. Old and new records keep their pending evidence, including
 `incoming_on` and leftovers, for explicit maintenance. Records-only recovery
 leaves remote results pending. PostgreSQL connection updates, attach and
 detach preserve pending maintenance evidence, including on refused calls
