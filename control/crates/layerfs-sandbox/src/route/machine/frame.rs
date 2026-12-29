@@ -492,7 +492,6 @@ impl Started {
             runtime_id: text("runtime_id"),
             network: text("network"),
             control: value.get("control").cloned(),
-            existing: value.get_bool("existing"),
         }
     }
 
@@ -512,9 +511,6 @@ impl Started {
                 .as_ref()
                 .map(|network| ("network", SdkValue::text(network))),
         );
-        if self.existing {
-            fields.push(("existing", SdkValue::Bool(true)));
-        }
         fields.extend(self.control.clone().map(|keys| ("control", keys)));
         map(fields)
     }

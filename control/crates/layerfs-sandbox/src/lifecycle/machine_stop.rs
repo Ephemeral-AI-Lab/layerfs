@@ -71,16 +71,6 @@ pub(crate) fn close_on(
         if record.machine() != machine || crate::record::built_ins::is_host(&name) {
             continue;
         }
-        if let Some(op) = record.op().filter(|op| op.owner_alive()) {
-            // a live create or remove: the worker's answer may be its own
-            if reach != Reach::Lost {
-                closed.left.push(format!(
-                    "Sandbox {name}: a live process holds it ({}), so it was not closed",
-                    op.word()
-                ));
-            }
-            continue;
-        }
         if reach == Reach::Lost && !lost_on_worker(home, &record) {
             continue;
         }

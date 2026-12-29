@@ -3,7 +3,6 @@
 //! mistyped fields; a changed field keeps its place and a new one comes
 //! last, as the untyped records did.
 use layerfs_home::json::{parse, print};
-use layerfs_home::record::intent::Op;
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_sandbox::record::{DaemonRecord, SandboxRecord, WorkspaceRecord};
 use layerfs_sandbox::route::machine::Started;
@@ -185,10 +184,10 @@ fn a_started_record_keeps_its_fields_in_place_and_adds_the_rest_last() {
         r#"{"sandbox":"t1","name":"lfs-0-t1","platform":"mac","runtime":"process","route":"nfs","runtime_id":"c0"}"#,
     ));
     let record = SandboxRecord::from_record("t1", value(native)).started(&started);
-    // the intent is dropped; `image` was not answered and is null
+    // Unknown legacy fields are kept; `image` was not answered and is null.
     assert_eq!(
         print(&record.to_record()),
-        r#"{"v":1,"name":"t1","project":"p","machine":"macos-host","created":3,"backend":"process","route":"nfs","runtime_id":"c0","daemon":{"pid":7},"id":"t1","platform":"mac","runtime":"process","image":null}"#
+        r#"{"v":1,"name":"t1","project":"p","machine":"macos-host","created":3,"op":{"id":"op-1"},"backend":"process","route":"nfs","runtime_id":"c0","daemon":{"pid":7},"id":"t1","platform":"mac","runtime":"process","image":null}"#
     );
 }
 
@@ -341,8 +340,7 @@ fn unmount_guard_forceable_rejects_crashed_and_already_forced_records() {
 #[test]
 fn a_created_sandbox_records_one_generation_that_round_trips() {
     let home = scratch_home("codec");
-    let op = Op::begin("sandbox.create", "create", SdkValue::Null).expect("intent");
-    let record = SandboxRecord::creating(&home, "t1", layerfs_home::names::HOST_MACHINE, None, &op)
+    let record = SandboxRecord::creating(&home, "t1", layerfs_home::names::HOST_MACHINE, None)
         .expect("record");
     let generation = record.generation().expect("a generation").to_owned();
     assert!(!generation.is_empty());
@@ -382,8 +380,7 @@ fn a_generation_is_minted_past_the_retired_one_after_a_backwards_clock() {
     }
     .write(&home)
     .expect("tombstone");
-    let op = Op::begin("sandbox.create", "create", SdkValue::Null).expect("intent");
-    let record = SandboxRecord::creating(&home, "t1", layerfs_home::names::HOST_MACHINE, None, &op)
+    let record = SandboxRecord::creating(&home, "t1", layerfs_home::names::HOST_MACHINE, None)
         .expect("record");
     let generation = record.generation().expect("a generation");
     assert_eq!(

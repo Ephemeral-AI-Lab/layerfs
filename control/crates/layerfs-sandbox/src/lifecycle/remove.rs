@@ -4,12 +4,9 @@
 //! machine's worker may keep one elsewhere) is closed as a started one is,
 //! so its daemon is stopped, or the remove is refused and the record kept.
 //!
-//! A remove records its `op` intent (`sandbox.remove`, #536 §7.1) under the
-//! home and Sandbox locks before it stops the runtime, and removes the
-//! record at the end. A live intent of another operation refuses it
-//! `Busy`; a gone owner's uncertain intent does not: `sandbox.remove` is the
-//! call that clears it. Its progress is its op's phases: `cancel` (forced,
-//! one event per command this home records), `stop` and `delete`.
+//! The folder guard excludes another host operation while the remove stops
+//! the runtime and removes the record. Its progress is `cancel` (forced, one
+//! event per command this home records), `stop` and `delete`.
 //!
 //! The home's retired tombstone of the Sandbox is written before its record
 //! goes only when its runtime is confirmed stopped (a close answered
@@ -27,19 +24,12 @@ use super::create::remove_folder;
 use crate::route::machine::send::{on_machine_guarded, Local, LocalHeld};
 use crate::route::machine::Call;
 use layerfs_home::disk::{self, paths};
-use layerfs_home::lock::entity::EntityLock;
-use layerfs_home::record::intent::Op;
-use layerfs_home::record::settle::{self as core, Decision, Hold, Reach};
 use layerfs_home::reply::events::Events;
 use layerfs_home::reply::outcome::{refused, shell_word, with_fix, with_next};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
-
-/// The op's name a remove records.
-pub const OP: &str = "sandbox.remove";
 
 /// `sandbox.remove(sandbox, { force })`.
 #[derive(Clone, Debug, Default)]
@@ -112,7 +102,7 @@ pub fn remove(
     local_held: LocalHeld,
 ) -> Result<Removed> {
     removed(home, events, request, local, local_held).map_err(|refusal| {
-        // an unknown outcome stays as it is: its record keeps the intent
+        // an unknown outcome leaves the record as it is
         let status = match request.force || refusal.code == "Unknown" {
             true => None,
             false => layerfs_store::admin::status::state::outdated_status(&refusal),
@@ -131,82 +121,6 @@ pub fn remove(
     })
 }
 
-pub fn settle_dead(home: &Path, name: &str) -> Result<Option<SandboxRecord>> {
-    settle_dead_matching(home, name, |op_name| op_name == OP)
-}
-
-pub fn settle_dead_any(home: &Path, name: &str) -> Result<Option<SandboxRecord>> {
-    settle_dead_matching(home, name, |op_name| {
-        matches!(op_name, OP | "sandbox.create")
-    })
-}
-
-/// Sandbox `name` as the settle core's entity, for the operations
-/// `matches_op` names: a dead one is `last_op` `stopped` from the record
-/// alone, written under the home's and the Sandbox's locks.
-struct Sandbox<'a> {
-    home: &'a Path,
-    name: &'a str,
-    matches_op: fn(&str) -> bool,
-}
-
-impl core::Entity for Sandbox<'_> {
-    type Record = SandboxRecord;
-    type Change = ();
-
-    fn home(&self) -> &Path {
-        self.home
-    }
-
-    fn read(&self) -> Result<Option<SandboxRecord>> {
-        SandboxRecord::read(self.home, self.name)
-    }
-
-    fn op(&self, record: &SandboxRecord) -> Option<Op> {
-        record.op().filter(|op| (self.matches_op)(op.name()))
-    }
-
-    /// [`Self::decide`] reads nothing but the `op`, so only a change to the
-    /// `op` makes the decision stale; a change beside it (another mount's
-    /// daemon entry, say) is kept, since the write goes over the record as
-    /// it is then (layerfs-project#373 N16).
-    fn same(&self, decided: &SandboxRecord, now: &SandboxRecord) -> bool {
-        decided.op() == now.op()
-    }
-
-    fn hold(&self, _op: &Op) -> Hold {
-        Hold::HomeThenEntity
-    }
-
-    fn lock(&self, _stop: Option<&AtomicBool>) -> Result<EntityLock> {
-        record::lock(self.home, self.name)
-    }
-
-    fn decide(&self, _record: &SandboxRecord, _op: &Op, _reach: Reach) -> Result<Decision<()>> {
-        Ok(Decision::Before(()))
-    }
-
-    fn apply(&self, now: SandboxRecord, op: &Op, _change: ()) -> Result<SandboxRecord> {
-        let settled = now.with_last_op(op, "stopped", disk::now_ms());
-        settled.write(self.home)?;
-        Ok(settled)
-    }
-}
-
-fn settle_dead_matching(
-    home: &Path,
-    name: &str,
-    matches_op: fn(&str) -> bool,
-) -> Result<Option<SandboxRecord>> {
-    layerfs_home::names::SandboxName::parse(name)?;
-    let sandbox = Sandbox {
-        home,
-        name,
-        matches_op,
-    };
-    core::settle(&sandbox, Reach::Records, None)
-}
-
 /// [`remove`], as it is attempted once.
 fn removed(
     home: &Path,
@@ -219,7 +133,6 @@ fn removed(
     let name = request.name.as_str();
     layerfs_home::names::SandboxName::parse(name)?;
     let turn = record::discovery::guard(&paths::sandbox_dir(&home, name))?;
-    let _ = settle_dead(&home, name)?;
     let found = named(&home, name)?;
     // Protect a current host environment. Explicit removal may forget an
     // interrupted first use or obsolete records, without stopping a runtime.
@@ -327,23 +240,18 @@ fn removed(
         false => Vec::new(),
     };
     let first = if running.is_empty() { "stop" } else { "cancel" };
-    let op = Op::begin(OP, first, SdkValue::map([("force", SdkValue::Bool(force))]))?;
-    // an unstarted Sandbox whose create may have started a daemon is closed
-    // like a started one; its create's intent comes back if the close fails
-    let (record, created) = {
+    // An unstarted Sandbox whose create may have started a daemon is closed
+    // like a started one.
+    let record = {
         let _lock = layerfs_home::lock::home::take(&home)?;
         let _sandbox = record::lock(&home, name)?;
         let Some(record) = SandboxRecord::read(&home, name)? else {
             return Err(refused("NoSuchSandbox", format!("no Sandbox named {name}")));
         };
-        clearable(&record)?;
-        if record.id().is_none() && !may_run(&home, &record) {
+        if record.id().is_none() && !may_run(&home, &record)? {
             return remove_unstarted(&home, &record);
         }
-        let created = record.id().is_none().then(|| record.op()).flatten();
-        let record = record.with_op(&op);
-        record.write(&home)?;
-        (record, created)
+        record
     };
     for (done, _) in running.iter().enumerate() {
         phase(events, "cancel", Some((done, running.len())));
@@ -361,18 +269,12 @@ fn removed(
         None => format!("{name}:{path}"),
     };
     let held = None;
-    if first == "cancel" {
-        if events.stopped() {
-            return stopped_before_stop(&home, name, record.machine(), &op.at("cancel"));
-        }
-        let _sandbox = record::lock(&home, name)?;
-        if let Some(now) = SandboxRecord::read(&home, name)? {
-            now.with_op(&op.clone().at("stop")).write(&home)?;
-        }
+    if first == "cancel" && events.stopped() {
+        return stopped_before_stop(record.machine(), "cancel");
     }
     phase(events, "stop", None);
     if events.stopped() {
-        return stopped_before_stop(&home, name, record.machine(), &op.clone().at("stop"));
+        return stopped_before_stop(record.machine(), "stop");
     }
     let stopped = if force && layerfs_machine::runs_here(&home, record.machine()).unwrap_or(false) {
         // a forced remove on a machine whose calls run in this process needs
@@ -508,33 +410,7 @@ fn removed(
             done(events);
             Ok(Removed::AlreadyGone { left })
         }
-        // its outcome is not known: the intent stays unowned and uncertain, so
-        // it never blocks as `Unresolved` and settles on the next write
-        Err(refusal) if refusal.code == "Unknown" => {
-            let op = op.at("stop").as_uncertain().unowned();
-            if let Some(now) = SandboxRecord::read(&home, name)? {
-                now.with_op(&op).write(&home)?;
-            }
-            op.log_uncertain(&home, "sandbox", name, &refusal.message);
-            Err(shown(refusal, &handle_of))
-        }
-        // a certain failure leaves the Sandbox as it was, its create's
-        // intent included, except a forced remove whose runtime already
-        // stopped: the record says so
-        Err(refusal) => {
-            if let Some(now) = SandboxRecord::read(&home, name)? {
-                let stopped = refusal
-                    .detail
-                    .get_bool(crate::lifecycle::force_remove::RUNTIME_STOPPED);
-                match (stopped, &created) {
-                    (true, _) => now.without_op(),
-                    (false, Some(created)) => now.with_op(created),
-                    (false, None) => now.without_op(),
-                }
-                .write(&home)?;
-            }
-            Err(shown(refusal, &handle_of))
-        }
+        Err(refusal) => Err(shown(refusal, &handle_of)),
     }
 }
 
@@ -643,7 +519,6 @@ fn forget(
         let Some(record) = SandboxRecord::read(home, name)? else {
             return Err(refused("NoSuchSandbox", format!("no Sandbox named {name}")));
         };
-        clearable(&record)?;
         record
     };
     let here = layerfs_machine::runs_here(home, record.machine()).unwrap_or(false);
@@ -717,68 +592,39 @@ enum Worker {
     Skip,
 }
 
-fn stopped_before_stop(home: &Path, name: &str, machine: &str, op: &Op) -> Result<Removed> {
-    let _lock = layerfs_home::lock::home::take(home)?;
-    let _sandbox = record::lock(home, name)?;
-    if let Some(now) = SandboxRecord::read(home, name)? {
-        now.with_last_op(op, "stopped", disk::now_ms())
-            .write(home)?;
-    }
+fn stopped_before_stop(machine: &str, phase: &str) -> Result<Removed> {
     Err(layerfs_home::reply::outcome::stopped(
-        Some(op.phase()),
+        Some(phase),
         false,
         Some(machine),
     ))
 }
 
-/// Refuses a remove while another live operation holds Sandbox `record`
-/// (`Busy`); a gone owner's intent (even if uncertain) never blocks removal.
-fn clearable(record: &SandboxRecord) -> Result<()> {
-    match record.op() {
-        Some(op) if op.owner_alive() => record.free(),
-        _ => Ok(()),
-    }
-}
-
 /// Whether Sandbox `record`, which has no id, may have a daemon its create
 /// started, which its remove then stops through the close a started one
-/// takes: on a machine whose calls run in this process when its record
-/// names one (`daemon`, which its own side writes before the create
-/// records the id); on a machine with a worker, which keeps its own record
-/// of it, once its create got past claiming the name (and was not stopped
-/// before starting).
-fn may_run(home: &Path, record: &SandboxRecord) -> bool {
-    match layerfs_machine::runs_here(home, record.machine()).unwrap_or(false) {
-        true => record.daemon().is_some(),
-        false => match record.op() {
-            Some(op) => op.phase() != "claim",
-            None => !matches!(
-                record
-                    .last_op()
-                    .filter(|v| v.get_text("name") == Some("sandbox.create"))
-                    .and_then(|v| v.get_text("phase")),
-                Some("claim" | "inspect" | "lock" | "export" | "send" | "unpack")
-            ),
-        },
+/// takes: locally its environment record or destroy marker proves custody;
+/// remotely the worker may hold the only record, so it is always asked.
+fn may_run(home: &Path, record: &SandboxRecord) -> Result<bool> {
+    if !layerfs_machine::runs_here(home, record.machine()).unwrap_or(false) {
+        return Ok(true);
     }
+    let dir = record.dir(home);
+    Ok(record.daemon().is_some()
+        || crate::record::discovery::started(&dir)?.is_some()
+        || crate::lifecycle::destroy::in_progress(&dir)?)
 }
 
 /// Removes Sandbox `record`, which has no id and no daemon its create may
 /// have started ([`may_run`]): its create's outcome was not known, or its
 /// process ended before recording one. The folder goes and the name is
-/// free. The caller holds the home and Sandbox locks and has refused a
-/// live create.
+/// free. The caller holds the home and Sandbox locks and the folder guard.
 fn remove_unstarted(home: &Path, record: &SandboxRecord) -> Result<Removed> {
-    let uncertain = (record.op()).is_some_and(|op| op.uncertain() && !op.owner_alive());
     let dir = record.dir(home);
     let unretired = retire_home(home, record, &dir);
     remove_folder(&dir)?;
-    let mut left = Vec::new();
-    if uncertain {
-        left.push("its create's outcome was unknown: a Sandbox it may have started on its machine is not recorded here".to_owned());
-    }
-    left.extend(unretired);
-    Ok(Removed::AlreadyGone { left })
+    Ok(Removed::AlreadyGone {
+        left: unretired.into_iter().collect(),
+    })
 }
 
 /// Writes the home's retirement tombstone of Sandbox `record` before its home
