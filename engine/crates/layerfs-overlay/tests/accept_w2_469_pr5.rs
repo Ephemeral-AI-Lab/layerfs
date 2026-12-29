@@ -230,6 +230,14 @@ fn schema_is_v42_with_four_cleanup_kinds_and_bound_column() {
     );
 
     assert!(!columns.iter().any(|c| c == "ready"));
+    let secondary: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM pragma_index_list('cleanup_task') WHERE origin != 'pk'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(secondary, 0, "cleanup uses only its primary key");
     let ddl: String = conn
         .query_row(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='cleanup_task'",
@@ -252,7 +260,7 @@ fn schema_is_v42_with_four_cleanup_kinds_and_bound_column() {
         )
         .unwrap();
     }
-    for invalid in [0_i64, 5, 7, 8, 9, 12] {
+    for invalid in [0_i64, 5, 6, 7, 8, 9, 12] {
         assert!(
             mem.execute(
                 "INSERT INTO cleanup_task(kind,resource,target) VALUES(?1,1,1)",
