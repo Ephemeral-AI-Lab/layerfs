@@ -10,6 +10,10 @@ use crate::{
 };
 use std::fmt;
 
+// Keep both Windows record directions clear of the shared Commit and
+// unmount records. The operation byte inside an attachment is independent.
+pub(super) const ATTACHMENT_TAG: u8 = 0xe0;
+
 /// One operation on a bound Workspace.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WindowsNfsControl {

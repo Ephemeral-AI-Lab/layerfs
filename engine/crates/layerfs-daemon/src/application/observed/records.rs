@@ -400,6 +400,6 @@ fn operation_code(operation: &Request) -> u64 {
         Request::AttachWith { .. } => 19,
         Request::Drain(_) => 20,
         #[cfg(windows)]
-        Request::WindowsNfs(_) => 21,
+        Request::WindowsNfs(_) => 0xe0,
     }
 }

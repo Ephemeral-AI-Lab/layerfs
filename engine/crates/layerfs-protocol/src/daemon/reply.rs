@@ -44,7 +44,7 @@ impl Answer {
             }
             #[cfg(windows)]
             Reply::WindowsNfs(value) => {
-                out.byte(25)?;
+                out.byte(super::windows_nfs::ATTACHMENT_TAG)?;
                 value.put(&mut out)?;
             }
             Reply::SessionEnded => out.byte(9)?,
@@ -199,7 +199,9 @@ impl Answer {
                 Reply::Cleanup { token, state }
             }
             #[cfg(windows)]
-            25 => Reply::WindowsNfs(super::WindowsNfsReply::read(&mut input)?),
+            super::windows_nfs::ATTACHMENT_TAG => {
+                Reply::WindowsNfs(super::WindowsNfsReply::read(&mut input)?)
+            }
             9 => Reply::SessionEnded,
             8 => Reply::Hello(crate::daemon::hello::status(&mut input)?),
             1 => Reply::Bound {

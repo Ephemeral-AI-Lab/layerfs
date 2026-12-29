@@ -213,6 +213,13 @@ fn private_control_validates_frames_and_redacts_the_export() {
         assert!(Call::decode(&data).is_err());
     }
     let mut encoded = request.encode().unwrap();
+    // The Windows controller and service must upgrade together. Neither
+    // previous attachment tag may be confused with a shared operation.
+    const TAG: usize = 5 + 8; // magic and call id
+    assert_eq!(encoded[TAG], 0xe0);
+    let mut old = encoded.clone();
+    old[TAG] = 26;
+    assert!(Call::decode(&old).is_err());
     assert!(
         matches!(Call::decode(&encoded).unwrap().request,Request::WindowsNfs(c) if c.step==WindowsNfsStep::Finish(2)&& c.token==token)
     );
@@ -243,6 +250,10 @@ fn private_control_validates_frames_and_redacts_the_export() {
     let valid = answer(2000, &name);
     assert!(!format!("{valid:?}").contains(&name));
     let bytes = valid.encode().unwrap();
+    assert_eq!(bytes[TAG], 0xe0);
+    let mut old = bytes.clone();
+    old[TAG] = 25;
+    assert!(Answer::decode(&old).is_err());
     assert!(
         matches!(Answer::decode(&bytes).unwrap().reply,Reply::WindowsNfs(r)if r.endpoint.as_ref().is_some_and(|e|e.path==name))
     );

@@ -72,7 +72,7 @@ impl Call {
             }
             #[cfg(windows)]
             Request::WindowsNfs(control) => {
-                out.byte(26)?;
+                out.byte(super::windows_nfs::ATTACHMENT_TAG)?;
                 control.put(&mut out)?;
             }
             Request::EndSession => out.byte(8)?,
@@ -261,7 +261,9 @@ impl Call {
             }
             13 => Request::Cleanup(token(&mut input)?),
             #[cfg(windows)]
-            26 => Request::WindowsNfs(super::WindowsNfsControl::read(&mut input)?),
+            super::windows_nfs::ATTACHMENT_TAG => {
+                Request::WindowsNfs(super::WindowsNfsControl::read(&mut input)?)
+            }
             8 => Request::EndSession,
             7 => Request::Hello(crate::daemon::hello::request(&mut input)?),
             1 => Request::Mount {

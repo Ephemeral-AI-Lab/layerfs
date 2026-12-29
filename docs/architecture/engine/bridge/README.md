@@ -227,8 +227,14 @@ its spelling. An unknown or changed target prevents the rename. This
 check cannot detect a transient change between observations. The caller
 holds the letter exclusively and no file is opened through the alias.
 
-The Windows daemon reuses the authenticated duplex channel. The
-[private attachment record](../../../../engine/crates/layerfs-protocol/src/daemon/windows_nfs.rs)
+The Windows daemon reuses the authenticated duplex channel. Both the
+attachment request and reply use outer tag `0xe0` on Windows. Its diagnostic
+operation code is also `0xe0`. This keeps request 26 and reply 25 free for
+the upstream Commit attempt and unmount result. Earlier Windows builds
+used those two tags for attachments. Use matching builds throughout the
+lifetime of a binding. An unknown tag fails decoding without another send.
+
+The [private attachment record](../../../../engine/crates/layerfs-protocol/src/daemon/windows_nfs.rs)
 carries a Workspace token and an explicit access mode or a nonzero mount
 number to finish. Discover and Detached also carry the same uppercase
 drive slot. The codec rejects other slots, unknown stages and incomplete
