@@ -13,7 +13,7 @@ use layerfs_history::{
     LayerStackRecord, NodeId, UnknownOutcomeState,
 };
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
-use layerfs_storage::port::PersistenceError;
+use layerfs_storage::{port::PersistenceError, StorageError};
 use std::sync::Arc;
 
 pub use layerfs_protocol::sdk::{commit_value, hex, layer_value, node_text, short, unhex};
@@ -275,6 +275,17 @@ pub fn bind_admission(refusal: &crate::store::BindRefusal) -> Option<SdkRefusal>
     let mut answer = history(error.clone());
     answer.message = message;
     Some(answer)
+}
+
+/// A failed Save before history publication, with the Store's original cause.
+pub(crate) fn storage_failure(error: StorageError) -> SdkRefusal {
+    let code = match error {
+        _ if error.is_unknown_outcome() => "Unknown",
+        StorageError::Busy => "Busy",
+        _ if error.is_capacity_refusal() => "Capacity",
+        _ => "Failed",
+    };
+    refuse(code, error.to_string(), SdkValue::Null)
 }
 
 /// A content failure as a refusal.

@@ -11,7 +11,7 @@ use layerfs_content::filesystem::{
     construction::captured_bindings::BindingChanges, name::path::PathName,
 };
 use layerfs_content::{AuthenticatedObjects, ContentError, ContentResult};
-use layerfs_history::{BindingHint, HistoryCatalog, HistoryError};
+use layerfs_history::{catalog::write_bindings, BindingHint, HistoryCatalog, HistoryError};
 use layerfs_overlay::IndexedOperationRecordScope;
 use layerfs_vfs::IndexedEditRecords;
 use std::cell::RefCell;
@@ -34,17 +34,18 @@ pub fn record_new_bindings(
         .transpose()
         .map_err(CommitError::from)?;
     let right = TreeTable::open(reader, right).map_err(CommitError::from)?;
-    record_binding_rows(
-        |rows| catalog.record_bindings(rows),
-        |visit| new_bindings(reader, left.as_ref(), &right, visit),
+    write_bindings(
+        BATCH,
+        |rows| catalog.record_bindings(rows).map_err(CommitError::History),
+        |visit| new_bindings(reader, left.as_ref(), &right, visit).map_err(CommitError::from),
     )
 }
 
 /// Records the new bindings of the changed `directories`, read a window of
 /// directories at a time (#810 F1, `directory_bindings`). A Commit takes
-/// them from its logical count's walk (`logical_after`, #810 F4), so the
+/// them from its logical count's walk (`changes::between`, #810 F4), so the
 /// two inode tables are walked once.
-pub(super) fn record_directory_bindings(
+pub(crate) fn record_directory_bindings(
     reader: &dyn AuthenticatedObjects,
     catalog: &dyn HistoryCatalog,
     directories: &ChangedDirectories,
@@ -59,45 +60,17 @@ pub(super) fn record_directory_bindings(
 
 fn record_directory_bindings_from(
     reader: &dyn AuthenticatedObjects,
-    record: impl FnMut(&[BindingHint]) -> Result<(), HistoryError>,
+    mut record: impl FnMut(&[BindingHint]) -> Result<(), HistoryError>,
     directories: &ChangedDirectories,
     start: Option<(u64, &PathName)>,
 ) -> Result<u64, CommitError> {
-    record_binding_rows(record, |visit| {
-        directory_bindings_from(reader, directories, start, visit)
-    })
-}
-
-fn record_binding_rows(
-    mut record: impl FnMut(&[BindingHint]) -> Result<(), HistoryError>,
-    walk: impl FnOnce(&mut dyn FnMut(u64, u64, &PathName) -> ContentResult<()>) -> ContentResult<()>,
-) -> Result<u64, CommitError> {
-    let (mut rows, mut recorded, mut failure) = (Vec::new(), 0u64, None);
-    let walked = walk(&mut |child, parent, name| {
-        rows.push(BindingHint {
-            child,
-            parent,
-            name: name.as_bytes().to_vec(),
-        });
-        if rows.len() == BATCH {
-            if let Err(error) = record(&rows) {
-                failure = Some(error);
-                return Err(ContentError::OutputRejected);
-            }
-            recorded += rows.len() as u64;
-            rows.clear();
-        }
-        Ok(())
-    });
-    if let Some(error) = failure {
-        return Err(CommitError::History(error));
-    }
-    walked.map_err(CommitError::from)?;
-    if !rows.is_empty() {
-        record(&rows).map_err(CommitError::History)?;
-        recorded += rows.len() as u64;
-    }
-    Ok(recorded)
+    write_bindings(
+        BATCH,
+        |rows| record(rows).map_err(CommitError::History),
+        |visit| {
+            directory_bindings_from(reader, directories, start, visit).map_err(CommitError::from)
+        },
+    )
 }
 
 pub(super) enum CollectedBindings {
@@ -158,30 +131,11 @@ impl CapturedBindings {
         owner: &crate::OwnerClient,
         mut record: impl FnMut(&[BindingHint]) -> Result<(), HistoryError>,
     ) -> Result<(), CommitError> {
-        let mut rows = Vec::new();
-        let mut failure = None;
-        let walked = self.walk(owner, &mut |child, parent, name| {
-            rows.push(BindingHint {
-                child,
-                parent,
-                name: name.as_bytes().to_vec(),
-            });
-            if rows.len() == BATCH {
-                if let Err(error) = record(&rows) {
-                    failure = Some(error);
-                    return Err(ContentError::OutputRejected);
-                }
-                rows.clear();
-            }
-            Ok(())
-        });
-        if let Some(error) = failure {
-            return Err(CommitError::History(error));
-        }
-        walked?;
-        if !rows.is_empty() {
-            record(&rows).map_err(CommitError::History)?;
-        }
+        write_bindings(
+            BATCH,
+            |rows| record(rows).map_err(CommitError::History),
+            |visit| self.walk(owner, visit),
+        )?;
         Ok(())
     }
 }

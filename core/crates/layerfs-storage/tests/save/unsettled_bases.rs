@@ -868,15 +868,11 @@ pub(crate) fn a_later_wave_loses_too(
 ) -> WriteOutcome {
     let (handle, script) = Peered::new(store.clone());
     let storage = under_test(handle);
-    let (gate, other) = (script.clone(), store.clone());
-    script
-        .steps
-        .lock()
-        .unwrap()
-        .push_back(Step::Other(Box::new(move || {
-            gate.wait();
-            other_stores(&other, &theirs);
-        })));
+    // Peer threads may start out of order. Hold the wave carrying the
+    // base and run the competing writer before that wave commits.
+    let base = objects[0].id();
+    *script.gated.lock().unwrap() = Some(base);
+    script.rivals.lock().unwrap().insert(base, theirs);
     let handed = Arc::new(AtomicUsize::new(0));
     let release = release_when_reached(&script, &handed, 0);
     let ended = saved(&storage, &script, objects, |at| {
@@ -884,6 +880,7 @@ pub(crate) fn a_later_wave_loses_too(
     });
     release.join().unwrap();
     assert!(!script.timed_out(), "the wave was released by an event");
+    assert!(script.rivals.lock().unwrap().is_empty(), "base never sent");
     let outcome = outcome_of(store, &storage, objects, ended);
     all_lost(&script, &outcome);
     outcome

@@ -38,7 +38,7 @@ use layerfs_history::error::{RemovedPath, RemovedState};
 use layerfs_history::{BranchSnapshot, HistoryError, LayerStackId, NodeId, PathRemovalRecord};
 use layerfs_protocol::sdk::SdkRefusal;
 use layerfs_storage::port::PersistenceError;
-use layerfs_storage::Save;
+use layerfs_storage::{Save, StorageError};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -51,6 +51,8 @@ pub enum RemovalError {
     Ports(Arc<PortError>),
     /// The tree update was refused.
     Content(ContentError),
+    /// The Save retained the cause of a failed read or sink.
+    Storage(StorageError),
     /// The tree update's records failed (`Store::merge_records`).
     Records(PersistenceError),
     /// The marker names an entry this tree cannot whiteout: a path that is
@@ -65,12 +67,22 @@ impl From<ContentError> for RemovalError {
     }
 }
 
+impl RemovalError {
+    fn with_save(self, save: &Save<'_>) -> Self {
+        match self {
+            Self::Content(_) => save.take_failure().map(Self::Storage).unwrap_or(self),
+            _ => self,
+        }
+    }
+}
+
 /// The refusal a materialization failure is to a public call.
 pub fn refusal(error: RemovalError) -> SdkRefusal {
     match error {
         RemovalError::History(error) => crate::lookup::history(error),
         RemovalError::Ports(error) => crate::lookup::failed(error),
         RemovalError::Content(error) => crate::lookup::content(error),
+        RemovalError::Storage(error) => crate::lookup::storage_failure(error),
         RemovalError::Records(error) => crate::lookup::merge_failure(error),
         RemovalError::Unmaterializable(paths) => {
             crate::lookup::history(HistoryError::Removed(Box::new(RemovedState::new(paths))))
@@ -92,6 +104,7 @@ pub fn commit_error(error: RemovalError) -> CommitError {
             error,
             provider: None,
         },
+        RemovalError::Storage(error) => CommitError::Storage(error),
         RemovalError::Records(error) => CommitError::Storage(error.into()),
         RemovalError::Unmaterializable(paths) => {
             CommitError::History(HistoryError::Removed(Box::new(RemovedState::new(paths))))
@@ -410,8 +423,9 @@ pub fn derive_root(
     node: NodeId,
     root: FilesystemRootId,
 ) -> Result<FilesystemRootId, RemovalError> {
-    let paths = hidden_paths(store, stack, reader, root, node)?;
-    derived(store, reader, save, root, paths.into_iter().map(|p| p.path))
+    hidden_paths(store, stack, reader, root, node)
+        .and_then(|paths| derived(store, reader, save, root, paths.into_iter().map(|p| p.path)))
+        .map_err(|error| error.with_save(save))
 }
 
 /// A Commit's candidate root with every entry it inherited unchanged from
@@ -428,17 +442,20 @@ pub(crate) fn materialize_commit(
 ) -> Result<FilesystemRootId, RemovalError> {
     // The candidate's objects are this Save's, not yet published: the Save
     // serves them, falling back to the Store for inherited ones.
-    let paths = hidden_in(found, save, base)?;
-    if paths.is_empty() {
-        return Ok(candidate);
-    }
-    let base_tree = TreeTable::open(save, base)?;
-    let next = TreeTable::open(save, candidate)?;
-    let mut remove = Vec::new();
-    for path in paths {
-        inherited(save, &base_tree, &next, path.path, &mut remove)?;
-    }
-    derived(store, save, save, candidate, remove.into_iter())
+    hidden_in(found, save, base)
+        .and_then(|paths| {
+            if paths.is_empty() {
+                return Ok(candidate);
+            }
+            let base_tree = TreeTable::open(save, base)?;
+            let next = TreeTable::open(save, candidate)?;
+            let mut remove = Vec::new();
+            for path in paths {
+                inherited(save, &base_tree, &next, path.path, &mut remove)?;
+            }
+            derived(store, save, save, candidate, remove.into_iter())
+        })
+        .map_err(|error| error.with_save(save))
 }
 
 /// The names left to compare in one folder, each with the serial it binds.

@@ -11,10 +11,29 @@ use layerfs_content::filesystem::FilesystemRootId;
 use layerfs_content::merge::{
     decide_units, revert_units, unit_changes, RevertInput, Side, UnitReport, Units,
 };
-use layerfs_content::{ConstructionCapacities, ConstructionPolicy, ContentResult};
+use layerfs_content::{ConstructionCapacities, ConstructionPolicy, ContentError, ContentResult};
+use layerfs_history::HistoryError;
 use layerfs_protocol::sdk::SdkRefusal;
-use layerfs_storage::Save;
+use layerfs_storage::{port::PersistenceError, Save};
 use layerfs_telemetry::timer::{Active, TimingScope};
+
+/// Recover a failed merge or stamp's original cause before dropping its Save.
+/// History hints and scratch keep their more specific refusals.
+pub(super) fn merge_failure(
+    save: &Save<'_>,
+    hint: Option<HistoryError>,
+    scratch: Option<PersistenceError>,
+    error: ContentError,
+) -> SdkRefusal {
+    match (hint, scratch) {
+        (Some(failure), _) => history(failure),
+        (None, Some(failure)) => args::merge_failure(failure),
+        (None, None) => match save.take_failure() {
+            Some(failure) => args::storage_failure(failure),
+            None => args::content(error),
+        },
+    }
+}
 
 /// The merge's sides with lost units reverted, and the decided units.
 pub(crate) struct Decided {
@@ -42,10 +61,7 @@ pub(crate) fn decide(
     fresh: &mut dyn FnMut() -> ContentResult<u64>,
     timing: &TimingScope<'_, Active>,
 ) -> Result<Decided, SdkRefusal> {
-    let content = |error| match hints.failure.take() {
-        Some(failure) => history(failure),
-        None => args::content(error),
-    };
+    let content = |error| merge_failure(save, hints.failure.take(), None, error);
     // Ours first: when ours changed no unit, no unit can be two-sided, so
     // theirs is not classified at all.
     let (ours, theirs) = timing.child("units.classify").run(|_| {
@@ -85,11 +101,8 @@ pub(crate) fn decide(
                 })
             })
             .map_err(args::failed)?;
-        let reverted = reverted.map_err(|error| match (hints.failure.take(), scratch) {
-            (Some(failure), _) => history(failure),
-            (None, Some(failure)) => args::merge_failure(failure),
-            (None, None) => args::content(error),
-        })?;
+        let reverted =
+            reverted.map_err(|e| merge_failure(save, hints.failure.take(), scratch, e))?;
         for report in &mut reports {
             report.cross_links += reverted.cross_links[report.unit];
         }

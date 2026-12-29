@@ -328,14 +328,20 @@ fn a_lost_object_is_compared_with_the_stored_record() {
                 damage(store, &[version(cap())]);
             }
         };
-        let other = store.clone();
-        let step = Box::new(move || {
-            other_stores(&other, &chain(cap()));
-            wins(&other);
+        // Hold the base itself until the other writer has stored its chain
+        // and, in the damaged case, changed its pack.
+        let mut objects = first();
+        let sent = objects.len();
+        *script.gated.lock().unwrap() = Some(objects[0].id());
+        objects.extend(payloads(120, 200));
+        let in_flight = saved(&storage, &script, &objects, |at| {
+            if at == sent {
+                other_stores(&store, &chain(cap()));
+                wins(&store);
+                script.open();
+            }
         });
-        script.steps.lock().unwrap().push_back(Step::Other(step));
-        let objects = [first(), payloads(120, 200)].concat();
-        let in_flight = saved(&storage, &script, &objects, |_| ());
+        assert!(!script.timed_out(), "the base was released by the writer");
 
         // Nothing in flight: the file loses while it waits in its open pack.
         let store = empty();

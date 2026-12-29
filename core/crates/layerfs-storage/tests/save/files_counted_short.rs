@@ -4,7 +4,7 @@
 //! nobody but the read of its base can notice. The count is made wrong as in
 //! `leaves_counted_short.rs`: by hand, in the Store, below the base in flight.
 use crate::leaves_counted_short::others;
-use crate::overlapped_waves::{payloads, Peered, Step};
+use crate::overlapped_waves::{payloads, Peered};
 use crate::unsettled_bases::{all_read_back, cap, chain, empty, on, other_stores, version};
 use layerfs_content::{FinalizedConsumer, FinalizedObject};
 use layerfs_storage::Storage;
@@ -36,7 +36,6 @@ fn on_one_in_flight(depth: usize) -> (u64, u64) {
     save.finish().unwrap();
 
     let (handle, script) = Peered::new(store.clone());
-    script.steps.lock().unwrap().push_back(Step::Gate);
     let storage = Storage::new(handle).unwrap();
     let save = storage.begin_save().unwrap();
     let mut sink = save.captured_sink();
@@ -49,6 +48,7 @@ fn on_one_in_flight(depth: usize) -> (u64, u64) {
     hand(&others);
     rewrite(deep).unwrap();
     let in_flight = on(version(depth), &stored);
+    *script.gated.lock().unwrap() = Some(in_flight.id());
     let next = on(version(depth + 2), &in_flight);
     hand(&[in_flight.clone()]);
     hand(&payloads(40, 0));

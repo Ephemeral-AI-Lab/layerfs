@@ -1,5 +1,6 @@
 //! The Store: opening it (`open`), its in-process handle and ports shared
 //! by one daemon's Workspaces, its install and the kernel guard.
+pub(crate) mod changes;
 pub mod handle;
 pub mod install;
 pub mod kernel_guard;

@@ -27,10 +27,14 @@ use std::sync::Arc;
 
 type Answer<T> = Result<T, PersistenceError>;
 
-/// A reader's objects, each locate refused `Busy` while `fail` is set.
+enum Fault {
+    BusyLookup(Arc<AtomicBool>),
+    UncertainPublish,
+}
+
 struct Failing {
     inner: Arc<dyn PackPersistence>,
-    fail: Arc<AtomicBool>,
+    fault: Fault,
 }
 
 impl PackPersistence for Failing {
@@ -38,7 +42,7 @@ impl PackPersistence for Failing {
         self.inner.policy()
     }
     fn locate(&self, ids: &[ObjectId], out: &mut Vec<LocatedObject>) -> Answer<()> {
-        if self.fail.load(Ordering::SeqCst) {
+        if matches!(&self.fault, Fault::BusyLookup(flag) if flag.load(Ordering::SeqCst)) {
             return Err(PersistenceError::Busy);
         }
         self.inner.locate(ids, out)
@@ -66,6 +70,9 @@ impl PackPersistence for Failing {
         self.inner.reserve(request)
     }
     fn publish(&self, batch: &Publication) -> Answer<Published> {
+        if matches!(self.fault, Fault::UncertainPublish) {
+            return Err(PersistenceError::Uncertain);
+        }
         self.inner.publish(batch)
     }
 }
@@ -154,7 +161,7 @@ fn fixture(label: &str) -> (Fixture, Arc<AtomicBool>, Arc<AtomicBool>) {
         }
         let storage = Storage::new(Arc::new(Failing {
             inner: read.storage,
-            fail: flag.clone(),
+            fault: Fault::BusyLookup(flag.clone()),
         }))?;
         Ok(StoreReader::new(storage, history))
     });
@@ -356,6 +363,106 @@ fn two_branches(label: &str) -> Fixture {
     fixture.fork("left");
     fixture.fork("held");
     fixture
+}
+
+/// Only the Save's provider fails. History and the separate reader
+/// that supplies a whiteout's input remain available.
+fn failing_producer(fixture: &Fixture, fault: Fault) -> Storage {
+    let config = fixture.host.config.clone();
+    let handles =
+        SqliteHandles::open_writable(config, installed::BINDING, installed::CURSOR).unwrap();
+    Storage::new(Arc::new(Failing {
+        inner: handles.storage,
+        fault,
+    }))
+    .unwrap()
+}
+
+fn busy_producer(fixture: &Fixture) -> Storage {
+    failing_producer(fixture, Fault::BusyLookup(Arc::new(AtomicBool::new(true))))
+}
+
+#[test]
+fn save_provider_refusal_reaches_merge_units_and_publish() {
+    let fixture = two_branches("save-provider");
+    fixture.apply("left", vec![write("/a", "left")]);
+    fixture.apply("held", vec![write("/b", "held")]);
+    let store = &fixture.service.store;
+    let stack = lookup::project(store, "installed").unwrap();
+    let left = lookup::branch(store, &stack, "left").unwrap();
+    let branch = ("branch", SdkValue::text("left"));
+    let with = ("with", SdkValue::text("held"));
+    let units = ("units", SdkValue::List(vec![SdkValue::text("a")]));
+    for (method, fields) in [
+        ("branch.merge", vec![branch.clone(), with.clone()]),
+        ("branch.merge", vec![branch.clone(), with, units]),
+        ("branch.publish", vec![branch]),
+    ] {
+        store.set_producer(failing_producer(&fixture, Fault::UncertainPublish));
+        let refusal = fixture.try_call(method, fields.clone()).unwrap_err();
+        assert_eq!(refusal.code, "Unknown", "{method}: {refusal:?}");
+
+        store.set_producer(busy_producer(&fixture));
+        let refusal = fixture.try_call(method, fields).unwrap_err();
+        assert_eq!(refusal.code, "Busy", "{method}: {refusal:?}");
+        assert_eq!(
+            refusal.message,
+            layerfs_storage::StorageError::Busy.to_string()
+        );
+    }
+    let after = lookup::project(store, "installed").unwrap();
+    assert_eq!(after.head_layer, stack.head_layer);
+    let after = lookup::branch(store, &after, "left").unwrap();
+    assert_eq!(after.head_commit, left.head_commit);
+    fixture.cleanup();
+}
+
+#[test]
+fn an_unacknowledged_save_stays_unknown_even_with_a_busy_cause() {
+    use layerfs_storage::StorageError;
+    use layerfs_store_service::history::whiteout::{refusal, RemovalError};
+
+    let error = StorageError::UnknownOutcome {
+        original: Box::new(StorageError::Busy),
+    };
+    let message = error.to_string();
+    let answer = refusal(RemovalError::Storage(error));
+    assert_eq!(answer.code, "Unknown");
+    assert_eq!(answer.message, message);
+}
+
+#[test]
+fn save_sink_refusal_reaches_whiteout_commit() {
+    use layerfs_content::file::mapping::encode_chunk_object;
+    use layerfs_content::{filesystem::FilesystemRootId, FinalizedObject, ObjectRole};
+    use layerfs_storage::{policy::BATCH_OBJECT_LIMIT, StorageError};
+    use layerfs_store_service::{history::whiteout, store::CommitError};
+
+    let fixture = two_branches("save-whiteout");
+    fixture.call("project.hide_path", vec![("path", SdkValue::text("/a"))]);
+    let store = &fixture.service.store;
+    let stack = lookup::project(store, "installed").unwrap();
+    let node = NodeId::Layer(stack.head_layer);
+    let root = FilesystemRootId(lookup::root(store, node).unwrap());
+    let reader = store.ports(stack.scope);
+    let storage = busy_producer(&fixture);
+    let save = storage.begin_save().unwrap();
+    // The first object emitted by the whiteout pushes the previous batch
+    // through membership lookup, so the failure occurs inside SaveSink.
+    for index in 0..BATCH_OBJECT_LIMIT {
+        let chunk = encode_chunk_object(&index.to_le_bytes()).unwrap();
+        save.accept(FinalizedObject::new(ObjectRole::Chunk, chunk).unwrap())
+            .unwrap();
+    }
+    let error = whiteout::derive_root(store, stack.id, &*reader, &save, node, root).unwrap_err();
+    assert!(save.take_failure().is_none());
+    assert!(matches!(
+        whiteout::commit_error(error),
+        CommitError::Storage(StorageError::Busy)
+    ));
+    drop((save, reader));
+    drop(storage);
+    fixture.cleanup();
 }
 
 /// A child of [`a_broken_overlay_ends_with_its_own_write`].

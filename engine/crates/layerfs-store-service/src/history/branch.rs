@@ -6,6 +6,7 @@
 //! `/.lww`. A saved merge stamps changed file contents relative to `a`.
 //! A conflict creates nothing. Publishing is a compare-and-swap on main's
 //! head by default, and reports the main Layers a forced publication skipped.
+use super::merge_units::merge_failure;
 use super::resolve::{self, Named};
 use crate::lookup::{
     self as args, branch_node, hex, history, invalid, layer_value, node_text, refuse, root, short,
@@ -448,11 +449,7 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
             })
         });
         let (merged, scratch) = merged.map_err(args::failed)?;
-        let merged = merged.map_err(|error| match (hints.failure.take(), scratch) {
-            (Some(failure), _) => history(failure),
-            (None, Some(failure)) => args::merge_failure(failure),
-            (None, None) => args::content(error),
-        })?;
+        let merged = merged.map_err(|e| merge_failure(&save, hints.failure.take(), scratch, e))?;
         store.note_merge(&merged);
         let lww = layerfs_protocol::sdk::lww(&merged.lww);
         if !merged.clean() {
@@ -551,10 +548,7 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
         })
     })
     .map_err(args::failed)?;
-    let stamped = stamped.map_err(|error| match scratch {
-        Some(failure) => args::merge_failure(failure),
-        None => args::content(error),
-    })?;
+    let stamped = stamped.map_err(|e| merge_failure(&save, None, scratch, e))?;
     if newer.is_some() && !stamped.content_changed {
         drop(save);
         return reuse(rn, ln, false);
@@ -568,36 +562,27 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
     let lww = layerfs_protocol::sdk::lww(&decisions);
     let lww_truncated = layerfs_protocol::sdk::lww_truncated(&decisions);
     let known = store.logical_size(ln).map_err(history)?;
-    let saved = save.finish().map_err(args::failed)?;
+    let saved = save.finish().map_err(args::storage_failure)?;
     store.note_save(&saved);
     // Counted over finished, reference-closed objects, as a Commit counts.
     let reader = storage.reader_after_save().map_err(args::failed)?;
-    // File lengths from the Store catalogue a window at a time, as a Commit
-    // counts them, never from each changed file's root (#364).
-    let mut refused = None;
-    let logical = layerfs_content::filesystem::construction::statistics::logical_size_after_with(
-        &reader,
-        left_root,
-        merged_root,
-        known,
-        &mut |roots| {
-            reader.file_lengths(roots).map_err(|error| {
-                refused = Some(error);
-                layerfs_content::ContentError::OutputRejected
-            })
-        },
-    )
-    .map_err(|error| match refused.take() {
-        Some(error) => args::failed(error),
-        None => args::content(error),
-    })?;
-    crate::store::record_new_bindings(&reader, catalog, Some(left_root), merged_root).map_err(
-        |error| match error {
-            CommitError::History(error) => history(error),
-            CommitError::Content { error, .. } => args::content(error),
-            error => args::failed(format!("{error:?}")),
-        },
-    )?;
+    let failure = |error| match error {
+        CommitError::History(error) => history(error),
+        CommitError::Storage(error) => args::failed(error),
+        CommitError::Content { error, .. } => args::content(error),
+        error => args::failed(format!("{error:?}")),
+    };
+    let (logical, directories) =
+        crate::store::changes::between(&reader, left_root, merged_root, known).map_err(failure)?;
+    if left_root == merged_root {
+        // Counting equal roots skips opening the table. Still authenticate it
+        // through the finished Save, as the original binding walk did.
+        crate::store::record_new_bindings(&reader, catalog, Some(left_root), merged_root)
+    } else {
+        crate::workspace::commit::hints::record_directory_bindings(&reader, catalog, &directories)
+    }
+    .map_err(failure)?;
+    drop(directories);
     reader.leave();
     let base = match (left_side, right_side, rn) {
         (MergeSide::Main, _, _) => match ln {
@@ -870,11 +855,8 @@ fn publication_root(
         })
     })
     .map_err(args::failed)?;
-    let stamped = stamped.map_err(|error| match scratch {
-        Some(failure) => args::merge_failure(failure),
-        None => args::content(error),
-    })?;
-    let saved = save.finish().map_err(args::failed)?;
+    let stamped = stamped.map_err(|e| merge_failure(&save, None, scratch, e))?;
+    let saved = save.finish().map_err(args::storage_failure)?;
     store.note_save(&saved);
     Ok(stamped)
 }

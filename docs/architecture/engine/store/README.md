@@ -125,6 +125,21 @@ one statement. Work that grows with the Commit runs before the lane
 `fork`, `merge_branch` and `add_layer` check their expected heads inside their
 own write transaction, which the one writer already orders.
 
+### Saved tree changes
+
+Branch Merge compares the original left root with the stamped result. Like
+Workspace Commit, it collects changed directory listings while counting logical
+bytes, using [one catalogue length adapter](../../../../engine/crates/layerfs-store-service/src/store/changes.rs).
+Above 4,096 changed directories, Content streams the difference again. Equal
+roots still pass through the binding reader for authentication. Commit checks
+live conflicts against the final stamped root separately.
+
+Merge and Publish keep the Store's cause when a Save fails while building
+or finishing the tree. An unacknowledged write is `Unknown`, even if its
+underlying cause was `Busy`. A definite refusal keeps `Busy`, `Capacity` or
+`Failed`. None of these paths advances history. A History hint or scratch
+failure still reports its own cause.
+
 ### Merge records
 
 A merge's records (`Store::merge_records`: `branch.merge`, its merge units,
