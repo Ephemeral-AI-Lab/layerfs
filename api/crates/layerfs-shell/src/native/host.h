@@ -12,12 +12,14 @@ struct Host {
     ComPtr<IShellView> view;
     PIDLIST_ABSOLUTE root = nullptr;
     ComPtr<IWindowsView> system;
-    bool initialized = false, uncertain = false;
+    bool initialized = false;
 
     Host() = default;
     Host(const Host&) = delete;
     Host& operator=(const Host&) = delete;
     ~Host() {
+        if (system)
+            system->Detach();
         if (frame && view) {
             view->UIActivate(SVUIA_DEACTIVATE);
             view->DestroyViewWindow();
@@ -183,30 +185,7 @@ struct Host {
         }
     }
 
-    void dispatch(MSG& msg) {
-        // DefView implements F2. Only its own edit control may confirm.
-        if (system && owned(frame, msg.hwnd) && msg.message == WM_KEYDOWN &&
-            msg.wParam == VK_RETURN) {
-            if (uncertain)
-                return;
-            const auto result = system->Accept(view.Get(), &msg);
-            const wchar_t* title = L"LayerFS — Name changed";
-            if (result == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS))
-                title = L"LayerFS — A sibling already has this name";
-            else if (result == E_INVALIDARG)
-                title = L"LayerFS — Choose another name in the same folder";
-            else if (result != S_OK) {
-                uncertain = true;
-                title = L"LayerFS — Check the directory before making more changes";
-            }
-            SetWindowTextW(top, title);
-            return;
-        }
-        if (!owned(frame, msg.hwnd) || view->TranslateAcceleratorW(&msg) != S_OK) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
+    bool confirmed() const { return !system || system->Ready() == S_OK; }
     int loop(HANDLE control) {
         // The controller keeps its private pipe open until the window closes.
         // Do not strand a foreground window when its owner disappears.
@@ -214,7 +193,7 @@ struct Host {
         for (;;) {
             DWORD pending = 0;
             if (!PeekNamedPipe(control, nullptr, 0, nullptr, &pending, nullptr))
-                return !uncertain && GetLastError() == ERROR_BROKEN_PIPE ? 0 : 26;
+                return GetLastError() == ERROR_BROKEN_PIPE && confirmed() ? 0 : 26;
             if (pending)
                 return 26;
             auto state =
@@ -223,8 +202,9 @@ struct Host {
                 return 26;
             for (int i = 0; i < 64 && PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE); ++i) {
                 if (msg.message == WM_QUIT)
-                    return uncertain ? 26 : static_cast<int>(msg.wParam);
-                dispatch(msg);
+                    return confirmed() ? static_cast<int>(msg.wParam) : 26;
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
             }
         }
     }

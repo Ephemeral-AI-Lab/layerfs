@@ -67,7 +67,7 @@ the table, in every front end, was removed with no alias.
   DefView or component view           request a folder in File Explorer
              |                              |
              +------------------------------+
-             |     one selection, F2 then Enter
+             |     one selected item and a proposed name
              |
              v
   LayerFSView.dll  one confirmed edit
@@ -85,16 +85,16 @@ the table, in every front end, was removed with no alias.
 | --- | --- | --- |
 | Open | The controller supplies a quiescent list of direct children or one Windows directory enumeration. The Rust owner creates a fresh private marker and starts the two foreground processes. Only the controller holds attachment authority. | [directory.rs](../../../../api/crates/layerfs-shell/src/directory.rs), [process.rs](../../../../api/crates/layerfs-shell/src/process.rs) |
 | Activate | The companion manifest selects its adjacent folder DLL. The host creates an Explorer Browser site, verifies the folder and asks it for its own Shell view. Opening a filesystem path in Explorer is a separate operation that can bind to the ordinary filesystem folder. | [component.xml](../../../../api/crates/layerfs-shell/component.xml), [host.h](../../../../api/crates/layerfs-shell/src/native/host.h) |
-| Windows view | The controller can request [DefView](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shcreateshellfolderview). The host waits for [initial enumeration](https://learn.microsoft.com/en-us/windows/win32/shell/sfvm-backgroundenumdone) of the empty marker before inserting any rows. A missing signal fails opening. The host focuses the first row when present and checks that no row is selected. Space selects the focused item. Windows implements F2 and the label editor. | [host.h](../../../../api/crates/layerfs-shell/src/native/host.h), [folder.cpp](../../../../api/crates/layerfs-shell/src/native/folder.cpp) |
-| Windows callback | During a single Enter, check the focused editor, exact view parent, selected identifier and typed leaf. The synchronous window callback starts the same one-shot transfer. Its inner callback has no window. Only a confirmed replacement identifier can update the selected row. Failure to verify that row stops edits. | [defview.h](../../../../api/crates/layerfs-shell/src/native/defview.h), [test](../../../../api/crates/layerfs-shell/tests/default_view.h) |
-| Component view | An unmodified F2 on a focused selection opens an inline editor. It selects the base name of a file or the entire directory name. Enter requests one sibling change. Escape and loss of focus discard the edit. | [view.h](../../../../api/crates/layerfs-shell/src/native/view.h) |
+| Windows view | The controller can request [DefView](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shcreateshellfolderview). The host waits for [initial enumeration](https://learn.microsoft.com/en-us/windows/win32/shell/sfvm-backgroundenumdone) of the empty marker before inserting any rows. A missing signal fails opening. The host checks that no row is initially selected. Windows supplies the label editor. | [host.h](../../../../api/crates/layerfs-shell/src/native/host.h), [folder.cpp](../../../../api/crates/layerfs-shell/src/native/folder.cpp) |
+| Windows callback | The folder receives the proposed name in `SetNameOf`. It checks the exact view parent, UI thread and focused selection. The transfer consumes the selected child identifier once. The inner callback has no window. Verify the replacement identifier in the updated view before allowing another edit. | [defview.h](../../../../api/crates/layerfs-shell/src/native/defview.h), [test](../../../../api/crates/layerfs-shell/tests/default_view.h) |
+| Component view | The standard Windows list control owns the editor. `LVN_BEGINLABELEDITW` checks the selected item and rename permission. `LVN_ENDLABELEDITW` supplies a name or cancels the edit. Only a confirmed rename returns acceptance to the control. | [view.h](../../../../api/crates/layerfs-shell/src/native/view.h) |
 | Confirm | The Shell transfer callback consumes one armed request. Success needs the exact replacement identifier and parent, a successful completion and no cancellation. The view updates the row only after confirmation. | [operation.h](../../../../api/crates/layerfs-shell/src/native/operation.h), [medium.h](../../../../api/crates/layerfs-shell/src/native/medium.h), [folder.cpp](../../../../api/crates/layerfs-shell/src/native/folder.cpp) |
 | Close | The owner can withdraw the view. Closing releases this client of the controller. Draining the NFS export, checking delivery, Commit and unmount remain independent steps. | [directory.rs](../../../../api/crates/layerfs-shell/src/directory.rs), [Windows UNC controller](../sdk/windows-nfs.md#one-write-and-commit) |
 
 See [building and using the view](../../../../api/crates/layerfs-shell/README.md).
 The selected mode stays fixed for the lifetime of the foreground view.
-The DLL creates neither a global keyboard handler nor a menu. The host
-does not install a class or change the Windows filesystem rename path.
+The host installs no class and leaves the Windows filesystem rename path
+unchanged.
 
 #### Desktop File Explorer
 
@@ -119,15 +119,14 @@ checks for a suitable desktop and an existing registration. It allows
 eight seconds each for that check and the open request and up to ten
 more to observe activation. Both must succeed before a callback.
 
-[Shell shortcuts](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishellview-translateaccelerator)
-and direct keystrokes in the component's own focused controls share one
-handler. Window destruction ends the lease even when the host retains a
+Window destruction ends the lease even when the host retains a
 folder reference. A close during edit confirmation is unconfirmed.
 Withdrawal never closes a user's Explorer process or tab. A separate
 folder process and a noninteractive session are unsupported. The
 [component checks](../../../../api/crates/layerfs-shell/tests/check_windows.py)
-cover explicit activation, direct delivery, retained references, a nested
-close and private host refusal. Desktop acceptance requires an interactive run.
+cover explicit activation, label notifications, folder callbacks, retained
+references, a nested close and private host refusal. Desktop acceptance
+requires an interactive run.
 
 ### The layerfs command
 
@@ -254,7 +253,7 @@ Build first (`--no-run`), then each under a 120 s wall limit.
 | Test or example | Command | Platform | Shows |
 | --- | --- | --- | --- |
 | [Windows Shell owner](../../../../api/crates/layerfs-shell/tests/windows_shell.rs) | `cargo +1.85.1 test --locked -p layerfs-shell --test windows_shell` | Windows | local path admission and leaf conversion |
-| [Windows Shell checks](../../../../api/crates/layerfs-shell/tests/check_windows.py) | `python -B api/crates/layerfs-shell/tests/check_windows.py --checks "$out/checks" --work "$out/probe"` | x64 Windows, [build the test hosts first](../../../../api/crates/layerfs-shell/README.md#check-the-build), restricted session 0 | own-window F2, cancellation, collisions, stale selection, unconfirmed replies, owner withdrawal and directory admission |
+| [Windows Shell checks](../../../../api/crates/layerfs-shell/tests/check_windows.py) | `python -B api/crates/layerfs-shell/tests/check_windows.py --checks "$out/checks" --work "$out/probe"` | x64 Windows, [build the test hosts first](../../../../api/crates/layerfs-shell/README.md#check-the-build), restricted session 0 | label notifications, folder callbacks, cancellation, collisions, stale selection, unconfirmed replies, owner withdrawal and directory admission |
 | [`exit_codes.rs`](../../../../api/crates/layerfs-cli/tests/command_line/exit_codes.rs) | `cargo +1.85.1 test --locked -p layerfs-cli --test command_line exit_codes` | Unix | 0, 1, 2, 125 and 130 (`Stopped`) as above |
 | [`answer_stages.rs`](../../../../api/crates/layerfs-cli/tests/stage_stop/answer_stages.rs) | `cargo +1.85.1 test --locked -p layerfs-cli --features store-fault --test stage_stop answer_stages` | Linux | a second signal after the answer is written keeps its code and output; a failed signal wait is reported and a signal still ends the process (3 itself: `store_process` `upgrade_signals`) |
 | [`exit_code.rs`](../../../../api/crates/layerfs-cli/tests/exec/exit_code.rs) | `cargo +1.85.1 test --locked -p layerfs-cli --test exec exit_code` | Unix; a stand-in worker | `workspace exec` exits with the command's code in the text and JSON forms; the text form writes the command's output; `--stream` is a wrong command line |

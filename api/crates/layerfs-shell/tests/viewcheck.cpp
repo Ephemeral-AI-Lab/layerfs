@@ -60,50 +60,10 @@ static bool own(HWND host, HWND win) {
     return GetWindowThreadProcessId(win, &pid) == GetCurrentThreadId() &&
            pid == GetCurrentProcessId();
 }
-struct Edit {
-    HWND host;
-    const wchar_t* expected;
-    HWND window;
-    DWORD n;
-    DWORD total = 0;
-    DWORD edit = 0;
-    DWORD rich = 0;
-    DWORD direct = 0;
-    DWORD list = 0;
-    DWORD focus = 0;
-};
-static BOOL CALLBACK find_editor(HWND hwnd, LPARAM data) {
-    auto* c = reinterpret_cast<Edit*>(data);
-    if (!own(c->host, hwnd))
-        return TRUE;
-    wchar_t name[96] = {}, text[260] = {};
-    if (!GetClassNameW(hwnd, name, 96))
-        return TRUE;
-    ++c->total;
-    if (hwnd == GetFocus())
-        ++c->focus;
-    if (_wcsicmp(name, L"Edit") == 0)
-        ++c->edit;
-    if (_wcsnicmp(name, L"RichEdit", 8) == 0)
-        ++c->rich;
-    if (_wcsicmp(name, L"DirectUIHWND") == 0)
-        ++c->direct;
-    if (_wcsicmp(name, L"SysListView32") == 0)
-        ++c->list;
-    if (_wcsicmp(name, L"Edit") != 0 && _wcsnicmp(name, L"RichEdit", 8) != 0)
-        return TRUE;
-    if (!SendMessageW(hwnd, WM_GETTEXT, 260, reinterpret_cast<LPARAM>(text)) ||
-        wcscmp(text, c->expected) != 0)
-        return TRUE;
-    c->window = hwnd;
-    ++c->n;
-    return TRUE;
-}
-
 static struct Scenario {
     std::vector<Entry> entries;
     wstring before, after, taken;
-    bool useDefault = false, direct = false, registered = false;
+    bool useDefault = false, registered = false;
     bool batch = false, reuse = false, hold = false, early = false;
     bool cancel = false, conflict = false, unknown = false;
     int picked = -1;
@@ -126,14 +86,10 @@ static struct Scenario {
         if (!line(action) || !line(before) || !line(after) || !leaf(before) || !leaf(after) ||
             !_wcsicmp(before.c_str(), after.c_str()))
             return false;
-        if (action.starts_with(L"direct-") || action.starts_with(L"registered-")) {
-            direct = true;
-            registered = action.starts_with(L"registered-");
-            action.erase(0, registered ? 11 : 7);
-        }
-        if (action.starts_with(L"windows-")) {
-            if (direct)
-                return false;
+        if (action.starts_with(L"registered-")) {
+            registered = true;
+            action.erase(0, 11);
+        } else if (action.starts_with(L"windows-")) {
             useDefault = true;
             action.erase(0, 8);
         }
@@ -181,33 +137,6 @@ struct Inspection {
         : window(active), frame(active.frame), top(active.top),
           list(FindWindowExW(frame, nullptr, WC_LISTVIEWW, nullptr)),
           status(FindWindowExW(frame, nullptr, WC_STATICW, nullptr)) {}
-    bool key(HWND to, WORD k, LPARAM flags) {
-        if (!Host::owned(frame, to) || GetFocus() != to)
-            return false;
-        if (!PostMessageW(to, WM_KEYDOWN, k, flags))
-            return false;
-        auto limit = GetTickCount64() + 500;
-        while (GetTickCount64() < limit) {
-            MSG key{};
-            if (!PeekMessageW(&key, nullptr, 0, 0, PM_REMOVE))
-                return false;
-            bool sent = key.message == WM_KEYDOWN && key.hwnd == to && key.wParam == k &&
-                        key.lParam == flags;
-            if (key.message == WM_QUIT)
-                return false;
-            if (sample.direct) {
-                TranslateMessage(&key);
-                DispatchMessageW(&key);
-            } else {
-                window.dispatch(key);
-            }
-            if (sent) {
-                pump(55);
-                return true;
-            }
-        }
-        return false;
-    }
     // Check client geometry within this test process only. A noninteractive
     // window station cannot establish what is visible on a user's desktop.
     bool reachable(HWND target, POINT at) {
@@ -282,62 +211,71 @@ struct Inspection {
         }
         return true;
     }
-    bool enter(LPCWSTR text, bool dismiss, LPCWSTR message, bool committed) {
-        if (!key(list, VK_F2, 0x3c0001))
+    HWND begin() {
+        SetFocus(list);
+        auto edit = ListView_EditLabel(list, sample.picked);
+        wchar_t original[260]{};
+        if (!own(list, edit) || ListView_GetEditControl(list) != edit || GetFocus() != edit ||
+            !reachable(edit, {4, 4}) || !GetWindowTextW(edit, original, 260) ||
+            sample.before != original)
+            return nullptr;
+        return edit;
+    }
+    bool fill(HWND edit, LPCWSTR text) {
+        wchar_t value[260]{};
+        return edit && SetWindowTextW(edit, text) && GetWindowTextW(edit, value, 260) &&
+               !wcscmp(value, text);
+    }
+    // Exercise the control's completion contract directly. Only the native
+    // list would apply a TRUE reply, so read back from the folder independently.
+    bool complete(HWND edit, bool committed) {
+        wchar_t buffer[260]{};
+        if (!own(list, edit) || edit != ListView_GetEditControl(list) ||
+            !GetWindowTextW(edit, buffer, 260))
             return false;
-        Edit edit{top, sample.before.c_str(), nullptr, 0};
-        EnumChildWindows(frame, find_editor, reinterpret_cast<LPARAM>(&edit));
-        if (edit.n != 1 || !own(frame, edit.window) || GetFocus() != edit.window)
+        NMLVDISPINFOW end{};
+        end.hdr = {list, static_cast<UINT_PTR>(GetDlgCtrlID(list)), LVN_ENDLABELEDITW};
+        end.item.mask = LVIF_TEXT;
+        end.item.iItem = sample.picked;
+        end.item.pszText = buffer;
+        auto accepted =
+            SendMessageW(frame, WM_NOTIFY, end.hdr.idFrom, reinterpret_cast<LPARAM>(&end));
+        if (accepted != (committed ? TRUE : FALSE))
             return false;
-        if (!reachable(edit.window, {4, 4}))
-            return false;
-        RECT labelBox{}, typeBox{}, control{}, content{};
-        if (!ListView_GetItemRect(list, sample.picked, &labelBox, LVIR_LABEL) ||
-            !ListView_GetSubItemRect(list, sample.picked, 1, LVIR_BOUNDS, &typeBox) ||
-            !GetWindowRect(edit.window, &control))
-            return false;
-        MapWindowPoints(nullptr, list, reinterpret_cast<POINT*>(&control), 2);
-        SendMessageW(edit.window, EM_GETRECT, 0, reinterpret_cast<LPARAM>(&content));
-        if (content.right - content.left < 120 || content.bottom <= content.top ||
-            control.left > labelBox.left || control.right > typeBox.left ||
-            control.top > labelBox.top || control.bottom < labelBox.bottom)
-            return false;
-        DWORD start = 9, end = 0;
-        SendMessageW(edit.window, EM_GETSEL, reinterpret_cast<WPARAM>(&start),
-                     reinterpret_cast<LPARAM>(&end));
-        auto dot = sample.before.rfind(L'.');
-        auto expected = (dot == wstring::npos || !dot || sample.entries[sample.picked].folder)
-                            ? sample.before.size()
-                            : dot;
-        if (start || end != expected)
-            return false;
-        // Duplicate key-down messages cannot submit. Type only the base name when the suffix is
-        // unchanged.
-        if (!key(edit.window, VK_RETURN, 0x401c0001) || !own(frame, edit.window))
-            return false;
-        auto input = wstring_view(text);
-        if (text == sample.after && expected < sample.before.size() &&
-            input.ends_with(wstring_view(sample.before).substr(expected))) {
-            input.remove_suffix(sample.before.size() - expected);
-            fprintf(stderr, "base_only=1 ");
-        } else {
-            SendMessageW(edit.window, EM_SETSEL, 0, -1);
-        }
-        for (auto ch : input) {
-            if (!Host::owned(frame, edit.window) || GetFocus() != edit.window)
+        if (!own(top, frame))
+            return sample.early;
+        ListView_CancelEditLabel(list);
+        if (committed) {
+            PITEMID_CHILD id = nullptr;
+            if (window.folder->ParseDisplayName(frame, nullptr, buffer, nullptr, &id, nullptr) !=
+                    S_OK ||
+                !id)
                 return false;
-            SendMessageW(edit.window, WM_CHAR, ch, 1);
+            const auto flags = SVSI_SELECT | SVSI_FOCUSED | SVSI_DESELECTOTHERS;
+            bool current = window.view->SelectItem(id, flags) == S_OK &&
+                           window.view->Refresh() == S_OK &&
+                           window.view->SelectItem(id, flags) == S_OK;
+            CoTaskMemFree(id);
+            if (!current)
+                return false;
         }
-        wchar_t typed[260]{};
-        if (!GetWindowTextW(edit.window, typed, 260) || wcscmp(typed, text))
+        return true;
+    }
+    bool editLabel(LPCWSTR text, bool dismiss, LPCWSTR message, bool committed) {
+        auto edit = begin();
+        if (!fill(edit, text))
             return false;
-        if (!key(edit.window, dismiss ? VK_ESCAPE : VK_RETURN, dismiss ? 0x10001 : 0x1c0001))
+        if (dismiss)
+            ListView_CancelEditLabel(list);
+        else if (!complete(edit, committed))
             return false;
-        bool ok =
-            !own(frame, edit.window) && GetFocus() == list && rows(committed) && label(message);
+        SetFocus(list);
+        pump(45);
+        bool ok = !ListView_GetEditControl(list) && !own(list, edit) && GetFocus() == list &&
+                  rows(committed) && label(message);
         if (!ok)
             fprintf(stderr, "editclosed=%d listfocus=%d displayed=%d label=%d ",
-                    int(!own(frame, edit.window)), int(GetFocus() == list), int(rows(committed)),
+                    int(!own(list, edit)), int(GetFocus() == list), int(rows(committed)),
                     int(label(message)));
         return ok;
     }
@@ -358,7 +296,7 @@ struct Inspection {
         const auto intermediate = sample.after;
         sample.before = intermediate;
         sample.after = original;
-        if (!enter(original.c_str(), false, L"Name changed.", true))
+        if (!editLabel(original.c_str(), false, L"Name changed.", true))
             return false;
         sample.picked = 1;
         sample.before = sample.entries[1].text;
@@ -371,7 +309,7 @@ struct Inspection {
         auto selected = view->SelectItem(second, SVSI_SELECT | SVSI_FOCUSED | SVSI_ENSUREVISIBLE |
                                                      SVSI_DESELECTOTHERS);
         CoTaskMemFree(second);
-        if (FAILED(selected) || !enter(intermediate.c_str(), false, L"Name changed.", true))
+        if (FAILED(selected) || !editLabel(intermediate.c_str(), false, L"Name changed.", true))
             return false;
         SFGAOF flags = SFGAO_CANRENAME;
         PCUITEMID_CHILD before = stale;
@@ -405,18 +343,8 @@ struct Inspection {
             return 101;
         auto& view = window.view;
         auto& folder = window.folder;
-        if (sample.direct) {
-            if (GetFocus() != list || ListView_GetSelectedCount(list) ||
-                ListView_GetNextItem(list, -1, LVNI_FOCUSED) != 0 || sample.picked != 0)
-                return 137;
-            if (!key(list, VK_F2, 0x3c0001) || FindWindowExW(frame, nullptr, WC_EDITW, nullptr))
-                return 138;
-            if (!key(list, VK_SPACE, 0x390001) || ListView_GetSelectedCount(list) != 1)
-                return 139;
-            if (!enter(L"keep", true, L"Rename canceled.", false))
-                return 133;
-            fprintf(stderr, "direct=1 focus=1 empty_f2=0 space=1 cancel=1 ");
-        }
+        if (GetFocus() != list || ListView_GetSelectedCount(list) || ListView_GetEditControl(list))
+            return 137;
         PITEMID_CHILD old = nullptr;
         ULONG props = SFGAO_CANRENAME | SFGAO_FOLDER;
         if (FAILED(folder->ParseDisplayName(frame, nullptr, sample.before.data(), nullptr, &old,
@@ -447,51 +375,56 @@ struct Inspection {
         if (sample.hold || sample.early) {
             CoTaskMemFree(old);
             CloseCheck proof{window};
-            if (!key(list, VK_F2, 0x3c0001))
-                return 140;
-            auto entry = FindWindowExW(frame, nullptr, WC_EDITW, nullptr);
-            if (!own(frame, entry) || GetFocus() != entry ||
-                !SetWindowTextW(entry, sample.after.c_str()))
+            auto entry = begin();
+            if (!fill(entry, sample.after.c_str()))
                 return 141;
             if (sample.early && !SetWindowSubclass(status, CloseCheck::closeUponLabel, 1,
                                                    reinterpret_cast<DWORD_PTR>(&proof)))
                 return 142;
-            if (!key(entry, VK_RETURN, 0x1c0001))
+            if (!complete(entry, !sample.early))
                 return 143;
-            if (!sample.early && (!rows(true) || !label(L"Name changed.")))
+            pump(45);
+            if (!sample.early && (!rows(true) || !label(L"Name changed."))) {
+                fprintf(stderr, "updated=%d accepted=%d canceled=%d editor=%d ", int(rows(true)),
+                        int(label(L"Name changed.")), int(label(L"Rename canceled.")),
+                        int(own(list, entry)));
                 return 144;
+            }
             if (!proof.confirm(sample.early) || guard.canceled)
                 return 145;
             fprintf(stderr, "retained=1 nested=%d ", int(sample.early));
             return 0;
         }
         if (sample.batch) {
-            if (!key(list, VK_F2, 0x403c0001) || GetFocus() != list ||
-                FindWindowExW(frame, nullptr, WC_EDITW, nullptr))
-                return 128;
-            if (!key(list, VK_F2, 0x003c0001))
-                return 129;
-            auto editing = FindWindowExW(frame, nullptr, WC_EDITW, nullptr);
-            if (!own(frame, editing) || GetFocus() != editing)
+            auto edit = begin();
+            if (!fill(edit, L"resize-cancels") ||
+                !SetWindowPos(top, nullptr, 0, 0, 673, 442,
+                              SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE))
                 return 130;
-            SetFocus(top);
             pump(40);
-            if (own(frame, editing) || GetFocus() != list || !rows(false))
+            if (own(list, edit) || ListView_GetEditControl(list) || !rows(false))
                 return 131;
-            fprintf(stderr, "blur=1 ");
+            edit = begin();
+            if (!fill(edit, L"abandon"))
+                return 151;
+            SetFocus(list);
+            pump(40);
+            if (own(list, edit) || !rows(false) || !label(L"Rename canceled."))
+                return 152;
+            fprintf(stderr, "resize_cancel=1 blur=1 ");
             auto invalid = L"Choose another name in the same folder.";
-            if (!enter(L"leave-unchanged", true, L"Rename canceled.", false))
+            if (!editLabel(L"leave-unchanged", true, L"Rename canceled.", false))
                 return 111;
-            if (!enter(L"bad\\leaf", false, invalid, false))
+            if (!editLabel(L"bad\\leaf", false, invalid, false))
                 return 112;
-            if (!enter(L".nfs.12345678.90Af", false, invalid, false))
+            if (!editLabel(L".nfs.12345678.90Af", false, invalid, false))
                 return 113;
-            if (!enter(L"CON.txt", false, invalid, false))
+            if (!editLabel(L"CON.txt", false, invalid, false))
                 return 114;
-            if (!enter(L"bad.", false, invalid, false) ||
-                !enter(wstring(256, L'x').c_str(), false, invalid, false))
+            if (!editLabel(L"bad.", false, invalid, false) ||
+                !editLabel(wstring(256, L'x').c_str(), false, invalid, false))
                 return 132;
-            if (!enter(sample.taken.c_str(), false, L"A sibling already has this name.", false))
+            if (!editLabel(sample.taken.c_str(), false, L"A sibling already has this name.", false))
                 return 115;
         }
         const bool accept = !sample.cancel && !sample.conflict && !sample.unknown;
@@ -501,11 +434,14 @@ struct Inspection {
                 ? L"Rename unconfirmed. Check the directory before making more changes."
             : sample.conflict ? L"A sibling already has this name."
                               : L"Name changed.";
-        if (!enter(sample.after.c_str(), sample.cancel, statusText, accept))
+        if (!editLabel(sample.after.c_str(), sample.cancel, statusText, accept))
             return 116;
         if (sample.unknown) {
-            if (!key(list, VK_F2, 0x3c0001) || GetFocus() != list ||
-                FindWindowExW(frame, nullptr, WC_EDITW, nullptr))
+            PCUITEMID_CHILD revoked = old;
+            SFGAOF remaining = SFGAO_CANRENAME;
+            if (folder->GetAttributesOf(1, &revoked, &remaining) != S_OK ||
+                (remaining & SFGAO_CANRENAME) || ListView_EditLabel(list, sample.picked) ||
+                ListView_GetEditControl(list))
                 return 117;
         }
         if (accept && SUCCEEDED(view->SelectItem(old, SVSI_SELECT | SVSI_FOCUSED)))
@@ -515,7 +451,9 @@ struct Inspection {
             return 125;
         if (FAILED(view->Refresh()) || !rows(accept) || guard.canceled)
             return 119;
-        fprintf(stderr, "browser=1 f2=1 foreign=1 modal=0 checked=1 click=1 resized=1 ");
+        fprintf(
+            stderr,
+            "browser=1 label=1 foreign=1 modal=0 checked=1 click=1 resized=1 initial_selected=0 ");
         return 0;
     }
 };

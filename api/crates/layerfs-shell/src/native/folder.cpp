@@ -240,7 +240,7 @@ struct Directory final : IShellFolder2,
     bool populated = false;
     std::atomic<bool> enumerated{false};
     DWORD uiThread = 0;
-    NativeInput* pendingEdit = nullptr;
+    DefaultView system;
     ~Directory() { CoTaskMemFree(here); }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override {
         if (!out)
@@ -447,7 +447,19 @@ struct Directory final : IShellFolder2,
         enumerated = true;
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE Ready() override { return enumerated ? S_OK : S_FALSE; }
+    HRESULT STDMETHODCALLTYPE Ready() override {
+        Guard guard(listing);
+        if (listing.unsure)
+            return E_ABORT;
+        return enumerated ? S_OK : S_FALSE;
+    }
+
+    void STDMETHODCALLTYPE Detach() override {
+        if (uiThread != GetCurrentThreadId())
+            return;
+        system.frame = nullptr;
+        system.rows.Reset();
+    }
 
     bool bound(IShellView* view, ComPtr<IFolderView2>& rows) {
         ComPtr<IShellFolder> source;
@@ -484,39 +496,18 @@ struct Directory final : IShellFolder2,
             rows->ItemCount(SVGIO_ALLVIEW, &count) != S_OK || count < 0 ||
             static_cast<size_t>(count) != added)
             return E_FAIL;
-        // Direct keyboard navigation into the newly populated list.
-        // Focus alone grants no selection and never starts a rename.
-        if (count &&
-            rows->SelectItem(0, SVSI_FOCUSED | SVSI_ENSUREVISIBLE | SVSI_DESELECTOTHERS) != S_OK)
-            return E_ABORT;
         int selected = -1;
         if (rows->ItemCount(SVGIO_SELECTION, &selected) != S_OK || selected)
             return E_ABORT;
+        HWND frame = nullptr;
+        if (view->GetWindow(&frame) != S_OK || !frame || !GetParent(frame))
+            return E_ABORT;
+        system.frame = frame;
+        system.rows = rows;
         populated = true;
         return S_OK;
     }
 
-    HRESULT STDMETHODCALLTYPE Accept(IShellView* view, MSG* key) override {
-        ComPtr<IFolderView2> rows;
-        NativeInput edit;
-        if (!bound(view, rows) || !populated || pendingEdit)
-            return E_ABORT;
-        if (!edit.read(view, key, rows.Get()))
-            return E_INVALIDARG;
-        Id selected;
-        if (!selected.unmarshal(edit.original.get(), listing) || !selected.current(listing) ||
-            !_wcsicmp(selected.text, edit.text))
-            return E_INVALIDARG;
-        {
-            ActiveInput current(pendingEdit, edit);
-            if (view->TranslateAcceleratorW(key) == S_FALSE && !edit.received &&
-                IsChild(edit.frame, key->hwnd) && GetFocus() == key->hwnd) {
-                TranslateMessage(key);
-                DispatchMessageW(key);
-            }
-        }
-        return edit.publish(rows.Get());
-    }
     HRESULT STDMETHODCALLTYPE CreateViewObject(HWND, REFIID riid, void** out) override {
         if (!out)
             return E_POINTER;
@@ -558,8 +549,12 @@ struct Directory final : IShellFolder2,
             return E_POINTER;
         *out = nullptr;
         if (id == IID_IDataObject && here && count == 1 && kids) {
-            if (uiThread && (uiThread != GetCurrentThreadId() || !pendingEdit))
-                return E_NOINTERFACE;
+            if (uiThread) {
+                Guard guard(listing);
+                if (uiThread != GetCurrentThreadId() || !listing.armed ||
+                    !sameID(listing.from, kids[0]))
+                    return E_NOINTERFACE;
+            }
             Id target;
             if (!target.unmarshal(kids[0], listing) || !ILIsEmpty(ILNext(kids[0])) ||
                 !target.current(listing))
@@ -592,9 +587,11 @@ struct Directory final : IShellFolder2,
         if (!changed)
             return E_POINTER;
         *changed = nullptr;
-        if (uiThread &&
-            (uiThread != GetCurrentThreadId() || !pendingEdit || !pendingEdit->received))
+        if (uiThread)
             return E_ACCESSDENIED;
+        return transfer(hwnd, child, dest, changed);
+    }
+    HRESULT transfer(HWND hwnd, PCUITEMID_CHILD child, LPCWSTR dest, PITEMID_CHILD* changed) {
         Id selected;
         if (!here || !child || !selected.unmarshal(child, listing) || !ILIsEmpty(ILNext(child)) ||
             !dest || !leaf(dest) || !_wcsicmp(selected.text, dest) || !selected.current(listing))
@@ -637,11 +634,24 @@ struct Directory final : IShellFolder2,
             *out = nullptr;
 
         if (sender) {
-            // The default view must submit through the existing one-shot
-            // transfer. The transfer calls back without a window.
-            if (uiThread != GetCurrentThreadId() || !pendingEdit)
+            // The Shell supplies the completed name. A separate inner call
+            // without a window consumes the one permitted transfer below.
+            if (!out || uiThread != GetCurrentThreadId() || caller != SHGDN_INFOLDER ||
+                system.changing)
                 return E_ABORT;
-            return pendingEdit->receive(this, sender, item, name, caller, out);
+            system.changing = true;
+            auto original = system.selected(sender, item);
+            auto hr = original ? transfer(sender, original.get(), name, out) : E_ABORT;
+            if (hr == S_OK && !system.publish(original.get(), *out)) {
+                CoTaskMemFree(*out);
+                *out = nullptr;
+                Guard guard(listing);
+                listing.unsure = true;
+                listing.change.unconfirmed();
+                hr = E_ABORT;
+            }
+            system.changing = false;
+            return hr;
         }
         Id from, to;
         if (!from.unmarshal(item, listing) || !name || !leaf(name) || !_wcsicmp(name, from.text))

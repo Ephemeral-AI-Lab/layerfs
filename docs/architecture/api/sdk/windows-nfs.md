@@ -163,8 +163,8 @@ reads the current target before opening the source and again before the
 rename. Neither command creates or releases a mapping. A network drive
 created with `mount.exe`, a local disk and an alias to a subdirectory are
 outside this contract. The controller opens through its original UNC
-root, and sends just the new leaf on the opened handle. No Shell extension
-or global keyboard handler is installed.
+root, and sends just the new leaf on the opened handle. This command
+installs no Shell extension.
 
 Explorer and ordinary filesystem calls such as `std::fs::rename` can report
 [ERROR_NOT_SAME_DEVICE (17)](https://learn.microsoft.com/en-us/windows/win32/debug/system-error-codes--0-499-)
@@ -173,13 +173,13 @@ whether a particular request reached the server. Inspect the original
 and destination names and keep custody on an uncertain outcome. Do not
 repeat the operation through another route.
 
-To offer F2 before any mutation, the trusted controller can open a
+Before any mutation, the trusted controller can open a
 [Windows Shell view](../front-ends/README.md#windows-shell-view) on one
 quiescent directory. Call `Directory::with_windows_view()` to request the
 Windows default folder view inside the companion. The controller chooses
-the view before opening and never switches on error. A nonempty
-Windows view starts with keyboard focus and no selection. Space selects
-the focused item for F2. Empty views have no rename target.
+the view before opening and never switches on error. Both views start with
+no selection. Windows handles label editing. The component checks that
+the completed name belongs to the single selected item.
 Bind its callback to the original Workspace, mount
 and parent. Map a confirmed rename to `Decision::Renamed`, a definite
 `Exists` to `Occupied` and every uncertain answer to `Unconfirmed`.

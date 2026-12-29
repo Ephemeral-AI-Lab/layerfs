@@ -31,10 +31,7 @@ mod windows {
         let mut input = io::stdin().lock().lines();
         let request = input.next().unwrap().unwrap();
         let registered = request.starts_with("registered-");
-        let action = request
-            .strip_prefix("registered-")
-            .or_else(|| request.strip_prefix("direct-"))
-            .unwrap_or(&request);
+        let action = request.strip_prefix("registered-").unwrap_or(&request);
         let (stock, action) = match action.strip_prefix("windows-") {
             Some(s) => (true, s),
             None => (false, action),

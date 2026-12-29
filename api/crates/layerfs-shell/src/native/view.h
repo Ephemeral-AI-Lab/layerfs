@@ -1,5 +1,4 @@
-// Windows namespace view. The Shell sends IShellView accelerators to this view only.
-// The view owns an inline edit control. Only Enter in that focused child can submit.
+// Windows owns the list editor. Only a completed label change can request a rename.
 struct FreeChild {
     using pointer = PITEMID_CHILD;
     void operator()(PITEMID_CHILD item) const noexcept { CoTaskMemFree(item); }
@@ -40,67 +39,7 @@ struct NativeView final : IShellView, Counted {
         return frame ? S_OK : E_FAIL;
     }
     HRESULT STDMETHODCALLTYPE ContextSensitiveHelp(BOOL) override { return E_NOTIMPL; }
-    // Some Shell hosts offer the view an accelerator. Others dispatch it
-    // directly to the focused child. Use the same handler for both deliveries
-    // and consume accepted messages once. Only the controls we just created
-    // on this thread participate. No other window or thread is subclassed.
-    static LRESULT CALLBACK childProc(HWND child, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id,
-                                      DWORD_PTR data) {
-        auto self = reinterpret_cast<NativeView*>(data);
-        if (msg == WM_NCDESTROY)
-            RemoveWindowSubclass(child, childProc, id);
-        const bool target = (child == self->list && wp == VK_F2) ||
-                            (child == self->editor && (wp == VK_RETURN || wp == VK_ESCAPE));
-        if (target && GetFocus() == child && !self->closing) {
-            if (msg == WM_GETDLGCODE)
-                return DefSubclassProc(child, msg, wp, lp) | DLGC_WANTMESSAGE;
-            if (msg == WM_KEYDOWN) {
-                MSG key{child, msg, wp, lp};
-                self->AddRef();
-                const bool used = self->TranslateAcceleratorW(&key) == S_OK;
-                self->Release();
-                if (used)
-                    return 0;
-            }
-        }
-        return DefSubclassProc(child, msg, wp, lp);
-    }
-    bool bindKeys(HWND child) {
-        return SetWindowSubclass(child, childProc, 1, reinterpret_cast<DWORD_PTR>(this)) != FALSE;
-    }
-    HRESULT STDMETHODCALLTYPE TranslateAcceleratorW(MSG* key) override {
-        if (!key)
-            return E_POINTER;
-        if (editor && key->hwnd == editor && GetFocus() == editor && key->message == WM_KEYDOWN) {
-            if (key->wParam != VK_RETURN && key->wParam != VK_ESCAPE)
-                return S_FALSE;
-            if ((key->lParam & (1L << 30)) || entering || closing)
-                return S_OK;
-            if (key->wParam == VK_RETURN && (GetKeyState(VK_CONTROL) < 0 ||
-                                             GetKeyState(VK_SHIFT) < 0 || GetKeyState(VK_MENU) < 0))
-                return S_OK;
-            if (key->wParam == VK_ESCAPE) {
-                dismiss(true);
-                if (status)
-                    SetWindowTextW(status, L"Rename canceled.");
-            } else {
-                AddRef();
-                finishLabel();
-                Release();
-            }
-            return S_OK;
-        }
-        if (key->message != WM_KEYDOWN || key->wParam != VK_F2 || !list || key->hwnd != list ||
-            GetFocus() != list || GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_MENU) < 0 ||
-            GetKeyState(VK_SHIFT) < 0)
-            return S_FALSE;
-        if ((key->lParam & (1L << 30)) || entering || closing || editing != -1)
-            return S_OK;
-        auto i = ListView_GetNextItem(list, -1, LVNI_SELECTED | LVNI_FOCUSED);
-        if (i >= 0 && size_t(i) < rows.size() && ListView_GetSelectedCount(list) == 1)
-            beginLabel(i);
-        return S_OK;
-    }
+    HRESULT STDMETHODCALLTYPE TranslateAcceleratorW(MSG*) override { return S_FALSE; }
     HRESULT STDMETHODCALLTYPE EnableModeless(BOOL) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE UIActivate(UINT state) override {
         if (!frame || !list)
@@ -108,7 +47,7 @@ struct NativeView final : IShellView, Counted {
         if ((state == SVUIA_ACTIVATE_FOCUS || state == SVUIA_ACTIVATE_NOFOCUS) &&
             !listing.change.activate(frame))
             return E_ACCESSDENIED;
-        if (state == SVUIA_ACTIVATE_FOCUS && !editor)
+        if (state == SVUIA_ACTIVATE_FOCUS && editing < 0)
             SetFocus(list);
         return S_OK;
     }
@@ -198,122 +137,76 @@ struct NativeView final : IShellView, Counted {
                 return E_FAIL;
         }
     }
-    HWND editor = nullptr;
+    bool selected(int i) const {
+        return list && !closing && i >= 0 && size_t(i) < rows.size() &&
+               ListView_GetSelectedCount(list) == 1 &&
+               ListView_GetNextItem(list, -1, LVNI_SELECTED | LVNI_FOCUSED) == i;
+    }
     bool beginLabel(int i) {
-        if (!list || editor || entering || closing || i < 0 || size_t(i) >= rows.size())
+        if (editing >= 0 || entering || !selected(i))
             return false;
         PCUITEMID_CHILD target = rows[i].get();
         SFGAOF flags = SFGAO_CANRENAME;
         if (folder->GetAttributesOf(1, &target, &flags) != S_OK || !(flags & SFGAO_CANRENAME))
             return false;
-        wchar_t name[256]{};
-        ListView_GetItemText(list, i, 0, name, 256);
-        if (!leaf(name))
-            return false;
-        if (!ListView_EnsureVisible(list, i, FALSE))
-            return false;
-        RECT box{}, client{}, typeColumn{};
-        if (!ListView_GetItemRect(list, i, &box, LVIR_LABEL) || !GetClientRect(list, &client) ||
-            !ListView_GetSubItemRect(list, i, 1, LVIR_BOUNDS, &typeColumn))
-            return false;
-        box.left = std::max(0L, box.left - 2);
-        box.right = std::min(client.right, typeColumn.left) - 2;
-        if (box.right <= box.left)
-            return false;
-        MapWindowPoints(list, frame, reinterpret_cast<POINT*>(&box), 2);
         editing = i;
-        editor = CreateWindowExW(
-            WS_EX_CLIENTEDGE, WC_EDITW, name, WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-            box.left, std::max(0L, box.top - 2), box.right - box.left,
-            std::max(24L, box.bottom - box.top + 4), frame, nullptr, module, nullptr);
-        if (!editor || !bindKeys(editor)) {
-            dismiss(false);
-            return false;
-        }
-        SendMessageW(editor, WM_SETFONT, SendMessageW(list, WM_GETFONT, 0, 0), TRUE);
-        SendMessageW(editor, EM_SETLIMITTEXT, 256, 0);
-        // Keep the extension selected only for dotfiles and directories.
-        SFGAOF type = SFGAO_FOLDER;
-        const auto dot = wcsrchr(name, L'.');
-        auto end = dot && dot != name && folder->GetAttributesOf(1, &target, &type) == S_OK &&
-                           !(type & SFGAO_FOLDER)
-                       ? int(dot - name)
-                       : -1;
-        SetWindowPos(editor, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        SetFocus(editor);
-        SendMessageW(editor, EM_SETSEL, 0, end);
-        if (GetFocus() != editor) {
-            dismiss(false);
-            return false;
-        }
         return true;
     }
-    void dismiss(bool focus) {
-        auto window = editor;
-        editor = nullptr;
-        editing = -1;
-        if (window)
-            DestroyWindow(window);
-        if (focus && !closing && list)
-            SetFocus(list);
-    }
-    void finishLabel() {
-        if (!editor || entering || closing || editing < 0 || size_t(editing) >= rows.size())
-            return;
-        entering = true;
+    bool finishLabel(const LVITEMW& label) {
         const int i = editing;
-        wchar_t text[257]{};
-        int n = GetWindowTextLengthW(editor);
+        editing = -1;
+        if (entering || label.iItem != i || label.iSubItem != 0 || !selected(i))
+            return false;
+        if (!label.pszText) {
+            if (status)
+                SetWindowTextW(status, L"Rename canceled.");
+            return false;
+        }
+        entering = true;
+        wchar_t text[256]{};
         HRESULT hr = E_INVALIDARG;
-        bool displayFailed = false;
-        if (list && ListView_GetSelectedCount(list) == 1 &&
-            ListView_GetNextItem(list, -1, LVNI_SELECTED | LVNI_FOCUSED) == i && n > 0 &&
-            n <= 255 && GetWindowTextW(editor, text, 257) == n && leaf(text)) {
+        if (auto n = wcsnlen_s(label.pszText, 256); n && n < 256 && leaf(label.pszText)) {
+            wcscpy_s(text, label.pszText);
             PITEMID_CHILD changed = nullptr;
             hr = shellRename(frame, folder.Get(), rows[i].get(), text, &changed);
             Child revised(changed);
-            if (hr == S_OK && !revised)
-                hr = E_UNEXPECTED;
-            if (hr == S_OK && list && !closing) {
-                rows[i] = std::move(revised);
-                // Change the displayed name only after the controller and the Shell
-                // have agreed on the exact replacement PIDL.
-                LVITEMW label{};
-                label.pszText = text;
-                if (!SendMessageW(list, LVM_SETITEMTEXTW, i, reinterpret_cast<LPARAM>(&label))) {
-                    displayFailed = true;
-                    {
-                        Guard held(listing);
-                        listing.unsure = true;
-                        listing.change.unconfirmed();
-                    }
-                    EnableWindow(list, FALSE);
-                    hr = E_FAIL;
+            if (hr == S_OK) {
+                if (!revised || !selected(i)) {
+                    Guard held(listing);
+                    listing.unsure = true;
+                    listing.change.unconfirmed();
+                    hr = E_ABORT;
+                } else {
+                    rows[i] = std::move(revised);
                 }
             }
         }
-        dismiss(true);
-        const auto label =
-            displayFailed        ? L"Name changed. Close this view to inspect the new name."
-            : hr == S_OK         ? L"Name changed."
+        const auto message =
+            hr == S_OK           ? L"Name changed."
             : hr == E_INVALIDARG ? L"Choose another name in the same folder."
             : hr == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)
                 ? L"A sibling already has this name."
                 : L"Rename unconfirmed. Check the directory before making more changes.";
         if (status)
-            SetWindowTextW(status, label);
+            SetWindowTextW(status, message);
         if (browser)
-            browser->SetStatusTextSB(label);
+            browser->SetStatusTextSB(message);
         entering = false;
-        // A nested window message can destroy this view before Enter returns.
-        // The last window reference has gone, but the Shell may cache the
-        // folder. Finish the deferred close here without a clean-close frame.
         if (closing)
             releaseView();
+        // The list commits the supplied label only on TRUE. A cancelled edit
+        // has no text, and an unconfirmed change must leave the label alone.
+        return !closing && hr == S_OK;
     }
     LRESULT notify(NMHDR* info) {
-        if (info && info->hwndFrom == list && info->code == NM_SETFOCUS && browser)
+        if (!info || !list || info->hwndFrom != list)
+            return 0;
+        if (info->code == NM_SETFOCUS && browser)
             browser->OnViewWindowActive(this);
+        if (info->code == LVN_BEGINLABELEDITW)
+            return !beginLabel(reinterpret_cast<NMLVDISPINFOW*>(info)->item.iItem);
+        if (info->code == LVN_ENDLABELEDITW)
+            return finishLabel(reinterpret_cast<NMLVDISPINFOW*>(info)->item);
         return 0;
     }
     // Explorer may retain the folder after navigation. End the single lease
@@ -345,16 +238,9 @@ struct NativeView final : IShellView, Counted {
         if (!self)
             return DefWindowProcW(w, msg, wp, lp);
         switch (msg) {
-        case WM_COMMAND:
-            if (self->editor == reinterpret_cast<HWND>(lp) && self->editor &&
-                HIWORD(wp) == EN_KILLFOCUS && !self->entering) {
-                self->dismiss(false);
-                return 0;
-            }
-            break;
         case WM_SIZE:
-            if (self->editor && !self->entering)
-                self->dismiss(false);
+            if (self->editing >= 0 && self->list)
+                ListView_CancelEditLabel(self->list);
             if (self->list) {
                 auto width = LOWORD(lp);
                 int h = std::max(0, int(HIWORD(lp)) - 28);
@@ -380,7 +266,7 @@ struct NativeView final : IShellView, Counted {
             self->releaseView();
             self->list = nullptr;
             self->status = nullptr;
-            self->editor = nullptr;
+            self->editing = -1;
             self->frame = nullptr;
             self->browser.Reset();
             self->Release();
@@ -427,13 +313,13 @@ struct NativeView final : IShellView, Counted {
         list =
             CreateWindowExW(0, WC_LISTVIEWW, L"",
                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS |
-                                LVS_SINGLESEL | LVS_NOSORTHEADER,
+                                LVS_EDITLABELS | LVS_SINGLESEL | LVS_NOSORTHEADER,
                             0, 0, width, std::max(0, height - 28), frame, nullptr, module, nullptr);
-        status = CreateWindowExW(0, WC_STATICW, L"Select one item and press F2 to rename it.",
+        status = CreateWindowExW(0, WC_STATICW, L"Select an item to edit its name.",
                                  WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX, 8,
                                  std::max(0, height - 24), std::max(0, width - 16), 24, frame,
                                  nullptr, module, nullptr);
-        if (!list || !status || !bindKeys(list)) {
+        if (!list || !status) {
             DestroyViewWindow();
             return E_FAIL;
         }
@@ -463,21 +349,17 @@ struct NativeView final : IShellView, Counted {
             DestroyViewWindow();
             return hr;
         }
-        if (!rows.empty()) {
-            ListView_SetItemState(list, 0, LVIS_FOCUSED, LVIS_FOCUSED);
-            if (ListView_GetNextItem(list, -1, LVNI_FOCUSED) != 0 ||
-                ListView_GetSelectedCount(list)) {
-                DestroyViewWindow();
-                return E_FAIL;
-            }
+        if (ListView_GetSelectedCount(list)) {
+            DestroyViewWindow();
+            return E_FAIL;
         }
         *out = frame;
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE DestroyViewWindow() override {
         closing = true;
-        if (editor)
-            dismiss(false);
+        if (editing >= 0 && list)
+            ListView_CancelEditLabel(list);
         if (frame && !DestroyWindow(frame))
             return E_FAIL;
         if (klass && UnregisterClassW(MAKEINTATOM(klass), module))
@@ -517,8 +399,8 @@ struct NativeView final : IShellView, Counted {
             ListView_SetItemState(list, i, state, LVIS_SELECTED | LVIS_FOCUSED);
             if (flags & SVSI_ENSUREVISIBLE)
                 ListView_EnsureVisible(list, i, FALSE);
-            if ((flags & SVSI_EDIT) == SVSI_EDIT)
-                beginLabel(i);
+            if ((flags & SVSI_EDIT) == SVSI_EDIT && !ListView_EditLabel(list, i))
+                return E_ABORT;
             return S_OK;
         }
         return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);

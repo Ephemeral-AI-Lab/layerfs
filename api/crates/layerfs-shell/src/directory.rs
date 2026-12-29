@@ -184,7 +184,7 @@ impl Directory {
         })
     }
 
-    /// Ask Windows to provide the default Shell folder view and F2 editor
+    /// Ask Windows to provide the default Shell folder view and label editor
     /// in the foreground host. Applies to show and show_while only. Failure
     /// to create the view ends the call. Opening an ordinary path in Explorer
     /// still uses the system filesystem handler.

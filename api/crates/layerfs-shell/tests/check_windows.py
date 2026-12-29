@@ -174,7 +174,7 @@ def main():
         flush=True,
     )
 
-    edits(run, markers, ["", "windows-", "direct-"])
+    edits(run, markers, ["", "windows-"])
 
 
 def edits(run, markers, modes):
@@ -215,21 +215,16 @@ def edits(run, markers, modes):
                 assert result.stdout.decode("ascii").splitlines() == expected, case
                 assert b"view=0 adapter=1 closed=1" in result.stderr, case
                 if system:
-                    assert b"initial_selected=0 space=1 home=1 keyboard_f2=1" in result.stderr, case
-                    assert b"defview=1 dorename=1 unarmed=0" in result.stderr, case
-                    assert b"f2=1 modal=0 checked=1" in result.stderr, case
+                    assert b"defview=1 initial_selected=0" in result.stderr, case
+                    assert b"wrong_host=0 wrong_child=0 deselected=0" in result.stderr, case
+                    assert b"callback=1 modal=0 checked=1" in result.stderr, case
                     if action == "batch":
                         assert b"invalid=5 occupied=1" in result.stderr, case
-                    assert b"blur=1 repeated=0" in result.stderr, case
                 else:
-                    assert b"browser=1 f2=1 foreign=1 modal=0 checked=1" in result.stderr, case
-                    assert b"click=1 resized=1" in result.stderr
+                    assert b"browser=1 label=1 foreign=1 modal=0 checked=1" in result.stderr, case
+                    assert b"click=1 resized=1 initial_selected=0" in result.stderr, case
                     if action == "batch":
-                        assert b"blur=1" in result.stderr
-                    if kind == "F":
-                        assert b"base_only=1" in result.stderr
-                if key in ("direct-", "registered-"):
-                    assert b"direct=1 focus=1 empty_f2=0 space=1 cancel=1" in result.stderr, case
+                        assert b"resize_cancel=1 blur=1" in result.stderr, case
                 if key == "registered-":
                     assert b"registered=1 explicit=1 private_mapping=0" in result.stderr, case
                 if action == "reuse":

@@ -2,17 +2,16 @@
 
 **Experimental, opt-in, x64 Windows.** A controller holding a writable
 [Windows UNC attachment](../../../docs/architecture/api/sdk/windows-nfs.md)
-can present one directory in a foreground window. Select an item, press
-**F2**, edit and press **Enter**. **Esc** cancels. The example below
-asks Windows for its default folder view and label editor (DefView).
-The controller can also keep the component's own view, which initially
-selects a file's base name or the entire name of a directory.
+can present one directory in a foreground window. Windows handles the
+name editor in both views. Select a file or folder and finish editing
+its label to request a same-directory rename. The controller receives
+the original name and the proposed new name, including any extension.
 
 The [desktop entry](#open-in-desktop-file-explorer) can request a LayerFS
 folder in File Explorer when the same user's registered component and
 desktop support it. Opening the ordinary NFS path still uses the Windows
 filesystem handler and may report error 17. This package installs no class,
-drive, service, global keyboard handler or menu. The CLI and SDK call table
+drive, service or menu. The CLI and SDK call table
 have no new command. See the [architecture](../../../docs/architecture/api/front-ends/README.md#windows-shell-view).
 
 ## Build the Windows components
@@ -79,14 +78,14 @@ pub fn rename_window(
 }
 ```
 
-- With `with_windows_view()`, Windows provides F2 and the editor.
-  The host waits for the empty marker's initial enumeration. It fills
-  the view with the controller's snapshot once. A nonempty list starts
-  with focus on the first row and nothing selected. Press **Space** to
-  select the first item, then **F2** to edit. Only Enter on a focused
-  editor with a single matching selection can submit. An unavailable
-  view or an uncertain update ends the operation without switching
-  modes. Omitting this method selects the component's own editor.
+- With `with_windows_view()`, the host uses the Windows default folder
+  view (DefView). It waits for the empty marker's initial enumeration
+  and fills the view with the controller's snapshot once. The folder
+  validates the window, selection and item identifier in `SetNameOf`.
+  Without this option the component uses a standard Windows list control
+  and accepts a completed label change only after confirmation. Both
+  views start with nothing selected. A canceled edit sends no request.
+  An unavailable view or an uncertain result never switches modes.
 - `Directory::open` also accepts a complete snapshot of ordinary files and
   directories from the controller. `show_while` lets the controller withdraw
   the view, for example when it loses the daemon. Its first callback must be
@@ -130,10 +129,10 @@ line that constructs `view` and the opening `view.show` line with
 Use a fast local lifetime check in place of `|| true` if the controller can
 lose the attachment. The rename callback still verifies the actual mount.
 The command opens just the new local LayerFS folder through the Windows
-Shell. Select a row in that folder, press **F2**, type the name and confirm
-with **Enter**. Closing the view ends its lease. To withdraw, return false
-from the lifetime check. The controller does not own the Explorer process
-and never closes a user's tab. A stale window can remain until dismissed.
+Shell. Only that folder uses this view. Closing the view ends its lease.
+To withdraw, return false from the lifetime check. The controller does
+not own the Explorer process and never closes a user's tab. A stale
+window can remain until dismissed.
 
 | Check | Required result |
 | --- | --- |
@@ -161,24 +160,26 @@ python -B api/crates/layerfs-shell/tests/check_windows.py --checks "$out/checks"
 ```
 
 The last command requires an isolated, non-administrator Windows **session
-0** test fixture. Its test host accepts simulated input only inside its
-own focused child windows. It checks both views, the Windows rename
-command, file and folder edits, invalid input,
-initial keyboard selection, an empty directory, cancellation, occupied
-targets, stale items, lost answers and
-controller closure and the withdrawal of rename permission after an
-uncertain outcome. Each view also opens and closes a generated 50,000-item
-snapshot. These are
-component checks without a live mount or a desktop Explorer process.
+0** test fixture. In its own windows, it opens the list control's editor,
+checks cancellation and delivers a completion notification directly.
+It checks the return value and reads back the item through the folder.
+For DefView the test supplies the selected identifier to `SetNameOf`
+and verifies the resulting row. Neither check proves a desktop gesture.
+
+The tests check file and directory changes, invalid names, occupied
+targets, stale items, wrong selections, lost answers, controller closure
+and the loss of rename permission after an uncertain result. They also
+open an empty directory and a 50,000-item snapshot. These checks use
+neither a live mount nor a desktop Explorer process.
 The [NFS controller checks](../../../docs/architecture/api/sdk/windows-nfs.md)
 cover separate host and Store prerequisites.
 
 An additional isolated check is available when the test user already
 has the temporary registration for the DLL in `checks`. Use a fresh work
 directory. This check verifies explicit activation of the registered class
-without a private mapping and delivery of keys directly to the focused
-controls. The test host also holds COM references across window destruction
-and checks that a private host cannot complete the desktop handshake.
+without a private mapping. The private suite holds COM references across
+window destruction and checks that a private host cannot complete the
+desktop handshake.
 
 ```powershell
 python -B api/crates/layerfs-shell/tests/check_windows.py --registered --checks "$out/checks" --work "$out/registered"
@@ -186,7 +187,7 @@ python -B api/crates/layerfs-shell/tests/check_windows.py --registered --checks 
 
 Desktop qualification requires a separate interactive run. Verify the
 newly opened LayerFS directory in File Explorer, cancellation without a
-callback, a collision without replacement, then one successful F2 edit
+callback, a collision without replacement, then one confirmed rename
 each for a file and a folder. After closing, follow the controller's
 normal drain and Commit sequence. Restart the daemon, reattach and read
 both new names and the original bytes. A successful Shell open request,
