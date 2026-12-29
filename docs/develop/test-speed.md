@@ -224,21 +224,6 @@ By change kind:
 
 ## 5. Keep caches warm
 
-- **For a full `cargo test --no-run` or `clippy` run in a FUSE Workspace,
-  keep `CARGO_TARGET_DIR` on a local filesystem, not on the FUSE mount.**
-  Use a local directory in the Sandbox such as `/tmp/<name>` (a reusable
-  directory per Branch) or a local volume. Source files are still read
-  from the Workspace, so the Branch's tree is what is checked; only the
-  build output moves off FUSE. Linking test binaries reads hundreds of
-  `.o`/`.rlib` files in small random seeks; on FUSE each read is a daemon
-  and overlay-metadata round trip, which starves single-threaded `ld`.
-  Measured on a 30-core Linux host with two `cargo test --locked
-  --workspace --tests --no-run` runs: with `target/` on FUSE, CPU stayed
-  78% idle, 47 of 68 `rustc` processes sat in `futex_wait_queue`, and the
-  log did not advance for over 30 minutes; with `CARGO_TARGET_DIR=/tmp/...`
-  on the Sandbox's local disk, CPU idle fell to 3–6% within 30 seconds and
-  55 `.rlib` files were produced in that interval (#1801). When a build
-  helper manages a dedicated build target, use that instead of moving it.
 - **One warm target for the whole round.** Inside LayerFS, mount the warm
   build of `main` and keep it mounted from the first round to the last
   ([Rust example](../../skills/develop-in-layerfs/examples/rust-layerfs.md)).
