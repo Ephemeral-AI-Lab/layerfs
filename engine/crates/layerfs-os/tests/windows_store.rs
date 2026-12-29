@@ -1,0 +1,145 @@
+//! Each NTFS run owns its directory. No database or existing Store is used.
+#![cfg(windows)]
+
+use layerfs_os::windows_store::{identity, Directory, Store};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+#[test]
+fn reject_ambiguous_or_remote_names_before_acquisition() {
+    for item in [
+        r"relative\db",
+        r"D:folder\db",
+        r"\\host\share\db",
+        r"\\?\D:\folder\db",
+        r"D:\folder\db:stream",
+        r"D:\folder\..\db",
+        r"D:\folder\\db",
+        r"D:\folder\CON.db",
+        r"D:\folder\NUL",
+        r"D:\folder\name.",
+    ] {
+        assert!(Directory::fresh(Path::new(item)).is_err());
+    }
+}
+
+fn root() -> PathBuf {
+    let dir = PathBuf::from(std::env::var_os("LAYERFS_TEST_NTFS_ROOT").unwrap());
+    assert!(dir.is_absolute() && dir.is_dir());
+    dir
+}
+
+fn acquire(path: &Path) -> layerfs_os::windows_store::Writer {
+    Store::open(path).unwrap().writer(true).unwrap().unwrap()
+}
+
+#[test]
+#[ignore = "private local NTFS fixture, one non-elevated user, inherited owner-only ACL"]
+fn local_store_files() {
+    let home = root();
+    let dir = home.join("private");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("primary");
+    let guard = Directory::fresh(&path).unwrap();
+    assert!(fs::rename(&dir, home.join("replaced")).is_err());
+    fs::File::create_new(&path).unwrap();
+    let original = identity(&path).unwrap();
+    let owner = Store::open(&path).unwrap();
+    drop(guard);
+    assert!(Directory::fresh(&path).is_err());
+    assert!(fs::rename(&path, dir.join("moved")).is_err());
+    let initial = owner.sidecars().unwrap();
+    let side = dir.join("primary-wal");
+    fs::File::create_new(&side).unwrap();
+    initial.verify(&owner).unwrap();
+    let with_side = owner.sidecars().unwrap();
+    assert!(fs::rename(&side, dir.join("moved-wal")).is_err());
+    drop(with_side);
+    fs::hard_link(&side, dir.join("alias")).unwrap();
+    assert!(owner.sidecars().is_err());
+    assert!(initial.verify(&owner).is_err());
+    assert_eq!(identity(&path).unwrap(), original);
+    let alt = dir.join("other");
+    fs::hard_link(&path, &alt).unwrap();
+    assert!(identity(&path).is_err());
+    assert!(Store::open(&alt).is_err());
+    assert!(owner.sidecars().is_err());
+    fs::File::create_new(dir.join("fresh-shm")).unwrap();
+    assert!(Directory::fresh(&dir.join("fresh")).is_err());
+    assert!(!dir.join("fresh").exists());
+    println!("CHECK NTFS pins, new sidecar, ambiguous main, linked sidecar and orphan refusal");
+
+    let redirect = home.join("redirect");
+    let target = home.join("target");
+    // The kernel can already refuse traversal of an untrusted mount
+    // point. Verify its type and destination without entering it.
+    use std::os::windows::fs::MetadataExt;
+    assert_ne!(
+        fs::symlink_metadata(&redirect).unwrap().file_attributes() & 0x400,
+        0
+    );
+    let link = fs::read_link(&redirect).unwrap();
+    let text = link.to_str().unwrap();
+    assert_eq!(
+        Path::new(text.strip_prefix(r"\\?\").unwrap_or(text)),
+        target
+    );
+    Directory::fresh(&target.join("fresh")).unwrap();
+    assert!(Directory::fresh(&redirect.join("fresh")).is_err());
+    assert!(!target.join("fresh").exists());
+    println!("CHECK NTFS junction refused, target still empty");
+}
+
+#[test]
+#[ignore = "private local NTFS fixture and a test child"]
+fn writer_ownership() {
+    let dir = root();
+    let path = dir.join("lane");
+    let observed = dir.join("observed");
+    const ROLE: &str = "LAYERFS_TEST_STORE_CONTENDER";
+    if std::env::var_os(ROLE).is_some() {
+        assert!(Store::open(&path).unwrap().writer(false).unwrap().is_none());
+        fs::File::create_new(observed).unwrap();
+        let mine = acquire(&path);
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+        assert!(mine.release().is_ok());
+        return;
+    }
+    fs::File::create_new(&path).unwrap();
+    let mine = acquire(&path);
+    assert!(Store::open(&path).unwrap().writer(false).unwrap().is_none());
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "writer_ownership",
+            "--test-threads=1",
+        ])
+        .env(ROLE, "child")
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(12);
+    while !observed.is_file() && child.try_wait().unwrap().is_none() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let blocked = observed.is_file() && child.try_wait().unwrap().is_none();
+    let release = mine.release();
+    let exit = loop {
+        if let Some(exit) = child.try_wait().unwrap() {
+            break exit;
+        }
+        if Instant::now() >= until {
+            let _ = child.kill();
+            child.wait().unwrap();
+            panic!("writer admission failed to settle");
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    };
+    assert!(blocked && release.is_ok() && exit.success());
+    let final_lock = Store::open(&path).unwrap().writer(false).unwrap().unwrap();
+    assert!(final_lock.release().is_ok());
+    assert_eq!(fs::metadata(path).unwrap().len(), 0);
+    println!("CHECK NTFS separate handles and child exclusion, release and reacquisition, no file growth");
+}

@@ -196,6 +196,9 @@ pub(crate) struct Session {
     /// `None` on a platform without one; the fence then has nothing to compare.
     pub(crate) identity: Option<FileIdentity>,
     pub(crate) path: PathBuf,
+    // Drop after both connections, including the last close under the lane.
+    #[cfg(windows)]
+    _local_store: layerfs_os::windows_store::Store,
 }
 /// The path of the Store's SQLite sidecar `suffix` (`-wal`, `-shm`).
 fn sidecar(path: &Path, suffix: &str) -> PathBuf {
@@ -273,13 +276,37 @@ pub(crate) fn open_diagnostic_read_only(
     Ok((connection, writer, closes))
 }
 
+/// SQLite can return a read-only handle for a read-write open. Reject
+/// that result before configuration, access to the WAL or registration.
+#[cfg(windows)]
+pub(super) fn require_writable(
+    connection: &Connection,
+    requested: bool,
+) -> Result<(), BackendError> {
+    if requested
+        && connection
+            .is_readonly(rusqlite::MAIN_DB)
+            .map_err(rows::error)?
+    {
+        return Err(BackendError::Integrity);
+    }
+    Ok(())
+}
+
 fn open_read_only(
     path: &Path,
     error: &mut dyn FnMut(rusqlite::Error) -> BackendError,
     wait: bool,
     diagnostic: bool,
 ) -> Result<(Connection, Option<Writer>, Option<FileIdentity>, bool), BackendError> {
+    #[cfg(windows)]
+    let local_store =
+        layerfs_os::windows_store::Store::open(path).map_err(|_| BackendError::Integrity)?;
     let (writer, before) = admit_open(path, false, wait)?;
+    #[cfg(windows)]
+    let sidecars = local_store
+        .sidecars()
+        .map_err(|_| BackendError::Integrity)?;
     let closes = diagnostic && writer.is_some() && unheld(path);
     let mode = match closes {
         true => OpenFlags::SQLITE_OPEN_READ_WRITE,
@@ -287,6 +314,8 @@ fn open_read_only(
     };
     let connection = Connection::open_with_flags(path, mode | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .map_err(&mut *error)?;
+    #[cfg(windows)]
+    require_writable(&connection, closes)?;
     connection
         .busy_timeout(std::time::Duration::ZERO)
         .map_err(&mut *error)?;
@@ -301,6 +330,10 @@ fn open_read_only(
     if FileIdentity::capture(path).map_err(|_| BackendError::Integrity)? != before {
         return Err(BackendError::Stale);
     }
+    #[cfg(windows)]
+    sidecars
+        .verify(&local_store)
+        .map_err(|_| BackendError::Stale)?;
     Ok((connection, writer, before, closes))
 }
 
@@ -372,14 +405,27 @@ impl Session {
         creation_acquisition: crate::SqliteAcquisitionSchema,
         mode: OpenMode,
     ) -> Result<Self, BackendError> {
-        if !cfg!(any(target_os = "macos", target_os = "linux")) {
+        #[cfg(windows)]
+        if !matches!(selected, SqlitePersistenceProfile::Normal)
+            || matches!(mode, OpenMode::Diagnostic | OpenMode::Verify)
+        {
+            return Err(BackendError::Integrity);
+        }
+        if !cfg!(any(target_os = "macos", target_os = "linux", windows)) {
             return Err(BackendError::Integrity);
         }
         // First WAL access can occur while applying connection settings.
         // Admit the whole connection setup before attempting any SQLite work.
         // Ordinary sessions release the lane after setup and identity capture.
         let diagnostic = matches!(mode, OpenMode::Diagnostic | OpenMode::Verify);
+        #[cfg(windows)]
+        let local_store =
+            layerfs_os::windows_store::Store::open(path).map_err(|_| BackendError::Integrity)?;
         let (writer, before) = admit_open(path, !diagnostic, !matches!(mode, OpenMode::Verify))?;
+        #[cfg(windows)]
+        let sidecars = local_store
+            .sidecars()
+            .map_err(|_| BackendError::Integrity)?;
         if let OpenMode::Pinned(expected) = mode {
             if before != Some(expected) {
                 return Err(BackendError::Stale);
@@ -395,6 +441,8 @@ impl Session {
             OpenFlags::SQLITE_OPEN_READ_ONLY
         } | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let connection = Connection::open_with_flags(path, flags).map_err(rows::error)?;
+        #[cfg(windows)]
+        require_writable(&connection, writable || closes)?;
         connection.set_prepared_statement_cache_capacity(256);
         connection
             .busy_timeout(std::time::Duration::ZERO)
@@ -523,6 +571,13 @@ impl Session {
             }
             None => None,
         };
+        #[cfg(windows)]
+        {
+            sidecars
+                .verify(&local_store)
+                .map_err(|_| BackendError::Stale)?;
+            drop(sidecars);
+        }
         // §10: the record every later transaction is fenced against.
         let identity = FileIdentity::capture(path).map_err(|_| BackendError::Integrity)?;
         if identity != before {
@@ -537,6 +592,8 @@ impl Session {
         }
         Ok(Self {
             diagnostic,
+            #[cfg(windows)]
+            _local_store: local_store,
             background,
             admission: crate::backend::admission::Admission::default(),
             path: path.to_path_buf(),

@@ -830,6 +830,26 @@ class ProductBoundaryTests(unittest.TestCase):
                 self.assertFalse(violations(Path(name), source))
                 self.assertEqual(violations(Path(name), source + "\nextra")[0][0], 1000)
 
+    def test_windows_store_native_queries_and_lane(self):
+        path = Path("engine/crates/layerfs-os/src/windows_store/native.rs")
+        source = (Path(__file__).resolve().parents[1] / path).read_text(encoding="utf8")
+        self.assertFalse(unsafe_violations(path, source))
+        self.assertTrue(unsafe_violations(path.with_name("other.rs"), source))
+        for changed in (
+            source.replace("GetTokenInformation", "Other"),
+            source.replace("-4isize", "-5isize"),
+            source.replace("fn LockFileEx", "fn Other(); fn LockFileEx"),
+            source.replace("GetKernelObjectSecurity", "SetKernelObjectSecurity"),
+            source.replace("high: 1 << 28", "high: 1 << 27"),
+            source.replace("kernel32", "other"),
+            source + "unsafe { other(); }",
+            source + 'extern "system" { fn Other(); }',
+            source + source,
+        ):
+            with self.subTest(change=changed[:32]):
+                self.assertNotEqual(source, changed)
+                self.assertTrue(unsafe_violations(path, changed))
+
     def test_windows_rename_is_limited_to_one_leaf_only_request(self):
         path = Path("engine/crates/layerfs-os/src/windows_rename.rs")
         source = (Path(__file__).resolve().parents[1] / path).read_text(encoding="utf8")

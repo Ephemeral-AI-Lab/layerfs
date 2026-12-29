@@ -264,6 +264,8 @@ impl Checkpointer {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(rows::error)?;
+        #[cfg(windows)]
+        super::connection::require_writable(&connection, true)?;
         connection
             .busy_timeout(std::time::Duration::ZERO)
             .map_err(rows::error)?;

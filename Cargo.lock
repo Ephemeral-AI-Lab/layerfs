@@ -884,6 +884,7 @@ dependencies = [
  "futures-core",
  "layerfs-content",
  "layerfs-history",
+ "layerfs-os",
  "layerfs-storage",
  "layerfs-telemetry",
  "native-tls",

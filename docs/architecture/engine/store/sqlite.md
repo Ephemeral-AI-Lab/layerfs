@@ -8,6 +8,60 @@ The SQLite backend of the [Store](README.md): one WAL file every opener shares t
 | --- | --- |
 | Source | [`backend/sqlite/`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite), [`sql/sqlite/`](../../../../engine/crates/layerfs-persistence/sql/sqlite), [`config/sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs), [`config/sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs) |
 
+## Native Windows Store admission
+
+The experimental MSVC path uses the existing SQLite Normal profile,
+schema and transaction lane. Its Windows-only dependency on
+[the OS crate](../bridge/README.md#windows-store-queries-and-locks)
+keeps the native ABI out of Persistence and Store service. It changes
+neither the Unix lane nor the Store format.
+
+- Require an absolute drive path and a separate, pre-provisioned private
+  directory on a local fixed NTFS volume. Check owner, file and directory
+  allow entries and inheritance before creation. The only accepted
+  principals are the current process user and optionally SYSTEM. The
+  owner needs full control. Provisioning and host isolation remain the
+  operator's responsibility. Do not use another volume, a network share,
+  a mounted directory or an untrusted caller under the owner's account.
+- [Creation](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs)
+  uses a fresh name and refuses existing main, WAL, SHM or journal files.
+  No repair or deletion follows a refusal. The caller retains partial
+  state after a later error. [Direct open](../../../../engine/crates/layerfs-store-service/src/store/kernel_guard.rs)
+  requires an existing private Store. Writable and checkpoint handles
+  reject SQLite [read-only fallback](https://www.sqlite.org/c3ref/db_readonly.html)
+  before configuration. An intentional read-only session is distinct.
+- [Session setup](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/session/connection.rs)
+  pins the directory chain and main file. Existing WAL and SHM files
+  are held through the initial open, checked again, and released before
+  normal last-close housekeeping by SQLite. An existing rollback journal
+  requires independent review. A retained sidecar after a failed or lost
+  open never authorizes deletion. The [identity fence](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/identity.rs)
+  uses the NTFS volume serial and file index. Multiple hard links, reparse
+  points and aliases fail admission. Keep the directory, volume and owner
+  stable until the last connection closes.
+- [Writer admission](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lane/writer_admission.rs)
+  uses one cooperative Windows file lock. The normal wait, the idle
+  checkpoint's nonblocking probe, and release all use independent
+  open-file handles for contenders. There is no sidecar for the lane.
+  One SQL attempt still has zero busy timeout and no handler.
+- This covers native Store creation and ordinary sessions only. It does
+  not enable the installer, filesystem maintenance, diagnostic sessions
+  or production Windows support. A passing NTFS test does not establish
+  cross-kernel safety, general Windows ACL support or crash recovery.
+
+For a dedicated Windows test account, first build `windows_store` and
+`windows_sqlite` with `cargo test --locked --workspace --no-run` and one
+`--test` per target. Run each ignored case separately with a fresh
+`LAYERFS_TEST_NTFS_ROOT` owned by that account and inheritable by its
+children. Use a wall limit of 120 seconds. The
+[OS cases](../../../../engine/crates/layerfs-os/tests/windows_store.rs)
+exercise exclusive ownership and file identity. For `local_store_files`
+also supply an empty `target` directory and `redirect` junction to it,
+both in this fresh root. The
+[SQLite case](../../../../engine/crates/layerfs-persistence/tests/windows_sqlite.rs)
+creates a new Normal Store and retains it. No case needs a change to a
+system or existing directory's permissions.
+
 ## Schema
 
 ```text

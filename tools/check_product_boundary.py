@@ -129,6 +129,7 @@ UNSAFE_AUDITED_MODULE = {
         "src/process/trim.rs",
         "src/windows_drive.rs",
         "src/windows_rename.rs",
+        "src/windows_store/native.rs",
     ),
     "layerfs-sandbox": ("src/backend/namespaces/seccomp.rs",),
 }
@@ -188,7 +189,13 @@ ALLOWED_DEPENDENCIES = {
     "layerfs-content": {"layerfs-telemetry"},
     "layerfs-storage": {"layerfs-content", "layerfs-telemetry"},
     "layerfs-history": {"layerfs-content"},
-    "layerfs-persistence": {"layerfs-storage", "layerfs-history", "layerfs-content", "layerfs-telemetry"},
+    "layerfs-persistence": {
+        "layerfs-storage",
+        "layerfs-history",
+        "layerfs-content",
+        "layerfs-telemetry",
+        "layerfs-os",  # Windows only, the native Store writer and file-identity checks.
+    },
     "layerfs-project": {
         "layerfs-content",
         "layerfs-storage",
@@ -655,6 +662,41 @@ def unsafe_violations(path, source):
             or "extern" in rest
         ):
             found.append((1, "Windows drive lookup permits only one QueryDosDeviceW declaration and call"))
+    if crate == "layerfs-os" and relative.as_posix() == "src/windows_store/native.rs":
+        # Windows Store admission. Query the current process identity,
+        # the file and its volume, and lock one fixed byte on that file.
+        permitted = {
+            "GetDriveTypeW",
+            "GetVolumeInformationByHandleW",
+            "GetFinalPathNameByHandleW",
+            "GetFileInformationByHandle",
+            "GetKernelObjectSecurity",
+            "GetTokenInformation",
+            "LockFileEx",
+            "UnlockFileEx",
+        }
+        compact = "".join(code.split())
+        externs = re.findall(r'unsafeextern"system"\{([^{}]*)\}', compact)
+        names = [name for block in externs for name in re.findall(r"fn(\w+)\(", block)]
+        if (
+            len(externs) != 2
+            or len(names) != len(permitted)
+            or set(names) != permitted
+            or any(len(re.findall(r"\b" + name + r"\s*\(", code)) != 2 for name in permitted)
+            or compact.count("extern") != 2
+            or compact.count("unsafe") != 10
+            or compact.count("#[link(") != 2
+            or '#[link(name="kernel32")]' not in compact
+            or '#[link(name="advapi32")]' not in compact
+            or "letcurrent=(-4isize)asHandle;" not in compact
+            or "GetTokenInformation(current,1,buffer.as_mut_ptr().cast()," not in compact
+            or "constOWNER_AND_DACL:u32=1|4;" not in compact
+            or "GetKernelObjectSecurity(file.as_raw_handle(),OWNER_AND_DACL," not in compact
+            or "low:0,high:1<<28," not in compact
+            or "LockFileEx(raw,EXCLUSIVE|ifwait{0}else{FAIL_IMMEDIATELY},0,1,0,&mutpos" not in compact
+            or "UnlockFileEx(raw,0,1,0,&mutpos" not in compact
+        ):
+            found.append((1, "Windows Store permits only reviewed identity queries and a fixed writer range"))
     if crate == "layerfs-os" and relative.as_posix() == "src/windows_rename.rs":
         # One synchronous Windows file operation with an owned source handle.
         compact = "".join(code.split())

@@ -28,6 +28,7 @@ impl FileIdentity {
     /// has nothing to compare and callers keep their other facts. `Err` is a
     /// path that could not be inspected at all.
     pub(crate) fn capture(path: &Path) -> Result<Option<Self>, std::io::Error> {
+        #[cfg(not(windows))]
         let metadata = std::fs::metadata(path)?;
         #[cfg(unix)]
         {
@@ -37,7 +38,15 @@ impl FileIdentity {
                 ino: metadata.ino(),
             }))
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let record = layerfs_os::windows_store::identity(path)?;
+            Ok(Some(Self {
+                dev: u64::from(record.volume),
+                ino: record.index,
+            }))
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = metadata;
             Ok(None)

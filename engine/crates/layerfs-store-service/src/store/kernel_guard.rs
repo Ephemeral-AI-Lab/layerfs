@@ -108,7 +108,16 @@ pub fn check(store: &Path) -> Result<&'static str, Unsupported> {
         check_private_directory(directory)?;
         local(directory)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        layerfs_os::windows_store::Store::open(store)
+            .and_then(|file| file.sidecars())
+            .map(|_| "ntfs")
+            .map_err(|_| {
+                Unsupported("expected an existing private NTFS Store and safe sidecars".to_owned())
+            })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = store;
         Err(Unsupported(

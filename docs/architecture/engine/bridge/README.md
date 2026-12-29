@@ -281,6 +281,32 @@ On Windows the existing duplex resolver supplies operating-system
 randomness for the export name and Commit attempt identifier. Failure
 ends the operation before the identifier is used.
 
+## Windows Store queries and locks
+
+[Native Store admission](../../../../engine/crates/layerfs-os/src/windows_store.rs)
+is independent of the drive query and rename helpers.
+[The audited ABI](../../../../engine/crates/layerfs-os/src/windows_store/native.rs)
+checks the drive type before walking a path. It opens each component
+without following a reparse point. Read data or directory list access
+makes the [deny-delete sharing rule](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew)
+effective. It requires a normalized local volume GUID path with the
+original suffix, NTFS and single-link file identities.
+
+A [descriptor check](../../../../engine/crates/layerfs-os/src/windows_store/security.rs)
+reads the file's owner and DACL and the current process's TokenUser.
+It parses offsets within copied buffers and rejects ACL forms outside
+the documented subset. It has no interface for changing access controls,
+opening another process or obtaining a privileged token.
+
+The [SQLite writer](../store/sqlite.md#native-windows-store-admission)
+uses [LockFileEx](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex)
+and [UnlockFileEx](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-unlockfileex)
+on one byte at offset 2^60. That lies beyond
+[SQLite's maximum database](https://www.sqlite.org/fileformat2.html)
+and its lock-byte page. The handle is synchronous and each contender
+opens it independently. The lock neither extends the file nor protects
+access by a non-cooperating application.
+
 ## Limits and failures
 
 | Limit or failure | Value or error | Source |

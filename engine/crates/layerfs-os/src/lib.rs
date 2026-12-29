@@ -10,7 +10,8 @@
 // that ends the process with a chosen code, layerfs-project#373) and
 // process/trim.rs (glibc's malloc_trim, layerfs-project#352) and
 // windows_drive.rs (one read-only QueryDosDeviceW for the current logon)
-// and windows_rename.rs (one synchronous same-directory rename).
+// windows_rename.rs (one synchronous same-directory rename) and
+// windows_store/native.rs (private NTFS Store admission and writer lock).
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
 #[cfg(target_os = "macos")]
@@ -27,3 +28,5 @@ pub mod windows_drive;
 pub mod windows_nfs;
 #[cfg(windows)]
 pub mod windows_rename;
+#[cfg(windows)]
+pub mod windows_store;
