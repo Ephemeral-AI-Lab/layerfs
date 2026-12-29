@@ -15,6 +15,10 @@ this process has open, and moves or removes a sqlite Store's file.
 | Used by | [Sandboxes](../sandboxes/README.md), [Backups](../backups/README.md), [Doctor](../doctor/README.md), [API: store](../../api/sdk/store.md), [branch](../../api/sdk/branch.md), [commit](../../api/sdk/commit.md), [file](../../api/sdk/file.md), [project](../../api/sdk/project.md) |
 | Flows | [Call](../../flows/call.md), [Init](../../flows/init.md), [Commit](../../flows/commit.md) |
 
+Release builds compile `layerfs-store` as one code generation unit to
+reduce the executable pages touched during maintenance. The SQLite
+page cache, transfer buffers and on-disk format are unchanged.
+
 ## Picture
 
 ```text

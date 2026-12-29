@@ -95,8 +95,13 @@ pub(crate) fn single(a: u64) -> [u8; 32] {
 
 /// One name of a directory as a record key, in the order of directories.
 pub(crate) fn placed(directory: u64, name: &PathName) -> [u8; 32] {
-    let mut key = single(directory);
-    key[8..].copy_from_slice(&blake3::hash(name.as_bytes()).as_bytes()[..24]);
+    keyed(directory, name.as_bytes())
+}
+
+/// A serial and a discriminator within it, for point lookups only.
+pub(super) fn keyed(serial: u64, bytes: &[u8]) -> [u8; 32] {
+    let mut key = single(serial);
+    key[8..].copy_from_slice(&blake3::hash(bytes).as_bytes()[..24]);
     key
 }
 
