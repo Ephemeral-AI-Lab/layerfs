@@ -175,6 +175,10 @@ The idle drain starts after 60 seconds without an admitted call, checked every
 five seconds. Connections that never submit an authenticated operation leave
 the idle deadline unchanged.
 
+The Store method's access classification selects either the read or the
+write route. Each route checks its own host worker allowlist. A read that
+falls back to direct execution skips the write route.
+
 The CLI can route bounded local SQLite reads to the host worker after
 argument and scope checks: `file.read`, `file.stat`, `file.list`,
 `file.glob`, `file.grep`, `file.history`, `file.blame`, `commit.get`,
@@ -209,7 +213,9 @@ one `store.write` request each (S2.2). For `file write` and an unscoped
 `file apply`, the CLI opens its stdin or `--from` input but leaves it unread
 when the Store looks eligible. At the call boundary an eligible call
 streams that input in bounded frames, and any other call reads it whole
-and runs directly, as before. A single-change write sends one request
+and runs directly, as before. Both paths translate each apply change in
+place, reusing its field list and key buffers. A borrowed request first
+copies the fields once. A single-change write sends one request
 frame when it fits 64 KiB, and otherwise runs directly. The worker
 commits only after it has read the input's end frame. A failure before the
 caller has written that frame commits nothing and is a definite refusal

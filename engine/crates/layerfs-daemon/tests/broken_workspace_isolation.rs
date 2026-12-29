@@ -1,5 +1,4 @@
-//! Acceptance checks for single-Workspace `broken` isolation, `--discard`/
-//! `--force` teardown resource release, `workspace:broken` refusals, and
+//! Acceptance checks for broken Workspace isolation, resource release, and
 //! `doctor` `store_custody_uncertain` exemption on `layerfs-daemon::Service`.
 #[allow(dead_code)]
 #[path = "support/install/control_fixture.rs"]
@@ -19,7 +18,7 @@ use layerfs_history::records::GcScopeKind;
 use layerfs_history::{BranchId, WorkspaceId};
 use layerfs_overlay::{CleanupState, OverlayError, ProfileConfig};
 use layerfs_protocol::daemon::{
-    CommitControl, ControlCode, Reply, Request, StoreSession, UnmountControl, WorkspaceToken,
+    CommitControl, ControlCode, Reply, Request, StoreSession, WorkspaceToken,
 };
 use layerfs_protocol::sdk::{SdkCall, SdkValue};
 use layerfs_storage::ReservationBlocks;
@@ -299,14 +298,6 @@ fn single_broken_workspace_isolates_peers_new_mounts_and_store_file_calls() {
         "commit broken A",
     );
     assert_broken_kernel_refusal(
-        f.service.execute_control(&Request::Unmount(UnmountControl {
-            token: token_a,
-            discard: false,
-        })),
-        "first-isolation-panic",
-        "plain unmount broken A",
-    );
-    assert_broken_kernel_refusal(
         f.service.execute_control(&Request::Attach(token_a)),
         "first-isolation-panic",
         "attach broken A",
@@ -425,10 +416,7 @@ fn single_broken_workspace_isolates_peers_new_mounts_and_store_file_calls() {
 
     for token in [token_a, token_b, token_c] {
         f.service
-            .execute_control(&Request::Unmount(UnmountControl {
-                token,
-                discard: true,
-            }))
+            .execute_control(&Request::ReleaseUnattached(token))
             .unwrap();
     }
     f.cleanup();
@@ -543,7 +531,7 @@ fn non_space_maintenance_failure_breaks_only_that_workspace_without_mount_debt()
         .expect("peer Commit must succeed");
     assert!(matches!(committed_b.reply, Reply::Committed(_)));
 
-    // Workspace A itself is broken and refuses ordinary Commit and plain Unmount.
+    // A broken Workspace refuses Commit.
     assert_broken_kernel_refusal(
         service.execute_control(&Request::Commit(CommitControl {
             caller: None,
@@ -555,22 +543,11 @@ fn non_space_maintenance_failure_breaks_only_that_workspace_without_mount_debt()
         "",
         "commit after non-space maintenance failure",
     );
-    assert_broken_kernel_refusal(
-        service.execute_control(&Request::Unmount(UnmountControl {
-            token: token_a,
-            discard: false,
-        })),
-        "",
-        "plain unmount after non-space maintenance failure",
-    );
 
-    // Discarding unmount ends Workspace A cleanly and removes its overlay file.
+    // Unmount ends Workspace A cleanly and removes its overlay file.
     let ended_a = service
-        .execute_control(&Request::Unmount(UnmountControl {
-            token: token_a,
-            discard: true,
-        }))
-        .expect("--discard must end broken Workspace after maintenance failure");
+        .unmount(token_a)
+        .expect("unmount must end broken Workspace after maintenance failure");
     assert_eq!(ended_a.reply, Reply::Unmounted(token_a));
     drop(ended_a);
     assert!(
@@ -579,10 +556,7 @@ fn non_space_maintenance_failure_breaks_only_that_workspace_without_mount_debt()
     );
 
     service
-        .execute_control(&Request::Unmount(UnmountControl {
-            token: token_b,
-            discard: true,
-        }))
+        .execute_control(&Request::ReleaseUnattached(token_b))
         .unwrap();
     drop(service);
     owner.stop().unwrap();
@@ -591,7 +565,7 @@ fn non_space_maintenance_failure_breaks_only_that_workspace_without_mount_debt()
 }
 
 #[test]
-fn discard_and_force_end_broken_workspace_and_release_all_resources() {
+fn unmount_ends_broken_workspace_and_releases_all_resources() {
     let base = installed::Fixture::built("broken-release-all", |source| {
         std::fs::write(source.join("file"), b"initial\n").unwrap();
         1
@@ -615,7 +589,7 @@ fn discard_and_force_end_broken_workspace_and_release_all_resources() {
     .unwrap();
     let service = Arc::new(Service::new(opened.store.clone(), &owner));
 
-    // Case 1: --discard ends a panicked Workspace, closes DB (0 leaked fds),
+    // Case 1: unmount ends a panicked Workspace, closes DB (0 leaked fds),
     // deletes overlay file, clears gc_intent, releases Store reader and 1/1 slot.
     let ws_a = WorkspaceId::from_authority([0x81; 32]).unwrap();
     let bound_a = service
@@ -651,32 +625,20 @@ fn discard_and_force_end_broken_workspace_and_release_all_resources() {
         .expect_err("panicking job fails");
     drop(op_a);
 
-    assert_broken_kernel_refusal(
-        service.execute_control(&Request::Unmount(UnmountControl {
-            token: token_a,
-            discard: false,
-        })),
-        "panic-before-discard",
-        "plain unmount after panic",
-    );
-
     let discarded = service
-        .execute_control(&Request::Unmount(UnmountControl {
-            token: token_a,
-            discard: true,
-        }))
-        .expect("--discard must end panicked Workspace");
+        .unmount(token_a)
+        .expect("unmount must end panicked Workspace");
     assert_eq!(discarded.reply, Reply::Unmounted(token_a));
     drop(discarded);
 
     assert!(
         !overlay_a.exists(),
-        "overlay file must be deleted after --discard"
+        "overlay file must be deleted after unmount"
     );
     let leaked_fds = open_fds_referencing(&overlay_a.to_string_lossy());
     assert!(
         leaked_fds.is_empty(),
-        "overlay DB fd leaked after panic + --discard: {leaked_fds:?}"
+        "overlay DB fd leaked after panic + unmount: {leaked_fds:?}"
     );
     assert_eq!(
         owner
@@ -692,7 +654,7 @@ fn discard_and_force_end_broken_workspace_and_release_all_resources() {
             .gc_intents(GcScopeKind::Branch, base.branch.as_slice())
             .unwrap()
             .is_empty(),
-        "gc_intent must be cleared after --discard"
+        "gc_intent must be cleared after unmount"
     );
     assert_eq!(service.workspaces(), Some(0));
     opened
@@ -708,14 +670,14 @@ fn discard_and_force_end_broken_workspace_and_release_all_resources() {
             workspace: ws_b,
             branch: base.branch,
         })
-        .expect("immediate remount on same 1-slot Store/Branch after --discard must succeed");
+        .expect("immediate remount on same 1-slot Store/Branch after unmount must succeed");
     let token_b = bound_token(&bound_b.reply);
     drop(bound_b);
     fixture::write(&service, token_b, 0x44);
 
     // Case 2: Overlay corruption encountered during Commit leaves Activity::Uncertain + broken.
     // doctor store_custody_uncertain must exempt broken (StoreSession::Open), and
-    // ForceUnmount must still end it and release every resource.
+    // Unmount must still end it and release every resource.
     for idx in 0..24 {
         write_blob(
             &service,
@@ -757,38 +719,38 @@ fn discard_and_force_end_broken_workspace_and_release_all_resources() {
     // Refuse GC intent release once. Losing a close race must not turn
     // an earlier unknown Commit into an ordinary idle close on retry.
     let writer = held_writer::HeldWriter::acquire(&base.config.path);
-    let force = Request::ForceUnmount {
-        token: token_b,
-        relinquish_unknown: true,
-    };
-    let failed = service.execute_control(&force).unwrap_err();
+    let failed = service.unmount(token_b).unwrap_err();
+    // This is now a release-only retry. The old generation must remain
+    // closed to operations even though its namespace has not yet retired.
+    assert!(service.operation(token_b).is_err());
+    assert!(overlay_b.exists());
     writer.release();
     assert!(matches!(failed, Failure::Custody(ref refusal) if refusal.phase == "force:close"));
 
-    let forced = service
-        .execute_control(&force)
-        .expect("--force must end broken Workspace even with Uncertain Commit custody");
+    let resumed = service
+        .execute_control(&Request::ResumeRelease(token_b))
+        .expect("resume only the refused release");
     assert_eq!(
-        forced.reply,
-        Reply::UnmountedWithCommit(token_b, layerfs_protocol::daemon::CommitKnowledge::Unknown)
+        resumed.reply,
+        Reply::UnmountPending(token_b, layerfs_protocol::daemon::CommitKnowledge::Unknown)
     );
-    drop(forced);
-
+    wait_until("broken binding and its last overlay pin retired", || {
+        service.workspaces() == Some(0)
+            && !overlay_b.exists()
+            && owner
+                .client()
+                .observe_cleanup(None, token_b.namespace, token_b.workspace.to_bytes())
+                .unwrap()
+                == CleanupState::Gone
+    });
     assert!(
         !overlay_b.exists(),
-        "overlay file must be deleted after --force"
+        "overlay file must be deleted after unmount"
     );
     let leaked_fds_b = open_fds_referencing(&overlay_b.to_string_lossy());
     assert!(
         leaked_fds_b.is_empty(),
-        "overlay DB fd leaked after --force: {leaked_fds_b:?}"
-    );
-    assert_eq!(
-        owner
-            .client()
-            .observe_cleanup(None, token_b.namespace, token_b.workspace.to_bytes())
-            .unwrap(),
-        CleanupState::Gone
+        "overlay DB fd leaked after unmount: {leaked_fds_b:?}"
     );
     assert!(
         opened
@@ -797,13 +759,13 @@ fn discard_and_force_end_broken_workspace_and_release_all_resources() {
             .gc_intents(GcScopeKind::Branch, base.branch.as_slice())
             .unwrap()
             .is_empty(),
-        "gc_intent must be cleared after --force"
+        "gc_intent must be cleared after unmount"
     );
     assert_eq!(service.workspaces(), Some(0));
     opened
         .store
         .mount_reader(ws_b)
-        .expect("Store reader for broken Workspace must have been released after --force");
+        .expect("Store reader for broken Workspace must have been released after unmount");
     opened.store.close_reader(ws_b).unwrap();
 
     // Immediate remount on the same 1-slot Store/Branch succeeds and commits cleanly.
@@ -814,7 +776,7 @@ fn discard_and_force_end_broken_workspace_and_release_all_resources() {
                 workspace: ws_c,
                 branch: base.branch,
             })
-            .expect("immediate remount on same 1-slot Store/Branch after --force must succeed")
+            .expect("immediate remount on same 1-slot Store/Branch after unmount must succeed")
             .reply,
     );
     fixture::write(&service, token_c, 0x55);
@@ -828,12 +790,69 @@ fn discard_and_force_end_broken_workspace_and_release_all_resources() {
         }))
         .expect("Commit on remounted Workspace must succeed");
     assert!(matches!(committed_c.reply, Reply::Committed(_)));
-    service
-        .execute_control(&Request::Unmount(UnmountControl {
-            token: token_c,
-            discard: true,
-        }))
-        .unwrap();
+    let writer = held_writer::HeldWriter::acquire(&base.config.path);
+    let call = |request| service.execute_control(&request).map(|done| done.reply);
+    assert!(call(Request::ResumeRelease(token_c)).is_err());
+    assert_eq!(
+        call(Request::RevokeForUnmount(token_c)).unwrap(),
+        Reply::Revoked(token_c, 1)
+    );
+    let receipt = call(Request::DetachRevoked(token_c, 1)).unwrap();
+    assert!(matches!(receipt, Reply::UnmountPending(..)));
+    wait_until("definite Store release refusal", || {
+        matches!(call(Request::Status(token_c)), Ok(Reply::Status(status))
+            if status.broken.as_deref() == Some(layerfs_protocol::daemon::RELEASE_PENDING))
+    });
+    writer.release();
+    assert!(service.operation(token_c).is_err());
+    assert_eq!(call(Request::ResumeRelease(token_c)).unwrap(), receipt);
+    assert!(call(Request::ResumeRelease(token_c)).is_err());
+    wait_until("release-only retry", || service.workspaces() == Some(0));
+    assert!(opened
+        .store
+        .history()
+        .gc_intents(GcScopeKind::Branch, base.branch.as_slice())
+        .unwrap()
+        .is_empty());
+
+    // Unsupported Attach closes the fresh binding synchronously. If the
+    // intent delete is refused, the same token must still permit release.
+    let token = bound_token(
+        &service
+            .execute_control(&Request::Mount {
+                workspace: WorkspaceId::from_authority([0x84; 32]).unwrap(),
+                branch: base.branch,
+            })
+            .unwrap()
+            .reply,
+    );
+    let writer = held_writer::HeldWriter::acquire(&base.config.path);
+    let reply = call(Request::AttachWith {
+        token,
+        name: None,
+        target: None,
+        writeback: true,
+        allow_other: false,
+    })
+    .unwrap();
+    assert!(
+        matches!(&reply, Reply::SdkRefused(refusal) if refusal.code == "Unsupported"
+        && refusal.detail.get("released") == Some(&SdkValue::Bool(false))),
+        "{reply:?}"
+    );
+    writer.release();
+    assert!(service.operation(token).is_err());
+    assert!(matches!(call(Request::ResumeRelease(token)).unwrap(),
+        Reply::UnmountPending(t, layerfs_protocol::daemon::CommitKnowledge::Absent) if t == token));
+    wait_until("unsupported Attach release", || {
+        service.workspaces() == Some(0)
+    });
+    assert!(opened
+        .store
+        .history()
+        .gc_intents(GcScopeKind::Branch, base.branch.as_slice())
+        .unwrap()
+        .is_empty());
 
     drop(service);
     owner.stop().unwrap();

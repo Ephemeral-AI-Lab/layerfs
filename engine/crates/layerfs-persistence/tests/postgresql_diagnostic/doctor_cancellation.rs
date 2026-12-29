@@ -36,7 +36,15 @@ fn pre_cancelled_connection_does_not_resolve_or_open_any_socket() {
     assert!(has(&out, "store.connection.cancelled", Outcome::Unknown));
     no_corruption(&out);
 }
-fn signal_from_stalled_peer(tls: bool) {
+#[derive(Clone, Copy)]
+enum Stall {
+    Tls,
+    Authentication,
+    Prepare,
+}
+
+fn signal_from_stalled_peer(stage: Stall) {
+    let tls = matches!(stage, Stall::Tls);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
@@ -89,6 +97,16 @@ fn signal_from_stalled_peer(tls: bool) {
                 return false;
             }
         }
+        if matches!(stage, Stall::Prepare) {
+            // AuthenticationOk and ReadyForQuery. Wait for Parse so the
+            // cancellation is raised inside SQL, after the admission checks.
+            socket
+                .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                .unwrap();
+            let mut tag = [0];
+            socket.read_exact(&mut tag).unwrap();
+            assert_eq!(tag, [b'P']);
+        }
         signal.store(true, Ordering::Relaxed);
         let mut bytes = [0; 4096];
         loop {
@@ -123,16 +141,30 @@ fn signal_from_stalled_peer(tls: bool) {
     assert!(start.elapsed() < Duration::from_millis(1500));
     assert!(cancelled.load(Ordering::Relaxed));
     assert!(peer.join().unwrap(),"actual peer observed startup/ClientHello, signalled cancellation and independently observed socket EOF");
-    assert!(has(&out, "store.connection.transport", Outcome::Unknown));
+    if matches!(stage, Stall::Prepare) {
+        assert!(has(&out, "store.connection.authentication", Outcome::Pass));
+        assert!(has(
+            &out,
+            "store.connection.cancellation.release",
+            Outcome::Unknown
+        ));
+        assert!(has(&out, "store.connection.cancelled", Outcome::Unknown));
+    } else {
+        assert!(has(&out, "store.connection.transport", Outcome::Unknown));
+    }
     no_corruption(&out);
 }
 #[test]
 fn cancellation_during_stalled_authentication_closes_socket() {
-    signal_from_stalled_peer(false);
+    signal_from_stalled_peer(Stall::Authentication);
 }
 #[test]
 fn cancellation_during_stalled_tls_closes_socket() {
-    signal_from_stalled_peer(true);
+    signal_from_stalled_peer(Stall::Tls);
+}
+#[test]
+fn cancellation_during_preflight_prepare_reports_unconfirmed_release() {
+    signal_from_stalled_peer(Stall::Prepare);
 }
 /// The server can take the one cancellation twice, the second time for the
 /// `ROLLBACK` after it. The doctor then says that the release was not
@@ -211,8 +243,35 @@ fn cancel_blocked_preflight(f: &mut Fixture) -> bool {
     assert_eq!(before, f.fingerprint());
     acknowledged
 }
+// A pinned session still uses the relay. Preserve unwind and cancellation
+// isolation when its observer panics before a normal completion.
 #[test]
-fn observer_panic_joins_the_preflight_cancellation_watcher() {
+fn observer_panic_unwinds_pinned_relay_without_setting_caller_flag() {
+    let Some(f) = Fixture::new("panic_pinned") else {
+        return;
+    };
+    let reader = f.reader();
+    let cancelled = AtomicBool::new(false);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = reader.diagnose(
+            Options {
+                cancelled: Some(&cancelled),
+                ..Options::default()
+            },
+            &mut |o| {
+                if o.id == "store.snapshot" {
+                    panic!("pinned observer");
+                }
+            },
+        );
+    }));
+    let panic = result.expect_err("the pinned observer must unwind");
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"pinned observer"));
+    assert!(!cancelled.load(Ordering::Relaxed));
+}
+
+#[test]
+fn observer_panic_unwinds_preflight_without_setting_caller_flag() {
     let Some(f) = Fixture::new("panic_watch") else {
         return;
     };
@@ -238,6 +297,6 @@ fn observer_panic_joins_the_preflight_cancellation_watcher() {
     assert!(!cancelled.load(Ordering::Relaxed));
     assert!(
         start.elapsed() < Duration::from_secs(1),
-        "watcher must stop and join even when its observer unwinds"
+        "the preflight session must close promptly when its observer unwinds"
     );
 }

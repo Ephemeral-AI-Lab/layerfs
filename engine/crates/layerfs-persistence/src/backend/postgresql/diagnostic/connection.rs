@@ -1,6 +1,5 @@
 //! The doctor's check of the saved PostgreSQL connection, separate from the
 //! audit (`run.rs`).
-use super::run::with_cancellation;
 use crate::diagnostic::{emit, ConnectionStep, Observation, Options, Outcome};
 use crate::{
     backend::{error::BackendError, postgresql::session::driver::Driver},
@@ -62,10 +61,7 @@ pub fn connection(
             return Ok(());
         }
     };
-    let target = client.cancellation();
-    let result = with_cancellation(options.cancelled, target, || {
-        connection_queries(&mut client, selection, binding, options, observer)
-    });
+    let result = connection_queries(&mut client, selection, binding, options, observer);
     if let Some(released) = client.released() {
         emit(
             observer,
@@ -76,7 +72,7 @@ pub fn connection(
                 Outcome::Unknown
             },
             if released {
-                "server cancellation and ROLLBACK acknowledged; preflight query/snapshot released"
+                "ROLLBACK acknowledged; preflight query/snapshot released"
             } else {
                 "preflight query/snapshot release was not acknowledged within bounded cleanup grace"
             },
@@ -90,7 +86,7 @@ pub fn connection(
             "database session close was not acknowledged",
         );
     }
-    result?
+    result
 }
 
 fn connection_queries(
@@ -110,7 +106,7 @@ fn connection_queries(
         );
         return Ok(());
     }
-    let result=client.query_one("SELECT COALESCE(has_schema_privilege((SELECT oid FROM pg_catalog.pg_namespace WHERE nspname=$1),'USAGE'),false), EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname=$1)",&[&selection.schema]);
+    let result=client.preflight_row(options.cancelled, "SELECT COALESCE(has_schema_privilege((SELECT oid FROM pg_catalog.pg_namespace WHERE nspname=$1),'USAGE'),false), EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname=$1)",&[&selection.schema]);
     match result {
         Ok(row) => {
             let permitted: bool = row.try_get(0).map_err(|_| PersistenceError::Malformed)?;
@@ -150,7 +146,8 @@ fn connection_queries(
         return Ok(());
     }
     let table = format!("\"{}\".history_meta", selection.schema.replace('"', "\"\""));
-    match client.query_one(
+    match client.preflight_row(
+        options.cancelled,
         &format!("SELECT CASE WHEN octet_length(binding_key) BETWEEN 1 AND 128 THEN binding_key END,CASE WHEN pg_typeof(catalog_incarnation)='bigint'::regtype THEN catalog_incarnation::text::bigint END,CASE WHEN octet_length(catalog_id)=32 THEN catalog_id END FROM {table} WHERE id=1"),
         &[],
     ) {
@@ -201,7 +198,7 @@ fn connection_queries(
         return Ok(());
     }
     // Establish actual negotiated TLS when the server exposes this observation.
-    match client.query_one("SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid=pg_backend_pid()",&[]){
+    match client.preflight_row(options.cancelled, "SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid=pg_backend_pid()",&[]){
         Ok(row)=>{let ssl:bool=row.try_get(0).map_err(|_|PersistenceError::Malformed)?;emit(observer,"store.connection.tls",Outcome::Pass,if ssl{"server reports TLS active; verification followed configured driver policy"}else{"server reports no TLS; connection followed configured driver policy"});}
         Err(_)=>emit(observer,"store.connection.tls",Outcome::Unknown,"negotiated TLS observation unavailable; successful connection alone does not establish TLS"),
     }

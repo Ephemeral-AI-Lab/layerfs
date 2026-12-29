@@ -11,7 +11,7 @@ use crate::{
     provision::install::ControlError,
     wire::{Reader, Writer},
 };
-const MAGIC: &[u8] = b"LFSA\x03";
+const MAGIC: &[u8] = b"LFSA\x04";
 impl Answer {
     /// Encodes one bounded original result; publication is independent of delivery.
     pub fn encode(&self) -> Result<Vec<u8>, ControlError> {
@@ -39,6 +39,14 @@ impl Answer {
                 out.byte(1)?;
                 put_token(&mut out, *token)?;
                 put_binding(&mut out, binding)?;
+            }
+            Reply::Folded(value) => {
+                out.byte(26)?;
+                put_outcome(&mut out, value)?;
+            }
+            Reply::MergeFolded(value) => {
+                out.byte(27)?;
+                crate::daemon::commit::put_merged(&mut out, value)?;
             }
             Reply::Committed(value) => {
                 out.byte(2)?;
@@ -73,6 +81,16 @@ impl Answer {
                 out.byte(24)?;
                 put_token(&mut out, *token)?;
             }
+            Reply::Revoked(token, ticket) => {
+                out.byte(29)?;
+                put_token(&mut out, *token)?;
+                out.put(&ticket.to_be_bytes())?;
+            }
+            Reply::UnmountPending(token, commit) => {
+                out.byte(28)?;
+                put_token(&mut out, *token)?;
+                put_knowledge(&mut out, commit)?;
+            }
             Reply::UnmountedWithCommit(token, commit) => {
                 out.byte(25)?;
                 put_token(&mut out, *token)?;
@@ -81,10 +99,6 @@ impl Answer {
             Reply::Unmounted(token) => {
                 out.byte(4)?;
                 put_token(&mut out, *token)?;
-            }
-            Reply::Dirty(value) => {
-                out.byte(22)?;
-                crate::daemon::unmount::put_dirty(&mut out, value)?;
             }
             Reply::Refused(value) => {
                 out.byte(7)?;
@@ -143,6 +157,8 @@ impl Answer {
                 token: token(&mut input)?,
                 binding: binding(&mut input)?,
             },
+            26 => Reply::Folded(outcome(&mut input)?),
+            27 => Reply::MergeFolded(Box::new(crate::daemon::commit::merged(&mut input)?)),
             2 => Reply::Committed(outcome(&mut input)?),
             18 => Reply::MergeCommitted(Box::new(crate::daemon::commit::merged(&mut input)?)),
             19 => Reply::Conflict(Box::new(crate::daemon::commit::report(&mut input)?)),
@@ -155,9 +171,10 @@ impl Answer {
                 Reply::Status(Box::new(value))
             }
             4 => Reply::Unmounted(token(&mut input)?),
+            29 => Reply::Revoked(token(&mut input)?, u64::from_be_bytes(input.array()?)),
+            28 => Reply::UnmountPending(token(&mut input)?, knowledge(&mut input)?),
             25 => Reply::UnmountedWithCommit(token(&mut input)?, knowledge(&mut input)?),
             24 => Reply::Drained(token(&mut input)?),
-            22 => Reply::Dirty(Box::new(crate::daemon::unmount::dirty(&mut input)?)),
             7 => Reply::Refused(refusal(&mut input)?),
             10 => Reply::Ready(Box::new(ready(&mut input)?)),
             11 => {

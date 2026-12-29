@@ -5,7 +5,7 @@ use crate::{
     wire::{Reader, Writer},
 };
 use layerfs_history::{BranchId, WorkspaceId};
-pub(crate) const MAGIC: &[u8] = b"LFSC\x02";
+pub(crate) const MAGIC: &[u8] = b"LFSC\x03";
 /// A named mount's project and Branch names travel as given, invalid ones
 /// too (the daemon refuses them as its lookup does), up to the field limit.
 const NAME_FIELD: usize = u16::MAX as usize;
@@ -109,6 +109,11 @@ impl Call {
                 out.byte(20)?;
                 crate::sdk::put_call(&mut out, value)?;
             }
+            Request::CommitAttempt(value, attempt) => {
+                out.byte(26)?;
+                out.put(attempt.as_slice())?;
+                crate::daemon::commit::put_commit_control(&mut out, value)?;
+            }
             Request::Commit(value) => {
                 out.byte(2)?;
                 crate::daemon::commit::put_commit_control(&mut out, value)?;
@@ -116,10 +121,6 @@ impl Call {
             Request::Status(token) => {
                 out.byte(3)?;
                 put_token(&mut out, *token)?;
-            }
-            Request::Unmount(value) => {
-                out.byte(4)?;
-                crate::daemon::unmount::put_unmount(&mut out, value)?;
             }
             Request::Attach(token) => {
                 out.byte(9)?;
@@ -165,13 +166,22 @@ impl Call {
                 out.byte(10)?;
                 out.put(&workspace.to_bytes())?;
             }
-            Request::ForceUnmount {
-                token,
-                relinquish_unknown,
-            } => {
-                out.byte(11)?;
+            Request::DetachRevoked(token, ticket) => {
+                out.byte(29)?;
                 put_token(&mut out, *token)?;
-                out.byte(u8::from(*relinquish_unknown))?;
+                out.put(&ticket.to_be_bytes())?;
+            }
+            Request::ResumeRelease(token) => {
+                out.byte(32)?;
+                put_token(&mut out, *token)?;
+            }
+            Request::ReleaseUnattached(token) => {
+                out.byte(31)?;
+                put_token(&mut out, *token)?;
+            }
+            Request::RevokeForUnmount(token) => {
+                out.byte(30)?;
+                put_token(&mut out, *token)?;
             }
         }
         Ok(out.0)
@@ -229,10 +239,13 @@ impl Call {
                 branch: input.text(NAME_FIELD)?,
                 place: place(&mut input)?,
             },
+            26 => {
+                let attempt = layerfs_history::CommitAttempt::from_bytes(input.array()?);
+                Request::CommitAttempt(crate::daemon::commit::commit_control(&mut input)?, attempt)
+            }
             2 => Request::Commit(crate::daemon::commit::commit_control(&mut input)?),
             20 => Request::Sdk(crate::sdk::call(&mut input)?),
             3 => Request::Status(token(&mut input)?),
-            4 => Request::Unmount(crate::daemon::unmount::unmount(&mut input)?),
             9 => Request::Attach(token(&mut input)?),
             18 => Request::AttachNamed {
                 token: token(&mut input)?,
@@ -256,10 +269,10 @@ impl Call {
             },
             19 => Request::Drain(token(&mut input)?),
             10 => Request::Locate(history(WorkspaceId::from_authority(input.array()?))?),
-            11 => Request::ForceUnmount {
-                token: token(&mut input)?,
-                relinquish_unknown: boolean(&mut input)?,
-            },
+            29 => Request::DetachRevoked(token(&mut input)?, u64::from_be_bytes(input.array()?)),
+            32 => Request::ResumeRelease(token(&mut input)?),
+            31 => Request::ReleaseUnattached(token(&mut input)?),
+            30 => Request::RevokeForUnmount(token(&mut input)?),
             _ => return Err(ControlError("control operation")),
         };
         input.finish()?;
@@ -475,11 +488,14 @@ pub enum Request {
     /// Capture the published frontier, construct it in the daemon, merge it
     /// with a moved head unless forced, Save and publish.
     Commit(crate::daemon::commit::CommitControl),
+    /// Commit under an identity already held by the caller. A distinct tag
+    /// makes an older decoder reject the call before admission.
+    CommitAttempt(
+        crate::daemon::commit::CommitControl,
+        layerfs_history::CommitAttempt,
+    ),
     /// Observe maintained local state without reading or refreshing the Store.
     Status(WorkspaceToken),
-    /// Terminally close a quiescent local binding and transfer cleanup to the
-    /// owner; uncommitted changes refuse it unless discarded.
-    Unmount(crate::daemon::unmount::UnmountControl),
     /// Mount the bound Workspace mountly; acknowledged only when it is Ready.
     /// The kernel writeback cache stays off, as for [`Request::AttachWith`]
     /// with `writeback: false`.
@@ -528,13 +544,14 @@ pub enum Request {
     Drain(WorkspaceToken),
     /// Observe one incarnation by identity alone; settles no original unknown.
     Locate(WorkspaceId),
-    /// Abort the owned connection and close terminally; no caller process is signalled.
-    ForceUnmount {
-        /// Exact incarnation to tear down.
-        token: WorkspaceToken,
-        /// Permit local disposal of stopped unknown Commit custody; it stays unknown.
-        relinquish_unknown: bool,
-    },
+    /// Explicitly resume a refused Store release after terminal detach.
+    ResumeRelease(WorkspaceToken),
+    /// Synchronously release an idle binding after a definite Attach refusal.
+    ReleaseUnattached(WorkspaceToken),
+    /// Permanently fence this instance before stopping its commands.
+    RevokeForUnmount(WorkspaceToken),
+    /// Consume this generation's most recently acknowledged detach ticket.
+    DetachRevoked(WorkspaceToken, u64),
 }
 impl Request {
     /// Returns the original operation after validating at most one observation
@@ -677,6 +694,10 @@ pub enum Reply {
     },
     /// Original known history outcome after paired local installation.
     Committed(CommitOutcome),
+    /// Published, with local edits folded over the old base.
+    Folded(CommitOutcome),
+    /// Same local warning, with the original merge decisions.
+    MergeFolded(Box<crate::daemon::commit::MergedCommit>),
     /// A Commit published after merging with a moved head.
     MergeCommitted(Box<crate::daemon::commit::MergedCommit>),
     /// The value an SDK call returned.
@@ -691,11 +712,13 @@ pub enum Reply {
     Unmounted(WorkspaceToken),
     /// Logical close with outstanding Commit knowledge but no forced kernel facts.
     UnmountedWithCommit(WorkspaceToken, crate::daemon::CommitKnowledge),
+    /// Logical detach succeeded. A worker still owns cleanup.
+    UnmountPending(WorkspaceToken, crate::daemon::CommitKnowledge),
+    /// Admission is closed for this token. No detach is implied.
+    Revoked(WorkspaceToken, u64),
     /// [`Request::Drain`] finished: every page the kernel held dirty for a
     /// file open for writing reached the Workspace's overlay.
     Drained(WorkspaceToken),
-    /// Unmount refused for uncommitted changes: nothing was closed.
-    Dirty(Box<crate::daemon::unmount::DirtyReport>),
     /// Original typed refusal.
     Refused(ControlRefusal),
     /// Mounted, handshake complete and every receive loop serving.

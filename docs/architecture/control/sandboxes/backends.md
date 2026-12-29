@@ -251,7 +251,7 @@ and reports `attempted: true` on both. The exit is the root
 process's;
 descendants are not signalled when the command answers and keep running in the
 Sandbox until they exit or are ended by `workspace.cancel`,
-`workspace.unmount --force` or `sandbox.remove` (on `process`, a descendant that
+`workspace.unmount` or `sandbox.remove` (on `process`, a descendant that
 calls `setsid` leaves the command's process group and escapes `workspace.cancel`
 and Sandbox stop; because stdout and stderr pipes close at `POST_EXIT_DRAIN`, a
 background child that keeps writing without redirecting output receives

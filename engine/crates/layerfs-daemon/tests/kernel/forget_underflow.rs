@@ -20,7 +20,7 @@
 //!   (`layerfs-overlay` `lifetime/kernel.rs`, `checked_sub`).
 //!
 //! The control Service reports the failure without guessing a decrement.
-//! A plain unmount leaves the Workspace in place. Discard and force release
+//! Destructive teardown releases
 //! the failed request only after the workers exit and the mount is gone.
 //!
 //! Attempt 1 of this file failed in the test's own bookkeeping, not the
@@ -408,20 +408,11 @@ fn refused_at_the_service(reduced: Reduced) {
     );
 
     drop(observed);
-    assert!(h.try_unmount_kept(token).is_err());
     assert!(mount_entry(&ready.directory).is_some());
     assert_eq!(stopped_by(h, token), cause);
     assert_eq!(work(h, token).retained, 1);
-    match reduced {
-        Reduced::Absent => {
-            h.unmount(&ready);
-        }
-        Reduced::TooSmall => {
-            let done = h.try_force(token, false).unwrap();
-            assert!(matches!(done.reply, Reply::ForceUnmounted(_)));
-            assert!(mount_entry(&ready.directory).is_none());
-        }
-    }
+    end_with_retained_forget(h, token);
+    assert!(mount_entry(&ready.directory).is_none());
     drop(guard);
     within("broken Workspace released", || {
         client
@@ -434,13 +425,27 @@ fn refused_at_the_service(reduced: Reduced) {
     assert_eq!(fs::read(root(&again).join("single")).unwrap(), b"single\n");
     h.unmount(&again);
     drop(guard);
-    assert_eq!(
-        h.try_unmount(helper).unwrap().reply,
-        Reply::Unmounted(helper)
-    );
+    assert_eq!(h.release(helper).unwrap().reply, Reply::Unmounted(helper));
     drop(client);
     rig.finish();
     checks.done(&name);
+}
+
+// The receipt records the refused FORGET, even after the connection
+// drained. The caller checks that actual namespace custody disappears.
+fn end_with_retained_forget(h: &Harness, token: WorkspaceToken) {
+    let done = h.try_unmount(token).unwrap();
+    let Reply::ForceUnmounted(closed) = done.reply else {
+        panic!("missing forced receipt")
+    };
+    assert_eq!(closed.token, token);
+    let work = closed.outcome.work;
+    assert_eq!((work.active, work.retained), (0, 1));
+    assert_eq!(work.loops_joined, work.loops_configured);
+    assert_eq!(
+        closed.outcome.facts.detach,
+        layerfs_protocol::daemon::DetachDisposition::Detached
+    );
 }
 
 /// FP-31, the kernel's FORGET of a reference the engine no longer records:
@@ -479,7 +484,7 @@ fn fp31_a_kernel_forget_of_two_against_a_row_of_one_underflows_and_the_row_keeps
 /// Unlink evicts the last name on this mount without reclaiming any other
 /// mount's pages. The kernel sends FORGET for its own outstanding lookup.
 #[test]
-fn unlink_of_the_last_name_with_a_missing_lookup_allows_both_broken_exits() {
+fn unlink_with_a_missing_lookup_releases_each_broken_generation() {
     crate::fusectl::mount();
     let rig = Rig::built("forget-unlink", |source| {
         fs::write(source.join("single"), b"single\n").unwrap();
@@ -487,7 +492,7 @@ fn unlink_of_the_last_name_with_a_missing_lookup_allows_both_broken_exits() {
     });
     let h = &rig.harness;
     let client = h.owner.client();
-    for (tag, force) in [(2, false), (3, true)] {
+    for tag in [2, 3] {
         let ready = rig.mount(tag);
         let _guard = Mounted(ready.directory.clone());
         let token = ready.token;
@@ -499,14 +504,8 @@ fn unlink_of_the_last_name_with_a_missing_lookup_allows_both_broken_exits() {
         fs::remove_file(file).unwrap();
         within("failed FORGET", || work(h, token).retained == 1);
         assert!(stopped_by(h, token).is_some());
-        assert!(h.try_unmount_kept(token).is_err());
         assert!(mount_entry(&ready.directory).is_some());
-        if force {
-            let done = h.try_force(token, false).unwrap();
-            assert!(matches!(done.reply, Reply::ForceUnmounted(_)));
-        } else {
-            h.unmount(&ready);
-        }
+        end_with_retained_forget(h, token);
         assert!(mount_entry(&ready.directory).is_none());
         within("namespace gone", || {
             client

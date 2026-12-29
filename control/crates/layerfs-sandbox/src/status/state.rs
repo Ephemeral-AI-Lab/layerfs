@@ -9,9 +9,8 @@
 //! ([`SandboxRecord::has_runtime`]) is `broken` `missing`; a machine that
 //! is not ready makes it `blocked` (a machine start or stop closes the
 //! Sandboxes on it, one root, one build, 2026-12-09); a
-//! record of the retired docker backend is `broken` `unsupported`; a
-//! `reason` a live read recorded (`lost`, `not_answering`) is `broken`
-//! with it; anything else is `ready`. Every `fix` is `layerfs sandbox
+//! record of the retired docker backend is `broken` `unsupported`;
+//! anything else is `ready`. Every `fix` is `layerfs sandbox
 //! remove <sandbox>`. `unknown` is never derived from records: only
 //! `sandbox get` answers it, when its machine does not answer.
 //!
@@ -24,18 +23,9 @@ use layerfs_machine::record::machine::MachineRecord;
 use layerfs_protocol::sdk::SdkRefusal;
 use std::path::Path;
 
-/// The reasons a live read writes on a Sandbox's record, the only ones a
-/// record holds.
-pub const OBSERVED: [Reason; 2] = [Reason::Lost, Reason::NotAnswering];
-
 /// The `fix` of every broken Sandbox.
 pub fn remove_fix(sandbox: &str) -> String {
     format!("layerfs sandbox remove {}", shell_word(sandbox))
-}
-
-/// The reason a record's `reason` word names, when a record may hold it.
-fn observed(word: &str) -> Option<Reason> {
-    OBSERVED.into_iter().find(|reason| reason.word() == word)
 }
 
 impl SandboxRecord {
@@ -77,10 +67,7 @@ impl SandboxRecord {
         if self.retired() {
             return broken(Reason::Unsupported);
         }
-        match self.reason_word().and_then(observed) {
-            Some(reason) => broken(reason),
-            None => State::Ready,
-        }
+        State::Ready
     }
 
     /// The sentence behind a `blocked` or `broken` state, the long form's
@@ -111,12 +98,8 @@ impl SandboxRecord {
             Reason::Unsupported => "it was started by the retired docker backend; removing it \
                                     removes its records and leaves its container"
                 .to_owned(),
-            Reason::Lost => (self.error())
-                .unwrap_or("its machine says it does not run")
-                .to_owned(),
-            Reason::NotAnswering => (self.error())
-                .unwrap_or("its daemon admits no connection")
-                .to_owned(),
+            Reason::Lost => "its machine says it does not run".to_owned(),
+            Reason::NotAnswering => "its daemon admits no connection".to_owned(),
             other => other.word().to_owned(),
         }
     }
@@ -149,7 +132,7 @@ pub fn state(home: &Path, record: &SandboxRecord) -> Result<State, SdkRefusal> {
 /// The `fix` of a broken Workspace.
 pub fn unmount_fix(workspace: &str) -> String {
     format!(
-        "layerfs workspace unmount {workspace} --discard --force",
+        "layerfs workspace unmount {workspace}",
         workspace = shell_word(workspace)
     )
 }

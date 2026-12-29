@@ -1,16 +1,14 @@
 //! `sandbox.get`: a Sandbox's state and its Workspaces, a live read (call
-//! surface 2.0). Its state starts from records (`crate::status::state`); a Sandbox
-//! its records say is ready, or lost or not answering, is then asked for
-//! its Workspaces by its daemon, on the route its other calls take. What the
+//! surface 2.0). Its state starts from records (`crate::status::state`); a
+//! Sandbox they say is ready is then asked for its Workspaces by its daemon,
+//! on the route its other calls take. What the
 //! answer says decides the state: a list is `ready`, a machine that says the
 //! Sandbox does not run is `broken` `lost`, a daemon that admits no control
 //! connection is `broken` `not_answering`, and a machine that does
-//! not answer is `unknown` with when its state was last known. The record
-//! is written only when that changes its `reason` (which moves the home's
-//! generation); when the state was observed is noted in `observed.json`
-//! beside it, which does not.
+//! not answer is `unknown` with when its state was last known. When the
+//! state was observed is noted in `observed.json` beside the record.
 use super::super::family::named;
-use super::super::record::{self, SandboxRecord};
+use super::super::record::SandboxRecord;
 use super::state::machine_state;
 use crate::route::machine::send::reach;
 use crate::route::machine::Call;
@@ -138,8 +136,6 @@ pub struct DaemonShown {
     pub store: String,
     /// The Workspaces it holds at most (K), as recorded when it started.
     pub workspaces: Option<u32>,
-    /// Whether its start finished (`false`: a mount is starting it).
-    pub started: bool,
     /// How many Workspaces it listed, when it was asked and answered.
     pub mounted: Option<i64>,
     /// A host daemon that ended itself idle, not asked.
@@ -166,7 +162,6 @@ impl DaemonShown {
                         let k = said?.get_int("workspaces")?;
                         u32::try_from(k).ok()
                     }),
-                    started: !entry.is_starting(),
                     mounted: said.and_then(|said| said.get_int("mounted")),
                     ended: said.is_some_and(|said| said.get_bool("ended")),
                     message: (said.and_then(|said| said.get_text("message"))).map(str::to_owned),
@@ -192,11 +187,7 @@ pub fn get(home: &Path, events: &mut Events<'_>, request: &GetRequest) -> Result
     let home = home.to_path_buf();
     let record = named(&home, &request.name)?;
     let mut state = record.status(&machine_state(&home, record.machine())?);
-    let asked = match &state {
-        State::Ready => true,
-        State::Broken { reason, .. } => matches!(reason, Reason::Lost | Reason::NotAnswering),
-        _ => false,
-    };
+    let asked = state == State::Ready;
     let mut got = Got {
         message: None,
         workspaces: None,
@@ -211,7 +202,7 @@ pub fn get(home: &Path, events: &mut Events<'_>, request: &GetRequest) -> Result
     if asked {
         match found(&home, events, &got.record)? {
             Found::Listed(answer) => {
-                settle(&home, &got.record, None);
+                note_observed(&home, &got.record);
                 state = State::Ready;
                 got.workspaces = Some(match answer.get("workspaces") {
                     Some(SdkValue::List(items)) => (items.iter())
@@ -223,7 +214,7 @@ pub fn get(home: &Path, events: &mut Events<'_>, request: &GetRequest) -> Result
                 got.daemons = DaemonShown::of(&got.record, Some(&answer));
             }
             Found::Broken(reason, sentence) => {
-                settle(&home, &got.record, Some((reason, &sentence)));
+                note_observed(&home, &got.record);
                 let fix = super::state::remove_fix(got.record.name());
                 state = State::broken(reason, Some(&fix));
                 got.message = Some(sentence);
@@ -279,8 +270,7 @@ fn found(
         // starting, said nothing of the Sandbox, and neither did one that
         // did not answer the read in its bound (`Unavailable`; a read
         // changes nothing, so its unknown outcome is harmless), nor did a
-        // daemon that gave no answer in time (busy, `place::no_answer`,
-        // one-root §3.4a): as unanswered
+        // daemon that gave no answer in time: as unanswered
         Ok(Err(refusal))
             if refusal.detail.get_bool("retryable")
                 || refusal.detail.get_bool("unanswered")
@@ -309,26 +299,9 @@ fn not_answering(refused: &SdkRefusal) -> String {
     }
 }
 
-/// Notes what a live read that answered found of Sandbox `record`: its
-/// record is written only when its broken `reason` changes, under its lock
-/// (taken only then) and only while it still has a record (a Sandbox
-/// removed meanwhile is not made again); when it was observed is noted
-/// beside it either way, the one file a get of an unchanged Sandbox
-/// writes. A note that cannot be written changes no answer.
-fn settle(home: &Path, record: &SandboxRecord, broken: Option<(Reason, &str)>) {
-    let word = broken.map(|(reason, _)| reason.word());
-    if record.reason_word() != word {
-        let Ok(_sandbox) = record::lock(home, record.name()) else {
-            return;
-        };
-        let Ok(Some(now)) = SandboxRecord::read(home, record.name()) else {
-            return;
-        };
-        if now.reason_word() != word {
-            let error = broken.map(|(reason, sentence)| (reason.word(), sentence));
-            let _ = now.observed_as(error).write(home);
-        }
-    }
+/// Notes when a live read that answered observed Sandbox `record`, beside
+/// its record. A note that cannot be written changes no answer.
+fn note_observed(home: &Path, record: &SandboxRecord) {
     let file = record.dir(home).join("record.json");
     if file.exists() {
         let _ = observed::write(&file, layerfs_home::disk::now_ms());

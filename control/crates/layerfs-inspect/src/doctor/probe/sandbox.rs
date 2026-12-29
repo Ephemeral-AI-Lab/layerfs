@@ -126,8 +126,6 @@ fn recorded(home: &Path, record: &SandboxRecord, worker: bool) -> Option<Verdict
                 ("reason", SdkValue::text(reason.word())),
             ]),
         )),
-        // `lost` and `not_answering` a live read recorded: this probe looks
-        // again
         _ => None,
     }
 }

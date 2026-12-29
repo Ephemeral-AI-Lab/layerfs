@@ -11,7 +11,7 @@ mod support;
 use layerfs_daemon::ServiceClass;
 use layerfs_history::{BranchId, WorkspaceId};
 use layerfs_overlay::OverlayError;
-use layerfs_protocol::daemon::{Reply, Request, UnmountControl, WorkspaceToken};
+use layerfs_protocol::daemon::{Reply, Request, WorkspaceToken};
 
 fn bound_token(reply: &Reply) -> WorkspaceToken {
     match reply {
@@ -85,16 +85,10 @@ fn status_reports_broken_cause_only_for_the_broken_workspace() {
     assert_eq!(peer_status.broken, None);
 
     f.service
-        .execute_control(&Request::Unmount(UnmountControl {
-            token: broken_ws,
-            discard: true,
-        }))
+        .execute_control(&Request::ReleaseUnattached(broken_ws))
         .unwrap();
     f.service
-        .execute_control(&Request::Unmount(UnmountControl {
-            token: peer_ws,
-            discard: true,
-        }))
+        .execute_control(&Request::ReleaseUnattached(peer_ws))
         .unwrap();
     f.cleanup();
 }

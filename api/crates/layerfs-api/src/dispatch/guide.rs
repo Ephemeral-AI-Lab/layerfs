@@ -269,6 +269,11 @@ const ARGS: &[(&str, &str, &str)] = &[
         "refuse unless the Commit is in this Branch's history",
     ),
     (
+        "commit.get",
+        "attempt",
+        "look up a Commit by its 32-character hex attempt key",
+    ),
+    (
         "commit.diff",
         "from",
         "the side compared from; the fork point or the parent when left out",
@@ -514,18 +519,13 @@ const ARGS: &[(&str, &str, &str)] = &[
     ),
     (
         "workspace.commit",
+        "attempt",
+        "use a unique 32-character hex key to look up this Commit if its reply is lost",
+    ),
+    (
+        "workspace.commit",
         "force",
         "commit over a head that moved since the mount instead of merging with it",
-    ),
-    (
-        "workspace.unmount",
-        "discard",
-        "drop its uncommitted changes",
-    ),
-    (
-        "workspace.unmount",
-        "force",
-        "cancel its running commands and abort its connection",
     ),
     (
         "workspace.status",

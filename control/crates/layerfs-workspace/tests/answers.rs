@@ -5,7 +5,7 @@
 //! null (RF re-check N-B for status).
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_workspace::answers;
-use layerfs_workspace::route::send::{unmount_fix, Mounted};
+use layerfs_workspace::route::send::Mounted;
 
 const LAYER: &str = "02aa";
 const COMMIT: &str = "01bb";
@@ -174,7 +174,7 @@ fn a_broken_workspace_is_broken_failed_whatever_the_activity() {
         assert_eq!(answer.get_text("reason"), Some("failed"), "{activity}");
         assert_eq!(
             answer.get_text("fix"),
-            Some("layerfs workspace unmount box:agent --discard --force"),
+            Some("layerfs workspace unmount box:agent"),
             "{activity}"
         );
     }
@@ -193,7 +193,7 @@ fn a_broken_workspace_is_broken_failed_whatever_the_activity() {
         assert_eq!(serving.get_text("reason"), Some(reason), "{activity}");
         assert_eq!(
             serving.get_text("fix"),
-            Some("layerfs workspace unmount box:agent --force"),
+            Some("layerfs workspace unmount box:agent"),
             "{activity}"
         );
     }
@@ -229,59 +229,6 @@ fn expected_reads_the_head_branch_get_answers() {
     assert_eq!(listed_head(&none, id), None);
 }
 
-fn change(path: &str, kind: &str) -> SdkValue {
-    SdkValue::map([
-        ("path", SdkValue::text(path)),
-        ("change", SdkValue::text("added")),
-        ("type", SdkValue::text(kind)),
-    ])
-}
-
-fn dirty(entries: Vec<SdkValue>, partial: bool) -> SdkValue {
-    dirty_refusal(entries, partial)
-        .detail
-        .get("next")
-        .cloned()
-        .unwrap()
-}
-
-fn dirty_refusal(entries: Vec<SdkValue>, partial: bool) -> layerfs_protocol::sdk::SdkRefusal {
-    let refusal = layerfs_home::reply::outcome::refused("Dirty", "256 uncommitted change(s)");
-    let read = SdkValue::map([
-        ("entries", SdkValue::List(entries)),
-        ("partial", SdkValue::Bool(partial)),
-    ]);
-    layerfs_workspace::machine::serve::dirty_fields(refusal, Some(&read))
-}
-
-/// A Dirty refusal's message counts the changes its fields list, not the
-/// daemon's path list, which stops at 256.
-#[test]
-fn a_dirty_refusal_message_counts_what_it_lists() {
-    let many = (0..218).map(|i| change(&format!("/{i}"), "file")).collect();
-    let refusal = dirty_refusal(many, false);
-    assert!(
-        refusal.message.starts_with("218 uncommitted change(s)"),
-        "{}",
-        refusal.message
-    );
-    assert_eq!(
-        refusal
-            .detail
-            .get("next")
-            .and_then(|n| n.get_int("changes_count")),
-        Some(218)
-    );
-    let refusal = dirty_refusal(vec![change("/a.txt", "file")], true);
-    assert!(
-        refusal
-            .message
-            .starts_with("1 or more uncommitted change(s)"),
-        "{}",
-        refusal.message
-    );
-}
-
 /// While a Commit runs the overlay read finds nothing and says `partial`: the
 /// status says so too, and gives no number, never "0".
 #[test]
@@ -297,88 +244,6 @@ fn a_status_during_a_commit_never_counts_zero() {
     assert_eq!(status.get("changes"), Some(&SdkValue::List(Vec::new())));
     assert_eq!(status.get("partial"), Some(&SdkValue::Bool(true)));
     assert_eq!(status.get("changes_count"), Some(&SdkValue::Null));
-}
-
-/// While a Commit runs, the daemon's check omits what it captured and says
-/// `truncated`, and the overlay read finds nothing and says `partial`, or
-/// not when the Commit gave its changes back between the two. The refusal gives no number then, never "0", and "or more" beside the
-/// changes made since.
-#[test]
-fn a_dirty_refusal_during_a_commit_never_counts_zero() {
-    use layerfs_protocol::daemon::{DirtyReport, WorkspaceToken};
-    use layerfs_workspace::machine::{serve::dirty_fields, values::unmounted};
-    let report = |paths: &[&str]| {
-        unmounted(&layerfs_sandbox::Unmounted::Dirty(Box::new(DirtyReport {
-            token: WorkspaceToken {
-                workspace: layerfs_history::WorkspaceId::from_authority([0xab; 32]).unwrap(),
-                namespace: 4,
-            },
-            paths: paths.iter().map(|path| (*path).to_owned()).collect(),
-            inodes: paths.len() as u64,
-            entries: paths.len() as u64,
-            pending_merge: false,
-            truncated: true,
-        })))
-        .unwrap_err()
-    };
-    let read = |entries: Vec<SdkValue>, partial: bool| {
-        SdkValue::map([
-            ("entries", SdkValue::List(entries)),
-            ("partial", SdkValue::Bool(partial)),
-        ])
-    };
-    let unlisted = "uncommitted change(s) that could not be listed";
-    let none = |partial| Some(read(Vec::new(), partial));
-    for read in [none(true), none(false), None] {
-        let refusal = dirty_fields(report(&[]), read.as_ref());
-        assert!(refusal.message.starts_with(unlisted), "{}", refusal.message);
-        let next = refusal.detail.get("next").unwrap();
-        assert_eq!(next.get("changes"), Some(&SdkValue::List(Vec::new())));
-        assert_eq!(next.get("changes_count"), None, "{next:?}");
-    }
-    let later = |partial| Some(read(vec![change("/later.txt", "file")], partial));
-    for read in [later(true), later(false), None] {
-        let refusal = dirty_fields(report(&["/later.txt"]), read.as_ref());
-        assert!(
-            refusal
-                .message
-                .starts_with("1 or more uncommitted change(s)"),
-            "{}",
-            refusal.message
-        );
-        let next = refusal.detail.get("next").unwrap();
-        assert_eq!(next.get_int("changes_count"), Some(1));
-    }
-}
-
-/// A Dirty refusal lists its changes as `workspace status`'s short form
-/// does (RC-A F3 and NOTE): `type` left out for a file, and
-/// `changes_count` only beside a list cut at its first 20.
-#[test]
-fn a_dirty_refusal_counts_only_a_cut_list_and_lists_as_status_does() {
-    let next = dirty(vec![change("/a.txt", "file"), change("/d", "dir")], false);
-    assert_eq!(next.get("changes_count"), None, "{next:?}");
-    assert_eq!(
-        next.get("changes"),
-        Some(&SdkValue::List(vec![
-            SdkValue::map([
-                ("path", SdkValue::text("/a.txt")),
-                ("change", SdkValue::text("added")),
-            ]),
-            change("/d", "dir"),
-        ]))
-    );
-    assert_eq!(next.get("pending_merge"), Some(&SdkValue::Bool(false)));
-    let many = (0..25).map(|i| change(&format!("/{i}"), "file")).collect();
-    let next = dirty(many, false);
-    let Some(SdkValue::List(shown)) = next.get("changes") else {
-        panic!("{next:?}")
-    };
-    assert_eq!(shown.len(), 20);
-    assert_eq!(next.get_int("changes_count"), Some(25));
-    // a read that hit its bound is cut too
-    let next = dirty(vec![change("/a.txt", "file")], true);
-    assert_eq!(next.get_int("changes_count"), Some(1));
 }
 
 /// A refused writeback attach whose bind the daemon kept (`released:
@@ -425,6 +290,7 @@ fn a_kept_bind_after_a_refused_writeback_attach_names_the_workspace() {
     assert_eq!(released, refused(true));
     let kept = still_bound(refused(false), "box", &bound);
     assert_eq!(kept.code, "Unsupported");
+    assert!(kept.message.contains("release failed"));
     let id = "ab".repeat(32);
     assert!(
         kept.message
@@ -440,6 +306,7 @@ fn a_kept_bind_after_a_refused_writeback_attach_names_the_workspace() {
     // the host environment is never removed: its refusal names no such fix
     // and says its daemon releases the Workspace only when it exits
     let host = still_bound(refused(false), "host", &bound);
+    assert!(host.message.contains("release failed"));
     assert_eq!(host.detail.get_text("fix"), None, "{host:?}");
     assert!(
         host.message.contains("stays bound in the host environment")
@@ -450,154 +317,6 @@ fn a_kept_bind_after_a_refused_writeback_attach_names_the_workspace() {
                 == Some(id.as_str()),
         "{host:?}"
     );
-}
-
-/// A refused unmount's `fix`: an unreported write-out failure names the
-/// Commit that reports it and the discard that drops it; uncommitted changes
-/// name the Commit (also over a fix the refusal brought); another refusal
-/// has none.
-#[test]
-fn an_unreported_write_out_refusal_names_commit_and_discard() {
-    use layerfs_protocol::sdk::SdkRefusal;
-    let refused = |code: &str, phase: &str| SdkRefusal {
-        code: code.to_owned(),
-        message: "refused".to_owned(),
-        detail: SdkValue::map([("phase", SdkValue::text(phase))]),
-    };
-    let unreported = unmount_fix(refused("Failed", "unmount:writeback"), "sb:w", false, true);
-    assert_eq!(
-        unreported.detail.get_text("fix"),
-        Some(
-            "layerfs workspace commit sb:w # reports it once; then unmount. \
-             To drop it instead: layerfs workspace unmount sb:w --discard"
-        )
-    );
-    assert_eq!(unreported.code, "Failed");
-    assert_eq!(
-        unreported.detail.get_text("phase"),
-        Some("unmount:writeback")
-    );
-    let held = unmount_fix(refused("Failed", "unmount:flush"), "sb:w", false, true);
-    assert_eq!(
-        held.detail.get_text("fix"),
-        Some(
-            "layerfs workspace unmount sb:w # once no program writes there. If it is refused \
-             again: layerfs workspace commit sb:w keeps the changes so far, then layerfs \
-             workspace unmount sb:w --discard drops what was written after it"
-        )
-    );
-    let dirty = unmount_fix(refused("Dirty", "unmount"), "sb:w", false, true);
-    assert_eq!(
-        dirty.detail.get_text("fix"),
-        Some("layerfs workspace commit sb:w")
-    );
-    let drain = refused("Failed", "unmount:drain");
-    assert_eq!(unmount_fix(drain.clone(), "sb:w", false, true), drain);
-    // a live daemon's Dirty that brings a fix of its own gets the Commit of
-    // the Workspace as called
-    let live = layerfs_home::reply::outcome::with_fix(
-        refused("Dirty", "unmount"),
-        "layerfs workspace commit sb:/abs/w",
-    );
-    assert_eq!(
-        unmount_fix(live, "sb:w", false, true)
-            .detail
-            .get_text("fix"),
-        Some("layerfs workspace commit sb:w")
-    );
-}
-
-/// A process that holds the mount (`Busy` at `unmount:kernel`). Over NFS
-/// (macOS) the fix is the forced unmount, which drops uncommitted changes
-/// with no `Dirty` check, so it always names `--discard --force` (after the
-/// Commit that keeps the changes when the call did not discard) and the
-/// message says so. Over FUSE a forced unmount cannot end the Workspace while
-/// the holder lives, so the fix names no `--force`: commit, stop the holder,
-/// then unmount. Another `Busy` (running commands, an unmount already
-/// admitted) has none.
-#[test]
-fn a_held_mount_names_the_forced_unmount() {
-    use layerfs_protocol::sdk::SdkRefusal;
-    let refused = |code: &str, phase: &str| SdkRefusal {
-        code: code.to_owned(),
-        message: "client reported the mount busy; no terminal effect".to_owned(),
-        detail: SdkValue::map([("phase", SdkValue::text(phase))]),
-    };
-    let held = refused("Busy", "unmount:kernel");
-    let kept = unmount_fix(held.clone(), "host:my build", false, true);
-    assert_eq!(
-        kept.detail.get_text("fix"),
-        Some(
-            "layerfs workspace commit 'host:my build' && \
-             layerfs workspace unmount 'host:my build' --discard --force"
-        )
-    );
-    assert_eq!(
-        (kept.code.as_str(), kept.detail.get_text("phase")),
-        ("Busy", Some("unmount:kernel"))
-    );
-    assert_eq!(
-        kept.message,
-        format!(
-            "{}; a forced unmount ends the Workspace, leaves the holding process running and \
-             drops every uncommitted change, including any written after this refusal",
-            held.message
-        )
-    );
-    let discarded = unmount_fix(held.clone(), "host:build", true, true);
-    assert_eq!(
-        discarded.detail.get_text("fix"),
-        Some("layerfs workspace unmount host:build --discard --force")
-    );
-    assert_eq!(discarded.message, kept.message);
-    let admitted = refused("Busy", "unmount:admission");
-    assert_eq!(
-        unmount_fix(admitted.clone(), "host:build", true, true),
-        admitted
-    );
-    let failed = refused("Failed", "unmount:kernel");
-    assert_eq!(
-        unmount_fix(failed.clone(), "host:build", false, true),
-        failed
-    );
-}
-
-/// The same refusal over FUSE: the kernel refuses a forced detach while the
-/// holder lives, and a forced attempt without an abort control keeps the
-/// Workspace retained, so no fix names `--force`.
-#[test]
-fn a_held_fuse_mount_names_no_forced_unmount() {
-    use layerfs_protocol::sdk::SdkRefusal;
-    let held = SdkRefusal {
-        code: "Busy".to_owned(),
-        message: "kernel reported the mount busy; no terminal effect".to_owned(),
-        detail: SdkValue::map([("phase", SdkValue::text("unmount:kernel"))]),
-    };
-    let kept = unmount_fix(held.clone(), "box:w", false, false);
-    assert_eq!(
-        kept.detail.get_text("fix"),
-        Some(
-            "layerfs workspace commit box:w # keeps the changes; once that process has \
-             stopped: layerfs workspace unmount box:w"
-        )
-    );
-    assert_eq!(
-        kept.message,
-        format!(
-            "{}; stop the process that holds the mount (an open file, a shell in its folder), \
-             then unmount again: a forced unmount cannot end the Workspace while it runs",
-            held.message
-        )
-    );
-    let discarded = unmount_fix(held, "box:w", true, false);
-    assert_eq!(
-        discarded.detail.get_text("fix"),
-        Some("layerfs workspace unmount box:w --discard # once that process has stopped")
-    );
-    assert_eq!(discarded.message, kept.message);
-    for refusal in [&kept, &discarded] {
-        assert!(!refusal.detail.get_text("fix").unwrap().contains("--force"));
-    }
 }
 
 fn refused_commit(
@@ -651,8 +370,7 @@ fn a_refused_commit_says_what_the_workspace_holds_and_agrees_with_its_detail() {
         merged.message,
         "the head moved and 2 file(s) conflict with this Workspace; nothing was committed. \
          The Workspace now holds the merge with the new head (commit): the head's changes, and \
-         conflict markers in 2 of them. Fix those files and commit again, or unmount with \
-         --discard and mount again at the head to redo the change there"
+         conflict markers in 2 of them. Fix those files and commit again, or unmount and create a fresh Workspace at the head to redo the change there"
     );
     assert!(!merged.message.contains("markers are written"));
     assert_eq!(merged.detail.get("markers"), Some(&SdkValue::Bool(false)));
@@ -688,7 +406,7 @@ fn a_refused_commit_says_what_the_workspace_holds_and_agrees_with_its_detail() {
     assert_eq!(
         left.message,
         "1 file(s) still contain conflict markers from an earlier merge; nothing was committed. \
-         Remove every marker block and commit again, or unmount with --discard and mount again \
+         Remove every marker block and commit again, or unmount and create a fresh Workspace \
          at the head to redo the change there"
     );
     assert_eq!(left.detail.get("markers"), Some(&SdkValue::Bool(true)));
@@ -717,11 +435,81 @@ fn unmount_preserves_an_unknown_commit_with_or_without_kernel_facts() {
             cleanup: ForcedCleanup::Gone,
         })),
     ] {
-        let answer = answers::unmounted(&unmounted(&result).unwrap());
+        let answer = answers::unmounted(&unmounted(&result));
         assert_eq!(answer.get_text("commit"), Some("unknown"));
         assert_eq!(
             answer.get_text("warning"),
-            Some("Commit outcome unknown. It may have landed.")
+            Some("Unpublished changes and command output are discarded. Commit outcome unknown. It may have landed.")
         );
     }
+}
+
+#[test]
+fn folded_merge_preserves_the_head_and_warns_without_a_refusal() {
+    use layerfs_history::{CommitId, CommitOutcome};
+    use layerfs_protocol::daemon::MergedCommit;
+    use layerfs_sandbox::route::daemon::workspace::CommitReply;
+    let head = CommitId::from_bytes([0x12; 33]).unwrap();
+    let merged = Box::new(MergedCommit {
+        outcome: CommitOutcome::UpToDate {
+            head: Some(head),
+            root: layerfs_content::ObjectId::for_bytes(b"fold"),
+        },
+        from: None,
+        head: Some(head),
+        lww: Vec::new(),
+    });
+    let answer = |reply| {
+        let raw = layerfs_workspace::machine::values::commit(&reply).unwrap();
+        layerfs_workspace::answers::committed(&raw)
+    };
+    let normal = answer(CommitReply::Merged(merged.clone()));
+    let folded = answer(CommitReply::MergeFolded(merged));
+    assert!(normal.get_text("warning").is_none());
+    assert!(folded
+        .get_text("warning")
+        .unwrap()
+        .contains("previous base"));
+    assert!(folded.get_bool("merged"));
+    assert_eq!(folded.get_text("commit"), normal.get_text("commit"));
+    assert_eq!(
+        folded.get_text("merged_from"),
+        normal.get_text("merged_from")
+    );
+}
+
+#[test]
+fn status_keeps_local_warning_publication_and_folded_base() {
+    let value = answers::status(
+        &SdkValue::map([
+            ("broken", SdkValue::Bool(true)),
+            (
+                "brokenCause",
+                SdkValue::text("unpublished edits may be lost"),
+            ),
+            ("published", SdkValue::text("01234567")),
+            ("pendingMerge", SdkValue::Bool(true)),
+        ]),
+        "box:agent",
+    );
+    assert_eq!(value.get_text("published"), Some("01234567"));
+    assert_eq!(
+        value.get_text("warning"),
+        Some("unpublished edits may be lost")
+    );
+    assert!(value.get_bool("pending_merge"));
+}
+
+#[test]
+fn logical_detach_reports_pending_cleanup_and_unknown_publication() {
+    use layerfs_protocol::daemon::CommitKnowledge;
+    use layerfs_sandbox::Unmounted;
+    use layerfs_workspace::machine::values::unmounted;
+    let raw = unmounted(&Unmounted::Pending(CommitKnowledge::Unknown));
+    let answer = answers::unmounted(&raw);
+    assert_eq!(answer.get_text("cleanup"), Some("held"));
+    assert_eq!(answer.get_text("commit"), Some("unknown"));
+    assert!(answer.get_text("warning").unwrap().contains("pending"));
+    assert_eq!(answer.get("abort"), Some(&SdkValue::Null));
+    assert_eq!(answer.get("detach"), Some(&SdkValue::Null));
 }

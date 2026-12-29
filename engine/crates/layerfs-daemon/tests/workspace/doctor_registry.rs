@@ -7,7 +7,7 @@ mod installed;
 mod support;
 use layerfs_daemon::{workspace::Service, ServiceClass};
 use layerfs_history::WorkspaceId;
-use layerfs_protocol::daemon::{Reply, Request, UnmountControl};
+use layerfs_protocol::daemon::{Reply, Request};
 use layerfs_protocol::sdk::{SdkCall, SdkValue};
 
 fn page(service: &Service, offset: i64, generation: Option<String>) -> Reply {
@@ -134,20 +134,14 @@ fn registry_observation_is_complete_read_only_and_detects_membership_changes() {
         token
     });
     service
-        .execute_control(&Request::Unmount(UnmountControl {
-            token: second_token,
-            discard: true,
-        }))
+        .execute_control(&Request::ReleaseUnattached(second_token))
         .unwrap();
     let Reply::Sdk(released) = page(&service, 0, None) else {
         panic!("registry read")
     };
     assert_eq!(released, one);
     service
-        .execute_control(&Request::Unmount(UnmountControl {
-            token,
-            discard: true,
-        }))
+        .execute_control(&Request::ReleaseUnattached(token))
         .unwrap();
     drop(service);
     fixture.cleanup();

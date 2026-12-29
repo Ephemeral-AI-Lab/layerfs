@@ -6,10 +6,14 @@
 //! never fuses, so they keep taking the lane on the lane connection.
 //!
 //! * The lane row is held by a separate transaction (`store_lane FOR
-//!   UPDATE`), so the Commit's writer waits for it in the Save's own
-//!   publication transaction (pack bodies, then the lane row); then either
-//!   that waiting writer backend or the Commit's idle lane connection is
-//!   terminated (`pg_terminate_backend`), and the blocker is released.
+//!   UPDATE`), so the forced Commit waits for it where it takes the lane,
+//!   on its lane connection: a Save's publication takes no lane row (#389)
+//!   and neither do its binding hints, so the writer sits idle. Then either
+//!   that waiting lane connection or the idle writer backend is terminated
+//!   (`pg_terminate_backend`), and the blocker is released. A lane
+//!   connection that died fails its `BEGIN`; a dead writer is seen before
+//!   the hold is returned (`hold_lane_unmoved`). The Commit publishes in
+//!   neither case.
 //! * Inside the lane: at the writer messages between the lane's grant and
 //!   its release (a run takes its turn of them, `LAYERFS_TEST_TURN`), the writer's replies are held and the lane backend is
 //!   terminated (`support/fault_sweep.rs`, `Fault::HoldKillOther`): finding
@@ -53,10 +57,10 @@ const BOUND: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Victim {
-    /// The writer, waiting for the lane row.
-    Writer,
-    /// The idle lane connection, while the writer waits.
-    IdleLane,
+    /// The idle writer, while the lane connection waits for the lane row.
+    IdleWriter,
+    /// The lane connection, waiting for the lane row.
+    WaitingLane,
 }
 
 fn pid_alive(client: &mut postgres::Client, pid: i32) -> bool {
@@ -124,7 +128,7 @@ fn lane_wait_kill(tag: &str, victim: Victim) {
             let _ = sent.send(verdict(&commit_forced(workspace)));
         });
         let waits = wait_until(Duration::from_secs(10), || {
-            waiting_on_lock(&mut observer, writer_pid)
+            waiting_on_lock(&mut observer, lane_pid)
         });
         if !waits {
             let rows = observer
@@ -145,10 +149,13 @@ fn lane_wait_kill(tag: &str, victim: Victim) {
             }
             eprintln!("PIDS writer {writer_pid} lane {lane_pid} all {pids:?}");
         }
-        assert!(waits, "the Commit's writer waits for the held lane row");
+        assert!(
+            waits,
+            "the Commit's lane connection waits for the held lane row"
+        );
         let killed = match victim {
-            Victim::Writer => writer_pid,
-            Victim::IdleLane => lane_pid,
+            Victim::IdleWriter => writer_pid,
+            Victim::WaitingLane => lane_pid,
         };
         observer
             .execute("SELECT pg_terminate_backend($1)", &[&killed])
@@ -170,10 +177,10 @@ fn lane_wait_kill(tag: &str, victim: Victim) {
     let follow = verdict(&commit_forced(&workspace));
     println!(
         "LANE_KILL {{\"victim\":\"{}\",\"first\":\"{first:?}\",\"follow\":\"{follow:?}\",\"ms\":{}}}",
-        if victim == Victim::IdleLane {
-            "idle_lane"
+        if victim == Victim::WaitingLane {
+            "waiting_lane"
         } else {
-            "writer"
+            "idle_writer"
         },
         elapsed.as_millis()
     );
@@ -184,13 +191,20 @@ fn lane_wait_kill(tag: &str, victim: Victim) {
     expected.insert("/warm".into(), Node::File(b"warm\n".to_vec()));
     expected.insert("/x".into(), Node::File(b"x\n".to_vec()));
     let state = check_attempt(&store, branch, Some(old), &expected, &first, &follow, tag);
-    if victim == Victim::Writer {
-        // The killed writer's own call publishes nothing; the follow-up
-        // reopens the writer (`session/reopen.rs`) and may land the change
-        // itself, exactly once (`check_attempt`).
+    if victim == Victim::IdleWriter {
+        // The killed writer's own call publishes nothing, and its refusal is
+        // definite: the writer is seen dead before the hold is returned
+        // (`hold_lane_unmoved`), so no later write meets it in `Publish` and
+        // leaves the outcome unknown. The follow-up reopens the writer
+        // (`session/reopen.rs`) and may land the change itself, exactly once
+        // (`check_attempt`).
         assert!(
             !matches!(first, Verdict::Committed(_)),
             "a dead writer publishes nothing: {first:?}"
+        );
+        assert!(
+            matches!(first, Verdict::Refused(ref text) if text.contains("Finish")),
+            "a dead writer is refused in Finish: {first:?}"
         );
         if state == "new" {
             assert!(
@@ -224,13 +238,13 @@ fn lane_wait_kill(tag: &str, victim: Victim) {
 }
 
 #[test]
-fn the_writer_killed_while_it_waits_for_the_lane() {
-    lane_wait_kill("lane_writer", Victim::Writer);
+fn the_writer_killed_while_the_lane_connection_waits() {
+    lane_wait_kill("lane_writer", Victim::IdleWriter);
 }
 
 #[test]
-fn the_lane_connection_killed_while_the_writer_waits_for_the_lane() {
-    lane_wait_kill("lane_idle", Victim::IdleLane);
+fn the_lane_connection_killed_while_it_waits_for_the_lane() {
+    lane_wait_kill("lane_waiting", Victim::WaitingLane);
 }
 
 #[test]

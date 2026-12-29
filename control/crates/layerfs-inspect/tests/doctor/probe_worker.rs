@@ -17,6 +17,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
+/// What a worker machine's worker error says instead of a fix: `machine
+/// start` replaces it and closes the Sandboxes on the machine (#1662).
+const REPLACE: &str = "no proven remedy (D6): `machine start` replaces a worker that does not answer or is of another build, and closes the Sandboxes on the machine; no proof test covers it here yet";
 /// The whole budget of a probe whose worker says nothing.
 const SHORT: Duration = Duration::from_millis(300);
 
@@ -237,6 +240,7 @@ fn a_worker_that_does_not_listen_is_worker_answer() {
         .unwrap()
         .starts_with("its worker does not answer"));
     assert!(found.evidence.get_text("code").is_some());
+    assert_eq!(found.no_fix_reason.as_deref(), Some(REPLACE));
     std::fs::remove_dir_all(home).unwrap();
 }
 
@@ -253,11 +257,8 @@ fn another_build_s_worker_is_worker_build() {
         found.evidence.get("expected").unwrap().get_int("protocol"),
         Some(PROTOCOL)
     );
-    assert!(found
-        .no_fix_reason
-        .as_deref()
-        .unwrap()
-        .contains("machine stop"));
+    // `machine start` replaces it and closes the Sandboxes on the machine
+    assert_eq!(found.no_fix_reason.as_deref(), Some(REPLACE));
     // a ping that names another version
     let server = stand_in(&home, "version");
     let found = worker(&home, "vm1", probe::budget(Kind::Worker));
@@ -267,6 +268,7 @@ fn another_build_s_worker_is_worker_build() {
         found.evidence.get_text("version"),
         Some("different-version")
     );
+    assert_eq!(found.no_fix_reason.as_deref(), Some(REPLACE));
     std::fs::remove_dir_all(home).unwrap();
 }
 
@@ -349,6 +351,39 @@ fn the_host_worker_absent_is_ok_and_its_retained_records_a_notice() {
     assert!(
         dir.join("r1.json").is_file(),
         "the probe removed the record"
+    );
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn the_host_worker_s_error_says_machine_start_does_not_replace_it() {
+    let home = home();
+    let host = layerfs_home::names::HOST_MACHINE;
+    layerfs_machine::record::machine::MachineRecord::built_in(
+        host,
+        "0123456789abcdef0123456789abcdef",
+    )
+    .write(&home)
+    .unwrap();
+    // no worker listens, and its last start failed (#833)
+    layerfs_machine::route::record_worker_start_failure(&home, "stand-in failure");
+    let found = worker(&home, host, probe::budget(Kind::Worker));
+    is(&found, Status::Error, "worker.answer");
+    assert!(
+        found
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("stand-in failure"),
+        "{found:?}"
+    );
+    // not the worker machines' remedy: `machine start` leaves a running host
+    // worker as it is, and one of another build waits for its idle exit
+    // (#1662)
+    assert_eq!(
+        found.no_fix_reason.as_deref(),
+        Some("no proven remedy (D6): `machine start` does not replace a running host worker; one of another build is refused until its idle exit; no proof test covers it here yet")
     );
     std::fs::remove_dir_all(home).unwrap();
 }

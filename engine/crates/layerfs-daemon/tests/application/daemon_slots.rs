@@ -457,6 +457,10 @@ fn idle_clients_are_reclaimed_for_a_new_connection() {
 /// An authenticated client that reaches its Hello reply on a ControlReady
 /// daemon and then holds the connection idle.
 fn hello_ready(address: SocketAddr) -> Connection {
+    hello_phase(address, DaemonPhase::ControlReady)
+}
+
+fn hello_phase(address: SocketAddr, phase: DaemonPhase) -> Connection {
     let mut connection = connect(address);
     let call = Call {
         id: 1,
@@ -470,7 +474,7 @@ fn hello_ready(address: SocketAddr) -> Connection {
         .unwrap()
         .reply
     {
-        Reply::Hello(status) => assert_eq!(status.phase, DaemonPhase::ControlReady),
+        Reply::Hello(status) => assert_eq!(status.phase, phase),
         other => panic!("unexpected Hello reply: {other:?}"),
     }
     connection
@@ -583,6 +587,28 @@ fn reserved_slot_serves_recovery_and_refuses_everything_else() {
     let holders: Vec<Connection> = (0..CONNECTIONS)
         .map(|_| hello_ready(daemon.address))
         .collect();
+
+    // Force must reach Workspace admission even at capacity. A nonexistent
+    // token proves dispatch without involving a kernel mount.
+    {
+        let mut recovery = hello_phase(daemon.address, DaemonPhase::Recovery);
+        let call = Call {
+            id: 2,
+            request: Request::RevokeForUnmount(layerfs_protocol::daemon::WorkspaceToken {
+                workspace: layerfs_history::WorkspaceId::from_authority([1; 32]).unwrap(),
+                namespace: 7,
+            }),
+        };
+        recovery.send.send(&call.encode().unwrap()).unwrap();
+        match Answer::decode(recovery.receive.receive().unwrap())
+            .unwrap()
+            .reply
+        {
+            Reply::Refused(refusal) => assert_eq!(refusal.code, ControlCode::Missing),
+            other => panic!("unexpected force reply: {other:?}"),
+        }
+        assert!(recovery.receive.receive().is_err());
+    }
 
     // A ninth connection is admitted to the reserved slot and serves one
     // recovery operation: the operator read model.

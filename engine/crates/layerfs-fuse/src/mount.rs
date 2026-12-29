@@ -124,26 +124,131 @@ pub(crate) fn detach(mounting: Mounting, target: &Path) -> Result<(), Errno> {
         Mounting::User => crate::fusermount::unmount(target),
     }
 }
-/// Reads the topmost entry mounted at exactly this path. It issues no request
-/// to the filesystem being described.
+/// A same-device bind is a mount point too. Only a completed table
+/// read can establish that the canonical target has no mount.
+pub fn is_mount_point(path: &Path) -> io::Result<bool> {
+    scan(path, None).map(|(entry, _)| entry.is_some())
+}
+
+/// Read the unique mount at this path. Stacked rows are ambiguous.
+/// This issues no request to the filesystem being described.
 pub(crate) fn mount_entry(target: &Path) -> io::Result<MountEntry> {
+    entries(target, None).map(|(entry, _)| entry)
+}
+
+/// Bind the control from the same table read that identified our mount.
+/// An unavailable control must not lose the mount needed to unwind Attach.
+pub(crate) fn entries(
+    target: &Path,
+    control: Option<&Path>,
+) -> io::Result<(MountEntry, ControlRow)> {
+    let (found, root) = scan(target, control)?;
+    let entry =
+        found.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "kernel mount table entry"))?;
+    Ok((entry, root))
+}
+
+type ControlRow = io::Result<Option<MountEntry>>;
+
+fn scan(target: &Path, control: Option<&Path>) -> io::Result<(Option<MountEntry>, ControlRow)> {
     let mut found = None;
-    for line in BufReader::new(File::open(MOUNT_TABLE)?).split(b'\n') {
-        let line = line?;
-        if let Some(entry) = parse(&line, target) {
-            found = Some(entry);
+    let mut root = Ok(None);
+    let mut table = BufReader::new(File::open(MOUNT_TABLE)?);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if table.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        let row = line.strip_suffix(b"\n").unwrap_or(&line);
+        let raw = row
+            .split(|byte| *byte == b' ')
+            .nth(4)
+            .ok_or_else(invalid_row)?;
+        let decoded;
+        let path = if raw.contains(&b'\\') {
+            decoded = unescape(raw);
+            decoded.as_slice()
+        } else {
+            raw
+        };
+        let path = Path::new(OsStr::from_bytes(path));
+        if path == target {
+            if found.replace(parse(row).ok_or_else(invalid_row)?).is_some() {
+                return Err(io::Error::other("multiple mounts at the same path"));
+            }
+        } else if Some(path) == control {
+            root = match root {
+                Ok(None) => parse(row).map(Some).ok_or_else(invalid_row),
+                _ => Err(io::Error::other("multiple mounts at the same path")),
+            };
         }
     }
-    found.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "kernel mount table entry"))
+    Ok((found, root))
 }
-/// Bound to this exact connection at attach. Absence is reported, and forced
-/// teardown later refuses before effects rather than reopening a guessed path.
+
+/// Keep the kernel mount ID allocated through handshake, without asking
+/// the FUSE server for attributes. If fdinfo is restricted or only one
+/// descriptor is free, use the full mount-table identity instead.
+pub(crate) enum Identity {
+    Pinned(File, u64),
+    Recorded(MountEntry),
+}
+
+impl Identity {
+    pub(crate) fn capture(path: &Path, private: bool) -> io::Result<Self> {
+        // Only a freshly created, daemon-owned direct mount can skip
+        // checking for a stack before handing the device to the runner.
+        if private {
+            if let Ok((file, id)) = pin(path) {
+                return Ok(Self::Pinned(file, id));
+            }
+        }
+        let entry = mount_entry(path)?;
+        if !ours(&entry) {
+            return Err(io::Error::other(
+                "unexpected filesystem or source at mount point",
+            ));
+        }
+        Ok(Self::Recorded(entry))
+    }
+
+    pub(crate) fn matches(self, current: &MountEntry) -> bool {
+        ours(current)
+            && match self {
+                Self::Pinned(_file, id) => current.id == id,
+                Self::Recorded(row) => {
+                    ours(&row) && current.id == row.id && current.device == row.device
+                }
+            }
+    }
+}
+
+fn pin(path: &Path) -> io::Result<(File, u64)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+        .open(path)?;
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))?;
+    let id = info
+        .lines()
+        .find_map(|line| line.strip_prefix("mnt_id:")?.trim().parse().ok())
+        .ok_or_else(|| io::Error::other("missing mount ID"))?;
+    Ok((file, id))
+}
+/// A daemon mount requires the connection's own control. A standalone
+/// session can still detach with no abort control.
 /// The control tree lists every connection of the kernel, so only this
 /// product's own row names one: an anonymous device (major 0, whose minor is
 /// the connection number) of type `fuse` with this product's source. Any
 /// other row binds nothing and opens nothing.
-pub(crate) fn abort_control(entry: &MountEntry, control: &Path) -> io::Result<Option<File>> {
-    if !ours(entry) {
+pub(crate) fn abort_control(
+    entry: &MountEntry,
+    control: &Path,
+    root: io::Result<Option<MountEntry>>,
+) -> io::Result<Option<File>> {
+    if !ours(entry) || root?.is_none_or(|row| row.filesystem != CONTROL_TYPE) {
         return Ok(None);
     }
     let path = control.join(entry.device.1.to_string()).join("abort");
@@ -191,17 +296,19 @@ pub(crate) fn abort(control: &File) -> AbortWrite {
         Err(errno) => AbortWrite::Failed(errno),
     }
 }
-fn parse(line: &[u8], target: &Path) -> Option<MountEntry> {
+fn invalid_row() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid kernel mount table row")
+}
+
+fn parse(line: &[u8]) -> Option<MountEntry> {
     let text = |field: &[u8]| String::from_utf8(field.to_vec()).ok();
     let mut fields = line.split(|byte| *byte == b' ');
-    let id = text(fields.next()?)?.parse().ok()?;
+    let id = fields.next()?;
     fields.next()?;
-    let device = text(fields.next()?)?;
-    let (major, minor) = device.split_once(':')?;
-    fields.next()?;
-    if Path::new(OsStr::from_bytes(&unescape(fields.next()?))) != target {
-        return None;
-    }
+    let device = fields.next()?;
+    fields.nth(1)?;
+    let id = std::str::from_utf8(id).ok()?.parse().ok()?;
+    let (major, minor) = std::str::from_utf8(device).ok()?.split_once(':')?;
     let options = text(fields.next()?)?;
     // Optional propagation fields end at the single dash separator.
     fields.find(|field| *field == b"-")?;

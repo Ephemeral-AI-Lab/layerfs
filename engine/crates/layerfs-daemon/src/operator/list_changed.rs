@@ -73,7 +73,6 @@ pub(crate) fn changed(service: &Service, args: &SdkValue) -> Answer {
             partial: true,
             next: None,
             held: false,
-            elsewhere: false,
         };
         return Ok(answer(found, [&word, &phase, &since]));
     }
@@ -99,6 +98,12 @@ pub(crate) fn changed(service: &Service, args: &SdkValue) -> Answer {
         }
         found.partial |= held;
         let mut answer = answer(found, [&word, &phase, &since]);
+        // A folded writeback merge can leave the local and bound roots equal.
+        if matches!(workspace.has_pending_merge(), Ok(true)) {
+            if let SdkValue::Map(fields) = &mut answer {
+                fields.push(("pendingMerge".to_owned(), SdkValue::Bool(true)));
+            }
+        }
         if fits(&answer) {
             return Ok(answer);
         }

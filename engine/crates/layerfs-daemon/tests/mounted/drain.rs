@@ -383,7 +383,7 @@ fn fp31_batched_forget_is_exact_and_detach_disposes_outstanding_lookup_memory() 
     assert!(client.maintenance_failure().unwrap().is_none());
     assert_eq!(last, empty);
     drop(guard);
-    let closed = rig.harness.try_unmount(helper).unwrap();
+    let closed = rig.harness.release(helper).unwrap();
     assert_eq!(closed.reply, Reply::Unmounted(helper));
     drop(closed);
     rig.finish();

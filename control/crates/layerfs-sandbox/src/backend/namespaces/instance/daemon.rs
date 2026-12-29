@@ -298,9 +298,8 @@ impl Daemon {
         })
     }
 
-    /// Its recorded endpoint. Whether it is gone is not judged here
-    /// (one-root §3.4a): one look at its endpoint decides
-    /// (`Dial::hello_once`).
+    /// Its recorded endpoint, used for operations only. Exact-process
+    /// evidence, never this address, decides whether it is gone.
     pub fn endpoint(&self) -> Result<SocketAddr, Box<WireFailure>> {
         if self.process.is_none() {
             return Err(self.invalid("running endpoint admission"));

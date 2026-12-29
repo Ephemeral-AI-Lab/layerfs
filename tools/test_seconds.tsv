@@ -151,7 +151,6 @@ layerfs-daemon	store	lane_merge::a_large_hidden_folder_leaves_the_lane_step_its_
 layerfs-daemon	store	merge_report::a_written_list_past_its_bound_says_truncated	0.7
 layerfs-daemon	store	read_pause::a_pause_after_a_large_read_has_the_heap_trimmed_once	2.9
 layerfs-daemon	store	shared_cache_pressure::eviction_changes_no_byte_and_keeps_exact_accounts	0.8
-layerfs-daemon	unmount_stalled	stalled_abort_facts_survive_a_second_drain_stop	0.9
 layerfs-daemon	writeback	merge::a_lookup_after_the_held_check_defers_the_install_to_the_next_commit	5.4
 layerfs-daemon	writeback_faults	concurrency::writers_and_commit_loop	2.5
 layerfs-daemon	writeback_faults	drain_paths::many_open_writable_files	0.5
@@ -405,6 +404,7 @@ layerfs-persistence	postgresql_gc	compact_fixtures::a_save_after_the_swap_surviv
 layerfs-persistence	postgresql_gc	compact_fixtures::a_signature_slot_rewritten_after_the_mark_survives_cleanup	1.7
 layerfs-persistence	postgresql_gc	compact_fixtures::ancestor_lists_stay_exact_across_two_compactions	1.8
 layerfs-persistence	postgresql_gc	compact_fixtures::dead_digest_rows_beyond_one_batch_are_all_collected	0.8
+layerfs-persistence	postgresql_gc	compact_fixtures::dead_digest_rows_leave_in_key_order_beside_a_writer	1.0
 layerfs-persistence	postgresql_gc	compact_fixtures::every_postgresql_failpoint_leaves_a_resumable_leftover	5.2
 layerfs-persistence	postgresql_gc	compact_fixtures::the_live_heads_digest_vector_is_the_sqlite_literal	1.1
 layerfs-persistence	postgresql_gc	compact_fixtures::the_rebuild_report_and_markers_hold_on_postgresql	3.1
@@ -503,8 +503,6 @@ layerfs-sandbox	lifecycle	machine_close::a_closed_sandbox_s_run_folder_and_priva
 layerfs-sandbox	local	stuck_daemon::clearing_a_dead_host_daemons_mounts_ends_what_waits_on_them	0.6
 layerfs-sandbox	local	stuck_daemon::closing_a_gone_host_workspace_ends_its_own_mount_and_never_a_newer_one_in_its_folder	1.1
 layerfs-sandbox	local	stuck_daemon::freeing_a_killed_sandbox_leaves_the_machines_own_mounts_alone	0.6
-layerfs-sandbox	mount	unmount_dirty::a_change_after_many_no_op_rows_is_named	0.5
-layerfs-sandbox	mount	unmount_dirty::no_op_rows_past_the_old_cap_do_not_refuse_an_unmount	0.5
 layerfs-sandbox	mount_control	control_busy_keeps_the_channel_healthy_for_a_later_explicit_call	1.1
 layerfs-sandbox	namespaces	commands::a_command_a_real_time_signal_ends_answers_it_and_leaves_the_stage	1.2
 layerfs-sandbox	namespaces	commands::a_command_whose_asker_is_gone_runs_to_its_end	0.6
@@ -768,8 +766,8 @@ layerfs-store-service	commit_race	gc_races::commits_race_compaction	2.4
 layerfs-store-service	commit_race	gc_races::commits_race_path_removals	2.1
 layerfs-store-service	commit_race	lane_kill::a_branch_removal_while_the_commit_is_paused_inside_the_lane	9.2
 layerfs-store-service	commit_race	lane_kill::the_lane_backend_killed_while_the_commit_works_inside_the_lane	6.7
-layerfs-store-service	commit_race	lane_kill::the_lane_connection_killed_while_the_writer_waits_for_the_lane	1.8
-layerfs-store-service	commit_race	lane_kill::the_writer_killed_while_it_waits_for_the_lane	1.8
+layerfs-store-service	commit_race	lane_kill::the_lane_connection_killed_while_it_waits_for_the_lane	1.5
+layerfs-store-service	commit_race	lane_kill::the_writer_killed_while_the_lane_connection_waits	1.5
 layerfs-store-service	commit_race	lost_before_lane::a_reply_lost_before_the_lane_resolves_exactly	0.9
 layerfs-store-service	commit_race	races::concurrent_commits_of_distinct_files_on_one_head	2.6
 layerfs-store-service	commit_race	races::concurrent_commits_of_one_path_land_once	1.1

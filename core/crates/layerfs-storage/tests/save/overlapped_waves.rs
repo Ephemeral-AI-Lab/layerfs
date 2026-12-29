@@ -74,7 +74,7 @@ pub(crate) struct Script {
     pub(crate) at_index: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// The publication that carries this object waits at the gate, whichever
     /// publication thread runs first.
-    gated: Mutex<Option<ObjectId>>,
+    pub(crate) gated: Mutex<Option<ObjectId>>,
     /// A pack, and whether the Save has read it.
     awaited: Mutex<Option<i64>>,
     has_read: AtomicBool,

@@ -45,7 +45,11 @@ Each call file builds one request and calls
 [`layerfs_store::calls::file`](../../../../control/crates/layerfs-store/src/data/file)
 (`read.rs` for the reads, `write.rs` for the writes), which sends one
 `StoreOp::File` operation on the project's Store and maps its answer to the
-call's long form. A native worker accepts byte-bounded default read
+call's long form. The Store explicitly classifies each file method as a read
+or write. An unclassified method cannot trigger project settlement and fails
+with `UnknownMethod` before worker selection or lease acquisition. The worker
+read allowlist and engine dispatch check methods independently.
+A native worker accepts byte-bounded default read
 windows as well as explicit line windows. Its write header checks the
 fields of each edit pair, while streamed file bodies and apply lists
 remain separate from the header.
@@ -283,6 +287,8 @@ remaining `-A` `following` lines for mid-file splits, plus `skipped`), so later
 pages do not re-scan earlier files or earlier bytes of a large file.
 `--include` and `--exclude` use the same globs as `file glob`. The long
 answer adds `skipped_binary`.
+If a scan reaches a binary window, `--count` keeps matches from earlier
+windows and `skipped_binary` includes that file.
 
 ```console
 $ layerfs file grep shop/api agent 'two|three' /docs/a.txt /src

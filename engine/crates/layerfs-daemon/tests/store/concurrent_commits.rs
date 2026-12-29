@@ -9,7 +9,7 @@ use crate::sdk::support;
 use layerfs_content::filesystem::PathName;
 use layerfs_daemon::workspace::Service;
 use layerfs_history::{BranchId, HistoryName, LayerStackId, WorkspaceId};
-use layerfs_protocol::daemon::{CommitControl, Reply, Request, UnmountControl};
+use layerfs_protocol::daemon::{CommitControl, Reply, Request};
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_vfs::{Operation, Outcome, Position, Time};
 use std::{fs, sync::Barrier};
@@ -138,10 +138,7 @@ fn commit_together(
     for token in tokens {
         fixture
             .service
-            .execute_control(&Request::Unmount(UnmountControl {
-                token: *token,
-                discard: true,
-            }))
+            .execute_control(&Request::ReleaseUnattached(*token))
             .unwrap();
     }
     replies
@@ -249,6 +246,148 @@ fn concurrent_fs_writes_of_different_files_all_publish() {
     assert!(kinds.iter().all(|kind| kind == "Committed"), "{kinds:?}");
     for i in 0..count {
         assert_eq!(read(&fixture, &format!("/fs{i}.txt")), format!("fs {i}\n"));
+    }
+    fixture.cleanup();
+}
+
+/// Logical mounts use the same handoff as FUSE/NFS. No kernel required.
+#[test]
+fn unmount_during_capture_retires_on_return_and_unwind() {
+    use layerfs_protocol::daemon::CommitKnowledge;
+    use std::{sync::mpsc, time::Duration};
+
+    let fixture = fixture("retire-capture");
+    let mut previous = None;
+    for unwind in [false, true] {
+        let token = mounted_write(&fixture, 77, "pending.txt", b"unpublished");
+        let service = &fixture.service;
+        if let Some(stale) = previous.replace(token) {
+            assert_ne!(stale, token);
+            assert!(service.unmount(stale).is_err());
+            assert!(service.operation(token).is_ok());
+        }
+        let (entered, held) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                service
+                    .execute(
+                        &Request::Commit(CommitControl {
+                            token,
+                            caller: None,
+                            message: None,
+                            expected: None,
+                            force: false,
+                        }),
+                        move |_, _, snapshot| {
+                            entered.send(()).unwrap();
+                            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+                            assert!(!unwind, "injected Commit unwind");
+                            Ok(layerfs_content::filesystem::FilesystemRootId(
+                                snapshot.effective_root,
+                            ))
+                        },
+                    )
+                    .is_ok()
+            });
+            held.recv_timeout(Duration::from_secs(10)).unwrap();
+            for ticket in 1..=2 {
+                let revoked = service
+                    .execute_control(&Request::RevokeForUnmount(token))
+                    .unwrap();
+                assert_eq!(revoked.reply, Reply::Revoked(token, ticket));
+                let status = service.execute_control(&Request::Status(token)).unwrap();
+                assert!(matches!(status.reply, Reply::Status(ref status)
+                    if status.broken.as_deref() == Some(layerfs_protocol::daemon::REVOKED_BEFORE_DETACH)));
+                assert!(service.operation(token).is_err());
+            }
+            assert!(service
+                .execute_control(&Request::DetachRevoked(token, 1))
+                .is_err());
+            let unmount = Request::DetachRevoked(token, 2);
+            let done = service.execute_control(&unmount).unwrap();
+            assert_eq!(
+                done.reply,
+                Reply::UnmountPending(token, CommitKnowledge::Unknown)
+            );
+            assert!(!worker.is_finished());
+            assert!(service.operation(token).is_err());
+            assert!(service.execute_control(&unmount).is_err());
+            assert!(service
+                .execute_control(&Request::RevokeForUnmount(token))
+                .is_err());
+            assert_eq!(service.workspaces(), Some(1));
+            let status = service.execute_control(&Request::Status(token)).unwrap();
+            let Reply::Status(status) = status.reply else {
+                panic!("expected pending cleanup");
+            };
+            assert!(status.broken.is_some() && status.local.is_none());
+            release.send(()).unwrap();
+            assert_eq!(worker.join().is_err(), unwind);
+            assert_eq!(service.workspaces(), Some(0));
+            assert!(service.operation(token).is_err());
+        });
+    }
+    fixture.cleanup();
+}
+
+#[test]
+fn destructive_unmount_replies_while_the_overlay_job_is_still_running() {
+    use layerfs_protocol::daemon::CommitKnowledge;
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    let fixture = fixture("retire-occupied");
+    let token = mounted_write(&fixture, 63, "dirty.txt", b"discard");
+    let service = &fixture.service;
+    let route = service.operation(token).unwrap().workspace().route();
+    let owner = fixture.sdk.owner.client();
+    let (entered, held) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let job = std::thread::spawn(move || {
+        owner
+            .call(
+                route,
+                layerfs_daemon::ServiceClass::General,
+                None,
+                move |_| {
+                    entered.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(10)).unwrap();
+                    Ok(())
+                },
+            )
+            .unwrap();
+    });
+    held.recv_timeout(Duration::from_secs(10)).unwrap();
+    let revoke = service
+        .execute_control(&Request::RevokeForUnmount(token))
+        .unwrap();
+    assert_eq!(revoke.reply, Reply::Revoked(token, 1));
+    let done = service
+        .execute_control(&Request::DetachRevoked(token, 1))
+        .unwrap();
+    assert_eq!(
+        done.reply,
+        Reply::UnmountPending(token, CommitKnowledge::Absent)
+    );
+    assert!(!job.is_finished());
+    assert_eq!(service.workspaces(), Some(1));
+    assert!(service.operation(token).is_err());
+    let status = service.execute_control(&Request::Status(token)).unwrap();
+    assert!(
+        matches!(status.reply, Reply::Status(ref s) if s.broken.is_some() && s.local_failure.is_some())
+    );
+    release.send(()).unwrap();
+    job.join().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while service.workspaces() != Some(0) {
+        assert!(
+            Instant::now() < deadline,
+            "blocked retirement failed to drain"
+        );
+        std::thread::sleep(Duration::from_millis(10));
     }
     fixture.cleanup();
 }

@@ -48,7 +48,7 @@ pub(crate) fn serial(key: [u8; 32]) -> ContentResult<u64> {
     }
     Ok(serial)
 }
-pub(super) fn context(input: &dyn OperationInput) -> Vec<u8> {
+pub(super) fn context(input: &OperationInput<'_>) -> Vec<u8> {
     // The base-presence flag distinguishes None from a full all-zero identity.
     let mut value = Vec::with_capacity(106);
     value.extend_from_slice(&[1, u8::from(input.base().is_some())]);

@@ -118,12 +118,7 @@ fn a_named_mount_binds_its_branch_and_refuses_as_the_lookup_does() {
     drop(again);
     let closed = f
         .service
-        .execute_control(&Request::Unmount(
-            layerfs_protocol::daemon::UnmountControl {
-                token,
-                discard: true,
-            },
-        ))
+        .execute_control(&Request::ReleaseUnattached(token))
         .unwrap();
     assert_eq!(closed.reply, Reply::Unmounted(token));
     drop(closed);

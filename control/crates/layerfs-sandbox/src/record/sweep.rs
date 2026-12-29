@@ -173,6 +173,8 @@ pub fn close_run(root: &Path, folder: &Path, daemon: &crate::record::DaemonRecor
             swept.note(root, "run_folder", mine, outcome);
         }
     }
+    #[cfg(feature = "sandbox-fault")]
+    crate::lifecycle::destroy::gate::reach("destroy:RunFolderDeleted");
     if std::fs::symlink_metadata(&run)
         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
     {

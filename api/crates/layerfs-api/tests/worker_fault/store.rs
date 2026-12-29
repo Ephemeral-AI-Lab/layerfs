@@ -123,7 +123,7 @@ fn a_stalled_export_ends_and_gives_up_the_store() {
     let taken = route::call(
         &placed.endpoint,
         "store.file",
-        snapshot.encode(),
+        snapshot.placement("snapshot").encode(),
         &mut |_| {},
     );
     let taken = taken.unwrap_or_else(|refusal| panic!("store.file snapshot: {refusal:?}"));
@@ -141,6 +141,65 @@ fn a_stalled_export_ends_and_gives_up_the_store() {
     assert_eq!(value.get_int("bytes"), Some((24 << 20) + 14), "{value:?}");
     assert!(count >= 3, "a prepare event and the parts: {count}");
     placed.remove();
+}
+
+/// The phase callback may unwind before the sender has run. A stop
+/// raised there must survive, but a later use of the same flag must not.
+#[test]
+fn worker_cancel_ends_at_return_even_when_the_sink_panics() {
+    use layerfs_home::reply::events::{Events, Stop};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for early in [true, false] {
+        let tag = if early {
+            "cancel-unwind"
+        } else {
+            "cancel-late"
+        };
+        let (placed, faults) = with(tag, Faults::default());
+        faults.on("store.cancel", OpFault::Panic);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut phase = false;
+        let call = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut sink = |event: SdkValue| {
+                if event
+                    .get("progress")
+                    .and_then(|p| p.get_text("phase"))
+                    .is_some()
+                {
+                    phase = true;
+                    if early {
+                        stop.store(true, Ordering::SeqCst);
+                        panic!("stop during worker upgrade");
+                    }
+                }
+            };
+            layerfs_store::upgrade::upgrade_with(
+                &placed.home,
+                &mut Events::with_stop(&mut sink, Stop::from_flag(stop.clone())),
+                "shop",
+                layerfs_store::StoreUsers::related(&layerfs_sandbox::users::STORE),
+            )
+        }));
+        assert!(phase);
+        if early {
+            assert!(call.is_err());
+        } else {
+            call.unwrap().unwrap();
+            stop.store(true, Ordering::SeqCst);
+        }
+        until(
+            Duration::from_secs(5),
+            "the sender released the flag",
+            || Arc::strong_count(&stop) == 1,
+        );
+        // A cancellation consumes the one-shot fault and is logged.
+        let cancelled = faults
+            .lines()
+            .iter()
+            .any(|l| l.starts_with("store.cancel panicked:"));
+        assert_eq!(cancelled, early);
+        placed.remove();
+    }
 }
 
 /// C1: a worker compaction stopped once its first phase came back sends
@@ -354,7 +413,7 @@ fn a_move_install_lost_reply_returns_unknown_and_settles_without_resending() {
     )
     .unwrap();
 
-    faults.on("store.file:install", OpFault::DropReply);
+    faults.on("store.file:install-copy", OpFault::DropReply);
     let lost = call(
         "store.move",
         SdkValue::map([
@@ -369,6 +428,8 @@ fn a_move_install_lost_reply_returns_unknown_and_settles_without_resending() {
         "install ran on worker before reply was dropped"
     );
 
+    let record = || layerfs_store::admin::record::store::StoreRecord::of(&home, "shop").unwrap();
+    let pending = record().op().unwrap();
     // I1: Store is not blocked (`ready`, project.list and file.read work immediately).
     let status = call(
         "store.get",
@@ -396,6 +457,8 @@ fn a_move_install_lost_reply_returns_unknown_and_settles_without_resending() {
     .unwrap_or_else(|e| panic!("I1 file.read blocked after lost reply: {e:?}"));
     assert_eq!(read.get_text("text"), Some("on the caller\n"));
 
+    assert_eq!(record().op().unwrap().id(), pending.id());
+    layerfs_store::admin::record::settle::settle_dead(&home, "shop").unwrap();
     // I2/I3: settled into last_op, machine stays host, leftover copy recorded on box.
     let after_settle = call(
         "store.get",

@@ -246,6 +246,9 @@ impl Visibility {
         dir: &str,
         entry: Option<&EntryFacts>,
     ) -> Result<i64, SdkRefusal> {
+        if self.markers.is_empty() {
+            return Ok(0);
+        }
         let Some(entry) = entry.filter(|entry| entry.value.kind == InodeKind::Directory) else {
             return Ok(0);
         };
@@ -302,20 +305,15 @@ impl Visibility {
         }
         let root = path.trim_start_matches('/');
         let mut found: BTreeSet<String> = BTreeSet::new();
-        let mut walked: Vec<String> = Vec::new();
+        let mut walked: Vec<&str> = Vec::new();
         for marker in &self.markers {
             let Ok(relative) = std::str::from_utf8(&marker.path) else {
                 continue;
             };
-            if relative.is_empty() {
+            if relative.is_empty() || (!root.is_empty() && !governs(root, relative)) {
                 continue;
             }
-            if Self::under(root, relative).is_none() {
-                continue;
-            }
-            if walked.iter().any(|hidden| {
-                layerfs_history::catalog::path::governs(hidden.as_bytes(), relative.as_bytes())
-            }) {
+            if walked.iter().any(|hidden| governs(hidden, relative)) {
                 // Already counted when the governing hidden directory was walked.
                 continue;
             }
@@ -337,7 +335,7 @@ impl Visibility {
                 // governing frontier and are glob results whenever the pattern
                 // reaches them, so walk the hidden subtree and count each
                 // match; `found` deduplicates a marker on a descendant.
-                walked.push(relative.to_owned());
+                walked.push(relative);
                 walk::walk_excluding(
                     Memo::new(pages),
                     snap,
@@ -357,18 +355,10 @@ impl Visibility {
         }
         Ok(found.len() as i64)
     }
+}
 
-    /// The path `relative` within the query root `root` (both without a
-    /// leading `/`; an empty root is the whole tree), or `None` outside it.
-    fn under<'p>(root: &str, relative: &'p str) -> Option<&'p str> {
-        if root.is_empty() || relative == root {
-            Some(relative)
-        } else {
-            relative
-                .strip_prefix(root)
-                .and_then(|rest| rest.strip_prefix('/'))
-        }
-    }
+fn governs(marker: &str, path: &str) -> bool {
+    layerfs_history::catalog::path::governs(marker.as_bytes(), path.as_bytes())
 }
 
 /// The entry at `path`, the call's one path walk (#818 R3): strict, through

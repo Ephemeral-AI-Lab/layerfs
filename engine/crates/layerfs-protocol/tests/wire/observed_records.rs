@@ -1,7 +1,7 @@
 //! Additive controls preserve old bytes and reject recursive observation input.
 use layerfs_history::WorkspaceId;
 use layerfs_protocol::daemon::{
-    Answer, Call, CommitControl, HelloRequest, Reply, Request, UnmountControl, WorkspaceToken,
+    Answer, Call, CommitControl, HelloRequest, Reply, Request, WorkspaceToken,
 };
 
 fn token() -> WorkspaceToken {
@@ -52,10 +52,7 @@ fn one_checked_scoped_layer_preserves_point_request_capacity() {
             expected: None,
         }),
         Request::Status(token),
-        Request::Unmount(UnmountControl {
-            token,
-            discard: false,
-        }),
+        Request::RevokeForUnmount(token),
         Request::Attach(token),
         Request::Locate(token.workspace),
     ] {
@@ -95,7 +92,7 @@ fn one_checked_scoped_layer_preserves_point_request_capacity() {
         }
     }
     // This expected legacy Status vector is literal field order, not an encoder.
-    let mut old = prefix(b"LFSC\x02", 3);
+    let mut old = prefix(b"LFSC\x03", 3);
     old.extend_from_slice(&[3; 32]);
     old.extend_from_slice(&7i64.to_be_bytes());
     assert_eq!(
@@ -133,7 +130,7 @@ fn observed_lifecycle_and_nesting_are_rejected_before_inner_decode() {
     }
     for inner in [7, 8, 12] {
         for unrelated_bytes in [1, 4096] {
-            let mut bytes = prefix(b"LFSC\x02", 12);
+            let mut bytes = prefix(b"LFSC\x03", 12);
             bytes.extend_from_slice(&[7; 32]);
             bytes.push(inner);
             bytes.extend(std::iter::repeat_n(12, unrelated_bytes));
@@ -156,7 +153,7 @@ fn zero_scope_is_rejected_before_inner_body_decode() {
         "zero observation scope"
     );
     assert!(Call { id: 1, request }.encode().is_err());
-    let mut bytes = prefix(b"LFSC\x02", 12);
+    let mut bytes = prefix(b"LFSC\x03", 12);
     bytes.extend_from_slice(&[0; 32]);
     bytes.extend(std::iter::repeat_n(12, 4096));
     assert_eq!(
@@ -196,13 +193,13 @@ fn the_removed_cleanup_tags_are_refused() {
     answer[13] = 16;
     assert!(Answer::decode(&answer).is_err());
 
-    // the tags of the removed Fork, History and Branches stay unknown (#1696)
-    for tag in [5, 6, 14] {
-        let error = Call::decode(&prefix(b"LFSC\x02", tag)).unwrap_err();
+    // Removed operations and replies stay unknown, including Unmount and Dirty.
+    for tag in [4, 5, 6, 11, 14, 27] {
+        let error = Call::decode(&prefix(b"LFSC\x03", tag)).unwrap_err();
         assert_eq!(error.0, "control operation", "request tag {tag}");
     }
-    for tag in [5, 6, 17] {
-        let error = Answer::decode(&prefix(b"LFSA\x03", tag)).unwrap_err();
+    for tag in [5, 6, 17, 22] {
+        let error = Answer::decode(&prefix(b"LFSA\x04", tag)).unwrap_err();
         assert_eq!(error.0, "control reply", "reply tag {tag}");
     }
 }
@@ -230,7 +227,7 @@ fn traced_observation_differs_only_in_its_prefix_tag() {
     assert_eq!(traced_bytes[13], 21);
     assert_eq!(plain_bytes[14..], traced_bytes[14..]);
     assert_eq!(Call::decode(&traced_bytes).unwrap(), traced);
-    let mut nested = prefix(b"LFSC\x02", 21);
+    let mut nested = prefix(b"LFSC\x03", 21);
     nested.extend_from_slice(&[7; 32]);
     nested.push(21);
     assert!(Call::decode(&nested).is_err());

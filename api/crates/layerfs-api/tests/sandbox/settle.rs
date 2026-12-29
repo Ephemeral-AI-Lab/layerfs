@@ -110,10 +110,25 @@ fn init_shop_api(home: &Path, folder: &Path) {
 #[test]
 #[cfg_attr(not(feature = "machine"), ignore = "needs the machine feature")]
 fn dead_ops_do_not_block_reads_and_settle_into_last_op_on_write() {
-    // the environment's turn: case 2's remove is refused because no host
-    // daemon is found, which a test holding a stand-in build folder
-    // (`stand_in_daemon`) would change meanwhile
-    let _env = crate::env_lock();
+    // Case 2 requires a missing daemon even when the test executable has
+    // a sibling daemon. Keep that build override private to this case.
+    const CHILD: &str = "LAYERFS_TEST_MISSING_DAEMON_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let _env = crate::env_lock();
+        let empty = tempdir("empty-build");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "settle::dead_ops_do_not_block_reads_and_settle_into_last_op_on_write",
+            ])
+            .env(CHILD, "1")
+            .env("LAYERFS_BUILD", &empty)
+            .status()
+            .unwrap();
+        std::fs::remove_dir(&empty).unwrap();
+        assert!(status.success());
+        return;
+    }
     let home = tempdir("dead-ops");
     let folder = tempdir("folder");
     init_shop_api(&home, &folder);

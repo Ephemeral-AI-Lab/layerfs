@@ -12,7 +12,7 @@ use layerfs_history::{
 };
 use layerfs_persistence::{PersistenceConfig, SqlitePersistenceProfile};
 use layerfs_project::store::{AddRequest, ProjectApi};
-use layerfs_protocol::daemon::{CommitControl, Reply, Request, UnmountControl, WorkspaceToken};
+use layerfs_protocol::daemon::{CommitControl, Reply, Request, WorkspaceToken};
 use layerfs_protocol::sdk::{SdkCall, SdkRefusal, SdkValue};
 use layerfs_store_service::lookup::hex;
 use layerfs_telemetry::timer::Timing;
@@ -153,10 +153,7 @@ fn mount(service: &Service, branch: BranchId, tag: u8) -> WorkspaceToken {
 /// Ends the Workspace `token` names, dropping its changes.
 fn unmount(service: &Service, token: WorkspaceToken) {
     let closed = service
-        .execute_control(&Request::Unmount(UnmountControl {
-            token,
-            discard: true,
-        }))
+        .execute_control(&Request::ReleaseUnattached(token))
         .unwrap();
     assert_eq!(closed.reply, Reply::Unmounted(token));
 }

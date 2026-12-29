@@ -5,11 +5,14 @@
 //! is not running. The caller sends the worker the Store's record with the
 //! call, so a guest never reads the home; the worker finds the Store file
 //! under its own root.
+use crate::admin::host_worker;
 use crate::admin::open::args::{OpenArgs, PgSelection};
 use crate::admin::open::cache;
 use crate::admin::open::lease;
-use crate::admin::record::store::{StoreRecord, StoreRef};
+use crate::admin::record::store::StoreRef;
 use crate::admin::route::executor::{plan, Executor};
+use crate::admin::route::methods::Access;
+use crate::admin::route::place_view;
 use crate::admin::route::resolve::Target;
 use crate::data::StoreOp;
 use layerfs_history::{BranchId, CommitId};
@@ -25,74 +28,73 @@ pub fn store_call(
     target: &Target,
     op: &StoreOp<'_>,
 ) -> Outcome {
-    let (method, mut args) = (op.method(), op.engine_args());
-    let home = home.to_path_buf();
-    target.record.unblocked()?;
-    if let Some(outcome) = crate::admin::host_worker::read::routed(&home, target, method, &args) {
-        return outcome;
-    }
-    if let Some(outcome) =
-        crate::admin::host_worker::postgresql::routed(&home, target, method, &args)
-    {
-        return outcome;
-    }
-    if let Some(outcome) =
-        crate::admin::host_worker::write::routed(&home, target, method, &mut args)
-    {
-        return outcome;
-    }
-    // the lease is taken under the Store's lock with the record read there:
-    // a move or remove that started since `target` was read refuses it
-    let (lease, record) = lease::claim(&home, &target.store)?;
-    layerfs_home::log::trace::step("lease");
-    if let StoreRef::Postgres { .. } = target.store_ref {
-        return postgresql(&home, target, method, (args, &record), lease);
-    }
-    // the record read under the lock, parsed once (R4)
-    match plan(&home, record.store_ref()?)? {
-        Executor::Local => {
-            let open = OpenArgs::in_root(&home, &target.store, Some(record.to_record().clone()))
-                .with_project(&target.project);
-            cache::run(
-                method,
-                &open,
-                SdkValue::Map(with_project(args, target)),
-                Some(lease),
-            )
-        }
-        Executor::Worker(mut worker) => {
-            // the host process holds the lease while it sends the call
-            let _lease = lease;
-            // only an admitting call carries the caller's place view
-            let place = (crate::admin::route::place_view::admits(method))
-                .then(|| crate::admin::route::place_view::encoded_from_home(&home))
-                .flatten();
-            let request = frame(method, with_project(args, target), target, &record, place);
-            worker.call("store.call", request, &mut |event| events.event(event))
-        }
-    }
+    classified_call(home, events, target, op.route(), || op.engine_args())
 }
 
-/// The `store.call` frame: `{ op, args }`, its args the call's, `project`,
-/// `store` and `store_record`.
-fn frame(
-    method: &str,
-    mut fields: Vec<(String, SdkValue)>,
+pub(super) fn classified_call(
+    home: &Path,
+    events: &mut Events<'_>,
     target: &Target,
-    record: &StoreRecord,
-    place: Option<SdkValue>,
-) -> SdkValue {
-    fields.extend([
-        ("store".to_owned(), SdkValue::text(&target.store)),
-        ("store_record".to_owned(), record.to_record().clone()),
-    ]);
-    if let Some(place) = place {
-        fields.push(("place_view".to_owned(), place));
+    (method, access): (&str, Access),
+    args: impl FnOnce() -> Vec<(String, SdkValue)>,
+) -> Outcome {
+    target.record.unblocked()?;
+    if access == Access::Unknown {
+        return Err(refused(
+            "UnknownMethod",
+            format!("no Store method {method}"),
+        ));
     }
-    SdkValue::map([
-        ("op", SdkValue::text(method)),
-        ("args", SdkValue::Map(fields)),
-    ])
+    let mut args = args();
+    let routed = if access == Access::Write {
+        host_worker::write::routed(home, target, method, &mut args)
+    } else {
+        host_worker::read::routed(home, target, method, &args)
+    };
+    if let Some(outcome) = routed {
+        return outcome;
+    }
+    // The lease and record are taken under the Store lock. Keep the lease
+    // through the worker reply, or hand it to the local service.
+    let (lease, record) = lease::claim(home, &target.store)?;
+    layerfs_home::log::trace::step("lease");
+    args.push(("project".to_owned(), SdkValue::text(&target.project)));
+    let open = if let StoreRef::Postgres { .. } = target.store_ref {
+        let url = crate::admin::record::store::url(&target.record)?;
+        let key = target.record.postgresql_key(home, &target.store);
+        OpenArgs {
+            store: Some(target.store.clone()),
+            store_path: Some(key.display().to_string()),
+            store_record: Some(record.into_record()),
+            postgresql: Some(PgSelection {
+                url: Some(url),
+                ..PgSelection::default()
+            }),
+            ..OpenArgs::default()
+        }
+    } else {
+        match plan(home, record.store_ref()?)? {
+            Executor::Local => OpenArgs::in_root(home, &target.store, Some(record.into_record())),
+            Executor::Worker(mut worker) => {
+                args.extend([
+                    ("store".to_owned(), SdkValue::text(&target.store)),
+                    ("store_record".to_owned(), record.into_record()),
+                ]);
+                if place_view::admits(method) {
+                    if let Some(place) = place_view::encoded_from_home(home) {
+                        args.push(("place_view".to_owned(), place));
+                    }
+                }
+                let request = SdkValue::map([
+                    ("op", SdkValue::text(method)),
+                    ("args", SdkValue::Map(args)),
+                ]);
+                return worker.call("store.call", request, &mut |event| events.event(event));
+            }
+        }
+    };
+    let open = open.with_project(&target.project);
+    cache::run(method, &open, SdkValue::Map(args), Some(lease))
 }
 
 /// A `store.call` frame as a worker reads it.
@@ -125,9 +127,21 @@ impl CallFrame {
     pub fn decode(frame: &SdkValue) -> Result<Self, SdkRefusal> {
         let method = frame
             .get_text("op")
-            .ok_or_else(|| refused("InvalidInput", "Store operation name"))?
-            .to_owned();
-        let fields = frame.get("args").cloned().unwrap_or_default();
+            .ok_or_else(|| refused("InvalidInput", "Store operation name"))?;
+        Self::from_fields(method.to_owned(), frame.get("args").cloned())
+    }
+
+    /// Consume the worker frame so the engine receives the original argument buffers.
+    pub fn decode_owned(mut frame: SdkValue) -> Result<Self, SdkRefusal> {
+        use layerfs_home::reply::values::take_field;
+        let Some(SdkValue::Text(method)) = take_field(&mut frame, "op") else {
+            return Err(refused("InvalidInput", "Store operation name"));
+        };
+        Self::from_fields(method, take_field(&mut frame, "args"))
+    }
+
+    fn from_fields(method: String, fields: Option<SdkValue>) -> Result<Self, SdkRefusal> {
+        let fields = fields.unwrap_or_default();
         let store = fields
             .get_text("store")
             .ok_or_else(|| refused("InvalidInput", "a Store call names its Store"))?
@@ -167,45 +181,4 @@ pub fn held_branch(
     let key = record.postgresql_key(home, &target.store);
     let read = (target.project.as_str(), name);
     crate::backend::postgresql::reader::branch(&key, &record, &postgresql, read).map(Some)
-}
-
-/// A call's arguments with its project: what the engine call gets.
-fn with_project(args: Vec<(String, SdkValue)>, target: &Target) -> Vec<(String, SdkValue)> {
-    let mut fields = args;
-    fields.push(("project".to_owned(), SdkValue::text(&target.project)));
-    fields
-}
-
-/// A PostgreSQL Store's call in this process: its URL from the record, its
-/// saved login put in now (H §7.4). Its lease is held while this
-/// process keeps the Store open, as a sqlite Store's is: `store.disconnect`
-/// refuses `InUse` meanwhile.
-fn postgresql(
-    home: &Path,
-    target: &Target,
-    method: &str,
-    (args, record): (Vec<(String, SdkValue)>, &StoreRecord),
-    lease: lease::Lease,
-) -> Outcome {
-    let url = crate::admin::record::store::url(&target.record)?;
-    // one open service per PostgreSQL Store and binding, keyed by a path no
-    // file has
-    let key = target.record.postgresql_key(home, &target.store);
-    let open = OpenArgs {
-        home: None,
-        store: Some(target.store.clone()),
-        project: Some(target.project.clone()),
-        store_path: Some(key.display().to_string()),
-        store_record: Some(record.to_record().clone()),
-        postgresql: Some(PgSelection {
-            url: Some(url),
-            ..PgSelection::default()
-        }),
-    };
-    cache::run(
-        method,
-        &open,
-        SdkValue::Map(with_project(args, target)),
-        Some(lease),
-    )
 }

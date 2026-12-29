@@ -113,7 +113,7 @@ fn a_daemon_mount_records_the_home_place_and_its_tombstone_settles_it() {
 
     // The owner's own unmount after the settlement finds no row to release.
     layerfs_sandbox::internal::workspace(&mut client)
-        .unmount(bound.token, false)
+        .release_unattached(bound.token)
         .expect("the settled mount closes");
     worker.join();
     f.cleanup();

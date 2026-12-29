@@ -209,6 +209,62 @@ fn needs_w1_the_format_of_a_store_on_a_machine_is_read_by_its_worker() {
     fixture.remove();
 }
 
+#[test]
+fn an_old_format_cannot_settle_an_upgrade_that_has_not_entered_the_worker() {
+    let fixture = placed("upgrade-delay", |_, _| {});
+    set_user_version(&paths::store_file(&fixture.root, "shop"), 16);
+    let probe = |op: &str| {
+        let args = SdkValue::map([
+            ("store", SdkValue::text("shop")),
+            ("recover_upgrade", SdkValue::text(op)),
+        ]);
+        layerfs_store::upgrade::format_in_worker(&fixture.root, &args)
+    };
+    assert_eq!(probe("delayed").unwrap_err().code, "Busy");
+    let args = SdkValue::map([
+        ("store", SdkValue::text("shop")),
+        ("store_record", worker_store::store_record(&fixture.home)),
+        ("op", SdkValue::text("delayed")),
+    ]);
+    let result = layerfs_store::upgrade::in_worker(&fixture.root, &args, &mut |_| Ok(()));
+    assert_eq!(result.unwrap_err().code, "Unsupported");
+    assert_eq!(
+        probe("delayed").unwrap().get_text("status"),
+        Some("unsupported")
+    );
+    assert_eq!(probe("other").unwrap_err().code, "Busy");
+    fixture.remove();
+}
+
+#[test]
+fn delayed_worker_upgrade_refuses_a_replacement_before_accepting_current() {
+    let former = placed("upgrade-former", |_, _| {});
+    let args = SdkValue::map([
+        ("store", SdkValue::text("shop")),
+        ("store_record", worker_store::store_record(&former.home)),
+        ("op", SdkValue::text("op-replaced")),
+    ]);
+    let next = placed("upgrade-replaced", |_, _| {});
+    let file = paths::store_file(&former.root, "shop");
+    std::fs::rename(paths::store_file(&next.root, "shop"), &file).unwrap();
+    let attempt = || {
+        let before = std::fs::read(&file).unwrap();
+        let refusal =
+            layerfs_store::upgrade::in_worker(&former.root, &args, &mut |_| Ok(())).unwrap_err();
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        refusal
+    };
+    let refusal = attempt();
+    assert_eq!(refusal.code, "Busy", "{refusal:?}");
+    assert!(refusal.message.contains("replaced"), "{refusal:?}");
+
+    // Unsupported schemas still receive the engine's format diagnostic.
+    set_user_version(&file, 16);
+    assert_eq!(attempt().code, "Unsupported");
+    former.remove();
+    next.remove();
+}
+
 /// The worker route (needs W1): a current Store on a machine is upgraded
 /// by its worker, which sends its phases back; the caller's operation is
 /// dropped and no lease is left.

@@ -508,3 +508,32 @@ fn operator_history_cursors_reject_raw_ids_and_foreign_lineages() {
     }
     f.cleanup();
 }
+
+#[test]
+fn changing_cursor_size_does_not_shift_numbered_history_pages() {
+    let f = Fixture::new("history-cursor-size", |source| {
+        fs::write(source.join("target"), "base\n").unwrap();
+        1
+    });
+    f.fork("work");
+    for text in ["one", "two", "three", "four"] {
+        f.apply("work", vec![write("/target", text)]);
+    }
+    let first = revision(&f, "work", "/target", None, 1, 2, "branch");
+    let resumed = f.call(
+        "file.history",
+        vec![
+            ("branch", t("work")),
+            ("path", t("/target")),
+            ("traversal", t("branch")),
+            ("pageSize", integer(1)),
+            ("continuation", first.get("continuation").unwrap().clone()),
+        ],
+    );
+    // Both requests should return the third revision. Saving the resumed
+    // boundary at two rows instead of three would skip it on page three.
+    let third = revision(&f, "work", "/target", None, 3, 1, "branch");
+    assert_eq!(items(&resumed).len(), 1);
+    assert_eq!(items(&third), items(&resumed));
+    f.cleanup();
+}

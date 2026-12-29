@@ -708,27 +708,7 @@ fn a_caller_blocked_on_a_full_pipe_neither_blocks_commit_nor_is_touched_by_unmou
         "the Commit left the holder as it was"
     );
 
-    // Normal Unmount: the kernel's reversible answer, and nothing else.
     let receipt = ready.receipt;
-    match rig.harness.try_unmount(token) {
-        Err(Failure::Kernel(failure)) => {
-            assert_eq!(
-                (failure.code, failure.phase),
-                (ControlCode::Busy, "unmount:kernel"),
-                "{}",
-                failure.detail
-            );
-        }
-        other => panic!("Unmount beside the blocked holder: {other:?}"),
-    }
-    let after_unmount = blocked(pid, &pipe);
-    let running = holder.0.as_mut().unwrap().try_wait().unwrap().is_none();
-    println!("R6_8 after Busy: running={running} blocked={after_unmount:?}");
-    assert!(running, "the holder is still running");
-    assert_eq!(
-        after_unmount, after_commit,
-        "Unmount left the holder alive, unsignalled and where it was"
-    );
     let status = rig.harness.status(token);
     assert_eq!(status.activity, Activity::Idle);
     let kernel_status = status.kernel.unwrap();
@@ -831,7 +811,7 @@ fn published_on(rig: &Rig, tag: u8, branch: BranchId, root: ObjectId) -> Flat {
     let flat = model::canonical(operation.client(), root);
     assert!(operation.ports().failure().unwrap().is_none());
     drop(operation);
-    let closed = rig.harness.try_unmount(token).unwrap();
+    let closed = rig.harness.release(token).unwrap();
     assert_eq!(closed.reply, Reply::Unmounted(token));
     flat
 }
@@ -1067,10 +1047,7 @@ fn simultaneous_mounts_over_related_roots_are_isolated_and_a_stale_token_never_r
                 expected: None,
             }),
             Request::Attach(token),
-            Request::Unmount(layerfs_protocol::daemon::UnmountControl {
-                token,
-                discard: true,
-            }),
+            Request::RevokeForUnmount(token),
         ]
     };
     let refused = |token: WorkspaceToken, code: ControlCode, what: &str| {

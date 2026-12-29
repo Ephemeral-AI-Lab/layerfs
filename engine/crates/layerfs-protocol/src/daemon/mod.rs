@@ -1,6 +1,14 @@
 //! The daemon control wire: one record family per call (hello, mount,
 //! Commit, unmount, forced teardown, history, capacity), each with its codec;
 //! every record is re-exported here.
+/// A revoked generation for which no detach has yet been admitted.
+/// Valid only on Status for the same daemon and token with activity Closing.
+pub const REVOKED_BEFORE_DETACH: &str = "Workspace revoked before detach";
+/// Kernel teardown and reader close finished, but the Store refused the intent release.
+pub const RELEASE_PENDING: &str = "Workspace revoked; Store release refused";
+/// The daemon retained the mount after a definite refusal. Only detach may repeat.
+pub const DETACH_RETRYABLE: &str = "Workspace revoked; detach refused and retryable";
+
 mod capacity;
 mod commit;
 mod forced;
@@ -9,7 +17,6 @@ mod history;
 mod mount;
 mod reply;
 pub(crate) mod request;
-mod unmount;
 
 pub use capacity::{
     AdmissionModel, CapacityModel, RetainedFailureModel, RetainedModel, OPERATION, RECLAIM,
@@ -34,4 +41,3 @@ pub use request::{
     Activity, Answer, Call, ControlCode, ControlRefusal, LocalObservation, MountPlace, Reply,
     Request, WorkspaceStatus, WorkspaceToken,
 };
-pub use unmount::{DirtyReport, UnmountControl};

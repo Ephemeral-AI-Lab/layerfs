@@ -388,10 +388,6 @@ fn a_sandbox_state_is_derived_from_its_record_and_intent() {
     // its machine is not ready: blocked by it
     let blocked = sandbox_with(true, None).status(&State::Stopped);
     assert_eq!(blocked.word(), "blocked", "{blocked:?}");
-    // the daemon answered that it does not run: a live read recorded `lost`
-    let lost = sandbox_with(true, None).observed_as(Some(("lost", "it does not run")));
-    assert_eq!(lost.status(&ready), broken(Reason::Lost));
-    assert_eq!(lost.reason_word(), Some("lost"));
     // no id: its create never recorded one
     assert_eq!(
         sandbox_with(false, None).status(&ready),

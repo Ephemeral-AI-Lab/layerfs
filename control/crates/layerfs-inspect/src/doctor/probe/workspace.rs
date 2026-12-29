@@ -45,17 +45,16 @@ pub const PAGE: usize = 32;
 
 /// Why no remedy is given for a Workspace its daemon does not hold as
 /// recorded, or whose mount is gone.
-const NO_FIX: &str = "no proven remedy: `workspace unmount --discard --force` is not proven to \
+const NO_FIX: &str = "no proven remedy: `workspace unmount` is not proven to \
                       clear it";
-/// Why none is given for a broken Workspace: the discarding forced unmount
+/// Why none is given for a broken Workspace: unmount
 /// loses its uncommitted changes, so it stays a manual call.
-const NO_FIX_BROKEN: &str = "the discarding forced unmount loses uncommitted changes, so the \
+const NO_FIX_BROKEN: &str = "unmount loses uncommitted changes, so the \
                              doctor does not run it automatically: run `layerfs workspace \
-                             unmount <ws> --discard --force` by hand";
+                             unmount <ws>` by hand";
 /// Why none is given for retained custody.
-const NO_FIX_CUSTODY: &str = "no call gives up custody: `workspace unmount --discard --force` is \
-                              refused while its daemon retains it \
-                              (Ephemeral-AI-Lab/layerfs#747)";
+const NO_FIX_CUSTODY: &str =
+    "a retained teardown may still be running; inspect its detach outcome before another unmount";
 
 /// One row of a daemon's Workspace list.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -237,7 +236,7 @@ pub fn judge(id: &str, recorded: bool, listed: Option<&Row>) -> Verdict {
             ACTIVITY,
             format!(
                 "it is broken ({cause}): its uncommitted changes are lost, and \
-                 `workspace unmount --discard --force` ends it"
+                 `workspace unmount` ends it"
             ),
         )
         .evidence(facts(false))

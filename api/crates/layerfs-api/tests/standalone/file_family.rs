@@ -316,6 +316,13 @@ fn writes_guard_the_head_and_edit_rm_mkdir_and_apply_take_their_new_options() {
         "InvalidInput"
     );
     assert!(fix(&full).ends_with("--recursive"), "{full:?}");
+    // A removal still defaults to nonrecursive when op follows the path.
+    let changes = SdkValue::List(vec![map(&[("path", t("/d")), ("op", t("rm"))])]);
+    let denied = refused(&home, "file.apply", &[p(), dev(), ("changes", changes)]);
+    assert!(
+        denied.message.starts_with("changes[0] (rm /d):"),
+        "{denied:?}"
+    );
     ok(
         &home,
         "file.rm",

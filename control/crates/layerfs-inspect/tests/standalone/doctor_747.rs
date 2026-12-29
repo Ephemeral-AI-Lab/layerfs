@@ -7,8 +7,7 @@
 //! the kernel; a file is written through the mount; its Commit meets an
 //! outcome the daemon cannot settle (the overlay's own `Uncertain`, after a
 //! `Quarantined` session), so the daemon keeps the capture's custody:
-//! the Workspace is `uncertain`, and a discarding unmount and a Force
-//! without giving up custody are refused, as the issue's `doctor` fix was.
+//! the Workspace stays uncertain until explicit destructive unmount.
 //! The daemon's real registry is served to the probes on a loopback Noise
 //! channel (its Hello answered by the test: the session is the subject of
 //! `doctor_store_session.rs` uses a real daemon Hello), and the probes read it as they read any
@@ -202,7 +201,16 @@ fn activity(verdict: &Verdict) {
     assert_eq!(verdict.check, Some("workspace.activity"), "{verdict:?}");
     assert!(verdict.remedy.is_none(), "{verdict:?}");
     let why = verdict.no_fix_reason.as_deref().unwrap_or_default();
-    assert!(why.contains("custody"), "{verdict:?}");
+    assert!(
+        why.contains("unmount loses uncommitted changes"),
+        "{verdict:?}"
+    );
+    assert!(why.contains("layerfs workspace unmount"), "{verdict:?}");
+    assert!(verdict
+        .evidence
+        .get_text("broken")
+        .unwrap()
+        .contains("Check history"));
     assert_eq!(verdict.evidence.get_text("activity"), Some("uncertain"));
 }
 
@@ -244,13 +252,6 @@ fn an_uncertain_commit_outcome_is_workspace_activity_with_no_fix_reason() {
     assert!(uncertain.is_err(), "the Commit was settled");
     drop(uncertain);
     assert_eq!(harness.status(token).activity, Activity::Uncertain);
-    // the issue's step 3: the old doctor's fix is refused
-    assert!(harness.try_unmount(token).is_err(), "discard over custody");
-    assert!(
-        harness.try_force(token, false).is_err(),
-        "force over custody"
-    );
-
     let id = layerfs_store_service::lookup::hex(
         &WorkspaceId::from_authority([TAG; 32]).unwrap().to_bytes(),
     );
@@ -286,8 +287,9 @@ fn an_uncertain_commit_outcome_is_workspace_activity_with_no_fix_reason() {
     assert_eq!(server.join().unwrap(), 2);
     println!("DOCTOR_747 activity=uncertain check=workspace.activity no_fix_reason=true remedy=none rollup=error");
 
-    // clean up: give up custody, so the mount and the owner can end
-    let _ = harness.try_force(token, true);
+    let done = harness.try_unmount(token).unwrap();
+    assert!(matches!(done.reply, Reply::ForceUnmounted(closed)
+        if closed.token == token && closed.outcome.facts.commit == layerfs_protocol::daemon::CommitKnowledge::Unknown));
     harness.stop_retained();
     drop(installed);
     let _ = std::fs::remove_dir_all(&home);

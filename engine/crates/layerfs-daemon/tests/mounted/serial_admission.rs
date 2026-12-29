@@ -159,7 +159,7 @@ fn busy_initial_reservation_has_no_kernel_mount_effect() {
         .is_some_and(|value| value.phase == layerfs_protocol::daemon::MountPhase::Unattached);
     held.release();
     drop(attach);
-    rig.harness.try_unmount(token).unwrap();
+    rig.harness.release(token).unwrap();
     rig.finish();
     assert!(busy, "initial reservation preserves exact Busy");
     assert!(unattached, "no engine/kernel mount after initial Busy");

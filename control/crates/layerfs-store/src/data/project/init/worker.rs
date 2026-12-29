@@ -77,7 +77,7 @@ pub fn in_worker(root: &Path, frame: &InitFrame) -> Outcome {
                 ));
             }
         }
-        let _lease = crate::admin::open::lease::hold_locked(root, &frame.store)?;
+        let _lease = crate::admin::open::lease::hold_worker(root, &frame.store)?;
         crate::data::project::init::sqlite::add_project(&ProjectAdd {
             home: root.to_path_buf(),
             store: frame.store.clone(),
