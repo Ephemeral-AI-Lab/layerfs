@@ -16,7 +16,7 @@ impl Kernel {
         for (serial, held) in table.files {
             drop(self.close_file(serial, held.handle));
         }
-        for (handle, (serial, _)) in table.directories {
+        for (handle, serial) in table.directories {
             self.close_directory(serial, handle);
         }
         for serial in table.lookups {

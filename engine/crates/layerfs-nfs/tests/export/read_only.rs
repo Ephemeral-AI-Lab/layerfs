@@ -96,7 +96,8 @@ fn a_committed_branch_reads_completely_over_nfs() {
 
     let released = server.stop();
     assert_eq!(released.lookups, serials);
-    assert!(released.files > 0 && released.directories > 0);
+    assert_eq!(released.files, 0);
+    assert!(released.directories > 0);
     let (_, outstanding) = rig.stop(released);
     assert_eq!(outstanding, 0, "every Store reader was given back");
     fs::remove_dir_all(base).unwrap();

@@ -105,10 +105,30 @@ impl Writer {
         self.u32(value.len() as u32);
         self.fixed(value)
     }
+    /// Reserves space for at least `additional` more bytes in the reply buffer.
+    pub fn reserve(&mut self, additional: usize) {
+        self.data.reserve(additional);
+    }
+    /// Overwrites the four bytes at `at`, written earlier, with `value`.
+    pub fn patch_u32(&mut self, at: usize, value: u32) {
+        self.data[at..at + 4].copy_from_slice(&value.to_be_bytes());
+    }
     /// Overwrites the eight bytes at `at`, written earlier by [`Self::u64`],
     /// with `value`.
     pub fn patch_u64(&mut self, at: usize, value: u64) {
         self.data[at..at + 8].copy_from_slice(&value.to_be_bytes());
+    }
+    /// Mutable access to the backing byte buffer for direct window writes.
+    pub fn raw_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.data
+    }
+    /// Appends XDR four-byte alignment padding for `payload_len` bytes.
+    pub fn finish_pad(&mut self, payload_len: usize) {
+        self.data.extend_from_slice(&[0; 3][..pad(payload_len)]);
+    }
+    /// Truncates the reply buffer back to `len` bytes.
+    pub fn truncate(&mut self, len: usize) {
+        self.data.truncate(len);
     }
     pub fn len(&self) -> usize {
         self.data.len()

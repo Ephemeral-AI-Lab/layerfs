@@ -284,13 +284,13 @@ impl Server {
         self.shared.kernel.held()
     }
     /// Closes the implicit file descriptors no silly name needs, for example
-    /// before a Commit; the next READ or WRITE reopens one. Returns how many.
+    /// before a Commit; the next WRITE reopens one. Returns how many.
     pub fn close_files(&self) -> Result<usize, crate::kernel::FileCloseFailure> {
         self.shared.kernel.close_files()
     }
     /// After a Commit installed a root other than the one the client saw:
     /// closes the implicit file and enumeration descriptors, so the next
-    /// READ reopens the installed file and a continuing READDIR restarts.
+    /// WRITE reopens a writable file and a continuing READDIR restarts.
     /// Attributes the client cached are revalidated on its own schedule
     /// (`actimeo`, close-to-open). Returns (files, directories) closed.
     pub fn installed(&self) -> Result<(usize, usize), crate::kernel::FileCloseFailure> {

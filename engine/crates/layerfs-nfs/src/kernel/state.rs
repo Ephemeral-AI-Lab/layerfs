@@ -1,5 +1,6 @@
 //! The synthetic kernel's state: the export's bounds, the table of what it
 //! holds for a stateless client, and the [`Kernel`] that owns both.
+use super::lru::LruMap;
 use crate::{
     kernel::read::failure,
     protocol::{
@@ -69,7 +70,6 @@ pub(crate) struct Held {
     /// The facts last published or observed for the file through this
     /// descriptor. A COMMIT is answered from them.
     pub stat: ViewStat,
-    pub tick: u64,
     pub writable: bool,
     pub users: Arc<AtomicUsize>,
 }
@@ -83,11 +83,11 @@ pub(crate) struct Table {
     /// Directory serial -> the parent it was last seen under.
     pub parents: HashMap<u64, u64>,
     /// File serial -> its implicit descriptor.
-    pub files: HashMap<u64, Held>,
+    pub files: LruMap<Held>,
     /// Descriptor ID -> serial for closes removed from the cache but still owed.
     pub retiring_files: HashMap<u64, u64>,
-    /// Directory descriptor -> (directory serial, last use).
-    pub directories: HashMap<u64, (u64, u64)>,
+    /// Directory descriptor -> directory serial.
+    pub directories: LruMap<u64>,
     /// Directory descriptor -> the requests that claim it. Eviction passes
     /// over a claimed descriptor (see [`super::DirectoryClaim`]).
     pub directory_claims: HashMap<u64, usize>,
@@ -114,6 +114,8 @@ pub(crate) struct Table {
     /// Silly-renamed inodes: (directory, client name) -> serial. Their
     /// descriptors are never evicted; their source name is gone.
     pub silly: HashMap<Named, u64>,
+    /// Reference counts of `silly` values by serial for O(1) pin checks.
+    silly_counts: HashMap<u64, usize>,
     /// Silly renames that still need to publish their synthetic names.
     pub pending_silly: HashMap<u64, usize>,
     /// The first file close whose outcome the export could not confirm.
@@ -150,14 +152,66 @@ impl Table {
     }
     /// Serials kept alive by a silly name.
     pub fn pinned(&self, serial: u64) -> bool {
-        self.silly.values().any(|held| *held == serial)
+        self.silly_counts.contains_key(&serial)
+    }
+    /// Serials whose descriptor cannot be retired by cache eviction or drain.
+    pub fn file_pinned(&self, serial: u64) -> bool {
+        self.silly_counts.contains_key(&serial) || self.pending_silly.contains_key(&serial)
     }
     /// Files which cannot be retired by cache eviction or a Commit drain.
     pub fn pinned_files(&self) -> impl Iterator<Item = u64> + '_ {
-        self.silly
-            .values()
+        self.silly_counts
+            .keys()
             .copied()
             .chain(self.pending_silly.keys().copied())
+    }
+    pub(crate) fn insert_silly(&mut self, key: Named, serial: u64) -> Option<u64> {
+        *self.silly_counts.entry(serial).or_default() += 1;
+        let replaced = self.silly.insert(key, serial);
+        if let Some(old) = replaced {
+            self.decrement_silly_count(old);
+            if old != serial {
+                let evictable = !self.file_pinned(old);
+                self.files.set_evictable(old, evictable);
+            }
+        }
+        self.files.set_evictable(serial, false);
+        replaced
+    }
+    pub(crate) fn remove_silly(&mut self, key: &Named) -> Option<u64> {
+        let serial = self.silly.remove(key)?;
+        self.decrement_silly_count(serial);
+        let evictable = !self.file_pinned(serial);
+        self.files.set_evictable(serial, evictable);
+        Some(serial)
+    }
+    pub(crate) fn reserve_pending_silly(&mut self, serial: u64) {
+        *self.pending_silly.entry(serial).or_default() += 1;
+        self.files.set_evictable(serial, false);
+    }
+    pub(crate) fn release_pending_silly(&mut self, serial: u64) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            self.pending_silly.entry(serial)
+        {
+            if *entry.get() == 1 {
+                entry.remove();
+            } else {
+                *entry.get_mut() -= 1;
+            }
+        }
+        let evictable = !self.file_pinned(serial);
+        self.files.set_evictable(serial, evictable);
+    }
+    fn decrement_silly_count(&mut self, serial: u64) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            self.silly_counts.entry(serial)
+        {
+            if *entry.get() == 1 {
+                entry.remove();
+            } else {
+                *entry.get_mut() -= 1;
+            }
+        }
     }
     /// Records that `serial` is reached as `named`.
     pub(crate) fn bind_name(&mut self, named: Named, serial: u64) {
