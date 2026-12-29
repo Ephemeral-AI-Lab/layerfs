@@ -372,6 +372,9 @@ marker read still refuses every change (SPEC D16).
 Whiteout derivation checks marker order once. With many distinct sorted
 markers it looks up slash-boundary ancestors by binary search over earlier
 rows. Smaller, unordered or duplicate input keeps the linear frontier scan.
+For each inherited marker the Commit checks all its components before
+looking them up in the base and then the candidate. The two lookups share
+names only. Each uses its own tree to resolve serials.
 Diff and search share component-order cursor descent. An initial diff reuses
 the resolved entry and starts a walk memo only for visible scopes.
 Guarded writes resolve one marker frontier per path and compare it to both

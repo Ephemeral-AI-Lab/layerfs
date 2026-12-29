@@ -358,9 +358,9 @@ impl<'a> Walker<'a> {
         }
         let after = self.stack.last().and_then(|frame| frame.after.as_ref());
         let mut pages = (self.list(&self.memo, folder, after))
-            .and_then(|window| self.bound(&self.memo, vec![(serial, window)]))
+            .and_then(|window| self.bound(&self.memo, [(serial, window)]))
             .map_err(args::content)?;
-        Ok(pages.pop().unwrap_or_default().1)
+        Ok(pages.next().unwrap_or_default().1)
     }
 
     /// Reads and holds the first page of `folder`, by its serial and root,
@@ -385,9 +385,9 @@ impl<'a> Walker<'a> {
         let windows = self.windows(&ahead, &folders);
         match windows.and_then(|windows| self.bound(&ahead, windows)) {
             Ok(pages) => {
-                let names = pages.iter().map(|(_, page)| page.entries.len());
-                self.held += names.sum::<usize>();
-                self.ahead.extend(pages);
+                self.ahead.extend(pages.inspect(|(_, page)| {
+                    self.held += page.entries.len();
+                }));
             }
             Err(_) => self.reach = None,
         }
@@ -456,23 +456,28 @@ impl<'a> Walker<'a> {
     }
 
     /// `windows` with the inode values of their names, read together.
-    fn bound(
+    fn bound<W>(
         &self,
         reader: &dyn AuthenticatedObjects,
-        windows: Vec<(u64, ListingPage)>,
-    ) -> ContentResult<Vec<(u64, Page)>> {
-        let names = windows.iter().flat_map(|(_, window)| &window.entries);
+        windows: W,
+    ) -> ContentResult<impl Iterator<Item = (u64, Page)>>
+    where
+        W: AsRef<[(u64, ListingPage)]> + IntoIterator<Item = (u64, ListingPage)>,
+    {
+        let names = windows
+            .as_ref()
+            .iter()
+            .flat_map(|(_, window)| &window.entries);
         let serials: Vec<u64> = names.map(|(_, serial)| *serial).collect();
         let mut values = self.snap.tree.values(reader, &serials)?.into_iter();
-        let pages = windows.into_iter().map(|(folder, window)| {
+        Ok(windows.into_iter().map(move |(folder, window)| {
             let entries = (window.entries.into_iter())
                 .zip(values.by_ref())
                 .map(|((name, serial), value)| (name, serial, value))
                 .collect();
             let after = window.continuation;
             (folder, Page { entries, after })
-        });
-        Ok(pages.collect())
+        }))
     }
 
     /// The folders the walk comes to after the one on top of the stack, in
