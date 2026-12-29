@@ -43,6 +43,8 @@ fn ready<'a, T: Send + 'a>(answer: Result<T, ServiceError>) -> ServiceFuture<'a,
 pub struct Mounted(pub Arc<BoundWorkspace>);
 impl MountServices for Mounted {
     fn request(&self, fence: &Fence) -> Result<Arc<dyn RequestServices>, ServiceError> {
+        #[cfg(feature = "daemon-fault")]
+        crate::workspace::fault::hit(crate::workspace::fault::FaultPoint::ExportRequest);
         request(&self.0, fence)
     }
 }

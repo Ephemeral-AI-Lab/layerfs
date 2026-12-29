@@ -2,6 +2,9 @@
 //! reclaim (#214), compiled only when the `daemon-fault` feature is enabled:
 //! `cargo test -p layerfs-daemon --features daemon-fault --test daemon_fault`
 #![cfg(feature = "daemon-fault")]
+#[path = "../../layerfs-nfs/tests/support/client.rs"]
+#[allow(dead_code)]
+mod client;
 #[path = "../../layerfs-store-service/tests/support/installed_store.rs"]
 #[allow(dead_code)]
 mod installed;
@@ -530,7 +533,7 @@ fn make_room_panic_preserves_state_lock_and_allows_unmount() {
     let released = operation.overlay().release_base_source(route, source);
     drop(operation);
     assert!(
-        matches!(&outcome, Err(_)) && format!("{outcome:?}").contains("reclaim step panicked"),
+        outcome.is_err() && format!("{outcome:?}").contains("reclaim step panicked"),
         "mutation must be refused after make_room panic broke the Workspace: {outcome:?}"
     );
     assert!(
@@ -616,12 +619,11 @@ fn nfs_definite_refusal_allows_only_a_fresh_ticket_to_retry_detach() {
         call(Request::RevokeForUnmount(token)).unwrap(),
         Reply::Revoked(token, 1)
     );
-    assert!(matches!(
-        call(Request::DetachRevoked(token, 1)),
-        Err(Failure::Retained(_))
-    ));
+    let refused = call(Request::DetachRevoked(token, 1)).unwrap_err().wire();
+    assert_eq!(refused.phase, "unmount:still_mounted", "{refused:?}");
+    assert_eq!(refused.code, ControlCode::Failed, "{refused:?}");
     let Reply::Status(state) = call(Request::Status(token)).unwrap() else {
-        panic!("missing retained export");
+        panic!("missing kept export");
     };
     assert_eq!(state.activity, Activity::Uncertain);
     assert_eq!(
@@ -653,6 +655,118 @@ fn nfs_definite_refusal_allows_only_a_fresh_ticket_to_retry_detach() {
             .count(),
         2
     );
+    drop(service);
+    sdk.cleanup();
+}
+
+/// A panic in one NFS call fences that Workspace's export alone: the call
+/// and every later one answer `NFS3ERR_IO`, the Workspace is broken (its
+/// Commit refused), and a sibling Workspace of the same daemon keeps serving
+/// and commits. Both then unmount through the one terminal path.
+#[test]
+fn nfs_call_panic_breaks_only_its_workspace() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("TMPDIR", env!("CARGO_TARGET_TMPDIR"));
+    let sdk = support::Fixture::new("daemon-fault-nfs-sibling", |source| {
+        std::fs::write(source.join("seed.txt"), b"seed\n").unwrap();
+        1
+    });
+    sdk.fork(LANE);
+    let mounts = sdk.host.directory.join("nfs-mounts");
+    let log = sdk.host.directory.join("nfs-paths.log");
+    std::fs::create_dir_all(&mounts).unwrap();
+    let mounter = Mounter {
+        mount: Helper(vec![
+            "sh".into(),
+            "-c".into(),
+            format!("echo {{port}} {{export}} >> {}", log.display()),
+        ]),
+        force: Helper(vec!["true".into()]),
+        flush: Some(Helper(vec!["true".into()])),
+    };
+    let export = Arc::new(ExportServing::start(ExportServingConfig::new(
+        mounts, 501, 20, mounter,
+    )));
+    let service = Service::with_export(sdk.service.store.clone(), &sdk.owner, export);
+    let branch = BranchId::named(
+        LayerStackId::from_authority([23; 16]),
+        &HistoryName::new(LANE).unwrap(),
+    );
+    let call = |request| service.execute_control(&request).map(|done| done.reply);
+    let serve = |id: u8| {
+        let Reply::Bound { token, .. } = call(Request::Mount {
+            workspace: WorkspaceId::from_authority([id; 32]).unwrap(),
+            branch,
+        })
+        .unwrap() else {
+            panic!("bind failed");
+        };
+        let Reply::Ready(ready) = call(Request::Attach(token)).unwrap() else {
+            panic!("attach failed");
+        };
+        let port = ready.receipt.mount_id;
+        let logged = std::fs::read_to_string(&log).unwrap();
+        let path = (logged.lines())
+            .find_map(|line| line.strip_prefix(&format!("{port} ")))
+            .expect("the mount helper's line")
+            .to_owned();
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], u16::try_from(port).unwrap()));
+        let mut nfs = client::Client::connect(address, 501, 20);
+        let root = nfs.mnt(&path);
+        (token, nfs, root)
+    };
+    let (broken, mut first, first_root) = serve(11);
+    let (sibling, mut second, second_root) = serve(12);
+    first.lookup(&first_root, b"seed.txt").unwrap();
+
+    let fault = arm(FaultPoint::ExportRequest);
+    assert_eq!(first.lookup(&first_root, b"seed.txt").map(|_| ()), Err(5));
+    drop(fault);
+    assert_eq!(first.getattr(&first_root).map(|_| ()), Err(5));
+    let Reply::Status(state) = call(Request::Status(broken)).unwrap() else {
+        panic!("missing status");
+    };
+    let cause = state
+        .broken
+        .expect("the fenced export breaks its Workspace");
+    assert!(cause.contains("daemon-fault: ExportRequest"), "{cause}");
+    match call(Request::Commit(CommitControl {
+        caller: None,
+        token: broken,
+        force: false,
+        message: None,
+        expected: None,
+    })) {
+        Err(Failure::Kernel(refusal)) => assert_eq!(refusal.phase, "workspace:broken"),
+        other => panic!("expected workspace:broken, got {other:?}"),
+    }
+
+    // The sibling serves, changes and commits.
+    let (seed, _) = second.lookup(&second_root, b"seed.txt").unwrap();
+    assert_eq!(second.read_all(&seed, 4096), b"seed\n");
+    second.touch(&second_root, b"sibling.txt", 0o644).unwrap();
+    let Reply::Status(state) = call(Request::Status(sibling)).unwrap() else {
+        panic!("missing status");
+    };
+    assert!(state.broken.is_none(), "{:?}", state.broken);
+    let committed = call(Request::Commit(CommitControl {
+        caller: None,
+        token: sibling,
+        force: false,
+        message: None,
+        expected: None,
+    }))
+    .unwrap();
+    assert!(matches!(committed, Reply::Committed(_)), "{committed:?}");
+
+    drop((first, second));
+    for token in [broken, sibling] {
+        let Reply::ForceUnmounted(done) = service.unmount(token).unwrap().reply else {
+            panic!("expected a detached receipt");
+        };
+        assert_eq!(done.outcome.facts.detach, DetachDisposition::Detached);
+    }
+    until("both Workspaces closed", || service.workspaces() == Some(0));
     drop(service);
     sdk.cleanup();
 }

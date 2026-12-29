@@ -241,14 +241,14 @@ fn workspace_control_over_the_nfs_route() {
     viewer.stop();
     rig.close_view(view);
     let held = service.export_held(token).unwrap();
-    // A busy helper retains the export. Only a later explicit force can finish.
+    // A busy helper keeps the export in the entry, still mounted. Only a
+    // later explicit unmount of this generation can finish.
     fs::write(&busy, b"").unwrap();
-    let Failure::Retained(custody) = unmount(&service, token).unwrap_err() else {
-        panic!("busy export was not retained");
-    };
-    assert_eq!(custody.forced.unwrap().detach, DetachDisposition::Busy);
-    assert!(custody.force_admitted);
-    assert_eq!(phase(&service, token), MountPhase::Retained);
+    let refusal = unmount(&service, token).unwrap_err().wire();
+    assert_eq!(refusal.phase, "unmount:still_mounted", "{refusal:?}");
+    assert_eq!(refusal.code, ControlCode::Failed, "{refusal:?}");
+    assert!(refusal.detail.contains("busy"), "{refusal:?}");
+    assert_eq!(phase(&service, token), MountPhase::Ready);
     // A refused detach keeps the owner, but revocation fences the old handle.
     assert_eq!(nfs.read(&made.handle, 0, 4096), Err(5)); // NFS3ERR_IO
     fs::remove_file(&busy).unwrap();

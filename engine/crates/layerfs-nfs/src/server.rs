@@ -3,25 +3,34 @@
 //! Each accepted connection is served by its own thread, one call at a time,
 //! in arrival order. A call's reply is written first; only after that single
 //! send attempt returned are the publication tickets of the mutations it
-//! decided released (see [`crate::kernel::mutation::Tickets`]). Stop closes the listener and every connection, joins
-//! their threads and only then gives back the synthetic kernel's holdings,
-//! so no call is running when references are released.
+//! decided released (see [`crate::kernel::mutation::Tickets`]). A call that
+//! panics, or a release that panics, fences the export for good: the call is
+//! answered `NFS3ERR_IO`, the tickets it decided stay retained, and every
+//! later call is answered `NFS3ERR_IO` at once ([`Server::fenced`]). Stop
+//! closes the listener and every connection, joins their threads and only
+//! then gives back the synthetic kernel's holdings, so no call is running
+//! when references are released; [`Server::try_shutdown`] stops waiting at a
+//! deadline and leaves the rest to a later call.
 use crate::{
     kernel::{mutation::Tickets, Kernel, Released},
     procedures::{
         mount,
         program::{self, Policy},
     },
-    protocol::rpc::{self, Accept, Refused},
+    protocol::{
+        attributes::Status,
+        rpc::{self, Accept, Refused},
+    },
 };
 use layerfs_overlay::KernelMount;
 use layerfs_vfs::ports::mount::MountServices;
 use std::{
     io,
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+    panic::{catch_unwind, AssertUnwindSafe},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -43,6 +52,10 @@ const PAUSE: Duration = Duration::from_millis(50);
 const WAKE: Duration = Duration::from_millis(100);
 const WAKE_PAUSE: Duration = Duration::from_millis(1);
 
+/// Called once, on the connection thread, when the export is fenced; it must
+/// not block (the daemon revokes the Workspace's publication with it, which
+/// wakes a Commit parked behind a ticket the fenced call retained).
+pub type OnFence = Arc<dyn Fn() + Send + Sync>;
 /// What the export shows and allows. It has no `Debug`, which would print
 /// [`path`](Self::path).
 #[derive(Clone)]
@@ -78,6 +91,8 @@ pub struct ExportConfig {
     /// Maximum AppleDouble companion index entries held at once;
     /// [`crate::apple_double::companions::HELD`] by default.
     pub companions_held: usize,
+    /// Told once when a panic fences the export (see [`OnFence`]).
+    pub on_fence: Option<OnFence>,
 }
 impl ExportConfig {
     /// A writable export mounted as `path` and shown as `uid`:`gid`, refusing
@@ -94,6 +109,7 @@ impl ExportConfig {
             companion_spill_dir: None,
             companion_resident_bytes: crate::apple_double::companions::RESIDENT_BYTES,
             companions_held: crate::apple_double::companions::HELD,
+            on_fence: None,
         }
     }
 }
@@ -186,11 +202,44 @@ struct Shared {
     verifier: [u8; 8],
     config: ExportConfig,
     counters: Counters,
+    /// Why the export stopped serving: the first call or release that
+    /// panicked. Set once, never cleared.
+    fenced: OnceLock<String>,
     stopping: AtomicBool,
     exited: AtomicBool,
     joined: AtomicBool,
+    /// Claimed by the one shutdown that is joining threads.
+    draining: AtomicBool,
     /// In the order they were accepted.
     connections: Mutex<Vec<Connection>>,
+}
+impl Shared {
+    /// Fences the export for good: the engine fence stops (a call waiting on
+    /// an owner job returns at once), one line goes to stderr and the owner
+    /// is told ([`ExportConfig::on_fence`]). Only the first cause is kept.
+    fn fence(&self, cause: String) {
+        let line = format!("layerfs-nfs: export fenced: {cause}\n");
+        if self.fenced.set(cause).is_err() {
+            return;
+        }
+        self.kernel.stop_fence();
+        // Never `eprintln!`, which panics when stderr is gone.
+        drop(io::Write::write_all(&mut io::stderr(), line.as_bytes()));
+        if let Some(on_fence) = &self.config.on_fence {
+            on_fence();
+        }
+    }
+}
+/// The accept thread and the last holdings, under one short lock that no
+/// I/O, sleep or join ever runs under.
+#[derive(Default)]
+struct Lifecycle {
+    accept: Option<JoinHandle<()>>,
+    /// The listener once more: a shutdown stops new waits on it, then gives
+    /// its descriptor back to connect with, in a process that may have no
+    /// other left.
+    spare: Option<TcpListener>,
+    released: Option<Released>,
 }
 /// One accepted connection.
 struct Connection {
@@ -222,11 +271,7 @@ impl Standing {
 pub struct Server {
     address: SocketAddr,
     shared: Arc<Shared>,
-    accept: Option<JoinHandle<()>>,
-    /// The listener once more: [`Self::shutdown`] stops new waits on it, then
-    /// gives its descriptor back to connect with, in a process that may have
-    /// no other left.
-    spare: Option<TcpListener>,
+    lifecycle: Mutex<Lifecycle>,
 }
 impl Server {
     /// Serves the engine mount `mount` over `services` on `listener`.
@@ -252,9 +297,11 @@ impl Server {
             verifier: fresh_verifier(),
             config,
             counters: Counters::default(),
+            fenced: OnceLock::new(),
             stopping: AtomicBool::new(false),
             exited: AtomicBool::new(false),
             joined: AtomicBool::new(false),
+            draining: AtomicBool::new(false),
             connections: Mutex::default(),
         });
         let accepting = shared.clone();
@@ -264,8 +311,11 @@ impl Server {
         Ok(Self {
             address,
             shared,
-            accept: Some(accept),
-            spare: Some(spare),
+            lifecycle: Mutex::new(Lifecycle {
+                accept: Some(accept),
+                spare: Some(spare),
+                released: None,
+            }),
         })
     }
     pub fn local_addr(&self) -> SocketAddr {
@@ -332,35 +382,80 @@ impl Server {
     pub fn joined(&self) -> bool {
         self.shared.joined.load(Ordering::Acquire)
     }
+    /// Why a panic fenced this export, when one did (see the module).
+    pub fn fenced(&self) -> Option<String> {
+        self.shared.fenced.get().cloned()
+    }
     /// Stops accepting, closes every connection, joins every thread, then
     /// releases the synthetic kernel's descriptors and references. The engine
     /// mount itself stays with the caller, who revokes it afterwards.
-    pub fn stop(mut self) -> Released {
+    pub fn stop(self) -> Released {
         self.shutdown()
     }
-    pub fn shutdown(&mut self) -> Released {
-        let Some(accept) = self.accept.take() else {
-            return Released::default();
-        };
+    /// [`Self::try_shutdown`] with no deadline.
+    pub fn shutdown(&self) -> Released {
+        self.drain(None).unwrap_or_default()
+    }
+    /// The same steps as [`Self::stop`], waiting at most `wait` (a wait past
+    /// the clock's range has no deadline). `None` when a thread had not
+    /// ended by then, or another shutdown is joining them: what was joined
+    /// stays joined, the rest stays here for a later call, and nothing is
+    /// released yet. Once released, every call returns the same holdings.
+    pub fn try_shutdown(&self, wait: Duration) -> Option<Released> {
+        self.drain(Instant::now().checked_add(wait))
+    }
+    fn lifecycle(&self) -> std::sync::MutexGuard<'_, Lifecycle> {
+        self.lifecycle
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+    fn drain(&self, deadline: Option<Instant>) -> Option<Released> {
+        if (self.shared.draining)
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return None;
+        }
+        let drained = self.drain_claimed(deadline);
+        self.shared.draining.store(false, Ordering::Release);
+        drained
+    }
+    fn drain_claimed(&self, deadline: Option<Instant>) -> Option<Released> {
         self.shared.stopping.store(true, Ordering::Release);
         // From here an accept that starts returns at once, so it cannot take
         // the spare descriptor and wait with it; only one already waiting
         // needs the wake below.
-        if let Some(spare) = self.spare.take() {
+        let (accept, spare) = {
+            let mut lifecycle = self.lifecycle();
+            if let Some(released) = lifecycle.released {
+                return Some(released);
+            }
+            (lifecycle.accept.take(), lifecycle.spare.take())
+        };
+        if let Some(spare) = spare {
             drop(spare.set_nonblocking(true));
         }
+        let remaining =
+            || deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
         // Wake the accept thread until it has ended; it sees the flag and
         // returns. A connect can fail for a moment (another thread took the
-        // descriptor, no local port is free), and the join would then never
-        // return. This repeats no operation: a wake is a signal to this
-        // server's own thread, carries no request and changes nothing.
-        while !accept.is_finished() {
-            drop(TcpStream::connect_timeout(&self.address, WAKE));
-            thread::sleep(WAKE_PAUSE);
+        // descriptor, no local port is free). This repeats no operation: a
+        // wake is a signal to this server's own thread, carries no request
+        // and changes nothing. No wake outlasts the deadline.
+        if let Some(accept) = accept {
+            while !accept.is_finished() {
+                let wake = remaining().map_or(WAKE, |left| left.min(WAKE));
+                if wake.is_zero() {
+                    self.lifecycle().accept = Some(accept);
+                    return None;
+                }
+                drop(TcpStream::connect_timeout(&self.address, wake));
+                thread::sleep(WAKE_PAUSE);
+            }
+            drop(accept.join());
         }
-        drop(accept.join());
         self.shared.exited.store(true, Ordering::Release);
-        let connections = std::mem::take(
+        let mut connections = std::mem::take(
             &mut *self
                 .shared
                 .connections
@@ -370,11 +465,30 @@ impl Server {
         for connection in &connections {
             drop(connection.control.shutdown(Shutdown::Both));
         }
-        for connection in connections {
-            drop(connection.thread.join());
+        // Without a deadline each thread is joined; with one, only a thread
+        // that has ended, and those still running stay for a later call.
+        while !connections.is_empty() {
+            let (ended, running): (Vec<_>, Vec<_>) = (connections.into_iter())
+                .partition(|connection| deadline.is_none() || connection.thread.is_finished());
+            for connection in ended {
+                drop(connection.thread.join());
+            }
+            connections = running;
+            if connections.is_empty() {
+                break;
+            }
+            if remaining().is_some_and(|left| left.is_zero()) {
+                (self.shared.connections.lock())
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .append(&mut connections);
+                return None;
+            }
+            thread::sleep(WAKE_PAUSE);
         }
         self.shared.joined.store(true, Ordering::Release);
-        self.shared.kernel.release()
+        let released = self.shared.kernel.release();
+        self.lifecycle().released = Some(released);
+        Some(released)
     }
 }
 impl Drop for Server {
@@ -472,17 +586,43 @@ fn connection(mut stream: TcpStream, shared: &Shared, standing: &Standing) {
         }
         let mut tickets = Tickets::default();
         let Some(reply) = answer(shared, &record, &mut tickets) else {
-            tickets.replied(&shared.kernel);
+            settle(shared, tickets);
             continue;
         };
         // The single reply attempt, then the release of every ticket it
         // owed, whether or not the reply reached the client.
         let sent = rpc::write_record(&mut stream, &reply);
-        tickets.replied(&shared.kernel);
+        settle(shared, tickets);
         if sent.is_err() {
             return;
         }
     }
+}
+/// The release of one call's tickets; a release that panics fences the
+/// export, and what it had not released yet stays unreleased.
+fn settle(shared: &Shared, tickets: Tickets) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| tickets.replied(&shared.kernel))) {
+        shared.fence(format!(
+            "a ticket release panicked: {}",
+            panicked(&*payload)
+        ));
+    }
+}
+/// A panic's message, when it carries one.
+fn panicked(payload: &(dyn std::any::Any + Send)) -> &str {
+    (payload.downcast_ref::<&str>().copied())
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("no message")
+}
+/// The answer of a fenced export: `NFS3ERR_IO` with the procedure's failure
+/// body, or `SYSTEM_ERR` for a call that has no status to carry it.
+fn io_failure(call: &rpc::Call) -> Vec<u8> {
+    let mut out = rpc::accepted(call.xid, Accept::Success);
+    let nfs = (call.program, call.version) == (program::PROGRAM, program::VERSION);
+    if nfs && program::failed(call.procedure, Status::Io, &mut out) {
+        return out.into_bytes();
+    }
+    rpc::accepted(call.xid, Accept::SystemError).into_bytes()
 }
 /// A verifier no earlier export of this process or machine is likely to
 /// have used: the clock and the process, under a per-process random key.
@@ -504,6 +644,31 @@ fn answer(shared: &Shared, record: &[u8], tickets: &mut Tickets) -> Option<Vec<u
         Err(Refused::Reply(reply)) => return Some(reply),
         Err(Refused::Undecodable) => return None,
     };
+    if shared.fenced.get().is_some() {
+        return Some(io_failure(&call));
+    }
+    // A panic is answered as the fenced export answers, after the tickets
+    // the call decided were retained: none is released or undone on a guess.
+    let served = catch_unwind(AssertUnwindSafe(|| {
+        dispatch(shared, &call, &mut arguments, tickets)
+    }));
+    let reply = served.unwrap_or_else(|payload| {
+        std::mem::take(tickets).retain(&shared.kernel);
+        shared.fence(format!("a call panicked: {}", panicked(&*payload)));
+        io_failure(&call)
+    });
+    shared
+        .counters
+        .charge(call.program, call.procedure, started);
+    Some(reply)
+}
+/// The reply to one decoded call.
+fn dispatch(
+    shared: &Shared,
+    call: &rpc::Call,
+    arguments: &mut crate::protocol::xdr::Reader<'_>,
+    tickets: &mut Tickets,
+) -> Vec<u8> {
     let mut out = rpc::accepted(call.xid, Accept::Success);
     let result = match (call.program, call.version) {
         (program::PROGRAM, program::VERSION) => program::call(
@@ -513,7 +678,7 @@ fn answer(shared: &Shared, record: &[u8], tickets: &mut Tickets) -> Option<Vec<u
             },
             call.procedure,
             &call.credentials,
-            &mut arguments,
+            arguments,
             &mut out,
             tickets,
             shared.verifier,
@@ -522,19 +687,15 @@ fn answer(shared: &Shared, record: &[u8], tickets: &mut Tickets) -> Option<Vec<u
             &shared.kernel,
             &shared.config.path,
             call.procedure,
-            &mut arguments,
+            arguments,
             &mut out,
         ),
         (program::PROGRAM, _) => Err(Accept::ProgramMismatch { low: 3, high: 3 }),
         (mount::PROGRAM, _) => Err(Accept::ProgramMismatch { low: 3, high: 3 }),
         _ => Err(Accept::ProgramUnavailable),
     };
-    let reply = match result {
+    match result {
         Ok(()) => out.into_bytes(),
         Err(status) => rpc::accepted(call.xid, status).into_bytes(),
-    };
-    shared
-        .counters
-        .charge(call.program, call.procedure, started);
-    Some(reply)
+    }
 }

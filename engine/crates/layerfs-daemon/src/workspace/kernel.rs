@@ -228,27 +228,32 @@ pub(crate) enum Kernel {
     /// A terminal operation owns the session; status still observes it.
     #[cfg(target_os = "linux")]
     Leaving(Box<super::fuse::dispatcher::Leaving>),
-    /// NFS route: a serving export the host client has mounted.
+    /// NFS route: a serving export the host client has mounted, kept from
+    /// Attach until it is stopped and its engine mount revoked.
     Exported(Box<super::nfs::export::Exported>),
-    /// NFS route: a terminal operation owns the export.
-    ExportLeaving(Box<super::nfs::export::ExportLeaving>),
-    /// NFS route: export custody a teardown could not finish disposing.
-    ExportKept(Box<super::nfs::export::ExportKept>),
 }
 impl Kernel {
-    /// Why a FUSE mount this entry owns stopped serving: a request that
-    /// failed for good, after which every later one is refused.
+    /// Why the mount this entry owns stopped serving: a FUSE request that
+    /// failed for good, or an NFS call that panicked, after which every later
+    /// one is refused.
     pub(super) fn stopped_by(&self) -> Option<String> {
         match self {
             #[cfg(target_os = "linux")]
             Self::Ready(attached) => attached.session.observer().stopped_by(),
             #[cfg(target_os = "linux")]
             Self::Leaving(leaving) => leaving.observer.stopped_by(),
-            Self::Unattached
-            | Self::Attaching
-            | Self::Exported(_)
-            | Self::ExportLeaving(_)
-            | Self::ExportKept(_) => None,
+            Self::Exported(exported) => exported.server.fenced(),
+            Self::Unattached | Self::Attaching => None,
+        }
+    }
+    /// Whether this entry still owns a client-visible mount a refused
+    /// detach left in place, which only a later ticket may detach again.
+    pub(super) fn mounted(&self) -> bool {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Ready(_) => true,
+            Self::Exported(_) => true,
+            _ => false,
         }
     }
     /// Maintained observations only: no syscall, SQL job or kernel request.
@@ -262,9 +267,7 @@ impl Kernel {
         match self {
             Self::Unattached => plain(MountPhase::Unattached),
             Self::Attaching => plain(MountPhase::Attaching),
-            Self::Exported(_) | Self::ExportLeaving(_) | Self::ExportKept(_) => {
-                super::nfs::export::block(self).unwrap_or_else(|| plain(MountPhase::Unattached))
-            }
+            Self::Exported(exported) => super::nfs::export::block(exported),
             #[cfg(target_os = "linux")]
             Self::Ready(attached) => {
                 let facts = attached.session.facts();

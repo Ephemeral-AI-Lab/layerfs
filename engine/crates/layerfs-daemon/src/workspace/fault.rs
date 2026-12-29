@@ -20,9 +20,12 @@ pub enum FaultPoint {
     TeardownClose = 3,
     /// Refuse a real FUSE mount before publishing Ready, keeping its session.
     AttachStillMounted = 4,
+    /// Inside `Mounted::request`: one kernel request panics.
+    ExportRequest = 5,
 }
 
-static ARMED: [AtomicBool; 5] = [
+static ARMED: [AtomicBool; 6] = [
+    AtomicBool::new(false),
     AtomicBool::new(false),
     AtomicBool::new(false),
     AtomicBool::new(false),

@@ -84,11 +84,7 @@ impl Service {
         Ok(match &binding.kernel {
             Kernel::Ready(attached) => Some(attached.session.observer()),
             Kernel::Leaving(leaving) => Some(leaving.observer.clone()),
-            Kernel::Unattached
-            | Kernel::Attaching
-            | Kernel::Exported(_)
-            | Kernel::ExportLeaving(_)
-            | Kernel::ExportKept(_) => None,
+            Kernel::Unattached | Kernel::Attaching | Kernel::Exported(_) => None,
         })
     }
 }

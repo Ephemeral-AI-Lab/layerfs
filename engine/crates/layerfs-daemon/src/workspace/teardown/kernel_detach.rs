@@ -8,12 +8,9 @@ use super::super::{
     registry::bound_mut,
     Failure, Service,
 };
+use super::forced::STILL_MOUNTED;
 use layerfs_fuse::mount::AbortWrite;
 use layerfs_protocol::daemon::{AbortDisposition, ControlCode, MountPhase, WorkspaceToken};
-
-/// Phase returned when a FUSE mount still appears in `/proc/self/mountinfo`
-/// after detach was attempted.
-pub(super) const STILL_MOUNTED: &str = "unmount:still_mounted";
 
 pub(super) fn still_mounted_refusal(detail: String) -> Failure {
     Failure::Kernel(Box::new(KernelFailure {

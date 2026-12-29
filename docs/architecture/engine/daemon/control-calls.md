@@ -32,7 +32,7 @@ Service.entries: Mutex<BTreeMap<WorkspaceId, Entry>>
   Entry::Binding                 a Mount in progress (Busy to others)
   Entry::Bound(Binding)
     kernel:    Unattached | Attaching | Ready | Leaving
-               | Exported | ExportLeaving | ExportKept      (NFS)
+               | Exported                                  (NFS)
     workspace: Arc<BoundWorkspace>    snapshot: BranchSnapshot
     activity:  Idle | Committing | Closing | Attaching
                | Uncertain | LocalFailure
@@ -47,7 +47,7 @@ Service.entries: Mutex<BTreeMap<WorkspaceId, Entry>>
 | Mount checks, inside the lock, that no entry exists and capacity remains, then inserts `Entry::Binding` | [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
 | The registry is the sole authority for which kernel connection an entry owns | [`kernel.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/kernel.rs) |
 | A Commit whose captured reader or operation owner could not be released leaves `LocalFailure`; nothing later is admitted past it | [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
-| An admitted operation (`Commit`, `Attach`, NFS export, `DetachRevoked`) holds a `CustodyGuard` and NFS teardown before `detach` completes holds an `ExportGuard`; `Commit` records any known publication immediately after `run` so unwinding during invalidation or post-run steps transitions `Committing` to `LocalFailure` + `published` instead of `Uncertain`, while unwinding `ExportGuard` retains the live export at `TeardownStage::Detach` (`detached = false`) and other `Leaving`/`ExportLeaving` panics settle out of active (`Busy`) state | [`registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs), [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs), [`custody.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/custody.rs) |
+| An admitted operation (`Commit`, `Attach`, NFS export, `DetachRevoked`) holds a `CustodyGuard`; `Commit` records any known publication immediately after `run` so unwinding during invalidation or post-run steps transitions `Committing` to `LocalFailure` + `published` instead of `Uncertain`. NFS teardown works on a clone of the entry's `Exported`, so one that unwinds leaves the live export in the entry, revoked, and the entry `Uncertain`; a `Leaving` panic settles out of active (`Busy`) state | [`registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs), [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs), [`custody.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/custody.rs) |
 | A poisoned registry authorizes no further product operation | [`failure.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/failure.rs) |
 
 ## Mount and Attach
@@ -137,7 +137,12 @@ Workspace's `Uncertain` activity does not make Hello's `store_session`
 
 The NFS route (always on macOS; `route = nfs` on Linux) shares the
 registry, Workspace calls and Store steps with FUSE; only the kernel half
-differs. NFS can keep a failed client detach in `ExportKept`.
+differs. The entry keeps its `Exported` from Attach until the export is
+stopped and its engine mount revoked: a client detach that is not established
+leaves it there, revoked, and answers `unmount:still_mounted`. An NFS call
+that panics fences its export (every later call answers `NFS3ERR_IO`),
+revokes its Workspace's publication and breaks that Workspace alone
+([NFS](../kernel-routes/nfs.md#a-call-that-panics)).
 
 | Step | NFS route | Source |
 | --- | --- | --- |
@@ -223,9 +228,14 @@ and returns `Held`, joining pending workers before revoking kernel references,
 closing the overlay, reader and Store intent.
 
 For NFS the daemon runs the forced client helper once and verifies the mount
-table even after a zero exit. It retains the export in `ExportKept` when the
-outcome cannot be established. The helper rules below determine whether a later
-explicit unmount may retry the detach.
+table even after a zero exit. When the detach cannot be established it keeps
+the export in the entry, revoked, marks the entry `Uncertain` and answers
+`unmount:still_mounted`: `Failed` when a later ticketed unmount of the same
+generation may ask the helper again, `Unknown` when it may not. The helper
+rules below decide which. After a confirmed detach the export's threads are
+joined within `ExportServingConfig::drain_wait` (`DRAIN_WAIT`, 5 s); any still
+running are joined on `layerfs-retire`, which answers `Held` and keeps the
+generation charged (its Store intent included) until they end.
 
 | `ForcedFacts` field | Values | Meaning |
 | --- | --- | --- |
@@ -249,7 +259,7 @@ after export shutdown.
 | Rule | Source |
 | --- | --- |
 | The abort write uses the connection's own control, bound from the daemon's `fusectl` tree at Attach. A failed bind prevents Ready and starts attach cleanup. On detach, FUSE writes the bound control once when available, stops service and attempts lazy detach even if the write failed | [`forced.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/forced.rs), [`startup/serving.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/serving.rs), [FUSE teardown](../kernel-routes/fuse.md) |
-| NFS uses `umount -f` on macOS and `umount -f -l` on Linux and verifies the mount table even on exit status zero. A failed lazy detach cannot be established from the mount table. Only a retained export with its receipt, a recorded abort and a refused detach whose helper returned its own exit status admits another attempt (`ExportKept::restartable`). A timeout or signal leaves the outcome uncertain | [NFS](../kernel-routes/nfs.md), [custody.rs](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/custody.rs) |
+| NFS uses `umount -f` on macOS and `umount -f -l` on Linux and verifies the mount table even on exit status zero. A failed lazy detach cannot be established from the mount table. Only a refused detach whose helper returned its own exit status records `Retirement::retry` and admits another attempt with a fresh ticket of the same generation. A timeout or signal leaves the outcome unknown: `unmount:still_mounted` answers `Unknown`, and a later unmount is refused `Unknown` at `force:admission` before any helper runs | [NFS](../kernel-routes/nfs.md), [export.rs](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs) |
 | A helper past `KILL` and `REAP_WAIT` enters the retained queue, whose one background thread reaps and records its exit (shared with the macOS driver's `umount -f`). Its bound is one thread and 64 recorded exits, not time: a child whose exit never comes keeps that thread polling for as long as the custody lasts, because a deadline would drop the only handle that can reap it. For tests only, `ExportServingConfig` adds `mount_table`, `reap_wait` and `helper_wait`, and `ExportServing::reaped_helpers` reads observed exits | [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs), [`process/retained.rs`](../../../../engine/crates/layerfs-os/src/process/retained.rs) |
 | An uncertain Commit remains unknown unless the original publisher supplies a definite result. Unmount never republishes | [Force](#force) |
 | On the NFS route the force helper is the abort | [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs) |
@@ -261,7 +271,7 @@ after export shutdown.
 | --- | --- | --- |
 | `Rejected(code, detail)` | `ControlRefusal`, phase `admission` | [`failure.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/failure.rs) |
 | `Kernel(KernelFailure)` | Its code and stable phase (`attach:mount`, `unmount:still_mounted`, `mount:ending` (`Busy`: the daemon decided its idle ending; start another), `workspace:broken` (`Failed`, the detail is the cause; [above](#broken-workspaces)), ...), detail at most 2 048 bytes | [`failure.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/failure.rs), [`receipts.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/receipts.rs) |
-| `Retained(TeardownCustody)` | NFS keeps the export, detach evidence and forced facts (`ExportKept::restartable`). The daemon decides whether an explicit retry can proceed (`force_admitted`) | [Export](#export) |
+| `Retained(TeardownCustody)` | Kept in the shared contract until it is removed with `TeardownStage` and `Reply::Retained`; neither route produces it (FUSE and NFS answer `unmount:still_mounted`) | [Export](#export) |
 | `History`, `Commit`, `Bind`, `Owner`, `Workspace` | `Busy`, `HeadMoved` (with `MovedState`), `Missing`, `Capacity`, `Invalid`, `Failed` or `Unknown`; a known publication travels in `published` | [`failure.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/failure.rs) |
 | `Poisoned` | `Unknown`, phase `registry` | same |
 | `After { cause, original }` | The original success is kept beside the later failure | [`receipts.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/receipts.rs) |

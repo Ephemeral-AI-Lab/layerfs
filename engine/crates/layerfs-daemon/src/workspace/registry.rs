@@ -4,9 +4,7 @@ use super::{
     Failure, Success,
 };
 use layerfs_history::{BranchSnapshot, CommitOutcome, WorkspaceId};
-use layerfs_protocol::daemon::{
-    Activity, CommitKnowledge, ControlCode, MountPhase, TeardownStage, WorkspaceToken,
-};
+use layerfs_protocol::daemon::{Activity, CommitKnowledge, ControlCode, WorkspaceToken};
 use layerfs_store_service::{
     store::{BoundWorkspace, Store},
     Owner, OwnerClient,
@@ -41,8 +39,8 @@ pub(crate) struct Retirement {
     /// consumes the staged knowledge. Internal closes can finish inline.
     pub(crate) ticket: u64,
     pub(crate) staged: Option<CommitKnowledge>,
-    /// A revoked FUSE session still owns the mount. Only force may retry it.
-    #[cfg(target_os = "linux")]
+    /// A revoked FUSE session or NFS export still owns the mount after
+    /// `unmount:still_mounted`. Only a later ticket may detach it again.
     pub(crate) retry: Option<CommitKnowledge>,
     pub(crate) detached: Option<Box<layerfs_protocol::daemon::Reply>>,
     pub(crate) failure: Option<String>,
@@ -148,13 +146,7 @@ impl Binding {
             {
                 return Some(layerfs_protocol::daemon::RELEASE_PENDING.into());
             }
-            let retryable = match &self.kernel {
-                #[cfg(target_os = "linux")]
-                Kernel::Ready(_) => retired.retry.is_some(),
-                Kernel::ExportKept(kept) => kept.restartable(),
-                _ => false,
-            };
-            if retryable {
+            if retired.retry.is_some() && self.kernel.mounted() {
                 return Some(layerfs_protocol::daemon::DETACH_RETRYABLE.into());
             }
             if retired.staged.is_some() {
@@ -597,28 +589,7 @@ impl Service {
             binding.kernel = Kernel::Unattached;
             binding.target = None;
         }
-        if matches!(binding.kernel, Kernel::ExportLeaving(_)) {
-            let Kernel::ExportLeaving(leaving) =
-                std::mem::replace(&mut binding.kernel, Kernel::Attaching)
-            else {
-                unreachable!();
-            };
-            let stage = if matches!(leaving.phase, MountPhase::Draining) {
-                TeardownStage::Revoke
-            } else {
-                TeardownStage::Detach
-            };
-            binding.kernel = Kernel::ExportKept(Box::new(super::nfs::custody::ExportKept {
-                ready: Some(leaving.ready),
-                stage,
-                detail: "export teardown panicked".into(),
-                work: Some(leaving.work),
-                exported: None,
-                evidence: Box::new("export teardown panicked"),
-                forced: None,
-                helper_ended: false,
-            }));
-        }
+        // An NFS export stays in the entry as it was: nothing to move back.
         if matches!(binding.work, Work::Commit(_) | Work::Mount) {
             binding.retain_custody();
         }

@@ -24,6 +24,10 @@ use layerfs_protocol::daemon::{DetachDisposition, ForcedFacts, MountPhase};
 use std::sync::Arc;
 
 const ADMISSION: &str = "force:admission";
+/// Phase of a detach that did not establish the mount gone: a FUSE mount
+/// still in `/proc/self/mountinfo`, or an NFS client unmount that did not
+/// detach. The mount stays with the entry, revoked.
+pub(crate) const STILL_MOUNTED: &str = "unmount:still_mounted";
 
 fn refused(code: ControlCode, phase: &'static str, detail: &'static str) -> Failure {
     Failure::Kernel(Box::new(KernelFailure {
@@ -35,17 +39,15 @@ fn refused(code: ControlCode, phase: &'static str, detail: &'static str) -> Fail
 }
 
 /// Decide fresh admission under the registry lock, before revocation.
-/// Retained custody takes precedence even over an active mount.
-fn fresh_commit(value: &Binding, token: WorkspaceToken) -> Result<CommitKnowledge, Failure> {
-    let leaving = || {
-        refused(
-            ControlCode::Busy,
-            ADMISSION,
-            "terminal unmount already admitted",
-        )
-    };
+/// An unknown Attach outcome takes precedence even over an active mount.
+fn fresh_commit(value: &Binding) -> Result<CommitKnowledge, Failure> {
     match &value.kernel {
-        Kernel::ExportKept(kept) => Err(Failure::Retained(Box::new(kept.custody(token)))),
+        // Its mount helper was killed at its deadline: no unmount helper runs.
+        Kernel::Exported(exported) if !exported.settled => Err(refused(
+            ControlCode::Unknown,
+            ADMISSION,
+            "original Attach outcome retained",
+        )),
         _ if matches!(value.work, Work::Mount) => Err(refused(
             ControlCode::Busy,
             ADMISSION,
@@ -61,8 +63,11 @@ fn fresh_commit(value: &Binding, token: WorkspaceToken) -> Result<CommitKnowledg
         // Logical release needs no abort. NFS aborts by forced client unmount.
         Kernel::Unattached | Kernel::Exported(_) => Ok(value.closing_commit()),
         #[cfg(target_os = "linux")]
-        Kernel::Leaving(_) => Err(leaving()),
-        Kernel::ExportLeaving(_) => Err(leaving()),
+        Kernel::Leaving(_) => Err(refused(
+            ControlCode::Busy,
+            ADMISSION,
+            "terminal unmount already admitted",
+        )),
     }
 }
 
@@ -143,10 +148,7 @@ impl Service {
             Some(retired) if retired.staged.is_some() => {
                 latest(retired.staged.as_ref().expect("staged"))
             }
-            #[cfg(target_os = "linux")]
-            Some(retired)
-                if retired.retry.is_some() && matches!(value.kernel, Kernel::Ready(_)) =>
-            {
+            Some(retired) if retired.retry.is_some() && value.kernel.mounted() => {
                 latest(retired.retry.as_ref().expect("retryable"))
             }
             Some(retired) => match &value.kernel {
@@ -156,11 +158,13 @@ impl Service {
                 {
                     value.closing_commit()
                 }
-                Kernel::ExportKept(kept) if kept.restartable() => {
-                    latest(&kept.forced.as_ref().expect("restartable").commit)
-                }
-                Kernel::ExportKept(kept) => {
-                    return Err(Failure::Retained(Box::new(kept.custody(token))))
+                // A client unmount whose outcome is unknown is never resent.
+                Kernel::Exported(_) if matches!(value.work, Work::Broken { .. }) => {
+                    return Err(refused(
+                        ControlCode::Unknown,
+                        ADMISSION,
+                        "forced client unmount outcome unknown",
+                    ))
                 }
                 _ => {
                     return Err(refused(
@@ -170,13 +174,10 @@ impl Service {
                     ))
                 }
             },
-            None => fresh_commit(value, token)?,
+            None => fresh_commit(value)?,
         };
         let retired = value.revoke();
-        #[cfg(target_os = "linux")]
-        {
-            retired.retry = None;
-        }
+        retired.retry = None;
         retired.ticket = ticket;
         retired.staged = Some(commit);
         Ok(ticket)

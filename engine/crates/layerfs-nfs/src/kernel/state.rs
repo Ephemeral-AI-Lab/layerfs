@@ -348,6 +348,11 @@ impl Kernel {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
     }
+    /// Stops this export's engine fence for good: every acquiring request
+    /// call returns `Fenced`, also from a wait it was already in.
+    pub(crate) fn stop_fence(&self) {
+        self.fence.stop();
+    }
     /// Keeps a failed mutation's remaining custody.
     pub(crate) fn retain(&self, failure: MutationFailure) {
         self.retained

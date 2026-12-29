@@ -61,6 +61,14 @@ impl Tickets {
             }
         }
     }
+    /// The call panicked before its reply: every ticket stays owned, kept
+    /// with the export's retained failures, and nothing is released.
+    pub(crate) fn retain(self, kernel: &Kernel) {
+        for mutation in self.0 {
+            let reason = io::Error::other("its call panicked before the reply");
+            kernel.retain(mutation.retain(reason.into()));
+        }
+    }
 }
 
 /// The settable attributes of `sattr3`. Access time is accepted and not
