@@ -111,8 +111,6 @@ gh pr create --repo <owner>/<repo> --head <task> --base main --title '<title>' -
   change needs neither.
 - Without write access, push to your fork and pass
   `--head <your login>:<task>`.
-- A new feature (`feat`) change must patch `HISTORY.md` with a concise entry
-  under `New feature log` before opening the pull request.
 - Upstream merges it, by its own rule. Never push to upstream's `main`
   yourself. Then [sync `main`](#sync-main-from-upstream).
 

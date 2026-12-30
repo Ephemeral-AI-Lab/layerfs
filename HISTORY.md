@@ -21,6 +21,9 @@ first:
 
 ## Archived root AGENTS.md (commit `4fd233cf2`)
 
+**Not current.** Everything below is the old guide, kept word for word, its
+"Current general guide" banner included. Follow [AGENTS.md](AGENTS.md).
+
 # AGENTS.md
 
 > **Status:** Current general guide.

@@ -64,7 +64,7 @@ Do not revive, extend, or restore any retired item (details and provenance in
 - v0.1.6 reference (`reference-v0.1.6-final`) and `core/docs/` (`af2ad92bce`; link by pinned URL only).
 - `layerfs-server`, host-mediated SDK runtime, standalone HTML/TUI pages (`dsh-layerfs` owns the UI; `dsh-layerfs-demo` is disabled).
 - Firecracker, Microsandbox and SSH machines.
-- `fs-bench-pro` is frozen and left broken; exclude it from builds and never adapt it. Benchmarks live in [layerfs-benchmark](https://github.com/Ephemeral-AI-Lab/layerfs-benchmark); only small PR scripts live in `perf/`.
+- `fs-bench-pro` is frozen and left broken: do not edit, build, run, repair or adapt it without an explicit owner instruction, and leave it out of workspace builds and checks. Benchmarks live in [layerfs-benchmark](https://github.com/Ephemeral-AI-Lab/layerfs-benchmark); only small PR scripts live in `perf/`.
 - The removed Commit producer-count env var (one producer per Commit holds by [construction](docs/architecture/engine/commit/construction.md)). Run `python3 -B tools/check_product_boundary.py --retired-names` before every commit; any finding blocks.
 - Archived prompts/research (e.g. Stage 0–6, `#303`) select no algorithm or scope unless the task asks for them.
 
@@ -77,7 +77,7 @@ Do not revive, extend, or restore any retired item (details and provenance in
   unsynced.
 - **Durable execution is disabled indefinitely.** Do not execute or fall back
   to it; report it as `NOT_RUN — disabled by owner until explicit reauthorization`.
-- Normal COMMIT sets `wal_autocheckpoint=0`; the writing session's thread
+- A Normal COMMIT does not checkpoint (`wal_autocheckpoint=0`); the writing session's thread
   checkpoints off the commit path
   ([SQLite checkpoints](docs/architecture/engine/store/sqlite.md#checkpoints)).
 - PostgreSQL Stores have no profile; default `synchronous_commit` is `local`
@@ -145,9 +145,10 @@ Details: [Where each call runs](docs/architecture/control/README.md#where-each-c
 - **One database per Store, single writer, short lane hold:** No sharding,
   second DB, concurrent-writer engine or external objects. Serialize writes
   via SQLite's single-writer rule, Linux directory lock, in-process admission
-  queue and publication lane (head check, merge, publish). Heavy work stays
-  outside the lane; reads never take it; lane work must not scale with tree,
-  history or Branch count.
+  queue and publication lane (head check, merge and publish as one step). These
+  locks stay. Heavy work stays outside the lane; reads never take it; lane
+  work must not scale with tree, history or Branch count. Optimize the
+  uncontended Commit and keep contention correct and bounded.
 
 ## Read first
 
@@ -165,14 +166,17 @@ Details: [Where each call runs](docs/architecture/control/README.md#where-each-c
 
 **Keep every Branch as the record.** Do not remove task, probe, measurement,
 build or plumbing Branches, and do not run `store compact`, unless the owner
-asks. Commit intended changes before unmounting; clean up only non-record
-scratch (containers, volumes). Removed Branches are soft-removed with no
-restore call and their names stay taken.
+asks. Commit intended changes before unmounting your Workspaces, and remove
+only your own containers, volumes and other scratch, never another agent's. A
+new step takes a fresh Branch name: removed Branches are soft-removed with no
+restore call and their names stay taken; restoring one in the Store's
+database is the owner's.
 
 ## GitHub issue assignment
 
 1. Read the parent issue's full sub-issue tree (incl. nested) and record each
-   issue's sprint, release label and parent.
+   issue's sprint, release label and parent. A blocker or related issue is in
+   scope only if it is in that tree or the user explicitly includes it.
 2. Apply requested changes to parent and sub-issues unless told otherwise
    (**Track** field for sprints; target release label replacing old one);
    preserve unrelated fields and parent links.
@@ -203,7 +207,7 @@ Full rules: [measurement workflow](docs/policy/agent-measurement-policy.md).
 
 **`perf/` exception:** Compare two builds with 3 fixed alternating pairs
 (report median and every pair) after a `main`-vs-`main` noise check;
-reviewers may run one copy check (never replacing the author's numbers); 2 min
+each reviewer may run it once, on a copy (never replacing the author's numbers); 2 min
 cap instead of 15 s. Rule 1 still applies; no reruns for better numbers.
 
 ## 4. Code, build and docs
@@ -211,9 +215,13 @@ cap instead of 15 s. Rule 1 still applies; no reruns for better numbers.
 - **One attempted operation.** No automatic retry, busy handler,
   refresh/reprepare or failed-operation replay. Sole exception: SQLite write
   `BEGIN IMMEDIATE` waits up to 1 s total while busy under the writer lane.
+  Readiness waits are not retries. Preserve exact failure, uncertainty and
+  custody: no guessed resend, deletion or success.
 - **Test timeout: 120 s max.** Build with `--no-run` first, then run each
   selection under an explicit ≤120 s wall timeout. Hitting it is a `FAILED`
-  hang: diagnose before rerunning and report. Write bounded waits only.
+  hang: diagnose before rerunning and report. Write bounded waits only. Never
+  leave a test running, background it to wait it out or wrap it in a repeat
+  loop.
 - **Scope tests to the diff** during iteration; run full covering checks once
   at final identity ([test speed](docs/develop/test-speed.md)).
 - **Flaky tests hold nothing.** Failures also on `main` or unreachable by the
@@ -224,8 +232,11 @@ cap instead of 15 s. Rule 1 still applies; no reruns for better numbers.
 - **No CI.** Only the `triage` workflow runs (labels/comments, never code).
   Verify changed scope locally ([product checks](engine/AGENTS.md#checks-and-completion),
   [tools/run_tests.py](tools/run_tests.py),
-  [tools/ci/test_store_ext4.sh](tools/ci/test_store_ext4.sh)).
-- **Refactors delete tricky tests** rather than nursing them; keep/move only
+  [tools/ci/test_store_ext4.sh](tools/ci/test_store_ext4.sh)). The pre-push
+  gate stays retired; restore no equivalent wrapper.
+- **Refactors delete tricky tests** (they drive a removed route, internal type
+  or retired model, or need scaffolding the new design lacks) rather than
+  nursing them; keep/move only
   cheap checks of surviving behaviour. Re-cover still-valid contracts on the
   new code, list deleted tests, and never weaken a surviving assertion.
 - **Dependencies:** No new dependency when an existing crate covers it. No
@@ -234,17 +245,19 @@ cap instead of 15 s. Rule 1 still applies; no reruns for better numbers.
 - **Build the current product:** Preserve unrelated work, platform cfgs and
   ARM64 inputs in [.cargo/config.toml](.cargo/config.toml).
 - **Real guarantees only:** No `fsync`/`fdatasync`/`sync_data`/`sync_all` or
-  space pre-reservation on disposable Workspace backing.
+  space pre-reservation on disposable Workspace backing. Memory hints are not
+  evidence of resident bounds.
 - **Independent E2E runs** own their Stores, homes, containers and traces.
 - **Source shape:** New production files obey the 999-line and 200-line
   `lib.rs`/`mod.rs` ceilings in
   [engine guide](engine/AGENTS.md#production-file-size-and-responsibility).
 - **Docs and `HISTORY.md`:** Update affected architecture/API docs in the same
   commit ([architecture doc update policy](docs/policy/architecture-doc-update.md)).
+  Keep proposal, research, implemented and measured claims distinct.
   **Every new feature change (`feat`) must patch [HISTORY.md](HISTORY.md) with
   a concise entry recording the change.** Format changed Python tools with
   Ruff (`ruff.toml`).
-- **PRs:** Submit a fresh `Agent review report` for the current head before
+- **PRs:** Contributors submit a fresh `Agent review report` for the current head before
   maintainer review ([code review policy](docs/policy/code-review.md)).
   Docs-only PRs are exempt from code review, agent report and review record;
   owner-only docs still need owner approval.
@@ -258,7 +271,8 @@ cap instead of 15 s. Rule 1 still applies; no reruns for better numbers.
 Record nonblank, non-comment first-party production LOC before, after and
 signed delta (first parent vs. staged/committed tree; exclude tests,
 fixtures, tools, docs, manifests, lockfiles, third-party and generated files).
-Recompute after amend/rebase. Keep method identical both sides; label
+Recompute after amend/rebase. Use `tools/production_loc.py --detail`; never
+estimate. Several commits give one block each, plus one for the range. Keep method identical both sides; label
 relocation, duplication and retirement honestly. For the retired reference,
 always write
 `reference absent (retired R9c; last counted 65,417 at tree 498dd1917812)`.

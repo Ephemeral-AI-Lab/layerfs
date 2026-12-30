@@ -54,7 +54,7 @@ what you found:
 - the `Agent review report` is for another commit, leaves a finding open that
   [holds the change](classify.md#a-finding), has a finding without a class, or
   misses a [test the change asks for](tests.md);
-- a `feat` change lacks a patch entry in `HISTORY.md` under `New feature log`;
+- a `feat` change in the `layerfs` repository lacks a patch entry in `HISTORY.md` under `New feature log`;
 - a `perf` change has no `perf/` script;
 - something its [type page](../contribute-to-layerfs/SKILL.md#pick-the-type)
   lists under **Bring** is missing;

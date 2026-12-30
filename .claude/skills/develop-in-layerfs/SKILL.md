@@ -284,8 +284,6 @@ Repeat 2 and 3 until it passes, then [deliver](references/deliver.md) and
   meant to change.
 - `workspace list --by <caller>` is empty.
 - `home doctor` reports no error you caused.
-- For a new feature (`feat`) change, `HISTORY.md` has a concise patch entry
-  under `New feature log`.
 - Your report names the LayerFS build you worked with (`layerfs --version`).
 
 ## Where the details are
