@@ -49,6 +49,14 @@ handled by the shared engine. Unconfirmed recording after publication
 returns `Unresolved` with the known Commit. Reopening checks private
 records under pinned parents, compares the locator and authority, and
 resolves the named main Branch and genesis in the live catalog.
+
+On a new Init, the [Windows controller](../../../../control/crates/layerfs-store/src/backend/sqlite/windows_project.rs)
+pins the source path before resolving it and keeps those handles through
+recording. The controller root and the source must be disjoint. This
+protects both Home and the private session records beside it. An
+existing verified project with the original folder string can still
+reopen without importing the source again.
+
 Both records require the current format. An active operation or recorded
 leftovers block admission. A Store records its creation SQLite version,
 which can differ from a later project add. For that local add the two

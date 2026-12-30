@@ -134,7 +134,7 @@ struct Local {
     binding: Vec<u8>,
     cursor: [u8; 32],
     _record: Record,
-    _store: Store,
+    store: Store,
 }
 
 impl Local {
@@ -181,7 +181,7 @@ impl Local {
             binding,
             cursor,
             _record: pin,
-            _store: store,
+            store,
         })
     }
 }

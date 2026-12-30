@@ -47,6 +47,26 @@ fn local_store_files() {
     let original = identity(&path).unwrap();
     let owner = Store::open(&path).unwrap();
     drop(guard);
+
+    let input = home.join("source files");
+    let child = input.join("目录");
+    fs::create_dir(&input).unwrap();
+    fs::create_dir(&child).unwrap();
+    fs::write(child.join("note"), b"preserved").unwrap();
+    let pinned = owner.pin_init_source(&child).unwrap();
+    let moved = home.join("moved-input");
+    assert!(fs::rename(&input, &moved).is_err());
+    assert!(fs::rename(&child, &moved).is_err());
+    assert!(!moved.try_exists().unwrap());
+    assert_eq!(fs::read(child.join("note")).unwrap(), b"preserved");
+    assert!(owner.pin_init_source(&home.join("redirect")).is_err());
+    assert!(owner
+        .pin_init_source(&input.join("..").join("target"))
+        .is_err());
+    drop(pinned);
+    fs::rename(&input, &moved).unwrap();
+    assert_eq!(fs::read(moved.join("目录/note")).unwrap(), b"preserved");
+    println!("CHECK pinned source and ancestors, rejected junction and relative components");
     assert!(Directory::fresh(&path).is_err());
     assert!(fs::rename(&path, dir.join("moved")).is_err());
     let initial = owner.sidecars().unwrap();

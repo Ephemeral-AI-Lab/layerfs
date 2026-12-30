@@ -349,3 +349,51 @@ fn inconsistent_local_records() {
     );
     println!("CHECK six isolated records retained, no repair or service startup");
 }
+
+#[test]
+#[ignore = "fresh private NTFS controller, CLI and SQLite Normal"]
+fn private_controller_is_outside_the_importable_tree() {
+    let temp = new_root();
+    let (root, _head) = provision(&temp);
+    let home = disk::root::home(Some(&root)).unwrap();
+    let protected = root.join("windows-nfs");
+    fs::create_dir(&protected).unwrap();
+    let inside = home.join("input");
+    fs::create_dir(&inside).unwrap();
+
+    // A source beside Home can contain protected session records.
+    // An empty folder must be rejected there, even before any are written.
+    let alternate = temp.join("CONTROLLER").join("WINDOWS-NFS");
+    for p in [&protected, &alternate, &inside, &root, &temp] {
+        cli(
+            &root,
+            &["project", "init", "store/newname", p.to_str().unwrap()],
+            Some("Unsupported"),
+        );
+        assert!(!paths::project_dir(&home, "store", "newname")
+            .try_exists()
+            .unwrap());
+    }
+    assert!(fs::read_dir(&protected).unwrap().next().is_none());
+    assert!(fs::read_dir(&inside).unwrap().next().is_none());
+
+    // A common spelling prefix is not an ancestor. The refusals consumed
+    // neither the project name nor the ability to start another acquisition.
+    let sibling = temp.join("controller-extra");
+    fs::create_dir(&sibling).unwrap();
+    let extra = cli(
+        &root,
+        &[
+            "project",
+            "init",
+            "store/newname",
+            sibling.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(extra.get_text("outcome"), Some("created"));
+    assert!(!extra.get_bool("unchanged"));
+    let project = ProjectRef::parse("store/newname").unwrap();
+    installed(&home, &project).unwrap();
+    println!("CHECK refused controller descendants, case alias and ancestors, accepted a separate sibling");
+}

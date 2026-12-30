@@ -196,6 +196,38 @@ pub(super) fn verify(home: &Path, project: &ProjectRef, local: &Local) -> Result
     Ready::load(home, project, local).map(drop)
 }
 
+// The local Store and its record already pin the controller ancestors.
+// Resolve only after pinning the source without following reparse points.
+// Keep the source chain until Init returns, including project recording.
+fn pin_input(local: &Local, home: &Path, source: &Path) -> Result<Vec<std::fs::File>> {
+    let unavailable = || refused("Unavailable", "cannot read the project source or Store");
+    let pins = local.store.pin_init_source(source).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::InvalidInput {
+            refused(
+                "Unsupported",
+                "use a local source folder on the Store drive",
+            )
+        } else {
+            unavailable()
+        }
+    })?;
+    // Session records are siblings of Home in the current layout.
+    // A legacy home named directly is its own protected directory.
+    let controller = home
+        .parent()
+        .filter(|parent| disk::root::home_in(parent) == home)
+        .unwrap_or(home);
+    let protected = std::fs::canonicalize(controller).map_err(|_| unavailable())?;
+    let input = std::fs::canonicalize(source).map_err(|_| unavailable())?;
+    if input.starts_with(&protected) || protected.starts_with(&input) {
+        return Err(refused(
+            "Unsupported",
+            "keep the project source and the private LayerFS root separate",
+        ));
+    }
+    Ok(pins)
+}
+
 /// Add an empty Windows directory as a new local project. Reopening
 /// requires the same source spelling and verified project history.
 pub fn init(home: &Path, project: &ProjectRef, folder: &str, timeout: Option<i64>) -> Outcome {
@@ -239,6 +271,7 @@ pub fn init(home: &Path, project: &ProjectRef, folder: &str, timeout: Option<i64
             "this project already has a different source",
         ));
     }
+    let _pinned = pin_input(&local, home, &source)?;
     let request = AddRequest {
         source,
         store: selection(&local.file),

@@ -67,7 +67,10 @@ source folder outside it on that same disk. The root and descendants
 must grant inheritable full access only to this user and optionally
 SYSTEM. Never change a shared directory to meet this precondition.
 [Store admission](../../engine/store/sqlite.md) checks identity and
-permissions without changing them.
+permissions without changing them. A new project refuses a source that
+contains the controller root or is inside it, including the session
+directory beside Home. [The CLI test](../../../../api/crates/layerfs-api/tests/windows_workspace/local.rs)
+also accepts a sibling with a common name prefix.
 
 With both paths prepared, use a non-elevated PowerShell session. These
 sample paths must be replaced with the caller's own private locations.
