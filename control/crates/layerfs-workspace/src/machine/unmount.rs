@@ -173,7 +173,7 @@ fn unmount_inner(
         (value, _) => value?,
     };
     if current != first {
-        let latest = current.ok_or_else(|| refused("Unknown", "unmount changed"))?;
+        let latest = current.ok_or_else(|| unmount_guard::missing_receipt(&state, target))?;
         return unmount_guard::repeat(&unmount_guard::project_witness(latest));
     }
     if let (Some(value), None) = (&projected, target) {
@@ -313,6 +313,9 @@ fn unmount_inner(
         let cleanup = unmount_guard::cleanup(&state, token, deadline);
         let saved = unmount_guard::settled(&attempt, cleanup.as_ref().err());
         if let Err(error) = cleanup.and(saved) {
+            return unmount_guard::cleanup_failure(outcome, error);
+        }
+        if let Err(error) = unmount_guard::forget_finished(&state, token) {
             return unmount_guard::cleanup_failure(outcome, error);
         }
     }

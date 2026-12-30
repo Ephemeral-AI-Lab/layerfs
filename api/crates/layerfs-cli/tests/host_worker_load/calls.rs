@@ -83,7 +83,7 @@ fn callers_queued_behind_slow_calls_wait_past_the_hello_deadline() {
 fn a_caller_behind_a_wedged_worker_is_refused_before_sending() {
     // §11: a caller that gets no hello within its bound is refused
     // `Unavailable` naming the load, and nothing was sent. The bound is
-    // three times the ready wait, shortened here to 2 s.
+    // three times the ready wait, shortened here to 1 s.
     let home = proof::create();
     let mut worker = home.start();
     // read only once this worker is up, or the CLI would start its own
@@ -102,7 +102,7 @@ fn a_caller_behind_a_wedged_worker_is_refused_before_sending() {
         .args(["file", "read", "shop/api", "main", "/hello", "--json"])
         .env("LAYERFS_ROOT", crate::root::root_of(&home.paths.home))
         .env("LAYERFS_CALLER", crate::fixture::CALLER)
-        .env("LAYERFS_TEST_HOST_READY_MS", "2000")
+        .env("LAYERFS_TEST_HOST_READY_MS", "1000")
         .env_remove("LAYERFS_TRACE")
         .env_remove("LAYERFS_TRACE_STEP")
         .stdin(Stdio::null())
@@ -132,11 +132,11 @@ fn a_caller_behind_a_wedged_worker_is_refused_before_sending() {
     assert_eq!(refusal.get_text("error"), Some("Unavailable"), "{text}");
     let message = refusal.get_text("message").unwrap_or_default();
     assert!(
-        message.contains("no call thread was free within 6 s"),
+        message.contains("no call thread was free within 3 s"),
         "{text}"
     );
     assert!(message.contains("no operation was sent"), "{text}");
-    assert!(waited >= Duration::from_secs(6), "{waited:?}");
+    assert!(waited >= Duration::from_secs(3), "{waited:?}");
     // The resumed worker serves the next call.
     proof::assert_reads(proof::spawn_reads(&home, 1, false));
     home.drain();

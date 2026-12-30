@@ -74,7 +74,7 @@ pub fn repeat_completed(
     }
     let token = discovery::token_of(binding)?;
     let file = super::record(&state, token);
-    let Some(_lease) = lease(&file.with_extension("unmount-lock"), true)? else {
+    let Some(_lease) = lease(&file, true)? else {
         return Ok(answer);
     };
     let wait = Duration::from_secs(2);
@@ -134,12 +134,7 @@ pub fn join(state: &SandboxState, token: WorkspaceToken, deadline: Instant) -> O
             Ok(Some(value)) => return super::repeat(&value),
             Err(error) if error.code == "Busy" => {}
             Err(error) => return Err(error),
-            Ok(None) => {
-                return Err(refused(
-                    "Unknown",
-                    "unmount ended without a terminal receipt",
-                ))
-            }
+            Ok(None) => return Err(super::missing_receipt(state, Some(token))),
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -162,10 +157,9 @@ pub fn prune(state: &SandboxState) -> Result<()> {
         let Some(id) = file.file_stem().and_then(|name| name.to_str()) else {
             continue;
         };
-        let lock = file.with_extension("unmount-lock");
         // A repeat can own the lease during Status. Still charge this Store's
         // receipt, but never probe or unlink it without exclusive ownership.
-        let owner = lease(&lock, true)?;
+        let owner = lease(&file, true)?;
         let Some(value) = observed(&file)? else {
             continue;
         };
@@ -193,8 +187,7 @@ pub fn prune(state: &SandboxState) -> Result<()> {
             outstanding += 1;
             continue;
         }
-        std::fs::remove_file(&file).map_err(failed)?;
-        std::fs::remove_file(lock).map_err(failed)?;
+        super::remove_files(&file)?;
     }
     if outstanding >= state.workspaces {
         return Err(refused("Capacity", "Workspace cleanup is still pending"));
@@ -214,8 +207,7 @@ pub(crate) struct Retired {
 impl Retired {
     /// Only after the recorded daemon has stopped and its owner was deleted.
     pub(crate) fn collect(self) -> Result<()> {
-        std::fs::remove_file(&self.file).map_err(failed)?;
-        std::fs::remove_file(self.file.with_extension("unmount-lock")).map_err(failed)
+        super::remove_files(&self.file)
     }
 }
 
@@ -243,7 +235,7 @@ pub(crate) fn retired_by(directory: &Path, store: &str) -> Result<Vec<Retired>> 
         {
             continue;
         }
-        let guard = lease(&file.with_extension("unmount-lock"), true)?
+        let guard = lease(&file, true)?
             .ok_or_else(|| refused("Busy", "Workspace cleanup still running"))?;
         if observed(&file)?.as_ref() != Some(&value) {
             return Err(refused("Busy", "Workspace receipt changed during cleanup"));

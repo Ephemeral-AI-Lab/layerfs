@@ -311,7 +311,7 @@ impl Service {
         let workspace = {
             let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
             let value = bound(&entries, token)?;
-            if value.retirement.is_some() || value.activity() == Activity::Closing {
+            if value.retirement.is_some() {
                 return Err(Failure::Rejected(ControlCode::Busy, "Workspace is closing"));
             }
             value.workspace.clone()
@@ -427,7 +427,7 @@ impl Service {
     /// and the Store's producer handle returns its kept ordinals. One that
     /// waits for a silent Store connection holds no other's
     /// ([`Store::close_workspaces`]).
-    pub(crate) fn close_bound(&self) {
+    pub fn close_bound(&self) {
         // A live Commit owns its capture even across application shutdown,
         // and an admitted teardown owns the only close. Drop kernel receipts
         // and targets outside the registry mutex.
@@ -585,7 +585,7 @@ impl Service {
     }
 
     pub(super) fn guard_custody<T>(&self, token: WorkspaceToken, run: impl FnOnce() -> T) -> T {
-        let mut custody = CustodyGuard::arm(self, token);
+        let mut custody = UnwindGuard::custody(self, token);
         let outcome = run();
         custody.disarm();
         outcome
@@ -612,48 +612,49 @@ impl Service {
     }
 }
 
-/// An unsettled Commit may hand back only its own activity. After
-/// revocation it must leave the terminal operation's custody untouched.
-pub(super) struct CommitGuard<'a> {
-    pub service: &'a Service,
-    pub token: WorkspaceToken,
-    pub armed: bool,
-}
-
-impl Drop for CommitGuard<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            self.service.finish_retirement(self.token);
-        }
-    }
-}
-
-/// Restores retained/uncertain custody when an admitted operation unwinds
-/// before settling its registry entry.
-pub(super) struct CustodyGuard<'a> {
+/// The one unwind guard for admitted Workspace operations: an unsettled
+/// Commit hands its generation back to retirement; any other admitted
+/// operation restores its retained custody.
+pub(super) struct UnwindGuard<'a> {
     service: &'a Service,
     token: WorkspaceToken,
-    armed: bool,
+    mode: GuardMode,
 }
 
-impl<'a> CustodyGuard<'a> {
-    pub(super) fn arm(service: &'a Service, token: WorkspaceToken) -> Self {
+enum GuardMode {
+    Disarmed,
+    Retirement,
+    Custody,
+}
+
+impl<'a> UnwindGuard<'a> {
+    pub(super) fn retirement(service: &'a Service, token: WorkspaceToken) -> Self {
         Self {
             service,
             token,
-            armed: true,
+            mode: GuardMode::Retirement,
+        }
+    }
+
+    pub(super) fn custody(service: &'a Service, token: WorkspaceToken) -> Self {
+        Self {
+            service,
+            token,
+            mode: GuardMode::Custody,
         }
     }
 
     pub(super) fn disarm(&mut self) {
-        self.armed = false;
+        self.mode = GuardMode::Disarmed;
     }
 }
 
-impl Drop for CustodyGuard<'_> {
+impl Drop for UnwindGuard<'_> {
     fn drop(&mut self) {
-        if self.armed {
-            self.service.recover_custody(self.token);
+        match self.mode {
+            GuardMode::Disarmed => {}
+            GuardMode::Retirement => self.service.finish_retirement(self.token),
+            GuardMode::Custody => self.service.recover_custody(self.token),
         }
     }
 }

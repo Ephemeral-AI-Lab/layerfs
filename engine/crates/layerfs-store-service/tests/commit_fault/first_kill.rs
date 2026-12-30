@@ -5,13 +5,12 @@
 //! connect (a hold inside a connection's startup kills that backend as
 //! soon as its key data arrives). The held replies and the server's last
 //! words are delivered once the backend is gone (`support/fault_sweep.rs`
-//! states the invariants). A run takes its turn of every step of every
-//! distinct message (`LAYERFS_TEST_TURN`), five runs all of them. Needs
-//! `LAYERFS_TEST_POSTGRES_URL`; NOT_RUN without it.
+//! states the invariants). It takes the listed steps (`Take::Listed`).
+//! Needs `LAYERFS_TEST_POSTGRES_URL`; NOT_RUN without it.
 use crate::fault_proxy;
 use crate::fault_sweep;
 
-use fault_proxy::Fault;
+use fault_proxy::{Fault, Take};
 use fault_sweep::{Flight, Positions};
 
 #[test]
@@ -20,6 +19,7 @@ fn the_backend_killed_at_any_message_of_a_first_commit() {
         "kill_first",
         Fault::HoldKill,
         Flight::First,
-        Positions::Turn,
+        Positions::Steps,
+        Take::Listed,
     );
 }

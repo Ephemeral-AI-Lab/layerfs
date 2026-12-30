@@ -635,6 +635,12 @@ fn revocation_checks_tokens_and_detach_reports_pending_cleanup() {
     loop {
         match client.call(Request::Status(token)).unwrap() {
             Reply::Status(_) if std::time::Instant::now() < deadline => std::thread::yield_now(),
+            // the last request may still hold the Workspace's files
+            Reply::Refused(value)
+                if value.code == ControlCode::Busy && std::time::Instant::now() < deadline =>
+            {
+                std::thread::yield_now()
+            }
             Reply::Refused(value) => {
                 assert_eq!(value.code, ControlCode::Missing, "{value:?}");
                 assert_eq!(value.phase, "admission");

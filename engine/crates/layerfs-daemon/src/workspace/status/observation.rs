@@ -15,7 +15,6 @@ impl Service {
             .find_map(|entry| match entry {
                 super::super::registry::Entry::Bound(value)
                     if value.retirement.is_none()
-                        && value.activity() != layerfs_protocol::daemon::Activity::Closing
                         && value
                             .mount_status()
                             .ready

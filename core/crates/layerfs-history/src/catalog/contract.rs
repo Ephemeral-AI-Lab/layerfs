@@ -563,6 +563,15 @@ pub trait HistoryCatalog: Send + Sync {
         Err(crate::error::HistoryError::Unsupported("lost replies"))
     }
 
+    /// This catalog for the call that registered the intent `holder`, its
+    /// label. Each write that publishes through it reads that label in its own
+    /// write transaction, and one no longer live (released, uncertain or `done`)
+    /// refuses `Conflict` before anything is written. The default refuses: a
+    /// catalog that registers labels has to read them too.
+    fn held(&self, _holder: [u8; 16]) -> HistoryResult<Box<dyn HistoryCatalog>> {
+        Err(crate::HistoryError::Unsupported("held catalog"))
+    }
+
     /// Publishes one saved candidate as a Commit against the expected Branch
     /// head in one write transaction. A moved head is `HeadMoved` unless the
     /// request forces an overwrite. UpToDate compares the current root.

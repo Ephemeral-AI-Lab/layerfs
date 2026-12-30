@@ -11,7 +11,7 @@ use crate::chain_count_script::{
     climb, emptied, evicted, made_again, none, random, randoms, Alone, DEEP, KINDS, TABLED,
 };
 use crate::chains::{empty, url, Store};
-use crate::turn::this_turn;
+use crate::take::Take;
 use layerfs_history::HistoryCatalogConfig;
 use layerfs_persistence::{
     PersistenceConfig, SqliteAcquisitionSchema, SqliteHandles, SqlitePersistenceProfile,
@@ -78,17 +78,21 @@ fn both(kinds: usize) -> impl Iterator<Item = (usize, bool)> {
 #[test]
 fn postgresql_a_chain_past_its_cap_is_counted_as_stored() {
     let run = |alone, (kind, captured), _: &dyn Fn(u64)| climb(alone, kind, captured);
-    none(on_postgresql("climb", this_turn("climb", both(KINDS)), run));
+    let runs = Take::Whole.of("climb", both(KINDS));
+    none(on_postgresql("climb", runs, run));
 }
 #[test]
 fn postgresql_a_save_made_again_counts_as_stored() {
     let run = |alone, (kind, captured), _: &dyn Fn(u64)| made_again(alone, kind, captured);
-    none(on_postgresql("again", this_turn("again", both(DEEP)), run));
+    let runs = Take::Whole.of("again", both(DEEP));
+    none(on_postgresql("again", runs, run));
 }
-/// Every place of a walk. Plain Saves and captured ones take turns, so that
-/// chunks and leaves, whose walks have nine places, have each both ways.
+/// The places of a walk. Plain Saves and captured ones alternate, so that
+/// chunks and leaves, whose walks have nine places, have each both ways when every
+/// step runs.
 fn emptied_everywhere(role: usize) {
-    let run = |alone, role: usize, _: &dyn Fn(u64)| emptied(alone, TABLED[role], 0..18);
+    let run =
+        |alone, role: usize, _: &dyn Fn(u64)| emptied(alone, TABLED[role], 0..18, Take::Listed);
     none(on_postgresql(&format!("emptied_{role}"), [role], run));
 }
 #[test]
@@ -107,14 +111,14 @@ fn postgresql_a_table_emptied_within_a_walk_of_leaves() {
 #[test]
 fn postgresql_a_memo_smaller_than_the_chains_counts_as_stored() {
     let run = |alone, kind, _: &dyn Fn(u64)| evicted(alone, kind);
-    let kinds = this_turn("evicted", [4, 8, 9, 10]);
+    let kinds = Take::Whole.of("evicted", [4, 8, 9, 10]);
     none(on_postgresql("evicted", kinds, run));
 }
 /// All the kinds, Saves refused and made again, and handles kept and new.
 #[test]
 fn sqlite_random_histories_count_as_stored() {
     let run = |seed| on_sqlite(|alone| random(alone, seed, None));
-    randoms("sqlite", 0..12, run);
+    randoms("sqlite", 0..12, Take::Whole, run);
 }
 #[test]
 fn postgresql_random_histories_count_as_stored() {
@@ -122,7 +126,7 @@ fn postgresql_random_histories_count_as_stored() {
         return;
     }
     let run = |alone, seed, disturb: &dyn Fn(u64)| random(alone, seed, Some(disturb));
-    randoms("postgresql", 0..12, |seed| {
+    randoms("postgresql", 0..12, Take::Listed, |seed| {
         on_postgresql("random", [seed], run)
     });
 }

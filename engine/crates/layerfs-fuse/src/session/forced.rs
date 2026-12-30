@@ -6,15 +6,9 @@ use crate::mount;
 use std::sync::atomic::Ordering;
 
 impl KernelSession {
-    /// The abort control bound at attach is still held, unused.
-    pub fn abort_bound(&self) -> bool {
-        self.abort.is_some()
-    }
-
     /// Performs the connection's single abort write (when a `fusectl` control
     /// is bound) and unconditionally stops request service.
-    pub(super) fn abort_and_stop(&mut self) {
-        self.forced_attempted = true;
+    fn abort_and_stop(&mut self) {
         if let Some(control) = self.abort.take() {
             let written = mount::abort(&control);
             drop(control);

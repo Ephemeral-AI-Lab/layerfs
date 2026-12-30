@@ -25,8 +25,8 @@
 #[allow(dead_code)]
 mod adversary;
 #[allow(dead_code)]
-#[path = "../../../../../core/crates/layerfs-storage/tests/support/turn.rs"]
-mod turn;
+#[path = "../../../../../core/crates/layerfs-storage/tests/support/take.rs"]
+mod take;
 #[path = "../support/verify/core.rs"]
 #[allow(dead_code)]
 mod verify768;
@@ -41,6 +41,7 @@ use adversary::{
     apply, commit, seed_tree, verdict, write, Kind, Node, Op, Service, TestStore, Tree, Verdict,
 };
 use layerfs_store_service::store::BoundWorkspace;
+use take::Take;
 use verify768x::{alloc, sqlite};
 use verify768y::Lost;
 
@@ -224,7 +225,13 @@ fn run(store: &TestStore, lost: &mut Lost, name: &str, shape: Shape, k: Option<i
 /// trigger refuses packs of an earlier and of the last publication.
 const BIG: Shape = Shape::Plain { files: 4_200 };
 
-fn sweep(store: &TestStore, tag: &str, shape: Shape, ks: std::ops::RangeInclusive<i64>) {
+fn sweep(
+    store: &TestStore,
+    tag: &str,
+    shape: Shape,
+    ks: std::ops::RangeInclusive<i64>,
+    take: Take,
+) {
     let kind = store.kind;
     let mut lost = Lost::default();
     lost.closed_point(store, "init");
@@ -243,7 +250,7 @@ fn sweep(store: &TestStore, tag: &str, shape: Shape, ks: std::ops::RangeInclusiv
     }
     let mut refused = 0;
     let ks = ks.filter(|k| *k <= clean.packs_inserted.max(1));
-    for k in turn::this_turn(tag, ks) {
+    for k in take.of(tag, ks) {
         let outcome = run(store, &mut lost, &format!("{tag}-k{k}"), shape, Some(k));
         if matches!(outcome.verdict, Verdict::Refused(_)) {
             refused += 1;
@@ -263,14 +270,20 @@ fn sweep(store: &TestStore, tag: &str, shape: Shape, ks: std::ops::RangeInclusiv
 fn sqlite_big_change_fails_in_each_batch() {
     adversary::tmp();
     let store = TestStore::sqlite("y-fs-big", SEED);
-    sweep(&store, "big", BIG, 1..=99);
+    sweep(&store, "big", BIG, 1..=99, Take::Listed);
 }
 
 #[test]
 fn sqlite_raced_merge_save_fails() {
     adversary::tmp();
     let store = TestStore::sqlite("y-fs-race", SEED);
-    sweep(&store, "race", Shape::Raced { files: 40 }, 1..=99);
+    sweep(
+        &store,
+        "race",
+        Shape::Raced { files: 40 },
+        1..=99,
+        Take::Whole,
+    );
 }
 
 /// The PostgreSQL sweep of a big change in two halves (each under the
@@ -281,7 +294,7 @@ fn postgres_big_change_fails_in_early_batches() {
     let Some(store) = TestStore::postgres("y-fs-big-a", SEED) else {
         return;
     };
-    sweep(&store, "big", BIG, 1..=4);
+    sweep(&store, "big", BIG, 1..=4, Take::Listed);
 }
 
 #[test]
@@ -290,7 +303,7 @@ fn postgres_big_change_fails_in_late_batches() {
     let Some(store) = TestStore::postgres("y-fs-big-b", SEED) else {
         return;
     };
-    sweep(&store, "big", BIG, 5..=99);
+    sweep(&store, "big", BIG, 5..=99, Take::Listed);
 }
 
 #[test]
@@ -299,5 +312,11 @@ fn postgres_raced_merge_save_fails() {
     let Some(store) = TestStore::postgres("y-fs-race", SEED) else {
         return;
     };
-    sweep(&store, "race", Shape::Raced { files: 40 }, 1..=99);
+    sweep(
+        &store,
+        "race",
+        Shape::Raced { files: 40 },
+        1..=99,
+        Take::Listed,
+    );
 }

@@ -560,6 +560,11 @@ impl SpillStack {
         Ok(())
     }
 
+    /// The entries on top that are in memory, the last one popped first.
+    pub(crate) fn held(&self) -> &[Vec<u8>] {
+        &self.top
+    }
+
     pub(crate) fn pop(&mut self, spill: &Spill<'_>) -> ContentResult<Option<Vec<u8>>> {
         if self.top.is_empty() {
             if let Some(slot) = self.slots.pop() {
