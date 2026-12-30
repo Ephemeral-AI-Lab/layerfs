@@ -18,6 +18,17 @@ use layerfs_store_service::{
 use std::{cell::Cell, fs, path::Path};
 use support::{Fixture, Work};
 
+#[cfg(windows)]
+#[path = "windows_search.rs"]
+mod windows_search;
+#[cfg(windows)]
+use windows_search::populated;
+
+#[cfg(not(windows))]
+fn populated(label: &str, build: impl FnOnce(&Path) -> usize) -> Fixture {
+    Fixture::new(label, build)
+}
+
 /// The work of one search that finds nothing.
 fn search(fixture: &Fixture, method: &str, pattern: &str, path: &str) -> Work {
     let call = || {
@@ -40,7 +51,7 @@ fn search(fixture: &Fixture, method: &str, pattern: &str, path: &str) -> Work {
 
 #[test]
 fn a_demand_of_a_search_holds_one_folder_or_sixty_four_texts() {
-    let fixture = Fixture::new("sdk-search-demands", |source| {
+    let fixture = populated("sdk-search-demands", |source| {
         for (folder, files) in [("few", 16), ("many", 64)] {
             fs::create_dir(source.join(folder)).unwrap();
             for n in 0..files {
@@ -104,7 +115,7 @@ fn walk(fixture: &Fixture, path: &str, names: usize) -> Vec<(usize, bool)> {
 
 #[test]
 fn exclusions_leave_later_siblings_after_an_inclusive_resume() {
-    let fixture = Fixture::new("walk-excluded-resume", |source| {
+    let fixture = populated("walk-excluded-resume", |source| {
         folder(source, "a", 2, 1) + folder(source, "b", 1, 1) + folder(source, "c", 1, 1)
     });
     let store = &fixture.service.store;
@@ -152,7 +163,7 @@ fn nested_resume_preserves_lookup_failures_under_an_exclusion() {
         }
     }
 
-    let fixture = Fixture::new("walk-nested-resume", |source| {
+    let fixture = populated("walk-nested-resume", |source| {
         1 + folder(source, "a/nested", 2, 1) + folder(source, "b", 1, 1)
     });
     let store = &fixture.service.store;
@@ -227,7 +238,7 @@ fn a_wide_walk_skips_hidden_pages_across_the_marker_index_threshold() {
         }
     }
 
-    let fixture = Fixture::new("walk-hidden-ahead", |source| {
+    let fixture = populated("walk-hidden-ahead", |source| {
         folder(source, "a", 6, 1)
             + folder(source, "b", 1, 1)
             + folder(source, "c", 1, 1)
@@ -326,7 +337,7 @@ fn folder(source: &Path, path: &str, files: usize, length: usize) -> usize {
 fn a_wide_walk_makes_no_demand_for_the_folders_ahead_alone() {
     const FOLDERS: usize = 12;
     const FILES: usize = 400;
-    let fixture = Fixture::new("sdk-walk-demands", |source| {
+    let fixture = populated("sdk-walk-demands", |source| {
         let mut made = 4 + folder(source, "one/a0", FILES, 25);
         for n in 0..FOLDERS {
             made += folder(source, &format!("many/a{n:02}"), FILES, 25);
@@ -357,7 +368,7 @@ fn a_wide_walk_makes_no_demand_for_the_folders_ahead_alone() {
 /// asks as often as if no folder came after it.
 #[test]
 fn a_wide_walk_in_a_folder_of_three_levels_makes_no_demand_for_others() {
-    let fixture = Fixture::new("sdk-walk-levels", |source| {
+    let fixture = populated("sdk-walk-levels", |source| {
         let mut made = 2;
         for (path, behind) in [("last", 0), ("deep", 4)] {
             made += folder(source, &format!("{path}/a0"), 1, 25);
@@ -382,7 +393,7 @@ fn a_wide_walk_in_a_folder_of_three_levels_makes_no_demand_for_others() {
 #[test]
 fn a_wide_walk_reads_no_more_than_1024_names_ahead_at_once() {
     const FOLDERS: usize = 24;
-    let fixture = Fixture::new("sdk-walk-ahead", |source| {
+    let fixture = populated("sdk-walk-ahead", |source| {
         let folders = (0..FOLDERS).map(|n| folder(source, &format!("many/a{n:02}"), 100, 25));
         1 + folders.sum::<usize>()
     });

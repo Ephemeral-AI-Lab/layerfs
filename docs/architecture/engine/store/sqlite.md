@@ -119,6 +119,16 @@ exercise Normal creation and reopen, writer release on both seal outcomes,
 refusal before compaction work, and intact and malformed status records.
 Each retains its own files and requires no permission changes.
 
+The Windows [search demand fixtures](../../../../engine/crates/layerfs-store-service/tests/filesystem/windows_search.rs)
+need a fresh, private NTFS temporary directory. They start with the same
+[empty project](../../../../engine/crates/layerfs-store-service/tests/support/windows_namespace.rs)
+as the saved namespace test. They apply the generated directories and
+regular files in [Project Init order](../../../../engine/crates/layerfs-project/src/import/scan.rs)
+on a temporary Branch, publish it and open a fresh Store reader before
+making the shared assertions. This exercises reads from
+a saved Layer. It does not qualify importing a populated Windows folder.
+The seed Store and its first overlay remain in the isolated test root.
+
 ## Schema
 
 ```text
