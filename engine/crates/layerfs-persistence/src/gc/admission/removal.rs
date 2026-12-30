@@ -56,7 +56,7 @@ fn admit(
     let found = settle_dead(
         tx,
         query(tx, statement, scope)?,
-        postgres,
+        super::sweep::schema(provider),
         owners,
         &mut place,
     )?;
@@ -67,12 +67,14 @@ fn admit(
 }
 
 /// `branch.remove`: scan the Branch scope and write the marker in one write
-/// transaction.
+/// transaction. With `holder`, the call's registered label, each read of the
+/// Branch reads that label, and one no longer live refuses there.
 pub(crate) fn remove_branch(
     provider: &HistoryProvider,
     branch: BranchId,
     removed_ms: i64,
     intent: &GcIntent,
+    holder: Option<[u8; 16]>,
 ) -> HistoryResult<()> {
     // `admit_ran` is set only after the pre-admission Branch read passed and
     // the pair is stored; the failure-path sweep is gated on it, never on
@@ -81,7 +83,8 @@ pub(crate) fn remove_branch(
     let mut scan: Option<(&'static str, Vec<Param>)> = None;
     let result = provider.write(|tx| {
         let owners = OwnerView::now();
-        let record = branch::branch(tx, branch)?.ok_or(HistoryError::Missing(Missing::Branch))?;
+        let record =
+            branch::branch_at(tx, branch, holder)?.ok_or(HistoryError::Missing(Missing::Branch))?;
         let pair = (
             ALL_BRANCH,
             params![
@@ -102,7 +105,7 @@ pub(crate) fn remove_branch(
             (3, branch.as_slice()),
             pair,
         )?;
-        crate::history::graph::removal::mark_branch_removed(tx, branch, removed_ms)
+        crate::history::graph::removal::mark_branch_removed(tx, branch, removed_ms, holder)
     });
     if result.is_err() && admit_ran {
         if let Some((key, params)) = scan.take() {
@@ -113,12 +116,15 @@ pub(crate) fn remove_branch(
 }
 
 /// `project.delete`: the same-home retry classification, then admission and
-/// the marker in one write transaction.
+/// the marker in one write transaction. With `holder`, the call's registered
+/// label, the read of a live stack reads that label, and one no longer live
+/// refuses there; a retired or absent project answers as before.
 pub(crate) fn delete_stack(
     provider: &HistoryProvider,
     stack: LayerStackId,
     deleted_ms: i64,
     intent: &GcIntent,
+    holder: Option<[u8; 16]>,
 ) -> HistoryResult<GcDeletion> {
     // The scan binds the Stack record's name (`$2`), which a re-derivation
     // from the intent cannot carry (an unnamed `project_removal_from_id`
@@ -134,7 +140,7 @@ pub(crate) fn delete_stack(
                 deleted_ms: recorded,
             });
         }
-        let live = layerstack::layer_stack(tx, stack)?;
+        let live = layerstack::layer_stack_at(tx, stack, holder)?;
         let Some(record) = live else {
             return Ok(match layerstack::stack_deleted_ms(tx, stack)? {
                 Some(recorded) => GcDeletion::Retired {
@@ -163,7 +169,7 @@ pub(crate) fn delete_stack(
             (2, stack.as_slice()),
             pair,
         )?;
-        layerstack::mark_stack_deleted(tx, stack, deleted_ms)?;
+        layerstack::mark_stack_deleted(tx, stack, deleted_ms, holder)?;
         Ok(GcDeletion::Marked { deleted_ms })
     });
     if result.is_err() && admit_ran {

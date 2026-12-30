@@ -50,12 +50,18 @@ pub(crate) fn name_column(row: &Row, index: usize) -> HistoryResult<HistoryName>
 
 /// Decodes one stack row: identity, name, scope, profile, head Layer.
 pub(crate) fn stack_row(row: &Row) -> HistoryResult<LayerStackRecord> {
+    stack_row_at(row, 0)
+}
+
+/// Decodes the five stack columns of `row` that start at column `first`,
+/// where they follow other columns, without copying the row.
+pub(crate) fn stack_row_at(row: &Row, first: usize) -> HistoryResult<LayerStackRecord> {
     Ok(LayerStackRecord {
-        id: required(stack_column(row, 0)?, "LayerStack identity")?,
-        name: name_column(row, 1)?,
-        scope: object(row, 2)?,
-        profile: object(row, 3)?,
-        head_layer: required(layer_column(row, 4)?, "Layer identity")?,
+        id: required(stack_column(row, first)?, "LayerStack identity")?,
+        name: name_column(row, first + 1)?,
+        scope: object(row, first + 2)?,
+        profile: object(row, first + 3)?,
+        head_layer: required(layer_column(row, first + 4)?, "Layer identity")?,
     })
 }
 

@@ -115,6 +115,7 @@ or removes it against Store truth (without changing any behavior on reads)
 | `NotFound` | no Store of that name, or no Store file at its path | [`init/sqlite.rs`](../../../../control/crates/layerfs-store/src/data/project/init/sqlite.rs) |
 | `Exists` | the project's entry or its name in the Store exists (raised `NameTaken`) | same |
 | `Busy` | another project is being added to the same Store | same |
+| `Conflict` | the Init's own admission label is no longer live in the Store (`holder label is gone`, `detail` naming the project and phase `init`): nothing is written to the Store, and the call can be made again | same |
 | `Capacity` | worker route: the machine's free disk is below the copy plus headroom | [`init/send.rs`](../../../../control/crates/layerfs-store/src/data/project/init/send.rs) |
 | `Unsupported` | the kernel guard refuses the Store's directory | [`kernel_guard.rs`](../../../../engine/crates/layerfs-store-service/src/store/kernel_guard.rs) |
 | `Failed` | a file or folder of the source could not be read: the message is its path and the reason, and no project is left; or the deadline passed, or another engine failure | [`init/sqlite.rs`](../../../../control/crates/layerfs-store/src/data/project/init/sqlite.rs) |

@@ -573,6 +573,17 @@ pub(crate) mod fault {
             reserve_inodes(request: &ReserveRequest) -> HistoryResult<Reservation>;
         }
 
+        // It registers on the real provider, so a publication it holds is
+        // the provider's own (layerfs-project#471).
+        forward! {
+            commit_branch_held(request: &CommitRequest, holder: [u8; 16]) -> HistoryResult<CommitOutcome>;
+            add_layer_held(request: &AddLayerRequest, root: layerfs_content::ObjectId, holder: [u8; 16]) -> HistoryResult<AddLayerOutcome>;
+            merge_held(request: &BranchMergeRequest, existing: bool, holder: [u8; 16]) -> HistoryResult<BranchSnapshot>;
+            initialize_layerstack_held(request: &StackInitialization, holder: [u8; 16]) -> HistoryResult<LayerStackRecord>;
+            gc_remove_branch_held(branch: BranchId, removed_ms: i64, intent: &GcIntent) -> HistoryResult<()>;
+            gc_delete_stack_held(stack: LayerStackId, deleted_ms: i64, intent: &GcIntent) -> HistoryResult<GcDeletion>;
+        }
+
         fn gc_register(&self, intent: &GcIntent) -> HistoryResult<()> {
             if self.fail_register {
                 return Err(HistoryError::UnknownOutcome);

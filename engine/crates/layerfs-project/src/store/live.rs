@@ -187,7 +187,14 @@ pub(crate) fn add_with_stop(
             },
             timer,
             Arc::clone(&counters),
-            |stack| history.initialize_project(stack, request.branch, request.branch_name.clone()),
+            |stack, holder| {
+                history.initialize_project_with_holder(
+                    stack,
+                    request.branch,
+                    request.branch_name.clone(),
+                    holder,
+                )
+            },
         )
         .map_err(refused_acquisition)?;
         counters.step(InitStep::Seal);

@@ -370,8 +370,10 @@ fn beside_held_lane<T: Send>(
 }
 
 /// The finding #10 barrier guards publication's head check and existence
-/// probe, which never read `gc_intent`: a mount's register and its owner's
-/// release no longer wait for another session's held publication lane.
+/// probe. A publication reads `gc_intent` too since layerfs-project#471, its
+/// own label by primary key inside its transaction, which no register or
+/// release waits for: a mount's register and its owner's release still do
+/// not wait for another session's held publication lane.
 #[test]
 fn mount_register_and_release_do_not_wait_for_a_held_lane() {
     let Some(url) = url() else { return };

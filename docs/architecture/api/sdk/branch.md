@@ -231,7 +231,7 @@ the final publish holds it.
 
 | Refusal | When | Next |
 | --- | --- | --- |
-| `Conflict` | conflicting paths: nothing is changed, and `conflicts` lists them (a `/.lww` rule holding a `#` after whitespace, whose note is then part of its pattern, is named in the message and in `lwwComments`); or `branch`'s head is not `--expected`, with `commit` naming the head | merge again from the head |
+| `Conflict` | conflicting paths: nothing is changed, and `conflicts` lists them (a `/.lww` rule holding a `#` after whitespace, whose note is then part of its pattern, is named in the message and in `lwwComments`); or `branch`'s head is not `--expected`, with `commit` naming the head; or the merge's own admission label is no longer live (`holder label is gone`; nothing is changed) | merge again from the head; the call again |
 | `Exists` | the `--into` name is taken | `fix`: the same merge with `--into <into>-2` |
 | `InvalidInput` | merging into `main` without `--into`; the sides share no history (raised `NoMergeBase`); a bad `--units`; an ambiguous prefix (`matches`) | |
 | `NotFound` | `branch` or `from` is missing | |
@@ -305,7 +305,7 @@ main` shows between the new head and `base`. `--expected C` refuses
 
 | Refusal | When | Next |
 | --- | --- | --- |
-| `Conflict` | `main` gained a publication since the fork (without `--force`), or `main`'s head is not `--expected`; `commit` names `main`'s head | merge `main` in and publish again, or `--force` |
+| `Conflict` | `main` gained a publication since the fork (without `--force`), or `main`'s head is not `--expected`; `commit` names `main`'s head; or, for a new Layer, the publication's own admission label is no longer live (`holder label is gone`; nothing written) | merge `main` in and publish again, or `--force`; the call again |
 | `NotFound` | the Branch is missing or is `main`; it has no Commit; `--at` is not in its history (raised `NoCommit`, `NotInHistory`) | |
 | `InvalidInput` | an ambiguous prefix (`matches`) | |
 | `Unknown` | the reply was lost | publish the same Commit again: it answers `unchanged` if it landed |
@@ -348,6 +348,7 @@ Commits and objects stay until a later
 | --- | --- | --- |
 | `InvalidInput` | the Branch is `main` (raised `ReservedName`) | [`families/branch/remove.rs`](../../../../engine/crates/layerfs-store-service/src/families/branch/remove.rs) |
 | `NotFound` | the Branch is missing or already removed | same |
+| `Conflict` | the call's own admission label is no longer live in the Store (`holder label is gone`): the Branch is not removed | the call again |
 | `InUse` | a Workspace of the Branch is mounted, a file write runs on it (`workspace list` does not show one), or a mount hold was left behind (raised `MountsActive`); `fix` is the call again once running writes have ended, then the Workspaces to unmount, then `store repair-mount-holders` for a hold that stays while no other computer mounts the Branch | [`history/gc_admission.rs`](../../../../engine/crates/layerfs-store-service/src/history/gc_admission.rs) |
 | `Busy`, `Unresolved` | another operation holds the Branch, or a gone owner left one uncertain | |
 | `Unknown` | worker route: the answer was lost; it names the Branch | [`unknown.rs`](../../../../control/crates/layerfs-store/src/data/unknown.rs) |

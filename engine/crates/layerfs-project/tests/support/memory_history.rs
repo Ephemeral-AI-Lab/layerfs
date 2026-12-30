@@ -62,6 +62,15 @@ impl HistoryCatalog for MemoryHistory {
         stacks.insert(stack.id, stack.clone());
         Ok(stack)
     }
+    // It registers an Init's intent, so the Init publishes held by it
+    // (layerfs-project#471): the fixture keeps no label to read.
+    fn initialize_layerstack_held(
+        &self,
+        r: &StackInitialization,
+        _holder: [u8; 16],
+    ) -> HistoryResult<LayerStackRecord> {
+        self.initialize_layerstack(r)
+    }
     fn reserve_inodes(&self, r: &ReserveRequest) -> HistoryResult<Reservation> {
         let mut map = self.highwater.lock().unwrap();
         let high = map.entry(r.scope).or_default();

@@ -508,6 +508,17 @@ pub trait HistoryCatalog: Send + Sync {
         request: &StackInitialization,
     ) -> HistoryResult<LayerStackRecord>;
 
+    /// [`Self::initialize_layerstack`] as [`Self::commit_branch_held`] holds
+    /// a Commit: the first read of the stack reads the caller's label. The
+    /// default refuses.
+    fn initialize_layerstack_held(
+        &self,
+        _request: &StackInitialization,
+        _holder: [u8; 16],
+    ) -> HistoryResult<LayerStackRecord> {
+        Err(crate::HistoryError::Unsupported("held Init"))
+    }
+
     /// Creates one Branch sharing the selected ancestry.
     fn fork(&self, request: &ForkRequest) -> HistoryResult<BranchSnapshot>;
 
@@ -569,6 +580,18 @@ pub trait HistoryCatalog: Send + Sync {
     /// Unknown retains the original request; nothing is reread or replayed.
     fn commit_branch(&self, request: &CommitRequest) -> HistoryResult<CommitOutcome>;
 
+    /// [`Self::commit_branch`] for a writer whose mount label `holder`
+    /// registered: the statement that reads the Branch reads that label too,
+    /// and one no longer live refuses `Conflict("holder label is gone")`
+    /// before anything is written. The default refuses.
+    fn commit_branch_held(
+        &self,
+        _request: &CommitRequest,
+        _holder: [u8; 16],
+    ) -> HistoryResult<CommitOutcome> {
+        Err(crate::HistoryError::Unsupported("held Commit"))
+    }
+
     /// Publishes one Commit root as a new Layer against the expected stack head.
     /// The Commit is the Branch's head or one its head holds.
     fn add_layer(&self, request: &AddLayerRequest) -> HistoryResult<AddLayerOutcome>;
@@ -584,6 +607,26 @@ pub trait HistoryCatalog: Send + Sync {
         Err(crate::error::HistoryError::Unsupported(
             "prepared Layer root",
         ))
+    }
+
+    /// [`Self::add_layer_with_root`] as [`Self::commit_branch_held`] holds a
+    /// Commit: the opening epoch read reads the caller's project label. The
+    /// default refuses.
+    fn add_layer_held(
+        &self,
+        _request: &AddLayerRequest,
+        _root: layerfs_content::ObjectId,
+        _holder: [u8; 16],
+    ) -> HistoryResult<AddLayerOutcome> {
+        Err(crate::HistoryError::Unsupported("held Layer"))
+    }
+
+    /// [`Self::add_layer`] for a publication the caller found already
+    /// stored: it rechecks that Layer's provenance and answers `UpToDate`,
+    /// and writes nothing when the pair is gone. The default refuses.
+    fn revalidate_layer(&self, request: &AddLayerRequest) -> HistoryResult<AddLayerOutcome> {
+        let _ = request;
+        Err(crate::HistoryError::Unsupported("revalidate Layer"))
     }
 
     /// Creates a Branch from a merge of two sides, atomically.
@@ -602,6 +645,18 @@ pub trait HistoryCatalog: Send + Sync {
         Err(crate::error::HistoryError::Unsupported(
             "merge into an existing Branch",
         ))
+    }
+
+    /// [`Self::merge_branch`] (`existing` false) or [`Self::merge_into_branch`]
+    /// (true) as [`Self::commit_branch_held`] holds a Commit. The default
+    /// refuses.
+    fn merge_held(
+        &self,
+        _request: &BranchMergeRequest,
+        _existing: bool,
+        _holder: [u8; 16],
+    ) -> HistoryResult<BranchSnapshot> {
+        Err(crate::HistoryError::Unsupported("held merge"))
     }
 
     /// Consumes one checked half-open inode range for a scope.
@@ -762,6 +817,29 @@ pub trait HistoryCatalog: Send + Sync {
         // A provider without admission still writes the marker; the Store
         // service only adds admission where the provider keeps intents.
         self.mark_branch_removed(branch, removed_ms)
+    }
+
+    /// [`Self::gc_remove_branch`] for a call whose intent registered: the
+    /// Branch is read with its label, and one no longer live refuses before
+    /// the admission. The default refuses.
+    fn gc_remove_branch_held(
+        &self,
+        _branch: BranchId,
+        _removed_ms: i64,
+        _intent: &GcIntent,
+    ) -> HistoryResult<()> {
+        Err(crate::HistoryError::Unsupported("held removal"))
+    }
+
+    /// [`Self::gc_delete_stack`] as [`Self::gc_remove_branch_held`] holds
+    /// the call's own intent. The default refuses.
+    fn gc_delete_stack_held(
+        &self,
+        _stack: LayerStackId,
+        _deleted_ms: i64,
+        _intent: &GcIntent,
+    ) -> HistoryResult<GcDeletion> {
+        Err(crate::HistoryError::Unsupported("held deletion"))
     }
 
     /// `project.delete`: admits at project scope and writes the marker in one

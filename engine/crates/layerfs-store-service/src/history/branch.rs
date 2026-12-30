@@ -259,7 +259,7 @@ pub fn merge(store: &Arc<Store>, stack: &LayerStackRecord, request: &Merge<'_>) 
         stack,
         Some(name),
     )?;
-    match merge_inner(store, stack, request) {
+    match merge_inner(store, stack, request, &admission) {
         Ok(value) => {
             admission.release()?;
             Ok(value)
@@ -268,7 +268,12 @@ pub fn merge(store: &Arc<Store>, stack: &LayerStackRecord, request: &Merge<'_>) 
     }
 }
 
-fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) -> Answer {
+fn merge_inner(
+    store: &Arc<Store>,
+    stack: &LayerStackRecord,
+    merge: &Merge<'_>,
+    admission: &super::gc_admission::SharedIntent<'_>,
+) -> Answer {
     let (left, right, message, units) = (merge.left, merge.right, merge.message, merge.units);
     if left == right {
         return Err(invalid("merge takes two different sources"));
@@ -306,6 +311,7 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
         ]),
     ]);
     let catalog = store.history();
+    let write = |request: &BranchMergeRequest| admission.merge(catalog, request, existing);
     let related = catalog.relation(ln, rn).map_err(history)?;
     let newer = match related {
         Relation::LeftHolds => Some((ln, rn)),
@@ -322,10 +328,6 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
         name: name.clone(),
         sides: [(left_side, ln), (right_side, rn)],
         head,
-    };
-    let write = |request: &BranchMergeRequest| match existing {
-        true => catalog.merge_into_branch(request),
-        false => catalog.merge_branch(request),
     };
     let reuse = |node, base, unchanged| -> Answer {
         let (head, root) = if unchanged {
@@ -759,13 +761,13 @@ pub fn publish(
         expected_stack_head: stack.head_layer,
         expected_branch_base: branch.base_layer,
     };
+    // The stored publication is revalidated as it is: no new Layer, so no label.
     let outcome = if catalog
         .published_layer(branch.id, commit)
         .map_err(history)?
         .is_some()
     {
-        // Revalidate the stored publication without preparing another root.
-        catalog.add_layer(&request)
+        catalog.revalidate_layer(&request)
     } else {
         let admission = super::gc_admission::SharedIntent::begin_publication(
             catalog,
@@ -773,7 +775,7 @@ pub fn publish(
             branch.name.as_str(),
         )?;
         let root = publication_root(store, stack, commit)?;
-        let result = catalog.add_layer_with_root(&request, root.0);
+        let result = admission.add_layer(catalog, &request, root.0);
         if result.is_ok() {
             admission.release()?;
         }

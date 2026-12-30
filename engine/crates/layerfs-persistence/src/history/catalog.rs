@@ -17,8 +17,22 @@ impl HistoryProvider {
         branch: BranchId,
         name: HistoryName,
     ) -> HistoryResult<(LayerStackRecord, BranchSnapshot)> {
+        self.initialize_project_with_holder(request, branch, name, None)
+    }
+
+    /// [`Self::initialize_project`] for an Init whose label `holder`
+    /// registered: the transaction's first statement reads that label, and
+    /// one no longer live refuses before the stack or the genesis is visible.
+    /// `None` is an Init on a catalog without admission.
+    pub fn initialize_project_with_holder(
+        &self,
+        request: &StackInitialization,
+        branch: BranchId,
+        name: HistoryName,
+        holder: Option<[u8; 16]>,
+    ) -> HistoryResult<(LayerStackRecord, BranchSnapshot)> {
         self.write(|tx| {
-            let stack = layerstack::initialize_layerstack(tx, request)?;
+            let stack = layerstack::initialize_layerstack(tx, request, holder)?;
             let first = branch::fork(
                 tx,
                 &ForkRequest {
@@ -411,7 +425,15 @@ impl HistoryCatalog for HistoryProvider {
         &self,
         request: &StackInitialization,
     ) -> HistoryResult<LayerStackRecord> {
-        self.write(|tx| layerstack::initialize_layerstack(tx, request))
+        self.write(|tx| layerstack::initialize_layerstack(tx, request, None))
+    }
+
+    fn initialize_layerstack_held(
+        &self,
+        request: &StackInitialization,
+        holder: [u8; 16],
+    ) -> HistoryResult<LayerStackRecord> {
+        self.write(|tx| layerstack::initialize_layerstack(tx, request, Some(holder)))
     }
 
     fn fork(&self, request: &ForkRequest) -> HistoryResult<BranchSnapshot> {
@@ -419,7 +441,7 @@ impl HistoryCatalog for HistoryProvider {
     }
 
     fn mark_stack_deleted(&self, stack: LayerStackId, deleted_ms: i64) -> HistoryResult<()> {
-        self.write(|tx| layerstack::mark_stack_deleted(tx, stack, deleted_ms))
+        self.write(|tx| layerstack::mark_stack_deleted(tx, stack, deleted_ms, None))
     }
 
     fn stack_deleted_ms(&self, stack: LayerStackId) -> HistoryResult<Option<i64>> {
@@ -475,11 +497,19 @@ impl HistoryCatalog for HistoryProvider {
     }
 
     fn commit_branch(&self, request: &CommitRequest) -> HistoryResult<CommitOutcome> {
-        self.write(|tx| commit::commit_branch(tx, request))
+        self.write(|tx| commit::commit_branch(tx, request, None))
+    }
+
+    fn commit_branch_held(
+        &self,
+        request: &CommitRequest,
+        holder: [u8; 16],
+    ) -> HistoryResult<CommitOutcome> {
+        self.write(|tx| commit::commit_branch(tx, request, Some(holder)))
     }
 
     fn add_layer(&self, request: &AddLayerRequest) -> HistoryResult<AddLayerOutcome> {
-        self.write(|tx| layerstack::add_layer(tx, request, None))
+        self.write(|tx| layerstack::add_layer(tx, request, None, None))
     }
 
     fn add_layer_with_root(
@@ -487,19 +517,46 @@ impl HistoryCatalog for HistoryProvider {
         request: &AddLayerRequest,
         root: layerfs_content::ObjectId,
     ) -> HistoryResult<AddLayerOutcome> {
-        self.write(|tx| layerstack::add_layer(tx, request, Some(root)))
+        self.write(|tx| layerstack::add_layer(tx, request, Some(root), None))
+    }
+
+    fn add_layer_held(
+        &self,
+        request: &AddLayerRequest,
+        root: layerfs_content::ObjectId,
+        holder: [u8; 16],
+    ) -> HistoryResult<AddLayerOutcome> {
+        self.write(|tx| layerstack::add_layer(tx, request, Some(root), Some(holder)))
+    }
+
+    fn revalidate_layer(&self, request: &AddLayerRequest) -> HistoryResult<AddLayerOutcome> {
+        self.write(|tx| layerstack::revalidate_layer(tx, request))
     }
 
     fn merge_branch(&self, request: &BranchMergeRequest) -> HistoryResult<BranchSnapshot> {
-        self.write(|tx| merge::merge_branch(tx, request, merge::Into::New))
+        self.write(|tx| merge::merge_branch(tx, request, merge::Into::New, None))
     }
 
     fn merge_into_branch(&self, request: &BranchMergeRequest) -> HistoryResult<BranchSnapshot> {
-        self.write(|tx| merge::merge_branch(tx, request, merge::Into::Existing))
+        self.write(|tx| merge::merge_branch(tx, request, merge::Into::Existing, None))
+    }
+
+    fn merge_held(
+        &self,
+        request: &BranchMergeRequest,
+        existing: bool,
+        holder: [u8; 16],
+    ) -> HistoryResult<BranchSnapshot> {
+        let into = if existing {
+            merge::Into::Existing
+        } else {
+            merge::Into::New
+        };
+        self.write(|tx| merge::merge_branch(tx, request, into, Some(holder)))
     }
 
     fn mark_branch_removed(&self, branch: BranchId, removed_ms: i64) -> HistoryResult<()> {
-        self.write(|tx| super::graph::removal::mark_branch_removed(tx, branch, removed_ms))
+        self.write(|tx| super::graph::removal::mark_branch_removed(tx, branch, removed_ms, None))
     }
 
     fn reserve_inodes(&self, request: &ReserveRequest) -> HistoryResult<Reservation> {
@@ -598,7 +655,22 @@ impl HistoryCatalog for HistoryProvider {
         removed_ms: i64,
         intent: &GcIntent,
     ) -> HistoryResult<()> {
-        super::super::gc::admission::intents::remove_branch(self, branch, removed_ms, intent)
+        super::super::gc::admission::intents::remove_branch(self, branch, removed_ms, intent, None)
+    }
+
+    fn gc_remove_branch_held(
+        &self,
+        branch: BranchId,
+        removed_ms: i64,
+        intent: &GcIntent,
+    ) -> HistoryResult<()> {
+        super::super::gc::admission::intents::remove_branch(
+            self,
+            branch,
+            removed_ms,
+            intent,
+            Some(intent.op_id),
+        )
     }
 
     fn gc_delete_stack(
@@ -607,7 +679,22 @@ impl HistoryCatalog for HistoryProvider {
         deleted_ms: i64,
         intent: &GcIntent,
     ) -> HistoryResult<GcDeletion> {
-        super::super::gc::admission::intents::delete_stack(self, stack, deleted_ms, intent)
+        super::super::gc::admission::intents::delete_stack(self, stack, deleted_ms, intent, None)
+    }
+
+    fn gc_delete_stack_held(
+        &self,
+        stack: LayerStackId,
+        deleted_ms: i64,
+        intent: &GcIntent,
+    ) -> HistoryResult<GcDeletion> {
+        super::super::gc::admission::intents::delete_stack(
+            self,
+            stack,
+            deleted_ms,
+            intent,
+            Some(intent.op_id),
+        )
     }
 
     fn gc_remove_path(
