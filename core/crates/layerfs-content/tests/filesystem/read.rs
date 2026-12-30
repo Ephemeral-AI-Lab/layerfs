@@ -537,6 +537,61 @@ impl AuthenticatedObjects for Keeping<'_> {
 }
 
 #[test]
+fn one_inode_checks_the_shared_batch_before_decoding() {
+    use layerfs_content::filesystem::tree::entries::TreeTable;
+    use std::sync::Arc;
+
+    struct Replies {
+        root: ObjectId,
+        count: usize,
+        called: Cell<bool>,
+    }
+
+    impl AuthenticatedObjects for Replies {
+        fn read_canonical_batch(&self, _: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+            panic!("expected the shared batch override")
+        }
+
+        fn read_canonical_shared(&self, _: ObjectId) -> ContentResult<Arc<Vec<u8>>> {
+            panic!("expected a batch even for one serial")
+        }
+
+        fn read_canonical_shared_batch(
+            &self,
+            ids: &[ObjectId],
+        ) -> ContentResult<Vec<Arc<Vec<u8>>>> {
+            assert_eq!(ids, &[self.root]);
+            assert!(!self.called.replace(true));
+            // Malformed pages must not hide a wrong reply count.
+            Ok((0..self.count).map(|_| Arc::default()).collect())
+        }
+    }
+
+    let (session, _, serials) = wide(1);
+    let table = TreeTable::open(&session.store, FilesystemRootId(session.root)).unwrap();
+    for returned in [0, 2] {
+        let reader = Replies {
+            root: table.table.root,
+            count: returned,
+            called: Cell::new(false),
+        };
+        assert_eq!(
+            table.value(&reader, 0),
+            Err(ContentError::InvalidRecord("inode serial"))
+        );
+        assert!(!reader.called.get());
+        assert_eq!(
+            table.value(&reader, serials[0]),
+            Err(ContentError::BatchCardinality {
+                requested: 1,
+                returned,
+            })
+        );
+        assert!(reader.called.get());
+    }
+}
+
+#[test]
 fn concurrent_point_and_batch_hits_share_the_warm_inode_pages() {
     use layerfs_content::filesystem::tree::entries::TreeTable;
 

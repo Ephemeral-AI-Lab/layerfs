@@ -478,19 +478,18 @@ impl StoreRecord {
             .with(LAST_OP, op.last_op(outcome, at_ms))
     }
 
-    /// Clears `last_op` when it names `call`, preserving any `last_op` from a
-    /// different operation.
-    pub(crate) fn clear_last_op_for(self, call: &str) -> Self {
-        match self.field(LAST_OP).and_then(|v| v.get_text("name")) {
-            Some(name) if name == call => self.without(LAST_OP),
-            _ => self,
-        }
+    pub(crate) fn last_op_is(&self, call: &str) -> bool {
+        self.field(LAST_OP).and_then(|v| v.get_text("name")) == Some(call)
     }
 
-    /// Drops `op` and clears `last_op` when it names `call`, preserving any
-    /// `last_op` from a different operation.
+    /// Keep the history of a different operation.
     pub(crate) fn finish_op(self, call: &str) -> Self {
-        self.without(op::FIELD).clear_last_op_for(call)
+        let record = self.without(op::FIELD);
+        if record.last_op_is(call) {
+            record.without(LAST_OP)
+        } else {
+            record
+        }
     }
 
     /// Refuses a lease or a Store call while a live process holds an exclusive

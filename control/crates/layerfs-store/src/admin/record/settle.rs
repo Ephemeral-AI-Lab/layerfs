@@ -5,7 +5,7 @@ use crate::admin::record::intent;
 use crate::admin::record::store::{self, StoreRecord};
 use layerfs_home::disk;
 use layerfs_home::record::intent::Op;
-use layerfs_home::record::settle::{self as core, Decision, Reach};
+use layerfs_home::record::settle::{self as core, Reach};
 use layerfs_home::reply::outcome::refused;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
@@ -168,11 +168,12 @@ fn stopped(record: &StoreRecord, op: &Op) -> Result<StoreRecord> {
     }
 }
 
-fn resolved<T>(decision: Decision<T>, reach: Reach) -> Result<Option<T>> {
-    match decision {
-        Decision::CannotTell(_) if reach == Reach::Records => Ok(None),
-        Decision::CannotTell(error) | Decision::Live(error) => Err(error),
-        Decision::Before(value) | Decision::After(value) => Ok(Some(value)),
+/// A records-only probe leaves unreadable evidence in place. An explicit
+/// call needs the original refusal. A live operation always refuses.
+pub(crate) fn unresolved(reach: Reach, error: SdkRefusal) -> Result<Option<StoreRecord>> {
+    match reach {
+        Reach::Records => Ok(None),
+        Reach::Calls => Err(error),
     }
 }
 
@@ -210,18 +211,15 @@ fn recover(
     // Engine maintenance owns its result. Only the locked compare and
     // publication are shared with the operations that leave copies behind.
     let next = match op.name() {
-        intent::COMPACT if !close => resolved(
-            crate::admin::maintenance::compact::recover(home, &read, &op, reach)?,
-            reach,
-        )?,
-        intent::UPGRADE if !close => resolved(
-            crate::admin::maintenance::upgrade::recover(home, &read, &op, reach)?,
-            reach,
-        )?,
+        intent::COMPACT if !close => {
+            crate::admin::maintenance::compact::recover(home, &read, &op, reach)?
+        }
+        intent::UPGRADE if !close => {
+            crate::admin::maintenance::upgrade::recover(home, &read, &op, reach)?
+        }
         _ => match stopped(&read, &op) {
             Ok(next) => Some(next),
-            Err(_) if reach == Reach::Records => None,
-            Err(error) => return Err(error),
+            Err(error) => unresolved(reach, error)?,
         },
     };
     let Some(record) = next else {

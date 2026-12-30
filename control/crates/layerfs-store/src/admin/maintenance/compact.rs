@@ -38,7 +38,7 @@ use crate::backend::sqlite::step_request::StoreStep;
 use layerfs_history::GcScopeKind;
 use layerfs_home::disk::paths;
 use layerfs_home::record::intent::Op;
-use layerfs_home::record::settle::{Decision, Reach};
+use layerfs_home::record::settle::Reach;
 use layerfs_home::reply::events::{Events, PhaseUpdate, Stop};
 use layerfs_home::reply::outcome::{failed, refused, stopped, with_fix, with_next, Outcome};
 use layerfs_persistence::gc::metrics::{self, CompactRefusal};
@@ -200,43 +200,36 @@ pub(crate) fn recover(
     record: &StoreRecord,
     op: &Op,
     reach: Reach,
-) -> Result<Decision<StoreRecord>, SdkRefusal> {
+) -> Result<Option<StoreRecord>, SdkRefusal> {
     let store = record.name();
     let settled = || {
         // Home and engine IDs are independent. The engine may already
         // describe another home's run. Only trust this caller's progress.
         if op.uncertain() && op.phase() == "mark" {
-            return Ok(Decision::After(
+            return Ok(Some(
                 record.clone().without(layerfs_home::record::intent::FIELD),
             ));
         }
-        Ok(Decision::Before(record.clone().settle_op_as(
+        Ok(Some(record.clone().settle_op_as(
             op,
             "stopped",
             layerfs_home::disk::now_ms(),
         )))
     };
-    let cannot = |why: &str| Ok(Decision::CannotTell(settle::busy(store, op, why)));
-    let running = || {
-        Ok(Decision::Live(settle::busy(
-            store,
-            op,
-            "the compaction still runs",
-        )))
-    };
+    let running = || Err(settle::busy(store, op, "the compaction still runs"));
     let store_ref = record.store_ref()?;
     match store_ref {
         StoreRef::Sqlite { .. } => {
             let mut on = match executor::plan(home, store_ref) {
                 Ok(on) => on,
-                Err(refusal) => return Ok(Decision::CannotTell(refusal)),
+                Err(refusal) => return settle::unresolved(reach, refusal),
             };
             if reach == Reach::Records && matches!(on, Executor::Worker(_)) {
-                return cannot("its run is read on its machine's worker");
+                return Ok(None);
             }
             let status = match step_on(home, &mut on, store, StoreStep::CompactOp) {
                 Ok(status) => status,
-                Err(refusal) => return Ok(Decision::CannotTell(refusal)),
+                Err(refusal) => return settle::unresolved(reach, refusal),
             };
             let phase = status
                 .get_text("phase")
@@ -246,12 +239,19 @@ pub(crate) fn recover(
                 Some("unresolved") if phase.is_some() => settled(),
                 Some("idle") => settled(),
                 None if status == SdkValue::Null => settled(),
-                _ => cannot("its worker returned an unrecognized compaction status"),
+                _ => settle::unresolved(
+                    reach,
+                    settle::busy(
+                        store,
+                        op,
+                        "its worker returned an unrecognized compaction status",
+                    ),
+                ),
             }
         }
         StoreRef::Postgres { .. } => {
             if reach == Reach::Records {
-                return cannot("its run is read on its PostgreSQL server");
+                return Ok(None);
             }
             let url = crate::admin::record::store::url(record)?;
             let schema = super::upgrade::postgresql_schema(record)?;
@@ -260,7 +260,7 @@ pub(crate) fn recover(
                 Ok(Some(pg_op)) if pg_op.status().state == "busy" => running(),
                 Ok(Some(_)) => settled(),
                 // the server's own error, never `Busy` (N10)
-                Err(error) => Ok(Decision::CannotTell(unanswered(store, op, &error))),
+                Err(error) => Err(unanswered(store, op, &error)),
             }
         }
     }
