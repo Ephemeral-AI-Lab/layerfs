@@ -238,7 +238,7 @@ is the working procedure. A docs-only change needs no campaign.
   explicitly, never as a silent no-op or fallback.
 - **Every SQLite Store opens Normal/WAL/NORMAL**, on macOS and Linux, tests
   and diagnostics included
-  ([profile](../AGENTS.md#active-persistence-profile--owner-direction-2026-11-17));
+  ([profile](../AGENTS.md#active-persistence-profile));
   the Disposable/WAL/OFF profile was removed (owner, 2026-11-23). Select the
   profile explicitly, never by default argument. Claim process-crash survival
   only until Normal's safety gate is run. Open verifies WAL and never converts an existing

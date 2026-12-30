@@ -43,6 +43,9 @@ was merged in, is the **final checks**: the evidence lists every
 `workspace exec` on a mount of `<task>` after the last change to
 `<task>`. A fix after the gate is a change: gate again.
 
+When the change adds a new feature (`feat`) to the `layerfs` repository,
+include a concise patch entry in `HISTORY.md` under `New feature log`.
+
 When `skills/`, `.agents/skills/` or `.claude/skills/` changes, run
 `python3 tools/sync_skill_formats.py --check` by hand in the task Workspace
 so both mirrors ship the same instructions. Also run the checks your tier asks for
