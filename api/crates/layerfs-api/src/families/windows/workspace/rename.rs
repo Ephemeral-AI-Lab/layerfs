@@ -3,7 +3,7 @@ use crate::dispatch::table::{a, call, Call, Kind::Text};
 use crate::dispatch::{Context, Form, Policy};
 use layerfs_home::reply::outcome::Outcome;
 use layerfs_protocol::sdk::SdkValue;
-use layerfs_workspace::route::send::rename;
+use layerfs_workspace::route::send::WindowsCalls;
 
 const FORM: Form = Form::of(&["outcome"], &[], &["outcome"]);
 
@@ -22,10 +22,9 @@ pub(super) const CALL: Call = call(
 .form(&FORM)
 .policy(Policy::Workspace("workspace"));
 
-fn run(_: &mut Context<'_>, args: &SdkValue) -> Outcome {
+fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     let text = |name: &str| args.get_text(name).unwrap_or_default();
-    rename(
-        text("controller"),
+    WindowsCalls::new(&context.home, args.get("controller")).rename(
         text("workspace"),
         text("relative"),
         text("new_name"),

@@ -4,7 +4,7 @@ use crate::dispatch::table::{a, call, opt, Call};
 use crate::dispatch::{Context, Form, Part};
 use layerfs_home::reply::outcome::Outcome;
 use layerfs_protocol::sdk::SdkValue;
-use layerfs_workspace::route::send::status;
+use layerfs_workspace::route::send::WindowsCalls;
 
 const OVERLAY: Form = Form::of(&[], &[], &["inodes", "entries", "pending_merge"]);
 
@@ -34,9 +34,8 @@ pub(super) const CALL: Call = call(
 .reads()
 .form(&FORM);
 
-fn run(_: &mut Context<'_>, args: &SdkValue) -> Outcome {
-    status(
-        args.get_text("controller").unwrap_or_default(),
+fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
+    WindowsCalls::new(&context.home, args.get("controller")).status(
         args.get_text("workspace").unwrap_or_default(),
         args.get_bool("observe_unc"),
     )

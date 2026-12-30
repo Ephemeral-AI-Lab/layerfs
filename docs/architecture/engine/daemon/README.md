@@ -361,9 +361,16 @@ Windows it then opens the guard read-only with sharing disabled. A
 sharing violation keeps the service alive. Another error stops the
 watcher with ownership unresolved. An exclusive open allows the same
 registry and admission checks as on Unix under the startup lock. An
-intervening Bind prevents exit. Only a successful idle close emits
+intervening Bind prevents exit. Only a successful idle close attempts to emit
 `LAYERFS_DAEMON_IDLE_EXIT` on stderr and exits zero. Closing the owner
 handle never requests a Commit, discard, forced unmount or file deletion.
+
+The [standalone Windows CLI](../../api/sdk/windows-nfs.md#separate-cli-processes)
+releases its startup guard after checking the offer and the local UNC
+directory. The Workspace holds the service open across commands.
+There may be no reader left for the marker. Only a session with a retained
+child handle and marker reader can verify its idle exit. A later CLI
+unmount reports the logical Close and [retained backing](../overlay/README.md).
 
 Before accepting clients, a Windows foreground service with an installed
 SQLite Store binds its fresh Hello instance to that Store handle once.

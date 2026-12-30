@@ -365,6 +365,10 @@ fn parse_with(
                             call.name()
                         )));
                     }
+                    #[cfg(windows)]
+                    if secret.is_some() {
+                        return Err(usage("only one private input can be read from stdin"));
+                    }
                     secret = Some(arg);
                     continue;
                 }

@@ -47,6 +47,26 @@ pub(super) fn cli(root: &Path, args: &[&str], expected: Option<&str>) -> SdkValu
 }
 
 fn cli_with(exe: &Path, root: &Path, args: &[&str], expected: Option<&str>) -> SdkValue {
+    execute(exe, root, args, expected, None)
+}
+
+pub(super) fn stdin_command(
+    root: &Path,
+    args: &[&str],
+    input: &[u8],
+    expected: Option<&str>,
+) -> SdkValue {
+    let exe = PathBuf::from(std::env::var_os("LAYERFS_TEST_CLI").unwrap());
+    execute(&exe, root, args, expected, Some(input))
+}
+
+fn execute(
+    exe: &Path,
+    root: &Path,
+    args: &[&str],
+    expected: Option<&str>,
+    input: Option<&[u8]>,
+) -> SdkValue {
     assert!(exe.is_absolute() && exe.is_file());
     let mut process = Command::new(exe)
         .args(args)
@@ -54,11 +74,19 @@ fn cli_with(exe: &Path, root: &Path, args: &[&str], expected: Option<&str>) -> S
         .env("LAYERFS_ROOT", root)
         .env_remove("LAYERFS_TEST_NTFS_ROOT")
         .env_remove("LAYERFS_TEST_POSTGRES_URL")
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    if let Some(bytes) = input {
+        use std::io::Write;
+        process.stdin.take().unwrap().write_all(bytes).unwrap();
+    }
     let end = Instant::now() + Duration::from_secs(9);
     while process.try_wait().unwrap().is_none() {
         if Instant::now() >= end {
@@ -68,7 +96,23 @@ fn cli_with(exe: &Path, root: &Path, args: &[&str], expected: Option<&str>) -> S
         }
         std::thread::sleep(Duration::from_millis(8));
     }
-    let result = process.wait_with_output().unwrap();
+    let status = process.try_wait().unwrap().expect("CLI already exited");
+    // Process exit and EOF are different observations. A long-lived
+    // service must not keep the calling process's output pipes open.
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = send.send(process.wait_with_output());
+    });
+    let result = receive
+        .recv_timeout(Duration::from_secs(3))
+        .unwrap_or_else(|_| {
+            panic!(
+                "{}.{} exited with {status} but its output was not closed",
+                args[0], args[1]
+            )
+        })
+        .unwrap();
+    assert_eq!(result.status, status);
     let raw = if result.status.success() {
         &result.stdout
     } else {

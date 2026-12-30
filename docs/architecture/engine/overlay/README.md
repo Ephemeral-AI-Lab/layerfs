@@ -93,7 +93,11 @@ count. Physical block accounting remains unavailable on Windows.
 
 A creation timestamp and a name cannot establish deletion authority.
 After close the [owner](../../../../engine/crates/layerfs-store-service/src/workspace/owner/roster/backing.rs)
-retains the file and reports an unsupported deletion. The owner also leaves
+retains the file and reports an unsupported deletion. On Windows the
+[retention diagnostic](../../../../engine/crates/layerfs-store-service/src/workspace/owner/roster/workspaces.rs)
+can lose its stderr reader when the launching CLI exits. Failure to write
+that diagnostic must leave custody tracking and the terminal Close reply
+intact. The CLI reports `NOT_CLEANED`. The owner also leaves
 a failed or unconfirmed startup in caller custody. Use a separate folder
 for each process. See [Windows control](../daemon/control-calls.md#windows-direct-nfs).
 

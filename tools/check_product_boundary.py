@@ -130,8 +130,10 @@ UNSAFE_AUDITED_MODULE = {
     "layerfs-os": (
         "src/process/darwin.rs",
         "src/process/inherit.rs",
+        "src/process/windows_stdio.rs",
         "src/process/exit_on.rs",
         "src/process/trim.rs",
+        "src/windows_credential.rs",
         "src/windows_drive.rs",
         "src/windows_rename.rs",
         "src/windows_store/native.rs",
@@ -789,6 +791,49 @@ def unsafe_violations(path, source):
     code = "\n".join(line.split("//", 1)[0] for line in source.splitlines())
     if UNSAFE.search(code) and (crate in UNSAFE_FREE_CRATES or relative.as_posix() not in UNSAFE_AUDITED_MODULE[crate]):
         found.append((1, "unsafe outside the audited module boundary; see core/AGENTS.md"))
+    if crate == "layerfs-os" and relative.as_posix() == "src/process/windows_stdio.rs":
+        compact = "".join(code.split()).replace(",]", "]")
+        declaration = (
+            '#[link(name="kernel32")]unsafeextern"system"{'
+            "fnSetHandleInformation(handle:RawHandle,mask:u32,flags:u32)->i32;}"
+        )
+        streams = ",".join(f"io::{name}().as_raw_handle()" for name in ("stdin", "stdout", "stderr"))
+        clear = "unsafe{SetHandleInformation(handle,HANDLE_FLAG_INHERIT,0)}"
+        if (
+            declaration not in compact
+            or "constHANDLE_FLAG_INHERIT:u32=1;" not in compact
+            or f"forhandlein[{streams}]" not in compact
+            or clear not in compact
+            or compact.count("#[link(") != 1
+            or compact.count("extern") != 1
+            or compact.count("unsafe") != 3
+            or compact.count("SetHandleInformation") != 2
+        ):
+            found.append((1, "only clearing inheritance on the three Windows CLI streams is allowed"))
+    if crate == "layerfs-os" and relative.as_posix() == "src/windows_credential.rs":
+        # Per-user DPAPI with both optional UI pointers absent. Only free its own output.
+        compact = "".join(code.split()).replace(",)", ")")
+        externs = re.findall(r'unsafeextern"system"\{([^{}]*)\}', compact)
+        names = [name for block in externs for name in re.findall(r"fn(\w+)\(", block)]
+        permitted = ["CryptProtectData", "CryptUnprotectData", "LocalFree"]
+        args = "&mutentropy,ptr::null_mut(),ptr::null_mut(),CRYPTPROTECT_UI_FORBIDDEN,&mutoutput)"
+        if (
+            len(externs) != 2
+            or names != permitted
+            or any(len(re.findall(r"\b" + name + r"\s*\(", code)) != 2 for name in permitted)
+            or compact.count("extern") != 2
+            or compact.count("unsafe") != 7
+            or compact.count("#[link(") != 2
+            or '#[link(name="crypt32")]' not in compact
+            or '#[link(name="kernel32")]' not in compact
+            or "constCRYPTPROTECT_UI_FORBIDDEN:u32=1;" not in compact
+            or "CryptProtectData(&mutinput,ptr::null()," + args not in compact
+            or "CryptUnprotectData(&mutinput,ptr::null_mut()," + args not in compact
+            or "unsafe{LocalFree(output.data.cast())}" not in compact
+            or "unsafe{std::slice::from_raw_parts_mut(output.data,len)}" not in compact
+            or "unsafe{ptr::write_volatile(byte,0)}" not in compact
+        ):
+            found.append((1, "Windows credentials permit only current-user DPAPI without UI and release of its output"))
     if crate == "layerfs-os" and relative.as_posix() == "src/windows_drive.rs":
         # Owner approval covers this declaration and its single read-only call.
         compact = "".join(code.split())

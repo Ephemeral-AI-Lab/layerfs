@@ -50,7 +50,6 @@ fn refuse_option_files_and_inline_credentials_without_reading() {
         &["--controller=private-marker"],
         &["--controller-stdin=private-marker"],
         &["--controller-stdin", "--controller-stdin"],
-        &[],
     ] {
         let mut input = Cursor::new(b"unread");
         let failure = parse(call, &words(flags), &mut input)
@@ -108,4 +107,49 @@ fn commit_accepts_only_one_message_before_reading_the_controller() {
         assert_eq!(input.position(), 0);
     }
     fs::remove_file(fixture).unwrap();
+}
+
+#[test]
+fn local_controller_never_reads_stdin_without_a_private_option() {
+    for command in ["status", "unmount", "commit"] {
+        let call = find(&format!("workspace.{command}")).unwrap();
+        let mut input = Cursor::new(b"unread");
+        let parsed = parse(call, &words(&[]), &mut input)
+            .unwrap_or_else(|error| panic!("unexpected usage: {}", error.0));
+        assert_eq!(input.position(), 0);
+        assert!(parsed.args.get("controller").is_none());
+        assert!(parsed.args.get("flush_files").is_none());
+    }
+}
+
+#[test]
+fn only_one_stdin_for_a_live_windows_commit() {
+    let call = find("workspace.commit").unwrap();
+    let mut input = Cursor::new(b"[\"notes.txt\"]\r\n");
+    let parsed = parse(call, &words(&["--flush-files-stdin"]), &mut input)
+        .unwrap_or_else(|error| panic!("unexpected usage: {}", error.0));
+    assert_eq!(
+        parsed.args.get_text("flush_files"),
+        Some(r#"["notes.txt"]"#)
+    );
+    assert!(parsed.args.get("controller").is_none());
+    assert_eq!(input.position(), input.get_ref().len() as u64);
+    for flags in [
+        &["--controller-stdin", "--flush-files-stdin"][..],
+        &["--flush-files-stdin", "--controller-stdin"],
+        &["--flush-files-stdin", "--flush-files-stdin"],
+        &["--flush-files", "private-marker"],
+        &["--flush-files=private-marker"],
+        &["--flush_files_from", "private-marker"],
+        &["--flush-files-from=private-marker"],
+        &["--flush-files-stdin=private-marker"],
+    ] {
+        let mut input = Cursor::new(b"unread");
+        let err = parse(call, &words(flags), &mut input)
+            .err()
+            .expect("reject conflicting private inputs");
+        assert_eq!(input.position(), 0);
+        assert!(!err.0.contains("private-marker"));
+        assert!(!err.0.contains("cannot read"));
+    }
 }

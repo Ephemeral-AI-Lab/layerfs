@@ -9,6 +9,7 @@ use std::path::PathBuf;
 #[allow(dead_code)]
 mod client;
 mod controller;
+mod direct_cli;
 #[path = "../../../../../engine/crates/layerfs-daemon/tests/windows_nfs/fixture.rs"]
 #[allow(dead_code)]
 mod fixture;
@@ -49,7 +50,16 @@ fn windows_commands_have_only_supported_controls() {
             .iter()
             .find(|arg| arg.name == "controller")
             .unwrap();
-        assert!(arg.required && arg.redacted());
+        assert!(!arg.required && arg.redacted());
+        if cmd == "commit" {
+            let files = call
+                .options
+                .iter()
+                .find(|opt| opt.name == "flush_files")
+                .unwrap();
+            assert!(!files.required && files.redacted());
+            assert_eq!(files.shell, Some("--flush-files-stdin"));
+        }
         assert_eq!(arg.shell, Some("--controller-stdin"));
         assert!(guide::example(&name)
             .unwrap()

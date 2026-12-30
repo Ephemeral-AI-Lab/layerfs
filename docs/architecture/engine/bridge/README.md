@@ -213,6 +213,27 @@ either reaching the other.
 
 ### Windows attachment records
 
+The standalone [Windows CLI](../../../../api/crates/layerfs-cli/src/run.rs)
+owns its standard streams. Just before a local mount it calls the
+[stream boundary](../../../../engine/crates/layerfs-os/src/process/windows_stdio.rs).
+It clears only `HANDLE_FLAG_INHERIT` with [SetHandleInformation](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-sethandleinformation)
+on the CLI's existing standard handles. The service gets its own startup
+pipes. This lets a parent observe CLI exit and the end of both output
+streams while the Workspace remains live. A failure stops the launch.
+This changes no parent handles and does not cover other inheritable
+handles. SDK hosts control their own inheritance. An external controller
+also owns its own service startup.
+
+The [credential boundary](../../../../engine/crates/layerfs-os/src/windows_credential.rs)
+uses [CryptProtectData](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata)
+and [CryptUnprotectData](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptunprotectdata)
+for the current user with UI disabled. It releases each returned buffer
+with [LocalFree](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-localfree).
+This protects the [local controller records](../../control/home/README.md#native-windows-cli-controller-records)
+at rest. The normal private control protocol still authenticates the
+daemon instance and checks the installed build. Credential protection
+does not isolate another process running as the same trusted user.
+
 The [Windows Shell owner](../../api/front-ends/README.md#windows-shell-view)
 uses [process observation](../../../../engine/crates/layerfs-os/src/process/wait.rs)
 for child exit. A completed observation wins over the deadline. An error

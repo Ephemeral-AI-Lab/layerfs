@@ -1,5 +1,5 @@
-//! Per-call authority held by the native controller. The CLI receives a
-//! private envelope on stdin and never stores or prints either key.
+//! Per-call native controller authority. Explicit controller input stays
+//! on the private channel. Local CLI custody opens its own sealed records.
 use layerfs_history::WorkspaceId;
 use layerfs_home::names::{is_workspace_id, StoreName};
 use layerfs_home::reply::outcome::{refused, Outcome};
@@ -57,8 +57,25 @@ impl Controller {
     }
 
     fn parse(source: &str, commit: bool) -> Result<(Self, Option<Vec<String>>), SdkRefusal> {
-        let value = layerfs_home::json::parse(source).map_err(|_| invalid())?;
-        let SdkValue::Map(fields) = &value else {
+        let parsed = layerfs_home::secret::wipe::Guard::new(
+            layerfs_home::json::parse(source).map_err(|_| invalid())?,
+            true,
+        );
+        Self::from_value(parsed.get(), commit)
+    }
+
+    pub(super) fn check_local(value: &SdkValue, ws: &str) -> Result<(), SdkRefusal> {
+        let (who, _) = Self::from_value(value, false)?;
+        who.binding(ws)?;
+        who.mount()?;
+        Ok(())
+    }
+
+    fn from_value(
+        value: &SdkValue,
+        commit: bool,
+    ) -> Result<(Self, Option<Vec<String>>), SdkRefusal> {
+        let SdkValue::Map(fields) = value else {
             return Err(invalid());
         };
         // The home parser already rejects duplicate names.
@@ -115,12 +132,12 @@ impl Controller {
                 .and_then(|n| u16::try_from(n).ok())
                 .filter(|n| *n != 0)
                 .ok_or_else(invalid)?,
-            client: bytes(&value, "client")?,
-            server: bytes(&value, "server")?,
-            instance: bytes(&value, "instance")?,
+            client: bytes(value, "client")?,
+            server: bytes(value, "server")?,
+            instance: bytes(value, "instance")?,
             store: StoreName::parse(value.get_text("store").ok_or_else(invalid)?)
                 .map_err(|_| invalid())?,
-            id: WorkspaceId::from_authority(bytes(&value, "workspace")?).map_err(|_| invalid())?,
+            id: WorkspaceId::from_authority(bytes(value, "workspace")?).map_err(|_| invalid())?,
             namespace,
             mount,
         };

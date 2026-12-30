@@ -888,6 +888,42 @@ class ProductBoundaryTests(unittest.TestCase):
                 self.assertFalse(violations(Path(name), source))
                 self.assertEqual(violations(Path(name), source + "\nextra")[0][0], 1000)
 
+    def test_windows_cli_streams_only_clear_inheritance(self):
+        path = Path("engine/crates/layerfs-os/src/process/windows_stdio.rs")
+        source = (Path(__file__).resolve().parents[1] / path).read_text(encoding="utf8")
+        self.assertFalse(unsafe_violations(path, source))
+        self.assertTrue(unsafe_violations(path.with_name("other.rs"), source))
+        for changed in (
+            source.replace("HANDLE_FLAG_INHERIT: u32 = 1", "HANDLE_FLAG_INHERIT: u32 = 2"),
+            source.replace("HANDLE_FLAG_INHERIT, 0", "HANDLE_FLAG_INHERIT, 1"),
+            source.replace("io::stdout()", "other()"),
+            source.replace("SetHandleInformation", "CloseHandle"),
+            source.replace("kernel32", "other"),
+            source + 'extern "system" { fn Other(); }',
+            source + "unsafe { other(); }",
+        ):
+            with self.subTest(change=changed[:32]):
+                self.assertNotEqual(source, changed)
+                self.assertTrue(unsafe_violations(path, changed))
+
+    def test_windows_credential_permits_only_current_user_dpapi(self):
+        path = Path("engine/crates/layerfs-os/src/windows_credential.rs")
+        source = (Path(__file__).resolve().parents[1] / path).read_text(encoding="utf8")
+        self.assertFalse(unsafe_violations(path, source))
+        self.assertTrue(unsafe_violations(path.with_name("other.rs"), source))
+        for changed in (
+            source.replace("CryptProtectData", "Other"),
+            source.replace("CRYPTPROTECT_UI_FORBIDDEN: u32 = 1", "CRYPTPROTECT_UI_FORBIDDEN: u32 = 5"),
+            source.replace("LocalFree(output.data.cast())", "LocalFree(input.data.cast())"),
+            source.replace("crypt32", "other"),
+            source + "unsafe { other(); }",
+            source + 'extern "system" { fn Other(); }',
+            source + source,
+        ):
+            with self.subTest(change=changed[:32]):
+                self.assertNotEqual(source, changed)
+                self.assertTrue(unsafe_violations(path, changed))
+
     def test_windows_store_native_queries_and_lane(self):
         path = Path("engine/crates/layerfs-os/src/windows_store/native.rs")
         source = (Path(__file__).resolve().parents[1] / path).read_text(encoding="utf8")

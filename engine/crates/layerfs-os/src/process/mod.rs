@@ -29,6 +29,8 @@ mod namespace;
 mod retained;
 mod trim;
 mod wait;
+#[cfg(windows)]
+mod windows_stdio;
 #[cfg(target_os = "macos")]
 pub use super::mount_table::mount_table;
 #[cfg(target_os = "macos")]
@@ -45,3 +47,5 @@ pub use namespace::pid_namespace;
 pub use retained::Retained;
 pub use trim::{trim, TRIMS};
 pub use wait::{wait, wait_bounded, wait_while};
+#[cfg(windows)]
+pub use windows_stdio::isolate_cli_stdio;

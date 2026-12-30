@@ -9,7 +9,7 @@ pub fn family(family: &str) -> Option<&'static str> {
         "project" => "empty projects in a native Windows Store",
         "branch" => "fork a task Branch in a native project",
         "home" => "create or inspect this computer's LayerFS home",
-        "workspace" => "control native Windows UNC exports of a provisioned daemon",
+        "workspace" => "control private UNC exports on this Windows host",
         _ => return None,
     })
 }
@@ -26,9 +26,7 @@ pub fn arg(call: &str, name: &str) -> Option<&'static str> {
         ("branch.fork", "name") => "name of the new task Branch",
         ("branch.fork", "from") => "source Branch or Commit, default main",
         ("branch.fork", "at") => "a Commit in the source history",
-        ("workspace.mount", "project") => {
-            "the controller's Store alias and the project in it, <store>/<project>"
-        }
+        ("workspace.mount", "project") => "a native Windows project, <store>/<project>",
         ("workspace.mount", "branch") => "a task Branch such as work, separate from main",
         ("workspace.mount", "host") => "serve on this Windows host over loopback NFS",
         ("workspace.mount", "writable") => "allow changes in the new export",
@@ -43,6 +41,9 @@ pub fn arg(call: &str, name: &str) -> Option<&'static str> {
         ("commit.get" | "workspace.commit", "attempt") => {
             "one Commit attempt, 32 hexadecimal digits"
         }
+        ("workspace.commit", "flush_files") => {
+            "read the JSON array of quiesced relative file paths from stdin for a live local Commit"
+        }
         ("workspace.commit", "message") => "the Commit message",
         ("workspace.rename", "relative") => {
             "ASCII path relative to this mount or absolute on its verified DOS alias"
@@ -50,7 +51,9 @@ pub fn arg(call: &str, name: &str) -> Option<&'static str> {
         ("workspace.rename", "new_name") => {
             "a free ASCII name or a path in the same directory using the same root"
         }
-        (_, "controller") => "read the private controller JSON only from stdin, once per call",
+        (_, "controller") => {
+            "use an external controller JSON on stdin instead of the local private service"
+        }
         (_, "workspace") => "the exact host:<id> returned by this mount",
         _ => return None,
     })

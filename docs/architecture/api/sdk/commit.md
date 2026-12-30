@@ -2,6 +2,11 @@
 
 > **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
 
+On [native Windows](windows-nfs.md#find-a-commit-after-a-lost-answer)
+only `commit.get` is available. It queries the installed project without
+requiring the Workspace service. The list and diff calls below are Unix
+operations.
+
 The `commit` calls: list a Branch's Commits, read one Commit and compare two Commits or Branches, within the [SDK](README.md).
 
 | | |

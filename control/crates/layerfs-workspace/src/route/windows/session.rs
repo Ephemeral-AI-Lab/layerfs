@@ -59,12 +59,25 @@ impl WindowsNfsSession {
     /// caller owns the private runtime parent. The state directory and
     /// its sibling .guard must not exist. Retain them on every outcome.
     pub fn start(root: &Path, project: &str, state: &Path) -> Result<Self> {
+        Self::start_with(root, project, |_| Ok((state.to_owned(), ()))).map(|(session, ())| session)
+    }
+
+    // Refuse a missing installation, project or companion before a CLI-owned
+    // directory is created. Keep the verified Store and image pinned across
+    // allocation and launch, exactly as for a caller-supplied runtime.
+    pub(super) fn start_with<T>(
+        root: &Path,
+        project: &str,
+        allocate: impl FnOnce(&Path) -> Result<(PathBuf, T)>,
+    ) -> Result<(Self, T)> {
         let project = ProjectRef::parse(project)?;
         let home = disk::root::home(Some(root))?;
         disk::opened(&home)?;
         let (exe, _pin) = image()?;
         let (store, mounts) =
             layerfs_store::backend::sqlite::installed_with_custody(&home, &project)?;
+        let (state, owner) = allocate(&home)?;
+        let state = state.as_path();
         let mut parents = runtime(state, &home)?;
         let guard_path = format!("{}.guard", state.to_str().ok_or_else(bad_path)?);
         let client = duplex::generate_keypair().map_err(|_| unavailable("controller key"))?;
@@ -132,18 +145,21 @@ impl WindowsNfsSession {
         // anything. On a setup failure, release only this owner's guard.
         let startup = connect(&mut child, record, &client.private, server.public);
         match startup {
-            Ok((endpoint, instance, marker)) => Ok(Self {
-                child,
-                mounts: Some(mounts),
-                guard: Some(guard),
-                marker,
-                endpoint,
-                client: client.private,
-                server: server.public,
-                instance,
-                store: project.store.as_str().to_owned(),
-                parents,
-            }),
+            Ok((endpoint, instance, marker)) => Ok((
+                Self {
+                    child,
+                    mounts: Some(mounts),
+                    guard: Some(guard),
+                    marker,
+                    endpoint,
+                    client: client.private,
+                    server: server.public,
+                    instance,
+                    store: project.store.as_str().to_owned(),
+                    parents,
+                },
+                owner,
+            )),
             Err(error) => {
                 drop(guard);
                 if wait_service(&mut child, Duration::from_secs(6)).is_none() {
@@ -177,14 +193,18 @@ impl WindowsNfsSession {
         let mut id = random()?;
         id[0] = row - 1;
         id[2] = col - 1;
-        Ok(SdkValue::map([
+        Ok(self.authority(id))
+    }
+
+    pub(super) fn authority(&self, id: [u8; 32]) -> SdkValue {
+        SdkValue::map([
             ("port", SdkValue::Int(i64::from(self.endpoint.port()))),
             ("client", SdkValue::text(hex(&self.client))),
             ("server", SdkValue::text(hex(&self.server))),
             ("instance", SdkValue::text(hex(&self.instance))),
             ("store", SdkValue::text(&self.store)),
             ("workspace", SdkValue::text(hex(&id))),
-        ]))
+        ])
     }
 
     /// After an abnormal exit, settle one exact mount registration from

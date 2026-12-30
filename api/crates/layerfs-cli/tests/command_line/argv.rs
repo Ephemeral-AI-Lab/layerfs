@@ -140,11 +140,12 @@ fn the_parser_and_help_follow_the_table() {
 
 #[cfg(windows)]
 #[test]
-fn native_parser_and_help_require_controller_stdin_and_reject_inline_authority() {
+fn native_parser_and_help_offer_private_stdin_and_reject_inline_authority() {
     let call = layerfs_api::find("workspace.commit").unwrap();
     let usage = layerfs_cli::help::usage(call);
     assert!(usage.contains("[-m msg]"), "{usage}");
     assert!(usage.contains("--controller-stdin"), "{usage}");
+    assert!(usage.contains("--flush-files-stdin"), "{usage}");
     let words = ["test", "--controller", "private"].map(str::to_owned);
     let refused = layerfs_cli::parse::parse(call, &words, &mut &b""[..])
         .err()

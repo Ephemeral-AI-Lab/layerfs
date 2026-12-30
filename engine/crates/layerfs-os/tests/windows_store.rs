@@ -150,3 +150,19 @@ fn writer_ownership() {
     assert_eq!(identity(&path).unwrap(), original);
     println!("CHECK NTFS separate handles and child exclusion, release and reacquisition, no file growth");
 }
+
+#[test]
+fn private_controller_record_requires_its_original_scope() {
+    use layerfs_os::windows_credential::{open, seal};
+    let bytes = b"synthetic Windows controller test record";
+    let scope = b"home/one/client";
+    let sealed = seal(bytes.to_vec(), scope).unwrap();
+    assert!(!sealed.windows(bytes.len()).any(|part| part == bytes));
+    assert_eq!(open(sealed.clone(), scope).unwrap(), bytes);
+    assert!(open(sealed.clone(), b"home/two/client").is_err());
+    assert!(open(sealed.clone(), b"home/one/binding").is_err());
+    assert!(open(sealed[..sealed.len() / 2].to_vec(), scope).is_err());
+    assert!(open(Vec::new(), scope).is_err());
+    assert!(seal(Vec::new(), scope).is_err());
+    assert!(seal(bytes.to_vec(), b"").is_err());
+}

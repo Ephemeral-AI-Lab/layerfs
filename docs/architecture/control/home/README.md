@@ -29,10 +29,28 @@ ACL. The caller must establish that property before using these operations.
 The [Windows file code](../../../../control/crates/layerfs-home/src/disk/windows.rs)
 accepts absolute drive paths, rejects named streams and reparse points,
 and holds each ancestor without delete sharing. It does not establish the
-volume type, drive mapping or ACL. Windows credential saves, credential
+volume type, drive mapping or ACL. General Windows credential saves, credential
 removal, Unix traversal permission changes, filesystem capacity, log cursor
 identity and log reset are unavailable. The operating system user and SYSTEM
 are the only principals granted access in the Windows test fixture.
+
+### Native Windows CLI controller records
+
+The dedicated [record owner](../../../../control/crates/layerfs-home/src/secret/windows.rs)
+is limited to entries under `<root>/windows-nfs/<workspace-id>` for the
+current Home layout. The private root, Home, parent and new directory all
+undergo the [NTFS checks](../../engine/store/sqlite.md) for this user.
+Creation uses fresh names. Open pins each single-link file against writes
+and replacement. No operation repairs ownership or ACLs.
+
+`client.dpapi` stores the sealed client credential before Bind.
+`binding.dpapi` stores the namespace and exact mount after the offer.
+The scope distinguishes Home id, Workspace id and record type. A caller
+needs both verified records and a matching authenticated service.
+Unreadable or missing data stops the call. The owner never adopts a
+different service or sends a second mutation. Retain the records and
+`runtime` directory on failure, uncertain delivery and terminal Close.
+The startup private key of the service never goes into either record.
 
 A [home lock](../../../../control/crates/layerfs-home/src/lock/home_windows.rs)
 can be taken again by its thread with the same spelling. Windows grants

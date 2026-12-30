@@ -3,10 +3,14 @@
 > **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
 
 On native Windows, the experimental CLI uses the
-[controller calls](../sdk/windows-nfs.md). Its secret text option,
-`--controller-stdin`, has no inline or file form. The detailed mount
-answer contains a private UNC path. Keep that output in the controller.
-The five [Windows call families](../../../../api/crates/layerfs-api/src/families/windows/mod.rs)
+[controller calls](../sdk/windows-nfs.md#separate-cli-processes).
+Separate calls can open a local controller using their Workspace id.
+Before local mount the standalone CLI [isolates its standard streams](../../engine/bridge/README.md#windows-attachment-records)
+from the service. Failure to isolate them refuses the launch.
+The alternative `--controller-stdin` and the live local Commit option
+`--flush-files-stdin` each consume the only private stdin. Inline and
+file forms are refused. Keep the detailed UNC mount answer private.
+The six [Windows call families](../../../../api/crates/layerfs-api/src/families/windows/mod.rs)
 run in the caller. None starts a Unix host worker or handles a cooperative
 stop token. Empty-directory Init checks its own deadline. The Unix
 catalog keeps its per-call route and cancellation rules.

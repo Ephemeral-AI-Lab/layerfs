@@ -159,6 +159,18 @@ impl Workspaces {
     /// A refused close or unlink retains its slot and original file custody.
     /// Only proven deletion can answer Gone for an admitted Workspace.
     fn fail(&self, namespace: i64, cause: OwnerError) -> OwnerError {
+        // The independent Windows launcher can exit while this service
+        // still owns a binding. Losing its stderr reader must not unwind
+        // Backing::drop or interrupt recording retained file custody.
+        #[cfg(windows)]
+        {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "LAYERFS_OVERLAY_KEPT namespace {namespace}: {cause}"
+            );
+        }
+        #[cfg(not(windows))]
         eprintln!("LAYERFS_OVERLAY_KEPT namespace {namespace}: {cause}");
         let cause = Arc::new(cause);
         if let Ok(mut state) = self.state.lock() {

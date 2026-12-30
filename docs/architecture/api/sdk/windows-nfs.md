@@ -17,8 +17,9 @@ It rejects `--with tree` and `--with platforms`, even after a Store is created.
 The [Home contract tests](../../../../api/crates/layerfs-api/tests/calls/contract.rs)
 also verify that `home.log` and `home.clear_log` are absent on Windows.
 
-A trusted controller owns the daemon, its private control channel and client
-lifetimes. The CLI is one process per call. The Windows Client for NFS opens
+Each CLI process can use a private local controller or accept an explicit
+controller on stdin. Start with [a local Store](#prepare-a-new-local-store)
+and [separate CLI processes](#separate-cli-processes). Windows Client for NFS opens
 a letterless UNC share on the same host. It uses the existing
 [NFSv3 server](../../engine/kernel-routes/nfs.md) over loopback. There is no
 WSL, drive letter, Sandbox runtime, host worker or WinFsp in this path.
@@ -89,7 +90,81 @@ check refusals and the installed history in an isolated root. Keep an
 unresolved home or Store intact. This route does not import a nonempty
 host tree or manage remote Stores.
 
+## Separate CLI processes
+
+A private installation can run the five Workspace calls without a
+controller program. Use the local project and task Branch from the previous
+section. Keep `layerfs.exe` and the matching `layerfs-service.exe` together.
+Use the same non-elevated account and `LAYERFS_ROOT` for every command.
+The client, Home and Store must satisfy the requirements above. Close other
+writers and keep the detailed answer out of shared terminals and logs.
+
+Run each step once, stop on error and retain the Workspace handle. The
+example assumes the only writer belongs to this client. Use an unused
+file name. The private mount path is in the detailed answer.
+
+```powershell
+$offer = .\layerfs.exe workspace mount shop/web work --host --writable --detail --json | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw 'Mount was not confirmed' }
+$ws = $offer.workspace
+$path = Join-Path $offer.path 'note.txt'
+$file = [IO.File]::Open($path, 'CreateNew', 'Write', 'None')
+try {
+    $data = [Text.Encoding]::UTF8.GetBytes('native write')
+    $file.Write($data, 0, $data.Length)
+    $file.Flush($true)
+} finally { $file.Dispose() }
+.\layerfs.exe workspace status $ws --detail --json
+```
+
+For a live Commit, quiesce every writer and provide the complete JSON list
+of regular files needing write-out on standard input. See the
+[live client conditions](#commit-on-a-live-writable-export). Save the
+attempt key before issuing the single request.
+
+```powershell
+$key = [guid]::NewGuid().ToString('N')
+'["note.txt"]' | .\layerfs.exe workspace commit $ws --attempt $key --flush-files-stdin --detail --json
+```
+
+In a fresh process use `layerfs commit get shop/web --attempt $key --detail --json`.
+The result comes from the local Store even after the service exits. The
+[miss rules](#find-a-commit-after-a-lost-answer) also apply here.
+
+To close the export, finish all file access and verify delivery. Use
+`layerfs workspace status $ws --observe-unc --json` to observe the UMNT
+count. After the last client handle closes, wait for a later UMNT reply
+as described in [the closure procedure](#one-write-and-commit). An
+observation failure or lack of delivery proof leaves the Workspace in
+custody. Issue `layerfs workspace unmount $ws --confirm-unc-closed --json`
+once. Only `export_closed` confirms a drain. A Commit after this drain
+takes no writer list. To preserve additional edits, Commit and check the
+outcome before finally running `layerfs workspace unmount $ws --detail --json`.
+**That final command destroys the closed Workspace and loses uncommitted
+changes.** A live export stays protected by `Dirty` or `Busy`.
+
+For readback, omit `--writable` on a new mount of the same Branch. Check
+the returned Commit and read the file through the new private path. Drain
+and release that Workspace independently. Each mount starts its own
+foreground service at one generated loopback address. A port conflict
+stops that attempt. The service owns its bindings after the launcher exits.
+After the last one closes, the service can retire on its quiet timer.
+Terminal unmount confirms logical Close. It makes no claim about a
+process exit code or physical deletion.
+
+The [private local records](../../control/home/README.md#native-windows-cli-controller-records)
+bind a controller to this Home and Workspace. The service setup key stays
+on its setup pipe. `--controller-stdin` explicitly selects the external
+controller route below. Do not combine the two stdin options. Missing,
+invalid or stale authority cannot start a replacement service for a follow-up
+call. No command takes a control key on its command line. Preserve the
+whole runtime after an uncertain result, including a partial launch or
+missing receipt. Cleanup remains `NOT_CLEANED`.
+
 ## Setup and authority
+
+This procedure covers an external controller. It keeps the existing
+stdin route available to Rust and other trusted owners.
 
 Use a non-elevated process on a trusted test host with Windows Client for NFS
 enabled. Supply a [private home](../../control/home/README.md#windows-record-checks),
@@ -273,7 +348,10 @@ an attempt. Select exactly one. Use `--detail` for the full ID and
 there is no matching publication visible in that project and selected
 history at read time. A running Commit can still publish. An unchanged
 answer returns the existing head and creates no new attempt row.
-Verify the project, message, parent and root before relying on a result.
+Verify the project, message, ancestry and root before relying on a result.
+For the first Commit on a new Branch the fork point is in `base` and
+there is no `parent` yet. A later Commit points at its predecessor in
+`parent`.
 
 ## Commit on a live writable export
 
@@ -335,6 +413,13 @@ closure and drain before opening another view. A lost answer remains
 unknown. An independently observed head cannot settle the original reply.
 
 ## If the foreground daemon dies
+
+A standalone CLI invocation ends without retaining a child handle.
+If its service disappears, stop using that Workspace and keep its private
+records, Store and runtime. The sealed credential alone cannot settle a
+lost mount, release the old registration or establish an exit. A Store
+lookup by Commit attempt remains available. The following procedure
+requires ownership of the original child.
 
 The trusted Rust controller owns the original process and the private mount
 answer. Stop calls and close clients. Keep every original offer and
@@ -483,12 +568,32 @@ preserves both names.
 
 ## Checks and limits
 
+The [independent CLI test](../../../../api/crates/layerfs-api/tests/windows_workspace/direct_cli.rs)
+starts a different executable process per call. It provisions a private
+Normal Store on NTFS, verifies native file access, Commit by attempt,
+drain, terminal release, independent service startup and byte-for-byte
+readback. It checks that a damaged credential and a receipt from another
+Home cannot select the live service. A separate case discards the Commit
+output, looks up the publication, mounts a second view in a different
+process, and checks the peer still reads its snapshot after the first
+view discards later changes. The CLI tests check both process exit and
+end of output on the pipe. The [Store lookup case](../../../../api/crates/layerfs-api/tests/windows_workspace/local_live.rs)
+covers both Commit paths, visible ancestry, an unchanged result and
+rejection of a different project or Branch.
+
 Use the locked MSVC build with a separate target directory. First run
 `cargo test --locked --workspace --test windows_workspace --test windows_service --test windows_channel --no-run`.
 The default cases check inputs, logs and the short response without a
 Store. For a system case set `LAYERFS_TEST_CLI` and `LAYERFS_TEST_DAEMON`
 to verified absolute paths for `layerfs.exe` and `layerfs-service.exe`.
 Use a fresh private temporary directory and a separate isolated fixture.
+For either `direct_cli` case put both executables in the same private
+directory and set `LAYERFS_TEST_NTFS_ROOT` to a fresh private NTFS parent.
+Use the default anonymous IDs. Each mount selects a single random loopback
+address and requires TCP and UDP 111 there. Run the cases separately with
+`--ignored --exact direct_cli::<case> --test-threads=1` and a hard timeout
+below 120 seconds. No controller key or server address is provided.
+
 For all `local_live` cases and `online::public_peer_io_during_drain` set
 `LAYERFS_TEST_NTFS_ROOT` to a fresh
 private NTFS folder. Put the test caller beside the matching service.
@@ -515,6 +620,7 @@ a hard timeout below 120 seconds. Never reuse a mutated fixture.
 | Case | Required loopback slots for TCP and UDP port 111 |
 | --- | --- |
 | `cli_unc_commit_restart` | 143, 144 |
+| `local_live::lookup_by_attempt_and_id` | 205 |
 | `local_live::public_store_restart` | 189, 190 |
 | `local_live::missing_terminal_reply` | 191, 192 |
 | `local_live::public_service_loss` | 193, 194 |
@@ -526,6 +632,7 @@ a hard timeout below 120 seconds. Never reuse a mutated fixture.
 | `online::outcomes::published_but_client_still_in_use` | 189 through 191 |
 | `online::outcomes::conflict_then_resolution` | 192 through 195 |
 | `online::outcomes::lost_live_reply_stays_unknown` | 196 through 198 |
+| `online::outcomes::ordinary_unmount_discards_only_the_confirmed_generation` | 201, 202 |
 | `online::outcomes::explicit_discard_only_after_close` | 199, 200 |
 | `upgrade::mixed_build_refuses_without_takeover` | 201, 202 |
 | `cli_unc_shell_binding` | 143, 144 |

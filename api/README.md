@@ -6,7 +6,13 @@
 
 The experimental MSVC build has its own
 [Windows UNC controller](../docs/architecture/api/sdk/windows-nfs.md).
-It exposes two Home calls and five Workspace calls in Rust and the CLI.
+The Rust and CLI tables expose Home initialization and inspection, local
+Store and project creation, Branch fork, five Workspace operations and
+Commit lookup. [Separate CLI invocations](../docs/architecture/api/sdk/windows-nfs.md#separate-cli-processes)
+can control the same Workspace by its handle. Keep both Windows
+executables together. After a lost Commit reply, [query the original
+attempt](../docs/architecture/api/sdk/windows-nfs.md#find-a-commit-after-a-lost-answer)
+before deciding what to do.
 A controller can also open an [optional Windows Shell view](crates/layerfs-shell/README.md)
 for same-directory renames. The experimental
 [File Explorer entry](crates/layerfs-shell/README.md#open-in-desktop-file-explorer)

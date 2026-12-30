@@ -4,7 +4,7 @@ use crate::dispatch::table::{a, call, opt, Call};
 use crate::dispatch::{Context, Form, Policy};
 use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_protocol::sdk::SdkValue;
-use layerfs_workspace::route::send::mount;
+use layerfs_workspace::route::send::WindowsCalls;
 
 const FORM: Form = Form::of(
     &["workspace", "namespace", "mount", "outcome", "read_only"],
@@ -40,15 +40,14 @@ pub(super) const CALL: Call = call(
 .form(&FORM)
 .policy(Policy::Mount("sandbox", "project"));
 
-fn run(_: &mut Context<'_>, args: &SdkValue) -> Outcome {
+fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     if !args.get_bool("host") {
         return Err(refused(
             "InvalidInput",
             "a native Windows export requires --host",
         ));
     }
-    mount(
-        args.get_text("controller").unwrap_or_default(),
+    WindowsCalls::new(&context.home, args.get("controller")).mount(
         args.get_text("project").unwrap_or_default(),
         args.get_text("branch").unwrap_or_default(),
         args.get_bool("writable"),

@@ -417,9 +417,7 @@ use Kind::{Function, Text};
 
 /// Native Windows controller authority, never a command-line or log value.
 #[cfg(windows)]
-pub(crate) const CONTROLLER: Arg = opt("controller", Kind::Text)
-    .from_stdin("--controller-stdin")
-    .required();
+pub(crate) const CONTROLLER: Arg = opt("controller", Kind::Text).from_stdin("--controller-stdin");
 
 /// A Commit message.
 pub const MESSAGE: Arg = opt("message", Text).redact();
