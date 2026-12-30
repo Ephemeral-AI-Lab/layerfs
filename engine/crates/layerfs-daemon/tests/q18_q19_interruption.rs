@@ -1093,10 +1093,11 @@ fn q18_lost_publication_reply_stays_unknown_and_cleans_bounded() {
         wait_until(&format!("{kind}: lost-reply cleanup"), || {
             service.workspaces() == Some(0)
         });
-        assert!(
-            !daemon.overlay(old_token).exists(),
-            "{kind}: overlay after lost reply"
-        );
+        // The Workspace leaves the registry before its last holder lets go of
+        // the file, which deletes it.
+        wait_until(&format!("{kind}: overlay after lost reply"), || {
+            !daemon.overlay(old_token).exists()
+        });
         assert!(
             live_holders(&test, branch).is_empty(),
             "{kind}: holder after lost reply"
