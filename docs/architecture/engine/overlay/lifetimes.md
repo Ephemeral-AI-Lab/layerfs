@@ -29,13 +29,14 @@ When [Overlay](README.md) state can be released and how it is reclaimed: generat
 | `revision` | Local publication count; each published job adds one | same |
 | `base_root` | Committed root the Workspace shows | same |
 | `dirty_inodes`, `dirty_directory_entries` | Changes since the last capture | same |
+| `sealed_inodes`, `sealed_directory_entries` | The counts a capture took over, until its install or until a failed one has folded back. `uncommitted()` adds them to the dirty counts, for the status and the list of Workspaces | same |
 | `base_readers` | Held `BaseSource` windows; `install` requires zero | [`workspace.rs`](../../../../engine/crates/layerfs-overlay/src/backing/workspace.rs), [`capture.rs`](../../../../engine/crates/layerfs-overlay/src/generation/capture.rs) |
 | `consolidating` | A failed capture being folded back into active | same |
 | `closed` | Terminal close admitted | [`close.rs`](../../../../engine/crates/layerfs-overlay/src/backing/close.rs) |
 
 | Step | Call | Source |
 | --- | --- | --- |
-| Capture | `capture()`: active g becomes captured, active g+1; dirty counts 0; copies no rows | [`capture.rs`](../../../../engine/crates/layerfs-overlay/src/generation/capture.rs) |
+| Capture | `capture()`: active g becomes captured, active g+1; the dirty counts become the sealed ones; copies no rows | [`capture.rs`](../../../../engine/crates/layerfs-overlay/src/generation/capture.rs) |
 | Known success | `install(capture, root)`: `installed = g`, `base_root = root`, queue `RETIRE g` | same |
 | Known success, merged root | The same `install(capture, root)`. The caller refuses the install while any active row overlaps what the merge changed, and holds mutations from that check to the install ([Commit](../commit/README.md#what-it-does)) | same |
 | Definite failure | `resolve_failed_capture`: `consolidating = g`, queue `FOLD g` | [`failed.rs`](../../../../engine/crates/layerfs-overlay/src/generation/failed.rs) |

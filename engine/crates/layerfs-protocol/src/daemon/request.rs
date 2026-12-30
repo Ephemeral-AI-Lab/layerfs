@@ -612,9 +612,11 @@ pub struct LocalObservation {
     pub captured_revision: Option<i64>,
     /// Engine-installed immutable root at this row observation.
     pub base_root: [u8; 32],
-    /// Maintained dirty inode count, without scanning.
+    /// Maintained count of changed inodes that no Commit has installed, those
+    /// a running or refused Commit holds included, without scanning. One that
+    /// changed again meanwhile can count twice.
     pub dirty_inodes: u64,
-    /// Maintained dirty binding count, without scanning.
+    /// The same count of changed names.
     pub dirty_directory_entries: u64,
     /// Original logical terminal state.
     pub closed: bool,

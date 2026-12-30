@@ -3,7 +3,8 @@
 //!
 //! A Commit seals the changed rows. They stay uncommitted while it runs and,
 //! when it is refused, until they have folded back: the read lists them all
-//! along, whichever way it was asked. A merge that conflicted keeps them in its
+//! along, whichever way it was asked, and the counts of the status and of the
+//! list of Workspaces cover them (#1900). A merge that conflicted keeps them in its
 //! unpublished base, in no row: the read says `partial` then.
 //!
 //! Each order between a read and a Commit is fixed by a gate, and nothing is
@@ -113,6 +114,34 @@ impl Scene {
     }
     fn listed(&self, asked: &Asked) -> (Vec<String>, bool) {
         listed(&self.harness, &self.ready, asked)
+    }
+    /// The changed inodes and names the status counts, which are also those
+    /// the list of Workspaces gives.
+    fn counted(&self) -> (u64, u64) {
+        let local = self.harness.status(self.ready.token).local.unwrap();
+        let counts = (local.dirty_inodes, local.dirty_directory_entries);
+        let args = [
+            ("project", SdkValue::text("installed")),
+            ("history", SdkValue::Bool(false)),
+        ];
+        let done = (self.harness.service).execute_control(&Request::Sdk(SdkCall {
+            method: "sandbox.list_workspaces".into(),
+            args: SdkValue::map(args),
+        }));
+        let reply = done.unwrap().reply;
+        let Reply::Sdk(answer) = reply else {
+            panic!("{reply:?}");
+        };
+        let Some(SdkValue::List(rows)) = answer.get("workspaces") else {
+            panic!("{answer:?}");
+        };
+        let [row] = rows.as_slice() else {
+            panic!("{rows:?}");
+        };
+        let dirty = [("inodes", counts.0), ("entries", counts.1)]
+            .map(|(name, count)| (name, SdkValue::Int(count as i64)));
+        assert_eq!(row.get("dirty"), Some(&SdkValue::map(dirty)));
+        counts
     }
     /// A Commit over the head the Branch had when it was forked: refused once
     /// it has captured, when a Commit has moved the head since.
@@ -243,6 +272,52 @@ fn changes_a_refused_commit_gives_back_are_listed() {
     until("the changes are listed again", || {
         answers(&scene) == each(&["/new", "/new/file"], false)
     });
+    scene.end();
+}
+
+#[test]
+fn changes_a_running_commit_holds_are_counted() {
+    let scene = Scene::new("counted-in-flight", true);
+    let hold = scene.hold.as_ref().unwrap();
+    std::fs::create_dir(Path::new(&scene.ready.directory).join("new")).unwrap();
+    scene.write("new/file");
+    let whole = scene.counted();
+    assert!(whole.0 >= 2 && whole.1 == 2, "{whole:?}");
+
+    std::thread::scope(|scope| {
+        let commit = scope.spawn(|| scene.harness.try_commit(scene.ready.token).map(|_| ()));
+        assert!(hold.entered(LIMIT), "the Commit did not publish");
+        let during = scene.counted();
+        hold.release();
+        commit.join().unwrap().unwrap();
+        assert_eq!(during, whole);
+    });
+    assert!(!hold.expired());
+    assert_eq!(scene.counted(), (0, 0));
+    scene.end();
+}
+
+#[test]
+fn changes_a_refused_commit_gives_back_are_counted() {
+    let scene = Scene::new("counted-folding", false);
+    scene.commit_and_settle();
+    assert_eq!(scene.counted(), (0, 0));
+    std::fs::create_dir(Path::new(&scene.ready.directory).join("new")).unwrap();
+    scene.write("new/file");
+    let whole = scene.counted();
+
+    let operation = scene.harness.service.operation(scene.ready.token).unwrap();
+    let route = operation.workspace().route();
+    let unfolded = operation.overlay().hold_maintenance(route).unwrap();
+    scene.refused_commit();
+    let during = scene.counted();
+    drop(unfolded);
+    drop(operation);
+    assert_eq!(during, whole);
+    until("the changes are given back", || {
+        scene.harness.engine(scene.ready.token).maintenance_targets == 0
+    });
+    assert_eq!(scene.counted(), whole);
     scene.end();
 }
 

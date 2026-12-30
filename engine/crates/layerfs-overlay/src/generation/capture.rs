@@ -72,8 +72,9 @@ impl Overlay {
                 current.captured = Some(state.active);
                 current.captured_revision = Some(state.revision);
                 current.active = crate::Generation(next);
-                current.dirty_inodes = 0;
-                current.dirty_directory_entries = 0;
+                current.sealed_inodes = std::mem::take(&mut current.dirty_inodes);
+                current.sealed_directory_entries =
+                    std::mem::take(&mut current.dirty_directory_entries);
                 Ok(())
             })?;
             Ok(Capture {
