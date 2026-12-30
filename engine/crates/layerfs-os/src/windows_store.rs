@@ -1,5 +1,6 @@
 //! Native SQLite Store admission. This module never opens a Workspace
 //! overlay, changes an ACL, follows a reparse point or deletes a file.
+mod import;
 mod native;
 mod security;
 
@@ -203,15 +204,12 @@ pub struct Store {
 
 impl Store {
     /// Pin a simple directory on the same disk as this Store during Init.
-    /// This is a read-only directory walk. Only the Store undergoes the
-    /// native volume, owner and database handle checks.
+    /// Keep the chain through observation. The scanner checks the last
+    /// handle against its acquisition row. Only the Store requires a
+    /// private owner and ACL.
     pub fn pin_init_source(&self, path: &Path) -> io::Result<Vec<File>> {
         use std::os::windows::fs::MetadataExt;
-        let name = disk_path(path)?;
-        let store = disk_path(&self.path)?;
-        if !name[..3].eq_ignore_ascii_case(&store[..3]) {
-            return Err(invalid());
-        }
+        let name = self.input_name(path)?;
         let mut handles = Vec::new();
         let mut current = PathBuf::from(&name[..3]);
         for part in name[3..].split('\\') {

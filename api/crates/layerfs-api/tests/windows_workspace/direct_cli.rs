@@ -406,3 +406,51 @@ fn a_blocked_reclamation_does_not_undo_close_or_get_replayed() {
     assert!(fs::read(file).unwrap() == bytes);
     println!("CHECK confirmed Close retained a blocked overlay without replay");
 }
+
+#[test]
+#[ignore = "fresh private NTFS source, installed CLI and service, Client for NFS"]
+fn populated_import_then_edit_and_reopen() {
+    assert!(service_available());
+    let temp = new_root();
+    let cli = std::env::var_os("LAYERFS_TEST_CLI").unwrap();
+    let bytes: Vec<u8> = (0..70169).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+    let (root, base) = super::local::provision_source(&temp, Path::new(&cli), |source| {
+        fs::create_dir(source.join("folder")).unwrap();
+        fs::create_dir(source.join("folder/empty")).unwrap();
+        fs::write(source.join("folder/raw.bin"), &bytes).unwrap();
+        fs::write(source.join("note.txt"), b"imported").unwrap();
+    });
+    let first = View::mount(&root, true);
+    assert_eq!(first.head, base);
+    assert!(first.share.join("folder/empty").is_dir());
+    assert!(fs::read(first.share.join("folder/raw.bin")).unwrap() == bytes);
+    let path = first.share.join("note.txt");
+    assert_eq!(fs::read(&path).unwrap(), b"imported");
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&path)
+        .unwrap();
+    f.write_all(b"new").unwrap();
+    f.sync_all().unwrap();
+    drop(f);
+    assert_eq!(fs::read(&path).unwrap(), b"new");
+    first.drain("note.txt");
+    let saved = first.run("commit", &["--message", "change imported note"], None);
+    let head = saved.get_text("commit").unwrap();
+    assert_ne!(head, base);
+    first.unmount();
+    wait_for_idle();
+    let fresh = View::mount(&root, false);
+    assert_ne!(fresh.id, first.id);
+    assert_eq!(fresh.head, head);
+    assert_eq!(fs::read(fresh.share.join("note.txt")).unwrap(), b"new");
+    assert!(fs::read(fresh.share.join("folder/raw.bin")).unwrap() == bytes);
+    assert!(fresh.share.join("folder/empty").is_dir());
+    fresh.drain("note.txt");
+    fresh.unmount();
+    wait_for_idle();
+    assert_eq!(fs::read(temp.join("source/note.txt")).unwrap(), b"imported");
+    assert!(fs::read(temp.join("source/folder/raw.bin")).unwrap() == bytes);
+    println!("CHECK imported 70169 bytes, shortened one file, reopened Commit and retained source");
+}

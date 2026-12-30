@@ -1,24 +1,26 @@
 //! Scan, construct/save, consume inode identities and publish one genesis stack.
 use crate::import::observe::InitCounters;
 #[cfg(unix)]
+use crate::import::CommandUser;
+#[cfg(any(unix, windows))]
 use crate::{
-    backing::Backing,
+    backing::{Backing, Stamp},
     error::acquisition,
     files,
-    import::git_index::{CommandUser, GitIndexes},
+    import::Host,
     namespace::{self, ImportProgress},
     scan,
 };
 #[cfg(any(unix, windows))]
 use crate::{error::storage, import::observe::InitStep};
 use crate::{ProjectError, ProjectResult};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use layerfs_content::filesystem::FilesystemObjects;
 #[cfg(any(unix, windows))]
 use layerfs_content::filesystem::{profile_id, scope_for_seed};
 use layerfs_content::ObjectId;
 use layerfs_history::records::GcScopeKind;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use layerfs_history::ReserveRequest;
 #[cfg(any(unix, windows))]
 use layerfs_history::StackInitialization;
@@ -26,9 +28,9 @@ use layerfs_history::{
     HistoryCatalog, HistoryName, LayerStackId, LayerStackRecord, UnknownOutcomeState,
 };
 use layerfs_storage::port::acquisition::Acquisition;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use layerfs_storage::port::acquisition::Begin;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use layerfs_storage::Save;
 use layerfs_storage::{read::Diagnostics, Storage};
 use layerfs_telemetry::timer::{Active, TimingScope};
@@ -134,7 +136,7 @@ pub(crate) struct ImportControl {
     #[cfg(unix)]
     pub user: CommandUser,
     #[cfg(windows)]
-    pub empty: super::windows::Empty,
+    pub source: Host,
     pub stop: Option<Arc<AtomicBool>>,
 }
 
@@ -154,11 +156,9 @@ pub(crate) fn import<T>(
     ) -> layerfs_history::HistoryResult<(LayerStackRecord, T)>,
 ) -> ProjectResult<(Initialized, T)> {
     #[cfg(windows)]
-    let ImportControl { empty, stop } = control;
+    let ImportControl { source: host, stop } = control;
     #[cfg(unix)]
     let ImportControl { user, stop } = control;
-    #[cfg(unix)]
-    use std::os::unix::fs::MetadataExt;
     if stop
         .as_ref()
         .is_some_and(|flag| flag.load(Ordering::Acquire))
@@ -200,25 +200,26 @@ pub(crate) fn import<T>(
     };
     counters.step(InitStep::Scan);
     let scope = scope_for_seed(request.scope_seed);
-    #[cfg(windows)]
-    let (root, root_serial, entries, logical, namespace_work) =
-        empty.build(store, catalog, &request, op, stop.as_deref(), &counters)?;
-    #[cfg(unix)]
     let (root, root_serial, entries, logical, namespace_work) = {
         let mut progress = ImportProgress::observed_with_stop(request.deadline, stop, counters);
         progress.tick()?;
-        let source = scan::check_root(request.source)?;
-        let placement = request.acquisition.placement();
-        if let Some(placement) = &placement {
-            super::source::outside_source(&source, placement)?;
-        }
-        let beside = placement.unwrap_or_else(std::env::temp_dir);
-        let indexes = GitIndexes::new(request.source, user, beside);
+        #[cfg(unix)]
+        let (source, host) = {
+            let source = scan::check_root(request.source)?;
+            let placement = request.acquisition.placement();
+            if let Some(placement) = &placement {
+                super::source::outside_source(&source, placement)?;
+            }
+            let beside = placement.unwrap_or_else(std::env::temp_dir);
+            (Stamp::of(&source), Host::new(request.source, user, beside))
+        };
+        #[cfg(windows)]
+        let source = host.root();
         let mut stack = [0; 16];
         stack.copy_from_slice(&request.stack.to_bytes()[1..]);
         let begun = request.acquisition.begin(&Begin {
-            source_device: source.dev(),
-            source_inode: source.ino(),
+            source_device: source.dev,
+            source_inode: source.ino,
             stack,
             scope: scope.object(),
         });
@@ -228,9 +229,9 @@ pub(crate) fn import<T>(
             catalog,
             &request,
             op,
-            &source,
+            source,
             &backing,
-            indexes,
+            host,
             &mut progress,
             timer,
         );
@@ -311,16 +312,16 @@ pub(crate) fn import<T>(
 // Nine arguments: the run's op id is already `init_observed`'s, but the
 // `reserve_inodes` failure here needs it for the retained Unknown state
 // (F43R6-1), so it is passed beside the acquisition it names.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[allow(clippy::too_many_arguments)]
 fn acquire<'a>(
     store: &'a Storage,
     catalog: &dyn HistoryCatalog,
     request: &InitRequest<'_>,
     op: [u8; 16],
-    source: &std::fs::Metadata,
+    source: Stamp,
     backing: &Backing<'_>,
-    mut indexes: GitIndexes,
+    mut host: Host,
     progress: &mut ImportProgress,
     timer: &TimingScope<'_, Active>,
 ) -> ProjectResult<(ObjectId, u64, u64, u128, Save<'a>)> {
@@ -338,7 +339,7 @@ fn acquire<'a>(
                 source,
                 backing,
                 &mut objects,
-                &mut indexes,
+                &mut host,
                 progress,
             )
         });
@@ -355,7 +356,7 @@ fn acquire<'a>(
     let save = store.begin_save().map_err(storage)?.publishing_in_flights();
     let logical = timer
         .child("history.import_files")
-        .run(|_| files::save_files(backing, scanned.aliases, store, &save, &indexes, progress))?;
+        .run(|_| files::save_files(backing, scanned.aliases, store, &save, &host, progress))?;
     progress.tick()?;
     timer
         .child("history.import_finish_save")
@@ -383,7 +384,7 @@ fn acquire<'a>(
             reservation.start,
             &scanned,
             backing,
-            indexes,
+            host,
             progress,
         )
     })?;

@@ -101,8 +101,8 @@ impl fmt::Display for InitFailure {
 }
 impl std::error::Error for InitFailure {}
 
-// Windows may add an empty project to a live Store. Refuse the full host
-// import before creating a destination for it.
+// Windows adds a project through a live local Store. Refuse sealed
+// imports before creating a destination.
 #[cfg(not(unix))]
 pub(crate) fn initialize(
     request: InitRequest,

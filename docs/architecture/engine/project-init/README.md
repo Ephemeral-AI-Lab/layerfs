@@ -216,36 +216,44 @@ PostgreSQL the release of the last operation empties the acquisition tables
 Init opens the Store with the Normal profile (WAL, `synchronous=NORMAL`). Durable
 execution is `NOT_RUN — disabled by owner until explicit reauthorization`.
 
-### Native Windows empty project
+### Native Windows import
 
-On Windows the [live Store entry](../../../../engine/crates/layerfs-project/src/store/live.rs)
-can initialize one [empty directory](../../../../engine/crates/layerfs-project/src/import/windows.rs)
-in an existing Normal Store on private local NTFS. The source is a separate
-directory on that disk, outside the Store directory. Its owner keeps it
-stable. Pin each directory without following reparse points and verify
-emptiness and modification time before opening SQLite and again before
-publishing. Reject any child, including ignored or hidden entries, and a
-pre-epoch timestamp. Windows uses the observed modification time and
-portable mode 0755 for this root. No host ACL is copied.
+The [live Store entry](../../../../engine/crates/layerfs-project/src/store/live.rs)
+adds a stable local directory to an existing Normal Store on private NTFS.
+The [Windows source](../../../../engine/crates/layerfs-project/src/import/windows.rs)
+must be on the same local drive, separate from the Store directory. Keep
+the source unchanged until the call returns. No snapshot of a changing
+host tree is promised. Check the source before opening the writer and
+refuse a missing acquisition schema or an existing operation without
+taking its rows.
 
-This path needs no file jobs, directory entries or acquisition rows. Check
-for the acquisition schema and refuse a foreign operation without removing
-anything. Register the same Init intent, reserve one serial, emit the
-canonical empty directory, inode table and filesystem root to one Save,
-then use the common binding, genesis and main Branch steps. Stop, deadline,
-lost publication and post-genesis failure remain distinct. An unsupported
-source does not create an empty project in its place. The [native Store test](../../../../engine/crates/layerfs-project/tests/windows_project.rs)
-also checks a lost Init label with another holder still live. Publication
-must refuse before installing the project or consuming the peer's label.
-Direct sealed-tree import and Windows PostgreSQL import remain unsupported. The private
-Windows NFS fixtures can also seed a test project directly. They do not
-qualify public provisioning.
+Empty and populated directories use the same acquisition, bounded scan,
+streaming file constructors and namespace builder. Sort siblings by UTF-8
+name bytes. Use the backing for wide directories and discard its working
+rows before publishing with the live Init holder. A known acquisition
+failure uses the same cleanup path as Unix. An uncertain result retains
+its operation. Never substitute an empty project for a failed scan.
+
+On Windows import regular files, empty folders, dotfiles and ignored files.
+The Windows host supplies the bytes of a Git index unchanged. Unix keeps
+its Git index handling. Directories have mode 0755, writable files 0644
+and read-only files 0444. Retain modification time and reject pre-epoch
+timestamps. Do not copy host ACLs. Reject unsupported names, reparse points
+and multiply linked files. Host evidence is local to acquisition, outside
+the committed namespace. Direct sealed-tree import and Windows PostgreSQL
+import remain unsupported.
+
+The [NTFS tests](../../../../engine/crates/layerfs-project/tests/windows_project.rs)
+reopen the public Branch, compare bytes, page through a wide directory,
+check foreign acquisition custody and reject linked inputs.
+With another holder live, the test also checks that the loss of the
+Init's original label still prevents publication.
 
 ## Limits and failures
 
 | Limit or failure | Value or error | Source |
 | --- | --- | --- |
-| Platform | Unix; elsewhere `ProjectError::Unsupported` | [`import/run.rs`](../../../../engine/crates/layerfs-project/src/import/run.rs) |
+| Platform | Unix and live local Windows NTFS Store add | [`import/run.rs`](../../../../engine/crates/layerfs-project/src/import/run.rs) |
 | Child buffer, job queue | 512 rows (`WINDOW_ROWS`) | [`import/backing.rs`](../../../../engine/crates/layerfs-project/src/import/backing.rs) |
 | Backing read / write window | 512 rows, 256 KiB / 4096 rows, 1 MiB | [`contract.rs`](../../../../core/crates/layerfs-storage/src/port/acquisition/contract.rs) |
 | Git indexes | The first 4,096 of a source (`INDEXES`), each at most 256 MiB (`INDEX_BYTES`) and all copies at most 1 GiB (`COPIES_BYTES`): on disk a copy of each, in memory 65,536 chain heads (`CHAINS`, 512 KiB, twice while an index is read) and 64 KiB for each stream; an index past that, or one that would pass either bound, is imported as it is. Stop and the Init deadline are checked at least once per 64 KiB read window of a copy or a construction | [`import/git_index.rs`](../../../../engine/crates/layerfs-project/src/import/git_index.rs) |

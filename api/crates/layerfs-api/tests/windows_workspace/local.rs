@@ -140,18 +140,27 @@ pub(super) fn provision(temp: &Path) -> (PathBuf, String) {
 }
 
 pub(super) fn provision_with(temp: &Path, exe: &Path) -> (PathBuf, String) {
+    provision_source(temp, exe, |_| {})
+}
+
+pub(super) fn provision_source(
+    temp: &Path,
+    exe: &Path,
+    fill: impl FnOnce(&Path),
+) -> (PathBuf, String) {
     let cli =
         |root: &Path, args: &[&str], expected: Option<&str>| cli_with(exe, root, args, expected);
     let root = temp.join("controller");
-    let empty = temp.join("source");
-    fs::create_dir(&empty).unwrap();
+    let source = temp.join("source");
+    fs::create_dir(&source).unwrap();
+    fill(&source);
     cli(&root, &["home", "init"], None);
     let store = cli(&root, &["store", "create", "store"], None);
     assert_eq!(store.get_text("profile"), Some("normal"));
     assert_eq!(store.get_text("engine"), Some("sqlite"));
     let project = cli(
         &root,
-        &["project", "init", "store/windows", empty.to_str().unwrap()],
+        &["project", "init", "store/windows", source.to_str().unwrap()],
         None,
     );
     assert_eq!(project.get_text("outcome"), Some("created"));
@@ -190,12 +199,14 @@ fn store_project_and_branch() {
     let bad = temp.join("nonempty");
     fs::create_dir(&bad).unwrap();
     fs::write(bad.join("ignored"), b"untouched").unwrap();
+    fs::hard_link(bad.join("ignored"), temp.join("outside")).unwrap();
     cli(
         &root,
         &["project", "init", "store/other", bad.to_str().unwrap()],
         Some("Unsupported"),
     );
     assert_eq!(fs::read(bad.join("ignored")).unwrap(), b"untouched");
+    assert_eq!(fs::read(temp.join("outside")).unwrap(), b"untouched");
     assert!(!paths::project_dir(&home, "store", "other").exists());
     cli(
         &root,

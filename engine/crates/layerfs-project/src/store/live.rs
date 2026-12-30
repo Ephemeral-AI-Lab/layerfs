@@ -181,7 +181,7 @@ pub(crate) fn add_with_stop(
         }
         normal_profile(&request.store)?;
         #[cfg(windows)]
-        let source = crate::import::windows::Empty::open(&request).map_err(InitError::Project)?;
+        let source = crate::import::windows::Source::open(&request).map_err(InitError::Project)?;
         let handles = Opened::writable(&request.store, &request.binding, request.cursor_key)?;
         let history = handles.history();
         // A held name (live, retired or deleted) is refused before the folder
@@ -227,7 +227,7 @@ pub(crate) fn add_with_stop(
                 #[cfg(unix)]
                 user: request.commands,
                 #[cfg(windows)]
-                empty: source,
+                source,
                 stop,
             },
             timer,

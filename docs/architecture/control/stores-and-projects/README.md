@@ -41,8 +41,9 @@ fresh catalog authority. The route marker is mandatory. A WSL worker
 record cannot be adopted by this opener. A failed create never adopts or
 deletes a pre-existing Store directory. Preserve partial results.
 
-[Project Init](../../engine/project-init/README.md#native-windows-empty-project)
-accepts a stable empty folder on the same local NTFS disk. It persists the
+[Project Init](../../engine/project-init/README.md#native-windows-import)
+accepts a stable directory on the same local NTFS disk, including its
+regular files, ignored files and empty directories. It persists the
 installed manifest, original folder, creation time and genesis Layer in
 the project's home record. The home lock covers recording, with publication
 handled by the shared engine. Unconfirmed recording after publication

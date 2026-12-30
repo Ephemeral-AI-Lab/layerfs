@@ -30,7 +30,7 @@
 use super::sha1::Sha1;
 use crate::backing::Stamp;
 use crate::error::{content, storage, ProjectError as Failure};
-use crate::namespace::ImportProgress;
+use crate::namespace::{ImportProgress, Written};
 use layerfs_content::filesystem::inode_number;
 use layerfs_content::{construct_stream, inode_leaf::InodeKind, ObjectId};
 use layerfs_persistence::unnamed_file;
@@ -129,15 +129,6 @@ struct Index {
     at: u64,
     /// The index file's own position, once its job was set aside.
     position: OnceLock<u64>,
-}
-
-/// One index file as imported: its position, content root and modification
-/// time.
-pub(crate) struct Written {
-    pub position: u64,
-    pub root: ObjectId,
-    pub mtime_seconds: i64,
-    pub mtime_nanoseconds: u32,
 }
 
 /// Every git index one Init found in its source.

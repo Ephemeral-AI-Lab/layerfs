@@ -63,7 +63,7 @@ fn init_counts_every_entry_and_each_file_identity_once() {
     );
 }
 
-// Windows supports a checked empty source through the Store. The general
+// Only a checked live local Store can admit an NTFS import. The generic
 // host importer must not turn a nonempty source into an empty project.
 #[cfg(windows)]
 #[test]

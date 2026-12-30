@@ -62,7 +62,7 @@ isolation from a second local account.
 
 ## Prepare a new local Store
 
-Use a new private root on a fixed NTFS disk and an existing, stable, empty
+Use a new private root on a fixed NTFS disk and a stable, existing
 source folder outside it on that same disk. The root and descendants
 must grant inheritable full access only to this user and optionally
 SYSTEM. Never change a shared directory to meet this precondition.
@@ -80,7 +80,7 @@ $env:LAYERFS_ROOT = 'D:\private\sample'
 $env:LAYERFS_CALLER = 'example'
 .\layerfs.exe home init --detail --json
 .\layerfs.exe store create shop --detail --json
-.\layerfs.exe project init shop/web D:\private\empty --detail --json
+.\layerfs.exe project init shop/web D:\private\source --detail --json
 .\layerfs.exe branch fork shop/web work --detail --json
 ```
 
@@ -90,8 +90,16 @@ fork. The optional Init timeout is positive milliseconds. A fork starts
 from main by default and accepts `from` and `at`. Supply `detail=true`
 to inspect the Normal profile. The [native call-table tests](../../../../api/crates/layerfs-api/tests/windows_workspace/local.rs)
 check refusals and the installed history in an isolated root. Keep an
-unresolved home or Store intact. This route does not import a nonempty
-host tree or manage remote Stores.
+unresolved home or Store intact. Remote Stores remain unsupported.
+
+The [Windows importer](../../engine/project-init/README.md#native-windows-import)
+includes regular files, hidden or ignored entries and empty subdirectories.
+Close writers first. Use a source with no reparse points or hard links.
+Repeating Init with the same name and folder verifies the existing project.
+It does not rescan that folder. Changes under the mounted Workspace leave
+the original source untouched. The [standalone CLI test](../../../../api/crates/layerfs-api/tests/windows_workspace/direct_cli.rs)
+imports a populated root, edits a mounted file, commits, starts a new
+service and checks the fresh mount and the original bytes.
 
 ## Separate CLI processes
 

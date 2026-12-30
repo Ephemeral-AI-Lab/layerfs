@@ -1,4 +1,4 @@
-//! Initialize an empty directory for the native NFS route.
+//! Import a local directory for the native NFS route.
 use crate::dispatch::table::{
     a, call, opt, Call,
     Kind::{Int, Project, Text},
@@ -28,7 +28,7 @@ pub(super) const CALL: Call = call(
     "init",
     &[a("project", Project), a("folder", Text)],
     &[opt("timeout", Int)],
-    "initialize an empty local directory as a new project",
+    "import a local NTFS directory as a new project",
     run,
 )
 .policy(Policy::Project("project"))

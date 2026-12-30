@@ -338,6 +338,12 @@ makes the [deny-delete sharing rule](https://learn.microsoft.com/en-us/windows/w
 effective. It requires a normalized local volume GUID path with the
 original suffix, NTFS and single-link file identities.
 
+The read-only [Init adapter](../../../../engine/crates/layerfs-os/src/windows_store/import.rs)
+uses the same handle queries on the Store drive. It keeps ancestor
+directories open during each read and admits file handles for read
+sharing only. It neither requires source files to be private Store
+records nor changes their permissions.
+
 The standalone NFS controller uses the same checks on an empty
 `runtime.guard`. The foreground service holds a reader for its entire
 lifetime. After loss, [`Record::exclusive_guard`](../../../../engine/crates/layerfs-os/src/windows_store.rs)

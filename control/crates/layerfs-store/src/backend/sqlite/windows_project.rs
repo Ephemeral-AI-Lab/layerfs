@@ -1,4 +1,4 @@
-//! Native empty project creation and verified reuse of installed history.
+//! Native project import and verified reuse of installed history.
 use super::{invalid, private, selection, Local, Result, MACHINE, ROUTE};
 use layerfs_history::{
     BranchId, HistoryCatalog, HistoryName, LayerId, LayerStackId, NamedSnapshot,
@@ -228,7 +228,7 @@ fn pin_input(local: &Local, home: &Path, source: &Path) -> Result<Vec<std::fs::F
     Ok(pins)
 }
 
-/// Add an empty Windows directory as a new local project. Reopening
+/// Add a stable local Windows directory as a new local project. Reopening
 /// requires the same source spelling and verified project history.
 pub fn init(home: &Path, project: &ProjectRef, folder: &str, timeout: Option<i64>) -> Outcome {
     let deadline = timeout.unwrap_or(3_600_000);
@@ -241,7 +241,7 @@ pub fn init(home: &Path, project: &ProjectRef, folder: &str, timeout: Option<i64
     if !source.is_absolute() {
         return Err(refused(
             "InvalidInput",
-            "use an absolute path to an empty local directory",
+            "use an absolute path to a local directory",
         ));
     }
     let local = Local::open(home, &project.store)?;
@@ -311,9 +311,9 @@ pub fn init(home: &Path, project: &ProjectRef, folder: &str, timeout: Option<i64
                 | ProjectError::InvalidInput { .. },
             ) => refused(
                 "Unsupported",
-                "use a stable, empty, separate directory on the Store drive",
+                "use a separate, stable NTFS folder with single-link files and no reparse points",
             ),
-            InitError::Project(ProjectError::Io(_)) => {
+            InitError::Project(ProjectError::Io(_) | ProjectError::Unreadable { .. }) => {
                 refused("Unavailable", "cannot read the project source or Store")
             }
             _ => refused(

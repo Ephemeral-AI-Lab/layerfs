@@ -13,7 +13,7 @@
 // windows_drive.rs (one read-only QueryDosDeviceW for the current logon)
 // windows_rename.rs (one synchronous same-directory rename),
 // windows_credential.rs (per-user credential protection) and
-// windows_store/native.rs (private NTFS Store admission and writer lock).
+// windows_store/native.rs (NTFS Store admission, writer lock and Init input checks).
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
 pub mod accept;
