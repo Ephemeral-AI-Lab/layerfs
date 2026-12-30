@@ -32,7 +32,7 @@ be wrong, and a change can be both `fix` and `perf`.
 ```
 
 - **Planned for removal.** Decline requests and pull requests to extend the
-  features listed in [#528](https://github.com/Ephemeral-AI-Lab/layerfs-project/issues/528),
+  features listed in [the removal plan](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/README.md#planned-removals),
   such as adding a backup provider or a new `machine` option. Cite the plan
   and suggest the replacement. Check what the change does before deciding.
   Review migration fixes, replacement commands, data loss reports and the

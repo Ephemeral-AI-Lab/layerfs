@@ -11,7 +11,7 @@ Every pull request starts with an issue. Add `--caller <caller>` to every
 | You have | Do |
 | --- | --- |
 | a vulnerability, or a leak of credentials or personal data | the repository's private vulnerability report, never an issue |
-| a request to extend a feature [planned for removal](https://github.com/Ephemeral-AI-Lab/layerfs-project/issues/528) | stop before opening an issue or pull request. Explain the removal plan and point to the replacement |
+| a request to extend a feature [planned for removal](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/README.md#planned-removals) | stop before opening an issue or pull request. Explain the removal plan and point to the replacement |
 | a question or an early idea | ask on the Discord in the README's Community section |
 | LayerFS will not install or start | [LayerFS cannot run](#layerfs-cannot-run) |
 | a document to correct | a pull request straight away: [docs](../types/docs.md) |
