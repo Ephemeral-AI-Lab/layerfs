@@ -355,8 +355,8 @@ pub(crate) fn record_init_staged(
 }
 
 /// Discards one staged `incoming/init-<copy>` folder copy on worker `on`,
-/// returning `Ok(())` when discarded or already absent, or `Busy` when a live
-/// import holds its lock.
+/// returning `Ok(())` when discarded (a line of `sweep.jsonl`) or already
+/// absent, or `Busy` when a live import holds its lock.
 pub(crate) fn discard_init_staged_copy(
     home: &Path,
     store: &str,
@@ -381,6 +381,10 @@ pub(crate) fn discard_init_staged_copy(
             "Busy",
             format!("project {store}/{project}'s folder copy is held by an active import"),
         ));
+    }
+    if reply.get_bool("discarded") {
+        let shown = crate::data::project::init::send::left(on, copy);
+        disk::log_swept(home, "init_copy", Path::new(&shown), &Ok(None));
     }
     Ok(())
 }

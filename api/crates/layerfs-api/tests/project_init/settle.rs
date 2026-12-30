@@ -680,6 +680,10 @@ fn worker_sqlite_skips_precreate_on_failure_and_settles_missing_main() {
     assert!(forked.get_text("commit").is_some(), "{forked:?}");
     assert!(has_main_branch(&worker_open, "torn"));
     assert!(!staged_dir.exists(), "settle discarded unheld staged copy");
+    let swept = std::fs::read_to_string(paths::log_dir(&root).join("sweep.jsonl")).unwrap();
+    assert!(swept.contains("\"init_copy\""), "{swept}");
+    let lines = swept.matches(&format!("init-{copy_id}")).count();
+    assert_eq!(lines, 1, "{swept}");
     let rec = ProjectRecord::read(&home, "shop", "torn").unwrap().unwrap();
     assert!(rec.op().is_none());
     assert!(complete(&rec));
