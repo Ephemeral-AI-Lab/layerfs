@@ -1397,6 +1397,32 @@ fn store_upgrade_and_the_format_section_are_the_specification_s() {
     assert_eq!(stopped.detail.get("where"), Some(&SdkValue::Null));
 }
 
+#[test]
+fn a_stopped_move_keeps_its_commit_and_the_settlement_failure_in_detail() {
+    use layerfs_home::reply::outcome::{refused, stopped};
+    use layerfs_store::admin::record::intent::with_settle;
+
+    let stop = stopped(Some("retire"), true, Some("box"));
+    let failure = refused("Busy", "record lock expired; nothing was changed");
+    let answer = layerfs_api::refusal::public(with_settle(stop, Err(failure)));
+    let short = layerfs_api::refusal::value(&answer, false);
+    assert_eq!(short.get_text("error"), Some("Stopped"));
+    assert!(short.get("detail").is_none());
+    let message = short.get_text("message").unwrap();
+    assert!(message.contains("record lock expired"));
+    assert!(!message.contains("nothing was changed"));
+
+    let long = layerfs_api::refusal::value(&answer, true);
+    assert_eq!(long.get_text("error"), Some("Stopped"));
+    let detail = at(&long, "detail");
+    assert_eq!(detail.get_text("phase"), Some("retire"));
+    assert_eq!(detail.get_text("where"), Some("box"));
+    assert_eq!(detail.get("committed"), Some(&SdkValue::Bool(true)));
+    let settle = at(detail, "settle");
+    assert_eq!(settle.get_text("code"), Some("Busy"));
+    assert_eq!(settle.get_text("message"), Some("record lock expired"));
+}
+
 /// `workspace.commit --detail`: a traced Commit's `timings` are in the long
 /// form, as answered; the short form leaves them out.
 #[test]

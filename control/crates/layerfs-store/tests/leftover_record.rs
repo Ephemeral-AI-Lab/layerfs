@@ -712,6 +712,39 @@ mod settle_core {
     }
 
     #[test]
+    fn migrating_a_move_keeps_each_existing_transfer_id_and_its_fields() {
+        let home = new_home("mixed-partials");
+        let route = SdkValue::map([
+            ("from", SdkValue::text(HOST_MACHINE)),
+            ("to", SdkValue::text("box")),
+        ]);
+        store(&home, HOST_MACHINE, Some(dead(intent::MOVE, "send", route)));
+        let row = |id| {
+            SdkValue::map([
+                ("kind", SdkValue::text("partial")),
+                ("on", SdkValue::text("box")),
+                ("by", SdkValue::text(id)),
+                ("at", SdkValue::Int(37)),
+                ("future", SdkValue::Bool(true)),
+            ])
+        };
+        let rows = SdkValue::List(vec![row("prior"), row("op-dead")]);
+        let record = StoreRecord::of(&home, "shop")
+            .unwrap()
+            .with("incoming_on", SdkValue::text("box"))
+            .with("leftovers", rows.clone());
+        record.write(&home).unwrap();
+
+        let saved = settle_dead(&home, "shop").unwrap().unwrap();
+        assert!(saved.op().is_none());
+        assert!(saved.field("incoming_on").is_none());
+        assert_eq!(saved.field("leftovers"), Some(&rows));
+        let again = settle_dead(&home, "shop").unwrap().unwrap();
+        assert_eq!(again.to_record(), saved.to_record());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn an_old_retirement_flag_cannot_recreate_a_completed_copy() {
         let home = new_home("mixed-retire");
         let route = SdkValue::map([
@@ -1395,6 +1428,61 @@ mod clean_entry {
         let incoming = PathBuf::from(incoming);
         std::fs::write(&incoming, b"partial copy").unwrap();
         incoming
+    }
+
+    #[test]
+    fn an_unrouted_move_cannot_supply_the_identity_of_an_old_partial() {
+        use layerfs_store::admin::record::settle::{settle_dead, visible};
+
+        for with_row in [false, true] {
+            let home = new_home("legacy-id");
+            let incoming = partial(&home);
+            // Older moves could omit args. The address may describe an
+            // earlier transfer, even if a leftover row also names the host.
+            let op = SdkValue::map([
+                ("id", SdkValue::text("old-move")),
+                ("name", SdkValue::text(intent::MOVE)),
+                ("phase", SdkValue::text("send")),
+                ("owner", SdkValue::map([("pid", SdkValue::Int(99_999_999))])),
+            ]);
+            let mut record = StoreRecord::of(&home, "shop")
+                .unwrap()
+                .without("leftovers")
+                .with("incoming_on", SdkValue::text(HOST_MACHINE))
+                .with("op", op);
+            if with_row {
+                let row = SdkValue::map([
+                    ("kind", SdkValue::text("partial")),
+                    ("on", SdkValue::text(HOST_MACHINE)),
+                    ("size", SdkValue::Int(12)),
+                ]);
+                record = record.with("leftovers", SdkValue::List(vec![row]));
+            }
+            record.write(&home).unwrap();
+            let before = visible(&record);
+            assert_eq!(before.len(), 1);
+            assert_eq!(before[0].kind, "partial");
+            assert_eq!(before[0].on, HOST_MACHINE);
+            assert_eq!(before[0].bytes, with_row.then_some(12));
+            assert!(before[0].by.is_none());
+
+            let saved = settle_dead(&home, "shop").unwrap().unwrap();
+            assert!(saved.op().is_none());
+            assert_eq!(saved.text("incoming_on"), Some(HOST_MACHINE));
+            assert_eq!(saved.field("leftovers"), record.field("leftovers"));
+            assert_eq!(visible(&saved), before);
+
+            let caller = Caller {
+                when: leftovers::When::Strict,
+                ..Caller::before(layerfs_store::LEASES)
+            };
+            let error = leftovers::clean(&home, "shop", caller, None).unwrap_err();
+            assert_eq!(error.code, "Conflict");
+            assert_eq!(std::fs::read(incoming).unwrap(), b"partial copy");
+            let after = StoreRecord::of(&home, "shop").unwrap();
+            assert_eq!(after.to_record(), saved.to_record());
+            std::fs::remove_dir_all(home).unwrap();
+        }
     }
 
     /// S2: a stop raised before a delete is the answer, and nothing is
