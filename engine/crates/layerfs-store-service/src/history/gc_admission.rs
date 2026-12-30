@@ -404,6 +404,13 @@ impl<'a> SharedIntent<'a> {
         })
     }
 
+    /// The catalog this call publishes through, held by the label it
+    /// registered; `None` when it registered none.
+    pub(crate) fn held(&self) -> Result<Option<Box<dyn HistoryCatalog>>, SdkRefusal> {
+        let held = self.admitted.then(|| self.catalog.held(self.op_id));
+        held.transpose().map_err(lookup::history)
+    }
+
     /// Releases the intent of a change that is published, reporting only a
     /// delete whose outcome is unknown ([`release_landed`]).
     pub fn release(mut self) -> Result<(), SdkRefusal> {

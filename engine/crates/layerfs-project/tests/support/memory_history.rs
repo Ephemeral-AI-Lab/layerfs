@@ -1,10 +1,13 @@
 //! C5 in-memory Init authority; other operations are explicit refusals.
 use layerfs_history::*;
-use std::{collections::BTreeMap, sync::Mutex};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
 #[derive(Default)]
 pub struct MemoryHistory {
-    stacks: Mutex<BTreeMap<LayerStackId, LayerStackRecord>>,
-    layers: Mutex<BTreeMap<LayerId, LayerRecord>>,
+    stacks: Arc<Mutex<BTreeMap<LayerStackId, LayerStackRecord>>>,
+    layers: Arc<Mutex<BTreeMap<LayerId, LayerRecord>>>,
     highwater: Mutex<BTreeMap<layerfs_content::ObjectId, u64>>,
     /// The binding hints recorded, a batch at a time.
     pub bindings: Mutex<Vec<Vec<BindingHint>>>,
@@ -39,6 +42,14 @@ impl HistoryCatalog for MemoryHistory {
         } else {
             Ok(())
         }
+    }
+    // It keeps no label to read; what an Init creates is seen by both.
+    fn held(&self, _holder: [u8; 16]) -> HistoryResult<Box<dyn HistoryCatalog>> {
+        Ok(Box::new(Self {
+            stacks: self.stacks.clone(),
+            layers: self.layers.clone(),
+            ..Self::default()
+        }))
     }
     fn record_bindings(&self, rows: &[BindingHint]) -> HistoryResult<()> {
         let mut bindings = self.bindings.lock().unwrap();
