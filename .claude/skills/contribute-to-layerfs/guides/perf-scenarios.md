@@ -13,12 +13,9 @@ your own numbers in. Every number here is an example.
 | the size of the Store | [6. Less disk](#6-less-disk) | KB for each save | CPU, slower reads |
 | four Workspaces at once | [7. Several Workspaces at once](#7-several-workspaces-at-once) | time waited | RAM times Workspaces |
 
-- **One diagram is the default.** When a change fits two scenarios, draw
-  both, and mark the one that holds the main goal.
-- **Keep the same boxes before and after.** Leave out a box that plays no
-  part, such as the kernel in scenario 3.
-- **The numbers are measured:** they match the
-  [counts](mini-bench.md#counts) in `result.json`, or a count from the code.
+- **The [rules](diagrams.md#rules) of every diagram hold.** When a change fits
+  two scenarios, draw both, and mark the one that holds the main goal. Leave
+  out a box that plays no part, such as the kernel in scenario 3.
 - Every scenario still brings the full results table: a gain in one number
   can cost another.
 

@@ -16,13 +16,12 @@ memory that grows without limit, or a wrong refusal or message.
 
 ## Bring
 
-Beside what [every change brings](../SKILL.md#pick-the-type):
+Beside what [every change brings](../SKILL.md#pick-the-type) and the `fix` lines of the [body](../templates/pr-body.md):
 
 | What | Detail |
 | --- | --- |
 | a test that fails without the fix | run it on the code before the fix, and say that it failed there |
-| the cause and the fix | [type block](../templates/pr-block/fix.md) |
-| a timeline [diagram](../guides/diagrams.md#order-and-waiting) | when two things clash: two writers, a stop during a write |
+| a [diagram](../guides/diagrams.md) | with a mark where it goes wrong; a timeline when two things clash: two writers, a stop during a write |
 | what its case needs | [below](#the-case-decides-the-rest) |
 
 Tests check results. They never check time or memory, which depend on the
@@ -35,7 +34,7 @@ allowed. New tests stay inside the [test time](../guides/tests.md).
 | --- | --- |
 | a wrong result | the smallest input, with expected and actual output |
 | lost or damaged data | a test with random inputs, and how to find a Store that is already damaged |
-| two things clash, or a hang | a timeline diagram, and a test that forces that order every time |
+| two things clash, or a hang | a test that forces that order every time |
 | a stop or crash halfway | a test that stops at each step, then opens the Store again |
 | memory or a file that grows forever | a test that the new fixed limit holds, and the memory at two sizes |
 | a wrong refusal or message | the old and new text, and what the user should do next |

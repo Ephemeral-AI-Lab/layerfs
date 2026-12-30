@@ -51,6 +51,10 @@ For a pull request it answers `PASS` only when:
   names the pull request's full head commit on its `Head` line or on a
   `Maintainer fix` line, has a `Findings` line (`none` when there are none) and keeps none of the
   template's placeholders ([agent review](../../maintain-layerfs/agent-review.md#the-report));
+- its body explains the change: a `## What goes wrong` section, and a
+  `## Before and after` section with a [diagram](../guides/diagrams.md) that shows
+  both sides and a Before | After table. This is asked of pull requests opened
+  from 2027-01-01 on;
 - its `Proposed labels:` line names exactly one priority and one type,
   all existing labels.
 
@@ -67,6 +71,7 @@ reason in the Tests section. `FAIL` returns the pull request to its author.
 A pull request fetched locally checks the same way:
 `check --body-file <body> --git-dir <checkout> --base <base> --head <head>`.
 
-The check proves that the evidence is unedited and matches the code. It
+The check proves that the evidence is unedited and matches the code. It sees
+that a diagram is there, not that it is true. It
 does not prove that the calls happened as logged: a reviewer who doubts it
 runs the final checks again, as the review policy asks at P0 and P1.

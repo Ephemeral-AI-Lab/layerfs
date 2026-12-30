@@ -1,12 +1,13 @@
 <For `refactor` and `setting`.>
 
-### What is hard or wrong today
+### What goes wrong
 
-<One or two sentences.>
+<One or two sentences: what is hard or wrong today, and for whom.>
 
-### What changes
+### Proposal: before and after
 
-<What will be different, and what becomes easier.>
+<What will be different, with a BEFORE and AFTER diagram from
+guides/diagrams.md. The pull request uses it again.>
 
 ### Evidence
 

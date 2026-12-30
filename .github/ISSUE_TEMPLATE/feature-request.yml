@@ -14,15 +14,15 @@ body:
   - type: textarea
     id: problem
     attributes:
-      label: Problem
-      description: The user problem, and why it belongs in LayerFS.
+      label: What goes wrong
+      description: What a user cannot do today, and why it belongs in LayerFS.
     validations:
       required: true
   - type: textarea
     id: behaviour
     attributes:
-      label: Proposed behaviour
-      description: What LayerFS should do, with an example.
+      label: "Proposal: before and after"
+      description: What LayerFS should do, with an example, and a BEFORE and AFTER diagram from guides/diagrams.md of the skill.
     validations:
       required: true
   - type: textarea
