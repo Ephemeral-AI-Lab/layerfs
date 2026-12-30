@@ -13,7 +13,9 @@ use crate::{
     lookup as args,
     store::{Store, StorePorts},
 };
-use layerfs_content::object::inode_leaf::InodeKind;
+use layerfs_content::{
+    filesystem::construction::statistics::LENGTH_WINDOW, object::inode_leaf::InodeKind,
+};
 use layerfs_protocol::sdk::SdkValue;
 use std::sync::Arc;
 
@@ -52,47 +54,44 @@ pub fn count(
     let cached = Cached::new(reader)?;
     let mut walker = Level::new(&cached, snap, path, MAXIMUM_QUERY_WORK + 1)?;
     let whole = path == "/";
-    let (mut shown, mut shown_bytes) = (Vec::new(), 0u64);
+    let mut roots = Vec::new();
+    let mut measured = 0u64;
     let mut work = Work::default();
     let (mut files, mut directories, mut symlinks) = (0, 0, 0);
     let mut reason = None;
-    let (mut hidden, mut hidden_bytes) = (Vec::new(), 0u64);
     while let Some((path, entry)) = walker.next()? {
         if let Err(refusal) = work.step() {
             reason = Some(refusal.message);
             break;
         }
-        if seen.hidden(&path).is_some() {
-            let value = &entry.value;
-            if whole && value.kind == InodeKind::RegularFile {
-                hidden.push(value.content_root);
+        let hidden = seen.hidden(&path).is_some();
+        let value = &entry.value;
+        if !hidden {
+            match value.kind {
+                InodeKind::RegularFile => files += 1,
+                InodeKind::Directory => directories += 1,
+                InodeKind::Symlink => symlinks += 1,
             }
-            if hidden.len() == HIDDEN_WINDOW {
-                hidden_bytes += lengths(reader, &mut hidden)?;
-            }
-            continue;
         }
-        match entry.value.kind {
-            InodeKind::RegularFile => files += 1,
-            InodeKind::Directory => directories += 1,
-            InodeKind::Symlink => symlinks += 1,
-        }
-        if !whole && entry.value.kind == InodeKind::RegularFile {
-            shown.push(entry.value.content_root);
-            if shown.len() == HIDDEN_WINDOW {
-                shown_bytes += lengths(reader, &mut shown)?;
+        // Subtract hidden paths from the saved total, or sum visible paths
+        // below a subtree. Keep one root per path, even for hard links.
+        let measure = if whole { hidden } else { !hidden };
+        if measure && value.kind == InodeKind::RegularFile {
+            roots.push(value.content_root);
+            if roots.len() == LENGTH_WINDOW {
+                measured += lengths(reader, &mut roots)?;
             }
         }
     }
-    hidden_bytes += lengths(reader, &mut hidden)?;
-    shown_bytes += lengths(reader, &mut shown)?;
+    measured += lengths(reader, &mut roots)?;
+    let bytes = i64::try_from(measured).unwrap_or(i64::MAX);
     let logical = if whole {
         let record = saved::record(store, snap.node)?;
         let logical = (record.get_int("logical"))
             .ok_or_else(|| args::failed("saved tree has no logical size"))?;
-        logical.saturating_sub(i64::try_from(hidden_bytes).unwrap_or(i64::MAX))
+        logical.saturating_sub(bytes)
     } else {
-        i64::try_from(shown_bytes).unwrap_or(i64::MAX)
+        bytes
     };
     let mut fields = vec![
         ("project", SdkValue::text(project)),
@@ -111,8 +110,7 @@ pub fn count(
         fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
     ))
 }
-/// Hidden file roots whose lengths one demand asks: a bounded window.
-const HIDDEN_WINDOW: usize = 256;
+
 /// The summed lengths of the file roots in `roots`, which it empties.
 fn lengths(
     reader: &StorePorts,

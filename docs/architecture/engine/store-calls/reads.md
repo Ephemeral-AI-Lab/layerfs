@@ -233,7 +233,10 @@ answer says `complete: false` with a reason. The pin's
 counts each regular file once per path. For the whole tree, the walk
 subtracts the length of each hidden file path it reaches, including
 each hidden hard link. Below a folder it sums only the visible file
-paths it reaches
+paths it reaches. Both cases read lengths in batches of up to
+[`LENGTH_WINDOW`](../../../../core/crates/layerfs-content/src/filesystem/construction/statistics.rs)
+(1,024) roots, one per measured path. A partial count includes the
+last batch up to the work limit
 ([`stats.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/tree/stats.rs)).
 
 The walk is breadth first, not the ordered `Walker` that diff, paged

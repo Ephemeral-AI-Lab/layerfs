@@ -250,6 +250,50 @@ fn whole_tree_size_subtracts_each_hidden_hard_link() {
     fixture.cleanup();
 }
 
+#[test]
+fn hard_links_to_a_chunked_file_span_two_length_windows() {
+    use layerfs_content::{filesystem::construction::statistics::LENGTH_WINDOW, policy};
+
+    let small = LENGTH_WINDOW - 1;
+    let large = policy::DEFAULT_SMALL_FILE_THRESHOLD_BYTES as usize + 1;
+    let fixture = support::Fixture::new("level-walk-windows", |source| {
+        let keep = source.join("keep");
+        let hide = source.join("hide");
+        std::fs::create_dir(&keep).unwrap();
+        std::fs::create_dir(&hide).unwrap();
+        for n in 0..small {
+            let name = format!("f{n:04}");
+            std::fs::write(keep.join(&name), &n.to_le_bytes()[..3]).unwrap();
+            std::fs::hard_link(keep.join(&name), hide.join(&name)).unwrap();
+        }
+        // The last root of the first batch and the only root of the
+        // second refer to the same chunked file in each directory.
+        let file = keep.join("y");
+        std::fs::write(&file, vec![7; large]).unwrap();
+        for name in ["keep/z", "hide/y", "hide/z"] {
+            std::fs::hard_link(&file, source.join(name)).unwrap();
+        }
+        2 + 2 * (small + 2)
+    });
+    let check = |path: &str, files: usize, bytes: usize| {
+        let stats = fixture.call("project.stats", vec![("path", SdkValue::text(path))]);
+        assert_eq!(stats.get("complete"), Some(&SdkValue::Bool(true)));
+        assert_eq!(stats.get_int("files"), Some(files as i64), "{stats:?}");
+        assert_eq!(stats.get_int("logical"), Some(bytes as i64), "{stats:?}");
+    };
+    fixture.call("project.hide_path", vec![("path", SdkValue::text("/hide"))]);
+    let bytes = small * 3 + 2 * large;
+    check("/", small + 2, bytes);
+    check("/keep", small + 2, bytes);
+    fixture.call(
+        "project.hide_path",
+        vec![("path", SdkValue::text("/keep/z"))],
+    );
+    check("/", small + 1, bytes - large);
+    check("/keep", small + 1, bytes - large);
+    fixture.cleanup();
+}
+
 /// Folders of `FILES` files each: one chunk of them lists more names than
 /// one inode read may take (1,024).
 const FOLDERS: usize = 20;
@@ -305,6 +349,7 @@ fn the_budget_edge_and_a_chunk_of_more_names_than_one_inode_read() {
         Some(FOLDERS as i64),
         "{over:?}"
     );
+    assert_eq!(over.get_int("logical"), Some(budget - FOLDERS as i64));
     // A partial count of the whole tree keeps the recorded size: every file
     // holds one byte.
     let whole = fixture.call("project.stats", vec![]);
@@ -335,4 +380,18 @@ fn the_budget_edge_and_a_chunk_of_more_names_than_one_inode_read() {
         got.push(entry);
     }
     assert_eq!(keyed(got), keyed(want));
+
+    // All files are hidden. Only files reached within the budget are
+    // subtracted, including the final incomplete batch.
+    for path in ["/a", "/b"] {
+        fixture.call("project.hide_path", vec![("path", SdkValue::text(path))]);
+    }
+    let hidden = fixture.call("project.stats", vec![]);
+    assert_eq!(hidden.get("complete"), Some(&SdkValue::Bool(false)));
+    assert_eq!(hidden.get_int("files"), Some(0));
+    let reached = budget - 2 - (2 * FOLDERS) as i64;
+    assert_eq!(
+        hidden.get_int("logical"),
+        Some((2 * FOLDERS * FILES + 1) as i64 - reached)
+    );
 }
