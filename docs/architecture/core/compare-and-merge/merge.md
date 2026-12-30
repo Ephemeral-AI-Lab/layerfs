@@ -134,8 +134,10 @@ then.
 ## Last writer wins
 
 `/.lww` holds gitignore-style patterns ([`lww.rs`](../../../../core/crates/layerfs-content/src/merge/rule/lww.rs)). The rules
-come from one side: `RulesFrom::Ours` for `branch.merge`,
-`RulesFrom::Theirs` (the Branch head) for merge-on-commit.
+come from the visible destination before any unit is reverted for
+`branch.merge` (`RulesFrom::Ours`), and from the Branch head
+(`RulesFrom::Theirs`) for merge-on-commit. The same tree supplies every
+`%include`, even when the other side wins the unit containing that file.
 
 | Syntax | Meaning |
 | --- | --- |
@@ -326,9 +328,25 @@ check of a published root against its source Commit, accepts exactly
 these differences: the same inodes, each differing at most in its mtime,
 folders included.
 
-With `/.lww` rules, the pass also names the derived artifacts among the
-changed files: a full walk of base against the result
-(`collect_derived_serials`) that enters every folder. On PostgreSQL each
+When the result is the incoming root, every file retained from the
+destination already has the incoming bytes. The second pass cannot add
+a source. With `/.lww` rules the stamp then names only the files marked
+in the first pass, 256 at a time. As for a Workspace Commit, recorded
+names are checked in batches against the result, up to the root. Every
+live name must match for a hard link to be derived. Missing or incomplete
+bindings require a walk of the result, retaining matches and exclusions
+only for the marked files.
+
+For other results, even an unchanged derived file can require restamping
+a retained source. Walk base against the result until the first proven
+output. A hard link qualifies when the count of its matching names reaches
+its link count. These counters use the merge's bounded scratch records.
+With recorded bindings, stop there. One nonmatching result name already
+proves a stamp candidate is a source, including a hard link. Only the
+remaining candidates need name checks. The Store supplies just the newest
+bounded part of the name history.
+Without hints, finish the same walk and retain only stamp candidates. A
+tree with no matching output may require visiting every name. On PostgreSQL each
 window of a listing (64 names) first locates its folders' listings, both
 sides, in one demand (`ChangeWalk::prelocating`, the `prelocate` port as
 in the merge walk, #355), so the walk sends a locate per window, not per
@@ -527,8 +545,10 @@ Merge units let `branch.merge` take a group of paths whole from one side
         |                    ours on a tie
  revert_units(loser)         loser's paths in the unit bound as in base
         |
- merge_roots(base, ours', theirs')   no text merge or conflict inside
-                                     a decided unit
+ merge_roots_with_destination(base, ours', theirs', ours)
+                             merge the reverted trees with rules from ours
+        |
+ stamp_branch_merge          use the same rules to identify derived output
 ```
 
 | Rule | Source |
@@ -537,6 +557,10 @@ Merge units let `branch.merge` take a group of paths whole from one side
 | A path is changed when added, deleted, or its kind, bytes or metadata differ; a new serial with the same kind, bytes and metadata is not a change. | [`units.rs`](../../../../core/crates/layerfs-content/src/merge/rule/units.rs) `changed` |
 | The revert binds, at every path of a lost unit, what the base binds there. A base directory the side moved elsewhere is rebuilt under a fresh serial; a restored file the side also binds elsewhere keeps one serial and counts as a cross link. | [`revert.rs`](../../../../core/crates/layerfs-content/src/merge/rule/revert.rs) |
 | State per unit and side is a count and a time, never a path list. | [`units.rs`](../../../../core/crates/layerfs-content/src/merge/rule/units.rs) |
+
+When reverting a unit changes our tree, the merge loads the rules from
+the original visible destination before checking for equal roots. Even
+when it can take a tree whole, the timestamp pass needs those rules.
 
 The engine wires units in [`history/merge_units.rs`](../../../../engine/crates/layerfs-store-service/src/history/merge_units.rs).
 

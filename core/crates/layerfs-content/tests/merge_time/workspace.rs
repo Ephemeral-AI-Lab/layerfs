@@ -104,6 +104,104 @@ impl BindingHints for Recorded {
     }
 }
 
+/// A lost rule unit can leave the incoming root as the whole result. Even
+/// matching untouched files should cost no listing, and a source alias wins.
+#[test]
+fn incoming_branch_times_name_only_stamp_candidates() {
+    use crate::model::{stamped as full, stamped_with_hints};
+
+    let rules = Rules::of(&["*.gen".to_owned()]);
+    for size in [64, 16_384] {
+        let store = Store::default();
+        let mut model = Model::new();
+        model.add(".lww", 2, Node::file(b"base\n", 1));
+        model.add("out.gen", 3, Node::file(b"old", 1));
+        model.add("mix.gen", 4, Node::file(b"old", 1));
+        model.add("src", 5, Node::directory());
+        model.add_link("src/alias", 4);
+        for i in 0..size {
+            model.add(&format!("f{i}.gen"), i + 6, Node::file(b"same", 1));
+        }
+        let base = model.build(&store);
+        model.nodes.insert(2, Node::file(b"*.gen\n", 2));
+        let ours = model.build(&store);
+        model.nodes.insert(2, Node::file(b"incoming\n", 3));
+        model.nodes.insert(3, Node::file(b"new", 3));
+        model.nodes.insert(4, Node::file(b"new", 3));
+        let theirs = model.build(&store);
+        let roots = [base, ours, theirs, theirs];
+        let hints = Recorded::of(&listing(&store, theirs));
+        store.forget_reads();
+        let actual = stamped_with_hints(&store, roots, Some(&rules), Some(&hints));
+        let reads = store.reads();
+        eprintln!(
+            "untouched={size} stamp reads={reads}, demands={}",
+            store.demands()
+        );
+        assert!(reads < 128, "{reads} reads for three changed files");
+        assert_eq!(actual, full(&store, roots, Some(&rules)));
+        let tree = listing(&store, actual.0);
+        assert_eq!(time_of(&store, &tree["/out.gen"].1).unwrap(), (3, 7));
+        assert_eq!(time_of(&store, &tree["/mix.gen"].1).unwrap(), NOW);
+        let missing = hints.without(&[5]);
+        assert_eq!(
+            actual,
+            stamped_with_hints(&store, roots, Some(&rules), Some(&missing))
+        );
+    }
+}
+
+/// A local edit survives the merge. Only unchanged output can trigger the
+/// second pass here. The full and checked-name routes must agree.
+#[test]
+fn retained_source_needs_one_proven_unchanged_output() {
+    use crate::model::{stamped as full, stamped_with_hints};
+
+    let rules = Rules::of(&["*.gen".to_owned()]);
+    for size in [0, 64, 16_384] {
+        let store = Store::default();
+        let mut model = Model::new();
+        model.add(".lww", 2, Node::file(b"# no rules\n", 1));
+        model.add("local.src", 3, Node::file(b"old", 1));
+        model.add("one.txt", 4, Node::file(b"old", 1));
+        model.add("alias.gen", 5, Node::file(b"same", 1));
+        model.add_link("source", 5);
+        for i in 0..size {
+            model.add(&format!("f{i}.gen"), i + 6, Node::file(b"same", 1));
+        }
+        let base = model.build(&store);
+        let mut local = model.clone();
+        local.nodes.insert(2, Node::file(b"*.gen\n", 2));
+        local.nodes.insert(3, Node::file(b"local", 2));
+        let ours = local.build(&store);
+        model.nodes.insert(2, Node::file(b"incoming\n", 3));
+        model.nodes.insert(4, Node::file(b"new", 3));
+        let theirs = model.build(&store);
+        model.nodes.insert(3, local.nodes[&3].clone());
+        let result = model.build(&store);
+        let roots = [base, ours, theirs, result];
+        let hints = Recorded::of(&listing(&store, result));
+        store.forget_reads();
+        let actual = stamped_with_hints(&store, roots, Some(&rules), Some(&hints));
+        let reads = store.reads();
+        eprintln!("retained source, untouched={size}, stamp reads={reads}");
+        assert!(reads < 256, "{reads} reads for a retained source");
+        assert_eq!(actual, full(&store, roots, Some(&rules)));
+        // The walk already saw /.lww before the first output. Its missing
+        // history must not force a second walk to name that source.
+        let missing = hints.without(&[2]);
+        store.forget_reads();
+        assert_eq!(
+            actual,
+            stamped_with_hints(&store, roots, Some(&rules), Some(&missing))
+        );
+        assert!(store.reads() < 256, "looked up a proven source again");
+        let tree = listing(&store, actual.0);
+        let expected = if size == 0 { (2, 7) } else { NOW };
+        assert_eq!(time_of(&store, &tree["/local.src"].1).unwrap(), expected);
+    }
+}
+
 /// The time every file the stamp must set gets.
 fn expected(
     store: &Store,

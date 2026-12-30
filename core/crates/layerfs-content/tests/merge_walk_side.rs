@@ -759,6 +759,7 @@ fn merge(
         base,
         theirs,
         derived: outcome.rules.as_ref().map(|loaded| loaded.rules()),
+        hints: input.hints,
     };
     let mut time_records = Records::default();
     let stamped = Timing::disabled("time", |timing| {

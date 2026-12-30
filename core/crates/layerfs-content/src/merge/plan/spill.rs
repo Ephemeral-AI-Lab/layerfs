@@ -71,6 +71,8 @@ pub(crate) const BOUND: u32 = 0x4D47_0018;
 pub(crate) const LEFT: u32 = 0x4D47_0019;
 /// (side, serial) to a path named before.
 pub(crate) const PATH: u32 = 0x4D47_001A;
+/// Serial to the number of its names matching the Branch merge rules.
+pub(crate) const DERIVED_NAMES: u32 = 0x4D47_001B;
 
 /// Bytes of one chunk record.
 pub(super) const CHUNK_BYTES: usize = 60 * 1024;

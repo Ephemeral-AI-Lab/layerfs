@@ -609,6 +609,15 @@ pub type Stamped = (FilesystemRootId, bool, (i64, u32));
 
 /// `stamp_branch_merge` of a divergent merge onto `ours`.
 pub fn stamped(store: &Store, roots: [FilesystemRootId; 4], derived: Option<&Rules>) -> Stamped {
+    stamped_with_hints(store, roots, derived, None)
+}
+
+pub fn stamped_with_hints(
+    store: &Store,
+    roots: [FilesystemRootId; 4],
+    derived: Option<&Rules>,
+    hints: Option<&dyn layerfs_content::compare::BindingHints>,
+) -> Stamped {
     let [base, ours, theirs, result] = roots;
     let mut records = Records::default();
     let time = Timing::disabled("test.stamp", |timing| {
@@ -622,6 +631,7 @@ pub fn stamped(store: &Store, roots: [FilesystemRootId; 4], derived: Option<&Rul
                 base,
                 theirs,
                 derived,
+                hints,
             }),
             &mut records,
             timing,

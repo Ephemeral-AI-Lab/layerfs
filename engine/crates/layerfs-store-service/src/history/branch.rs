@@ -17,8 +17,8 @@ use crate::store::{CommitError, Store};
 use layerfs_content::{
     filesystem::FilesystemRootId,
     merge::{
-        merge_roots, stamp_branch_merge, stamp_publication, MergeInput, MergeTimeContext,
-        MergeUnit, RulesFrom, Units,
+        merge_roots_with_destination, stamp_branch_merge, stamp_publication, MergeInput,
+        MergeTimeContext, MergeUnit, RulesFrom, Units,
     },
 };
 use layerfs_history::{
@@ -454,10 +454,11 @@ fn merge_inner(
         };
         let merged = crate::telemetry::timed("branch.merge", |timing| {
             store.merge_records(|records| {
-                merge_roots(
+                merge_roots_with_destination(
                     &save,
                     &mut save.sink(),
                     &input,
+                    ours,
                     &mut fresh,
                     Some(records),
                     timing,
@@ -543,9 +544,11 @@ fn merge_inner(
         .map_err(args::failed)?;
     let time_ms = i64::try_from(now.as_millis()).map_err(args::failed)?;
     let time = (time_ms / 1000, now.subsec_nanos());
+    let hints = crate::store::CatalogHints::for_stamping(catalog);
     let merge_ctx = merge_base_root.map(|base| MergeTimeContext {
         base,
         theirs,
+        hints: Some(&hints),
         derived: merge_rules
             .as_ref()
             .map(layerfs_content::merge::LoadedRules::rules),
@@ -565,7 +568,8 @@ fn merge_inner(
         })
     })
     .map_err(args::failed)?;
-    let stamped = stamped.map_err(|error| step_failure(&save, &ports, None, scratch, error))?;
+    let stamped = stamped
+        .map_err(|error| step_failure(&save, &ports, hints.failure.take(), scratch, error))?;
     if newer.is_some() && !stamped.content_changed {
         drop(save);
         return reuse(rn, ln, false);
