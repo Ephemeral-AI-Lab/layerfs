@@ -52,6 +52,8 @@ impl From<HistoryError> for Fused {
 /// Makes a Workspace Commit in one write transaction on the writer session.
 pub struct Committer {
     engine: Engine,
+    /// The Committing Workspace's own label, read as a held catalog's is.
+    holder: Option<[u8; 16]>,
 }
 
 impl HistoryProvider {
@@ -62,11 +64,19 @@ impl HistoryProvider {
                 Engine::Sqlite(session) => Engine::Sqlite(session.clone()),
                 Engine::Postgres(session) => Engine::Postgres(session.clone()),
             },
+            holder: self.holder,
         }
     }
 }
 
 impl Committer {
+    /// This committer for a Workspace that registered the label `holder`.
+    #[must_use]
+    pub fn held_by(&self, holder: Option<[u8; 16]>) -> Self {
+        let engine = self.engine.clone();
+        Self { engine, holder }
+    }
+
     /// Publishes `tail` (a Save's held last publication, if any), records
     /// `hints` and makes the Commit `request` describes over its unmoved
     /// expected head, in one transaction. `stack` is the Branch's
@@ -80,22 +90,7 @@ impl Committer {
         request: &CommitRequest,
         hints: &[BindingHint],
     ) -> Result<CommitOutcome, Fused> {
-        self.commit_as(tail, stack, request, hints, None, None)
-    }
-
-    /// [`Self::commit`] for a Workspace that registered a mount label
-    /// (`holder`): the statement that reads the head reads that label too, in
-    /// the same round trip, and one no longer live is the Commit's own
-    /// definite refusal (`Conflict("holder label is gone")`), never a race.
-    pub fn commit_with_holder(
-        &self,
-        tail: Option<&Publication>,
-        stack: LayerStackId,
-        request: &CommitRequest,
-        hints: &[BindingHint],
-        holder: Option<[u8; 16]>,
-    ) -> Result<CommitOutcome, Fused> {
-        self.commit_as(tail, stack, request, hints, None, holder)
+        self.commit_at(tail, stack, request, hints, None)
     }
 
     /// [`Self::commit`] with the PostgreSQL Commit made at `time_ms` when
@@ -108,21 +103,6 @@ impl Committer {
         request: &CommitRequest,
         hints: &[BindingHint],
         time_ms: Option<i64>,
-    ) -> Result<CommitOutcome, Fused> {
-        self.commit_as(tail, stack, request, hints, time_ms, None)
-    }
-
-    /// Every way in: [`Self::commit`], [`Self::commit_with_holder`] and
-    /// [`Self::commit_at`].
-    #[allow(clippy::too_many_arguments)]
-    fn commit_as(
-        &self,
-        tail: Option<&Publication>,
-        stack: LayerStackId,
-        request: &CommitRequest,
-        hints: &[BindingHint],
-        time_ms: Option<i64>,
-        holder: Option<[u8; 16]>,
     ) -> Result<CommitOutcome, Fused> {
         let expected = request
             .expected_head
@@ -159,10 +139,15 @@ impl Committer {
                     time_ms,
                 )?;
                 crate::backend::postgresql::history::fused::commit(
-                    session, tail, request, record, &blocks, holder,
+                    session,
+                    tail,
+                    request,
+                    record,
+                    &blocks,
+                    self.holder,
                 )
             }
-            Engine::Sqlite(session) => sqlite(session, tail, request, hints, holder),
+            Engine::Sqlite(session) => sqlite(session, tail, request, hints, self.holder),
         }
     }
 }
@@ -177,8 +162,7 @@ fn rows_of(batch: &Publication) -> usize {
 }
 
 /// SQLite: the publication, the hints and `commit_branch` in one
-/// `BEGIN IMMEDIATE` transaction; a race rolls it back, and a label no longer
-/// live rolls back everything.
+/// `BEGIN IMMEDIATE` transaction; a race rolls it back.
 fn sqlite(
     session: &std::sync::Arc<crate::backend::Session>,
     tail: Option<&Publication>,
@@ -208,9 +192,9 @@ fn sqlite(
                 return Ok((None, Completion::Rollback));
             }
         }
-        let history = Transaction::new(tx);
+        let history = Transaction::held(tx, holder);
         hints::record(&history, hints)?;
-        match commit::commit_branch(&history, request, holder) {
+        match commit::commit_branch(&history, request) {
             Ok(outcome @ CommitOutcome::Committed { .. }) => {
                 Ok((Some(outcome), Completion::Commit))
             }

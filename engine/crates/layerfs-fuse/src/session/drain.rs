@@ -1,50 +1,16 @@
-//! Reversible plain detach, then bounded connection and request finish.
+//! Bounded connection and request finish after a verified forced detach.
 use super::state::{Drained, KernelSession, PendingCleanup};
-use crate::{mount, MountWork};
+use crate::MountWork;
 use fuser::SessionPhase;
-use nix::errno::Errno;
-use std::{sync::atomic::Ordering, time::Instant};
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Detach {
-    /// The kernel acknowledged the detach; kernel admission is now terminal.
-    Detached,
-    /// The kernel's reversible answer. Nothing changed: requests were and
-    /// remain serviced normally and no terminal error was injected.
-    Busy,
-}
+use std::time::Instant;
 
 impl KernelSession {
-    /// One plain detach attempt while ordinary request service continues.
-    /// `EBUSY` leaves everything unchanged; any other errno is returned as-is.
-    pub fn detach(&mut self) -> Result<Detach, Errno> {
-        if self.is_detached() || self.forced_attempted || self.aborted.get().is_some() {
-            return Err(Errno::EINVAL);
-        }
-        if self.is_ours_mounted().map_err(|_| Errno::ESTALE)? {
-            let result = mount::detach(self.mounting, &self.directory);
-            if result == Err(Errno::EBUSY) {
-                return Ok(Detach::Busy);
-            }
-            if self.is_ours_mounted().map_err(|_| Errno::ESTALE)? {
-                return Err(result.err().unwrap_or(Errno::EIO));
-            }
-        }
-        self.detached.store(true, Ordering::Release);
-        let _ = self.queue.stop_receive();
-        Ok(Detach::Detached)
-    }
-
-    /// One finish after verified detach. Only plain detach may still need
-    /// an abort when requests outlive the first wait.
-    pub fn drain_detached(mut self) -> Box<Drained> {
+    /// One finish after the verified forced detach: the abort and stop
+    /// already ran, so one bounded wait decides.
+    pub(super) fn drain_detached(mut self) -> Box<Drained> {
         self.invalidator = None;
         let removed = self.remove_directory();
-        let mut quiesced = self.quiesce_until(Instant::now() + self.drain_wait);
-        if quiesced.is_none() && !self.forced_attempted {
-            self.abort_and_stop();
-            quiesced = self.quiesce_until(Instant::now() + self.drain_wait);
-        }
+        let quiesced = self.quiesce_until(Instant::now() + self.drain_wait);
         let forced = self.forced();
         let failed_demands = self.fence.failed_demands();
         let (work, outcome, pending) = if let Some(work) = quiesced {

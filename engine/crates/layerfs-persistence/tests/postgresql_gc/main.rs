@@ -10,4 +10,3 @@ mod publication_contract;
 mod sessions;
 #[path = "../support/mod.rs"]
 mod support;
-mod sweep_lane;

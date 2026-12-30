@@ -58,15 +58,10 @@ pub fn remove(store: &Arc<Store>, stack: &LayerStackRecord, name: &str) -> Answe
     } else {
         (None, None)
     };
-    // A registered call writes its marker held by its own label. Release on
-    // every exit path after a successful registration. Once the marker is
-    // written, only an unknown release is still answered.
-    let written = if admitted {
-        catalog.gc_remove_branch_held(branch.id, removed_ms, &intent)
-    } else {
-        catalog.gc_remove_branch(branch.id, removed_ms, &intent)
-    };
-    let removed = written
+    // Release on every exit path after a successful registration. Once the
+    // marker is written, only an unknown release is still answered.
+    let removed = catalog
+        .gc_remove_branch(branch.id, removed_ms, &intent)
         .map_err(|error| args::history_in(error, GcScopeKind::Branch, entity, phase, durable));
     let settled = if admitted {
         crate::history::gc_admission::release_landed(catalog, &intent.op_id)

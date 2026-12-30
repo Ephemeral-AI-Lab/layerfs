@@ -221,11 +221,10 @@ fn lost_import_does_not_publish(
     history.gc_register(&intent(lost)).unwrap();
     history.gc_release(&lost).unwrap();
     history.gc_register(&intent(peer)).unwrap();
-    let result = history.initialize_project_with_holder(
+    let result = history.held_by(Some(lost)).initialize_project(
         &request,
         branch,
         HistoryName::new("main").unwrap(),
-        Some(lost),
     );
     assert!(
         matches!(result, Err(HistoryError::Conflict("holder label is gone"))),

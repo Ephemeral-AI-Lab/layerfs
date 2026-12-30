@@ -31,9 +31,6 @@ use layerfs_history::records::{CommitRecord, LayerStackRecord};
 
 const BRANCH_BY_ID: &str = "branch_branch_by_id";
 
-/// [`BRANCH_BY_ID`] with the label of a removal at Branch scope, first.
-const BRANCH_BY_ID_HELD: &str = "branch_branch_by_id_held";
-
 /// The same row without the visibility filter. Only rendering keeps a retired
 /// Branch's name and stack; every decision a caller can act on (fork source,
 /// name ownership, removal) uses the filtered [`branch`].
@@ -54,28 +51,6 @@ const INSERT_BRANCH: &str = "branch_insert_branch";
 /// Reads one Branch by identity.
 pub(crate) fn branch(tx: &Transaction<'_>, id: BranchId) -> HistoryResult<Option<BranchRecord>> {
     one(tx, BRANCH_BY_ID, [id.as_slice()], branch_row)
-}
-
-/// [`branch`] for a removal whose own label `holder` registered: the
-/// statement reads that label first, and a row whose label is no longer live
-/// refuses ([`crate::gc::fence::held_first`]).
-pub(crate) fn branch_at(
-    tx: &Transaction<'_>,
-    id: BranchId,
-    holder: Option<[u8; 16]>,
-) -> HistoryResult<Option<BranchRecord>> {
-    let Some(holder) = holder else {
-        return branch(tx, id);
-    };
-    let mut rows = tx.query(BRANCH_BY_ID_HELD, params![holder.to_vec(), id.as_slice()])?;
-    let Some(mut row) = rows.pop() else {
-        return Ok(None);
-    };
-    if !rows.is_empty() {
-        return Err(HistoryError::Integrity("catalog row count"));
-    }
-    crate::gc::fence::held_first(&mut row)?;
-    Some(branch_row(&row)).transpose()
 }
 
 /// Reads one Branch by identity without the visibility filter. Only
@@ -194,31 +169,15 @@ pub(crate) fn snapshot_rows(
 
 const SNAPSHOT_EPOCH: &str = "commit_snapshot_epoch";
 
-/// [`SNAPSHOT_EPOCH`] with the mount label of the Commit's Workspace.
-const SNAPSHOT_EPOCH_HELD: &str = "commit_snapshot_epoch_held";
-
 /// [`snapshot_rows`] and the `project_epoch` of the Branch's LayerStack, from
 /// one statement and so one snapshot: a publication's fence opens on the
 /// rows it then checks (spec 5). `Some(None)` is a Branch whose project has
-/// no epoch row. With `holder`, the statement reads that mount label after
-/// the epoch, and one no longer live refuses
-/// ([`crate::gc::fence::HOLDER_GONE`]).
+/// no epoch row.
 pub(crate) fn snapshot_rows_with_epoch(
     tx: &Transaction<'_>,
     id: BranchId,
-    holder: Option<[u8; 16]>,
 ) -> HistoryResult<Option<(SnapshotRows, Option<i64>)>> {
-    let mut rows = match holder {
-        None => tx.query(SNAPSHOT_EPOCH, [id.as_slice()])?,
-        Some(holder) => {
-            let mut rows =
-                tx.query(SNAPSHOT_EPOCH_HELD, params![holder.to_vec(), id.as_slice()])?;
-            for row in &mut rows {
-                crate::gc::fence::held(row.cells.pop())?;
-            }
-            rows
-        }
-    };
+    let mut rows = tx.query(SNAPSHOT_EPOCH, [id.as_slice()])?;
     let mut epoch = None;
     for row in &mut rows {
         epoch = match row.cells.pop() {
@@ -588,7 +547,7 @@ fn fork_reads(request: &ForkRequest) -> Vec<Asked> {
     let line = super::super::lineage::records::ask_commit_line;
     let mut reads = vec![
         ask_stack(request.stack),
-        crate::gc::fence::ask_open(request.stack, None),
+        crate::gc::fence::ask_open(request.stack),
         ask_stack(request.stack),
     ];
     reads.extend(ask_free(request.stack, request.branch, &request.name));
@@ -617,7 +576,7 @@ pub(crate) fn fork(
     tx.ahead(|| fork_reads(request))?;
     let _ = super::layerstack::layer_stack(tx, request.stack)?
         .ok_or(HistoryError::Missing(Missing::LayerStack))?;
-    let fence = crate::gc::fence::open(tx, request.stack, None)?;
+    let fence = crate::gc::fence::open(tx, request.stack)?;
     let _ = super::layerstack::layer_stack(tx, request.stack)?
         .ok_or(HistoryError::Missing(Missing::LayerStack))?;
     if branch_any(tx, request.branch)?.is_some() {

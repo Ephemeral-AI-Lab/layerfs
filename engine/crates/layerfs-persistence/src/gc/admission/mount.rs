@@ -255,7 +255,7 @@ pub(crate) fn register_separately(
     match &provider.engine {
         Engine::Sqlite(_) => {
             let mut admit_ran = false;
-            let result = provider.write(|tx| register_in(tx, intent, None, &mut admit_ran));
+            let result = provider.write(|tx| register_in(tx, intent, false, &mut admit_ran));
             if result.is_err() && admit_ran {
                 let (key, params) = conflict_pair(intent);
                 super::sweep::sweep(provider, intent, key, params, true);
@@ -284,12 +284,7 @@ pub(crate) fn register_separately(
                 mode,
                 Some(epoch),
                 |statements| {
-                    register_in(
-                        &Transaction::new(statements),
-                        intent,
-                        Some(session.settings.schema.as_str()),
-                        &mut admit_ran,
-                    )
+                    register_in(&Transaction::new(statements), intent, true, &mut admit_ran)
                 },
                 |state, result| match result {
                     Ok(()) => earlier = session.hold_op(intent.op_id, keys.clone()),

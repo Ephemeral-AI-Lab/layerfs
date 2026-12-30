@@ -55,21 +55,20 @@ pub fn delete_stack(
     mark(store, stack, deleted_ms, &intent, false)
 }
 
-/// [`delete_stack`] with the operation identity `intent` names. The marker's
-/// own admission scan excludes that identity, so a row the caller registered
-/// (`registered`) is reused and released once instead of being seen as
-/// another removal, and the marker is held by it: a label no longer live
-/// refuses before anything is written. An identity registered nowhere, or a
-/// provider without admission, writes the marker as before.
+/// [`delete_stack`] under an admission intent the caller already registered.
+/// The marker's own admission scan excludes this operation identity, so the
+/// caller's row is reused and released once instead of being seen as another
+/// removal. A provider without admission writes the marker as before.
 pub fn delete_stack_with(
     store: &Arc<Store>,
     stack: LayerStackId,
     deleted_ms: i64,
     intent: &GcIntent,
-    registered: bool,
 ) -> Result<Deletion, SdkRefusal> {
-    // Only a registration the caller saw commit names a durable operation.
-    mark(store, stack, deleted_ms, intent, registered)
+    // `delete_stack_with` runs under the caller's already-registered row; the
+    // plain `delete_stack` helper registers none, so its outcome names no
+    // durable operation.
+    mark(store, stack, deleted_ms, intent, true)
 }
 
 fn mark(
@@ -80,25 +79,21 @@ fn mark(
     durable: bool,
 ) -> Result<Deletion, SdkRefusal> {
     let history = store.history();
-    // A registered caller writes its marker held by its own label.
-    let marked = if durable {
-        history.gc_delete_stack_held(stack, deleted_ms, intent)
-    } else {
-        history.gc_delete_stack(stack, deleted_ms, intent)
-    };
-    match marked.map_err(|error| {
-        let entity = intent
-            .project
-            .clone()
-            .unwrap_or_else(|| lookup::hex(stack.as_slice()));
-        lookup::history_in(
-            error,
-            intent.scope_kind,
-            &entity,
-            intent.phase.as_deref(),
-            durable.then_some(&intent.op_id),
-        )
-    })? {
+    match history
+        .gc_delete_stack(stack, deleted_ms, intent)
+        .map_err(|error| {
+            let entity = intent
+                .project
+                .clone()
+                .unwrap_or_else(|| lookup::hex(stack.as_slice()));
+            lookup::history_in(
+                error,
+                intent.scope_kind,
+                &entity,
+                intent.phase.as_deref(),
+                durable.then_some(&intent.op_id),
+            )
+        })? {
         GcDeletion::Retired { deleted_ms } => Ok(Deletion::Retired { deleted_ms }),
         GcDeletion::Marked { deleted_ms } => Ok(Deletion::Marked { deleted_ms }),
         GcDeletion::Absent => Ok(Deletion::Absent),

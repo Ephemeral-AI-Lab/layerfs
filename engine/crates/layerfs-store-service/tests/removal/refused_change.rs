@@ -247,11 +247,8 @@ impl HistoryCatalog for Counted {
         add_layer_with_root(request: &AddLayerRequest, root: ObjectId) -> HistoryResult<AddLayerOutcome>;
         merge_branch(request: &BranchMergeRequest) -> HistoryResult<BranchSnapshot>;
         merge_into_branch(request: &BranchMergeRequest) -> HistoryResult<BranchSnapshot>;
-        commit_branch_held(request: &CommitRequest, holder: [u8; 16]) -> HistoryResult<CommitOutcome>;
-        add_layer_held(request: &AddLayerRequest, root: ObjectId, holder: [u8; 16]) -> HistoryResult<AddLayerOutcome>;
-        revalidate_layer(request: &AddLayerRequest) -> HistoryResult<AddLayerOutcome>;
-        merge_held(request: &BranchMergeRequest, existing: bool, holder: [u8; 16]) -> HistoryResult<BranchSnapshot>;
         gc_register(intent: &GcIntent) -> HistoryResult<()>;
+        held(holder: [u8; 16]) -> HistoryResult<Box<dyn HistoryCatalog>>;
         gc_release(op_id: &[u8; 16]) -> HistoryResult<()>;
         gc_release_lost(op_id: &[u8; 16]) -> HistoryResult<()>;
         gc_mark_uncertain(op_id: &[u8; 16]) -> HistoryResult<bool>;

@@ -25,7 +25,8 @@ impl KernelSession {
     }
 
     /// Daemon mounts need an abort control for every terminal unmount.
-    /// Standalone callers of `attach` can still use plain detach.
+    /// Standalone callers of `attach` may go without one; their teardown is
+    /// `force_unmount` as well.
     pub fn attach_with_abort(
         config: SessionConfig,
         queue: MountRequests,
@@ -116,7 +117,6 @@ impl KernelSession {
             entry: None,
             abort: None,
             aborted: Arc::default(),
-            forced_attempted: false,
             monitor: None,
             owner: None,
             watcher: None,

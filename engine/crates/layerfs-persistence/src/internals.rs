@@ -141,28 +141,6 @@ pub fn postgresql_barrier_key(schema: &str) -> (i32, i32) {
     crate::backend::postgresql::session::profile::barrier_key(schema)
 }
 
-/// The two-key advisory lock of the Store lane of the Store in `schema`
-/// (`session::profile::store_lane_key`): a Commit's transaction takes it
-/// shared and a lane write exclusively, and a sweep tries it shared.
-#[must_use]
-pub fn postgresql_store_lane_key(schema: &str) -> (i32, i32) {
-    crate::backend::postgresql::session::profile::store_lane_key(schema)
-}
-
-/// The two-key advisory lock of `branch` in the Store in `schema`
-/// (`session::profile::branch_key`): a Commit on that Branch takes it
-/// exclusively, and a sweep before it deletes a label on the Branch.
-#[must_use]
-pub fn postgresql_branch_key(schema: &str, branch: &[u8]) -> (i32, i32) {
-    crate::backend::postgresql::session::profile::branch_key(schema, branch)
-}
-
-/// The refusal a held publication answers when its own label is gone.
-#[must_use]
-pub fn holder_gone() -> layerfs_history::HistoryError {
-    crate::gc::fence::HOLDER_GONE
-}
-
 /// The PostgreSQL inode value block read's text for the Store schema
 /// `schema` (`postgresql::metadata::values::values_sql`), so a test can
 /// explain its plans and run it against an oracle.
@@ -228,24 +206,12 @@ pub fn postgresql_kept_texts(handles: &crate::PostgresHandles) -> KeptTexts {
         alone(&sql.expect("a shipped statement").replace("{s}", schema))
     };
     let names = [
-        "packs",
-        "rows",
-        "head",
-        "held head",
-        "hints",
-        "Commit",
-        "line",
-        "new line",
-        "advance",
-        "epoch",
+        "packs", "rows", "head", "hints", "Commit", "line", "new line", "advance", "epoch",
     ];
-    let fused_texts = history::fused::texts(schema);
-    assert_eq!(
-        names.len(),
-        fused_texts.len(),
-        "fused publish names must match fused::texts"
-    );
-    let mut writes: Vec<_> = names.into_iter().zip(fused_texts).collect();
+    let mut writes: Vec<_> = names
+        .into_iter()
+        .zip(history::fused::texts(schema))
+        .collect();
     let mount = history::mount::insert_sql().expect("a shipped statement");
     writes.extend([
         ("plain rows", publish::ROWS.to_owned()),
