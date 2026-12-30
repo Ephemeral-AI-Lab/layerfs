@@ -80,8 +80,6 @@ pub struct KernelSession {
     pub(super) abort: Option<File>,
     /// That write's original result, readable by observers.
     pub(super) aborted: Arc<OnceLock<AbortWrite>>,
-    /// True once forced abort/stop has been attempted on this connection.
-    pub(super) forced_attempted: bool,
     pub(super) monitor: Option<SessionMonitor>,
     pub(super) owner: Option<JoinHandle<SessionOutcome>>,
     pub(super) watcher: Option<JoinHandle<()>>,
@@ -192,12 +190,10 @@ impl KernelSession {
             aborted: self.aborted.clone(),
         }
     }
-    pub(super) fn is_detached(&self) -> bool {
-        self.detached.load(Ordering::Acquire)
-    }
-    /// Present once forced abort/stop was attempted on this connection.
+    /// The forced abort/stop facts; only forced teardown reads them, after
+    /// it ran.
     pub(super) fn forced(&self) -> Option<Forced> {
-        self.forced_attempted.then(|| Forced {
+        Some(Forced {
             abort: self.aborted.get().copied(),
             terminal_replies: self.fence.terminal_replies(),
         })
@@ -404,12 +400,4 @@ pub struct Drained {
     /// Present only when a worker remained blocked past `drain_wait` after a
     /// verified detach; the daemon hands this to a background cleanup thread.
     pub pending: Option<PendingCleanup>,
-}
-impl Drained {
-    /// Joined is disposal; clean additionally requires successful synchronous loops.
-    pub fn clean(&self) -> bool {
-        self.pending.is_none()
-            && self.removed.is_ok()
-            && self.outcome.as_ref().is_none_or(SessionOutcome::is_clean)
-    }
 }

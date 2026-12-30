@@ -1,7 +1,7 @@
 //! Explicit control operations with short local admission and original receipts.
 use super::super::{
     receipts::KernelFailure,
-    registry::{bound_mut, Binding, CommitGuard, Entry},
+    registry::{bound_mut, Binding, Entry, UnwindGuard},
     Failure, Service, Success,
 };
 use crate::workspace::registry::Work;
@@ -320,11 +320,7 @@ impl Service {
     ) -> Result<Success, Failure> {
         self.refuse_broken(token)?;
         let workspace = self.admit_commit(token)?;
-        let mut custody = CommitGuard {
-            service: self,
-            token,
-            armed: true,
-        };
+        let mut custody = UnwindGuard::retirement(self, token);
         // NFS route: what the client buffered is written back first, as a
         // FUSE write has already reached the Workspace when it returned.
         if let Err(failure) = self.flush_export(token) {
@@ -411,7 +407,7 @@ impl Service {
                     local: result.is_ok() || binding.published.is_some(),
                 });
             }
-            custody.armed = false;
+            custody.disarm();
             Ok(())
         })();
         match result {
@@ -532,12 +528,12 @@ impl Service {
     }
     /// Returns an admitted entry to `activity` when its operation stopped
     /// before any effect.
-    fn settle_activity(&self, token: WorkspaceToken, custody: &mut CommitGuard<'_>) {
+    fn settle_activity(&self, token: WorkspaceToken, custody: &mut UnwindGuard<'_>) {
         if let Ok(mut entries) = self.entries.lock() {
             if let Ok(binding) = bound_mut(&mut entries, token) {
                 if binding.retirement.is_none() {
                     binding.enter(Work::Idle);
-                    custody.armed = false;
+                    custody.disarm();
                 }
                 binding.epoch = binding.epoch.saturating_add(1);
             }

@@ -244,7 +244,7 @@ layerfs-persistence	postgresql	chain_counts::postgresql_a_table_emptied_within_a
 layerfs-persistence	postgresql	chain_counts::postgresql_a_table_emptied_within_a_walk_of_leaves	14.3
 layerfs-persistence	postgresql	chain_counts::postgresql_random_histories_count_as_stored	2.5
 layerfs-persistence	postgresql	chain_counts::sqlite_random_histories_count_as_stored	2.2
-layerfs-persistence	postgresql	commit_round_trips::commit_store_calls_are_counted_on_both_engines	0.5
+layerfs-persistence	postgresql	commit_round_trips::commit_store_calls_are_counted_on_both_engines	0.7
 layerfs-persistence	postgresql	history_scaling::stage_1_grow_to_50_and_probe	5.3
 layerfs-persistence	postgresql	identical_ids::round4_r1_upload_pool_lost_reply_resolves_via_pass_lane	2.2
 layerfs-persistence	postgresql	kept_plans::a_plan_kept_from_a_small_store_suits_it_once_it_has_grown	0.5

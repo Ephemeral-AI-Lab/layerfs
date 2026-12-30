@@ -1232,7 +1232,8 @@ fn postgresql_cancelled_barrier_is_released() {
             let row = observer
                 .query_opt(
                     "SELECT pid FROM pg_stat_activity \
-                      WHERE wait_event = 'PgSleep' AND query LIKE '%pg_advisory_xact_lock(%' LIMIT 1",
+                      WHERE datname = current_database() AND wait_event = 'PgSleep' \
+                        AND query LIKE '%pg_advisory_xact_lock(%' LIMIT 1",
                     &[],
                 )
                 .unwrap();

@@ -136,7 +136,6 @@ FAULT_TESTS = {
     ): "layerfs-api/worker-fault",
     ("layerfs-cli", "stage_stop"): "layerfs-cli/store-fault",
     ("layerfs-cli", "store_process", "backup_kill"): "layerfs-cli/store-fault",
-    ("layerfs-daemon", "accept_w2_469_pr4_fuse"): "layerfs-daemon/daemon-fault",
     ("layerfs-daemon", "daemon_fault"): "layerfs-daemon/daemon-fault",
     ("layerfs-daemon", "daemon_fault_fuse"): "layerfs-daemon/daemon-fault",
     ("layerfs-persistence", "store_fault"): "layerfs-persistence/store-fault",
