@@ -1,7 +1,7 @@
 //! The worker's operations: what each request's `op` runs on this machine,
 //! and which of them are read-only.
 use super::serve::Server;
-use layerfs_home::reply::outcome::{refused, Outcome};
+use layerfs_home::reply::outcome::{invalid_input, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store::data::project::delete::worker::{
     admit_project, delete_project, release_project, remove_project_entry,
@@ -172,16 +172,16 @@ pub(super) fn run_cancellable(
         "store.reconcile" => {
             let store = args
                 .get_text("store")
-                .ok_or_else(|| refused("InvalidInput", "a Store reconcile names its Store"))?
+                .ok_or_else(|| invalid_input("a Store reconcile names its Store"))?
                 .to_owned();
             layerfs_home::names::StoreName::parse(&store)?;
             let machine = args
                 .get_text("machine")
-                .ok_or_else(|| refused("InvalidInput", "a Store reconcile names its machine"))?
+                .ok_or_else(|| invalid_input("a Store reconcile names its machine"))?
                 .to_owned();
             let incarnation = args
                 .get_text("incarnation")
-                .ok_or_else(|| refused("InvalidInput", "a Store reconcile names its incarnation"))?
+                .ok_or_else(|| invalid_input("a Store reconcile names its incarnation"))?
                 .to_owned();
             let _lease = layerfs_store::admin::open::lease::hold_worker(root, &store)?;
             let open = layerfs_store::admin::open::args::OpenArgs::in_root(
@@ -214,7 +214,7 @@ pub(super) fn run_cancellable(
         "store.repair" => {
             let store = args
                 .get_text("store")
-                .ok_or_else(|| refused("InvalidInput", "a Store repair names its Store"))?
+                .ok_or_else(|| invalid_input("a Store repair names its Store"))?
                 .to_owned();
             layerfs_home::names::StoreName::parse(&store)?;
             let request =
@@ -264,7 +264,11 @@ pub(super) fn run_cancellable(
         // `{ store, store_record, op }`; its phases go out as events, and
         // `store.cancel { op }`, on another connection, stops it before
         // its commit
-        layerfs_store::upgrade::WORKER_OP => layerfs_store::upgrade::in_worker(root, &args, events),
+        // Old callers get the same fence. New callers never fall back
+        // when a worker does not recognize the fenced operation.
+        layerfs_store::upgrade::WORKER_OP | "store.upgrade" => {
+            layerfs_store::upgrade::in_worker(root, &args, events)
+        }
         layerfs_store::upgrade::CANCEL_OP => layerfs_store::upgrade::cancel_in_worker(&args),
         // a sqlite Store's format, from its header (`--with format`)
         layerfs_store::upgrade::FORMAT_OP => layerfs_store::upgrade::format_in_worker(root, &args),
@@ -343,9 +347,6 @@ pub(super) fn run_cancellable(
         // streams one project's snapshot from a Store under this worker's
         // root as folder-copy parts (#53)
         "project.export" => export_in_worker(root, &ExportFrame::decode(&args)?, events),
-        _ => Err(refused(
-            "InvalidInput",
-            format!("the worker has no operation {op}"),
-        )),
+        _ => Err(invalid_input(format!("the worker has no operation {op}"))),
     }
 }

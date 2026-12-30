@@ -54,11 +54,22 @@ impl Tickets {
     }
     /// Called only after the reply's single send attempt returned. A release
     /// that fails is retained with its remaining custody.
-    pub fn replied(self, kernel: &Kernel) {
-        for mutation in self.0 {
-            if let Err(failure) = mutation.replied() {
-                kernel.retain(failure);
+    pub fn replied(&mut self, kernel: &Kernel) {
+        // Keep the current and later tickets here through any unwind. Pop
+        // only after the attempt returns, in original publication order.
+        self.0.reverse();
+        while let Some(mutation) = self.0.last_mut() {
+            let result = mutation.release_after_reply();
+            if let (Some(done), Err(reason)) = (self.0.pop(), result) {
+                kernel.retain(done.retain(reason));
             }
+        }
+    }
+    /// Dispatch or release panicked. Keep every outstanding ticket.
+    pub(crate) fn retain(self, kernel: &Kernel) {
+        for mutation in self.0 {
+            let reason = io::Error::other("call or ticket release panicked");
+            kernel.retain(mutation.retain(reason.into()));
         }
     }
 }

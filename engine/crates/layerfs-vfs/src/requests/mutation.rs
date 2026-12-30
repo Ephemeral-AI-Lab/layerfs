@@ -154,12 +154,7 @@ impl MutationFailure {
         if (!self.fenced() && self.base_demand().is_none()) || self.custody.publication.is_some() {
             return Err(self);
         }
-        let Self { mut custody, .. } = self;
-        custody.receipt = None;
-        match custody.release() {
-            Ok(()) => Ok(()),
-            Err(reason) => Err(MutationFailure::new(reason, custody)),
-        }
+        Ok(())
     }
 }
 impl KernelMutation {
@@ -208,13 +203,14 @@ impl KernelMutation {
     /// ticket is released in one owner job, exactly once; a mutation that
     /// published nothing has nothing to release and issues no job. Kernel
     /// lookup and open owners persist independently.
-    pub fn replied(self) -> Result<(), MutationFailure> {
-        let Self { mut custody, .. } = self;
-        custody.receipt = None;
-        match custody.release() {
-            Ok(()) => Ok(()),
-            Err(reason) => Err(MutationFailure::new(reason, custody)),
-        }
+    pub fn replied(mut self) -> Result<(), MutationFailure> {
+        self.release_after_reply().map_err(|e| self.retain(e))
+    }
+    /// Borrow through the single release attempt so a caller isolating a
+    /// panic still owns the mutation. On error or unwind retain it, never retry.
+    pub fn release_after_reply(&mut self) -> Result<(), ServiceError> {
+        self.custody.receipt = None;
+        self.custody.release()
     }
 }
 impl Custody {

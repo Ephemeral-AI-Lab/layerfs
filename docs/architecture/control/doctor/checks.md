@@ -34,7 +34,7 @@ this order; the next shows once that one is fixed.
 | `worker.answer` | worker | error | the worker does not answer an authenticated hello within 5 s |
 | `worker.build` | worker | error | the worker answers and is of another build (protocol or bundle); its Sandboxes are `not_checked`, blocked by it |
 | `worker.retained` | worker | notice | the worker retains write records (outcomes a caller may not know) |
-| `sandbox.runtime` | sandbox | error | the runtime is not the recorded one: pid, start time and boot, never pid alone. A worker's own record of a Sandbox it started has a `runtime_id` and no `id`, so it counts as a runtime there, and only there: under a worker's root the record's state is read as is (`in_worker`, `SandboxRecord::status_in_worker`), because the worker has no machine records. A home record with a `runtime_id` and no `id` is a create that has not answered (on `native` the start writes it first) and has no runtime (`broken` `missing`, as every operation's `free()` refuses it); a record that `ended()` wrote (`id: null`) still has no runtime |
+| `sandbox.runtime` | sandbox | error | the runtime is not the recorded one: pid, start time and boot, never pid alone. A worker's own record of a Sandbox it started has a `runtime_id` and no `id`, so it counts as a runtime there, and only there: under a worker's root the record's state is read as is (`in_worker`, `SandboxRecord::status_in_worker`), because the worker has no machine records. A home record with a `runtime_id` and no `id` is a create that has not answered (on `native` the start writes it first) and has no runtime (`broken` `missing`, as Workspace writes refuse it); a record that `ended()` wrote (`id: null`) still has no runtime |
 | `sandbox.network` | sandbox | error | a running namespaces Sandbox's network is not there: its own namespace, its host end `lfs<id12>` with its recorded address |
 | `daemon.ended` | daemon | notice | no daemon of its Store is recorded in its Sandbox's folder or, on the host, its endpoint says definitively that the recorded daemon is gone ([daemon liveness](../sandboxes/README.md), one-root §3.4a: missing keys, nothing listening, identities refused or another instance; it ended itself idle, crashed or was killed; a daemon that does not answer in time is busy and reads `not_checked` `timeout` or answer lost, never `ended`): ended: its Workspaces are closed and it is replaced at the next mount. Its Workspaces are then `not_checked`, blocked by it. A worker probes the daemons of the Stores the caller's home records (`stores`) and those its own folder records |
 | `daemon.answer` | daemon | error | the daemon does not connect, authenticate or answer Hello within 5 s (in a Sandbox other than the host environment; the host's is `daemon.ended`) |
@@ -136,7 +136,8 @@ owns. No call lists or removes them and no doctor's answer holds them.
                             -> image.artifact step "sweep": free images' .tmp-*
  backup create (Creating lock + lease) ---> backup.staging, store.sqlite.backup
  backup restore replacing the Store (lease) -> the same, in the home
- the call that settles an Init ----------> its incoming/init-<id> copy
+ the call that settles an Init, or
+   clears its init_staged entry ---------> its incoming/init-<id> copy
  each removal or failure -> one line of <side root>/log/sweep.jsonl
 ```
 
@@ -159,7 +160,7 @@ on another device. What an integration keeps in a home (`secret/`,
 | `image_tmp` | `run/images/.tmp-<hex>.2-<id>/` | a copy of an image to that machine, under its prune gate ([`sweep.rs`](../../../../control/crates/layerfs-sandbox/src/image/copy/sweep.rs)) | the image's copy lock is free and its unpack lock can be taken without waiting |
 | `export_container` | an image export container labelled `layerfs.role=image-export` with this home's id | the same copy, before the step | the copy lock of its image can be taken without waiting |
 | `backup_staging` | `store/<s>/backup.staging`, `store.sqlite.backup` | the next `backup create` of that Store, or a `backup restore` that replaces it ([`jobs/create.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/create.rs)) | the Store's `backup.lock` is held by the sweeping call |
-| `init_copy` | `incoming/init-<16 hex>/` in a worker root | the call that settles its Init ([`with_users.rs`](../../../../control/crates/layerfs-store/src/data/project/with_users.rs) `discard_copy`) | nothing holds the copy's folder lock |
+| `init_copy` | `incoming/init-<16 hex>/` in a worker root | the call that settles its Init: on the machine that holds the copy ([`settle.rs`](../../../../control/crates/layerfs-store/src/data/project/record/settle.rs) `discard_staged`, logged in that worker root) or from the home ([`with_users.rs`](../../../../control/crates/layerfs-store/src/data/project/with_users.rs) `discard_copy`); or the call that clears the Store's `init_staged` entry, such as `project delete`, `store compact` or `store move` ([`leftovers.rs`](../../../../control/crates/layerfs-store/src/admin/record/leftovers.rs) `discard_init_staged_copy`) | nothing holds the copy's folder lock |
 
 ### Store leftovers
 

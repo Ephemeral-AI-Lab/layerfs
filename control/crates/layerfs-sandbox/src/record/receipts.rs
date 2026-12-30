@@ -31,6 +31,30 @@ pub(super) fn complete(state: &SandboxState, json: &Path, id: &str) -> Result<()
     )
 }
 
+pub(super) fn resume(state: &SandboxState, token: WorkspaceToken, wait: Duration) -> Result<()> {
+    state
+        .controls
+        .dial()
+        .recovery(wait, |control| {
+            crate::internal::workspace(control).resume_release(token)
+        })?
+        .map_err(crate::route::daemon::refusal::failure)?;
+    Ok(())
+}
+
+fn held(value: &SdkValue) -> bool {
+    value
+        .get("answer")
+        .and_then(|answer| answer.get_text("cleanup"))
+        == Some("Held")
+}
+
+fn owns(state: &SandboxState, value: &SdkValue) -> bool {
+    let instance = state.controls.dial().instance;
+    value.get_text("instance") == Some(hex(&instance).as_str())
+        && discovery::recorded_instance(&state.directory, &state.store) == Some(instance)
+}
+
 /// A new explicit call by id can resume a refused Store release. Never
 /// select a generation by path, or replay an unknown operation.
 pub fn repeat_completed(
@@ -39,34 +63,35 @@ pub fn repeat_completed(
     receipt: &SdkValue,
 ) -> Outcome {
     let answer = super::repeat(receipt)?;
-    if answer.get_text("cleanup") != Some("Held") {
+    if !held(receipt) {
         return Ok(answer);
     }
     let Ok(state) = crate::lifecycle::registry::recovery(host) else {
         return Ok(answer);
     };
-    let dial = state.controls.dial();
-    if receipt.get_text("instance") != Some(hex(&dial.instance).as_str())
-        || discovery::recorded_instance(&state.directory, &state.store) != Some(dial.instance)
-    {
+    if !owns(&state, receipt) {
         return Ok(answer);
     }
     let token = discovery::token_of(binding)?;
+    let file = super::record(&state, token);
+    let Some(_lease) = lease(&file.with_extension("unmount-lock"), true)? else {
+        return Ok(answer);
+    };
     let wait = Duration::from_secs(2);
     if matches!(discovery::recovery_status(&state, token, wait), Ok(Some(status))
         if status.broken.as_deref() == Some(layerfs_protocol::daemon::RELEASE_PENDING))
+        && observed(&file)?.as_ref() == Some(receipt)
+        && owns(&state, receipt)
     {
-        dial.recovery(wait, |control| {
-            crate::internal::workspace(control).resume_release(token)
-        })?
-        .map_err(crate::route::daemon::refusal::failure)?;
+        resume(&state, token, wait)?;
     }
     Ok(answer)
 }
 
 fn authority(value: &SdkValue, id: &str) -> Option<WorkspaceRecord> {
     let record = WorkspaceRecord::from_value(value.get("binding")?);
-    (record.id() == Some(id)
+    (value.get_text("state") == Some("Unmounted")
+        && record.id() == Some(id)
         && record.path() == value.get_text("path")
         && record.qualified().is_some()
         && record.namespace().is_some())
@@ -98,9 +123,6 @@ pub fn completed(directory: &Path, id: &str) -> Result<Option<(WorkspaceRecord, 
     let Some(value) = observed(&json.with_extension("unmount"))? else {
         return Ok(None);
     };
-    if value.get_text("state") != Some("Unmounted") {
-        return Ok(None);
-    }
     Ok(authority(&value, id).map(|record| (record, value)))
 }
 
@@ -132,26 +154,22 @@ pub fn join(state: &SandboxState, token: WorkspaceToken, deadline: Instant) -> O
 /// Unproved custody stays charged against the Store's retirement limit.
 pub fn prune(state: &SandboxState) -> Result<()> {
     let deadline = Instant::now() + Duration::from_millis(150);
-    let instance = hex(&state.controls.dial().instance);
     let mut outstanding = 0;
-    for entry in unmounts(state)? {
-        let file = entry.map_err(failed)?.path();
-        if file.extension().is_none_or(|ext| ext != "unmount")
-            || file.with_extension("json").try_exists().map_err(failed)?
-        {
+    for file in unmounts(&state.directory)? {
+        if file.with_extension("json").try_exists().map_err(failed)? {
             continue;
         }
         let Some(id) = file.file_stem().and_then(|name| name.to_str()) else {
             continue;
         };
         let lock = file.with_extension("unmount-lock");
-        let Some(_lease) = lease(&lock, true)? else {
-            continue;
-        };
+        // A repeat can own the lease during Status. Still charge this Store's
+        // receipt, but never probe or unlink it without exclusive ownership.
+        let owner = lease(&lock, true)?;
         let Some(value) = observed(&file)? else {
             continue;
         };
-        if value.get_int("v") != Some(VERSION) || value.get_text("state") != Some("Unmounted") {
+        if value.get_int("v") != Some(VERSION) {
             continue;
         }
         let Some(binding) = authority(&value, id) else {
@@ -160,23 +178,18 @@ pub fn prune(state: &SandboxState) -> Result<()> {
         if binding.store() != Some(state.store.as_str()) {
             continue;
         }
-        let held = value
-            .get("answer")
-            .and_then(|answer| answer.get_text("cleanup"))
-            == Some("Held");
         let safe = || {
             let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero()
-                || value.get_text("instance") != Some(instance.as_str())
-                || discovery::recorded_instance(&state.directory, &state.store)
-                    != Some(state.controls.dial().instance)
-            {
+            if left.is_zero() || !owns(state, &value) {
                 return false;
             }
             discovery::token_of(&binding)
                 .is_ok_and(|token| discovery::missing_for_recovery(state, token, left) == Ok(true))
         };
-        if value.get("controlCleanup") != Some(&SdkValue::Bool(false)) || (held && !safe()) {
+        if owner.is_none()
+            || value.get("controlCleanup") != Some(&SdkValue::Bool(false))
+            || (held(&value) && !safe())
+        {
             outstanding += 1;
             continue;
         }
@@ -216,11 +229,7 @@ pub(crate) fn retired_by(directory: &Path, store: &str) -> Result<Vec<Retired>> 
     };
     let instance = hex(&instance);
     let mut retired = Vec::new();
-    for entry in super::unmounts_in(directory)? {
-        let file = entry.map_err(failed)?.path();
-        if file.extension().is_none_or(|ext| ext != "unmount") {
-            continue;
-        }
+    for file in unmounts(directory)? {
         let Some(id) = file.file_stem().and_then(|name| name.to_str()) else {
             continue;
         };
@@ -230,10 +239,7 @@ pub(crate) fn retired_by(directory: &Path, store: &str) -> Result<Vec<Retired>> 
         if binding.store() != Some(store)
             || value.get_text("instance") != Some(instance.as_str())
             || value.get("controlCleanup") != Some(&SdkValue::Bool(false))
-            || value
-                .get("answer")
-                .and_then(|answer| answer.get_text("cleanup"))
-                != Some("Held")
+            || !held(&value)
         {
             continue;
         }

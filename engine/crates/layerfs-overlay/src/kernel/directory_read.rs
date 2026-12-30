@@ -192,7 +192,7 @@ impl Overlay {
         // no other is left once maintenance has retired those a Commit saved.
         let alone = state.active.0 == state.installed + 1
             && !self.maintenance_ready.get()
-            && self.open.borrow().captured_generations.rows.is_empty();
+            && self.open.borrow().captured.len() == 0;
         let mut window = |generation: Generation| {
             let bound: [&dyn rusqlite::ToSql; 5] = [
                 &generation.0,

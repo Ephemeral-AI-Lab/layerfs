@@ -1,7 +1,7 @@
 //! Additive controls preserve old bytes and reject recursive observation input.
 use layerfs_history::WorkspaceId;
 use layerfs_protocol::daemon::{
-    Answer, Call, CommitControl, HelloRequest, Reply, Request, UnmountControl, WorkspaceToken,
+    Answer, Call, CommitControl, HelloRequest, Reply, Request, WorkspaceToken,
 };
 
 fn token() -> WorkspaceToken {
@@ -52,10 +52,7 @@ fn one_checked_scoped_layer_preserves_point_request_capacity() {
             expected: None,
         }),
         Request::Status(token),
-        Request::Unmount(UnmountControl {
-            token,
-            discard: false,
-        }),
+        Request::RevokeForUnmount(token),
         Request::Attach(token),
         Request::Locate(token.workspace),
     ] {
@@ -196,12 +193,12 @@ fn the_removed_cleanup_tags_are_refused() {
     answer[13] = 16;
     assert!(Answer::decode(&answer).is_err());
 
-    // the tags of the removed Fork, History and Branches stay unknown (#1696)
-    for tag in [5, 6, 14] {
+    // Removed operations and replies stay unknown, including Unmount and Dirty.
+    for tag in [4, 5, 6, 11, 14, 27] {
         let error = Call::decode(&prefix(b"LFSC\x03", tag)).unwrap_err();
         assert_eq!(error.0, "control operation", "request tag {tag}");
     }
-    for tag in [5, 6, 17] {
+    for tag in [5, 6, 17, 22] {
         let error = Answer::decode(&prefix(b"LFSA\x04", tag)).unwrap_err();
         assert_eq!(error.0, "control reply", "reply tag {tag}");
     }

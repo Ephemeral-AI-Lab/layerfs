@@ -254,3 +254,40 @@ fn a_target_under_a_hung_mount_stalls_only_its_own_attach() {
     drop(h);
     f.cleanup();
 }
+
+#[test]
+fn an_empty_same_device_bind_is_already_a_mount_point() {
+    use nix::mount::{mount, umount, MsFlags};
+    use std::os::unix::fs::MetadataExt;
+
+    let (f, h) = harness("explicit-bind");
+    let target = f.directory.join("target");
+    let source = f.directory.join("source");
+    fs::create_dir(&target).unwrap();
+    fs::create_dir(&source).unwrap();
+    let token = h.bind(79);
+    mount(
+        Some(&source),
+        &target,
+        None::<&str>,
+        MsFlags::MS_BIND,
+        None::<&str>,
+    )
+    .unwrap();
+    let outcome = h.try_attach_at(token, &target);
+    let layers = stacked(&target);
+    let visible = fs::metadata(&target).unwrap().ino();
+    let original = fs::metadata(&source).unwrap().ino();
+    if layers == 1 && visible == original {
+        umount(&target).unwrap();
+    }
+    assert_eq!((layers, visible), (1, original));
+    refused(outcome, "already a mount point");
+    assert_eq!(h.phase(token), MountPhase::Unattached);
+    assert!(matches!(
+        h.release(token).unwrap().reply,
+        Reply::Unmounted(_)
+    ));
+    h.stop();
+    f.cleanup();
+}

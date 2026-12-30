@@ -26,6 +26,7 @@ fn each_frame_encodes_the_map_its_caller_built() {
         store: store(),
         name: Some("web".to_owned()),
         staged: ID.to_owned(),
+        stack: None,
         timeout_ms: Some(5),
         store_record: Some(record.clone()),
         counts: None,
@@ -77,6 +78,24 @@ fn the_worker_refuses_a_frame_in_its_old_order() {
     );
     // name and timeoutMs are the add's to check
     let bare = InitFrame::decode(&map(vec![("store", t("shop")), ("staged", t(ID))])).unwrap();
+    assert!(bare.stack.is_none());
+    let stack = layerfs_history::LayerStackId::from_authority([14; 16]);
+    let pinned = InitFrame {
+        stack: Some(stack),
+        ..bare.clone()
+    };
+    assert_eq!(
+        InitFrame::decode(&pinned.encode()).unwrap().stack,
+        Some(stack)
+    );
+    for invalid in [SdkValue::Null, t("broken")] {
+        assert!(InitFrame::decode(&map(vec![
+            ("store", t("shop")),
+            ("staged", t(ID)),
+            ("stack_id", invalid),
+        ]))
+        .is_err());
+    }
     assert_eq!((bare.name, bare.timeout_ms), (None, None));
 
     let stage = |fields| StageFrame::decode(map(fields)).unwrap_err().message;

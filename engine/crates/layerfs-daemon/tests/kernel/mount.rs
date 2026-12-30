@@ -1,10 +1,10 @@
 //! Real kernel mounts: Ready evidence, complete-root reads through ordinary
-//! filesystem calls, remaining refusals, reversible Busy and full normal drain.
+//! filesystem calls, remaining refusals, and full teardown.
 #![cfg(target_os = "linux")]
 use crate::fixture;
 use crate::mounted;
 use crate::mutating;
-use layerfs_daemon::workspace::{Failure, Service};
+use layerfs_daemon::workspace::{Failure, KernelServing, Service};
 use layerfs_history::BranchId;
 use layerfs_protocol::daemon::{Activity, ControlCode, MountPhase, Reply, Request};
 use mounted::{mount_entry, until, Harness, COMMAND};
@@ -212,30 +212,7 @@ fn ready_mount_serves_the_complete_root_to_unregistered_access_then_drains() {
         "KERNEL_READY paths={paths} regular_bytes={regular} receipt={receipt:?} entry={entry:?} served={served:?}"
     );
 
-    // Reversible probe: each retained reference makes the kernel answer Busy,
-    // the Workspace stays Ready and no terminal error reaches any holder.
     let held = File::open(root.join(".git/index")).unwrap();
-    let busy = |what: &str| match h.try_unmount(token) {
-        Err(Failure::Kernel(failure)) => {
-            assert_eq!(
-                (failure.code, failure.phase),
-                (ControlCode::Busy, "unmount:kernel"),
-                "{what}"
-            );
-            let status = h.status(token);
-            assert_eq!(status.activity, Activity::Idle);
-            let kernel = status.kernel.unwrap();
-            assert_eq!(kernel.phase, MountPhase::Ready);
-            assert!(!kernel.detached);
-            assert_eq!(kernel.ready.unwrap().receipt, receipt, "same connection");
-            assert_eq!(
-                fs::read(root.join("ignored.bin")).unwrap(),
-                fixture::FILES[6].1
-            );
-        }
-        other => panic!("{what}: {other:?}"),
-    };
-    busy("open descriptor");
     let mut bytes = [0; 9];
     held.read_exact_at(&mut bytes, 0).unwrap();
     assert_eq!(&bytes, b"git-index");
@@ -245,7 +222,6 @@ fn ready_mount_serves_the_complete_root_to_unregistered_access_then_drains() {
         .custom_flags(OFlag::O_PATH.bits())
         .open(root.join("output"))
         .unwrap();
-    busy("O_PATH descriptor");
     drop(path_only);
     let mut resident = Command::new("sleep")
         .arg("30")
@@ -255,7 +231,6 @@ fn ready_mount_serves_the_complete_root_to_unregistered_access_then_drains() {
         .stdin(Stdio::null())
         .spawn()
         .unwrap();
-    busy("working directory of a running command");
     // The command is the runtime's to end; the filesystem killed nothing.
     assert!(resident.try_wait().unwrap().is_none());
     resident.kill().unwrap();
@@ -283,9 +258,74 @@ fn ready_mount_serves_the_complete_root_to_unregistered_access_then_drains() {
         h.engine(helper).namespaces == 1 && lookups(&h, helper) <= before
     });
     assert!(matches!(
-        h.try_unmount(helper).unwrap().reply,
+        h.release(helper).unwrap().reply,
         Reply::Unmounted(_)
     ));
+    h.stop();
+    f.cleanup();
+}
+
+#[test]
+fn a_missing_abort_control_unwinds_the_mount_before_ready() {
+    unavailable_abort_control("-no-abort", 0, "FUSE abort control unavailable");
+}
+
+#[test]
+fn stacked_abort_controls_unwind_the_mount_before_ready() {
+    unavailable_abort_control("-stacked-abort", 2, "multiple mounts at the same path");
+}
+
+fn unavailable_abort_control(label: &str, layers: usize, detail: &str) {
+    use nix::mount::{mount, umount, MsFlags};
+
+    struct Bind<'a>(&'a Path);
+    impl Drop for Bind<'_> {
+        fn drop(&mut self) {
+            umount(self.0).unwrap();
+        }
+    }
+
+    let (f, mut h) = harness(label);
+    let control = f.directory.join("test-fusectl");
+    let mut binds = Vec::new();
+    if layers > 0 {
+        fs::create_dir(&control).unwrap();
+        for _ in 0..layers {
+            mount(
+                Some(mounted::fusectl::CONNECTIONS),
+                &control,
+                None::<&str>,
+                MsFlags::MS_BIND,
+                None::<&str>,
+            )
+            .unwrap();
+            binds.push(Bind(&control));
+        }
+    }
+    let mut config = h.serving.config().clone();
+    config.control = control.clone();
+    h.serving = Arc::new(KernelServing::start(config).unwrap());
+    h.service = Arc::new(Service::with_kernel(
+        f.opened.store.clone(),
+        &h.owner,
+        h.serving.clone(),
+    ));
+    let token = h.bind(1);
+    let directory = h.mounts.join(token.namespace.to_string());
+    let Err(Failure::Kernel(failure)) = h.try_attach(token) else {
+        panic!("expected Attach to refuse the unavailable control");
+    };
+    assert_eq!(
+        (failure.code, failure.phase),
+        (ControlCode::Failed, "attach:abort")
+    );
+    drop(binds);
+    assert!(mount_entry(control.to_str().unwrap()).is_none());
+    assert!(failure.detail.contains(detail), "{failure:?}");
+    assert!(mount_entry(directory.to_str().unwrap()).is_none());
+    assert!(!directory.exists());
+    assert_eq!(h.phase(token), MountPhase::Unattached);
+    assert_eq!(h.release(token).unwrap().reply, Reply::Unmounted(token));
     h.stop();
     f.cleanup();
 }
@@ -323,7 +363,9 @@ fn attach_refusals_have_no_effect_and_a_failed_attach_returns_to_unattached() {
             );
 
             let evidence = format!("{:?}", failure.evidence);
-            assert!(evidence.contains("Directory") && evidence.contains("mounted: false"));
+            assert!(evidence.contains("phase: Directory"), "{evidence}");
+            assert!(evidence.contains("teardown: None"), "{evidence}");
+            assert!(evidence.contains("helper_unsettled: false"), "{evidence}");
         }
         other => panic!("{other:?}"),
     }
@@ -357,7 +399,7 @@ fn attach_refusals_have_no_effect_and_a_failed_attach_returns_to_unattached() {
         fixture::LINKS[4].1
     );
     h.unmount(&ready);
-    h.try_unmount(helper).unwrap();
+    h.release(helper).unwrap();
     h.stop();
     f.cleanup();
 }

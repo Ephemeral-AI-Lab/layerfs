@@ -49,34 +49,41 @@ pub struct Main {
     pub root: [u8; 32],
 }
 
-impl Found {
-    /// The record `project.init` writes for this project, from the restored
-    /// Store's own history: its `manifest` and the `installed` manifest a
-    /// Sandbox needs. `Ok(None)` when the project has no `main` Branch to
-    /// name; a manifest that does not encode refuses.
-    fn rebuilt(&self, store: &str, restored: &Restored) -> Result<Option<ProjectRecord>> {
-        let Some(main) = &self.main else {
-            return Ok(None);
-        };
+impl Main {
+    fn read(
+        history: &dyn HistoryCatalog,
+        name: &HistoryName,
+        main: &HistoryName,
+    ) -> HistoryResult<Option<Self>> {
+        Ok(match history.branch_snapshot_named(name, main)? {
+            NamedSnapshot::Found(snapshot) => Some(Self {
+                stack: snapshot.branch.stack,
+                branch: snapshot.branch.id,
+                root: snapshot.base_root.to_bytes(),
+            }),
+            NamedSnapshot::NoStack | NamedSnapshot::NoBranch => None,
+        })
+    }
+
+    /// Rebuild both manifests from the same published main.
+    pub(super) fn manifests(
+        &self,
+        store: &str,
+        name: &str,
+        restored: &Restored,
+    ) -> Result<(SdkValue, SdkValue)> {
         let (manifest, installed) = sqlite::manifest(
             &restored.identity,
             &restored.file,
-            main.stack,
-            main.branch,
-            main.root,
+            self.stack,
+            self.branch,
+            self.root,
             &restored.sqlite,
         )?;
-        let fields = SdkValue::map([
-            (
-                "manifest",
-                present(store, &self.name, "manifest", &manifest)?,
-            ),
-            (
-                "installed",
-                present(store, &self.name, "installed manifest", &installed)?,
-            ),
-        ]);
-        Ok(Some(ProjectRecord::from_record(store, &self.name, fields)))
+        Ok((
+            present(store, name, "manifest", &manifest)?,
+            present(store, name, "installed manifest", &installed)?,
+        ))
     }
 }
 
@@ -147,7 +154,7 @@ impl Records {
     }
 }
 
-/// The record to write for `project`: the complete one [`Found::rebuilt`]
+/// The record to write for `project`: the complete one [`Main::manifests`]
 /// makes, keeping what an existing record already holds (`created`, the name
 /// and stack a listing gave it), or the listing's own when the Store's
 /// history gives no `main` Branch to name. `None` leaves it as it is.
@@ -157,7 +164,7 @@ fn record(
     project: &Found,
     existing: Option<ProjectRecord>,
 ) -> Result<Option<ProjectRecord>> {
-    let Some(rebuilt) = project.rebuilt(store, restored)? else {
+    let Some(main) = &project.main else {
         return Ok(match existing {
             Some(_) => None,
             None => Some(ProjectRecord::found(
@@ -167,7 +174,10 @@ fn record(
             )),
         });
     };
-    let mut record = merge_rebuilt(store, &project.name, &project.stack, existing, &rebuilt)?;
+    let manifests = main.manifests(store, &project.name, restored)?;
+    let entry = existing
+        .unwrap_or_else(|| ProjectRecord::found(store, &project.name, project.stack.clone()));
+    let mut record = merge_rebuilt(entry, &project.stack, manifests)?;
     // the record's own time: a restored project's is when it was restored
     if record.created().is_none() {
         record = record.created_now();
@@ -176,53 +186,39 @@ fn record(
 }
 
 fn merge_rebuilt(
-    store: &str,
-    name: &str,
+    mut record: ProjectRecord,
     stack: &SdkValue,
-    existing: Option<ProjectRecord>,
-    rebuilt: &ProjectRecord,
+    (manifest, installed): (SdkValue, SdkValue),
 ) -> Result<ProjectRecord> {
-    let mut record = match existing {
-        Some(old) => {
-            let folder = old.field("folder").cloned().or_else(|| {
-                old.op()
-                    .and_then(|op| op.args().get("folder").cloned())
-                    .filter(|v| !matches!(v, SdkValue::Null))
-            });
-            let mut merged = old
-                .with_fields_of(rebuilt)
-                .without(layerfs_home::record::intent::FIELD);
-            if let Some(folder) = folder {
-                if merged.field("folder").is_none() {
-                    merged = merged.with("folder", folder);
-                }
-            }
-            merged
+    if let Some(op) = record.op().filter(|op| op.name() == super::intent::INIT) {
+        if op.owner_alive()
+            || !record.recoverable_install(&op)
+            || record
+                .stack_id()
+                .is_some_and(|id| stack != &SdkValue::text(hex(id.as_slice())))
+        {
+            return Err(refused(
+                "Conflict",
+                "cannot attribute rebuilt Stack to Init",
+            ));
         }
-        None => ProjectRecord::found(store, name, stack.clone()).with_fields_of(rebuilt),
-    };
+    }
+    if record.field("folder").is_none() {
+        if let Some(folder) = record
+            .op()
+            .and_then(|op| op.args().get("folder").cloned())
+            .filter(|v| !matches!(v, SdkValue::Null))
+        {
+            record = record.with("folder", folder);
+        }
+    }
     if record.field("stack").is_none() {
         record = record.with("stack", stack.clone());
     }
-    Ok(record)
-}
-
-/// Rebuilds a complete SQLite [`ProjectRecord`] from [`Found`] `item` when `item`
-/// holds `main`, dropping any dead `init` `op` and preserving `created`/`folder`.
-pub(crate) fn sqlite_rebuilt_from_found(
-    store: &str,
-    restored: &Restored,
-    item: &Found,
-    existing: Option<ProjectRecord>,
-) -> Result<Option<ProjectRecord>> {
-    let Some(rebuilt) = item.rebuilt(store, restored)? else {
-        return Ok(None);
-    };
-    let mut record = merge_rebuilt(store, &item.name, &item.stack, existing, &rebuilt)?;
-    if record.created().is_none() {
-        record = record.created_now();
-    }
-    Ok(Some(record))
+    Ok(record
+        .without(layerfs_home::record::intent::FIELD)
+        .with("manifest", manifest)
+        .with("installed", installed))
 }
 
 /// True when `record` holds what `discovery::project` reads: a `manifest`
@@ -244,14 +240,7 @@ pub fn found_in(history: &dyn HistoryCatalog) -> HistoryResult<Vec<Found>> {
     let main = HistoryName::new(layerfs_store_service::history::branch::MAIN)?;
     let mut found = Vec::new();
     for stack in layerfs_project::store::projects(history)? {
-        let snapshot = match history.branch_snapshot_named(&stack.name, &main)? {
-            NamedSnapshot::Found(snapshot) => Some(Main {
-                stack: snapshot.branch.stack,
-                branch: snapshot.branch.id,
-                root: snapshot.base_root.to_bytes(),
-            }),
-            NamedSnapshot::NoStack | NamedSnapshot::NoBranch => None,
-        };
+        let snapshot = Main::read(history, &stack.name, &main)?;
         found.push(Found {
             name: stack.name.as_str().to_owned(),
             stack: SdkValue::text(hex(&stack.id.to_bytes())),
@@ -265,16 +254,41 @@ pub fn found_in(history: &dyn HistoryCatalog) -> HistoryResult<Vec<Found>> {
 /// `file` through a read-only diagnostic handle so the file's bytes and WAL
 /// stay untouched.
 pub fn projects_in_diagnostic(file: &Path, identity: &Identity) -> Result<(Vec<Found>, String)> {
+    let handles = diagnostic(file, identity)?;
+    let found = found_in(&handles.history).map_err(failed)?;
+    Ok((found, handles.profile().sqlite_version.clone()))
+}
+
+/// A single-project repair reads a named main, with the same visibility and
+/// binding checks as a full restore. Never enumerate unrelated Stacks here.
+pub(super) fn main_in_diagnostic(
+    file: &Path,
+    identity: Identity,
+    name: &str,
+) -> Result<Option<(Main, Restored)>> {
+    let handles = diagnostic(file, &identity)?;
+    let project = HistoryName::new(name).map_err(failed)?;
+    let branch = HistoryName::new(layerfs_store_service::history::branch::MAIN).map_err(failed)?;
+    let Some(main) = Main::read(&handles.history, &project, &branch).map_err(failed)? else {
+        return Ok(None);
+    };
+    let restored = Restored {
+        identity,
+        file: file.to_path_buf(),
+        sqlite: handles.profile().sqlite_version.clone(),
+    };
+    Ok(Some((main, restored)))
+}
+
+fn diagnostic(file: &Path, identity: &Identity) -> Result<layerfs_persistence::SqliteHandles> {
     layerfs_store_service::store::kernel_guard::check(file)
         .map_err(|reason| refused("Unsupported", reason.0))?;
-    let handles = layerfs_persistence::SqliteHandles::open_diagnostic(
+    layerfs_persistence::SqliteHandles::open_diagnostic(
         file,
         &identity.binding,
         identity.cursor_key,
     )
-    .map_err(|error| refused("Unavailable", crate::words::persistence(&error)))?;
-    let found = found_in(&handles.history).map_err(failed)?;
-    Ok((found, handles.profile().sqlite_version.clone()))
+    .map_err(|error| refused("Unavailable", crate::words::persistence(&error)))
 }
 
 /// The record `name` would be completed to: `existing` with the `manifest`
@@ -294,10 +308,11 @@ fn match_rebuilt(
     }) else {
         return Ok(None);
     };
-    let Some(rebuilt) = item.rebuilt(store, restored)? else {
+    let Some(main) = &item.main else {
         return Ok(None);
     };
-    merge_rebuilt(store, name, &item.stack, Some(existing), &rebuilt).map(Some)
+    let manifests = main.manifests(store, name, restored)?;
+    merge_rebuilt(existing, &item.stack, manifests).map(Some)
 }
 
 /// A record repair needs: it holds no `op` (and is not [`complete`]), or holds
@@ -395,22 +410,23 @@ pub fn repair_project(
     if identity.kind != Kind::Sqlite {
         return Ok(None);
     }
-    if !ProjectRecord::read(home, store, project)?.is_some_and(|r| needs_repair(&r)) {
-        return Ok(None);
-    }
-    let (found, sqlite) = projects_in_diagnostic(file, &identity)?;
-    let restored = Restored {
-        identity,
-        file: file.to_path_buf(),
-        sqlite,
-    };
-    let _lock = layerfs_home::lock::home::take(home)?;
     let Some(existing) = ProjectRecord::read(home, store, project)?.filter(needs_repair) else {
         return Ok(None);
     };
-    let Some(updated) = match_rebuilt(store, &restored, &found, project, existing)? else {
+    let Some((main, restored)) = main_in_diagnostic(file, identity, project)? else {
         return Ok(None);
     };
+    if existing.stack_id().is_some_and(|id| id != main.stack) {
+        return Ok(None);
+    }
+    let stack = SdkValue::text(hex(main.stack.as_slice()));
+    let manifests = main.manifests(store, project, &restored)?;
+    let _lock = layerfs_home::lock::home::take(home)?;
+    let current = ProjectRecord::read(home, store, project)?.filter(needs_repair);
+    if current.as_ref().map(ProjectRecord::to_record) != Some(existing.to_record()) {
+        return Ok(None);
+    }
+    let updated = merge_rebuilt(existing, &stack, manifests)?;
     updated.write(home)?;
     Ok(Some(updated))
 }

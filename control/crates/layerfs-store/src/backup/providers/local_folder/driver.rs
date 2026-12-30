@@ -3,7 +3,7 @@
 //! sibling renamed into place; a failed or stopped upload removes its own
 //! sibling, so the name takes the next upload (layerfs-project#224 A2).
 use crate::backup::bucket::driver::{
-    check_metadata, check_name, open_span, Driver, Listed, Metadata, Span, Stat,
+    check_metadata, check_name, open_span, Driver, Listed, Metadata, Span, Stat, UploadCheck,
 };
 use crate::backup::bucket::error::{local, RemoteError};
 use crate::backup::bucket::limits::Limits;
@@ -109,24 +109,20 @@ fn replace(path: &Path, fill: impl FnOnce(&mut File) -> io::Result<()>) -> io::R
     }
 }
 
-impl crate::backup::bucket::driver::sealed::Sealed for LocalFolder {}
-
-impl Driver for LocalFolder {
-    fn limits(&self) -> Limits {
-        self.limits
-    }
-
-    fn upload_file(
+impl crate::backup::bucket::driver::sealed::Sealed for LocalFolder {
+    fn put(
         &self,
         name: &str,
         path: &Path,
         span: Option<Span>,
         metadata: &Metadata,
+        expected: Option<(u64, [u8; 32])>,
     ) -> Result<(), RemoteError> {
         crate::backup::bucket::progress::check_stop()?;
         let (data, meta) = self.paths(name)?;
         check_metadata(metadata)?;
         let (mut source, span) = open_span(path, span)?;
+        let mut check = UploadCheck::new(span, expected)?;
         if span.length > self.limits.max_file {
             return Err(RemoteError::TooLarge {
                 bytes: span.length,
@@ -154,6 +150,11 @@ impl Driver for LocalFolder {
                         "source shrank",
                     ));
                 }
+                if let Some(check) = &mut check {
+                    check
+                        .update(&buffer[..n])
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                }
                 dest.write_all(&buffer[..n])?;
                 if meter.advance(n as u64).is_err() {
                     return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
@@ -167,12 +168,24 @@ impl Driver for LocalFolder {
             {
                 RemoteError::Stopped
             } else {
+                if let Some(error) = e
+                    .get_ref()
+                    .and_then(|cause| cause.downcast_ref::<RemoteError>())
+                {
+                    return error.clone();
+                }
                 local("write file", e)
             }
         })?;
         // placed after its data, so metadata never names missing data
         replace(&meta, |file| file.write_all(text.as_bytes()))
             .map_err(|e| local("write metadata", e))
+    }
+}
+
+impl Driver for LocalFolder {
+    fn limits(&self) -> Limits {
+        self.limits
     }
 
     fn download_file(

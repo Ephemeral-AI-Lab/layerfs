@@ -67,7 +67,8 @@ use layerfs_history::{
 use layerfs_overlay::{Capture, CapturedReader, OperationOwner};
 use layerfs_persistence::{SqliteHandles, SqlitePersistenceProfile};
 use layerfs_protocol::daemon::{
-    Activity, ControlCode, ReadyMount, Reply, Request, WorkspaceStatus, WorkspaceToken,
+    AbortDisposition, Activity, CommitKnowledge, ControlCode, DetachDisposition, ForcedCleanup,
+    ReadyMount, Reply, Request, WorkspaceStatus, WorkspaceToken,
 };
 use layerfs_storage::{port::PackPersistence, ReservationBlocks, Storage, StorageError};
 use model::{assert_same, Flat, Model, FILE};
@@ -399,7 +400,7 @@ impl Fx {
         let flat = model::canonical(operation.client(), root);
         assert!(operation.ports().failure().unwrap().is_none());
         drop(operation);
-        let closed = self.harness.try_unmount(token).unwrap();
+        let closed = self.harness.release(token).unwrap();
         assert_eq!(closed.reply, Reply::Unmounted(token));
         flat
     }
@@ -773,7 +774,7 @@ impl Case {
 
         Some(record)
     }
-    /// Normal terminal unmount; true when the product unmounted.
+    /// Terminal unmount; true when the product unmounted.
     fn unmount(&mut self, unknown: bool) -> bool {
         let name = self.name;
         let token = self.token();
@@ -783,26 +784,59 @@ impl Case {
             Ok(done) => {
                 let receipt = format!("{:?}", done.kernel);
                 let gone = mount_entry(&directory).is_none() && !Path::new(&directory).exists();
+                let Reply::ForceUnmounted(closed) = &done.reply else {
+                    panic!("{name}: unexpected teardown reply: {:?}", done.reply);
+                };
+                let outcome = &closed.outcome;
+                let work = outcome.work;
+                let loops = layerfs_fuse::RECEIVE_SLOTS as u16;
+                let commit = if unknown {
+                    CommitKnowledge::Unknown
+                } else {
+                    CommitKnowledge::Absent
+                };
+                let deferred =
+                    unknown && done.kernel.is_none() && outcome.cleanup == ForcedCleanup::Held;
                 expect!(
                     self.checks,
-                    done.reply
-                        == if unknown {
-                            Reply::UnmountedWithCommit(
-                                token,
-                                layerfs_protocol::daemon::CommitKnowledge::Unknown,
-                            )
-                        } else {
-                            Reply::Unmounted(token)
-                        }
-                        && receipt.contains("Drained")
+                    closed.token == token
+                        && outcome.facts.commit == commit
+                        && outcome.facts.abort == AbortDisposition::Written
+                        && outcome.facts.detach == DetachDisposition::Detached
+                        && outcome.cleanup != ForcedCleanup::Unobserved
+                        && done.observation_failure.is_none()
+                        && (work.active, work.retained) == (0, 0)
+                        && (
+                            work.loops_configured,
+                            work.loops_entered,
+                            work.loops_exited,
+                            work.loops_joined
+                        ) == (loops, loops, loops, loops)
+                        && (deferred || receipt.contains("Drained"))
                         && gone,
-                    "{name}: normal unmount: reply={:?} mount_gone={gone} receipt={}",
+                    "{name}: unmount: reply={:?} mount_gone={gone} receipt={}",
                     done.reply,
                     brief(&receipt)
                 );
+                if deferred {
+                    let backing = self
+                        .fx
+                        .fixture
+                        .directory
+                        .join(format!("{}.sqlite", token.namespace));
+                    let harness = &self.fx.harness;
+                    let client = harness.owner.client();
+                    until("unknown Commit namespace released after detach", || {
+                        harness.service.workspaces() == Some(0)
+                            && !backing.try_exists().unwrap()
+                            && client
+                                .observe_cleanup(None, token.namespace, token.workspace.to_bytes())
+                                .unwrap()
+                                == layerfs_overlay::CleanupState::Gone
+                    });
+                }
                 println!(
-                    "{name} UNMOUNT normal=Unmounted drained={} mount_table_entry_gone={gone}",
-                    receipt.contains("Drained")
+                    "{name} UNMOUNT reply=ForceUnmounted deferred={deferred} mount_table_entry_gone={gone}"
                 );
                 true
             }
@@ -810,7 +844,7 @@ impl Case {
                 expect!(
                     self.checks,
                     false,
-                    "{name}: normal unmount after a settled failure: {}",
+                    "{name}: unmount after a settled failure: {}",
                     brief(&failure)
                 );
                 false

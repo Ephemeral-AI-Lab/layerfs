@@ -462,6 +462,92 @@ fn a_first_read_slower_than_the_check_keeps_its_session() {
 }
 
 #[test]
+fn cancelled_postgresql_admission_cannot_renew_a_revision() {
+    let home = tempdir("stopped");
+    disk::ensure(&home).unwrap();
+    StoreRecord::connected("pgs", "localhost", "user", "layerfs", "local")
+        .with("login_revision", SdkValue::text("r1"))
+        .write(&home)
+        .unwrap();
+    let op =
+        layerfs_home::record::intent::Op::begin("store.upgrade", "check", SdkValue::Null).unwrap();
+    let related = layerfs_store::Related {
+        store_idle: idle,
+        store_idle_except: None,
+        can_remove_project: idle,
+    };
+    let stop = AtomicBool::new(true);
+    let refusal = layerfs_store::backend::postgresql::family::begin(
+        &home,
+        "pgs",
+        &op,
+        related,
+        Some(&stop),
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(refusal.code, "Stopped");
+    let record = StoreRecord::of(&home, "pgs").unwrap();
+    assert_eq!(record.login_revision(), Some("r1"));
+    assert!(record.op().is_none());
+}
+
+#[test]
+fn compaction_status_and_recovery_read_the_recorded_schema() {
+    use layerfs_store::admin::record::{intent, leftovers};
+    use layerfs_store::backend::postgresql::connect;
+
+    let Some(source) = url() else { return };
+    let _serial = serial();
+    pool::close_idle(Duration::ZERO);
+    let (database, home, _open) = connected(&source);
+    let mut client = postgres::Client::connect(&database.url(), postgres::NoTls).unwrap();
+    client
+        .batch_execute("ALTER SCHEMA layerfs RENAME TO other")
+        .unwrap();
+    let artifact = format!("lfs_gc_{}", "ab".repeat(16));
+    client
+        .execute(
+            "INSERT INTO other.gc_op \
+             (id,generation,phase,scratch_schema,started_ms,artifact,pid,backend_start,op_id) \
+             VALUES (1,7,'build',$1,1700000000000,$1,1,'gone',$2)",
+            &[&artifact, &vec![0xab_u8; 16]],
+        )
+        .unwrap();
+    let prior = layerfs_home::record::intent::Op::begin("store.move", "send", SdkValue::Null)
+        .unwrap()
+        .last_op("stopped", 42);
+    let record = StoreRecord::of(&home, "pgs")
+        .unwrap()
+        .with("last_op", prior.clone())
+        .with("schema", SdkValue::text("other"));
+    record.write(&home).unwrap();
+    let record = StoreRecord::of(&home, "pgs").unwrap();
+    assert_eq!(
+        connect::compact_status(&record).get_text("phase"),
+        Some("build")
+    );
+    let op = intent::mark(&home, "pgs", intent::COMPACT, "mark", SdkValue::Null)
+        .unwrap()
+        .unwrap();
+    intent::leave(&home, "pgs", &op, "lost reply").unwrap();
+    let caller = leftovers::Caller::before(layerfs_store::Related {
+        store_idle: idle,
+        store_idle_except: None,
+        can_remove_project: idle,
+    });
+    leftovers::clean(&home, "pgs", caller, None).unwrap();
+    let record = StoreRecord::of(&home, "pgs").unwrap();
+    assert!(record.op().is_none());
+    // The older build is visible in the right schema but isn't our call.
+    assert_eq!(record.field("last_op"), Some(&prior));
+    assert_eq!(
+        connect::compact_status(&record).get_text("phase"),
+        Some("build")
+    );
+}
+
+#[test]
 fn an_upgrade_renews_the_login_revision() {
     let Some(source) = url() else { return };
     let _serial = serial();
@@ -478,7 +564,7 @@ fn an_upgrade_renews_the_login_revision() {
         can_remove_project: idle,
     };
     // the real upgrade's first step: `op` written, the revision renewed
-    layerfs_store::backend::postgresql::family::begin(&home, "pgs", &op, related, |_| Ok(()))
+    layerfs_store::backend::postgresql::family::begin(&home, "pgs", &op, related, None, |_| Ok(()))
         .unwrap();
     let record = StoreRecord::read(&home, "pgs").unwrap().unwrap();
     let renewed = record.login_revision().expect("a revision").to_owned();

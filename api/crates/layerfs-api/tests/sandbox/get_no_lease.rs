@@ -34,8 +34,8 @@
 #![cfg_attr(not(target_os = "macos"), allow(dead_code, unused_imports))]
 use layerfs_api::home::{self, lease, paths, read_record, write_record};
 use layerfs_protocol::daemon::{
-    AdmissionModel, Answer, Call, CapacityModel, ControlCode, ControlRefusal, DaemonPhase,
-    DaemonStatus, Reply, Request, RetainedModel, OPERATION,
+    Answer, Call, CapacityModel, ControlCode, ControlRefusal, DaemonPhase, DaemonStatus, Reply,
+    Request, OPERATION,
 };
 use layerfs_protocol::duplex;
 use layerfs_protocol::sdk::SdkValue;
@@ -309,18 +309,9 @@ fn serve(stream: std::net::TcpStream, items: &[SdkValue], old: bool, seen: &Seen
                 fields.push(("workspaces", SdkValue::List(items.to_vec())));
                 Reply::Sdk(map(&fields))
             }
-            Request::Sdk(sdk) if sdk.method == OPERATION => Reply::Sdk(
-                CapacityModel {
-                    admission: AdmissionModel {
-                        pool_vacant: 7,
-                        pool_running: 1,
-                        reserved_vacant: 1,
-                        reserved_running: 0,
-                    },
-                    retained: RetainedModel::default(),
-                }
-                .to_sdk(),
-            ),
+            Request::Sdk(sdk) if sdk.method == OPERATION => {
+                Reply::Sdk(CapacityModel { open: 1, limit: 32 }.to_sdk())
+            }
             _ => continue,
         };
         if channel
@@ -573,8 +564,8 @@ fn running(got: &SdkValue, items: &[SdkValue]) {
     let capacity = stats
         .get("daemon_capacity")
         .unwrap_or_else(|| panic!("{got:?}"));
-    let admission = capacity.get("admission").unwrap();
-    assert_eq!(admission.get_int("pool_vacant"), Some(7), "{capacity:?}");
+    assert_eq!(capacity.get_int("open"), Some(1), "{capacity:?}");
+    assert_eq!(capacity.get_int("limit"), Some(32), "{capacity:?}");
     assert_eq!(got.get_int("workspace_capacity"), Some(16), "{got:?}");
     // each Workspace's stats, by handle, in the list's order: no overlay
     // file (these fixtures have no run folder) and no cgroup of its own,

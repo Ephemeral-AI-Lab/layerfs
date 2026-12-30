@@ -4,14 +4,13 @@
 //! encoded by the caller and
 //! decoded once in the worker, in the order the worker always refused them.
 //! The worker sets the home to its own root; a frame names none.
+use crate::Result;
 use layerfs_history::LayerStackId;
 use layerfs_home::names::StoreName;
-use layerfs_home::reply::outcome::refused;
-use layerfs_home::reply::values::{map_of, required};
+use layerfs_home::reply::outcome::{failed, invalid_input};
+use layerfs_home::reply::values::{map_of, take_field, text};
+use layerfs_protocol::sdk::SdkValue;
 use layerfs_protocol::sdk::{hex, unhex};
-use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// What one folder copy holds, as Init counts it: entries (the copy's own
 /// folder included), regular files and their bytes. A hard link is one
@@ -43,9 +42,7 @@ impl CopyCounts {
                     bytes: bytes as u64,
                 }))
             }
-            _ => Err(refused(
-                "InvalidInput",
-                "a copy's counts must be `entries`, `files` and `bytes`, each a whole number of zero or more",
+            _ => Err(invalid_input("a copy's counts must be `entries`, `files` and `bytes`, each a whole number of zero or more",
             )),
         }
     }
@@ -73,6 +70,8 @@ pub struct InitFrame {
     pub name: Option<String>,
     /// The folder copy's id.
     pub staged: String,
+    /// Proposed Stack, absent for callers that leave generation to the worker.
+    pub stack: Option<LayerStackId>,
     /// Init's time limit in milliseconds.
     pub timeout_ms: Option<i64>,
     /// The Store's record.
@@ -130,8 +129,7 @@ fn staged_id(frame: &SdkValue) -> Result<String> {
     let id = frame.get_text("staged").unwrap_or("");
     let hex = |c: u8| c.is_ascii_digit() || (b'a'..=b'f').contains(&c);
     if id.len() != 16 || !id.bytes().all(hex) {
-        return Err(refused(
-            "InvalidInput",
+        return Err(invalid_input(
             "`staged` must be a folder copy's id: 16 lowercase hex digits",
         ));
     }
@@ -140,25 +138,25 @@ fn staged_id(frame: &SdkValue) -> Result<String> {
 
 /// The LayerStack identity a `stack_id` field holds: its 17 bytes in hex.
 fn stack_id(text: &str) -> Result<LayerStackId> {
-    let bytes =
-        unhex(text).ok_or_else(|| refused("InvalidInput", "`stack_id` must be hex digits"))?;
-    LayerStackId::from_slice(&bytes).map_err(|_| {
-        refused(
-            "InvalidInput",
-            "`stack_id` must be a LayerStack identity (17 bytes)",
-        )
-    })
+    let bytes = unhex(text).ok_or_else(|| invalid_input("`stack_id` must be hex digits"))?;
+    LayerStackId::from_slice(&bytes)
+        .map_err(|_| invalid_input("`stack_id` must be a LayerStack identity (17 bytes)"))
 }
 
 /// The operation identity an `op_id` field holds: its 16 bytes in hex.
 fn op_id(text: &str) -> Result<[u8; 16]> {
-    let bytes = unhex(text).ok_or_else(|| refused("InvalidInput", "`op_id` must be hex digits"))?;
-    bytes.as_slice().try_into().map_err(|_| {
-        refused(
-            "InvalidInput",
-            "`op_id` must be an operation identity (16 bytes)",
-        )
-    })
+    let bytes = unhex(text).ok_or_else(|| invalid_input("`op_id` must be hex digits"))?;
+    bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| invalid_input("`op_id` must be an operation identity (16 bytes)"))
+}
+
+fn optional_stack(frame: &SdkValue) -> Result<Option<LayerStackId>> {
+    frame
+        .get("stack_id")
+        .map(|_| stack_id(text(frame, "stack_id")?))
+        .transpose()
 }
 
 impl InitFrame {
@@ -168,6 +166,9 @@ impl InitFrame {
         let mut fields = vec![("store", SdkValue::text(self.store.as_str()))];
         fields.extend(self.name.as_deref().map(|n| ("name", SdkValue::text(n))));
         fields.push(("staged", SdkValue::text(&self.staged)));
+        if let Some(stack) = self.stack {
+            fields.push(("stack_id", SdkValue::text(hex(stack.as_slice()))));
+        }
         fields.extend(self.timeout_ms.map(|ms| ("timeoutMs", SdkValue::Int(ms))));
         fields.extend(self.store_record.clone().map(|r| ("store_record", r)));
         fields.extend(self.counts.map(CopyCounts::fields).unwrap_or_default());
@@ -177,10 +178,11 @@ impl InitFrame {
     /// A `project.init` frame: no Store, a bad Store name, then a bad
     /// copy id are refused.
     pub fn decode(frame: &SdkValue) -> Result<Self> {
-        let store = StoreName::parse(required(frame.get_text("store"), "store")?)?;
+        let store = StoreName::parse(text(frame, "store")?)?;
         Ok(Self {
             store,
             staged: staged_id(frame)?,
+            stack: optional_stack(frame)?,
             name: frame.get_text("name").map(str::to_owned),
             timeout_ms: frame.get_int("timeoutMs"),
             store_record: frame.get("store_record").cloned(),
@@ -215,22 +217,13 @@ impl StageFrame {
         let id = staged_id(&frame)?;
         let step = match frame.get_text("step").unwrap_or("") {
             "write" => {
-                let part = match &mut frame {
-                    SdkValue::Map(fields) => fields.iter_mut().find(|(name, _)| name == "part"),
-                    _ => None,
+                let Some(SdkValue::Bytes(part)) = take_field(&mut frame, "part") else {
+                    return Err(invalid_input("`part` must be bytes"));
                 };
-                let Some((_, SdkValue::Bytes(part))) = part else {
-                    return Err(refused("InvalidInput", "`part` must be bytes"));
-                };
-                StageStep::Write(std::mem::take(part))
+                StageStep::Write(part)
             }
             "discard" => StageStep::Discard,
-            step => {
-                return Err(refused(
-                    "InvalidInput",
-                    format!("no folder copy step `{step}`"),
-                ))
-            }
+            step => return Err(invalid_input(format!("no folder copy step `{step}`"))),
         };
         let text = |name: &str| frame.get_text(name).unwrap_or("").to_owned();
         Ok(Self {
@@ -269,8 +262,8 @@ impl ExportFrame {
     /// A `project.export` frame: no Store, no project, then a bad Store
     /// name are refused.
     pub fn decode(frame: &SdkValue) -> Result<Self> {
-        let store = required(frame.get_text("store"), "store")?;
-        let project = required(frame.get_text("project"), "project")?.to_owned();
+        let store = text(frame, "store")?;
+        let project = text(frame, "project")?.to_owned();
         Ok(Self {
             store: StoreName::parse(store)?,
             project,
@@ -280,15 +273,14 @@ impl ExportFrame {
             build: match frame.get("build_against") {
                 None => None,
                 Some(_) => {
-                    let against =
-                        required(frame.get_text("build_against"), "build_against")?.to_owned();
+                    let against = text(frame, "build_against")?.to_owned();
                     let seconds = frame.get_int("build_seconds");
                     let nanos = frame.get_int("build_nanoseconds");
                     match (seconds, nanos) {
                         (Some(seconds), Some(nanos)) if (0..1_000_000_000).contains(&nanos) => {
                             Some((against, (seconds, nanos as u32)))
                         }
-                        _ => return Err(refused("InvalidInput", "invalid export build clock")),
+                        _ => return Err(invalid_input("invalid export build clock")),
                     }
                 }
             },
@@ -322,6 +314,8 @@ pub struct DeleteFrame {
     /// True when the caller retries a sidecar written before its admission
     /// (no marker confirmed yet): the worker keeps its own entry.
     pub pending_retry: Option<bool>,
+    /// The caller can retain a marked receipt if worker cleanup fails.
+    pub can_defer_cleanup: bool,
     /// The Store record.
     pub store_record: Option<SdkValue>,
 }
@@ -373,27 +367,37 @@ pub struct DeleteReply {
     /// pending sidecar then finishes its entry. `None` from an older worker
     /// is treated as a freshly written marker.
     pub retired: Option<bool>,
+    /// The marker is durable but the worker entry still needs cleanup.
+    pub cleanup_pending: bool,
+}
+
+/// All three delete operations share the same identity prefix.
+fn delete_fields(store: &StoreName, stack: LayerStackId) -> Vec<(&'static str, SdkValue)> {
+    vec![
+        ("store", SdkValue::text(store.as_str())),
+        ("stack_id", SdkValue::text(hex(stack.as_slice()))),
+    ]
+}
+
+fn project_field(project: Option<&str>) -> Option<(&'static str, SdkValue)> {
+    project.map(|name| ("project", SdkValue::text(name)))
 }
 
 impl DeleteFrame {
     /// The `project.delete` frame: `{ store, stack_id, deleted_ms?, project?,
     /// op_id?, store_record? }`, each optional field sent when set.
     pub fn encode(&self) -> SdkValue {
-        let mut fields = vec![
-            ("store", SdkValue::text(self.store.as_str())),
-            ("stack_id", SdkValue::text(hex(&self.stack.to_bytes()))),
-        ];
+        let mut fields = delete_fields(&self.store, self.stack);
         fields.extend(self.deleted_ms.map(|ms| ("deleted_ms", SdkValue::Int(ms))));
-        fields.extend(
-            self.project
-                .as_deref()
-                .map(|p| ("project", SdkValue::text(p))),
-        );
+        fields.extend(project_field(self.project.as_deref()));
         fields.extend(self.op_id.map(|op| ("op_id", SdkValue::text(hex(&op)))));
         fields.extend(
             self.pending_retry
                 .map(|retry| ("pending_retry", SdkValue::Bool(retry))),
         );
+        if self.can_defer_cleanup {
+            fields.push(("can_defer_cleanup", SdkValue::Bool(true)));
+        }
         fields.extend(self.store_record.clone().map(|r| ("store_record", r)));
         map_of(fields)
     }
@@ -402,14 +406,14 @@ impl DeleteFrame {
     /// Stack id that is not a LayerStack identity, or an `op_id` that is not
     /// an operation identity are refused.
     pub fn decode(frame: &SdkValue) -> Result<Self> {
-        let store = StoreName::parse(required(frame.get_text("store"), "store")?)?;
-        let stack = stack_id(required(frame.get_text("stack_id"), "stack_id")?)?;
+        let entry = DeleteEntryFrame::decode(frame)?;
         Ok(Self {
-            store,
-            project: frame.get_text("project").map(str::to_owned),
-            stack,
+            store: entry.store,
+            project: entry.project,
+            stack: entry.stack,
             deleted_ms: frame.get_int("deleted_ms"),
             op_id: frame.get_text("op_id").map(op_id).transpose()?,
+            can_defer_cleanup: frame.get_bool("can_defer_cleanup"),
             pending_retry: frame.get("pending_retry").and_then(|value| match value {
                 SdkValue::Bool(retry) => Some(*retry),
                 _ => None,
@@ -423,16 +427,9 @@ impl DeleteAdmitFrame {
     /// The `project.delete.admit` frame: `{store, stack_id, op_id, project?,
     /// store_record?}`, `project` sent when the caller knows it.
     pub fn encode(&self) -> SdkValue {
-        let mut fields = vec![
-            ("store", SdkValue::text(self.store.as_str())),
-            ("stack_id", SdkValue::text(hex(&self.stack.to_bytes()))),
-            ("op_id", SdkValue::text(hex(&self.op))),
-        ];
-        fields.extend(
-            self.project
-                .as_deref()
-                .map(|project| ("project", SdkValue::text(project))),
-        );
+        let mut fields = delete_fields(&self.store, self.stack);
+        fields.push(("op_id", SdkValue::text(hex(&self.op))));
+        fields.extend(project_field(self.project.as_deref()));
         fields.extend(self.store_record.clone().map(|r| ("store_record", r)));
         map_of(fields)
     }
@@ -441,14 +438,12 @@ impl DeleteAdmitFrame {
     /// identity are required and checked; an absent `project` is an unnamed
     /// caller.
     pub fn decode(frame: &SdkValue) -> Result<Self> {
-        let store = StoreName::parse(required(frame.get_text("store"), "store")?)?;
-        let stack = stack_id(required(frame.get_text("stack_id"), "stack_id")?)?;
-        let op = op_id(required(frame.get_text("op_id"), "op_id")?)?;
+        let entry = DeleteEntryFrame::decode(frame)?;
         Ok(Self {
-            store,
-            stack,
-            op,
-            project: frame.get_text("project").map(str::to_owned),
+            store: entry.store,
+            stack: entry.stack,
+            op: op_id(text(frame, "op_id")?)?,
+            project: entry.project,
             store_record: frame.get("store_record").cloned(),
         })
     }
@@ -468,8 +463,8 @@ impl DeleteReleaseFrame {
     /// A `project.delete.release` frame: its Store and operation identity
     /// are required and checked.
     pub fn decode(frame: &SdkValue) -> Result<Self> {
-        let store = StoreName::parse(required(frame.get_text("store"), "store")?)?;
-        let op = op_id(required(frame.get_text("op_id"), "op_id")?)?;
+        let store = StoreName::parse(text(frame, "store")?)?;
+        let op = op_id(text(frame, "op_id")?)?;
         Ok(Self {
             store,
             op,
@@ -491,33 +486,30 @@ impl DeleteReply {
             self.retired
                 .map(|retired| ("retired", SdkValue::Bool(retired))),
         );
+        if self.cleanup_pending {
+            fields.push(("cleanup_pending", SdkValue::Bool(true)));
+        }
         map_of(fields)
     }
 
     /// The reply fields; `kind` must be `Removed`.
     pub fn decode(frame: &SdkValue) -> Result<Self> {
-        if frame.get_text("kind") != Some("Removed") {
-            return Err(refused(
-                "Failed",
-                "the worker project.delete reply is not `Removed`",
-            ));
-        }
-        let project = frame
-            .get_text("project")
-            .ok_or_else(|| refused("InvalidInput", "reply has no `project`"))?
-            .to_owned();
-        let stack = stack_id(required(frame.get_text("stack_id"), "stack_id")?)?;
+        let DeleteEntryReply { project, stack } =
+            DeleteEntryReply::removed(frame, "project.delete")?;
         let deleted_ms = frame
             .get_int("deleted_ms")
-            .ok_or_else(|| refused("InvalidInput", "reply has no `deleted_ms`"))?;
+            .ok_or_else(|| invalid_input("reply has no `deleted_ms`"))?;
+        let flag = |key: &str| match frame.get(key) {
+            None => Ok(None),
+            Some(SdkValue::Bool(value)) => Ok(Some(*value)),
+            _ => Err(invalid_input(format!("invalid delete reply {key}"))),
+        };
         Ok(Self {
             project,
             stack,
             deleted_ms,
-            retired: frame.get("retired").and_then(|value| match value {
-                SdkValue::Bool(retired) => Some(*retired),
-                _ => None,
-            }),
+            cleanup_pending: flag("cleanup_pending")?.unwrap_or(false),
+            retired: flag("retired")?,
         })
     }
 }
@@ -550,23 +542,16 @@ impl DeleteEntryFrame {
     /// The frame: `{store, stack_id, project?}`, with `project` sent when the
     /// caller knows it.
     pub fn encode(&self) -> SdkValue {
-        let mut fields = vec![
-            ("store", SdkValue::text(self.store.as_str())),
-            ("stack_id", SdkValue::text(hex(&self.stack.to_bytes()))),
-        ];
-        fields.extend(
-            self.project
-                .as_deref()
-                .map(|project| ("project", SdkValue::text(project))),
-        );
+        let mut fields = delete_fields(&self.store, self.stack);
+        fields.extend(project_field(self.project.as_deref()));
         map_of(fields)
     }
 
     /// A `project.delete.entry` frame: its Store and Stack are required and
     /// checked; an absent `project` is an unnamed caller.
     pub fn decode(frame: &SdkValue) -> Result<Self> {
-        let store = StoreName::parse(required(frame.get_text("store"), "store")?)?;
-        let stack = stack_id(required(frame.get_text("stack_id"), "stack_id")?)?;
+        let store = StoreName::parse(text(frame, "store")?)?;
+        let stack = stack_id(text(frame, "stack_id")?)?;
         Ok(Self {
             store,
             stack,
@@ -587,17 +572,20 @@ impl DeleteEntryReply {
 
     /// The reply fields; `kind` must be `Removed`.
     pub fn decode(frame: &SdkValue) -> Result<Self> {
+        Self::removed(frame, "project.delete entry")
+    }
+
+    fn removed(frame: &SdkValue, operation: &str) -> Result<Self> {
         if frame.get_text("kind") != Some("Removed") {
-            return Err(refused(
-                "Failed",
-                "the worker project.delete entry reply is not `Removed`",
-            ));
+            return Err(failed(format_args!(
+                "the worker {operation} reply is not `Removed`"
+            )));
         }
         let project = frame
             .get_text("project")
-            .ok_or_else(|| refused("InvalidInput", "reply has no `project`"))?
+            .ok_or_else(|| invalid_input("reply has no `project`"))?
             .to_owned();
-        let stack = stack_id(required(frame.get_text("stack_id"), "stack_id")?)?;
+        let stack = stack_id(text(frame, "stack_id")?)?;
         Ok(Self { project, stack })
     }
 }
@@ -654,9 +642,9 @@ impl ListingFrame {
     /// A `project.list` frame: no Store, then a bad Store name are refused.
     pub fn decode(frame: &SdkValue) -> Result<Self> {
         Ok(Self {
-            store: StoreName::parse(required(frame.get_text("store"), "store")?)?,
+            store: StoreName::parse(text(frame, "store")?)?,
             store_record: frame.get("store_record").cloned(),
-            stats: frame.get("stats") == Some(&SdkValue::Bool(true)),
+            stats: frame.get_bool("stats"),
         })
     }
 }
@@ -686,21 +674,18 @@ impl ListingReply {
     /// its Store name and its LayerStack identity.
     pub fn decode(frame: &SdkValue) -> Result<Self> {
         if frame.get_text("kind") != Some("Listed") {
-            return Err(refused(
-                "Failed",
-                "the worker project.list reply is not `Listed`",
-            ));
+            return Err(failed("the worker project.list reply is not `Listed`"));
         }
         let Some(SdkValue::List(items)) = frame.get("projects") else {
-            return Err(refused("InvalidInput", "reply has no `projects` list"));
+            return Err(invalid_input("reply has no `projects` list"));
         };
         let mut projects = Vec::with_capacity(items.len());
         for item in items {
             let name = item
                 .get_text("name")
-                .ok_or_else(|| refused("InvalidInput", "reply project has no `name`"))?
+                .ok_or_else(|| invalid_input("reply project has no `name`"))?
                 .to_owned();
-            let stack = stack_id(required(item.get_text("stack_id"), "stack_id")?)?;
+            let stack = stack_id(text(item, "stack_id")?)?;
             let head = item.get_text("head").map(str::to_owned);
             let size = item.get_int("size");
             projects.push(ListedProject {
@@ -755,8 +740,8 @@ impl SettleFrame {
 
     /// Decodes one `project.settle` worker request frame.
     pub fn decode(frame: &SdkValue) -> Result<Self> {
-        let store = StoreName::parse(required(frame.get_text("store"), "store")?)?;
-        let name = required(frame.get_text("name"), "name")?.to_owned();
+        let store = StoreName::parse(text(frame, "store")?)?;
+        let name = text(frame, "name")?.to_owned();
         let store_record = frame
             .get("store_record")
             .filter(|v| !matches!(v, SdkValue::Null))
@@ -767,7 +752,7 @@ impl SettleFrame {
             name,
             store_record,
             staged,
-            expected: frame.get_text("stack_id").map(stack_id).transpose()?,
+            expected: optional_stack(frame)?,
             inspect: frame.get_bool("inspect"),
         })
     }

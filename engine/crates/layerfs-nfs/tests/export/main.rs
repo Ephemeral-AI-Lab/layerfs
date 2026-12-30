@@ -6,6 +6,7 @@ mod connections;
 mod cookies;
 mod daemon;
 mod directory_link_count_cases;
+mod fence;
 mod held_write;
 mod inode;
 mod mounter;

@@ -13,7 +13,7 @@ use layerfs_home::disk::{self, paths, write_record};
 use layerfs_home::names::StoreName;
 use layerfs_machine::record::machine::MachineRecord;
 use layerfs_os::process::LocalProcess;
-use layerfs_protocol::sdk::{hex, SdkValue};
+use layerfs_protocol::sdk::{hex, SdkRefusal, SdkValue};
 use layerfs_sandbox::lifecycle::destroy::{Destroyed, Runtime};
 use layerfs_sandbox::lifecycle::force_remove::local_host;
 use layerfs_sandbox::record::{mount_place, DaemonRecord, Local, SandboxRecord, WorkspaceRecord};
@@ -121,6 +121,14 @@ fn fixture(tag: &str) -> Fixture {
     )
     .unwrap();
     std::fs::create_dir_all(folder.join("workspace")).unwrap();
+    std::fs::write(
+        env.join("owner"),
+        std::fs::canonicalize(&folder)
+            .unwrap()
+            .as_os_str()
+            .as_encoded_bytes(),
+    )
+    .unwrap();
     let runs = std::array::from_fn(|n| {
         let store = STORES[n];
         let source = home.join(format!("source-{store}"));
@@ -209,14 +217,17 @@ fn host(root: &Path) -> Host {
     }
 }
 
-fn destroy_with(root: &Path, runtime: Runtime) -> Destroyed {
+fn try_destroy_with(root: &Path, runtime: Runtime) -> Result<Destroyed, SdkRefusal> {
     layerfs_sandbox::lifecycle::destroy::destroy(
         &host(root),
         &paths::sandbox_dir(root, "s1"),
         runtime,
         &[],
     )
-    .unwrap()
+}
+
+fn destroy_with(root: &Path, runtime: Runtime) -> Destroyed {
+    try_destroy_with(root, runtime).unwrap()
 }
 
 fn destroy_root(root: &Path) -> Destroyed {
@@ -256,6 +267,50 @@ fn whole_sandbox_destroy_ends_dead_daemons_records_in_two_stores() {
         })
         .unwrap();
     }
+}
+
+#[test]
+fn mismatched_daemon_record_preserves_both_stores() {
+    let f = fixture("mixed-store");
+    let record = |store| {
+        layerfs_sandbox::record::discovery::daemon_dir(&f.folder, store).join("record.json")
+    };
+    std::fs::copy(record("docs"), record("shop")).unwrap();
+    let refused =
+        layerfs_sandbox::lifecycle::serve::reclaim_daemon(&host(&f.home), "shop").unwrap_err();
+    assert_eq!(refused.code, "Busy");
+    assert!(try_destroy_with(&f.home, Runtime::Stop(0)).is_err());
+    for store in STORES {
+        assert!(record(store).is_file());
+        assert_eq!(intents(&f.home, store).len(), 1);
+    }
+    assert!(f.runs.iter().all(|run| run.exists()));
+}
+
+#[test]
+fn daemon_target_destroys_only_its_store_and_bindings() {
+    let f = fixture("daemon-target");
+    let host = host(&f.home);
+    assert!(
+        layerfs_sandbox::lifecycle::serve::reclaim_daemon_handed(&host, "shop")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(intents(&f.home, "shop").is_empty());
+    assert_eq!(intents(&f.home, "docs").len(), 1);
+    assert!(!f.runs[0].exists());
+    assert!(f.runs[1].exists());
+    assert!(f.folder.exists());
+    assert!(
+        layerfs_sandbox::record::discovery::daemon_record(&f.folder, "shop")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        layerfs_sandbox::record::discovery::daemon_record(&f.folder, "docs")
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[test]
@@ -357,12 +412,120 @@ fn records_only_sends_no_signal_and_discards_no_store_row() {
     assert_eq!(intents(&f.home, "docs").len(), 1);
 }
 
+/// A recorded boot of the other kind cannot prove a live daemon dead.
+#[cfg(target_os = "macos")]
+#[test]
+fn mixed_session_and_fallback_boot_ids_never_kill_a_live_daemon() {
+    use std::process::Command;
+    for mode in ["live", "stale"] {
+        let f = fixture(&format!("mixed-{mode}"));
+        let mut child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        let mut seen = LocalProcess::observe(child.id()).unwrap();
+        if mode == "stale" {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        seen.boot = Some(if seen.boot.unwrap() <= u64::MAX as u128 {
+            1 << 127
+        } else {
+            1
+        });
+        let point = f.folder.join("workspaces/shop");
+        std::fs::create_dir_all(&point).unwrap();
+        let given = f.runs[0]
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        write_record(
+            &layerfs_sandbox::record::discovery::daemon_dir(&f.folder, "shop").join("record.json"),
+            &local(given, &f.runs[0], Some(seen))
+                .of_store("shop", 4)
+                .to_record(),
+        )
+        .unwrap();
+        let result = layerfs_sandbox::lifecycle::serve::reclaim_daemon(&host(&f.home), "shop");
+        if mode == "live" {
+            assert!(result.is_err());
+            assert!(child.try_wait().unwrap().is_none(), "live owner killed");
+            assert!(point.exists(), "a refused Stop cleared the daemon mount");
+            assert!(
+                layerfs_sandbox::record::discovery::daemon_dir(&f.folder, "shop")
+                    .join("record.json")
+                    .is_file()
+            );
+            assert_eq!(intents(&f.home, "shop").len(), 1);
+            child.kill().unwrap();
+            child.wait().unwrap();
+        } else {
+            result.unwrap();
+            assert!(
+                layerfs_sandbox::record::discovery::daemon_record(&f.folder, "shop")
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(intents(&f.home, "shop").is_empty());
+        }
+        assert_eq!(intents(&f.home, "docs").len(), 1);
+    }
+}
+
 #[test]
 fn destroy_fault_child() {
     let Some(root) = std::env::var_os("LAYERFS_DESTROY_TEST_ROOT") else {
         return;
     };
-    let _ = destroy_with(Path::new(&root), Runtime::Stop(0));
+    try_destroy_with(Path::new(&root), Runtime::Stop(0)).unwrap();
+}
+
+#[test]
+fn run_deletion_failure_keeps_bindings_and_records_for_retry() {
+    let f = fixture("run-error");
+    let marker = f.runs[0].parent().unwrap().parent().unwrap().join("owner");
+    let saved = std::fs::read(&marker).unwrap();
+    std::fs::write(&marker, b"other").unwrap();
+    let Err(refusal) = try_destroy_with(&f.home, Runtime::Gone { stopped: false }) else {
+        panic!("deleted another owner's run");
+    };
+    assert!(refusal.detail.get("left").is_some(), "{refusal:?}");
+    std::fs::write(&marker, saved).unwrap();
+    assert!(f.folder.join("record.json").is_file());
+    assert_eq!(intents(&f.home, "shop").len(), 1);
+    assert_eq!(intents(&f.home, "docs").len(), 1);
+
+    destroy_root(&f.home);
+    assert!(intents(&f.home, "shop").is_empty());
+    assert!(intents(&f.home, "docs").is_empty());
+    assert!(!f.folder.exists());
+}
+
+#[test]
+fn silent_nonempty_private_root_keeps_bindings_and_records_for_retry() {
+    let f = fixture("nonempty-private");
+    let environment = f.runs[0].parent().unwrap().parent().unwrap();
+    let mut private = environment.as_os_str().to_owned();
+    private.push(".root");
+    let private = PathBuf::from(private);
+    std::fs::create_dir(&private).unwrap();
+    std::fs::write(private.join("residue"), b"kept").unwrap();
+
+    let Err(refusal) = try_destroy_with(&f.home, Runtime::Gone { stopped: false }) else {
+        panic!("a non-empty private root was discarded as if cleanup succeeded");
+    };
+    assert!(refusal.detail.get("left").is_some(), "{refusal:?}");
+    assert!(private.exists());
+    assert!(f.folder.join("record.json").is_file());
+    assert_eq!(intents(&f.home, "shop").len(), 1);
+    assert_eq!(intents(&f.home, "docs").len(), 1);
+
+    std::fs::remove_file(private.join("residue")).unwrap();
+    destroy_root(&f.home);
+    assert!(!private.exists());
+    assert!(intents(&f.home, "shop").is_empty());
+    assert!(intents(&f.home, "docs").is_empty());
+    assert!(!f.folder.exists());
 }
 
 #[test]
@@ -437,4 +600,113 @@ fn destroy_converges_after_a_kill_at_each_stage() {
         );
         assert!(!f.folder.exists(), "{point}: record folder left");
     }
+}
+
+#[test]
+fn host_workspace_cleanup_without_daemon_record() {
+    use layerfs_home::names::HOST_ENVIRONMENT;
+    let home = root("no-daemon");
+    disk::private_dir(&home).unwrap();
+    disk::ensure(&home).unwrap();
+    let folder = paths::sandbox_dir(&home, HOST_ENVIRONMENT);
+    std::fs::create_dir_all(folder.join("workspace")).unwrap();
+    let path = folder.join("workspace").join(format!("{:064x}.json", 1));
+    WorkspaceRecord::mounted(
+        format!("{:064x}", 1),
+        Some("old"),
+        ("api", "docs"),
+        ("main", home.join("mount").to_str().unwrap()),
+        1,
+    )
+    .write(&path)
+    .unwrap();
+    let host = Host {
+        store: "docs".into(),
+        ..local_host(&home, HOST_ENVIRONMENT).unwrap()
+    };
+    let result = layerfs_sandbox::lifecycle::serve::reclaim_daemon(&host, "docs");
+    let kept = path.exists();
+    std::fs::remove_dir_all(&home).unwrap();
+    assert!(result.is_ok() && !kept, "kept={kept}, result={result:?}");
+}
+
+#[test]
+fn dead_orphan_partial_delete() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = root("dead-orphan");
+    std::fs::create_dir_all(home.join("shop")).unwrap();
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let dead = ended();
+    std::fs::write(
+        home.join("shop/daemon.process"),
+        format!("{} {} {:032x}\n", dead.pid, dead.start, dead.boot.unwrap()),
+    )
+    .unwrap();
+    assert!(dead.gone());
+    let local = layerfs_sandbox::spawn::Local::process(&home)
+        .unwrap()
+        .naming("shop")
+        .unwrap();
+    let fail = local
+        .create(
+            Path::new("/bin/false"),
+            b"x",
+            Duration::from_secs(1),
+            vec![],
+        )
+        .unwrap_err();
+    std::fs::remove_dir_all(&home).unwrap();
+    assert_eq!(
+        fail.phase,
+        layerfs_sandbox::spawn::LocalPhase::Listener,
+        "{fail:?}"
+    );
+}
+
+#[test]
+fn native_nonempty_private() {
+    use layerfs_machine::{MachineUsers, Reach};
+    let f = fixture("native-private");
+    let env = f.runs[0].parent().unwrap().parent().unwrap();
+    let private = PathBuf::from(format!("{}.root", env.display()));
+    std::fs::create_dir(&private).unwrap();
+    std::fs::write(private.join("residue"), b"kept").unwrap();
+    let mut sink = |_| {};
+    let mut events = layerfs_home::reply::events::Events::new(&mut sink);
+    let close = layerfs_sandbox::users::MACHINE.related().close_on;
+    let closed = close(&f.home, "docker", Reach::Native, &mut events).unwrap();
+    assert!(closed.closed.is_empty() && f.folder.exists() && intents(&f.home, "shop").len() == 1);
+}
+
+#[test]
+fn post_stop_overlay_message() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = root("late-overlay");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let exe = home.join("fixture");
+    crate::script::write(&exe, "#!/bin/sh\ntrap 'echo pending > overlay/7.sqlite; exit 0' TERM\necho LAYERFS_DAEMON_LISTEN 127.0.0.1:40404\nwhile true; do sleep 0.05; done\n", 0o755);
+    let local = layerfs_sandbox::spawn::Local::process(&home)
+        .unwrap()
+        .naming("shop")
+        .unwrap();
+    let daemon = local
+        .create(&exe, b"x", Duration::from_secs(2), vec![])
+        .unwrap();
+    let process = daemon.process().unwrap();
+    let failed = local
+        .create(
+            Path::new("/bin/false"),
+            b"x",
+            Duration::from_secs(2),
+            vec![],
+        )
+        .unwrap_err();
+    let gone = process.gone();
+    let kept = home.join("shop/overlay/7.sqlite").is_file();
+    std::fs::remove_dir_all(&home).unwrap();
+    assert!(
+        gone && kept && !format!("{failed:?}").contains("neither stopped"),
+        "gone={gone} kept={kept} failure={failed:?}"
+    );
 }

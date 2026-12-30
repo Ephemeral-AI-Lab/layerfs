@@ -149,6 +149,15 @@ pub(crate) fn delete_stack(
                 None => GcDeletion::Absent,
             });
         };
+        // A stale index or receipt must never retire a different live project.
+        // Legacy id-only calls still use the name from this transaction.
+        if intent
+            .project
+            .as_deref()
+            .is_some_and(|name| name != record.name.as_str())
+        {
+            return Err(HistoryError::Conflict("project name and Stack disagree"));
+        }
         let pair = (
             ALL_PROJECT,
             params![

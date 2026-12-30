@@ -66,7 +66,7 @@ impl Drop for Server {
 }
 
 #[test]
-#[ignore]
+#[ignore = "the worker of another test, which starts and ends it"]
 fn worker_child() {
     if let Ok(root) = std::env::var("LAYERFS_DOCTOR_WORKER_FIXTURE_ROOT") {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

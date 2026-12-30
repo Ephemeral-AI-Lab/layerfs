@@ -166,7 +166,7 @@ fn an_unmount_never_forgets_another_store_s_workspace() {
     for named in [peer.to_str().unwrap(), "peer"] {
         let refused = serve::unmount(&shop, Some(named), None).unwrap_err();
         assert_eq!(refused.code, "NotMounted", "{refused:?}");
-        assert!(!discovery::forget_orphan(&shop, named, true).unwrap());
+        assert!(!discovery::forget_orphan(&shop, named).unwrap());
     }
     assert_eq!(left(&home), ["agent", "peer"]);
     assert!(folder_of(&home, 2).is_dir());
@@ -183,12 +183,37 @@ fn an_unmount_closes_the_workspace_it_names_of_two_stores_in_one_folder() {
     WorkspaceRecord::mounted(id.clone(), Some("new"), of, on, 8)
         .write(&directory.join("workspace").join(format!("{id}.json")))
         .unwrap();
-    // both daemons are gone: records that name nothing to dial
+    // Unreadable JSON cannot prove daemon death. Preserve both owners
+    // until the records prove the recorded process was replaced.
     for store in ["shop", "other"] {
         let records = discovery::daemon_dir(&directory, store);
         private(records.parent().unwrap());
         private(&records);
         std::fs::write(records.join("record.json"), b"no record").unwrap();
+    }
+    assert_eq!(unmount(&home, "old").unwrap_err().code, "Failed");
+    assert_eq!(left(&home), ["agent", "new", "old", "peer"]);
+    let (start, boot) = layerfs_home::record::process::me().unwrap();
+    let save = |store: &str, recorded_start: u64| {
+        let file = discovery::daemon_dir(&directory, store).join("record.json");
+        layerfs_home::record::file::write_record(
+            &file,
+            &SdkValue::map([
+                ("store", SdkValue::text(store)),
+                ("pid", SdkValue::Int(i64::from(std::process::id()))),
+                ("start", SdkValue::text(recorded_start.to_string())),
+                ("boot", SdkValue::text(format!("{boot:032x}"))),
+            ]),
+        )
+        .unwrap();
+    };
+    save("shop", start);
+    let refused =
+        layerfs_sandbox::lifecycle::serve::reclaim_daemon(&host(&home), "shop").unwrap_err();
+    assert_eq!(refused.code, "Busy");
+    assert_eq!(left(&home), ["agent", "new", "old", "peer"]);
+    for store in ["shop", "other"] {
+        save(store, start + 1);
     }
     let answer = unmount(&home, "old").unwrap();
     assert_eq!(answer.get_text("kind"), Some("Unmounted"), "{answer:?}");

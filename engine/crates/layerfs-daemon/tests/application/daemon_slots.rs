@@ -1,9 +1,4 @@
-//! #547 regression coverage for the real daemon's control-slot custody.
-//!
-//! #543 deleted the inline tests that proved #540: connections whose received
-//! record the daemon cannot decode must not remove admission capacity, no
-//! vacant slot must answer with the advisory capacity notice instead of a
-//! bare EOF, and a failure storm must neither deadlock nor leak a slot.
+//! Regression coverage for flat control-connection admission (`CONNECTIONS = 32`).
 //!
 //! Each test starts the package's own `layerfs-daemon` executable with a
 //! protected configuration record and talks to it over the authenticated
@@ -14,9 +9,10 @@
 
 use crate::host;
 
+use layerfs_history::{BranchId, CommitOutcome, WorkspaceId};
 use layerfs_protocol::daemon::{
-    Answer, Call, CapacityModel, ControlCode, DaemonPhase, HelloRequest, Reply, Request,
-    StoreSession, OPERATION, RECLAIM,
+    Answer, Call, CapacityModel, CommitControl, ControlCode, DaemonPhase, HelloRequest, Reply,
+    Request, StoreSession, OPERATION,
 };
 use layerfs_protocol::{
     duplex::{self, ChannelError, Connection},
@@ -31,16 +27,15 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::mpsc,
+    sync::{mpsc, Arc, Condvar, Mutex},
     thread,
     time::{Duration, Instant},
 };
 
 const CLIENT_PRIVATE: [u8; 32] = [71; 32];
 const SERVER_PRIVATE: [u8; 32] = [72; 32];
-const CONNECTIONS: u16 = 8;
-/// Deaths past every slot (the pool plus the reserved one), so a daemon that
-/// retains a failed slot runs out of admission capacity.
+const CONNECTIONS: u16 = 32;
+/// Failures past the single limit, verifying failed workers release slots.
 const ROUNDS: usize = CONNECTIONS as usize + 4;
 /// A record that is received but fails `InitialRecord::decode`, so the worker
 /// retains the exact failure. It is not a decoded request: the daemon executes
@@ -55,10 +50,50 @@ struct Daemon {
     directory: PathBuf,
 }
 
+fn fixture_mounts(table: &str) -> impl DoubleEndedIterator<Item = String> + '_ {
+    table.lines().filter_map(|line| {
+        let (fields, fs) = line.split_once(" - ")?;
+        let kind = fs.split(' ').next()?;
+        if kind != "fuse" && !kind.starts_with("fuse.") {
+            return None;
+        }
+        // Decode backslashes last so a literal octal escape is not decoded twice.
+        Some(
+            fields
+                .split(' ')
+                .nth(4)?
+                .replace(r"\040", " ")
+                .replace(r"\011", "\t")
+                .replace(r"\012", "\n")
+                .replace(r"\134", "\\"),
+        )
+    })
+}
+
+#[test]
+fn reserved_slot_mount_paths_preserve_literal_escapes() {
+    let table = r"1 0 0:1 / /tmp/a\040b\134040c\011d\012e rw - fuse.layerfs fuse rw";
+    assert_eq!(
+        fixture_mounts(table).next().unwrap(),
+        "/tmp/a b\\040c\td\ne"
+    );
+}
+
 impl Drop for Daemon {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // An Attach reply may be lost. After the daemon exits, no new mount
+        // can appear under this fixture's private mount home.
+        #[cfg(target_os = "linux")]
+        if let Ok(table) = fs::read_to_string("/proc/self/mountinfo") {
+            let home = self.directory.join("mounts");
+            for target in fixture_mounts(&table).rev() {
+                if Path::new(&target).starts_with(&home) {
+                    let _ = Command::new("umount").args(["-l", "--", &target]).output();
+                }
+            }
+        }
         let _ = fs::remove_dir_all(&self.directory);
     }
 }
@@ -218,11 +253,11 @@ fn hello(address: SocketAddr) -> Connection {
 /// own included. A worker whose client just closed may still be running
 /// (#1253), and so may an earlier query's, so this asks again until the
 /// count is `running` or [`SETTLE`] passed, and answers the last model.
-fn settled(address: SocketAddr, running: i64) -> CapacityModel {
+fn settled(address: SocketAddr, open: i64) -> CapacityModel {
     let deadline = Instant::now() + SETTLE;
     loop {
         let model = capacity(address);
-        if model.admission.pool_running == running || Instant::now() >= deadline {
+        if model.open == open || Instant::now() >= deadline {
             return model;
         }
         thread::sleep(Duration::from_millis(20));
@@ -291,36 +326,14 @@ fn undecodable_records_do_not_consume_control_slots() {
     // Once that client's worker saw its close, the query connection is the
     // only worker running.
     let model = settled(daemon.address, 1);
-    assert_eq!(model.admission.pool_running, 1);
-    assert_eq!(model.admission.pool_vacant, i64::from(CONNECTIONS) - 1);
-    assert_eq!(
-        model.admission.pool_vacant + model.admission.pool_running,
-        i64::from(CONNECTIONS)
-    );
-    assert_eq!(model.retained.limit, 64);
-    assert_eq!(model.retained.recorded, ROUNDS as i64);
-    assert_eq!(model.retained.count, ROUNDS as i64);
-    assert_eq!(model.retained.dropped, 0);
-    for record in &model.retained.failures {
-        assert_eq!(record.class, "pool");
-        assert!(record.generation > 0);
-        assert!(
-            record.owner.contains("layerfs-control-"),
-            "{}",
-            record.owner
-        );
-        assert_eq!(record.received_bytes, Some(DIE.len() as i64));
-        assert_eq!(record.request, None);
-        assert!(!record.reply_sent);
-        assert!(record.cause.contains("kernel request"), "{}", record.cause);
-    }
+    assert_eq!(model.open, 1);
+    assert_eq!(model.limit, i64::from(CONNECTIONS));
 
     wait_for_log(&daemon.stderr, "ConnectionFailure {", ROUNDS);
 }
 
-/// With every pool slot held and the reserved slot occupied by a connection
-/// that never completes its handshake, the next caller gets one 24-byte
-/// `LAYERFS-CAPACITY` body instead of a bare EOF (#540).
+/// With all 32 ordinary slots and the installer slot held, the next caller gets one 24-byte
+/// `LAYERFS-CAPACITY` notice instead of a bare EOF.
 #[test]
 fn no_vacant_slot_writes_the_capacity_notice() {
     let daemon = start("notice", 10_000, 60_000, 60_000);
@@ -328,14 +341,7 @@ fn no_vacant_slot_writes_the_capacity_notice() {
     for _ in 0..CONNECTIONS {
         holders.push(hello(daemon.address));
     }
-    // Take the reserved slot with a raw connection that never speaks: its
-    // worker blocks in the Noise handshake and keeps the last slot.
-    let reserved = TcpStream::connect_timeout(&daemon.address, Duration::from_secs(2)).unwrap();
-    reserved
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
-    thread::sleep(Duration::from_millis(300));
-    // This one must be refused before any handshake.
+    let _installer = connect(daemon.address);
     let mut probe = TcpStream::connect_timeout(&daemon.address, Duration::from_secs(2)).unwrap();
     probe
         .set_read_timeout(Some(Duration::from_secs(3)))
@@ -353,17 +359,27 @@ fn no_vacant_slot_writes_the_capacity_notice() {
     );
     let notice = layerfs_protocol::duplex::admission::classify(&framed[2..])
         .expect("the body is not a capacity notice");
-    // No Store is installed, so the daemon is still starting.
     assert_eq!(
         notice.reason,
         layerfs_protocol::duplex::admission::AdmissionReason::starting()
     );
+    assert_eq!(notice.retained, 0);
     assert_eq!(notice.pool_vacant, 0);
     assert_eq!(notice.reserved_vacant, 0);
 
+    // Even before ControlReady, an authenticated peer that never presents
+    // a manifest must give up the reserved slot before the 10 s I/O timeout.
     drop(probe);
-    drop(reserved);
-    holders.clear();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        match handshake(daemon.address) {
+            Ok(_) => break,
+            Err(ChannelError::Admission(_)) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(100));
+            }
+            other => panic!("reserved startup slot was not reclaimed: {:?}", other.err()),
+        }
+    }
 }
 
 /// Sixteen threads each die repeatedly. The accept loop must not deadlock,
@@ -416,42 +432,12 @@ fn concurrent_failures_do_not_deadlock_or_leak() {
 
     // Once every worker saw its client's close, only the query runs.
     let model = settled(address, 1);
-    assert_eq!(model.admission.pool_running, 1);
-    assert_eq!(model.admission.pool_vacant, i64::from(CONNECTIONS) - 1);
-    assert!(model.retained.count >= 1, "{model:?}");
-    assert!(model.retained.count <= model.retained.limit);
-    assert_eq!(
-        model.retained.count + model.retained.dropped,
-        model.retained.recorded
-    );
+    assert_eq!(model.open, 1);
+    assert_eq!(model.limit, i64::from(CONNECTIONS));
 
     // A fresh authenticated client is admitted after the storm.
     drop(hello(address));
     wait_for_log(&daemon.stderr, "ConnectionFailure {", 1);
-}
-
-/// Eight idle clients hold every pool slot. Once they have been parked in
-/// `receive()` past `idle_ttl`, a ninth client is admitted by idle
-/// reclamation instead of being refused (#547 slice 4). The ninth reaches its
-/// Hello reply, which it could not do on the installer-only reserved slot.
-#[test]
-fn idle_clients_are_reclaimed_for_a_new_connection() {
-    const IDLE_TTL_MS: u32 = 300;
-    let daemon = start("idle", 60_000, IDLE_TTL_MS, 60_000);
-    let holders: Vec<Connection> = (0..CONNECTIONS).map(|_| hello(daemon.address)).collect();
-    // Let every idle worker pass the TTL so the next admission reclaims one.
-    thread::sleep(Duration::from_millis(u64::from(IDLE_TTL_MS) + 400));
-    // A ninth client is admitted and reaches its Hello reply: the accept loop
-    // reclaimed an idle pool slot under pressure.
-    drop(hello(daemon.address));
-
-    // The reclamation freed the whole idle pool: once the ninth client's
-    // worker saw its close, only the capacity query's own connection runs.
-    let model = settled(daemon.address, 1);
-    assert_eq!(model.admission.pool_running, 1);
-    assert_eq!(model.admission.pool_vacant, i64::from(CONNECTIONS) - 1);
-
-    drop(holders);
 }
 
 /// An authenticated client that reaches its Hello reply on a ControlReady
@@ -482,7 +468,12 @@ fn hello_phase(address: SocketAddr, phase: DaemonPhase) -> Connection {
 
 /// Starts the real executable with an installed Store, so it reports
 /// ControlReady: the phase where the reserved slot is the recovery class.
-fn start_ready(label: &str) -> Daemon {
+fn start_ready(
+    label: &str,
+    connections: u16,
+    namespaces: u32,
+    route: KernelRoute,
+) -> (Daemon, BranchId) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let directory = std::env::temp_dir().join(format!(
@@ -493,7 +484,10 @@ fn start_ready(label: &str) -> Daemon {
     let _ = fs::remove_dir_all(&directory);
     private_directory(&directory);
     let mounts = directory.join("mounts");
-    private_directory(&mounts);
+    // The FUSE daemon creates a traversable mount home for its command user.
+    if route != KernelRoute::Fuse {
+        private_directory(&mounts);
+    }
     let identity = fs::metadata(&directory).unwrap();
 
     // Build an installed Store at this daemon's own path. Init only seals;
@@ -504,6 +498,7 @@ fn start_ready(label: &str) -> Daemon {
     fs::copy(&fixture.project.store.path, &store_path).unwrap();
     let mut manifest = fixture.project.manifest.clone();
     manifest.daemon_sqlite = Some("3.50.4".to_owned());
+    let branch = layerfs_history::BranchId::from_bytes(manifest.branch).unwrap();
     fixture.cleanup();
     fs::set_permissions(&store_path, fs::Permissions::from_mode(0o600)).unwrap();
 
@@ -511,18 +506,26 @@ fn start_ready(label: &str) -> Daemon {
         listen: "127.0.0.1:0".into(),
         private_key: SERVER_PRIVATE,
         control_peer: duplex::public_key(&CLIENT_PRIVATE).unwrap(),
-        route: KernelRoute::Nfs,
+        route,
         overlay: directory.join("overlay.sqlite").display().to_string(),
         mounts: mounts.display().to_string(),
-        command_uid: identity.uid(),
-        command_gid: identity.gid(),
+        command_uid: if route == KernelRoute::Fuse {
+            501
+        } else {
+            identity.uid()
+        },
+        command_gid: if route == KernelRoute::Fuse {
+            20
+        } else {
+            identity.gid()
+        },
         limits: DaemonLimits {
-            connections: CONNECTIONS,
+            connections,
             handshake_ms: 60_000,
             idle_ttl_ms: 60_000,
             request_deadline_ms: 60_000,
             cache_bytes: 1024 * 1024,
-            namespaces: 16,
+            namespaces,
             pager_kib: 1024,
             serial_low_water: 256,
         },
@@ -567,11 +570,112 @@ fn start_ready(label: &str) -> Daemon {
     reader.join().unwrap();
     child.address = line
         .strip_prefix("LAYERFS_DAEMON_LISTEN ")
-        .unwrap_or_else(|| panic!("unexpected daemon startup line: {line:?}"))
+        .unwrap_or_else(|| {
+            panic!(
+                "unexpected daemon startup line: {line:?}, stderr: {}",
+                fs::read_to_string(&child.stderr).unwrap_or_default()
+            )
+        })
         .trim()
         .parse()
         .unwrap();
-    child
+    (child, branch)
+}
+
+#[test]
+fn reserved_slot_revokes_and_detaches_with_all_32_connections_held() {
+    saturated_detach(KernelRoute::Nfs);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reserved_slot_detaches_live_fuse_with_all_32_connections_held() {
+    // The daemon closes the /dev/fuse it finds to every other user, so never the machine's.
+    let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap();
+    let own = mounts
+        .lines()
+        .any(|line| line.split(' ').nth(4) == Some("/dev/fuse"));
+    if !own || !nix::unistd::Uid::effective().is_root() {
+        eprintln!("NOT_RUN: needs root and a /dev/fuse of its own: `run_tests.py default --mount`");
+        return;
+    }
+    host::shared_control();
+    saturated_detach(KernelRoute::Fuse);
+}
+
+fn saturated_detach(route: KernelRoute) {
+    use crate::lifetime::exchange;
+    let (daemon, branch) = start_ready("saturated", 32, 16, route);
+    let mut holders: Vec<_> = (0..32).map(|_| hello_ready(daemon.address)).collect();
+    let workspace = layerfs_history::WorkspaceId::from_authority([71; 32]).unwrap();
+    let bound = exchange(&mut holders[0], 2, Request::Mount { workspace, branch });
+    let Reply::Bound { token, .. } = bound else {
+        panic!("bind: {bound:?}")
+    };
+    let mounted = |directory: &str| {
+        fixture_mounts(&fs::read_to_string("/proc/self/mountinfo").unwrap())
+            .any(|path| path == directory)
+    };
+    let directory = if route == KernelRoute::Fuse {
+        let attached = exchange(&mut holders[0], 3, Request::Attach(token));
+        let Reply::Ready(ready) = attached else {
+            panic!("attach: {attached:?}")
+        };
+        assert!(mounted(&ready.directory));
+        let file = Path::new(&ready.directory).join("dirty.txt");
+        fs::write(&file, b"discard me").unwrap();
+        assert_eq!(fs::read(file).unwrap(), b"discard me");
+        Some(ready.directory)
+    } else {
+        None
+    };
+    let recover = |request| {
+        let mut connection = hello_phase(daemon.address, DaemonPhase::Recovery);
+        let reply = exchange(&mut connection, 2, request);
+        assert!(connection.receive.receive().is_err());
+        reply
+    };
+    let started = Instant::now();
+    let revoked = recover(Request::RevokeForUnmount(token));
+    let Reply::Revoked(actual, ticket) = revoked else {
+        panic!("revoke: {revoked:?}")
+    };
+    assert_eq!(actual, token);
+    let detached = recover(Request::DetachRevoked(token, ticket));
+    if let Some(directory) = directory {
+        let Reply::ForceUnmounted(done) = detached else {
+            panic!("detach: {detached:?}")
+        };
+        assert_eq!(done.token, token);
+        assert_eq!(
+            done.outcome.facts.detach,
+            layerfs_protocol::daemon::DetachDisposition::Detached
+        );
+        assert!(!mounted(&directory), "still mounted: {directory}");
+    } else {
+        assert!(
+            matches!(&detached, Reply::Unmounted(actual) | Reply::UnmountPending(actual, layerfs_protocol::daemon::CommitKnowledge::Absent) if *actual == token),
+            "{detached:?}"
+        );
+    }
+    eprintln!("reserved revoke and detach: {:?}", started.elapsed());
+    for id in 2.. {
+        let status = exchange(&mut holders[1], id, Request::Status(token));
+        match status {
+            Reply::Refused(r) if r.code == ControlCode::Missing => break,
+            Reply::Refused(r)
+                if r.code == ControlCode::Busy && started.elapsed() < Duration::from_secs(5) =>
+            {
+                thread::yield_now()
+            }
+            Reply::Status(s)
+                if s.broken.is_some() && started.elapsed() < Duration::from_secs(5) =>
+            {
+                thread::yield_now()
+            }
+            other => panic!("expected retirement after detach: {other:?}"),
+        }
+    }
 }
 
 /// Once the daemon is ControlReady, a full pool admits one connection into
@@ -579,7 +683,7 @@ fn start_ready(label: &str) -> Daemon {
 /// anything else with `Capacity` and a close (#547 slice 3).
 #[test]
 fn reserved_slot_serves_recovery_and_refuses_everything_else() {
-    let daemon = start_ready("recovery");
+    let (daemon, _) = start_ready("recovery", CONNECTIONS, 32, KernelRoute::Nfs);
     // Hold every pool slot idle; `idle_ttl` is large, so no reclamation runs.
     // Each holder's Hello reply shows the daemon opened its Store and reports
     // ControlReady. None is dropped first: a dropped client's slot comes free
@@ -610,7 +714,7 @@ fn reserved_slot_serves_recovery_and_refuses_everything_else() {
         assert!(recovery.receive.receive().is_err());
     }
 
-    // A ninth connection is admitted to the reserved slot and serves one
+    // An extra connection is admitted to the reserved slot and serves one
     // recovery operation: the operator read model.
     {
         let mut recovery = connect(daemon.address);
@@ -655,14 +759,14 @@ fn reserved_slot_serves_recovery_and_refuses_everything_else() {
         {
             Reply::Sdk(value) => {
                 let model = CapacityModel::parse(&value);
-                assert_eq!(model.admission.pool_running, i64::from(CONNECTIONS));
+                assert_eq!(model.open, i64::from(CONNECTIONS));
             }
             other => panic!("recovery operation was not served: {other:?}"),
         }
     }
 
-    // A tenth connection is also admitted to the reserved slot, once the
-    // ninth's worker gave it back, but a non-recovery request is refused
+    // A new connection is also admitted to the reserved slot, once the
+    // previous worker gave it back, but a non-recovery request is refused
     // `Capacity` and the connection closes.
     {
         let mut refused = connect(daemon.address);
@@ -717,125 +821,238 @@ fn reserved_slot_serves_recovery_and_refuses_everything_else() {
     drop(holders);
 }
 
-/// A worker whose decoded request passes `request_deadline` is expired: its
-/// slot is freed, its socket is closed (so the caller observes the loss), and
-/// one `Expired` retained failure is recorded (#547 slice 5). The interrupted
-/// operation's effect is unknown, so it is never released as clean.
+/// A ready daemon admits 32 concurrent connections, reports exact
+/// `{ "open": 32, "limit": 32 }`, and refuses the 34th with `NoPoolSlot`.
 #[test]
-fn in_flight_expiry_records_expired_and_closes_the_socket() {
-    const DEADLINE_MS: u32 = 300;
-    let daemon = start("expiry", 60_000, 60_000, DEADLINE_MS);
-    // Park one worker in-flight: a Hello that waits for a Store that never
-    // installs blocks its worker in `hello()` past the request deadline.
-    let mut parked = connect(daemon.address);
-    parked
+fn thirty_two_concurrent_connections_admitted_and_one_recovery_then_capacity() {
+    let (daemon, _) = start_ready("cap32", CONNECTIONS, 32, KernelRoute::Nfs);
+    let mut holders: Vec<Connection> = (0..CONNECTIONS)
+        .map(|_| hello_ready(daemon.address))
+        .collect();
+
+    holders[0]
         .send
         .send(
             &Call {
-                id: 1,
-                request: Request::Hello(HelloRequest {
-                    expected_instance: None,
-                    wait_for_store: true,
+                id: 2,
+                request: Request::Sdk(SdkCall {
+                    method: OPERATION.to_owned(),
+                    args: SdkValue::Null,
                 }),
             }
             .encode()
             .unwrap(),
         )
         .unwrap();
-    thread::sleep(Duration::from_millis(u64::from(DEADLINE_MS) + 400));
+    let model_value = match Answer::decode(holders[0].receive.receive().unwrap())
+        .unwrap()
+        .reply
+    {
+        Reply::Sdk(value) => value,
+        other => panic!("capacity query was not answered: {other:?}"),
+    };
+    let SdkValue::Map(fields) = &model_value else {
+        panic!("expected map: {model_value:?}");
+    };
+    let keys: Vec<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(keys, vec!["open", "limit"], "{model_value:?}");
+    let model = CapacityModel::parse(&model_value);
+    assert_eq!(model.open, 32);
+    assert_eq!(model.limit, 32);
 
-    // The capacity query's admission sweeps the expired slot first, so the
-    // read model already carries the Expired record.
-    let model = capacity(daemon.address);
+    let recovery = hello_phase(daemon.address, DaemonPhase::Recovery);
+    let err = handshake(daemon.address).err().expect("34th admitted");
+    drop(recovery);
+    match err {
+        ChannelError::Admission(notice) => {
+            assert_eq!(
+                notice.reason,
+                layerfs_protocol::duplex::admission::AdmissionReason::no_pool_slot()
+            );
+            assert_eq!(notice.retained, 0);
+            assert_eq!(notice.pool_vacant, 0);
+            assert_eq!(notice.reserved_vacant, 0);
+        }
+        other => panic!("expected Admission(NoPoolSlot), got {other:?}"),
+    }
 
-    // The parked worker's socket was closed by expiry: the caller observes
-    // EOF, never a silent hang.
-    assert!(parked.receive.receive().is_err());
-
-    let expired = model
-        .retained
-        .failures
-        .iter()
-        .find(|record| record.cause == "Expired")
-        .expect("no Expired retained failure");
-    assert_eq!(expired.class, "pool");
-    assert!(!expired.reply_sent);
-    assert!(expired.generation > 0);
-    // The slot was freed: only the query's own connection is running now.
-    assert_eq!(model.admission.pool_running, 1);
-    assert_eq!(model.admission.pool_vacant, i64::from(CONNECTIONS) - 1);
-}
-
-/// `backend.daemon.reclaim { slot, generation }` closes the named worker's
-/// socket, records `Reclaimed` and is one-shot: a second reclaim of the same
-/// generation answers `Invalid` (#547 slice 5).
-#[test]
-fn reclaim_closes_the_named_worker_and_answers_invalid_on_mismatch() {
-    let daemon = start("reclaim", 60_000, 60_000, 60_000);
-    // The first admitted worker: slot 0, generation 1.
-    let mut parked = connect(daemon.address);
-    parked
-        .send
-        .send(
-            &Call {
-                id: 1,
-                request: Request::Hello(HelloRequest {
-                    expected_instance: None,
-                    wait_for_store: true,
-                }),
-            }
-            .encode()
-            .unwrap(),
-        )
-        .unwrap();
-    thread::sleep(Duration::from_millis(200));
-
-    let reclaim = |slot: i64, generation: i64| {
-        let mut operator = connect(daemon.address);
-        operator
+    for mut connection in holders {
+        connection
             .send
             .send(
                 &Call {
-                    id: 9,
-                    request: Request::Sdk(SdkCall {
-                        method: RECLAIM.to_owned(),
-                        args: SdkValue::map([
-                            ("slot", SdkValue::Int(slot)),
-                            ("generation", SdkValue::Int(generation)),
-                        ]),
-                    }),
+                    id: 3,
+                    request: Request::EndSession,
                 }
                 .encode()
                 .unwrap(),
             )
             .unwrap();
-        Answer::decode(operator.receive.receive().unwrap())
+        assert_eq!(
+            Answer::decode(connection.receive.receive().unwrap())
+                .unwrap()
+                .reply,
+            Reply::SessionEnded
+        );
+    }
+    let after = settled(daemon.address, 1);
+    assert_eq!(after.open, 1);
+    assert_eq!(after.limit, 32);
+}
+
+/// Thirty-two concurrent Commits over 32 open connections all succeed without
+/// a `Capacity` refusal.
+#[test]
+fn thirty_two_concurrent_commits_are_all_served() {
+    struct ReadyGate {
+        ready: usize,
+        go: bool,
+        aborted: bool,
+    }
+
+    struct AbortGuard<'a> {
+        gate: &'a (Mutex<ReadyGate>, Condvar),
+        disarmed: bool,
+    }
+
+    impl Drop for AbortGuard<'_> {
+        fn drop(&mut self) {
+            if self.disarmed {
+                return;
+            }
+            if let Ok(mut state) = self.gate.0.lock() {
+                state.aborted = true;
+                self.gate.1.notify_all();
+            }
+        }
+    }
+
+    let (daemon, branch) = start_ready("commits32", CONNECTIONS, 32, KernelRoute::Nfs);
+    let address = daemon.address;
+    let total = usize::from(CONNECTIONS);
+    let mut connections = Vec::with_capacity(total);
+    for index in 0..total {
+        let mut connection = hello_ready(address);
+        let mut seed = [0u8; 32];
+        seed[0] = index as u8 + 1;
+        connection
+            .send
+            .send(
+                &Call {
+                    id: 2,
+                    request: Request::Mount {
+                        workspace: WorkspaceId::from_authority(seed).unwrap(),
+                        branch,
+                    },
+                }
+                .encode()
+                .unwrap(),
+            )
+            .unwrap();
+        let token = match Answer::decode(connection.receive.receive().unwrap())
             .unwrap()
             .reply
-    };
+        {
+            Reply::Bound { token, .. } => token,
+            other => panic!("slot {index} bind failed: {other:?}"),
+        };
+        connections.push((connection, token));
+    }
 
-    // The exact generation succeeds and frees the slot.
-    match reclaim(0, 1) {
-        Reply::Sdk(value) => {
-            assert_eq!(value.get_text("outcome"), Some("reclaimed"));
-            assert_eq!(value.get_int("slot"), Some(0));
-            assert_eq!(value.get_int("generation"), Some(1));
+    let gate = Arc::new((
+        Mutex::new(ReadyGate {
+            ready: 0,
+            go: false,
+            aborted: false,
+        }),
+        Condvar::new(),
+    ));
+    let timeout = Duration::from_secs(10);
+    let workers: Vec<_> = connections
+        .into_iter()
+        .enumerate()
+        .map(|(index, (mut connection, token))| {
+            let gate = gate.clone();
+            thread::spawn(move || {
+                let mut guard = AbortGuard {
+                    gate: &gate,
+                    disarmed: false,
+                };
+                {
+                    let (lock, cvar) = &*gate;
+                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    state.ready += 1;
+                    if state.ready == total {
+                        state.go = true;
+                        cvar.notify_all();
+                    }
+                    let (mut state, wait) = cvar
+                        .wait_timeout_while(state, timeout, |s| !s.go && !s.aborted)
+                        .unwrap_or_else(|e| e.into_inner());
+                    if wait.timed_out() || state.aborted {
+                        state.aborted = true;
+                        cvar.notify_all();
+                        drop(state);
+                        panic!(
+                            "slot {index} commit gate aborted (timed_out={})",
+                            wait.timed_out()
+                        );
+                    }
+                    guard.disarmed = true;
+                }
+                connection
+                    .send
+                    .send(
+                        &Call {
+                            id: 3,
+                            request: Request::Commit(CommitControl {
+                                caller: None,
+                                token,
+                                force: false,
+                                message: None,
+                                expected: None,
+                            }),
+                        }
+                        .encode()
+                        .unwrap(),
+                    )
+                    .unwrap();
+                match Answer::decode(connection.receive.receive().unwrap())
+                    .unwrap()
+                    .reply
+                {
+                    Reply::Committed(CommitOutcome::UpToDate { .. }) => {}
+                    other => panic!("slot {index} commit failed: {other:?}"),
+                }
+                connection
+                    .send
+                    .send(
+                        &Call {
+                            id: 4,
+                            request: Request::EndSession,
+                        }
+                        .encode()
+                        .unwrap(),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    Answer::decode(connection.receive.receive().unwrap())
+                        .unwrap()
+                        .reply,
+                    Reply::SessionEnded
+                );
+            })
+        })
+        .collect();
+    let results: Vec<_> = workers.into_iter().map(thread::JoinHandle::join).collect();
+    for (index, result) in results.into_iter().enumerate() {
+        if let Err(payload) = result {
+            panic!("slot {index} worker panicked: {payload:?}");
         }
-        other => panic!("reclaim was not answered: {other:?}"),
     }
-    // The parked worker's socket was closed by the reclaim.
-    assert!(parked.receive.receive().is_err());
-
-    // One-shot: the same generation now answers Invalid.
-    match reclaim(0, 1) {
-        Reply::Refused(refusal) => assert_eq!(refusal.code, ControlCode::Invalid),
-        other => panic!("stale reclaim was not refused: {other:?}"),
-    }
-    // A wrong generation on the now-reoccupied slot answers Invalid too.
-    match reclaim(0, 999) {
-        Reply::Refused(refusal) => assert_eq!(refusal.code, ControlCode::Invalid),
-        other => panic!("mismatched reclaim was not refused: {other:?}"),
-    }
+    let after = settled(address, 1);
+    assert_eq!(after.open, 1);
+    assert_eq!(after.limit, 32);
 }
 
 /// Why this host cannot deny the daemon a thread: only Linux's `prlimit`
@@ -940,34 +1157,7 @@ fn thread_limit_a_worker_the_os_refused_closes_its_connection_before_the_hello()
     assert!(stderr.contains("dropped before completion"), "{stderr}");
 
     drop(hello(daemon.address));
-    let after = settled(daemon.address, before.admission.pool_running);
+    let after = settled(daemon.address, before.open);
     eprintln!("capacity before the refusal: {before:?}\nafter it: {after:?}");
-    assert_eq!(
-        (after.admission.pool_vacant, after.admission.pool_running),
-        (before.admission.pool_vacant, before.admission.pool_running)
-    );
-    assert_eq!(
-        after.retained.recorded,
-        before.retained.recorded + 1,
-        "{after:?}"
-    );
-    let kept = &after.retained.failures[before.retained.failures.len()..];
-    assert_eq!(kept.len(), 1, "{after:?}");
-    let record = &kept[0];
-    eprintln!("retained by the refused worker: {record:?}");
-    assert_eq!(record.class, "pool", "{record:?}");
-    assert!(record.owner.contains("layerfs-control-"), "{record:?}");
-    assert_eq!(
-        (
-            record.received_bytes,
-            record.request.as_deref(),
-            record.reply_sent
-        ),
-        (None, None, false),
-        "{record:?}"
-    );
-    assert!(
-        record.cause.contains("dropped before completion"),
-        "{record:?}"
-    );
+    assert_eq!(after, before);
 }

@@ -25,6 +25,18 @@
   <a href="https://discord.gg/8mmAMCDc2"><img src="https://img.shields.io/badge/Discord-join-5865F2.svg?logo=discord&logoColor=white" alt="Discord"></a>
 </p>
 
+> [!WARNING]
+> **Machine management and built-in SQLite backups will be removed by 10 January 2027.**
+>
+> LayerFS 2.0.2 will keep these features working and add CLI warnings and a migration guide.
+> Before upgrading to the release that removes them, check your scripts for `machine`, `--machine` and `backup`.
+>
+> - If you use **Lima or Apple container**, migrate before support ends. Use Docker for isolated Sandboxes or `workspace mount --host` to run directly on the host without isolation.
+> - For **S3 or R2 backups**, use the new `store export` and `store import` commands in 2.0.2 and transfer the files with your own tool.
+>
+> **We no longer accept feature requests or pull requests to extend these features.**
+> [See affected commands and replacements](#planned-removals) or [tell us what blocks your migration](https://github.com/Ephemeral-AI-Lab/layerfs/discussions).
+
 https://github.com/user-attachments/assets/ea320422-531f-4719-85ad-18a53286c23e
 
 ## Core ideas
@@ -122,14 +134,18 @@ one). The families are `home`, `machine`, `store`, `backup`, `project`, `branch`
 | Branch | a plain name, such as `main` or `agent` |
 | Workspace | `<sandbox>:<name>`, or `host:<name>` in host mode |
 
-A first session, in a private root:
+A first session, in a private root on a local disk. On Linux, use ext4, xfs or
+btrfs: if `/tmp` is tmpfs, `home init` can succeed there but `store create`
+will refuse the SQLite Store. The example assumes your home directory is on
+a [supported disk](docs/install/README.md).
 
 ```bash
-export LAYERFS_ROOT=/tmp/demo LAYERFS_CALLER="user_$USER"
-mkdir -p /tmp/demo/src && echo "# api" > /tmp/demo/src/README.md
+demo=$(mktemp -d "$HOME/lfs.XXXXXXXX") || exit 1
+export LAYERFS_ROOT="$demo/root" LAYERFS_CALLER="user_$USER"
+mkdir -p "$demo/src" && echo "# api" > "$demo/src/README.md"
 layerfs home init
 layerfs store create shop
-layerfs project init shop/api /tmp/demo/src          # import a folder as project api of Store shop
+layerfs project init shop/api "$demo/src"          # import a folder as project api of Store shop
 layerfs branch fork shop/api agent main
 echo "# Shop API" | layerfs file write shop/api agent /README.md -m "Update the title"
 layerfs workspace mount shop/api agent --host        # a full writable tree, no Sandbox
@@ -137,6 +153,7 @@ layerfs workspace exec host:agent 'echo hello > out.txt'
 layerfs workspace commit host:agent -m "test output"
 layerfs workspace unmount host:agent
 layerfs branch publish shop/api agent
+layerfs file read shop/api main /out.txt            # hello
 ```
 
 The [quickstart](docs/versioned/2.0.0/quickstart.md) walks through the same steps with their
@@ -164,6 +181,25 @@ The same calls are in Node
 <sub>On Windows, LayerFS runs inside WSL2 as a Linux host; there is no native Windows build yet.
 Details: [Machines and Stores](docs/versioned/2.0.0/machines-and-stores.md) ·
 [Limitations](docs/versioned/2.0.0/limitations.md).</sub>
+
+## Planned removals
+
+The platform table above describes LayerFS 2.0.1. In 2.0.2, the commands below
+will still work and the CLI will point you to their replacements. A later
+release will remove them by **10 January 2027**. Migrate before upgrading to
+that release.
+
+| If you use | What to do starting in 2.0.2 |
+| --- | --- |
+| `machine` commands or `--machine` | Choose `workspace mount --host` or `workspace mount --sandbox <name>`. Use `home` for Docker startup, shutdown, logs, stats, diagnostics and socket settings. |
+| Lima or Apple container | Export SQLite Stores while you can still access the old environment. Import them into new Stores for Docker and verify your Branch heads. |
+| Host-backed Sandboxes or the `host` entry in `sandbox list` | Use Docker for isolation. For direct host access use `workspace mount --host` and find mounts with `workspace list`. |
+| `machine images`, `machine load-image`, `machine prune` | Specify the image when creating a Sandbox or in an Env. LayerFS will clean up unused image copies. |
+| `backup` commands for SQLite | Use `store export` for a consistent snapshot and your own tool for S3 or R2 transfers. Download existing backups and use `store import` to restore each into a new Store. |
+| `store move` | Export the SQLite Store, then import it into a new Store on the host or in Docker. |
+| `store attach` and `store detach` | Remove these steps from PostgreSQL scripts. LayerFS will check the connection when you mount. |
+
+Removing these features will leave your VMs, Docker volumes and bucket files intact.
 
 ## Results (2.0)
 

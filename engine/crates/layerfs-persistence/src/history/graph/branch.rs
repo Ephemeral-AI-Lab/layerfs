@@ -7,17 +7,19 @@
 
 use super::super::params;
 use super::super::statement::transaction::{Asked, Transaction};
+use crate::gc::fence::Fence;
 use layerfs_history::error::{
     HistoryError, HistoryResult, HolderKind, HolderState, Missing, NameHolder, NameSource,
     NameTakenState,
 };
 use layerfs_history::identity::NodeId;
-use layerfs_history::identity::{BranchId, CatalogId, HistoryName, LayerStackId};
+use layerfs_history::identity::{BranchId, CatalogId, CommitId, HistoryName, LayerStackId};
 use layerfs_history::records::PathRemovalRecord;
 use layerfs_history::records::{
     BranchRecord, BranchSnapshot, ForkRequest, ForkSource, Page, PageResult,
 };
 use layerfs_history::{ContextTarget, NamedSnapshot, NodeRecord, ReadContext};
+use std::ops::ControlFlow;
 
 use super::super::statement::rows::{
     branch_row, branch_row_at, cell, commit_row, layer_row, many, one, sql, stack_row, unsigned,
@@ -578,8 +580,9 @@ pub(crate) fn ask_written(id: BranchId, fence: &crate::gc::fence::Fence) -> [Ask
     [(SNAPSHOT, params![id.as_slice()]), fence.ask_confirm()]
 }
 
-/// What [`fork`] reads, in its order. A Commit is announced as its source
-/// Branch's head, which it mostly is; another head's line is read alone.
+/// What [`fork`] reads, in its order. The selected Commit's lineage row is
+/// checked even when forking at the head. The first-parent walk reuses it;
+/// when the Commit is its source Branch's head, no second lineage read runs.
 fn fork_reads(request: &ForkRequest) -> Vec<Asked> {
     use super::{commit::ask_commit, layerstack::ask_layer, layerstack::ask_stack};
     let line = super::super::lineage::records::ask_commit_line;
@@ -591,18 +594,19 @@ fn fork_reads(request: &ForkRequest) -> Vec<Asked> {
     reads.extend(ask_free(request.stack, request.branch, &request.name));
     match request.source {
         ForkSource::Layer(layer) => reads.push(ask_layer(layer)),
-        ForkSource::Commit { branch, commit } => reads.extend([
-            ask_branch(branch),
-            ask_commit(commit),
-            line(commit),
-            line(commit),
-        ]),
+        ForkSource::Commit { branch, commit } => {
+            reads.extend([ask_branch(branch), ask_commit(commit), line(commit)]);
+        }
     }
     reads
 }
 
 /// Creates one Branch that shares the selected ancestry.
-pub(crate) fn fork(tx: &Transaction<'_>, request: &ForkRequest) -> HistoryResult<BranchSnapshot> {
+pub(crate) fn fork(
+    tx: &Transaction<'_>,
+    request: &ForkRequest,
+    verified: Option<(CommitId, Fence)>,
+) -> HistoryResult<ControlFlow<BranchSnapshot, (CommitId, Fence)>> {
     // Spec 5: a fork is a write and takes the project epoch fence. The stack
     // is read once to refuse a missing project with `Missing`, the fence
     // opens, and the stack is read again so a removal that committed in the
@@ -649,8 +653,17 @@ pub(crate) fn fork(tx: &Transaction<'_>, request: &ForkRequest) -> HistoryResult
             if selected.stack != request.stack {
                 return Err(HistoryError::Integrity("Commit ownership"));
             }
-            if !super::commit::ancestry_contains(tx, source.head_commit, commit)? {
-                return Err(HistoryError::NotInHistory("Commit"));
+            if let Some((head, observed)) = verified {
+                // Consume the announced lineage row even after the off-lane walk.
+                super::super::lineage::records::commit_line(tx, commit)?;
+                if source.head_commit != Some(head) || observed != fence {
+                    return Err(HistoryError::Conflict("fork source"));
+                }
+            } else if !super::super::lineage::ancestry::fork_contains(tx, commit, &source)? {
+                let head = source
+                    .head_commit
+                    .ok_or(HistoryError::NotInHistory("Commit"))?;
+                return Ok(ControlFlow::Continue((head, fence)));
             }
             (selected.base_layer, Some(commit))
         }
@@ -675,5 +688,5 @@ pub(crate) fn fork(tx: &Transaction<'_>, request: &ForkRequest) -> HistoryResult
     let snapshot =
         branch_snapshot(tx, request.branch)?.ok_or(HistoryError::Integrity("Branch insertion"))?;
     fence.confirm(tx)?;
-    Ok(snapshot)
+    Ok(ControlFlow::Break(snapshot))
 }

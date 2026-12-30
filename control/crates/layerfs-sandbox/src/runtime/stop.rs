@@ -335,5 +335,13 @@ mod tests {
             .collect();
         end_groups(targets, Instant::now()).unwrap();
         assert!(commands.iter().all(|command| command.killed.get()));
+        // A later cleanup may still find the marked records. Only groups
+        // that still run need signals. Resistant::kill also rejects a repeat.
+        let targets = commands
+            .iter()
+            .map(|group| group as &dyn Stoppable)
+            .collect();
+        end_groups(targets, Instant::now()).unwrap();
+        assert_eq!(terms.get(), 32);
     }
 }

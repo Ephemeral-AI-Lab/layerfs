@@ -1,10 +1,7 @@
 //! The unmount guard's record file across a forced attempt (layerfs-project#136):
 //! an attempt that changed nothing must leave the earlier record as it was.
 use layerfs_history::WorkspaceId;
-use layerfs_protocol::daemon::{
-    AbortDisposition, CommitKnowledge, ControlCode, ControlRefusal, DetachDisposition, ForcedFacts,
-    Request, TeardownCustody, TeardownStage, UnmountControl, WorkspaceToken,
-};
+use layerfs_protocol::daemon::{ControlCode, ControlRefusal, Request, WorkspaceToken};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::record::unmount_guard::{
     admits, begin_at, cancel, find_in, finish, forceable, repeat, retryable,
@@ -103,7 +100,7 @@ fn a_busy_force_keeps_the_record_it_replaced() {
         discovery::load(&file).unwrap().get_text("state"),
         Some("Unmounting")
     );
-    finish(&attempt, "/w", &Err(refused("Busy")), false, false).unwrap();
+    finish(&attempt, "/w", &Err(refused("Busy")), false).unwrap();
     assert_restored(&file, &prior);
     drop(attempt);
     std::fs::remove_dir_all(dir).unwrap();
@@ -116,7 +113,7 @@ fn a_dirty_force_keeps_the_record_it_replaced() {
     let prior = completed();
     discovery::save(&file, prior.clone()).unwrap();
     let attempt = begin_at(file.clone(), "/w", true).unwrap();
-    finish(&attempt, "/w", &Err(refused("Dirty")), false, false).unwrap();
+    finish(&attempt, "/w", &Err(refused("Dirty")), false).unwrap();
     assert_restored(&file, &prior);
     drop(attempt);
     std::fs::remove_dir_all(dir).unwrap();
@@ -140,7 +137,7 @@ fn a_first_attempt_that_does_not_run_leaves_no_record() {
     let dir = fixture("first");
     let file = record_file(&dir);
     let attempt = begin_at(file.clone(), "/w", false).unwrap();
-    finish(&attempt, "/w", &Err(refused("Busy")), false, false).unwrap();
+    finish(&attempt, "/w", &Err(refused("Busy")), false).unwrap();
     assert!(!file.exists());
     drop(attempt);
     std::fs::remove_dir_all(dir).unwrap();
@@ -168,44 +165,13 @@ fn a_record_force_cannot_replace_keeps_its_answer() {
     }
 }
 
-/// The daemon's own answer carries the stage the record keeps: a `Retained`
-/// reply becomes `Failed` with `detail.stage`, while a refusal or a lost
-/// exchange has no stage at all.
 #[test]
-fn a_retained_answer_carries_its_stage_into_the_record() {
-    let token = WorkspaceToken {
-        workspace: WorkspaceId::from_authority([9; 32]).unwrap(),
-        namespace: 3,
-    };
-    let failure = |stage: TeardownStage| {
-        Box::new(OperationFailure {
-            request: Request::Unmount(UnmountControl {
-                token,
-                discard: true,
-            }),
-            cause: OperationCause::Retained(Box::new(TeardownCustody {
-                token,
-                stage,
-                detached: false,
-                work: None,
-                detail: "client unmount failed".into(),
-                forced: None,
-                force_admitted: true,
-            })),
-        })
-    };
-    let refusal = layerfs_sandbox::route::daemon::refusal::failure(failure(TeardownStage::Detach));
-    assert_eq!(refusal.code, "Failed");
-    assert_eq!(refusal.detail.get_text("stage"), Some("Detach"));
-    assert!(!refusal.detail.get_bool("detached"));
-
-    // The same record shape the attempt publishes: the stage it keeps is the
-    // daemon's, so this one is forceable and a `Join` one is not.
+fn legacy_teardown_records_keep_their_original_stage() {
     for (stage, forceable_stage) in [("Detach", true), ("Join", false)] {
         let dir = fixture(&format!("stage-{stage}"));
         let file = record_file(&dir);
         let attempt = begin_at(file.clone(), "/w", false).unwrap();
-        finish(&attempt, "/w", &Err(refusal_at(stage)), false, false).unwrap();
+        finish(&attempt, "/w", &Err(refusal_at(stage)), false).unwrap();
         let kept = discovery::load(&file).unwrap();
         assert_eq!(kept.get_text("stage"), Some(stage));
         assert_eq!(forceable(&kept), forceable_stage, "{stage}: {kept:?}");
@@ -214,139 +180,37 @@ fn a_retained_answer_carries_its_stage_into_the_record() {
     }
 }
 
-/// A forced detach the kernel refused `EBUSY` (#538), or one that failed
-/// otherwise (#1230): its record is sent again by a later unmount or force
-/// instead of answered, while a stop with no forced facts, or the same stop
-/// at another stage, keeps its answer. Every refusal keeps the custody's
-/// own words in its message.
 #[test]
-fn a_forced_detach_refused_busy_is_sent_again() {
-    let token = WorkspaceToken {
-        workspace: WorkspaceId::from_authority([9; 32]).unwrap(),
-        namespace: 3,
-    };
-    let failure = |stage: TeardownStage, detach: Option<DetachDisposition>| {
-        Box::new(OperationFailure {
-            request: Request::ForceUnmount {
-                token,
-                relinquish_unknown: false,
-            },
-            cause: OperationCause::Retained(Box::new(TeardownCustody {
-                token,
-                stage,
-                detached: false,
-                work: None,
-                detail: "forced drain stopped".into(),
-                forced: detach.map(|detach| ForcedFacts {
-                    abort: AbortDisposition::Written,
-                    detach,
-                    commit: CommitKnowledge::Absent,
-                    fenced: 0,
-                }),
-                force_admitted: detach.is_some() && stage == TeardownStage::Detach,
-            })),
-        })
-    };
-    let cases = [
-        (
-            "busy",
-            TeardownStage::Detach,
-            Some(DetachDisposition::Busy),
-            true,
-        ),
-        (
-            "failed",
-            TeardownStage::Detach,
-            Some(DetachDisposition::Failed),
-            true,
-        ),
-        (
-            "join",
-            TeardownStage::Join,
-            Some(DetachDisposition::Busy),
-            false,
-        ),
-        ("unforced", TeardownStage::Detach, None, false),
-    ];
-    for (label, stage, detach, expected) in cases {
-        let refusal = layerfs_sandbox::route::daemon::refusal::failure(failure(stage, detach));
-        assert!(
-            refusal.message.ends_with(": forced drain stopped"),
-            "{label}: {refusal:?}"
-        );
+fn legacy_records_allow_only_a_retryable_detach() {
+    for (label, stage, detach, expected) in [
+        ("busy", "Detach", Some("Busy"), true),
+        ("failed", "Detach", Some("Failed"), true),
+        ("join", "Join", Some("Busy"), false),
+        ("unforced", "Detach", None, false),
+    ] {
+        let mut refusal = refusal_at(stage);
+        if let Some(detach) = detach {
+            refusal.detail = SdkValue::map([
+                ("stage", SdkValue::text(stage)),
+                ("abort", SdkValue::text("Written")),
+                ("detach", SdkValue::text(detach)),
+                ("retryable", SdkValue::Bool(stage == "Detach")),
+            ]);
+        }
         let dir = fixture(&format!("retry-{label}"));
         let file = record_file(&dir);
         let attempt = begin_at(file.clone(), "/w", true).unwrap();
-        finish(&attempt, "/w", &Err(refusal), false, false).unwrap();
+        finish(&attempt, "/w", &Err(refusal), false).unwrap();
         let kept = discovery::load(&file).unwrap();
         assert_eq!(retryable(&kept), expected, "{label}: {kept:?}");
-        assert_eq!(admits(&kept, false), expected, "{label}: {kept:?}");
         // Already forced: no second force replaces it, only the retry.
         assert!(!forceable(&kept), "{label}: {kept:?}");
-        assert_eq!(admits(&kept, true), expected, "{label}: {kept:?}");
+        assert_eq!(admits(&kept), expected, "{label}: {kept:?}");
         drop(attempt);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
 
-/// The advice names a later `--force` only when the daemon admits one
-/// (#1242). The same forced facts describe custody the daemon keeps until it
-/// exits (an NFS client unmount killed at its deadline, a FUSE detach that
-/// failed, a teardown that panicked): there the advice is not to resend.
-#[test]
-fn the_advice_names_a_later_force_only_when_the_daemon_admits_one() {
-    let token = WorkspaceToken {
-        workspace: WorkspaceId::from_authority([9; 32]).unwrap(),
-        namespace: 3,
-    };
-    let message = |stage: TeardownStage, detach: Option<DetachDisposition>, admitted: bool| {
-        layerfs_sandbox::route::daemon::refusal::failure(Box::new(OperationFailure {
-            request: Request::ForceUnmount {
-                token,
-                relinquish_unknown: false,
-            },
-            cause: OperationCause::Retained(Box::new(TeardownCustody {
-                token,
-                stage,
-                detached: false,
-                work: None,
-                detail: "why".into(),
-                forced: detach.map(|detach| ForcedFacts {
-                    abort: AbortDisposition::Written,
-                    detach,
-                    commit: CommitKnowledge::Absent,
-                    fenced: 0,
-                }),
-                force_admitted: admitted,
-            })),
-        }))
-        .message
-    };
-    for detach in [
-        None,
-        Some(DetachDisposition::Busy),
-        Some(DetachDisposition::Failed),
-    ] {
-        let admitted = message(TeardownStage::Detach, detach, true);
-        assert!(
-            admitted.contains("unmount again") && !admitted.contains("do not resend"),
-            "{detach:?}: {admitted}"
-        );
-        assert_eq!(
-            message(TeardownStage::Detach, detach, false),
-            "teardown custody retained at Detach; do not resend: why",
-            "{detach:?}"
-        );
-    }
-    // Only a custody at `Detach` is advised a later force.
-    assert_eq!(
-        message(TeardownStage::Join, Some(DetachDisposition::Busy), true),
-        "teardown custody retained at Join; do not resend: why"
-    );
-}
-
-/// The refusal shape `daemon::values::failure` builds from a daemon `Retained`
-/// answer at `stage`.
 fn refusal_at(stage: &str) -> SdkRefusal {
     SdkRefusal {
         code: "Failed".into(),
@@ -395,7 +259,7 @@ fn a_current_record_answers_every_version_zero_field() {
     let dir = fixture("version-one");
     let file = record_file(&dir);
     let attempt = begin_at(file.clone(), "/w", false).unwrap();
-    finish(&attempt, "/w", &Err(refusal_at("Detach")), false, false).unwrap();
+    finish(&attempt, "/w", &Err(refusal_at("Detach")), false).unwrap();
     let value = discovery::load(&file).unwrap();
     assert_eq!(value.get_int("v"), Some(1));
 
@@ -454,10 +318,7 @@ fn a_refusal_before_any_effect_keeps_no_record() {
     for phase in ["unmount:drain", "unmount:flush", "unmount:writeback"] {
         let refusal =
             layerfs_sandbox::route::daemon::refusal::failure(Box::new(OperationFailure {
-                request: Request::Unmount(UnmountControl {
-                    token,
-                    discard: false,
-                }),
+                request: Request::RevokeForUnmount(token),
                 cause: OperationCause::Remote(ControlRefusal {
                     code: ControlCode::Failed,
                     phase: phase.into(),
@@ -470,13 +331,13 @@ fn a_refusal_before_any_effect_keeps_no_record() {
         let dir = fixture(&format!("before-{}", phase.replace(':', "-")));
         let file = record_file(&dir);
         let attempt = begin_at(file.clone(), "/w", false).unwrap();
-        finish(&attempt, "/w", &Err(refusal.clone()), false, false).unwrap();
+        finish(&attempt, "/w", &Err(refusal.clone()), false).unwrap();
         assert!(!file.exists(), "{phase}");
         drop(attempt);
         let prior = completed();
         discovery::save(&file, prior.clone()).unwrap();
         let attempt = begin_at(file.clone(), "/w", true).unwrap();
-        finish(&attempt, "/w", &Err(refusal), false, false).unwrap();
+        finish(&attempt, "/w", &Err(refusal), false).unwrap();
         assert_restored(&file, &prior);
         drop(attempt);
         std::fs::remove_dir_all(dir).unwrap();
@@ -496,7 +357,7 @@ fn repeat_preserves_unknown_and_held_during_cleanup_and_after_failure() {
         ("cleanup", SdkValue::text("Held")),
         ("commit", SdkValue::text("unknown")),
     ]);
-    finish(&attempt, "/w", &Ok(receipt.clone()), false, false).unwrap();
+    finish(&attempt, "/w", &Ok(receipt.clone()), false).unwrap();
     let repeated = || repeat(&find_in(&dir, "/w").unwrap().unwrap()).unwrap();
     let during = repeated();
     assert!(during.get_bool("cleanupPending"));

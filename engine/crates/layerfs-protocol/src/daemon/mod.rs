@@ -17,11 +17,8 @@ mod history;
 mod mount;
 mod reply;
 pub(crate) mod request;
-mod unmount;
 
-pub use capacity::{
-    AdmissionModel, CapacityModel, RetainedFailureModel, RetainedModel, OPERATION, RECLAIM,
-};
+pub use capacity::{CapacityModel, OPERATION};
 pub use commit::{
     caller_is_valid, CommitControl, ConflictReport, MergedCommit, MAXIMUM_CALLER_BYTES,
     TEXT_FIELD_LIMIT,
@@ -34,12 +31,11 @@ pub use hello::{
     version_refusal, DaemonBuild, DaemonPhase, DaemonStatus, HelloRequest, StoreSession,
 };
 pub use mount::{
-    MountPhase, MountReceipt, MountStatus, MountWork, ReadyMount, TeardownCustody, TeardownStage,
-    MOUNT_DIRECTORY_LIMIT, WRITEBACK_CACHE,
+    MountPhase, MountReceipt, MountStatus, MountWork, ReadyMount, MOUNT_DIRECTORY_LIMIT,
+    WRITEBACK_CACHE,
 };
 pub use request::{checked_mount_name, checked_mount_target, MOUNT_NAME_LIMIT};
 pub use request::{
     Activity, Answer, Call, ControlCode, ControlRefusal, LocalObservation, MountPlace, Reply,
     Request, WorkspaceStatus, WorkspaceToken,
 };
-pub use unmount::{DirtyReport, UnmountControl};

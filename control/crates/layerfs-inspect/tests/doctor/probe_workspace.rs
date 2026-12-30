@@ -134,7 +134,7 @@ fn an_uncertain_outcome_or_a_local_failure_is_workspace_activity() {
         );
         // no call gives up custody (Ephemeral-AI-Lab/layerfs#747)
         let why = verdict.no_fix_reason.as_deref().unwrap();
-        assert!(why.contains("custody") && why.contains("#747"), "{why}");
+        assert!(why.contains("retained teardown"), "{why}");
         server.join().unwrap();
     }
 }

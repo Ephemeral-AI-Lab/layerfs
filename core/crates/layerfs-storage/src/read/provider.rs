@@ -35,6 +35,8 @@ pub struct Reader<'a> {
     state: RefCell<(Decoder, ReadState)>,
     /// Continues the latest Save's operation (see [`Storage::reader_after_save`]).
     after_save: bool,
+    /// The first storage failure answered as a Content error.
+    failure: RefCell<Option<StorageError>>,
 }
 impl<'a> Reader<'a> {
     pub(crate) fn new(storage: &'a Storage, after_save: bool) -> StorageResult<Self> {
@@ -47,7 +49,19 @@ impl<'a> Reader<'a> {
             storage,
             state: RefCell::new((decoder, state)),
             after_save,
+            failure: RefCell::default(),
         })
+    }
+    /// Takes the original error behind the Content error that ended a walk
+    /// over this reader, as [`crate::Save::take_failure`] does for a Save.
+    pub fn take_failure(&self) -> Option<StorageError> {
+        self.failure.borrow_mut().take()
+    }
+    /// A failed demand's Content error; the reader keeps the original.
+    fn content_error(&self, error: StorageError) -> layerfs_content::ContentError {
+        let mapped = crate::error::provider_error_ref(&error);
+        self.failure.borrow_mut().get_or_insert(error);
+        mapped
     }
     /// Ends a reader that continued a Save: what it holds of the Store's packs
     /// stays for the next Save of the handle ([`crate::policy::KEPT_READ_BYTES`]).
@@ -437,10 +451,11 @@ impl Storage {
 }
 impl AuthenticatedObjects for Reader<'_> {
     fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
-        self.read_objects(ids).map_err(crate::error::provider_error)
+        self.read_objects(ids)
+            .map_err(|error| self.content_error(error))
     }
     fn canonical_lengths(&self, ids: &[ObjectId]) -> ContentResult<Option<Vec<usize>>> {
-        Reader::canonical_lengths(self, ids).map_err(crate::error::provider_error)
+        Reader::canonical_lengths(self, ids).map_err(|error| self.content_error(error))
     }
     fn read_canonical_batch_within(
         &self,
@@ -449,12 +464,12 @@ impl AuthenticatedObjects for Reader<'_> {
         _scope: TimingScope<'_>,
     ) -> ContentResult<Vec<Vec<u8>>> {
         self.read_objects_within(ids, bytes)
-            .map_err(crate::error::provider_error)
+            .map_err(|error| self.content_error(error))
     }
     fn read_canonical_each(&self, ids: &[ObjectId]) -> ContentResult<Vec<ContentResult<Vec<u8>>>> {
         let each = self
             .read_objects_each(ids)
-            .map_err(crate::error::provider_error)?;
+            .map_err(|error| self.content_error(error))?;
         Ok(each
             .into_iter()
             .map(|read| read.map_err(crate::error::provider_error))
@@ -465,7 +480,7 @@ impl AuthenticatedObjects for Reader<'_> {
     }
     fn read_verified_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<VerifiedObject>> {
         self.read_objects_within_verified(ids, usize::MAX)
-            .map_err(crate::error::provider_error)
+            .map_err(|error| self.content_error(error))
     }
     fn read_verified_batch_within(
         &self,
@@ -474,7 +489,7 @@ impl AuthenticatedObjects for Reader<'_> {
         _scope: TimingScope<'_>,
     ) -> ContentResult<Vec<VerifiedObject>> {
         self.read_objects_within_verified(ids, bytes)
-            .map_err(crate::error::provider_error)
+            .map_err(|error| self.content_error(error))
     }
     fn read_verified_each(
         &self,
@@ -482,7 +497,7 @@ impl AuthenticatedObjects for Reader<'_> {
     ) -> ContentResult<Vec<ContentResult<VerifiedObject>>> {
         let each = self
             .read_objects_each_verified(ids)
-            .map_err(crate::error::provider_error)?;
+            .map_err(|error| self.content_error(error))?;
         Ok(each
             .into_iter()
             .map(|read| read.map_err(crate::error::provider_error))

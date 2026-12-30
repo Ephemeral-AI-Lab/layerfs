@@ -19,14 +19,13 @@
 //! ([`Op::end_in_process`]) while the failure says the record still names
 //! it ([`unended`]).
 use crate::admin::record::store::{self, StoreRecord};
-use layerfs_home::record::intent::{self, Op, Standing};
+use crate::Result;
+use layerfs_home::record::intent::{self, Op};
 use layerfs_home::reply::outcome::refused;
 use layerfs_home::reply::time;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// A sqlite Store's move between this computer and a machine.
 pub const MOVE: &str = "store.move";
@@ -174,22 +173,12 @@ pub fn exclusive(name: &str) -> bool {
     !matches!(name, COMPACT | BACKUP)
 }
 
-/// Only a running operation blocks Store leases or Store calls; a dead
-/// Store `op` settles to `last_op` on the next call that takes the record
-/// for an operation.
-pub fn blocks(op: &Op) -> bool {
-    op.standing() == Standing::Running && (exclusive(op.name()) || op.phase() == WORKER_CLOSE)
-}
-
 /// The word a state's `op.name` shows for operation `name`: `move`,
 /// `remove`, `compact`, `upgrade`, `backup` or `restore` (`create` while a
 /// Store is made on a machine); any other name by its last word.
 pub fn word(name: &str) -> &str {
     match name {
-        _ if is_move(name) => "move",
-        UPGRADE => "upgrade",
         BACKUP => "backup",
-        RESTORE => "restore",
         other => other.rsplit('.').next().unwrap_or(other),
     }
 }
@@ -197,8 +186,7 @@ pub fn word(name: &str) -> &str {
 /// `op` as a refusal's next step and a state's companion show it:
 /// `{ name, phase, started_at }`.
 pub fn shown(op: &Op) -> SdkValue {
-    let started = op.to_record().get_int("started");
-    shown_as(word(op.name()), op.phase(), started)
+    shown_as(word(op.name()), op.phase(), op.started_ms())
 }
 
 /// An operation `name` in `phase`, started at `started` (ms since 1970),
@@ -207,10 +195,7 @@ pub fn shown_as(name: &str, phase: &str, started: Option<i64>) -> SdkValue {
     SdkValue::map([
         ("name", SdkValue::text(name)),
         ("phase", SdkValue::text(phase)),
-        (
-            "started_at",
-            started.map_or(SdkValue::Null, |ms| SdkValue::Text(time::iso(ms))),
-        ),
+        ("started_at", SdkValue::opt_text(started.map(time::iso))),
     ])
 }
 
@@ -237,20 +222,7 @@ pub fn begin_stop(
     let op = Op::begin(name, phase, args)?;
     let _store = store::lock_stoppable(home, store, stop)?;
     let record = StoreRecord::of(home, store)?;
-    record.unheld()?;
-    if let Some(held) = record.op() {
-        if held.phase() == WORKER_CLOSE {
-            return Err(layerfs_home::reply::outcome::refused(
-                "InUse",
-                format!("Store {store} has a pending host worker close fence"),
-            ));
-        }
-        return Err(crate::admin::record::settle::busy(
-            store,
-            &held,
-            "its process ended and it is not settled yet",
-        ));
-    }
+    record.require_settled()?;
     record
         .with(intent::FIELD, op.to_record().clone())
         .write(home)?;
@@ -268,18 +240,28 @@ pub fn mark(
     phase: &str,
     args: SdkValue,
 ) -> Result<Option<Op>> {
-    let op = Op::begin(name, phase, args)?;
-    let op = if name == COMPACT {
-        op.as_uncertain()
-    } else {
-        op
-    };
     let _store = store::lock(home, store)?;
     let record = StoreRecord::of(home, store)?;
-    if record.op().is_some() {
+    mark_locked(home, &record, name, phase, args)
+}
+
+/// The caller has already read the record under the Store lock.
+pub(crate) fn mark_locked(
+    home: &Path,
+    record: &StoreRecord,
+    name: &str,
+    phase: &str,
+    args: SdkValue,
+) -> Result<Option<Op>> {
+    let mut op = Op::begin(name, phase, args)?;
+    if name == COMPACT {
+        op = op.as_uncertain();
+    }
+    if record.has_intent() {
         return Ok(None);
     }
     record
+        .clone()
         .with(intent::FIELD, op.to_record().clone())
         .write(home)?;
     Ok(Some(op))
@@ -305,8 +287,15 @@ pub fn advance_stop(
     if op.phase() == phase {
         return Ok(());
     }
-    let next = op.clone().at(phase);
-    replace_stop(home, store, op.id(), Some(&next), stop)?;
+    let mut next = op.clone().at(phase);
+    if op.name() == MOVE && phase == "install" {
+        next = next.as_uncertain();
+    }
+    if matches!(op.name(), MOVE | RESTORE) {
+        replace_held(home, store, op, &next, stop)?;
+    } else {
+        replace_stop(home, store, op.id(), Some(&next), stop)?;
+    }
     *op = next;
     Ok(())
 }
@@ -360,6 +349,9 @@ pub(crate) fn finish_as_it_came(
     if record.op().is_none_or(|held| held.id() != op.id()) {
         return Ok(());
     }
+    if op.name() == RESTORE && record.field(intent::FIELD) != Some(op.to_record()) {
+        return Err(refused("Conflict", "restore ownership changed"));
+    }
     extra(record.finish_op(op.name())).write(home)
 }
 
@@ -381,8 +373,8 @@ pub(crate) fn ended_here(store: &str, op: &Op, result: Result<()>) -> Result<()>
 
 /// Ends active `op` on Store `store` after a refusal: `uncertain` leaves `op`
 /// unowned and uncertain; `"Stopped"` settles `op` (at `refusal`'s phase when
-/// present) into `last_op` (`"stopped"`); any other refusal drops `op` or
-/// restores `previous`. Applies `extra` under the Store's lock on definite
+/// present) into `last_op` (`"stopped"`); any other refusal drops `op`.
+/// Applies `extra` under the Store's lock on definite
 /// outcomes while `op.id()` still holds the record. Every end waits for the
 /// Store's lock as any record write does, bounded and never stopped (B6): a
 /// holder that keeps it for a moment no longer leaves the `op` owned by this
@@ -397,34 +389,48 @@ pub(crate) fn end_refusal(
     op: &Op,
     refusal: &SdkRefusal,
     uncertain: bool,
-    previous: Option<&Op>,
     extra: impl FnOnce(StoreRecord, &Op) -> StoreRecord,
 ) -> Result<()> {
+    end_refusal_at(home, store, op, None, refusal, uncertain, extra)
+}
+
+/// A move or remove can fail between recorded phases. Compare the actual
+/// marker under lock before recording the phase the caller reached.
+pub(crate) fn end_refusal_at(
+    home: &Path,
+    store: &str,
+    written: &Op,
+    phase: Option<&str>,
+    refusal: &SdkRefusal,
+    uncertain: bool,
+    extra: impl FnOnce(StoreRecord, &Op) -> StoreRecord,
+) -> Result<()> {
+    let expected = (phase.is_some() || written.name() == RESTORE).then_some(written);
+    let reached = phase.map(|p| written.clone().at(p));
+    let op = reached.as_ref().unwrap_or(written);
     if uncertain {
-        return leave(home, store, op, &refusal.message);
+        return leave_if(home, store, op, &refusal.message, expected);
     }
-    let stopped = (refusal.code == "Stopped").then(|| {
-        let phase = refusal
-            .detail
-            .get_text("phase")
-            .unwrap_or_else(|| op.phase());
-        op.clone().at(phase)
-    });
     let result = (|| {
         let _store = store::lock(home, store)?;
         let record = StoreRecord::of(home, store)?;
         if record.op().is_none_or(|held| held.id() != op.id()) {
             return Ok(());
         }
-        let target = stopped.as_ref().unwrap_or(op);
-        let next = match &stopped {
-            Some(stopped) => record.settle_op_as(stopped, "stopped", layerfs_home::disk::now_ms()),
-            None => match previous {
-                Some(prev) => record.with(intent::FIELD, prev.to_record().clone()),
-                None => record.without(intent::FIELD),
-            },
+        if expected.is_some_and(|held| record.field(intent::FIELD) != Some(held.to_record())) {
+            return Ok(());
+        }
+        let next = if refusal.code == "Stopped" {
+            let stopped = refusal.detail.get_text("phase").map(|p| op.clone().at(p));
+            let target = stopped.as_ref().unwrap_or(op);
+            extra(
+                record.settle_op_as(target, "stopped", layerfs_home::disk::now_ms()),
+                target,
+            )
+        } else {
+            extra(record.without(intent::FIELD), op)
         };
-        extra(next, target).write(home)
+        next.write(home)
     })();
     ended_here(store, op, result)
 }
@@ -432,22 +438,13 @@ pub(crate) fn end_refusal(
 /// Clears `last_op` on Store `store` when it names `call` and no operation
 /// holds the record.
 pub(crate) fn clear_last_op(home: &Path, store: &str, call: &str) -> Result<()> {
-    let initial = StoreRecord::of(home, store)?;
-    if initial
-        .field(store::LAST_OP)
-        .and_then(|v| v.get_text("name"))
-        != Some(call)
-    {
+    if !StoreRecord::of(home, store)?.last_op_is(call) {
         return Ok(());
     }
     let _store = store::lock(home, store)?;
     let record = StoreRecord::of(home, store)?;
-    if record.op().is_some() {
-        return Ok(());
-    }
-    let cleared = record.clone().clear_last_op_for(call);
-    if cleared.to_record() != record.to_record() {
-        cleared.write(home)?;
+    if !record.has_intent() && record.last_op_is(call) {
+        record.without(store::LAST_OP).write(home)?;
     }
     Ok(())
 }
@@ -462,20 +459,25 @@ pub(crate) fn clear_last_op(home: &Path, store: &str, call: &str) -> Result<()> 
 /// was not written, and the failure is answered as [`unended`] for the
 /// caller to carry beside its own answer (B6).
 pub fn leave(home: &Path, store: &str, op: &Op, message: &str) -> Result<()> {
+    let expected = (op.name() == RESTORE).then_some(op);
+    leave_if(home, store, op, message, expected)
+}
+
+fn leave_if(home: &Path, store: &str, op: &Op, message: &str, expected: Option<&Op>) -> Result<()> {
     let left = op.clone().as_uncertain().unowned();
-    let written = replace(home, store, op.id(), Some(&left));
-    match &written {
-        Ok(()) => left.log_uncertain(home, "store", store, message),
-        Err(cause) => left.log_uncertain(
-            home,
-            "store",
-            store,
-            &format!(
+    let written = replace_if(home, store, op.id(), Some(&left), None, expected);
+    let error;
+    let message = match &written {
+        Ok(()) => message,
+        Err(cause) => {
+            error = format!(
                 "{message}; the record could not be written: {}",
                 cause.message
-            ),
-        ),
-    }
+            );
+            &error
+        }
+    };
+    left.log_uncertain(home, "store", store, message);
     written.map_err(|cause| {
         op.end_in_process();
         unended(store, op, &cause)
@@ -498,9 +500,32 @@ pub fn replace_stop(
     op: Option<&Op>,
     stop: Option<&AtomicBool>,
 ) -> Result<()> {
+    replace_if(home, store, id, op, stop, None)
+}
+
+pub(crate) fn replace_held(
+    home: &Path,
+    store: &str,
+    written: &Op,
+    next: &Op,
+    stop: Option<&AtomicBool>,
+) -> Result<()> {
+    replace_if(home, store, written.id(), Some(next), stop, Some(written))
+}
+
+fn replace_if(
+    home: &Path,
+    store: &str,
+    id: &str,
+    op: Option<&Op>,
+    stop: Option<&AtomicBool>,
+    expected: Option<&Op>,
+) -> Result<()> {
     let _lock = store::lock_stoppable(home, store, stop)?;
     let record = StoreRecord::of(home, store)?;
-    if record.op().is_none_or(|held| held.id() != id) {
+    if record.op().is_none_or(|held| held.id() != id)
+        || expected.is_some_and(|held| record.field(intent::FIELD) != Some(held.to_record()))
+    {
         // A late clear or handoff rollback must leave the new owner alone.
         // A forward step needs proof that its recovery marker was written.
         if op.is_some_and(|next| next.id() == id) {

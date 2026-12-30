@@ -161,6 +161,7 @@ one short write through the Store's single writer and reads no tree.
 
 | Refusal | When | Next |
 | --- | --- | --- |
+| `Conflict` | `from`'s head or the project epoch changed during ancestry verification; no Branch was created | check the source before forking again |
 | `Exists` | the name is taken (raised `NameTaken`), a removed Branch's name included until compaction | `fix`: the same fork with `<name>-2` |
 | `InvalidInput` | `name` is `main` (raised `ReservedName`); a prefix that more than one Commit starts with (`matches`) | |
 | `NotFound` | `from` names no Branch or Commit; `--at` is not in `from`'s history | |
@@ -235,7 +236,9 @@ the final publish holds it.
 | `Exists` | the `--into` name is taken | `fix`: the same merge with `--into <into>-2` |
 | `InvalidInput` | merging into `main` without `--into`; the sides share no history (raised `NoMergeBase`); a bad `--units`; an ambiguous prefix (`matches`) | |
 | `NotFound` | `branch` or `from` is missing | |
-| `Failed` | a Store without merge scratch, or another failure that ran once | |
+| `Busy`, `Capacity` | the Store was busy or full before the head moved: nothing is changed | merge again |
+| `Failed` | a Store without merge scratch, or another failure before the head moved, a lost reply to a write of the merged tree included: nothing is changed | |
+| `Unknown` | the reply to the write that moves the head was lost, or to one of the two writes around it that register and release the call's own `gc_intent` row | `branch get` says whether it moved |
 
 Run on macOS (`macos-host`) with a debug build:
 
@@ -308,7 +311,8 @@ main` shows between the new head and `base`. `--expected C` refuses
 | `Conflict` | `main` gained a publication since the fork (without `--force`), or `main`'s head is not `--expected`; `commit` names `main`'s head; or, for a new Layer, the publication's own admission label is no longer live (`holder label is gone`; nothing written) | merge `main` in and publish again, or `--force`; the call again |
 | `NotFound` | the Branch is missing or is `main`; it has no Commit; `--at` is not in its history (raised `NoCommit`, `NotInHistory`) | |
 | `InvalidInput` | an ambiguous prefix (`matches`) | |
-| `Unknown` | the reply was lost | publish the same Commit again: it answers `unchanged` if it landed |
+| `Busy`, `Capacity`, `Failed` | the Store refused a step before `main` moved: nothing is changed | publish again |
+| `Unknown` | the reply to the write that moves `main` was lost, or to one of the two writes around it that register and release the call's own `gc_intent` row | publish the same Commit again: it answers `unchanged` if it landed |
 
 Run on macOS (`macos-host`) with a debug build:
 

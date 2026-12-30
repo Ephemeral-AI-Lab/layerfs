@@ -49,7 +49,7 @@ const SHARE: &str = "gc_epoch_share";
 pub(crate) const HOLDER_GONE: HistoryError = HistoryError::Conflict("holder label is gone");
 
 /// The epoch one writer observed when its write transaction opened.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) struct Fence {
     stack: LayerStackId,
     epoch: i64,

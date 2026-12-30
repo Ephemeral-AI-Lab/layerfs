@@ -1,9 +1,9 @@
 //! Exact known control results and explicitly scoped status observations.
 use crate::{
     daemon::{
-        forced::{facts, forced, knowledge, put_facts, put_forced, put_knowledge},
+        forced::{forced, knowledge, put_forced, put_knowledge},
         history::*,
-        mount::{custody, mount, put_custody, put_mount, put_ready, ready},
+        mount::{mount, put_mount, put_ready, ready},
     },
     daemon::{
         Activity, Answer, ControlCode, ControlRefusal, LocalObservation, Reply, WorkspaceStatus,
@@ -100,10 +100,6 @@ impl Answer {
                 out.byte(4)?;
                 put_token(&mut out, *token)?;
             }
-            Reply::Dirty(value) => {
-                out.byte(22)?;
-                crate::daemon::unmount::put_dirty(&mut out, value)?;
-            }
             Reply::Refused(value) => {
                 out.byte(7)?;
                 put_refusal(&mut out, value)?;
@@ -118,16 +114,6 @@ impl Answer {
                 out.byte(u8::from(value.kernel.is_some()))?;
                 if let Some(mount) = &value.kernel {
                     put_mount(&mut out, mount)?;
-                }
-            }
-            Reply::Retained(value) => {
-                // As for status: the original record keeps its tag, and forced
-                // facts follow the same body (which ends in `force_admitted`,
-                // #1242) under their own tag.
-                out.byte(if value.forced.is_some() { 15 } else { 12 })?;
-                put_custody(&mut out, value)?;
-                if let Some(facts) = &value.forced {
-                    put_facts(&mut out, facts)?;
                 }
             }
             Reply::ForceUnmounted(value) => {
@@ -179,7 +165,6 @@ impl Answer {
             28 => Reply::UnmountPending(token(&mut input)?, knowledge(&mut input)?),
             25 => Reply::UnmountedWithCommit(token(&mut input)?, knowledge(&mut input)?),
             24 => Reply::Drained(token(&mut input)?),
-            22 => Reply::Dirty(Box::new(crate::daemon::unmount::dirty(&mut input)?)),
             7 => Reply::Refused(refusal(&mut input)?),
             10 => Reply::Ready(Box::new(ready(&mut input)?)),
             11 => {
@@ -189,13 +174,8 @@ impl Answer {
                 }
                 Reply::Located(Box::new(value))
             }
-            12 => Reply::Retained(Box::new(custody(&mut input, false)?)),
+            // Tags 12 and 15 are retired. Never reinterpret an old teardown reply.
             14 => Reply::ForceUnmounted(Box::new(forced(&mut input)?)),
-            15 => {
-                let mut value = custody(&mut input, true)?;
-                value.forced = Some(facts(&mut input)?);
-                Reply::Retained(Box::new(value))
-            }
             _ => return Err(ControlError("control reply")),
         };
         input.finish()?;

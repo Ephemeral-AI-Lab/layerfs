@@ -18,8 +18,19 @@ use std::{
     time::Duration,
 };
 
+/// The fold-back takes a few milliseconds, so on a busy machine X may publish
+/// nothing meanwhile: then once more, with everything new.
 #[test]
 fn foldback_against_commit_stream() {
+    assert!(
+        (0..6).any(|_| the_head_moved_during_the_foldback()),
+        "NOT_REACHED: the head did not move during the fold-back"
+    );
+}
+
+/// One fold-back beside X's stream, checked in full. Answers whether X
+/// published during it.
+fn the_head_moved_during_the_foldback() -> bool {
     let rig = rig::Rig::built("wb4-stream", crate::base);
     let b = rig.mount(2);
     let prepare = |root: &Path, n: usize| {
@@ -88,9 +99,6 @@ fn foldback_against_commit_stream() {
         conflict_of(&done),
         published.load(Ordering::SeqCst)
     );
-    if during == 0 {
-        problems.push("NOT_REACHED: the head did not move during the fold-back".to_owned());
-    }
     if !clean(&done) {
         problems.push(format!(
             "fold-back Commit: {answers:?} {:?}",
@@ -124,4 +132,5 @@ fn foldback_against_commit_stream() {
     rig.harness.unmount(&b);
     rig.finish();
     assert!(problems.is_empty(), "s9: {problems:#?}");
+    during > 0
 }

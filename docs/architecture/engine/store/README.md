@@ -80,7 +80,7 @@ except the statements PostgreSQL replaces
 | Catalog call | One write transaction does | Refusals and outcomes | Source |
 | --- | --- | --- | --- |
 | `initialize_layerstack` | Insert the stack and its genesis Layer | name or identity taken: `Integrity` | [`layerstack.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/layerstack.rs) |
-| `fork` | Insert one Branch row at a Layer, or at a Commit on the source Branch's first-parent chain; nothing is copied | Commit not in history: `NotInHistory` | [`branch.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/branch.rs) |
+| `fork` | Insert one Branch row at a Layer, or at a Commit in the source Branch's history (head, same-run, absorption and first-parent checks in the write transaction; unpublished non-first-parent DAG verification runs in a read transaction without holding the writer lane and revalidates the head and epoch); nothing is copied | Commit not in history: `NotInHistory`; concurrent head or epoch change during ancestry verification: `Conflict` | [`branch.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/branch.rs), [`catalog.rs`](../../../../engine/crates/layerfs-persistence/src/history/catalog.rs) |
 | `commit_branch` | Check the expected head and base (and `required_head`), insert or verify the Commit, record its lineage, advance the Branch from the head it read | moved head: `HeadMoved` unless `force` with the same base; another `required_head`, or an advance that matches no row: `HeadMoved`; same root: `UpToDate` | [`commit.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/commit.rs) |
 | `add_layer`, `add_layer_with_root` | Publish a Branch Commit as a Layer on the stack head and record the Layers it overwrote. The prepared root can differ from the source Commit in file mtimes. | `HeadMoved`, `StackMoved`, `BaseMismatch`; outcomes `UpToDate`, `NoChanges` | [`layerstack.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/layerstack.rs) |
 | `merge_branch` | Check both sides still sit at the merged nodes, then insert a new Branch: a fast-forward to a Layer or Commit, or a merge Commit with `second_parent` | moved side: `StackMoved` / `HeadMoved` | [`merge.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/merge.rs) |
@@ -124,6 +124,26 @@ one statement. Work that grows with the Commit runs before the lane
 ([`run.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/run.rs)).
 `fork`, `merge_branch` and `add_layer` check their expected heads inside their
 own write transaction, which the one writer already orders.
+
+### Counting a saved tree and its new names
+
+After the Save is finished, the new tree's logical size and new names are taken
+from what changed since a root whose size is known. The usual Commit has both
+from its own construction and compares no trees. Two finished trees are compared
+by a Branch merge, and by a Commit whose construction does not have exactly those
+two roots: it merged with a head that moved, or hidden paths were taken out of
+its tree.
+
+The comparison is one walk
+([`changes::between`](../../../../engine/crates/layerfs-store-service/src/store/changes.rs)):
+it counts the logical bytes, with file lengths from the Store catalogue, and
+notes the directories whose listing changed. The binding hints are then read
+from those directories (`record_directory_bindings`), and only a change of more
+directories than Content retains is walked a second time. A Branch merge compares
+the left side's stored root, which the known size and the recorded names belong
+to, with the merged, stamped root, also when `units` took the other side's copy
+of a folder or a hidden path left that side first. Equal roots add nothing and
+read nothing.
 
 ### Merge records
 

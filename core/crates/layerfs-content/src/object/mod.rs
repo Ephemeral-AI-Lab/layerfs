@@ -17,6 +17,7 @@ mod verified;
 
 pub use super::verify::decode::decode_references;
 pub use crate::policy::{MAX_CANONICAL_OBJECT_BYTES, MAX_OBJECT_FIELD_BYTES};
+pub(crate) use access::{checked_shared_batch, single_reply};
 pub use access::{
     default_verified_fallbacks, deferred, lengths_known_or_asked, verify_default_fallback,
     AheadBatch, AheadResult, AuthenticatedObjects, DeferredError, SharedSlice,

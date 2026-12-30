@@ -398,7 +398,7 @@ fn three_layer_orphan_composition_preserves_cutoffs_and_an_independent_pre_unlin
 }
 
 #[test]
-fn a_last_release_under_a_generation_hold_parks_the_layer_for_the_queue() {
+fn a_last_release_under_a_generation_hold_queues_all_layers() {
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([152; 32]).unwrap();
@@ -427,15 +427,14 @@ fn a_last_release_under_a_generation_hold_parks_the_layer_for_the_queue() {
     db.reply_attempted(p).unwrap();
     let counts = || db.resources().unwrap().counts;
     let (cells, queued) = (counts().payload_cells, counts().maintenance_targets);
-    // Two whole cells in one row and the tail in another.
+    // Two whole cells in one row and the tail in another; held files queue no
+    // sweep until their last reference leaves.
     assert_eq!(
         (db.resources().unwrap().open.orphan_files, cells, queued),
-        (1, 2, 1)
+        (1, 2, 0)
     );
 
-    // The last reference leaves with no owner step in between. Its job
-    // releases both lower layers and deletes the orphan and its queued
-    // item; the held layer keeps its cells and is parked, not ready.
+    // The last close queues every layer while the entire queue is held.
     kernel_close_open_file(&db, open).unwrap();
     let after = counts();
     assert_eq!(
@@ -445,15 +444,14 @@ fn a_last_release_under_a_generation_hold_parks_the_layer_for_the_queue() {
             after.maintenance_targets,
             after.ready_targets
         ),
-        (0, 2, 1, 0)
+        (0, 2, 3, 0)
     );
     assert_eq!(db.maintain(MaintenanceCursor::default()).unwrap(), None);
     assert!(!db.maintenance_pending());
     let p = db.read_captured(reader, 7, 0, 131072).unwrap().unwrap();
     assert_eq!(p.data, sealed);
 
-    // The generation's release wakes the parked retirement and the queue
-    // finishes it.
+    // The queue resumes after both release.
     db.resolve_failed_capture(capture).unwrap();
     db.release_captured_reader(reader).unwrap();
     maintain(&db);
@@ -564,17 +562,14 @@ fn inode_reads_probe_the_orphan_domain_only_while_an_orphan_exists() {
 }
 
 #[test]
-fn a_closed_workspace_keeps_its_last_orphan_for_file_disposal() {
+fn a_closed_workspace_keeps_its_last_file_sweep_for_file_disposal() {
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([146; 32]).unwrap();
     let source = db.acquire_base_source(1).unwrap();
-    // More cells than the one page its last owner's release drops itself:
-    // rows of eight and six cells are exactly that page, and one more row.
-    const SIZE: u64 = 15 * 4096;
+    const SIZE: u64 = 4 * RUN_BYTES as u64;
     let mut file = File::new(&db, source, 7, Vec::new());
-    file.write(0, &pattern(14 * 4096, 3));
-    file.write(14 * 4096, &pattern(4096, 4));
+    file.write(0, &pattern(SIZE as usize, 3));
     let open = kernel_open_file(&db, 1, &file.inode(SIZE), true);
     let mut removed = file.inode(SIZE);
     removed.nlink = 0;
@@ -589,16 +584,15 @@ fn a_closed_workspace_keeps_its_last_orphan_for_file_disposal() {
         .unwrap();
     db.reply_attempted(publication).unwrap();
 
-    // The Workspace closes and its last owner leaves with no live
-    // maintenance turn in between. The release drops one page and leaves
-    // the orphan: terminal reclamation deletes the orphan row, after the
-    // namespace's inode rows.
     let mount = db.retained_kernel_mount().unwrap().unwrap();
     db.close().unwrap();
     db.release_base_source(source).unwrap();
     kernel_close_open_file(&db, open).unwrap();
     db.revoke_kernel_mount(mount).unwrap();
-    assert_eq!(db.resources().unwrap().open.orphan_files, 1);
+    let now = db.resources().unwrap();
+    assert_eq!(now.open.orphan_files, 0);
+    assert!(now.counts.maintenance_targets > 0);
+    assert!(now.counts.payload_cells > 0);
     assert_eq!(db.cleanup_state().unwrap(), CleanupState::Queued);
     db.close_database().unwrap();
 }
@@ -965,7 +959,7 @@ fn deferred_orphan_unlink_then_open_read_and_forget_after_materialize() {
     );
     assert_eq!(db.resources().unwrap().counts.maintenance_targets, 0);
 
-    // Open through held lookup -> materializes generation=-1 and queues ORPHAN.
+    // Open through held lookup -> materializes generation=-1.
     let open_obs = db.open_kernel_visit(mount, 1, 10, false, |rows, _| {
         let seen = rows.inode(10)?.expect("deferred orphan visible to open");
         assert_eq!(seen.nlink, 0);
@@ -983,7 +977,7 @@ fn deferred_orphan_unlink_then_open_read_and_forget_after_materialize() {
         before_inodes + 1,
         "open must materialize generation=-1 row"
     );
-    assert_eq!(db.resources().unwrap().counts.maintenance_targets, 1);
+    assert_eq!(db.resources().unwrap().counts.maintenance_targets, 0);
 
     // Read through descriptor gets the exact written bytes.
     let (_, local) = db
@@ -1346,7 +1340,7 @@ fn deferred_orphan_cap_overflow_and_mixed_forgets_match_main_counts() {
     assert_eq!(mid.open.orphan_files, total);
     assert_eq!(
         mid.counts.maintenance_targets, 0,
-        "overflow lookup-only orphans must not enqueue ORPHAN (byte-identical to main)"
+        "overflow lookup-only orphans queue no cleanup item"
     );
     // Every unlink writes an active tombstone. Only overflow writes a
     // generation=-1 inode row while the lookups remain held.

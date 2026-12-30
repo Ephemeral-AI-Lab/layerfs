@@ -2,69 +2,53 @@
 //! the hidden sibling staging folder that becomes it by one rename.
 use crate::admin::record::store::StoreRecord;
 use crate::data::project::init::staged;
+use crate::Result;
 use layerfs_home::disk::{self, paths};
 use layerfs_home::json;
 use layerfs_home::lock::flock;
 use layerfs_home::record::process;
-use layerfs_home::reply::outcome::{failed, refused};
-use layerfs_protocol::sdk::{hex, SdkRefusal, SdkValue};
+use layerfs_home::reply::outcome::{exists, failed, invalid_input, not_found, refused};
+use layerfs_protocol::sdk::{hex, SdkValue};
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
-type Result<T> = std::result::Result<T, SdkRefusal>;
-
 /// Checks `destination` on the caller's host before reaching the Store or
 /// creating any staging directory.
 pub(super) fn check_destination(home: &Path, text: &str) -> Result<PathBuf> {
     let dest = PathBuf::from(text);
     if !dest.is_absolute() {
-        return Err(refused(
-            "InvalidInput",
-            "the destination must be an absolute path",
-        ));
+        return Err(invalid_input("the destination must be an absolute path"));
     }
     if dest
         .components()
         .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
     {
-        return Err(refused(
-            "InvalidInput",
-            format!(
-                "destination {} must not contain `.` or `..` components",
-                dest.display()
-            ),
-        ));
+        return Err(invalid_input(format!(
+            "destination {} must not contain `.` or `..` components",
+            dest.display()
+        )));
     }
     let Some(parent) = dest.parent() else {
-        return Err(refused(
-            "InvalidInput",
-            format!(
-                "destination {} must name a directory path with a parent",
-                dest.display()
-            ),
-        ));
+        return Err(invalid_input(format!(
+            "destination {} must name a directory path with a parent",
+            dest.display()
+        )));
     };
     if dest.file_name().is_none() {
-        return Err(refused(
-            "InvalidInput",
-            format!(
-                "destination {} must name a directory, not the filesystem root",
-                dest.display()
-            ),
-        ));
+        return Err(invalid_input(format!(
+            "destination {} must name a directory, not the filesystem root",
+            dest.display()
+        )));
     }
     if overlaps_home(home, &dest, parent) {
-        return Err(refused(
-            "InvalidInput",
-            format!(
-                "destination {} is inside the Store home ({})",
-                dest.display(),
-                home.display()
-            ),
-        ));
+        return Err(invalid_input(format!(
+            "destination {} is inside the Store home ({})",
+            dest.display(),
+            home.display()
+        )));
     }
     check_destination_state(&dest, parent)?;
     Ok(dest)
@@ -94,13 +78,10 @@ pub(super) fn check_entry_destination(dest: &Path) -> Result<()> {
     match fs::symlink_metadata(dest) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(failed(e)),
-        Ok(_) => Err(refused(
-            "Exists",
-            format!(
-                "destination {} exists: exporting a file or symlink needs an absent destination",
-                dest.display()
-            ),
-        )),
+        Ok(_) => Err(exists(format!(
+            "destination {} exists: exporting a file or symlink needs an absent destination",
+            dest.display()
+        ))),
     }
 }
 
@@ -110,16 +91,13 @@ pub(super) fn check_destination_state(dest: &Path, parent: &Path) -> Result<()> 
     match fs::symlink_metadata(dest) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(refused(
-                    "Exists",
-                    format!(
-                        "destination {} already exists and is not a directory",
-                        dest.display()
-                    ),
-                ));
+                return Err(exists(format!(
+                    "destination {} already exists and is not a directory",
+                    dest.display()
+                )));
             }
-            let mut entries = fs::read_dir(dest)
-                .map_err(|e| refused("Failed", format!("{}: {e}", dest.display())))?;
+            let mut entries =
+                fs::read_dir(dest).map_err(|e| failed(format_args!("{}: {e}", dest.display())))?;
             if entries.next().transpose().map_err(failed)?.is_some() {
                 return Err(refused(
                     "NotEmpty",
@@ -129,7 +107,7 @@ pub(super) fn check_destination_state(dest: &Path, parent: &Path) -> Result<()> 
             check_parent_is_real_dir(parent)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => check_parent_is_real_dir(parent),
-        Err(e) => Err(refused("Failed", format!("{}: {e}", dest.display()))),
+        Err(e) => Err(failed(format_args!("{}: {e}", dest.display()))),
     }
 }
 
@@ -137,15 +115,12 @@ fn check_parent_is_real_dir(parent: &Path) -> Result<()> {
     let meta = match fs::metadata(parent) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(refused(
-                "NotFound",
-                format!(
-                    "destination parent directory {} does not exist",
-                    parent.display()
-                ),
-            ))
+            return Err(not_found(format!(
+                "destination parent directory {} does not exist",
+                parent.display()
+            )))
         }
-        Err(e) => return Err(refused("Failed", format!("{}: {e}", parent.display()))),
+        Err(e) => return Err(failed(format_args!("{}: {e}", parent.display()))),
     };
     if !meta.is_dir() {
         return Err(refused(
@@ -189,7 +164,7 @@ impl StagingGuard {
     pub(super) fn create(owner: StagingOwner<'_>, dest: &Path) -> Result<Self> {
         let parent = dest
             .parent()
-            .ok_or_else(|| refused("InvalidInput", "destination has no parent"))?;
+            .ok_or_else(|| invalid_input("destination has no parent"))?;
         let random = layerfs_home::record::token::random()?;
         let id = hex(&random[..8]);
         let staging = parent.join(format!("{STAGING_PREFIX}{id}"));
@@ -237,7 +212,7 @@ impl StagingGuard {
             .ok_or_else(|| {
                 let _ = fs::remove_file(&tmp_path);
                 flock::unlock(&lock_file);
-                refused("InvalidInput", "staging path is not valid UTF-8")
+                invalid_input("staging path is not valid UTF-8")
             })?
             .to_owned();
         let mut entry = staging_record(owner.store, owner.binding, &staging_text, None);
@@ -288,7 +263,7 @@ impl StagingGuard {
     pub(super) fn publish(mut self, dest: &Path) -> Result<()> {
         let parent = dest
             .parent()
-            .ok_or_else(|| refused("InvalidInput", "destination has no parent"))?;
+            .ok_or_else(|| invalid_input("destination has no parent"))?;
         check_destination_state(dest, parent)?;
         // macOS refuses (EACCES) to rename a folder its owner cannot write
         // onto an existing empty folder, as a read-only root (an exported
@@ -316,13 +291,10 @@ impl StagingGuard {
         self.release_tracking();
         if lend {
             fs::set_permissions(dest, fs::Permissions::from_mode(mode)).map_err(|e| {
-                refused(
-                    "Failed",
-                    format!(
-                        "{} is in place but its mode was not restored: {e}",
-                        dest.display()
-                    ),
-                )
+                failed(format_args!(
+                    "{} is in place but its mode was not restored: {e}",
+                    dest.display()
+                ))
             })?;
         }
         Ok(())

@@ -12,17 +12,16 @@
 
 use layerfs_telemetry::timer::{Active, TimingScope};
 
+use super::assignment::{self, Query, Slot};
 use super::rows::{PlanCounts, PlanRows};
-use super::spill::{single, Spill, ASSIGNED, FRESH, VALUE};
+use super::spill::{single, Spill, FRESH, VALUE};
 use crate::compare::tree::same_value;
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::construction::operation::update_filesystem_streamed_backed;
 use crate::filesystem::tree::entries::EntryFacts;
 use crate::filesystem::{FilesystemObjects, FilesystemRootId};
 use crate::merge::decide::entries::Resolver;
-use crate::object::inode_leaf::{
-    decode_inode_value, encode_inode_value, InodeValue, INODE_VALUE_BYTES,
-};
+use crate::object::inode_leaf::{decode_inode_value, encode_inode_value, InodeValue};
 use crate::policy::{ConstructionCapacities, ConstructionPolicy};
 
 /// Construction inputs of the merged files and root.
@@ -114,19 +113,6 @@ pub(crate) fn finish(
         .root)
 }
 
-fn assigned_entries(bytes: &[u8]) -> ContentResult<Vec<(InodeValue, u64)>> {
-    bytes
-        .chunks(INODE_VALUE_BYTES + 8)
-        .map(|chunk| {
-            if chunk.len() != INODE_VALUE_BYTES + 8 {
-                return Err(ContentError::InvalidRecord("merge assignment"));
-            }
-            let serial = u64::from_be_bytes(chunk[..8].try_into().expect("eight bytes"));
-            Ok((decode_inode_value(&chunk[8..])?, serial))
-        })
-        .collect()
-}
-
 impl Plan<'_, '_> {
     /// Final value of a serial.
     pub(crate) fn value(&mut self, serial: u64, value: InodeValue) -> ContentResult<()> {
@@ -161,8 +147,7 @@ impl Plan<'_, '_> {
             };
             after = Some(*last);
             for key in keys {
-                self.spill
-                    .replace(FRESH, key, Vec::new(), rank.to_be_bytes().to_vec())?;
+                self.spill.set_rank(key, rank)?;
                 rank += 1;
             }
         }
@@ -179,22 +164,16 @@ impl Plan<'_, '_> {
         here: Option<EntryFacts>,
     ) -> ContentResult<u64> {
         let source = like.serial;
-        let stored = if self.assigned.may_hold(source) {
-            self.spill.get(ASSIGNED, single(source))?
-        } else {
-            None
-        };
-        let given = stored
-            .as_deref()
-            .map(assigned_entries)
-            .transpose()?
-            .unwrap_or_default();
-        if let Some((_, serial)) = given.iter().find(|(held, _)| same_value(held, &value)) {
-            return Ok(*serial);
+        let mut slot = Slot::default();
+        if self.assigned.may_hold(source) {
+            if let Some(serial) =
+                assignment::find(self.spill, source, Query::Value(&value, &mut slot))?
+            {
+                return Ok(serial);
+            }
         }
-        let first = given.is_empty();
         let serial = match resolver.value(into, source)? {
-            _ if !first => None,
+            _ if !slot.first() => None,
             // `from` binds the file at other names too, which keep its own
             // value: the value written here is another file.
             None if like.value.namespace_ref_count > 1 => None,
@@ -203,7 +182,7 @@ impl Plan<'_, '_> {
                 Some(source)
             }
             Some(held) if same_value(&held, &value) => {
-                self.record(source, stored, value, source)?;
+                self.record(source, slot, value, source)?;
                 return Ok(source);
             }
             Some(held)
@@ -228,7 +207,7 @@ impl Plan<'_, '_> {
             }
         };
         self.value(serial, value)?;
-        self.record(source, stored, value, serial)?;
+        self.record(source, slot, value, serial)?;
         Ok(serial)
     }
 
@@ -237,9 +216,7 @@ impl Plan<'_, '_> {
         if !self.assigned.may_hold(serial) {
             return Ok(false);
         }
-        let given = self.spill.get(ASSIGNED, single(serial))?;
-        let given = given.as_deref().map(assigned_entries).transpose()?;
-        Ok(given.is_some_and(|given| given.iter().any(|(_, held)| *held == serial)))
+        Ok(assignment::find(self.spill, serial, Query::Source)?.is_some())
     }
 
     /// True when the plan holds a final value for `serial`.
@@ -249,25 +226,19 @@ impl Plan<'_, '_> {
 
     /// The final value the plan holds for `serial`.
     pub(crate) fn planned(&self, serial: u64) -> ContentResult<Option<InodeValue>> {
-        let bytes = self.spill.get(VALUE, single(serial))?;
-        bytes.map(|bytes| decode_inode_value(&bytes)).transpose()
+        self.spill
+            .read(VALUE, single(serial), |bytes| decode_inode_value(&bytes))
     }
 
     /// Adds one assignment to a source serial's record.
     fn record(
         &mut self,
         source: u64,
-        stored: Option<Vec<u8>>,
+        slot: Slot,
         value: InodeValue,
         serial: u64,
     ) -> ContentResult<()> {
         self.assigned.add(source);
-        let mut bytes = stored.clone().unwrap_or_default();
-        bytes.extend_from_slice(&serial.to_be_bytes());
-        bytes.extend_from_slice(&encode_inode_value(value));
-        match stored {
-            None => self.spill.insert(ASSIGNED, single(source), bytes),
-            Some(old) => self.spill.replace(ASSIGNED, single(source), old, bytes),
-        }
+        slot.append(self.spill, source, value, serial)
     }
 }

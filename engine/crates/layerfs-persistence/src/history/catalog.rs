@@ -41,7 +41,10 @@ impl HistoryProvider {
                     name,
                     source: ForkSource::Layer(stack.head_layer),
                 },
-            )?;
+                None,
+            )?
+            .break_value()
+            .ok_or(HistoryError::Integrity("genesis fork"))?;
             Ok((stack, first))
         })
     }
@@ -437,7 +440,23 @@ impl HistoryCatalog for HistoryProvider {
     }
 
     fn fork(&self, request: &ForkRequest) -> HistoryResult<BranchSnapshot> {
-        self.write(|tx| branch::fork(tx, request))
+        let proof = match self.write(|tx| branch::fork(tx, request, None))? {
+            std::ops::ControlFlow::Break(snapshot) => return Ok(snapshot),
+            std::ops::ControlFlow::Continue(proof) => proof,
+        };
+        let ForkSource::Commit { commit, .. } = request.source else {
+            return Err(HistoryError::Integrity("fork source"));
+        };
+        // The first transaction wrote no Branch. Check merge ancestry once
+        // outside the writer lane, then insert only against the same source.
+        if !self.is_ancestor(NodeId::Commit(commit), NodeId::Commit(proof.0))? {
+            return Err(HistoryError::NotInHistory("Commit"));
+        }
+        self.write(|tx| {
+            branch::fork(tx, request, Some(proof))?
+                .break_value()
+                .ok_or(HistoryError::Integrity("fork proof"))
+        })
     }
 
     fn mark_stack_deleted(&self, stack: LayerStackId, deleted_ms: i64) -> HistoryResult<()> {

@@ -138,7 +138,7 @@ fn connection_checks_leave_pending_maintenance_alone() {
         ("id", t("pending")),
         ("name", t("store.upgrade")),
         ("phase", t("check")),
-        ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+        ("owner", SdkValue::map([("pid", SdkValue::Int(99_999_999))])),
         ("args", SdkValue::Null),
         ("started", SdkValue::Int(1)),
         ("updated", SdkValue::Int(1)),

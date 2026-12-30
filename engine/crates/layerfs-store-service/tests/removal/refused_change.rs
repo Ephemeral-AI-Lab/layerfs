@@ -6,7 +6,7 @@ use crate::admission::fault::forward;
 use crate::installed;
 use crate::support::{write, Fixture};
 use layerfs_content::ObjectId;
-use layerfs_history::records::GcScopeKind;
+use layerfs_history::records::{GcIntent, GcScopeKind};
 use layerfs_history::*;
 use layerfs_persistence::SqliteHandles;
 use layerfs_protocol::sdk::{SdkCall, SdkRefusal, SdkValue};
@@ -23,14 +23,37 @@ use layerfs_store_service::telemetry::{mark_phases, Recording};
 use layerfs_store_service::{lookup, Owner, OwnerConfig, OwnerError};
 use nix::sys::resource::{getrlimit, setrlimit, Resource};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 type Answer<T> = Result<T, PersistenceError>;
 
-/// A reader's objects, each locate refused `Busy` while `fail` is set.
+/// Objects whose calls of one kind are refused.
 struct Failing {
     inner: Arc<dyn PackPersistence>,
-    fail: Arc<AtomicBool>,
+    fault: Fault,
+}
+
+enum Fault {
+    /// Each locate is refused `Busy` while the flag is set.
+    BusyWhile(Arc<AtomicBool>),
+    /// The call with this number is refused `Busy`; the counter goes on.
+    BusyAt(usize, Arc<AtomicUsize>),
+    /// Each locate is refused.
+    Lookup(PersistenceError),
+    /// Each write of objects is refused.
+    Write(PersistenceError),
+}
+
+impl Failing {
+    /// Counts one call, and refuses it if it is the one.
+    fn count(&self) -> Answer<()> {
+        match &self.fault {
+            Fault::BusyAt(at, met) if met.fetch_add(1, Ordering::SeqCst) == *at => {
+                Err(PersistenceError::Busy)
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 impl PackPersistence for Failing {
@@ -38,12 +61,18 @@ impl PackPersistence for Failing {
         self.inner.policy()
     }
     fn locate(&self, ids: &[ObjectId], out: &mut Vec<LocatedObject>) -> Answer<()> {
-        if self.fail.load(Ordering::SeqCst) {
-            return Err(PersistenceError::Busy);
+        self.count()?;
+        match &self.fault {
+            Fault::BusyWhile(fail) if fail.load(Ordering::SeqCst) => {
+                return Err(PersistenceError::Busy)
+            }
+            Fault::Lookup(error) => return Err(error.clone()),
+            _ => {}
         }
         self.inner.locate(ids, out)
     }
     fn read_packs(&self, ids: &[i64], out: &mut Vec<PersistedPack>) -> Answer<()> {
+        self.count()?;
         self.inner.read_packs(ids, out)
     }
     fn read_pack_selection(
@@ -51,32 +80,52 @@ impl PackPersistence for Failing {
         id: i64,
         plan: &mut dyn PackReadPlan,
     ) -> Answer<PersistedPackRead> {
+        self.count()?;
         self.inner.read_pack_selection(id, plan)
     }
     fn read_scoped_pack(&self, id: i64, plan: &mut dyn PackReadPlan) -> Answer<AcquiredPackRead> {
+        self.count()?;
         self.inner.read_scoped_pack(id, plan)
     }
     fn inode_values(&self, ordinals: &[u32], out: &mut Vec<InodeValueRow>) -> Answer<()> {
+        self.count()?;
         self.inner.inode_values(ordinals, out)
     }
     fn signatures(&self, out: &mut Vec<SignatureRow>) -> Answer<()> {
+        self.count()?;
         self.inner.signatures(out)
     }
     fn reserve(&self, request: Reserve) -> Answer<Reserved> {
+        self.count()?;
         self.inner.reserve(request)
     }
     fn publish(&self, batch: &Publication) -> Answer<Published> {
+        self.count()?;
+        if let Fault::Write(error) = &self.fault {
+            return Err(error.clone());
+        }
         self.inner.publish(batch)
     }
 }
 
 /// A reader's history, whose read of a project's path markers is refused
 /// `Busy` while `fail` is set, and whose read of the markers a bind needs is
-/// refused while `bind` is.
+/// refused while `bind` is. A writer's moves of a head land, and with
+/// `lost` their reply is lost.
 struct FailingHistory {
     inner: Arc<dyn HistoryCatalog>,
     fail: Arc<AtomicBool>,
     bind: Arc<AtomicBool>,
+    lost: bool,
+}
+
+impl FailingHistory {
+    fn moved<T>(&self, answer: HistoryResult<T>) -> HistoryResult<T> {
+        match self.lost {
+            true => answer.and(Err(HistoryError::UnknownOutcome)),
+            false => answer,
+        }
+    }
 }
 
 impl HistoryCatalog for FailingHistory {
@@ -98,9 +147,25 @@ impl HistoryCatalog for FailingHistory {
         is_ancestor(ancestor: NodeId, descendant: NodeId) -> HistoryResult<bool>;
         commit_branch(request: &CommitRequest) -> HistoryResult<CommitOutcome>;
         add_layer(request: &AddLayerRequest) -> HistoryResult<AddLayerOutcome>;
-        merge_branch(request: &BranchMergeRequest) -> HistoryResult<BranchSnapshot>;
+        published_layer(branch: BranchId, commit: CommitId) -> HistoryResult<Option<LayerId>>;
         reserve_inodes(request: &ReserveRequest) -> HistoryResult<Reservation>;
         node_history_serial(node: NodeId) -> HistoryResult<Option<u64>>;
+    }
+
+    fn merge_branch(&self, request: &BranchMergeRequest) -> HistoryResult<BranchSnapshot> {
+        self.moved(self.inner.merge_branch(request))
+    }
+
+    fn merge_into_branch(&self, request: &BranchMergeRequest) -> HistoryResult<BranchSnapshot> {
+        self.moved(self.inner.merge_into_branch(request))
+    }
+
+    fn add_layer_with_root(
+        &self,
+        request: &AddLayerRequest,
+        root: ObjectId,
+    ) -> HistoryResult<AddLayerOutcome> {
+        self.moved(self.inner.add_layer_with_root(request, root))
     }
 
     fn node_path_removals(
@@ -122,6 +187,130 @@ impl HistoryCatalog for FailingHistory {
     }
 }
 
+/// Which call of a Store's history is refused, counted from now, and how.
+#[derive(Default)]
+struct Nth(Mutex<Option<(usize, HistoryError)>>);
+
+impl Nth {
+    fn set(&self, at: usize, error: HistoryError) {
+        *self.0.lock().unwrap() = Some((at, error));
+    }
+
+    /// Refuses the call whose turn it is.
+    fn meet(&self) -> HistoryResult<()> {
+        let mut next = self.0.lock().unwrap();
+        match next.take() {
+            Some((0, error)) => return Err(error),
+            Some((left, error)) => *next = Some((left - 1, error)),
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// Whether the call was made. Refuses none from here on.
+    fn met(&self) -> bool {
+        self.0.lock().unwrap().take().is_none()
+    }
+}
+
+/// A history whose reads and serial reservations count for `nth`. The rows of
+/// the calls' own admission and the moves of a head do not.
+struct Counted {
+    inner: Arc<dyn HistoryCatalog>,
+    nth: Arc<Nth>,
+}
+
+macro_rules! counted {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> $out:ty;)*) => {$(
+        fn $name(&self, $($arg: $ty),*) -> HistoryResult<$out> {
+            self.nth.meet()?;
+            self.inner.$name($($arg),*)
+        }
+    )*};
+}
+
+impl HistoryCatalog for Counted {
+    forward! {
+        catalog_id() -> CatalogId;
+        incarnation() -> u64;
+        initialize_layerstack(request: &StackInitialization) -> HistoryResult<LayerStackRecord>;
+        fork(request: &ForkRequest) -> HistoryResult<BranchSnapshot>;
+        commit_branch(request: &CommitRequest) -> HistoryResult<CommitOutcome>;
+        add_layer(request: &AddLayerRequest) -> HistoryResult<AddLayerOutcome>;
+        add_layer_with_root(request: &AddLayerRequest, root: ObjectId) -> HistoryResult<AddLayerOutcome>;
+        merge_branch(request: &BranchMergeRequest) -> HistoryResult<BranchSnapshot>;
+        merge_into_branch(request: &BranchMergeRequest) -> HistoryResult<BranchSnapshot>;
+        commit_branch_held(request: &CommitRequest, holder: [u8; 16]) -> HistoryResult<CommitOutcome>;
+        add_layer_held(request: &AddLayerRequest, root: ObjectId, holder: [u8; 16]) -> HistoryResult<AddLayerOutcome>;
+        revalidate_layer(request: &AddLayerRequest) -> HistoryResult<AddLayerOutcome>;
+        merge_held(request: &BranchMergeRequest, existing: bool, holder: [u8; 16]) -> HistoryResult<BranchSnapshot>;
+        gc_register(intent: &GcIntent) -> HistoryResult<()>;
+        gc_release(op_id: &[u8; 16]) -> HistoryResult<()>;
+        gc_release_lost(op_id: &[u8; 16]) -> HistoryResult<()>;
+        gc_mark_uncertain(op_id: &[u8; 16]) -> HistoryResult<bool>;
+        gc_intents(kind: GcScopeKind, id: &[u8]) -> HistoryResult<Vec<GcIntent>>;
+    }
+    counted! {
+        layer_stack(id: LayerStackId) -> Option<LayerStackRecord>;
+        layer_stacks(page: &Page) -> PageResult<LayerStackRecord>;
+        branch(id: BranchId) -> Option<BranchRecord>;
+        branch_named(stack: LayerStackId, name: &HistoryName) -> Option<BranchRecord>;
+        branch_snapshot(id: BranchId) -> Option<BranchSnapshot>;
+        branches(stack: LayerStackId, page: &Page) -> PageResult<BranchRecord>;
+        nodes_between(stack: LayerStackId, low: &[u8; 33], high: &[u8; 33]) -> (Option<NodeId>, u64);
+        commit(id: CommitId) -> Option<CommitRecord>;
+        layer(id: LayerId) -> Option<LayerRecord>;
+        commit_history(request: &CommitHistoryRequest) -> PageResult<CommitRecord>;
+        merge_base(left: NodeId, right: NodeId) -> Option<NodeId>;
+        is_ancestor(ancestor: NodeId, descendant: NodeId) -> bool;
+        overwritten(layer: LayerId, position: u64, limit: u16) -> Vec<LayerId>;
+        published_layer(branch: BranchId, commit: CommitId) -> Option<LayerId>;
+        reserve_inodes(request: &ReserveRequest) -> Reservation;
+        path_removals(stack: LayerStackId) -> Vec<PathRemovalRecord>;
+        node_history_serial(node: NodeId) -> Option<u64>;
+        node_path_removals(stack: LayerStackId, node: NodeId) -> Option<(u64, Vec<PathRemovalRecord>)>;
+    }
+}
+
+/// Opens the Store of `fixture` again with no reader open yet. Each reader
+/// that opens is refused with the error of `closed`, while there is one; the
+/// history's calls count for the answered [`Nth`].
+fn open_counted(fixture: &mut Fixture, closed: Arc<Mutex<Option<PersistenceError>>>) -> Arc<Nth> {
+    let nth = Arc::new(Nth::default());
+    let (config, met) = (fixture.host.config.clone(), nth.clone());
+    let writer =
+        SqliteHandles::open_writable(config.clone(), installed::BINDING, installed::CURSOR)
+            .unwrap();
+    let factory: ReaderFactory = Arc::new(move |_| {
+        if let Some(error) = closed.lock().unwrap().clone() {
+            return Err(error.into());
+        }
+        let read =
+            SqliteHandles::open_read_only(config.clone(), installed::BINDING, installed::CURSOR)?;
+        let history = Counted {
+            inner: Arc::new(read.history),
+            nth: met.clone(),
+        };
+        let storage = Storage::new(read.storage)?;
+        // A lost reply fails its own read only, as on PostgreSQL.
+        Ok(StoreReader::new(storage, Arc::new(history)).reopening())
+    });
+    let history = Counted {
+        inner: Arc::new(writer.history),
+        nth: nth.clone(),
+    };
+    let store = Store::with_shared_readers(
+        writer.storage,
+        Arc::new(history),
+        factory,
+        0,
+        ReservationBlocks::default(),
+        OwnerConfig::default().namespaces,
+    );
+    fixture.service.store = Arc::new(store.unwrap());
+    nth
+}
+
 /// A project of one file `/a` with Branch `left`, whose control reader
 /// (session 0) fails while the first flag is set. The readers Workspaces
 /// borrow fail only their bind's markers, while the second is.
@@ -131,6 +320,13 @@ fn fixture(label: &str) -> (Fixture, Arc<AtomicBool>, Arc<AtomicBool>) {
         1
     });
     fixture.fork("left");
+    let (fail, bind) = reopen(&mut fixture, false);
+    (fixture, fail, bind)
+}
+
+/// Opens the Store of `fixture` again with the flags of [`fixture`]. With
+/// `lost`, each move of a head loses its reply.
+fn reopen(fixture: &mut Fixture, lost: bool) -> (Arc<AtomicBool>, Arc<AtomicBool>) {
     let fail = Arc::new(AtomicBool::new(false));
     let bind = Arc::new(AtomicBool::new(false));
     let (config, flag, bind_flag) = (fixture.host.config.clone(), fail.clone(), bind.clone());
@@ -148,21 +344,31 @@ fn fixture(label: &str) -> (Fixture, Arc<AtomicBool>, Arc<AtomicBool>) {
                 Arc::default()
             },
             bind: bind_flag.clone(),
+            lost: false,
         });
         if session != 0 {
             return Ok(StoreReader::new(Storage::new(read.storage)?, history));
         }
         let storage = Storage::new(Arc::new(Failing {
             inner: read.storage,
-            fail: flag.clone(),
+            fault: Fault::BusyWhile(flag.clone()),
         }))?;
         Ok(StoreReader::new(storage, history))
     });
     let control = factory(0).unwrap();
+    let mut history: Arc<dyn HistoryCatalog> = Arc::new(writer.history);
+    if lost {
+        history = Arc::new(FailingHistory {
+            inner: history,
+            fail: Arc::default(),
+            bind: Arc::default(),
+            lost,
+        });
+    }
     fixture.service.store = Arc::new(
         Store::new(
             writer.storage,
-            Arc::new(writer.history),
+            history,
             control,
             factory,
             0,
@@ -172,7 +378,7 @@ fn fixture(label: &str) -> (Fixture, Arc<AtomicBool>, Arc<AtomicBool>) {
         )
         .unwrap(),
     );
-    (fixture, fail, bind)
+    (fail, bind)
 }
 
 /// Runs `method` with `fields` on `left` once more than there are call slots,
@@ -356,6 +562,448 @@ fn two_branches(label: &str) -> Fixture {
     fixture.fork("left");
     fixture.fork("held");
     fixture
+}
+
+/// A project whose Branches `left` and `held` changed files of the folder `/d`
+/// each, and no file both.
+fn to_merge(label: &str) -> Fixture {
+    let fixture = Fixture::new(label, |source| {
+        std::fs::write(source.join("a"), "a\n").unwrap();
+        std::fs::create_dir(source.join("d")).unwrap();
+        std::fs::write(source.join("d/x"), "x\n").unwrap();
+        3
+    });
+    for (name, path) in [("left", "/d/x"), ("held", "/d/y")] {
+        fixture.fork(name);
+        fixture.apply(name, vec![write(path, name)]);
+    }
+    fixture
+}
+
+type Call = (&'static str, Vec<(&'static str, SdkValue)>);
+
+/// Calls on [`to_merge`] that each save a tree and then move a head: a merge
+/// into a new Branch with a unit both sides changed, a publication, and a
+/// merge into its own Branch.
+fn saving_calls() -> [Call; 3] {
+    let text = SdkValue::text;
+    let branch = ("branch", text("left"));
+    let with = ("with", text("held"));
+    let units = ("units", SdkValue::List(vec![text("d")]));
+    let into = vec![branch.clone(), with.clone(), units, ("name", text("both"))];
+    [
+        ("branch.merge", into),
+        ("branch.publish", vec![branch.clone()]),
+        ("branch.merge", vec![branch, with]),
+    ]
+}
+
+/// The heads the calls of [`saving_calls`] move.
+fn heads(fixture: &Fixture) -> (LayerId, [Option<CommitId>; 2]) {
+    let store = &fixture.service.store;
+    let stack = lookup::project(store, "installed").unwrap();
+    let head = |name| lookup::branch(store, &stack, name).ok()?.head_commit;
+    (stack.head_layer, ["left", "both"].map(head))
+}
+
+/// A Save's handle whose objects meet `fault`. The Store's history and its
+/// readers stay well.
+fn producer(fixture: &Fixture, fault: Fault) -> Storage {
+    let config = fixture.host.config.clone();
+    let opened =
+        SqliteHandles::open_writable(config, installed::BINDING, installed::CURSOR).unwrap();
+    let inner = opened.storage;
+    Storage::new(Arc::new(Failing { inner, fault })).unwrap()
+}
+
+/// What a Store may answer, the code of the call it ends before the head
+/// moved, and words of the call's message.
+fn causes() -> [(PersistenceError, &'static str, &'static str); 4] {
+    let refused = |status: &str| PersistenceError::Refused {
+        status: status.to_owned(),
+    };
+    [
+        (PersistenceError::Busy, "Busy", "Store busy before effect"),
+        (refused("Capacity"), "Capacity", "\"Capacity\""),
+        (refused("Denied"), "Failed", "\"Denied\""),
+        (PersistenceError::Uncertain, "Failed", "Uncertain"),
+    ]
+}
+
+/// #1825: a merge and a publication answer why the Store refused their Save,
+/// while they build the tree (a lookup) and while they finish it (a write).
+/// No head moved, so a lost reply is `Failed` too, and the same call goes
+/// through once the Store is well.
+#[test]
+fn a_merge_or_publication_answers_why_its_save_failed() {
+    let fixture = to_merge("save-cause");
+    let before = heads(&fixture);
+    let mut wrong = Vec::new();
+    for (method, fields) in saving_calls() {
+        for (error, code, cause) in &causes() {
+            for fault in [Fault::Lookup(error.clone()), Fault::Write(error.clone())] {
+                let building = matches!(fault, Fault::Lookup(_));
+                let step = if building { "building" } else { "finishing" };
+                fixture
+                    .service
+                    .store
+                    .set_producer(producer(&fixture, fault));
+                let refusal = fixture.try_call(method, fields.clone()).unwrap_err();
+                if refusal.code != *code || !refusal.message.contains(cause) {
+                    let met = format!("{}: {}", refusal.code, refusal.message);
+                    wrong.push(format!("{method}, {error:?} while {step}: {met}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert_eq!(heads(&fixture), before);
+    for (method, fields) in saving_calls() {
+        let well = Fault::BusyWhile(Arc::default());
+        fixture.service.store.set_producer(producer(&fixture, well));
+        let before = heads(&fixture);
+        fixture.call(method, fields);
+        assert_ne!(heads(&fixture), before, "{method}");
+    }
+    fixture.cleanup();
+}
+
+/// #1825: whichever call of the Save the Store refuses, the answer is `Busy`.
+/// The Save also writes the trees without the hidden `/a`, and a merge reads
+/// the finished tree once more, to count it and to record its names.
+#[test]
+fn a_merge_or_publication_is_busy_at_each_store_call_of_its_save() {
+    let fixture = to_merge("save-calls");
+    fixture.call("project.hide_path", vec![("path", SdkValue::text("/a"))]);
+    for (method, fields) in saving_calls() {
+        let before = heads(&fixture);
+        let mut wrong = Vec::new();
+        for at in 0.. {
+            let met = Arc::new(AtomicUsize::new(0));
+            let fault = Fault::BusyAt(at, met.clone());
+            fixture
+                .service
+                .store
+                .set_producer(producer(&fixture, fault));
+            let Err(refusal) = fixture.try_call(method, fields.clone()) else {
+                assert_eq!(met.load(Ordering::SeqCst), at, "{method}");
+                assert!(at > 0, "{method}");
+                break;
+            };
+            if refusal.code != "Busy" {
+                wrong.push(format!("{method}, call {at}: {refusal:?}"));
+            }
+            assert_eq!(heads(&fixture), before, "{method}, call {at}");
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+    fixture.cleanup();
+}
+
+/// #1825: the trees a merge or a publication starts from lose their hidden
+/// paths first. A busy read of the markers, or of a tree, is `Busy`.
+#[test]
+fn a_merge_or_publication_is_busy_when_a_hidden_path_read_is() {
+    let mut fixture = to_merge("save-hidden");
+    fixture.call("project.hide_path", vec![("path", SdkValue::text("/a"))]);
+    let mut wrong = Vec::new();
+    for (method, fields) in saving_calls() {
+        // A fresh reader holds no tree yet.
+        let (tree, markers) = reopen(&mut fixture, false);
+        let before = heads(&fixture);
+        for (read, fail) in [("markers", &markers), ("tree", &tree)] {
+            fail.store(true, Ordering::SeqCst);
+            let refusal = fixture.try_call(method, fields.clone()).unwrap_err();
+            fail.store(false, Ordering::SeqCst);
+            if refusal.code != "Busy" {
+                wrong.push(format!("{method}, {read}: {refusal:?}"));
+            }
+        }
+        assert_eq!(heads(&fixture), before, "{method}");
+        fixture.call(method, fields);
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    fixture.cleanup();
+}
+
+/// #1825: a merge and a publication open the reader of the Store with their
+/// first lookup. A Store that is busy or full then is their answer too.
+#[test]
+fn a_merge_or_publication_answers_why_no_reader_opened() {
+    let mut fixture = to_merge("save-open");
+    let before = heads(&fixture);
+    let closed = Arc::new(Mutex::new(None));
+    open_counted(&mut fixture, closed.clone());
+    let mut wrong = Vec::new();
+    for (method, fields) in saving_calls() {
+        for (error, code, cause) in causes() {
+            *closed.lock().unwrap() = Some(error.clone());
+            let refusal = fixture.try_call(method, fields.clone()).unwrap_err();
+            if refusal.code != code || !refusal.message.contains(cause) {
+                wrong.push(format!("{method}, {error:?}: {refusal:?}"));
+            }
+        }
+    }
+    *closed.lock().unwrap() = None;
+    assert_eq!(heads(&fixture), before);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    for (method, fields) in saving_calls() {
+        fixture.call(method, fields);
+    }
+    fixture.cleanup();
+}
+
+/// #1825: whichever read of the Store's history is refused, or loses its
+/// reply, a merge and a publication name that cause, and never `Unknown`,
+/// before the head moved. Once it moved, no failed read is the answer.
+#[test]
+fn a_merge_or_publication_answers_why_a_history_read_failed() {
+    let text = SdkValue::text;
+    let mut wrong = Vec::new();
+    for (error, code) in [
+        (HistoryError::Busy, "Busy"),
+        (HistoryError::Capacity("full"), "Capacity"),
+        (HistoryError::UnknownOutcome, "Failed"),
+    ] {
+        let mut fixture = Fixture::new("save-reads", |source| {
+            std::fs::create_dir_all(source.join("d/sub")).unwrap();
+            std::fs::write(source.join("d/sub/f"), "f\n").unwrap();
+            std::fs::write(source.join("d/x"), "x\n").unwrap();
+            4
+        });
+        // `left` moves a folder out of the unit it loses. The unit gets the
+        // folder back under a new serial, which the merge has to reserve.
+        fixture.fork("left");
+        fixture.fork("held");
+        let moved = vec![("from", text("/d/sub")), ("to", text("/sub"))];
+        fixture.call("file.mv", [vec![("branch", text("left"))], moved].concat());
+        fixture.apply("held", vec![write("/d/y", "held")]);
+        let nth = open_counted(&mut fixture, Arc::default());
+        let prefix = |node| SdkValue::text(&lookup::node_text(node)[..12]);
+        let (main, [left, _]) = heads(&fixture);
+        let (main, left) = (
+            prefix(NodeId::Layer(main)),
+            prefix(NodeId::Commit(left.unwrap())),
+        );
+        let mut sweep = |what: &str, method: &str, fields: Vec<(&str, SdkValue)>| {
+            for at in 0.. {
+                let before = heads(&fixture);
+                nth.set(at, error.clone());
+                let answer = fixture.try_call(method, fields.clone());
+                if !nth.met() {
+                    assert!(at > 0, "{what}");
+                    answer.unwrap_or_else(|refusal| panic!("{what}: {refusal:?}"));
+                    break;
+                }
+                let Err(refusal) = answer else { continue };
+                if refusal.code != code {
+                    wrong.push(format!("{what}, read {at}: {refusal:?}"));
+                }
+                if heads(&fixture) != before {
+                    wrong.push(format!("{what}, read {at}: moved, but {refusal:?}"));
+                }
+            }
+        };
+        let branch = |name| ("branch", text(name));
+        let units = ("units", SdkValue::List(vec![text("d")]));
+        sweep(
+            "a merge",
+            "branch.merge",
+            vec![
+                branch("left"),
+                ("with", text("held")),
+                ("name", text("both")),
+                ("expected", left.clone()),
+                units,
+            ],
+        );
+        sweep(
+            "a publication",
+            "branch.publish",
+            vec![branch("left"), ("at", left), ("expected", main)],
+        );
+        fixture.apply("left", vec![write("/n", "n")]);
+        sweep("the next one", "branch.publish", vec![branch("left")]);
+        sweep(
+            "a forced one",
+            "branch.publish",
+            vec![branch("held"), ("force", SdkValue::Bool(true))],
+        );
+        sweep("an old one", "branch.publish", vec![branch("left")]);
+        fixture.cleanup();
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// #1825: main moved, and then the read of the Layers it no longer builds on
+/// is refused. The answer is the publication's, and says that there are more
+/// Layers than the none it lists.
+#[test]
+fn a_forced_publication_whose_overwritten_layers_are_unread_is_published() {
+    let mut fixture = to_merge("save-forced");
+    fixture.call("branch.publish", vec![("branch", SdkValue::text("left"))]);
+    let (first, _) = heads(&fixture);
+    let nth = open_counted(&mut fixture, Arc::default());
+    let force = ("force", SdkValue::Bool(true));
+    let fields = vec![("branch", SdkValue::text("held")), force];
+    // Refused reads change nothing until the one after the move.
+    let answer = (0..).find_map(|at| {
+        nth.set(at, HistoryError::Busy);
+        let answer = fixture.try_call("branch.publish", fields.clone());
+        assert!(nth.met(), "no read after the move: {answer:?}");
+        answer.ok()
+    });
+    let answer = answer.unwrap();
+    let (main, _) = heads(&fixture);
+    let layer = answer.get("publishedLayer").unwrap();
+    assert_eq!(answer.get_text("kind"), Some("Added"));
+    assert_eq!(layer.get_text("id"), Some(&*lookup::hex(main.as_slice())));
+    assert_eq!(answer.get_int("overwroteCount"), Some(1));
+    assert_eq!(answer.get("overwrote"), Some(&SdkValue::List(Vec::new())));
+    assert!(answer.get_bool("overwroteHasMore"));
+    let history = fixture.service.store.history();
+    assert_eq!(history.overwritten(main, 0, 10).unwrap(), [first]);
+    fixture.cleanup();
+}
+
+/// The write that moves a head may have happened when its reply is lost.
+/// This was right before #1825 and guards that it stays so.
+#[test]
+fn a_merge_or_publication_whose_head_move_loses_its_reply_is_unknown() {
+    let mut fixture = to_merge("save-lost-move");
+    reopen(&mut fixture, true);
+    for (method, fields) in saving_calls() {
+        let before = heads(&fixture);
+        let refusal = fixture.try_call(method, fields).unwrap_err();
+        assert_eq!(refusal.code, "Unknown", "{method}: {refusal:?}");
+        assert_ne!(heads(&fixture), before, "{method}");
+    }
+    fixture.cleanup();
+}
+
+/// #1825: a Commit whose hidden-path step meets a busy Store in its Save
+/// keeps that cause.
+#[test]
+fn a_hidden_path_step_keeps_why_its_save_failed() {
+    use layerfs_content::file::mapping::encode_chunk_object;
+    use layerfs_content::{filesystem::FilesystemRootId, FinalizedObject, ObjectRole};
+    use layerfs_storage::{policy::BATCH_OBJECT_LIMIT, StorageError};
+    use layerfs_store_service::{history::whiteout, store::CommitError};
+
+    let fixture = to_merge("save-whiteout");
+    fixture.call("project.hide_path", vec![("path", SdkValue::text("/a"))]);
+    let store = &fixture.service.store;
+    let stack = lookup::project(store, "installed").unwrap();
+    let node = NodeId::Layer(stack.head_layer);
+    let root = FilesystemRootId(lookup::root(store, node).unwrap());
+    let storage = producer(&fixture, Fault::Lookup(PersistenceError::Busy));
+    let save = storage.begin_save().unwrap();
+    // A full batch: the first object the step makes sends it to the Store.
+    for index in 0..BATCH_OBJECT_LIMIT {
+        let chunk = encode_chunk_object(&index.to_le_bytes()).unwrap();
+        save.accept(FinalizedObject::new(ObjectRole::Chunk, chunk).unwrap())
+            .unwrap();
+    }
+    let reader = store.ports(stack.scope);
+    let error = whiteout::derive_root(store, stack.id, &*reader, &save, node, root).unwrap_err();
+    let error = whiteout::commit_error(error);
+    assert!(
+        matches!(error, CommitError::Storage(StorageError::Busy)),
+        "{error:?}"
+    );
+    drop((save, reader));
+    drop(storage);
+    fixture.cleanup();
+}
+
+/// A project with more folder pages than a Save keeps: 500 folders, each a
+/// page of long names. `left` added a file to one and `held` to all others.
+fn many_pages(label: &str) -> Fixture {
+    let mut seed = 7u64;
+    let mut name = || {
+        let mut name = String::new();
+        while name.len() < 240 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            name.push_str(&format!("{seed:016x}"));
+        }
+        name
+    };
+    let fixture = Fixture::new(label, |source| {
+        for folder in 0..500 {
+            let folder = source.join(format!("d{folder}"));
+            std::fs::create_dir(&folder).unwrap();
+            for _ in 0..30 {
+                std::fs::write(folder.join(name()), "").unwrap();
+            }
+        }
+        500 * 31
+    });
+    for (branch, folders) in [("left", 0..1), ("held", 1..500)] {
+        fixture.fork(branch);
+        let changes = folders.map(|n| write(&format!("/d{n}/new"), branch));
+        fixture.apply(branch, changes.collect());
+    }
+    fixture
+}
+
+/// Runs `method` with the Store busy at each call of its Save from `at` on,
+/// until it goes through. Each refusal is `Busy`.
+fn busy_from(fixture: &Fixture, at: usize, method: &str, fields: Vec<(&str, SdkValue)>) {
+    let mut wrong = Vec::new();
+    for call in at.. {
+        let fault = Fault::BusyAt(call, Arc::default());
+        fixture.service.store.set_producer(producer(fixture, fault));
+        let Err(refusal) = fixture.try_call(method, fields.clone()) else {
+            assert!(call > at, "{method}");
+            break;
+        };
+        if refusal.code != "Busy" {
+            wrong.push(format!("{method}, call {call}: {refusal:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// #1825: a merge records the names it brought in with its last reads. It has
+/// to read pages again when they are more than the Save keeps, and a busy
+/// Store is its answer there too.
+#[test]
+fn a_merge_of_many_pages_is_busy_when_its_last_reads_are() {
+    let fixture = many_pages("save-pages");
+    let into = |name| {
+        let mut fields = saving_calls()[2].1.clone();
+        fields.push(("name", SdkValue::text(name)));
+        fields
+    };
+    let met = Arc::new(AtomicUsize::new(0));
+    let well = Fault::BusyAt(usize::MAX, met.clone());
+    fixture.service.store.set_producer(producer(&fixture, well));
+    fixture.call("branch.merge", into("counted"));
+    let calls = met.load(Ordering::SeqCst);
+    busy_from(&fixture, calls - 10, "branch.merge", into("both"));
+    fixture.cleanup();
+}
+
+/// #1825: a file call whose Commit takes a hidden path out of its tree is
+/// `Busy` whichever call of its Save is. The path's folder is a large one, of
+/// which that step has a page to read.
+#[test]
+fn a_file_call_that_drops_a_hidden_path_is_busy_when_its_save_is() {
+    let name = |n: usize| format!("e/{n:0>200}");
+    let fixture = Fixture::new("save-commit", |source| {
+        std::fs::create_dir(source.join("e")).unwrap();
+        for n in 0..3_000 {
+            std::fs::write(source.join(name(n)), "").unwrap();
+        }
+        3_001
+    });
+    fixture.fork("left");
+    let hidden = SdkValue::text(format!("/{}", name(1_500)));
+    fixture.call("project.hide_path", vec![("path", hidden)]);
+    busy_from(&fixture, 0, "file.write", put("left", "/n", b"new"));
+    fixture.cleanup();
 }
 
 /// A child of [`a_broken_overlay_ends_with_its_own_write`].

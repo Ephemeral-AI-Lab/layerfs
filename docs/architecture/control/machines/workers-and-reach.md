@@ -227,7 +227,7 @@ It serves until `machine.stop`: it never stops by itself
 | Build check | same protocol and same bundle hash as the bundle this build deploys; a worker outside a sealed bundle is checked by protocol alone | same, `Hello::expected` |
 | Byte values | travel raw in attached frames, never base64; a plain frame's `{"base64": ..}` still reads as bytes | [`guest/frame.rs`](../../../../control/crates/layerfs-machine/src/route/guest/frame.rs) |
 | Oversize frame | `TooLarge` from its length, before its body is read; a malformed attached frame `Failed` | same |
-| Reply ownership | The normal and diagnostic clients move events and results out of the received frame. The normal client reads trace steps before taking the result. SQLite moves pass a read chunk on to the write step without cloning the payload. | [`guest/client.rs`](../../../../control/crates/layerfs-machine/src/route/guest/client.rs), [`guest/diagnostic.rs`](../../../../control/crates/layerfs-machine/src/route/guest/diagnostic.rs) |
+| Reply ownership | The normal and diagnostic clients move events and results out of the received frame. The normal client reads trace steps before taking the result. SQLite moves pass a read chunk on to the write step without cloning the payload. A worker sending a reply or a caller sending a request directly to a known endpoint with one attachment of at least 64 KiB validates the complete frame length, then writes the prefix and borrows the original bytes for the body. The wire layout and failure handling are unchanged. | [`guest/client.rs`](../../../../control/crates/layerfs-machine/src/route/guest/client.rs), [`guest/diagnostic.rs`](../../../../control/crates/layerfs-machine/src/route/guest/diagnostic.rs) |
 | File input | The dispatcher lends its arguments. The file writer moves the one owned text or byte copy into the Store request. | [`file/write.rs`](../../../../control/crates/layerfs-store/src/data/file/write.rs) |
 | Concurrency | one thread per connection; one request per connection; no cap on connections ([below](#one-connection-never-stops-the-worker)) | [`serve.rs`](../../../../api/crates/layerfs-api/src/worker/serve.rs) |
 | Diagnostic connection | an allowlisted hello and ping (`doctor.sandbox`, `store.diagnose`) under one absolute deadline; never starts a worker. The cancel watcher of a cut `store.diagnose` audit starts before its request goes out: a thread the OS refuses is `Unavailable`, nothing sent. One channel signals that the full frame was sent. Closing it ends the watcher on return, failed send or unwind. A cancelled call still allows 900 ms for a partial reply | [`guest/diagnostic.rs`](../../../../control/crates/layerfs-machine/src/route/guest/diagnostic.rs) |
@@ -723,6 +723,14 @@ wait for them: it reports `running_writes` and `running_writes_note` ("N
 writes still running; see worker.log") and, while a running write holds
 its Store, `InUse` naming the worker as a holder.
 
+For host-worker file mutations the client's 32-hex request ID is also the
+Commit attempt. The Store indexes it in the publication transaction. After
+a lost answer, use `layerfs commit get <store/project> --attempt <request_id>`
+to identify that publication even after the Branch advances. A miss is
+inconclusive. The write could still be running, have produced no new Commit,
+have run on an older worker, or its Commit could have been collected. Never
+resend based on a miss. This does not cover metadata calls or direct writes.
+
 Records (§8.5). Only an outcome the caller may not know is recorded: an
 engine `Unknown`, and a `Committed` answer the worker could not deliver.
 A definite refusal changed nothing and is never recorded. An engine
@@ -756,10 +764,11 @@ At most 256 records are kept (`RETAINED_CAP`). A new one at the cap first
 removes the oldest `undelivered` records, which only inform: a killed CLI
 whose Commit landed adds one. An `uncertain` record is never removed by the
 worker; when they alone fill the cap, a new record fails as above (logged
-and reported). Drain, stop, crash and replacement leave the records;
-`machine.worker.retained` reports them, names the folder and gives `rm
-<home>/machine/<host>/retained/*.json` as its fix, once their Branches
-were checked. There is no call that removes them.
+and reported). Drain, stop, crash and replacement leave the records in
+`machine/<host>/retained/`. The [doctor tree](../doctor/README.md) omits
+the host worker, so a clean home or machine report says nothing about
+these records. Check each uncertain file mutation by its Commit attempt
+as described above. There is no call to remove these records.
 
 A scoped apply (`file apply --scope`) runs in the caller's process, not
 through the worker: its Workspace route is not a host Store write.

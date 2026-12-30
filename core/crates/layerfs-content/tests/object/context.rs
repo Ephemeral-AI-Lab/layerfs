@@ -539,6 +539,41 @@ fn filesystem_root_requires_the_expected_zero_count_directory_record() {
 }
 
 #[test]
+fn point_and_grouped_reads_refuse_the_same_malformed_reply_once() {
+    use layerfs_content::AuthenticatedObjects;
+
+    let mut store = Store::default();
+    let (key, page, _) = directory_child(&mut store, 10);
+    let id = page.id();
+    for returned in [0, 2] {
+        store.returned = Some(returned);
+        store.clear_demands();
+        let error = ContentError::BatchCardinality {
+            requested: 1,
+            returned,
+        };
+        assert_eq!(store.read_canonical(id).unwrap_err(), error);
+        assert_eq!(store.read_canonical_shared(id).unwrap_err(), error);
+        Timing::disabled("point", |scope| {
+            let owned = store.read_canonical_scoped(id, scope.child("owned"));
+            let shared = store.read_canonical_shared_scoped(id, scope.child("shared"));
+            assert_eq!(owned.unwrap_err(), error);
+            assert_eq!(shared.unwrap_err(), error);
+            Ok::<_, ContentError>(())
+        })
+        .0
+        .unwrap();
+        let mut work = DirectoryReadWork::default();
+        let names = std::slice::from_ref(&key);
+        let grouped = lookup_many(&store, DirectoryRoot(id), names, &mut work);
+        assert_eq!(grouped.unwrap_err(), error);
+        assert_eq!(work, DirectoryReadWork::default());
+        assert_eq!(store.scoped.get(), 2);
+        assert_eq!(*store.demands.borrow(), vec![vec![id]; 5]);
+    }
+}
+
+#[test]
 fn failures_and_cardinality_end_the_original_demand_without_retry() {
     let mut store = Store::default();
     let state = support::extent_value(&mut store, b"bytes");
@@ -602,6 +637,58 @@ fn a_hundred_large_inode_roots_do_not_form_one_oversized_provider_batch() {
             .count(),
         100
     );
+}
+
+#[test]
+fn a_later_inode_wave_failure_precedes_an_earlier_bad_child_summary() {
+    use layerfs_content::filesystem::tree::inode::read::{
+        lookup_tables, InodeReadWork, InodeTable,
+    };
+
+    let id = ObjectId::for_bytes(b"unused file and metadata");
+    let value = inode(InodeKind::RegularFile, id, id, 1);
+    let leaf = |start| inode_leaf((start..start + 50).map(|serial| (serial, value)).collect());
+    // Waves follow object ID order, but the branch must stay in serial order.
+    let mut leaves = [(51, leaf(2)), (149, leaf(100))];
+    leaves.sort_by_key(|(_, page)| page.id());
+    let [(maximum, first), (other, last)] = leaves;
+    let mut children = vec![(maximum + 1, first.id()), (other, last.id())];
+    children.sort_unstable();
+
+    let mut store = Store::default();
+    let branch = InodePage::Branch {
+        level: 1,
+        subtree_count: 100,
+        children,
+    };
+    let root = store.put(ObjectRole::InodeBranch, encode_inode_page(&branch).unwrap());
+    let table = InodeTable {
+        root: root.id(),
+        root_serial: 1,
+    };
+    let check = |store: &Store, error, pages_read, read_waves| {
+        store.clear_demands();
+        let mut work = InodeReadWork::default();
+        let result = lookup_tables(store, &[(table, 2), (table, 100)], 1, &mut work);
+        assert_eq!(result, Err(error));
+        assert_eq!(
+            *store.demands.borrow(),
+            [[root.id()], [first.id()], [last.id()]]
+        );
+        assert_eq!(
+            work,
+            InodeReadWork {
+                pages_read,
+                read_waves,
+                demands: 0,
+            }
+        );
+    };
+    store.put(ObjectRole::InodeLeaf, first.canonical().to_vec());
+    check(&store, ContentError::MissingObject, 1, 2);
+    store.put(ObjectRole::InodeLeaf, last.canonical().to_vec());
+    let bad_edge = ContentError::InvalidRecord("inode child summary");
+    check(&store, bad_edge, 2, 3);
 }
 
 #[test]

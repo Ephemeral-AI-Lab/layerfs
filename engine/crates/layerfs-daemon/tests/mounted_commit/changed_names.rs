@@ -169,14 +169,6 @@ impl Mounted {
         let read = sql.statements[layerfs_overlay::StatementKind::Capture as usize].rows_returned;
         (read, state.dirty_directory_entries + state.dirty_inodes)
     }
-    /// The paths that a refused `unmount` names.
-    pub(crate) fn refused(&self) -> Vec<String> {
-        let answer = self.harness.try_unmount_kept(self.ready.token).unwrap();
-        let Reply::Dirty(report) = answer.reply else {
-            panic!("{:?}", answer.reply);
-        };
-        report.paths
-    }
     pub(crate) fn operation(&self) -> layerfs_daemon::store::StoreOperation {
         self.harness.service.operation(self.ready.token).unwrap()
     }
@@ -407,10 +399,9 @@ fn the_changes_of_a_running_commit_are_listed() {
     mounted.end();
 }
 
-/// An unmount refused for its changes names those the list names, and one
-/// whose changes were all taken back is not refused.
+/// The changed paths include edited and removed descendants of a renamed tree.
 #[test]
-fn a_refused_unmount_names_the_changes_that_are_listed() {
+fn a_renamed_tree_lists_changed_descendants() {
     let mounted = Mounted::new("named-refused", |source| {
         fs::create_dir_all(source.join("old/sub")).unwrap();
         for file in ["old/sub/edited", "old/sub/gone", "linked"] {
@@ -419,22 +410,12 @@ fn a_refused_unmount_names_the_changes_that_are_listed() {
         fs::hard_link(source.join("linked"), source.join("old/other")).unwrap();
         6
     });
-    let unmount = || {
-        (mounted
-            .harness
-            .try_unmount_kept(mounted.ready.token)
-            .unwrap())
-        .reply
-    };
     fs::rename(mounted.path("old"), mounted.path("new")).unwrap();
     append(&mounted.path("new/sub/edited"));
     append(&mounted.path("linked"));
     for gone in ["linked", "new/sub/gone"] {
         fs::remove_file(mounted.path(gone)).unwrap();
     }
-    let Reply::Dirty(report) = unmount() else {
-        panic!("not refused");
-    };
     let changed = [
         "/linked",
         "/new",
@@ -443,13 +424,14 @@ fn a_refused_unmount_names_the_changes_that_are_listed() {
         "/new/sub/gone",
         "/old",
     ];
-    assert_eq!(report.paths, changed);
-    assert!(!report.truncated);
+    let mut paths: Vec<_> = mounted.pages(2).into_iter().map(|e| e.0).collect();
+    paths.sort();
+    assert_eq!(paths, changed);
     mounted.commit();
     fs::rename(mounted.path("new"), mounted.path("aside")).unwrap();
     fs::rename(mounted.path("aside"), mounted.path("new")).unwrap();
-    assert!(matches!(unmount(), Reply::Unmounted(_)));
-    mounted.close();
+    mounted.lists(&[]);
+    mounted.end();
 }
 
 /// Trees that were unpacked aside and moved to their place, and that the kernel
@@ -483,20 +465,14 @@ fn a_forgotten_new_tree_is_gone_through_once() {
     let (entries, partial, _) = mounted.answer(None, None);
     let (listed, _) = mounted.changed_rows();
     assert!(partial && entries.len() > 200, "{}", entries.len());
-    assert_eq!(mounted.refused().len(), 256);
-    let (refused, _) = mounted.changed_rows();
-    println!(
-        "{all} changed: listed with {}, refused with {}",
-        listed - before,
-        refused - listed
-    );
+    println!("{all} changed: listed with {}", listed - before);
     for (path, ..) in &entries {
         assert!(
             mounted.path(path.trim_start_matches('/')).exists(),
             "{path}"
         );
     }
-    assert!(listed - before < all && refused - listed < all + all / 2);
+    assert!(listed - before < all);
     mounted.commit();
     mounted.end();
 }

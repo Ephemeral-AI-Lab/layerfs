@@ -151,7 +151,6 @@ layerfs-daemon	store	lane_merge::a_large_hidden_folder_leaves_the_lane_step_its_
 layerfs-daemon	store	merge_report::a_written_list_past_its_bound_says_truncated	0.7
 layerfs-daemon	store	read_pause::a_pause_after_a_large_read_has_the_heap_trimmed_once	2.9
 layerfs-daemon	store	shared_cache_pressure::eviction_changes_no_byte_and_keeps_exact_accounts	0.8
-layerfs-daemon	unmount_stalled	stalled_abort_facts_survive_a_second_drain_stop	0.9
 layerfs-daemon	writeback	merge::a_lookup_after_the_held_check_defers_the_install_to_the_next_commit	5.4
 layerfs-daemon	writeback_faults	concurrency::writers_and_commit_loop	2.5
 layerfs-daemon	writeback_faults	drain_paths::many_open_writable_files	0.5
@@ -219,6 +218,7 @@ layerfs-persistence	history	fused_commit::postgresql_lost_backend_without_start_
 layerfs-persistence	history	sent_ahead::postgresql_a_connection_cut_at_any_message_is_an_unknown_outcome	30.6
 layerfs-persistence	history	sent_ahead::postgresql_answers_a_script_as_sqlite	8.0
 layerfs-persistence	history	sent_ahead::postgresql_round_trips_of_a_relation	0.9
+layerfs-persistence	metadata	assignment::backed_assignments_reuse_links_across_the_record_boundary	4.5
 layerfs-persistence	postgresql	alone_message::a_block_cut_at_every_message	5.4
 layerfs-persistence	postgresql	alone_message::a_return_cut_at_every_message	5.3
 layerfs-persistence	postgresql	alone_message::writers_at_the_same_time_get_ids_of_their_own	0.6
@@ -464,6 +464,9 @@ layerfs-persistence	sqlite	transaction_units::allocation_replenishes_before_pres
 layerfs-persistence	sqlite_compact	capacity::the_peak_temp_receipt_covers_the_fresh_store_and_the_visited_scratch	0.5
 layerfs-persistence	sqlite_compact	compact::a_rebuild_keeping_more_than_one_window_is_verified_window_by_window	3.2
 layerfs-persistence	sqlite_compact	compact::the_settle_waits_for_a_writer_that_holds_the_lane	0.5
+layerfs-persistence	sqlite_compact	crash::restart::legacy_v1_markers_keep_six_phases_and_missing_optional_fields	0.6
+layerfs-persistence	sqlite_compact	crash::restart::marker_has_invariant_phase_two_writes_and_null_intent_phase	0.5
+layerfs-persistence	sqlite_compact	crash::restart::model::randomized_scratch_and_marker_states_match_the_custody_model	2.6
 layerfs-persistence	sqlite_compact	matrix::the_sqlite_half_of_the_acceptance_matrix_is_executed_and_reported	2.1
 layerfs-persistence	sqlite_compact	repack::a_run_stopped_before_the_rename_leaves_the_old_store_valid	0.6
 layerfs-persistence	sqlite_compact	units::the_staged_locators_of_a_large_store_are_sorted_through_a_file	1.1
@@ -514,8 +517,6 @@ layerfs-sandbox	lifecycle	machine_close::a_closed_sandbox_s_run_folder_and_priva
 layerfs-sandbox	local	stuck_daemon::clearing_a_dead_host_daemons_mounts_ends_what_waits_on_them	0.6
 layerfs-sandbox	local	stuck_daemon::closing_a_gone_host_workspace_ends_its_own_mount_and_never_a_newer_one_in_its_folder	1.1
 layerfs-sandbox	local	stuck_daemon::freeing_a_killed_sandbox_leaves_the_machines_own_mounts_alone	0.6
-layerfs-sandbox	mount	unmount_dirty::a_change_after_many_no_op_rows_is_named	0.5
-layerfs-sandbox	mount	unmount_dirty::no_op_rows_past_the_old_cap_do_not_refuse_an_unmount	0.5
 layerfs-sandbox	mount_control	control_busy_keeps_the_channel_healthy_for_a_later_explicit_call	1.1
 layerfs-sandbox	namespaces	commands::a_command_a_real_time_signal_ends_answers_it_and_leaves_the_stage	1.2
 layerfs-sandbox	namespaces	commands::a_command_whose_asker_is_gone_runs_to_its_end	0.6
@@ -850,6 +851,9 @@ layerfs-store-service	merge	by_serial::a_new_link_in_a_merged_directory_is_lost_
 layerfs-store-service	merge	large_text::a_text_of_exactly_the_merge_byte_bound_merges	0.5
 layerfs-store-service	merge	large_text::a_text_past_one_mebibyte_and_the_line_bound_is_too_large	0.5
 layerfs-store-service	merge	paths::a_merge_names_its_paths_without_listing_the_tree	1.2
+layerfs-store-service	merge	saved_tree::a_failure_after_the_save_refuses_the_merge	0.6
+layerfs-store-service	merge	saved_tree::a_merge_records_the_names_it_adds_at_the_folder_limit	1.2
+layerfs-store-service	merge	saved_tree::a_refused_hint_batch_refuses_the_commit	0.9
 layerfs-store-service	merge	scale::a3_directory_move_past_the_former_budget	7.7
 layerfs-store-service	mount	fault_drop::a_connection_dropped_at_any_message_of_a_mount	1.7
 layerfs-store-service	mount	fault_drop::a_connection_dropped_at_any_message_of_an_unmount	1.3

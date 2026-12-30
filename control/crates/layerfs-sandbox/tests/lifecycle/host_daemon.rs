@@ -449,7 +449,7 @@ fn a_stopped_live_process_is_kept_by_look_placement_and_orphan_cleanup() {
     assert_eq!(state, Some(ProcessState::Live));
     place(&fixture, false).unwrap_err();
     assert_kept(&fixture);
-    assert!(!discovery::forget_orphan(&fixture.host, "w", false).unwrap());
+    assert!(!discovery::forget_orphan(&fixture.host, "w").unwrap());
     assert_kept(&fixture);
     kill(Pid::from_raw(alive.id() as i32), Signal::SIGKILL).unwrap();
     alive.wait().unwrap();
@@ -473,7 +473,7 @@ fn orphan_cleanup_reclaims_a_gone_process_without_dialling() {
         }
     });
     let fixture = fixture("orphan-no-dial", Some(endpoint));
-    assert!(discovery::forget_orphan(&fixture.host, "w", false).unwrap());
+    assert!(discovery::forget_orphan(&fixture.host, "w").unwrap());
     assert!(left(&fixture.folder).is_empty());
     assert!(!fixture.run.join("overlay").join("1.sqlite").exists());
     assert_eq!(connections.load(Ordering::SeqCst), 0);

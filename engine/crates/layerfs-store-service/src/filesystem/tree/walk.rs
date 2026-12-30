@@ -303,7 +303,7 @@ impl<'a> Walker<'a> {
 
     /// Leave out excluded entries after checking their bindings but before
     /// making a frame. The same predicate keeps them out of read-ahead.
-    fn next_leaving(
+    pub(in crate::filesystem) fn next_leaving(
         &mut self,
         excluded: &impl Fn(&str) -> bool,
     ) -> Result<Option<(String, EntryFacts)>, SdkRefusal> {

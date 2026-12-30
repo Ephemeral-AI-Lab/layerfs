@@ -153,8 +153,16 @@ impl StepFrame {
 
     /// Encode a consumed step, moving the write chunk into the frame.
     pub fn into_encoded(self) -> SdkValue {
+        let placed = self
+            .store_record
+            .as_ref()
+            .is_some_and(|record| record.get("placement").is_some());
         let op = match self.step {
-            StoreStep::Write { .. } if self.owner().is_ok() => "write-copy",
+            StoreStep::Snapshot if placed => "snapshot-copy",
+            StoreStep::Read { staged: false, .. } if placed => "read-copy",
+            StoreStep::Write { .. } if placed => "write-copy",
+            StoreStep::Verify { .. } if placed => "verify-copy",
+            StoreStep::Entries if placed => "entries-copy",
             _ => self.step.name(),
         };
         let int = |n: u64| SdkValue::Int(n as i64);
@@ -221,10 +229,10 @@ impl StepFrame {
             "create" => StoreStep::Create,
             "heads" => StoreStep::Heads,
             "compact-op" => StoreStep::CompactOp,
-            "snapshot" => StoreStep::Snapshot,
+            "snapshot" | "snapshot-copy" => StoreStep::Snapshot,
             "stage" => StoreStep::Stage,
             "unstage" => StoreStep::Unstage,
-            "read" => StoreStep::Read {
+            "read" | "read-copy" => StoreStep::Read {
                 offset: int(&args, "offset")?,
                 len: int(&args, "len")?,
                 staged: matches!(args.get("staged"), Some(SdkValue::Bool(true))),
@@ -243,7 +251,7 @@ impl StepFrame {
                 };
                 StoreStep::Write { offset, bytes }
             }
-            "verify" => StoreStep::Verify {
+            "verify" | "verify-copy" => StoreStep::Verify {
                 bytes: args.get_int("bytes"),
                 sha256: args.get_text("sha256").map(str::to_owned),
                 heads: args.get_text("heads").map(str::to_owned),
@@ -252,13 +260,20 @@ impl StepFrame {
             "install-copy" => StoreStep::Install,
             "prepare-remove" => StoreStep::PrepareRemove,
             "remove-copy" => StoreStep::Remove,
-            "entries" => StoreStep::Entries,
+            "entries" | "entries-copy" => StoreStep::Entries,
             _ => return Err(refused("InvalidInput", format!("no Store step {op}"))),
         };
-        Ok(Self {
+        let frame = Self {
             store,
             store_record: args.get("store_record").cloned(),
             step,
-        })
+        };
+        if op.ends_with("-copy") {
+            frame.owner()?;
+            if matches!(frame.step, StoreStep::Read { staged: true, .. }) {
+                return Err(refused("Conflict", "a Store copy cannot read a backup"));
+            }
+        }
+        Ok(frame)
     }
 }

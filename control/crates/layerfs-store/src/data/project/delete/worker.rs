@@ -7,20 +7,19 @@ use crate::data::project::frame::{
     DeleteAdmitFrame, DeleteEntryFrame, DeleteEntryReply, DeleteFrame, DeleteReleaseFrame,
     DeleteReply,
 };
-use crate::data::project::record::project::ProjectRecord;
-use layerfs_history::{GcScopeKind, HistoryCatalog, HistoryError, LayerStackId};
+use crate::data::project::record::{discovery, project::ProjectRecord};
+use crate::Result;
+use layerfs_history::{HistoryCatalog, HistoryError, LayerStackId};
 use layerfs_home::disk::{now_ms, paths};
-use layerfs_home::reply::outcome::{failed, refused, Outcome};
+use layerfs_home::reply::outcome::{failed, invalid_input, refused, Outcome};
 use layerfs_protocol::sdk::hex;
-use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_protocol::sdk::SdkValue;
 use layerfs_store_service::history::gc_admission as store_admission;
 use layerfs_store_service::history::project_delete::{delete_stack_with, Deletion};
 use layerfs_store_service::lookup;
 use std::path::Path;
 
-use super::run::remove_tree;
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
+use super::run::{remove_tree, Admission};
 
 /// The project name a worker `project.delete*` op records: the caller's, or
 /// the Stack record's when the caller sent none, so a later `Busy` or
@@ -32,19 +31,23 @@ fn worker_project(
     stack: LayerStackId,
     project: Option<String>,
 ) -> Result<Option<String>> {
-    if project.is_some() {
+    let Some(record) = history.layer_stack(stack).map_err(lookup::history)? else {
         return Ok(project);
+    };
+    if project
+        .as_deref()
+        .is_some_and(|p| p != record.name.as_str())
+    {
+        return Err(refused("Unresolved", "project name and Stack disagree"));
     }
-    Ok(history
-        .layer_stack(stack)
-        .map_err(lookup::history)?
-        .map(|record| record.name.as_str().to_owned()))
+    Ok(Some(record.name.as_str().to_owned()))
 }
 
-/// The `{kind: "Admitted", stack_id}` answer.
-fn admitted(stack: LayerStackId) -> SdkValue {
+/// The optional name tells a newer caller that the worker checked the pair.
+fn admitted(stack: LayerStackId, project: Option<String>) -> SdkValue {
     SdkValue::map([
         ("kind", SdkValue::text("Admitted")),
+        ("project", SdkValue::opt_text(project)),
         ("stack_id", SdkValue::text(hex(&stack.to_bytes()))),
     ])
 }
@@ -65,46 +68,27 @@ fn released(op: [u8; 16]) -> SdkValue {
 /// no name, so a later `Busy`/`Unresolved` reports `{kind: "project", name}`
 /// rather than the hex LayerStack id.
 pub fn admit_project(root: &Path, frame: &DeleteAdmitFrame) -> Outcome {
-    let store_record = frame.store_record.clone().ok_or_else(|| {
-        refused(
-            "InvalidInput",
-            "project.delete.admit needs the Store's record",
-        )
-    })?;
+    let store_record = frame
+        .store_record
+        .clone()
+        .ok_or_else(|| invalid_input("project.delete.admit needs the Store's record"))?;
     let _lease = crate::admin::open::lease::hold_worker(root, frame.store.as_str())?;
     let open = OpenArgs::in_root(root, frame.store.as_str(), Some(store_record));
     service::with_service(&open, |service| {
         let project = worker_project(service.store.history(), frame.stack, frame.project.clone())?;
-        let intent = store_admission::project_removal_at(frame.stack, frame.op, project.as_deref());
-        match service.store.history().gc_register(&intent) {
-            Ok(()) => Ok(admitted(frame.stack)),
-            // A provider without admission cannot exclude a removal; the
-            // marker still admits, as it did before T6. A real provider's
-            // own `Unsupported` refuses (#776 C1).
-            Err(error) if error.no_admission() => Ok(admitted(frame.stack)),
-            Err(error) => {
-                let entity = project.unwrap_or_else(|| hex(frame.stack.as_slice()));
-                Err(lookup::history_in(
-                    error,
-                    GcScopeKind::Project,
-                    &entity,
-                    None,
-                    Some(&frame.op),
-                ))
-            }
-        }
+        Admission::new(frame.stack, frame.op)
+            .register(service.store.history(), project.as_deref())?;
+        Ok(admitted(frame.stack, project))
     })
 }
 
 /// The worker's `project.delete.release`: deletes the caller's admission row
 /// after the marker, on every exit path.
 pub fn release_project(root: &Path, frame: &DeleteReleaseFrame) -> Outcome {
-    let store_record = frame.store_record.clone().ok_or_else(|| {
-        refused(
-            "InvalidInput",
-            "project.delete.release needs the Store's record",
-        )
-    })?;
+    let store_record = frame
+        .store_record
+        .clone()
+        .ok_or_else(|| invalid_input("project.delete.release needs the Store's record"))?;
     let _lease = crate::admin::open::lease::hold_worker(root, frame.store.as_str())?;
     let open = OpenArgs::in_root(root, frame.store.as_str(), Some(store_record));
     service::with_service(&open, |service| {
@@ -125,7 +109,7 @@ pub fn delete_project(root: &Path, frame: &DeleteFrame) -> Outcome {
     let store_record = frame
         .store_record
         .clone()
-        .ok_or_else(|| refused("InvalidInput", "project.delete needs the Store's record"))?;
+        .ok_or_else(|| invalid_input("project.delete needs the Store's record"))?;
     let _lease = crate::admin::open::lease::hold_worker(root, store)?;
     let open = OpenArgs {
         project: frame.project.clone(),
@@ -134,7 +118,11 @@ pub fn delete_project(root: &Path, frame: &DeleteFrame) -> Outcome {
     let op = frame.op_id.unwrap_or_else(store_admission::op_id);
     let requested = frame.deleted_ms.unwrap_or_else(now_ms);
     let deletion = service::with_service(&open, |service| {
-        let project = worker_project(service.store.history(), frame.stack, frame.project.clone())?;
+        // The marker transaction checks a supplied name against its own read.
+        let project = match &frame.project {
+            Some(name) => Some(name.clone()),
+            None => worker_project(service.store.history(), frame.stack, None)?,
+        };
         let intent = store_admission::project_removal_at(frame.stack, op, project.as_deref());
         delete_stack_with(
             &service.store,
@@ -151,15 +139,29 @@ pub fn delete_project(root: &Path, frame: &DeleteFrame) -> Outcome {
     // worker keeps its own copy for the call that finishes the delete.
     let deferred =
         frame.pending_retry.unwrap_or(false) && matches!(deletion, Deletion::Marked { .. });
-    let project = if deferred {
-        frame.project.clone().unwrap_or_else(|| store.to_owned())
+    let cleanup = if deferred {
+        Ok(None)
     } else {
-        remove_worker_entry(root, store, frame.stack, frame.project.as_deref())?
-            .or_else(|| frame.project.clone())
-            .unwrap_or_else(|| store.to_owned())
+        remove_worker_entry(root, store, frame.stack, frame.project.as_deref())
+    };
+    // A cleanup lock failure says nothing about the committed marker.
+    // Legacy callers retain Pending on Unknown and cannot read a new flag.
+    let (removed, cleanup_pending) = match cleanup {
+        Ok(removed) => (removed, false),
+        Err(error) if matches!(deletion, Deletion::Absent) => return Err(error),
+        Err(_) if frame.can_defer_cleanup => (None, true),
+        Err(_) => {
+            return Err(refused(
+                "Unknown",
+                "project deletion committed, worker entry cleanup outstanding",
+            ))
+        }
     };
     Ok(DeleteReply {
-        project,
+        project: removed
+            .or_else(|| frame.project.clone())
+            .unwrap_or_else(|| store.to_owned()),
+        cleanup_pending,
         stack: frame.stack,
         deleted_ms,
         retired: Some(retired),
@@ -196,29 +198,24 @@ pub fn remove_worker_entry(
         Some(name) => vec![name.to_owned()],
         None => paths::names(&paths::store_dir(root, store).join("project")).map_err(failed)?,
     };
-    let mut removed = None;
-    let mut fallback = None;
     for name in names {
-        let record = paths::project_record(root, store, &name);
-        let Some(value) = layerfs_home::disk::read_record(&record)? else {
+        let entry = paths::project_dir(root, store, &name);
+        if !entry.try_exists().map_err(failed)? {
+            continue;
+        }
+        // Match publication's discovery -> home order. A busy repair
+        // defers cleanup instead of holding the admission while it waits.
+        discovery::private(&entry, true)?;
+        let _guard = discovery::guard_soon(&entry, std::time::Duration::ZERO)?
+            .ok_or_else(|| refused("Busy", "project index publication in progress"))?;
+        let _lock = layerfs_home::lock::home::take(root)?;
+        let Some(record) = ProjectRecord::read(root, store, &name)? else {
             continue;
         };
-        let recorded = ProjectRecord::from_record(store, &name, value).stack_id();
-        // A recorded Stack matches only itself. The Store-name fallback is
-        // only for a record that never stored a usable Stack id, and only
-        // when no entry names the requested Stack.
-        if recorded == Some(stack) {
-            remove_tree(&paths::project_dir(root, store, &name))?;
-            removed.get_or_insert(name);
-        } else if recorded.is_none() && name == store {
-            fallback = Some(name);
+        if record.field(layerfs_home::record::intent::FIELD).is_none() && record.identifies(stack) {
+            remove_tree(&entry)?;
+            return Ok(Some(name));
         }
     }
-    if removed.is_none() {
-        if let Some(name) = fallback {
-            remove_tree(&paths::project_dir(root, store, &name))?;
-            removed = Some(name);
-        }
-    }
-    Ok(removed)
+    Ok(None)
 }

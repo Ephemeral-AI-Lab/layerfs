@@ -345,7 +345,7 @@ pub(crate) fn commit(
     let release = barrier_leftover(schema);
     let outcome = if parallel_branch_commit {
         session
-            .pipeline_on_upload(&requests, &release, |replies, trusted| {
+            .pipeline_on_upload(true, &requests, &release, |replies, trusted| {
                 let outcome = decided(decide(steps, &replies, trusted, held), trusted);
                 let unknown = matches!(outcome, Err(Decision::Unknown));
                 (outcome, unknown)
@@ -353,11 +353,17 @@ pub(crate) fn commit(
             .map_err(|error| Fused::History(error.into()))?
     } else {
         session
-            .pipeline_judged(&requests, &release, |replies, trusted| {
-                let outcome = decided(decide(steps, &replies, trusted, held), trusted);
-                let unknown = matches!(outcome, Err(Decision::Unknown));
-                (outcome, unknown)
-            })
+            .pipeline_turn(
+                &requests,
+                false,
+                true,
+                Some(&release),
+                |replies, trusted| {
+                    let outcome = decided(decide(steps, &replies, trusted, held), trusted);
+                    let unknown = matches!(outcome, Err(Decision::Unknown));
+                    (outcome, unknown)
+                },
+            )
             .map_err(|error| Fused::History(error.into()))?
     };
     session.count_fused(matches!(outcome, Ok(())));

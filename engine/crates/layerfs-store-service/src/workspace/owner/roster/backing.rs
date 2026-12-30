@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Weak,
+        Arc, OnceLock, Weak,
     },
 };
 
@@ -18,7 +18,7 @@ pub struct Backing {
     inode: u64,
     pool: Weak<Workspaces>,
     terminal: AtomicBool,
-    closed: AtomicBool,
+    pub closed: OnceLock<Result<(), Arc<crate::OwnerError>>>,
 }
 impl Backing {
     pub fn new(
@@ -59,14 +59,11 @@ impl Backing {
             inode,
             pool,
             terminal: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
+            closed: OnceLock::new(),
         })
     }
     pub fn terminal(&self) {
         self.terminal.store(true, Ordering::Release);
-    }
-    pub fn closed(&self) {
-        self.closed.store(true, Ordering::Release);
     }
     fn delete(&self) -> io::Result<()> {
         let metadata = std::fs::symlink_metadata(&self.path)?;
@@ -102,7 +99,7 @@ impl Backing {
 impl Drop for Backing {
     fn drop(&mut self) {
         // A failed or unestablished close/terminal fence never authorizes unlink.
-        if !self.terminal.load(Ordering::Acquire) || !self.closed.load(Ordering::Acquire) {
+        if !self.terminal.load(Ordering::Acquire) || !matches!(self.closed.get(), Some(Ok(()))) {
             return;
         }
         let deleted = self.delete();

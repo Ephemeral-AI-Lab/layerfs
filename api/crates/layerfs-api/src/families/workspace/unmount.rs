@@ -22,7 +22,7 @@ pub(crate) const CALL: Call = call(
     "unmount",
     &[a("workspace", Text)],
     &[],
-    "destroy a Workspace, stop its commands and lose uncommitted changes",
+    "stop commands and permanently destroy the Workspace and its uncommitted changes",
     run,
 )
 .form(&FORM)

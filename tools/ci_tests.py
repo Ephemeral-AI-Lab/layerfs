@@ -61,6 +61,32 @@ MOUNT_PACKAGE = "layerfs-daemon"
 # kernel_commit, #828).
 CONTROL_PACKAGE = "layerfs-sandbox"
 API_MOUNT_TARGETS = {"kernel_mount_routes", "kernel_application", "observed_application", "kernel_commit"}
+# These need root for a mount, a device, a user or a network of their own, or to make a
+# real Sandbox. A test that is renamed says "not root" again, and its run is INCOMPLETE.
+ROOT_TARGETS = [
+    ("layerfs-api", "backup", "older_file"),
+    ("layerfs-api", "inspect", "sandbox_files::a_namespaces_sandbox_s_roots_offer_its_root_which_its_machine_reads"),
+    ("layerfs-api", "worker_upgrade_engine", "needs_w1_an_old_backup_is_refused_by_name"),
+    ("layerfs-cli", "host_worker", "peer::a_foreign_uid_receives_no_worker_hello"),
+    ("layerfs-cli", "host_worker_load", "writes::a_write_past_the_free_space_is_a_definite_capacity_refusal"),
+    ("layerfs-daemon", "application", "daemon_slots::reserved_slot_detaches_live_fuse_with_all_32_connections_held"),
+    ("layerfs-inspect", "reads", "files::a_mount_under_the_home_is_listed_from_the_table_and_never_entered"),
+    ("layerfs-inspect", "reads", "files::what_is_not_a_file_or_folder_of_the_home_is_refused"),
+    ("layerfs-sandbox", "local", "confined::a_special_file_is_refused_and_a_fifo_is_never_waited_on"),
+    ("layerfs-sandbox", "local", "confined::the_mount_table_names_mounts_and_an_open_never_crosses_onto_one"),
+    ("layerfs-sandbox", "local", "stuck_daemon"),
+    ("layerfs-sandbox", "namespaces"),
+    ("layerfs-sandbox", "network_kernel"),
+    ("layerfs-store", "backup", "load_stop::a_load_failure_after_a_stop_keeps_its_own_cause"),
+]
+# These check one thing as an ordinary user and another as root: both halves run them.
+BOTH_HALVES = [
+    ("layerfs-api", "project_init", "install"),
+    ("layerfs-api", "worker_upgrade_cancel", "backup_restore_install_advances_op_and_lock_waits_wake_on_stop"),
+    ("layerfs-cli", "host_worker", "calls::idle_host_worker_yields_to_overwrite_backup_restore_and_foreign_lease_blocks"),
+    ("layerfs-inspect", "reads", "root_files::a_sandbox_s_root_is_read_through_its_init_with_what_layerfs_keeps_restricted"),
+    ("layerfs-store-service", "store", "install_directory"),
+]
 # The doctor's #747 reproduction mounts a Workspace in the kernel through a
 # real daemon `Service` and mounts fusectl as the control mount targets do: it
 # needs /dev/fuse and root, which only the mount lane's container gives.
@@ -98,8 +124,8 @@ BASIC = {
     ("layerfs-store-service", "history_round_trips", "versions::a_damaged_version_refuses_only_where_the_walk_reaches_it"),
     ("layerfs-store-service", "merge", "paths::a_merge_names_its_paths_without_listing_the_tree"),
     ("layerfs-store-service", "merge", "root_oracle::merged_roots_of_every_rule_case"),
-    ("layerfs-daemon", "store", "commit::a_lost_acknowledgement_is_resolved_by_installing_the_commit"),
-    ("layerfs-daemon", "store", "commit::a_lost_request_is_resolved_by_folding_the_capture_back"),
+    ("layerfs-daemon", "store", "commit::a_lost_acknowledgement_has_no_second_install"),
+    ("layerfs-daemon", "store", "commit::a_lost_request_does_not_reopen_admission"),
     ("layerfs-daemon", "store", "commit::later_mutation_survives_capture_publication_and_known_install"),
     ("layerfs-daemon", "store", "concurrent_commits::stale_workspace_commits_of_different_files_all_publish"),
     ("layerfs-daemon", "store", "concurrent_commits::stale_workspace_commits_of_one_file_give_one_conflict"),
@@ -195,6 +221,25 @@ FEATURED = {
     ("layerfs-storage", "trial_fault"): ("trial-fault", 14.82),
 }
 
+# Tests in programs that also build without the feature they need: (package, binary)
+# or (package, binary, module), and the feature. With the `-fault` ones of `FEATURED`
+# they are what `run_tests.py default --fault` runs.
+FAULT_TESTS = {
+    ("layerfs-cli", "host_worker", "uncertain"): "layerfs-api/worker-fault",
+    ("layerfs-cli", "host_worker_writes", "postgresql"): "layerfs-api/worker-fault",
+    ("layerfs-cli", "store_process", "backup_kill"): "layerfs-cli/store-fault",
+    ("layerfs-daemon", "accept_w2_469_pr4_fuse"): "layerfs-daemon/daemon-fault",
+    ("layerfs-sandbox", "lifecycle", "destroy"): "layerfs-sandbox/sandbox-fault",
+    ("layerfs-sandbox", "namespaces", "lifecycle"): "layerfs-sandbox/sandbox-fault",
+}
+
+
+def fault_tests():
+    """`{key: feature}` of every test that needs a fault switch in the product."""
+    gated = {key: f"{key[0]}/{feature}" for key, (feature, _) in FEATURED.items() if feature.endswith("-fault")}
+    return gated | FAULT_TESTS
+
+
 def metadata():
     out = subprocess.run(
         ["cargo", "+1.85.1", "metadata", "--manifest-path", str(MANIFEST), "--no-deps", "--format-version", "1"],
@@ -230,7 +275,7 @@ def modules(main):
 def mount_targets(meta):
     """Mount keys: a whole binary whose root is Linux-only, or, in an area binary
     that joins portable and Linux-only modules (#828), each Linux-only module."""
-    found = []
+    found = [*ROOT_TARGETS]
     for package, name, source in test_targets(meta):
         if (package == CONTROL_PACKAGE and name in API_MOUNT_TARGETS) or (
             package == INSPECT_PACKAGE and name in INSPECT_MOUNT_TARGETS
@@ -260,8 +305,8 @@ def slow_tests(meta):
 
 
 def among(key, keys):
-    """Whether test `key` belongs to one of the binaries or modules `keys`."""
-    return key[:2] in keys or (key[0], key[1], key[2].split("::")[0]) in keys
+    """Whether test `key` is one of `keys`, or belongs to one of the binaries or modules in it."""
+    return key in keys or key[:2] in keys or (key[0], key[1], key[2].split("::")[0]) in keys
 
 
 MODULE = re.compile(r"((?:#\[[^\]]*\]\s*|//[^\n]*\n\s*)*)(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;")
@@ -332,6 +377,56 @@ def load_tests(meta):
     return sorted(found)
 
 
+TEST = re.compile(r"((?:#\[[^\]]*\]\s*|//[^\n]*\n\s*)*)(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn (\w+)")
+CFG = re.compile(r"#!\[cfg\((.*?)\)\]", re.DOTALL)
+# What a condition names, and what is missing here then.
+LEFT_OUT = (
+    ("-fault", "a fault switch"),
+    ("macos", "a Mac"),
+    ('not(target_os = "linux")', "a Mac"),
+    ("linux", "Linux"),
+    ("feature", "another cargo feature"),
+)
+
+
+# A comment, a text or a character: the first of them that starts holds the others.
+LITERAL = re.compile(r"""//[^\n]*|/\*.*?\*/|r(#*)".*?"\1|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])'""", re.DOTALL)
+SWITCH = re.compile(r'feature = "[\w-]+-fault"')
+
+
+def tests_of(text):
+    """`(attributes, name)` of every test in the source `text`, but not of an example in a string."""
+    code = LITERAL.sub(lambda one: '""' if "#[test]" in one[0] and one[0][0] != "/" else one[0], text)
+    return [(attributes, name) for attributes, name in TEST.findall(code) if "#[test]" in attributes]
+
+
+def not_compiled(meta, names, fault=False):
+    """`{reason: tests}` of the tests in the source of the programs `names`
+    (`{(package, binary): its tests}`) that these programs do not have: `cfg` left
+    them out, or None, nothing says why. In a build with the `fault` switches these are
+    no reason. Reads text: a test that a macro writes is not counted, and a reason is
+    found by its words, so it can be the wrong one."""
+    left, here = {}, {"linux": "Linux", "darwin": "a Mac"}.get(sys.platform)
+    for package, name, root in test_targets(meta):
+        if (package, name) not in names:
+            continue
+        there = {}
+        for one in names[(package, name)]:
+            there.setdefault(one.split("::")[-1], []).append(one)
+        whole, above = " ".join(CFG.findall(text_of(root))), {}
+        for file, path in sources(root).items():
+            text = text_of(file)
+            above |= {f"{path}{module}::": marks + above.get(path, "") for marks, module in MODULE.findall(text)}
+            for attributes, test in tests_of(text):
+                if any(one.startswith(path) for one in there.get(test, ())):
+                    continue
+                why = " ".join([whole, above.get(path, ""), *CFG.findall(text), attributes])
+                why = SWITCH.sub("", why) if fault else why
+                reason = next((reason for says, reason in LEFT_OUT if says in why and reason != here), None)
+                left.setdefault(reason, []).append((package, name, path + test))
+    return left
+
+
 # Nothing here is built. A test that reads one of these files still runs.
 DOCUMENTS = {".git", ".github", ".claude", ".agents", "docs", "perf", "plugins", "skills", "LICENSE"}
 
@@ -342,6 +437,7 @@ class Change:
     def __init__(self, paths, meta):
         self.packages, self.programs = {}, {}  # each with the paths that bring it in
         self.everything, self.tools, self.nothing, self.bindings = [], [], [], []
+        self.switched = {p["name"] for p in meta["packages"] if any(name.endswith("-fault") for name in p["features"])}
         crates = {Path(p["manifest_path"]).parent.relative_to(ROOT).as_posix(): p["name"] for p in meta["packages"]}
         reached = reach(meta)
         for path in sorted(set(paths)):
@@ -370,6 +466,15 @@ class Change:
         elif not users or path in {"Cargo.toml", "Cargo.lock"}:
             self.everything.append(path)
 
+    def reaches_faults(self):
+        """Whether a part that has a fault switch or a test of one changed, or what runs them."""
+        runs_them = ("tools/run_tests.py", "tools/ci_tests.py", "tools/test_container")
+        return (
+            any(self.takes(key) for key in fault_tests())
+            or bool(self.switched & set(self.packages))
+            or any(path.startswith(runs_them) for path in self.tools)
+        )
+
     def takes(self, key):
         return bool(self.everything) or key[0] in self.packages or key[:2] in self.programs
 
@@ -395,8 +500,17 @@ def missing_listed(meta):
     is no error: its line selects nothing until the next `record`."""
     known = {(package, name) for package, name, _ in test_targets(meta)}
     known |= {(package["name"], "-") for package in meta["packages"]}
-    listed = set(recorded()) | BASIC | set(FEATURED)
-    return sorted({key[:2] for key in listed} - known)
+    halves = {key for key in [*ROOT_TARGETS, *BOTH_HALVES, *fault_tests()] if len(key) == 3}
+    listed = set(recorded()) | BASIC | set(fault_tests()) | set(FEATURED) | set(ROOT_TARGETS) | set(BOTH_HALVES)
+    gone = {key[:2] for key in listed} - known
+    # but these choose the run that takes a test, and what they miss says nothing
+    for package, name, root in test_targets(meta):
+        mine = {key for key in halves if key[:2] == (package, name)}
+        there = set()
+        for file, path in sources(root).items() if mine else ():
+            there |= {path + test for _, test in tests_of(text_of(file))}
+        gone |= {key for key in mine if not any(one == key[2] or one.startswith(f"{key[2]}::") for one in there)}
+    return sorted(gone)
 
 
 def featured_groups():
@@ -411,7 +525,7 @@ def featured_groups():
 def ident(key):
     """A nextest filterset for one key: a binary, or one module of it."""
     whole = f"binary_id({key[0]}::{key[1]})"
-    return whole if len(key) == 2 else f"({whole} & test(/^{key[2]}::/))"
+    return whole if len(key) == 2 else f"({whole} & test(/^{key[2]}(::|$)/))"
 
 
 def ids(keys):
@@ -513,7 +627,7 @@ def module_filter(module, siblings):
     clash = [other for other in siblings if other != module and other.endswith(module)]
     if clash:
         raise SystemExit(f"mount module filter {module}:: also selects {clash}")
-    return f"{module}::"
+    return module if "::" in module else f"{module}::"
 
 
 def main(argv):

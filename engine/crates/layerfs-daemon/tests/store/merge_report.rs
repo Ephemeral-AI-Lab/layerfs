@@ -8,7 +8,7 @@ use layerfs_content::filesystem::tree::attribute::PortableMetadata;
 use layerfs_content::filesystem::PathName;
 use layerfs_daemon::workspace::Service;
 use layerfs_history::{BranchId, HistoryName, LayerStackId, WorkspaceId};
-use layerfs_protocol::daemon::{CommitControl, Reply, Request, UnmountControl, WorkspaceToken};
+use layerfs_protocol::daemon::{CommitControl, Reply, Request, WorkspaceToken};
 use layerfs_vfs::{Operation, Outcome, Position, Time};
 use std::fs;
 
@@ -118,10 +118,7 @@ fn conflicted_commit(label: &str, id: u8, count: usize) -> (Vec<String>, bool) {
         (after.mtime_seconds, after.mtime_nanoseconds),
     );
     service
-        .execute_control(&Request::Unmount(UnmountControl {
-            token,
-            discard: true,
-        }))
+        .execute_control(&Request::ReleaseUnattached(token))
         .unwrap();
     let Reply::Conflict(report) = reply else {
         panic!("expected a conflict: {reply:?}");

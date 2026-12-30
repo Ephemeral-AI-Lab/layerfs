@@ -319,9 +319,3 @@ impl BaseSource {
         born > self.installed as u64
     }
 }
-/// Exact file-reference class, independent of generation or processing pins.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ReferenceKind {
-    File,
-    Lookup,
-}

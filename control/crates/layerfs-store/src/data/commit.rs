@@ -2,6 +2,7 @@
 //! translated to the Store method that does it, its answer the call's full
 //! map (the keys of its long form; the dispatcher shapes it). A paged call's
 //! cursor carries its filters and the Commits it pinned.
+use super::page::{items, text};
 use crate::admin::route::methods::{next_fields, on_project, StoreOp};
 use layerfs_home::reply::cursor;
 use layerfs_home::reply::events::Events;
@@ -93,10 +94,6 @@ pub struct DiffPage {
 const LIST: &str = "commit.list";
 const DIFF: &str = "commit.diff";
 
-fn text(value: &Option<String>) -> SdkValue {
-    value.clone().map_or(SdkValue::Null, SdkValue::Text)
-}
-
 /// A Commit row as the call answers it: its time as a date.
 fn row(value: &SdkValue) -> SdkValue {
     let SdkValue::Map(fields) = value else {
@@ -111,13 +108,6 @@ fn row(value: &SdkValue) -> SdkValue {
         _ => (key.clone(), value.clone()),
     };
     SdkValue::Map(fields.iter().map(field).collect())
-}
-
-fn items(value: &SdkValue, each: impl Fn(&SdkValue) -> SdkValue) -> SdkValue {
-    match value.get("items") {
-        Some(SdkValue::List(items)) => SdkValue::List(items.iter().map(each).collect()),
-        _ => SdkValue::List(Vec::new()),
-    }
 }
 
 /// `commit.list`: one page of a Branch's Commits, newest first; on main,

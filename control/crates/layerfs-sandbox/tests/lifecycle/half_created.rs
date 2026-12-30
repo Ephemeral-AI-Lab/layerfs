@@ -1,8 +1,8 @@
 //! A Sandbox whose create never recorded its id, though it may have started
 //! a daemon: its caller ended between the start and the record, or the
 //! start's outcome was unknown. `sandbox.remove` closes such a Sandbox as it
-//! closes a started one, or refuses and keeps its record with its create's
-//! intent; it never drops the record and leaves the daemon running.
+//! closes a started one, or refuses and keeps its record; it never drops
+//! the record and leaves the daemon running.
 //!
 //! - On a machine with a worker, the worker keeps its own record: the
 //!   remove asks the worker to close it, and a worker that is not reached
@@ -11,7 +11,6 @@
 //! Nothing runs a daemon.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 use layerfs_home::disk::{self, paths, read_record, write_record};
-use layerfs_home::record::intent::Op;
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_sandbox::family::{remove, RemoveRequest, Removed};
 use std::path::{Path, PathBuf};
@@ -29,19 +28,6 @@ fn new_home(tag: &str) -> PathBuf {
     dir
 }
 
-/// The intent of a create whose process ended at `phase`: its owner is no
-/// process, and its outcome was not known.
-fn ended_create(phase: &str) -> SdkValue {
-    let op = Op::begin("sandbox.create", phase, SdkValue::Null)
-        .unwrap()
-        .as_uncertain();
-    disk::with_field(
-        op.to_record().clone(),
-        "owner",
-        SdkValue::map([("pid", SdkValue::Int(0))]),
-    )
-}
-
 /// `sandbox.remove(name, { force })`.
 fn removed(
     home: &Path,
@@ -55,17 +41,6 @@ fn removed(
         force,
     };
     remove(home, &mut events, &request, local, local_held)
-}
-
-/// The create's intent Sandbox `name`'s record still holds.
-fn kept_op(home: &Path, name: &str) -> Option<String> {
-    let record = read_record(&paths::sandbox_record(home, name)).unwrap()?;
-    let op = record.get("op")?;
-    Some(format!(
-        "{}@{}",
-        op.get_text("name").unwrap_or(""),
-        op.get_text("phase").unwrap_or("")
-    ))
 }
 
 #[test]
@@ -103,13 +78,12 @@ fn an_unstarted_sandbox_on_a_machine_is_closed_by_its_worker_or_kept() {
             ("name", t("s1")),
             ("layout", SdkValue::Int(5)),
             ("machine", t("dev")),
-            ("op", ended_create("start")),
         ]),
     )
     .unwrap();
     // the worker is not reached (nothing records it): the remove is refused
-    // and the record keeps its create's intent, so a later remove can
-    // still reach what the worker keeps
+    // and the record stays, so a later remove can still reach what the
+    // worker keeps
     let refusal = match removed(&home, "s1", false) {
         Err(refusal) => refusal,
         Ok(_) => panic!("an unstarted Sandbox was removed without its worker"),
@@ -120,23 +94,18 @@ fn an_unstarted_sandbox_on_a_machine_is_closed_by_its_worker_or_kept() {
         Some("layerfs machine start dev"),
         "{refusal:?}"
     );
-    assert_eq!(
-        kept_op(&home, "s1").as_deref(),
-        Some("sandbox.create@start")
-    );
+    assert!(paths::sandbox_record(&home, "s1").is_file());
 
-    // a create that ended while it claimed the name started nothing: its
-    // records go, as before, and the home keeps the tombstone of the
-    // generation it minted (#783 gap 2: every removal path writes it)
+    // A local claim with no environment or destroy marker proves there is
+    // no runtime: its records go and the home keeps its tombstone.
     let generation = "p1:aa11.sandbox:0000000000000010:aa";
     write_record(
         &paths::sandbox_record(&home, "s2"),
         &SdkValue::map([
             ("name", t("s2")),
             ("layout", SdkValue::Int(5)),
-            ("machine", t("dev")),
+            ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("generation", t(generation)),
-            ("op", ended_create("claim")),
         ]),
     )
     .unwrap();
@@ -145,9 +114,13 @@ fn an_unstarted_sandbox_on_a_machine_is_closed_by_its_worker_or_kept() {
         Ok(Removed::AlreadyGone { .. })
     ));
     assert!(!paths::sandbox_dir(&home, "s2").exists());
-    let tombstone = read_record(&paths::sandbox_tombstone(&home, "dev", "s2"))
-        .unwrap()
-        .expect("the removal's tombstone");
+    let tombstone = read_record(&paths::sandbox_tombstone(
+        &home,
+        layerfs_home::names::HOST_MACHINE,
+        "s2",
+    ))
+    .unwrap()
+    .expect("the removal's tombstone");
     assert_eq!(tombstone.get_text("generation"), Some(generation));
     std::fs::remove_dir_all(home).unwrap();
 }

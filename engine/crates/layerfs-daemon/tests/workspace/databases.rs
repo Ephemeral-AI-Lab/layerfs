@@ -37,12 +37,7 @@ fn terminal_unmount_deletes_only_its_file_after_retained_requests_release() {
     fixture::write(&f.service, b_token, 88);
     let closed = f
         .service
-        .execute_control(&Request::Unmount(
-            layerfs_protocol::daemon::UnmountControl {
-                token: a_token,
-                discard: true,
-            },
-        ))
+        .execute_control(&Request::ReleaseUnattached(a_token))
         .unwrap();
     assert_eq!(closed.reply, Reply::Unmounted(a_token));
     drop(closed);
@@ -88,23 +83,13 @@ fn terminal_unmount_deletes_only_its_file_after_retained_requests_release() {
     assert_eq!(std::fs::read(&template).unwrap(), pristine);
     drop(
         f.service
-            .execute_control(&Request::Unmount(
-                layerfs_protocol::daemon::UnmountControl {
-                    token: b_token,
-                    discard: true,
-                },
-            ))
+            .execute_control(&Request::ReleaseUnattached(b_token))
             .unwrap(),
     );
     drop(b);
     drop(
         f.service
-            .execute_control(&Request::Unmount(
-                layerfs_protocol::daemon::UnmountControl {
-                    token: c_token,
-                    discard: true,
-                },
-            ))
+            .execute_control(&Request::ReleaseUnattached(c_token))
             .unwrap(),
     );
     drop(c);
@@ -129,12 +114,7 @@ fn a_replaced_terminal_path_is_retained_and_never_deleted_on_a_guess() {
     let path = f.host.directory.join("1.sqlite");
     drop(
         f.service
-            .execute_control(&Request::Unmount(
-                layerfs_protocol::daemon::UnmountControl {
-                    token: selected,
-                    discard: true,
-                },
-            ))
+            .execute_control(&Request::ReleaseUnattached(selected))
             .unwrap(),
     );
     let original = std::fs::read(&path).unwrap();
@@ -165,12 +145,7 @@ fn a_replaced_terminal_path_is_retained_and_never_deleted_on_a_guess() {
     fixture::write(&f.service, other_token, 89);
     drop(
         f.service
-            .execute_control(&Request::Unmount(
-                layerfs_protocol::daemon::UnmountControl {
-                    token: other_token,
-                    discard: true,
-                },
-            ))
+            .execute_control(&Request::ReleaseUnattached(other_token))
             .unwrap(),
     );
     drop(other);
