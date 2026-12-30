@@ -161,6 +161,7 @@ is only the short word in the title.
 | always | tests inside the [test time](guides/tests.md) |
 | it touches merge, Commit, publish, storage, upgrade or removal | random-input tests, and all five turns of the default tests, once ([test speed](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/develop/test-speed.md)) |
 | it changes what users see or call: a command, option, answer or error code | what its class of [public change](guides/public-changes.md) asks |
+| it is a new feature (`feat`) | a concise patch entry in `HISTORY.md` recording the change |
 | it touches a speed-sensitive path, or adds work for each file, line or request | a [mini benchmark](guides/mini-bench.md#when-to-run-one) |
 
 ## Before you start

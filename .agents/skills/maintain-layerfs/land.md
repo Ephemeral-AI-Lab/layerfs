@@ -156,7 +156,7 @@ author's: ask for it in the [reply](decide.md#reply).
 Merge when the review record names the current head, `evidence.py check`
 answers `PASS`, no finding that
 [holds the change](classify.md#a-finding) is open, every S1 to S3 problem already on `main` has its issue (a security finding
-was [sent privately](classify.md#a-security-finding) instead), the price is accepted, and a mount proof the tier asks for has run
+was [sent privately](classify.md#a-security-finding) instead), the price is accepted, a `feat` change patches `HISTORY.md`, and a mount proof the tier asks for has run
 ([maintainer review](maintainer-review.md)). If `main` moved since the checks,
 merge it in (steps 2 and 3 above, on a new `pr-<pr>-2`), build, and rerun the
 tests it reaches: a clean git merge can still not compile. A conflict there
