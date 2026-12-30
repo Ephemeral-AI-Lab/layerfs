@@ -61,7 +61,7 @@ for a finding too:
 
 | | What happens | Examples from real LayerFS bugs |
 | --- | --- | --- |
-| **S1** | data or history is lost, changed or unreadable; an answer says something was done and it was not; a secret or a scope is open | a merge drops a file and reports no conflict; an unmount closes a Workspace with uncommitted work |
+| **S1** | data or history is lost, changed or unreadable; an answer says something was done and it was not; a secret or a scope is open | a merge drops a file and reports no conflict; a restore of an older backup replaces a newer Store and reports success |
 | **S2** | a crash, a hang, a mount or Store that stays broken; growth without a limit; a broken rule of the owner; a slowdown over the limit on a hot path | Commits wait for each other for good; after one full disk, every later Commit is refused |
 | **S3** | a wrong or incomplete answer, or a wrong refusal, that has a way around it; a message with wrong advice | a write is refused `Busy` though nobody else writes; a status lists no changes while a Commit holds them |
 | **S4** | wording, names, format, a smaller improvement | a misspelled help line |
