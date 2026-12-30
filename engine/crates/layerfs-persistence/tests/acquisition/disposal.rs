@@ -1,13 +1,15 @@
 //! Final cleanup acknowledgment, owner release and independent live custody.
-#![cfg(target_os = "macos")]
-use crate::support;
+#![cfg(any(target_os = "macos", windows))]
+#[cfg(windows)]
+use crate::ntfs::Temp;
+#[cfg(target_os = "macos")]
+use crate::support::Temp;
 use layerfs_content::{inode_leaf::InodeKind, ObjectId};
 use layerfs_history::HistoryCatalogConfig;
 use layerfs_persistence::{
     PersistenceConfig, SqliteAcquisitionSchema, SqliteHandles, SqlitePersistenceProfile,
 };
 use layerfs_storage::{port::acquisition::*, StoragePolicy};
-use support::Temp;
 
 fn create(temp: &Temp, profile: SqlitePersistenceProfile) -> SqliteHandles {
     SqliteHandles::create(
@@ -79,6 +81,10 @@ fn file(position: u64) -> NewEntry {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "fresh private LAYERFS_TEST_NTFS_ROOT, SQLite Normal"
+)]
 fn final_bounded_disposal_releases_in_one_ack_and_preserves_another_owner() {
     for profile in DEVELOPMENT_PROFILES {
         let temp = Temp::new("acquisition-final-disposal");
@@ -132,6 +138,10 @@ fn final_bounded_disposal_releases_in_one_ack_and_preserves_another_owner() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "fresh private LAYERFS_TEST_NTFS_ROOT, SQLite Normal"
+)]
 fn zero_budget_retains_work_and_can_release_an_empty_owner() {
     let temp = Temp::new("acquisition-zero-disposal");
     let handles = create(&temp, SqlitePersistenceProfile::Normal);

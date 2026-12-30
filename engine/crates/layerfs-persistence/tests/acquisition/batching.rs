@@ -1,13 +1,15 @@
 //! Window execution costs, alias identity and atomic root completion.
-#![cfg(target_os = "macos")]
-use crate::support;
+#![cfg(any(target_os = "macos", windows))]
+#[cfg(windows)]
+use crate::ntfs::Temp;
+#[cfg(target_os = "macos")]
+use crate::support::Temp;
 use layerfs_content::{inode_leaf::InodeKind, ObjectId};
 use layerfs_history::HistoryCatalogConfig;
 use layerfs_persistence::{
     PersistenceConfig, SqliteAcquisitionSchema, SqliteHandles, SqlitePersistenceProfile,
 };
 use layerfs_storage::{port::acquisition::*, StoragePolicy};
-use support::Temp;
 
 fn meta(mode: u32) -> layerfs_content::filesystem::tree::attribute::PortableMetadata {
     layerfs_content::filesystem::tree::attribute::PortableMetadata {
@@ -94,6 +96,10 @@ fn symlink(position: u64) -> NewEntry {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "fresh private LAYERFS_TEST_NTFS_ROOT, SQLite Normal"
+)]
 fn non_host_windows_skip_the_host_insert_without_losing_targets_or_charges() {
     let temp = Temp::new("acquisition-non-host-window");
     let handles = create(&temp, SqlitePersistenceProfile::Normal);
@@ -127,6 +133,10 @@ fn non_host_windows_skip_the_host_insert_without_losing_targets_or_charges() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "fresh private LAYERFS_TEST_NTFS_ROOT, SQLite Normal"
+)]
 fn narrow_bindings_preserve_mixed_payloads_after_an_existing_alias_boundary() {
     for profile in DEVELOPMENT_PROFILES {
         let temp = Temp::new("acquisition-mixed-window-prefix");
@@ -207,6 +217,10 @@ fn narrow_bindings_preserve_mixed_payloads_after_an_existing_alias_boundary() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "fresh private LAYERFS_TEST_NTFS_ROOT, SQLite Normal"
+)]
 fn directory_uniqueness_and_host_evidence_keep_the_first_refusal_after_a_prefix() {
     use layerfs_storage::port::PersistenceError;
     let temp = Temp::new("acquisition-mixed-refusal-order");
@@ -255,6 +269,10 @@ fn directory_uniqueness_and_host_evidence_keep_the_first_refusal_after_a_prefix(
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "fresh private LAYERFS_TEST_NTFS_ROOT, SQLite Normal"
+)]
 fn windows_amortize_execution_without_losing_aliases_or_atomic_completion() {
     for profile in DEVELOPMENT_PROFILES {
         let temp = Temp::new("acquisition-window-execution");
@@ -300,6 +318,10 @@ fn windows_amortize_execution_without_losing_aliases_or_atomic_completion() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "fresh private LAYERFS_TEST_NTFS_ROOT, SQLite Normal"
+)]
 fn missing_and_repeated_roots_roll_back_the_window_and_report_first_failure() {
     let temp = Temp::new("acquisition-root-window-atomic");
     let handles = create(&temp, SqlitePersistenceProfile::Normal);
@@ -369,6 +391,10 @@ fn missing_and_repeated_roots_roll_back_the_window_and_report_first_failure() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "fresh private LAYERFS_TEST_NTFS_ROOT, SQLite Normal"
+)]
 fn directory_completion_uses_only_directory_positions_and_is_atomic() {
     let temp = Temp::new("acquisition-directory-window");
     let handles = create(&temp, SqlitePersistenceProfile::Normal);
@@ -403,6 +429,10 @@ fn directory_completion_uses_only_directory_positions_and_is_atomic() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "fresh private LAYERFS_TEST_NTFS_ROOT, SQLite Normal"
+)]
 fn root_window_index_work_ignores_unrelated_population() {
     let mut work = Vec::new();
     for population in [2000_u64, 20000] {
@@ -443,6 +473,10 @@ fn root_window_index_work_ignores_unrelated_population() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "fresh private LAYERFS_TEST_NTFS_ROOT, SQLite Normal"
+)]
 fn independent_entries_share_executions_and_population_work_stays_indexed() {
     let mut work = Vec::new();
     for population in [2000_u64, 20000] {
@@ -489,6 +523,10 @@ fn independent_entries_share_executions_and_population_work_stays_indexed() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "fresh private LAYERFS_TEST_NTFS_ROOT, SQLite Normal"
+)]
 fn entry_refusal_order_and_full_unit_rollback_survive_execution_windows() {
     use layerfs_storage::port::PersistenceError;
     let temp = Temp::new("acquisition-entry-refusal-order");
@@ -557,6 +595,10 @@ fn entry_refusal_order_and_full_unit_rollback_survive_execution_windows() {
 const DEVELOPMENT_PROFILES: [SqlitePersistenceProfile; 1] = [SqlitePersistenceProfile::Normal];
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "fresh private LAYERFS_TEST_NTFS_ROOT, SQLite Normal"
+)]
 fn a_metadata_value_outside_the_portable_grammar_is_refused_and_never_read() {
     // Since #360 item 2 (683666d45) the write checks the portable grammar
     // (`well_formed`): a symlink whose mode is not 0o777 is refused before any
