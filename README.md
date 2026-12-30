@@ -34,7 +34,8 @@
 > - If you use **Lima or Apple container**, migrate before support ends. Use Docker for isolated Sandboxes or `workspace mount --host` to run directly on the host without isolation.
 > - For **S3 or R2 backups**, use the new `store export` and `store import` commands in 2.0.2 and transfer the files with your own tool.
 >
-> [See the full list of affected commands and share feedback in issue #528](https://github.com/Ephemeral-AI-Lab/layerfs-project/issues/528).
+> **We no longer accept feature requests or pull requests to extend these features.**
+> [See the full list of affected commands and tell us about migration blockers in #528](https://github.com/Ephemeral-AI-Lab/layerfs-project/issues/528).
 
 https://github.com/user-attachments/assets/ea320422-531f-4719-85ad-18a53286c23e
 
