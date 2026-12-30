@@ -25,9 +25,10 @@ use layerfs_telemetry::timer::{Active, TimingScope};
 
 use super::names::{Listing, Mode, PathSlot};
 use super::settle::Settling;
-use crate::compare::tree::{inode_changes, same_value, EntryFacts};
+use crate::compare::tree::{inode_changes, same_value};
 use crate::compare::{BindingHints, DifferenceWork, NamingWork};
 use crate::error::{ContentError, ContentResult};
+use crate::filesystem::tree::entries::EntryFacts;
 use crate::filesystem::FilesystemObjects;
 use crate::merge::decide::entries::{Decider, Pick, Resolver, BASE, OURS, THEIRS};
 use crate::merge::plan::build::{Plan, Writer};

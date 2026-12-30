@@ -45,7 +45,7 @@ fn answer(store_session: StoreSession) -> Answer {
 /// The answer up to the trailing fields, byte by byte: magic, correlation,
 /// tag 8, instance, phase, the two version blobs.
 fn before_trailing(phase: u8, versions: [&str; 2]) -> Vec<u8> {
-    let mut bytes = b"LFSA\x02".to_vec();
+    let mut bytes = b"LFSA\x04".to_vec();
     bytes.extend_from_slice(&5u64.to_be_bytes());
     bytes.push(8);
     bytes.extend_from_slice(&[9; 32]);

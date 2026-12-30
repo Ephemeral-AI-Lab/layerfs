@@ -4,6 +4,8 @@
 //! write and a Store that returns is never served from a stale handle; and
 //! (where a writer waits on its Store directory's lock, Linux and macOS) a
 //! call that is running keeps its Store open against a push or remove.
+// Requires the Unix host worker and Store lease management.
+#![cfg(unix)]
 #[path = "../support/root.rs"]
 mod root;
 use layerfs_api::home::{self, paths, write_record};

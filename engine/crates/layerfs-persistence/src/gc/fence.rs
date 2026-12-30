@@ -35,8 +35,15 @@ const READ: &str = "gc_epoch_read";
 /// Re-read before `COMMIT`; `FOR SHARE` on PostgreSQL, a plain read on SQLite.
 const SHARE: &str = "gc_epoch_share";
 
+/// A writer's own label, one row while it is live. The epoch fences a removal;
+/// this fences the writer: each write of a held catalog reads it first
+/// ([`Transaction::held`]).
+pub(crate) const LABEL_LIVE: &str = "gc_intent_live";
+/// The refusal of a writer whose own label is no longer live.
+pub(crate) const HOLDER_GONE: HistoryError = HistoryError::Conflict("holder label is gone");
+
 /// The epoch one writer observed when its write transaction opened.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) struct Fence {
     stack: LayerStackId,
     epoch: i64,

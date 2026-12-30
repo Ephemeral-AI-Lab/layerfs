@@ -10,4 +10,5 @@ mod signals;
 pub mod style;
 mod usage_words;
 pub mod view;
+#[cfg(unix)]
 pub mod worker;

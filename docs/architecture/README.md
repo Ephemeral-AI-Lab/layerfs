@@ -7,11 +7,16 @@ maintained design reference for contributors. To *use* LayerFS, read the
 [2.0.0 manual](../versioned/2.0.0/README.md). Terms are in the
 [glossary](glossary.md).
 
+[Shared parts](shared-parts.md) lists the implementations available to each caller.
+
 ## The four layers
 
 A layer may depend only on the layers below it. The boundary guard
 [`tools/check_product_boundary.py`](../../tools/check_product_boundary.py)
-enforces it.
+enforces it. The same rule covers Rust test modules loaded with `#[path]`.
+Each scan resolves crate roots once. It resolves each test file and its
+include targets before checking their layers, so a symlink cannot turn an
+upward include into a permitted one.
 
 ```text
 +----------------------------------------------------------------+
@@ -54,7 +59,7 @@ enforces it.
 |  | [Compare and merge](core/compare-and-merge/README.md) | `layerfs-content` | Diffing two trees or files, and merging Branches: decisions, conflict markers and revert. |
 |  | [Physical storage](core/physical-storage/README.md) | `layerfs-storage` | How objects become bytes: encoding, delta bases, packs, saves, reads and the persistence ports. |
 |  | [History](core/history/README.md) | `layerfs-history` | LayerStacks, Branches, Commits, Layers and stages: the immutable history metadata. |
-|  | [Telemetry](core/telemetry/README.md) | `layerfs-telemetry` | Parent/child timing trees, how they are printed or written as JSON, and who records them. |
+|  | [Telemetry](core/telemetry/README.md) | `layerfs-telemetry` | Parent/child timing trees and who records them. |
 | [Engine](engine/README.md) | [Store](engine/store/README.md) | `layerfs-persistence` | The one global Store: SQLite and PostgreSQL backends, one writer, short holds and the publish lane. |
 |  | [Store calls](engine/store-calls/README.md) | `layerfs-store-service` | Typed reads, file changes and Branch history over the Store, run in the caller's process. |
 |  | [Project Init](engine/project-init/README.md) | `layerfs-project` | Turning a native directory into a project's first Commit: import, construction, seal and install. |
@@ -63,7 +68,7 @@ enforces it.
 |  | [Commit](engine/commit/README.md) | `layerfs-vfs`, `layerfs-store-service` | Capturing a Workspace's frontier, constructing and publishing a Commit, then installing the new base. |
 |  | [Kernel routes](engine/kernel-routes/README.md) | `layerfs-vfs` (mount ports), `layerfs-fuse`, `layerfs-nfs` | How the kernel reaches a Workspace: route-neutral mount ports, FUSE and loopback NFSv3. |
 |  | [Bridge](engine/bridge/README.md) | `layerfs-protocol`, `layerfs-os` | The wire between callers, workers and daemons: framing, handshake, control and SDK records, process identity. |
-|  | [Daemon](engine/daemon/README.md) | `layerfs-daemon` | The Workspace daemon process: startup, control calls, install, Workspace lifetime and forced teardown. |
+|  | [Daemon](engine/daemon/README.md) | `layerfs-daemon`, `layerfs-service` | The Workspace daemon, the Windows foreground entry, control calls, install, Workspace lifetime and forced teardown. |
 | [Control](control/README.md) | [Home](control/home/README.md) | `layerfs-home` | The home folder: records, locks, operation intent, names, secrets, traces, call logs, and opening (or refusing) a home. |
 |  | [Machines](control/machines/README.md) | `layerfs-machine` | Where Sandboxes run: platform adapters, the support matrix, workers and how they are reached. |
 |  | [Stores and projects](control/stores-and-projects/README.md) | `layerfs-store` | Which Stores and projects exist and where: records, placement, leases, SQLite and PostgreSQL, transfer. |
@@ -72,7 +77,7 @@ enforces it.
 |  | [Doctor](control/doctor/README.md) | `layerfs-inspect` (node, tree, doctor) | Listing a home's nodes as one tree, checking each one's reach and usability, and reporting what is wrong with a proven remedy or none. |
 | [API](api/README.md) | [Calls](api/calls/README.md) | `layerfs-api` | The call table, its checks and the one dispatcher every front end goes through. |
 |  | [SDK](api/sdk/README.md) | `layerfs-api` | Every call a program can make, one page per call family. |
-|  | [Front ends](api/front-ends/README.md) | `layerfs-cli`, `layerfs-node` | The `layerfs` command, the Node addon and the MCP server, over the call table. |
+|  | [Front ends](api/front-ends/README.md) | `layerfs-cli`, `layerfs-node`, `layerfs-shell` | The command, Node and MCP front ends and the optional Windows Shell view for a controller. |
 
 ## Flows across layers
 

@@ -4,18 +4,15 @@
 //! Store's run in this process on a machine whose platform runs them
 //! locally (`native`, except on Windows, whose Stores are in its worker),
 //! else in that machine's worker, `docker` on every host included (G8).
-//! A Sandbox's daemon reached directly (G4) is not an executor here: its
-//! Workspace calls take that route in `sandbox/direct.rs`.
 use crate::admin::record::store::StoreRef;
+use crate::Result;
 use layerfs_home::reply::outcome::shell_word;
-use layerfs_home::reply::outcome::{refused, with_fix, with_next, Outcome, FIX};
+use layerfs_home::reply::outcome::{unavailable, with_fix, with_next, Outcome, FIX};
 pub use layerfs_machine::route::ReadFailure;
 use layerfs_machine::route::{self, Budget, Endpoint, EventSink, ReadCause, Unreached};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// Who runs a call.
 pub enum Executor {
@@ -109,6 +106,15 @@ pub const READ: Budget = Budget {
     answer: Duration::from_secs(8),
 };
 
+/// [`READ`], its answer waited for as long as a test shortens it to with
+/// `LAYERFS_TEST_WORKER_READ_MS` (hidden, for tests only).
+pub fn read_budget() -> Budget {
+    Budget {
+        answer: layerfs_machine::test_wait("LAYERFS_TEST_WORKER_READ_MS", READ.answer),
+        ..READ
+    }
+}
+
 /// [`on_machine`] for a call that only reads (layerfs-project#179 A):
 /// where it runs while a machine operation holds the machine's intent too,
 /// since a start that is failing is when its worker's log is wanted. A
@@ -176,13 +182,10 @@ impl Worker {
             .map_err(|Unreached(why)| stopped(&self.home, &self.machine, why))?;
         self.endpoint = Some(endpoint);
         outcome.map_err(|refusal| match refusal.code.as_str() {
-            "Unknown" => refused(
-                "Unavailable",
-                format!(
-                    "machine {}'s worker did not answer {op} in time ({}); {op} changes nothing",
-                    self.machine, refusal.message
-                ),
-            ),
+            "Unknown" => unavailable(format!(
+                "machine {}'s worker did not answer {op} in time ({}); {op} changes nothing",
+                self.machine, refusal.message
+            )),
             _ => refusal,
         })
     }
@@ -213,13 +216,10 @@ impl Worker {
                     ReadCause::Timeout => "did not answer in time",
                     _ => "lost its connection",
                 };
-                failure.refusal = refused(
-                    "Unavailable",
-                    format!(
-                        "machine {}'s worker {why} ({}); {op} changes nothing",
-                        self.machine, failure.refusal.message,
-                    ),
-                );
+                failure.refusal = unavailable(format!(
+                    "machine {}'s worker {why} ({}); {op} changes nothing",
+                    self.machine, failure.refusal.message,
+                ));
             }
             failure
         })
@@ -282,6 +282,10 @@ impl Worker {
         request: SdkValue,
         events: &mut dyn FnMut(SdkValue),
     ) -> std::result::Result<Outcome, Unreached> {
+        if let Some(endpoint) = &self.endpoint {
+            return route::attempt(endpoint, op, request, events)
+                .map_err(|Unreached(why)| Unreached(stopped(&self.home, &self.machine, why)));
+        }
         let request = match route::request(op, request) {
             Ok(request) => request,
             Err(refusal) => return Ok(Err(refusal)),
@@ -332,28 +336,22 @@ fn stopped(home: &Path, machine: &str, why: SdkRefusal) -> SdkRefusal {
     let record = layerfs_machine::record::machine::MachineRecord::read(home, machine);
     if let Ok(Some(record)) = record {
         if record.recorded_state() == Some("stopped") {
-            let refusal = refused(
-                "Unavailable",
-                format!(
-                    "machine {machine} is stopped ({}); start it with `layerfs machine start {}`",
-                    why.message,
-                    shell_word(machine)
-                ),
-            );
+            let refusal = unavailable(format!(
+                "machine {machine} is stopped ({}); start it with `layerfs machine start {}`",
+                why.message,
+                shell_word(machine)
+            ));
             let fix = format!("layerfs machine start {}", shell_word(machine));
             return with_fix(refusal, fix);
         }
     }
-    refused(
-        "Unavailable",
-        format!(
-            "machine {machine}'s worker did not answer ({}); if {machine} is stopped, \
+    unavailable(format!(
+        "machine {machine}'s worker did not answer ({}); if {machine} is stopped, \
              `layerfs machine start {}` starts it; if it runs, {}",
-            why.message,
-            shell_word(machine),
-            route::replace_with(machine)
-        ),
-    )
+        why.message,
+        shell_word(machine),
+        route::replace_with(machine)
+    ))
 }
 
 /// The worker `machine`'s `worker.json` records, starting nothing; refused
@@ -361,12 +359,9 @@ fn stopped(home: &Path, machine: &str, why: SdkRefusal) -> SdkRefusal {
 /// fails when called.
 fn recorded(home: &Path, machine: &str) -> Result<Endpoint> {
     let Some(worker) = layerfs_home::secret::keys::worker_secret(home, machine)? else {
-        let refusal = refused(
-            "Unavailable",
-            format!(
-                "machine {machine} is not running; start it with `layerfs machine start {machine}`"
-            ),
-        );
+        let refusal = unavailable(format!(
+            "machine {machine} is not running; start it with `layerfs machine start {machine}`"
+        ));
         return Err(with_fix(
             refusal,
             format!(

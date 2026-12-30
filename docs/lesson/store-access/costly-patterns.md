@@ -50,8 +50,10 @@ and these calls ran 57–419× slower than on SQLite (5–33× locally) (measure
 
 - **What it looks like.** After the Save, a walk over the old and new roots reads
   each changed directory version with its own locate and value read:
-  `collect_new_bindings` (`engine/crates/layerfs-store-service/src/workspace/commit/hints.rs`)
-  over `new_bindings` (`core/crates/layerfs-content/src/compare/tree.rs`).
+  `record_directory_bindings` (`engine/crates/layerfs-store-service/src/workspace/commit/hints.rs`)
+  over `directory_bindings` (`core/crates/layerfs-content/src/compare/tree.rs`), and
+  in Project Init `record_new_bindings`
+  (`engine/crates/layerfs-project/src/import/hints.rs`) over `new_bindings`.
 - **Cost seen.** C4s4 (10,000 files added in 3,942 directories): 15,570 locates and
   1,558 value reads at `ca4be0bf3c`, about 15 s (estimated). After F1 the
   `bindings` phase fell from 11,403 to 2,056 trips (measured,
@@ -104,7 +106,7 @@ and these calls ran 57–419× slower than on SQLite (5–33× locally) (measure
 
 - **What it looks like.** `construct`, `finish`, `logical.count` and `bindings` each
   read the same inode leaves and values (`leaf_parts_with_caches` in
-  `core/crates/layerfs-storage/src/encoding/pool/read.rs`, `logical_after`): the
+  `core/crates/layerfs-storage/src/encoding/pool/read.rs`, `store/changes.rs`): the
   512 KiB `POOLED_VALUE_CACHE_BYTES` overflows at about 1,000 changed files.
 - **Cost seen.** C4 (1,000 edits in a deep 50k-file tree): 1,164 + 114 + 1,084 +
   1,084 value reads over the four phases, about 3.1 s (estimated). With F1 and F4,

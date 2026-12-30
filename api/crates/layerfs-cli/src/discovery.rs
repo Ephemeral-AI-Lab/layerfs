@@ -21,7 +21,10 @@ pub fn version() -> ExitCode {
         // R5: a namespaces Sandbox runs its daemon through the bundle's
         // runtime layer (its loader and libraries, a static bash), so an
         // image with another libc or no shell starts and runs commands
-        ("sandbox-runtime", layerfs_os::runtime::LOADER.is_some()),
+        (
+            "sandbox-runtime",
+            cfg!(unix) && layerfs_os::runtime::LOADER.is_some(),
+        ),
     ];
     output::result(
         &SdkValue::map([
@@ -72,10 +75,10 @@ pub fn help() -> ExitCode {
         switch("--caller", all()),
         switch("--text", all()),
         switch("--json", all()),
-        switch("--patch", vec!["file.apply".to_owned()]),
-        switch("-A", vec!["file.grep".to_owned()]),
-        switch("-B", vec!["file.grep".to_owned()]),
-        switch("-C", vec!["file.grep".to_owned()]),
+        switch("--patch", selected(|c| c.name() == "file.apply")),
+        switch("-A", selected(|c| c.name() == "file.grep")),
+        switch("-B", selected(|c| c.name() == "file.grep")),
+        switch("-C", selected(|c| c.name() == "file.grep")),
         switch("--detail", all()),
         switch("--with", selected(|c| !c.with.is_empty())),
         switch("-h", all()),
@@ -112,6 +115,9 @@ pub fn help() -> ExitCode {
     for (name, calls) in from {
         switches.push(switch(&name, calls));
     }
+    #[cfg(windows)]
+    switches
+        .retain(|row| matches!(row.get("calls"),Some(SdkValue::List(names)) if !names.is_empty()));
     let command = |name, args: &[&str], options: &[&str]| {
         SdkValue::map([
             ("name", SdkValue::text(name)),
@@ -120,6 +126,7 @@ pub fn help() -> ExitCode {
         ])
     };
     let commands = vec![
+        #[cfg(unix)]
         command("worker", &[], &[]),
         command("help", &["[family]", "[call]"], &["--json"]),
         command("--version", &[], &["--json"]),

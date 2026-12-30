@@ -3,6 +3,7 @@
 use layerfs_machine::setup::bundle;
 use std::fs;
 
+#[cfg(unix)]
 #[test]
 fn manifest_protocol_and_architecture_are_checked_while_legacy_is_readable() {
     // a build folder whose bundle is `bundle/linux-<arch>/`
@@ -101,4 +102,33 @@ fn manifest_protocol_and_architecture_are_checked_while_legacy_is_readable() {
     std::env::remove_var("XDG_CACHE_HOME");
     std::env::remove_var("LAYERFS_BUILD");
     fs::remove_dir_all(build).unwrap();
+}
+
+// A Linux bundle and the old daemon must never substitute for the Windows
+// service, even when the selected build has no service installed yet.
+#[cfg(windows)]
+#[test]
+fn a_named_windows_build_selects_only_its_service() {
+    let build = std::env::temp_dir().join(format!("lfs-service-preflight-{}", std::process::id()));
+    fs::create_dir(&build).unwrap();
+    let bin = build.join("bin");
+    let linux = build
+        .join("bundle")
+        .join(format!("linux-{}", std::env::consts::ARCH));
+    fs::create_dir(&bin).unwrap();
+    fs::create_dir_all(&linux).unwrap();
+    fs::write(linux.join("bundle.json"), r#"{"hash":"abcd"}"#).unwrap();
+    fs::write(linux.join("layerfs-daemon"), b"guest").unwrap();
+    fs::write(bin.join("layerfs-daemon.exe"), b"old").unwrap();
+    std::env::set_var(bundle::BUILD, &build);
+
+    let service = bin.join("layerfs-service.exe");
+    assert_eq!(
+        bundle::host_daemon_place().unwrap(),
+        (service.clone(), bundle::FROM_BUILD)
+    );
+    assert!(!service.try_exists().unwrap());
+    fs::write(&service, b"selected").unwrap();
+    assert_eq!(bundle::host_daemon().unwrap(), service);
+    assert_eq!(fs::read(bin.join("layerfs-daemon.exe")).unwrap(), b"old");
 }

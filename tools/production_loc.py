@@ -76,6 +76,7 @@ SKIP_DIRS = {"target", "tests", "examples", "benches", "node_modules"}
 DSH_SKIP_DIRS = SKIP_DIRS | {"dist", "assets"}
 JS_SUFFIXES = (".js", ".ts", ".tsx")
 CODE_SUFFIXES = (".rs",)
+SHELL_SUFFIXES = (".cpp", ".h", ".def")
 
 
 def blank_rust(source: str) -> str:
@@ -125,7 +126,10 @@ def blank_rust(source: str) -> str:
 
 
 def is_raw_string_start(source: str, index: int) -> bool:
-    if index > 0 and (source[index - 1].isalnum() or source[index - 1] == "_"):
+    # A raw byte string starts at the b in br. Check the token boundary
+    # there so an embedded quote cannot hide the next line's comments.
+    start = index - 1 if index and source[index - 1] == "b" else index
+    if start > 0 and (source[start - 1].isalnum() or source[start - 1] == "_"):
         return False
     cursor = index + 1
     while cursor < len(source) and source[cursor] == "#":
@@ -391,8 +395,11 @@ def counted_lines(path: Path) -> int:
         text = blank_inline_tests(blank_rust(text))
     elif path.suffix == ".sql":
         text = blank_sql(text)
-    elif path.suffix in JS_SUFFIXES:
+    elif path.suffix in JS_SUFFIXES or path.suffix in (".cpp", ".h"):
+        # The Windows view uses ordinary quoted literals and C-style comments.
         text = blank_js(text)
+    elif path.suffix == ".def":
+        text = "\n".join(line.partition(";")[0] for line in text.splitlines())
     elif path.suffix in {".py", ".pyi"}:
         text = blank_python(text)
     return sum(1 for line in text.splitlines() if line.strip())
@@ -404,6 +411,7 @@ ENGINE_CRATES = {
     "layerfs-os",
     "layerfs-vfs",
     "layerfs-daemon",
+    "layerfs-service",
     "layerfs-fuse",
     "layerfs-overlay",
     "layerfs-persistence",
@@ -442,7 +450,7 @@ CONTROL_CRATES = {
     "layerfs-remote-storage",
 }
 # The call surface and the 2.0 front ends (#533): the binary, Node and Python.
-API_CRATES = {"layerfs-api", "layerfs-cli", "layerfs-node", "layerfs-python"}
+API_CRATES = {"layerfs-api", "layerfs-cli", "layerfs-node", "layerfs-python", "layerfs-shell"}
 # Crate folders directly under api/ before the regrouping, by folder name.
 OLD_API_CRATES = {"layerfs-api": "layerfs-api", "binding": "layerfs-node"}
 
@@ -603,7 +611,7 @@ def crate_of(root: Path, scope: str, path: Path) -> str:
 
 
 def rust_files(base: Path) -> list:
-    """Product Rust/runtime SQL under a crate collection, including old API nesting."""
+    """Product Rust, Windows Shell implementation and runtime SQL under a crate collection."""
     files = []
     for path in sorted(base.rglob("*")):
         if not path.is_file():
@@ -617,12 +625,13 @@ def rust_files(base: Path) -> list:
         sql = (len(parts) > 2 and parts[1] == "sql") or (
             len(parts) > 3 and parts[0] == "layerfs-api" and parts[1] in ("core", "sdk") and parts[2] == "sql"
         )
-        if source and path.suffix in CODE_SUFFIXES:
+        native_shell = parts[:3] == ("layerfs-shell", "src", "native") and path.suffix in SHELL_SUFFIXES
+        if native_shell or (source and path.suffix in CODE_SUFFIXES):
             files.append(path)
         elif sql and path.suffix == ".sql":
             # Runtime SQL is shipped implementation for either product scope.
             files.append(path)
-    excluded = test_only_files(files)
+    excluded = test_only_files([path for path in files if path.suffix == ".rs"])
     return [path for path in files if path not in excluded]
 
 

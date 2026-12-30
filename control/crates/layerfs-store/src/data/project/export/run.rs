@@ -18,21 +18,20 @@ use crate::admin::route::resolve::{self, Target};
 use crate::data::project::frame::ExportFrame;
 use crate::data::project::record::discovery::home_of;
 use crate::data::project::record::project::ProjectRecord;
+use crate::Result;
 use layerfs_history::HistoryName;
 use layerfs_home::names::ProjectRef;
 use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::{refused, stopped, Outcome};
+use layerfs_home::reply::outcome::{failed, invalid_input, refused, stopped, unsupported, Outcome};
 use layerfs_home::reply::values::map_of;
 use layerfs_protocol::sdk::unhex;
-use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_protocol::sdk::SdkValue;
 use layerfs_store_service::history::MAIN;
 use std::path::Path;
 
 use super::destination::{check_destination, sweep_dead_staging, StagingOwner};
 use super::walk::{pin_snapshot, stream_snapshot, Counts};
 use super::writer::LocalWriter;
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// One `project.export(project, destination, { branch, at, on_progress })`.
 pub struct ProjectExport {
@@ -144,7 +143,7 @@ fn export_path(path: Option<&str>) -> Result<Option<String>> {
     let Some(path) = path else {
         return Ok(None);
     };
-    let path = layerfs_store_service::filesystem::change::run::path(path)?;
+    let path = layerfs_store_service::filesystem::path::path(path)?;
     Ok((path != "/").then_some(path))
 }
 
@@ -155,17 +154,12 @@ fn validate_branch_arg(branch: &str) -> Result<()> {
         return Ok(());
     }
     if branch.len() == 66 && unhex(branch).is_some() {
-        return Err(refused(
-            "InvalidInput",
-            format!("`{branch}` is a Commit or Layer identity; `branch` must name a Branch"),
-        ));
+        return Err(invalid_input(format!(
+            "`{branch}` is a Commit or Layer identity; `branch` must name a Branch"
+        )));
     }
-    HistoryName::new(branch).map_err(|_| {
-        refused(
-            "InvalidInput",
-            format!("`{branch}` is not a valid Branch name"),
-        )
-    })?;
+    HistoryName::new(branch)
+        .map_err(|_| invalid_input(format!("`{branch}` is not a valid Branch name")))?;
     Ok(())
 }
 
@@ -181,13 +175,13 @@ fn export_in_process(
         return Err(stopped(Some("prepare"), false, None));
     }
     crate::admin::open::service::with_service(open_args, |service| {
-        let pinned = pin_snapshot(service, project, pin.branch, pin.at, pin.path, pin.build)?;
+        let mut pinned = pin_snapshot(service, project, pin.branch, pin.at, pin.path, pin.build)?;
         if context.stopped() {
             return Err(stopped(Some("prepare"), false, None));
         }
         let entry = pinned.entry().map(<[u8]>::to_vec);
         let mut writer = LocalWriter::start(context, owner, dest, pinned.total, entry)?;
-        let counts = stream_snapshot(&pinned, &mut |part| {
+        let counts = stream_snapshot(&mut pinned, &mut |part| {
             if context.stopped() {
                 return Err(stopped(Some("export"), false, None));
             }
@@ -272,16 +266,10 @@ fn export_on_worker(
         return Err(stopped(Some("export"), false, None));
     }
     if pin.build.is_some() && !value.get_bool("build_times") {
-        return Err(refused(
-            "Unsupported",
-            "worker did not apply export build timestamps",
-        ));
+        return Err(unsupported("worker did not apply export build timestamps"));
     }
     if pin.path.is_some() && value.get_text("path") != pin.path {
-        return Err(refused(
-            "Unsupported",
-            "worker did not apply the export path",
-        ));
+        return Err(unsupported("worker did not apply the export path"));
     }
     let expected = worker_counts(&value)?;
     let w = match writer {
@@ -310,7 +298,7 @@ pub fn in_worker(
     let branch = request.branch.as_deref().unwrap_or(MAIN);
     validate_branch_arg(branch)?;
     let path = export_path(request.path.as_deref())?;
-    let _lease = lease::hold_locked(&root, store)?;
+    let _lease = lease::hold_worker(&root, store)?;
     let open = OpenArgs::in_root(&root, store, request.store_record.clone()).with_project(project);
     crate::admin::open::service::with_service(&open, |service| {
         let build = request
@@ -318,7 +306,7 @@ pub fn in_worker(
             .as_ref()
             .map(|(against, time)| (against.as_str(), *time));
         let at = request.at.as_deref();
-        let pinned = pin_snapshot(service, project, branch, at, path.as_deref(), build)?;
+        let mut pinned = pin_snapshot(service, project, branch, at, path.as_deref(), build)?;
         let total = pinned.total.map_or(SdkValue::Null, |total| {
             SdkValue::Int(i64::try_from(total).unwrap_or(i64::MAX))
         });
@@ -329,7 +317,7 @@ pub fn in_worker(
                 .map(|name| ("entry", SdkValue::Bytes(name.to_vec()))),
         );
         events(map_of(prepare))?;
-        let counts = stream_snapshot(&pinned, &mut |part| {
+        let counts = stream_snapshot(&mut pinned, &mut |part| {
             events(SdkValue::map([("part", SdkValue::Bytes(part.to_vec()))]))
         })?;
         let mut answer = vec![
@@ -366,10 +354,9 @@ fn worker_counts(value: &SdkValue) -> Result<Counts> {
             .get_int(field)
             .and_then(|v| u64::try_from(v).ok())
             .ok_or_else(|| {
-                refused(
-                    "Failed",
-                    format!("worker project.export reply is missing valid `{field}` count"),
-                )
+                failed(format_args!(
+                    "worker project.export reply is missing valid `{field}` count"
+                ))
             })
     };
     Ok(Counts {

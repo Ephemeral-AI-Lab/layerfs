@@ -14,10 +14,9 @@ use crate::{
     compare::{
         pages::{difference, DifferenceWork},
         tree::ChangedDirectories,
-        TreeTable,
     },
-    AuthenticatedObjects, ContentError, ContentResult, FileView, IndexedConstructionBacking,
-    ObjectId,
+    filesystem::tree::entries::TreeTable,
+    AuthenticatedObjects, ContentError, ContentResult, FileView, IndexedEditBacking, ObjectId,
 };
 use layerfs_telemetry::timer::Timing;
 
@@ -63,20 +62,11 @@ pub const LENGTH_WINDOW: usize = 1024;
 /// The lengths of the regular files the changed rows name are asked a window
 /// at a time, so a Store answers them from its catalogue in one demand instead
 /// of one payload read per file.
-pub fn logical_size_after_with(
-    reader: &dyn AuthenticatedObjects,
-    before: FilesystemRootId,
-    after: FilesystemRootId,
-    known: u64,
-    lengths: &mut dyn FnMut(&[ObjectId]) -> ContentResult<Vec<u64>>,
-) -> ContentResult<u64> {
-    logical_size_and_directories(reader, before, after, known, lengths, None)
-}
-
-/// [`logical_size_after_with`], noting in `directories` every directory
-/// whose listing the change rewrote, from the same difference walk (#810
-/// F4): a Commit's binding hints then need no second walk over the two
-/// inode tables ([`crate::compare::tree::directory_bindings`]).
+///
+/// The same walk notes in `directories` every directory whose listing the
+/// change rewrote (#810 F4): the binding hints of a Commit or merge then need
+/// no second walk over the two inode tables
+/// ([`crate::compare::tree::directory_bindings`]).
 pub fn logical_size_and_directories(
     reader: &dyn AuthenticatedObjects,
     before: FilesystemRootId,
@@ -147,7 +137,7 @@ impl LogicalChanges {
     /// The caller still owns the same construction scope that wrote the windows.
     pub fn count(
         mut self,
-        records: &mut dyn IndexedConstructionBacking,
+        records: &mut dyn IndexedEditBacking,
         known: u64,
         lengths: &mut dyn FnMut(&[ObjectId]) -> ContentResult<Vec<u64>>,
     ) -> ContentResult<(u64, ChangedDirectories)> {
@@ -240,8 +230,7 @@ fn add_bytes(left: i128, right: i128) -> ContentResult<i128> {
 
 const WEIGHTED_ROOT_BYTES: usize = crate::object::DIGEST_BYTES + std::mem::size_of::<i128>();
 const WINDOW_BYTES: usize = LENGTH_WINDOW * WEIGHTED_ROOT_BYTES;
-const _: () =
-    assert!(WINDOW_BYTES + std::mem::size_of::<crate::ConstructionRecordChange>() <= 65_536);
+const _: () = assert!(WINDOW_BYTES + std::mem::size_of::<crate::EditRecordChange>() <= 65_536);
 
 /// Pending file roots and each one's signed link count.
 #[derive(Debug, Default)]

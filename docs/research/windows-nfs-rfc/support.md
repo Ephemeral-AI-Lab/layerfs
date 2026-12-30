@@ -79,7 +79,7 @@ SQLite structural checks, capable-host FUSE/container-runtime gates, versioned
 limits, source-pinned evidence for any benchmark, a reviewed release tag and
 no open S1. Packaging or a nightly build is not a pass.
 
-[Local test policy](../../develop/test-speed.md#1-two-kinds-of-run) runs quick
+[Local test policy](https://github.com/Ephemeral-AI-Lab/layerfs/blob/43945559dc2b85749812ae59916b4fac4ec44c1e/docs/develop/test-speed.md#1-two-kinds-of-run) runs quick
 checks on every change and slow and mount selections on new `main` and for
 relevant pre-merge changes, without CI gating. [Review policy](../../policy/code-review.md#evidence-the-author-reports)
 requires affected Linux `/dev/fuse` proof for P1 NFS and related changes. The

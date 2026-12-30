@@ -35,13 +35,14 @@ use std::{
     collections::BTreeSet,
     fs::{self, File, OpenOptions},
     io,
-    os::unix::fs::FileExt,
     path::Path,
 };
 
+#[cfg(unix)]
 /// One `pread` of `buf` at `offset`: a short read is the answer, and a read a
 /// signal interrupted is asked again, since no bytes of it moved.
 fn read_window(file: &File, buf: &mut [u8], offset: u64) -> Result<usize, Status> {
+    use std::os::unix::fs::FileExt;
     loop {
         match file.read_at(buf, offset) {
             Ok(read) => return Ok(read),
@@ -49,6 +50,13 @@ fn read_window(file: &File, buf: &mut [u8], offset: u64) -> Result<usize, Status
             Err(e) => return Err(io_status(&e)),
         }
     }
+}
+
+// The host check rejects companions before a non-Unix export starts.
+// A missing positional I/O implementation must never silently read offset zero.
+#[cfg(not(unix))]
+fn read_window(_: &File, _: &mut [u8], _: u64) -> Result<usize, Status> {
+    Err(Status::NotSupp)
 }
 
 impl Kernel {

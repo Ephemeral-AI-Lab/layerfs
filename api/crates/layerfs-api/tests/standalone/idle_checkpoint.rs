@@ -2,6 +2,8 @@
 //! log is checkpointed and truncated while the Store stays open, so the
 //! quiesced file is the Store's closed bytes. The checkpoint runs after the
 //! call is answered; the wait below is bounded.
+// Requires the Unix host worker and Store lease management.
+#![cfg(unix)]
 #[path = "../support/root.rs"]
 mod root;
 use layerfs_api::home::{self};

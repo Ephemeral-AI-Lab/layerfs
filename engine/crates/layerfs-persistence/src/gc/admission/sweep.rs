@@ -156,6 +156,48 @@ fn sweep_row(row: &Record, postgres: bool) -> HistoryResult<SweepRow> {
     })
 }
 
+#[cfg(windows)]
+impl crate::SqliteHandles {
+    /// Release one local unplaced mount after the controller has proved
+    /// loss. Recheck the operation, complete mount identity and both
+    /// owner tokens in the same SQLite write as the conditional release.
+    /// This entry point never runs on a PostgreSQL or Unix Store.
+    pub fn release_lost_windows_mount(&self, intent: GcIntent) -> HistoryResult<bool> {
+        if intent.kind != GcIntentKind::Mount
+            || intent.scope_kind != layerfs_history::GcScopeKind::Branch
+            || intent.uncertain
+            || intent.workspace.is_none()
+            || intent.owner_runtime.is_none()
+            || intent.owner_boot.is_none()
+            || intent.phase.is_some()
+            || intent.sandbox.is_some()
+            || intent.machine.is_some()
+            || intent.machine_incarnation.is_some()
+            || intent.sandbox_generation.is_some()
+        {
+            return Ok(false);
+        }
+        let count = self.history.write(|tx| {
+            tx.execute(
+                "gc_intent_release_windows_mount",
+                params![
+                    intent.op_id.to_vec(),
+                    intent.owner_runtime.clone(),
+                    intent.owner_boot.clone(),
+                    intent.scope_id.clone(),
+                    intent.workspace.map(|bytes| super::intents::hex(&bytes)),
+                    intent.project.clone(),
+                    intent.branch.clone(),
+                ],
+            )
+        })?;
+        if count == 0 {
+            record_gc_debt(1, GcDebtReason::RowChanged);
+        }
+        Ok(count == 1)
+    }
+}
+
 /// Applies the tuple-conditioned delete for one judged row.
 ///
 /// The tuple is `(op_id, owner_runtime, owner_boot, evidence)` on SQLite and

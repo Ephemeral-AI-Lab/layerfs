@@ -299,7 +299,7 @@ fn thread_limit_an_upgrade_whose_cancel_watcher_did_not_start_changes_nothing() 
     );
     let line = parent.restored();
     assert!(
-        line.starts_with("upgraded changed=true"),
+        line.starts_with("current changed=false"),
         "the upgrade did not run: {line}"
     );
     parent.finish();

@@ -5,20 +5,25 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Weak,
+        Arc, OnceLock, Weak,
     },
 };
 
 pub struct Backing {
     pub path: PathBuf,
+    #[cfg(not(windows))]
     file: Option<std::fs::File>,
+    #[cfg(windows)]
+    file: Option<layerfs_os::windows_store::WorkspaceFile>,
     namespace: i64,
     incarnation: [u8; 32],
+    #[cfg(unix)]
     device: u64,
+    #[cfg(unix)]
     inode: u64,
     pool: Weak<Workspaces>,
     terminal: AtomicBool,
-    closed: AtomicBool,
+    pub closed: OnceLock<Result<(), Arc<crate::OwnerError>>>,
 }
 impl Backing {
     pub fn new(
@@ -26,8 +31,13 @@ impl Backing {
         namespace: i64,
         incarnation: [u8; 32],
         pool: Weak<Workspaces>,
+        #[cfg(windows)] slot: layerfs_os::windows_store::WorkspaceSlot,
     ) -> io::Result<Self> {
+        #[cfg(not(windows))]
         let file = std::fs::File::open(&path)?;
+        #[cfg(windows)]
+        let file = slot.bind()?;
+        #[cfg(unix)]
         let metadata = file.metadata()?;
         #[cfg(unix)]
         let named = std::fs::symlink_metadata(&path)?;
@@ -42,9 +52,12 @@ impl Backing {
             }
             (metadata.dev(), metadata.ino(), metadata.nlink())
         };
-        #[cfg(not(unix))]
-        let (device, inode, links) = (0, 0, 0);
-        if !metadata.is_file() || links != 1 {
+        #[cfg(unix)]
+        let valid = metadata.is_file() && links == 1;
+        #[cfg(not(any(unix, windows)))]
+        let valid = false;
+        #[cfg(not(windows))]
+        if !valid {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "overlay file identity",
@@ -55,21 +68,23 @@ impl Backing {
             file: Some(file),
             namespace,
             incarnation,
+            #[cfg(unix)]
             device,
+            #[cfg(unix)]
             inode,
             pool,
             terminal: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
+            closed: OnceLock::new(),
         })
     }
     pub fn terminal(&self) {
         self.terminal.store(true, Ordering::Release);
     }
-    pub fn closed(&self) {
-        self.closed.store(true, Ordering::Release);
-    }
+    #[cfg(not(windows))]
     fn delete(&self) -> io::Result<()> {
+        #[cfg(unix)]
         let metadata = std::fs::symlink_metadata(&self.path)?;
+        #[cfg(unix)]
         let original = self
             .file
             .as_ref()
@@ -102,18 +117,30 @@ impl Backing {
 impl Drop for Backing {
     fn drop(&mut self) {
         // A failed or unestablished close/terminal fence never authorizes unlink.
-        if !self.terminal.load(Ordering::Acquire) || !self.closed.load(Ordering::Acquire) {
+        if !self.terminal.load(Ordering::Acquire) || !matches!(self.closed.get(), Some(Ok(()))) {
             return;
         }
+        #[cfg(not(windows))]
         let deleted = self.delete();
         let file = self.file.take().expect("retained identity file");
+        #[cfg(not(windows))]
         let result = match deleted {
             Ok(()) => {
                 drop(file);
                 Ok(())
             }
-            Err(cause) => Err((cause, file)),
+            Err(cause) => Err(crate::OwnerError::Deletion {
+                cause,
+                backing: file,
+            }),
         };
+        #[cfg(windows)]
+        let result = file
+            .remove_after_close()
+            .map_err(|(cause, retained)| match retained {
+                Some(backing) => crate::OwnerError::Deletion { cause, backing },
+                None => crate::OwnerError::Io(cause),
+            });
         if let Some(pool) = self.pool.upgrade() {
             pool.deleted(self.namespace, self.incarnation, result);
         }

@@ -37,7 +37,7 @@ mod linux {
     use layerfs_content::filesystem::PathName;
     use layerfs_daemon::workspace::Service;
     use layerfs_history::{BranchId, HistoryName, LayerStackId, WorkspaceId};
-    use layerfs_protocol::daemon::{CommitControl, Reply, Request, UnmountControl, WorkspaceToken};
+    use layerfs_protocol::daemon::{CommitControl, Reply, Request, WorkspaceToken};
     use layerfs_vfs::{Operation, Outcome, Position, Time};
     use std::{
         fs,
@@ -187,10 +187,7 @@ mod linux {
         }
         for token in tokens {
             service
-                .execute_control(&Request::Unmount(UnmountControl {
-                    token: *token,
-                    discard: true,
-                }))
+                .execute_control(&Request::ReleaseUnattached(*token))
                 .unwrap();
         }
         took

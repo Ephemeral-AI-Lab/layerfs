@@ -21,14 +21,14 @@
 //! Every other process, and every other point, passes straight through.
 
 /// Without `store-fault`: nothing at all.
-#[cfg(not(feature = "store-fault"))]
+#[cfg(all(unix, not(feature = "store-fault")))]
 macro_rules! stage {
     ($call:literal, $point:literal, $stopped:expr) => {};
     (when $cond:expr, $call:literal, $point:literal, $stopped:expr) => {};
 }
 
 /// With `store-fault`: [`gate::reach`] at the named point.
-#[cfg(feature = "store-fault")]
+#[cfg(all(unix, feature = "store-fault"))]
 macro_rules! stage {
     ($call:literal, $point:literal, $stopped:expr) => {
         $crate::admin::stage::gate::reach(concat!($call, ":", $point), &|| $stopped)
@@ -39,7 +39,21 @@ macro_rules! stage {
         }
     };
 }
+#[cfg(unix)]
 pub(crate) use stage;
+
+#[cfg(all(unix, not(feature = "store-fault")))]
+pub(crate) use nix::unistd::close as close_piece;
+
+/// Model a full disk reported at close, after the successful staging write.
+#[cfg(all(unix, feature = "store-fault"))]
+pub(crate) fn close_piece(file: std::fs::File) -> nix::Result<()> {
+    nix::unistd::close(file)?;
+    if std::env::var("LAYERFS_FAIL_MOVE_CLOSE").is_ok() {
+        return Err(nix::errno::Errno::ENOSPC);
+    }
+    Ok(())
+}
 
 /// The wait a Store-record lock takes: `wait` itself without `store-fault`.
 #[cfg(not(feature = "store-fault"))]

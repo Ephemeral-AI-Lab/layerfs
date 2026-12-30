@@ -26,3 +26,18 @@ fn localhost_uses_bounded_system_helper_and_preserves_port() {
         .iter()
         .all(|address| address.ip().is_loopback() && address.port() == 5432));
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_local_endpoint_needs_no_external_resolver() {
+    let until = Instant::now() + Duration::from_secs(5);
+    let local = resolve_all_within("127.0.29.73", 111, until).unwrap();
+    assert_eq!(
+        local,
+        ["127.0.29.73:111".parse::<std::net::SocketAddr>().unwrap()]
+    );
+    assert_eq!(
+        resolve_within("localhost", 111, until).unwrap_err().kind(),
+        std::io::ErrorKind::Unsupported
+    );
+}

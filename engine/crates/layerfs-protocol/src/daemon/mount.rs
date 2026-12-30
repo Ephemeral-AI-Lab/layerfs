@@ -1,4 +1,4 @@
-//! Additive mount attachment records: Ready receipt, status block and custody.
+//! Mount attachment records for Ready and status.
 use crate::{
     daemon::history::{boolean, put_token, token},
     daemon::WorkspaceToken,
@@ -17,14 +17,9 @@ pub enum MountPhase {
     Attaching = 2,
     /// Mounted, handshake complete and every receive loop serving.
     Ready = 3,
-    /// The reversible normal-unmount probe is in progress; requests are served.
-    Probing = 4,
-    /// Detach is known; loop joins and daemon-work drain are in progress.
-    Draining = 5,
-    /// A detach, join, drain, revocation or Close outcome was not established.
-    Retained = 6,
-    /// Forced teardown is admitted; abort, drain and detach are in progress.
-    Stopping = 7,
+    /// A terminal unmount owns this mount. Only MountStatus.detached
+    /// establishes that the kernel or host client has let go.
+    Unmounting = 7,
 }
 /// Kernel connection identity and the profile actually negotiated.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -127,52 +122,6 @@ pub struct MountStatus {
     pub detached: bool,
     /// Maintained counters while a connection is owned.
     pub work: Option<MountWork>,
-}
-/// First teardown boundary that was not established.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum TeardownStage {
-    /// The kernel detach outcome is not the reversible Busy answer or success.
-    Detach = 1,
-    /// Not every created receive loop is known joined.
-    Join = 2,
-    /// The connection owner or its exit watcher did not return normally.
-    Owner = 3,
-    /// Received, running or retained request ownership remains.
-    Requests = 4,
-    /// This mount's request owner was not released.
-    Lane = 5,
-    /// Mount-owner revocation was refused or its outcome is unknown.
-    Revoke = 6,
-    /// Logical Close was refused or its outcome is unknown.
-    Close = 7,
-    /// The registry could not record the terminal transition.
-    Registry = 8,
-    /// The forced abort write was short or failed; carried only with forced facts.
-    Abort = 9,
-}
-/// Terminal operation stopped after effects; nothing here is a retry token.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TeardownCustody {
-    /// Exact incarnation whose custody is retained.
-    pub token: WorkspaceToken,
-    /// First boundary not established.
-    pub stage: TeardownStage,
-    /// Kernel detach is known.
-    pub detached: bool,
-    /// The connection's maintained counters as read when this reply was
-    /// made, when available. They are not frozen at the stopping boundary.
-    pub work: Option<MountWork>,
-    /// Bounded original cause description; never parsed to decide custody.
-    pub detail: String,
-    /// Abort effects, including a normal unmount's stalled connection; absent
-    /// when no abort was attempted.
-    pub forced: Option<crate::daemon::forced::ForcedFacts>,
-    /// Whether the daemon admits a later forced unmount of this custody: one
-    /// that may still finish it, or ask once more for the one detach that did
-    /// not happen. When false every later unmount or force answers this same
-    /// custody, so a caller is told not to resend (#1242).
-    pub force_admitted: bool,
 }
 fn put_receipt(out: &mut Writer, value: &MountReceipt) -> Result<(), ControlError> {
     out.put(&value.mount.to_be_bytes())?;
@@ -307,10 +256,9 @@ pub(crate) fn mount(input: &mut Reader<'_>) -> Result<MountStatus, ControlError>
         1 => MountPhase::Unattached,
         2 => MountPhase::Attaching,
         3 => MountPhase::Ready,
-        4 => MountPhase::Probing,
-        5 => MountPhase::Draining,
-        6 => MountPhase::Retained,
-        7 => MountPhase::Stopping,
+        // Phase tags 4 and 6 are retired.
+        // Older daemons sent 5 after detach and 7 before it.
+        5 | 7 => MountPhase::Unmounting,
         _ => return Err(ControlError("mount phase")),
     };
     let ready = if boolean(input)? {
@@ -323,49 +271,5 @@ pub(crate) fn mount(input: &mut Reader<'_>) -> Result<MountStatus, ControlError>
         ready,
         detached: boolean(input)?,
         work: optional_work(input)?,
-    })
-}
-/// The original custody body; forced facts follow it under their own reply tag.
-pub(crate) fn put_custody(out: &mut Writer, value: &TeardownCustody) -> Result<(), ControlError> {
-    if value.detail.len() > 2048 {
-        return Err(ControlError("teardown detail limit"));
-    }
-    if value.stage == TeardownStage::Abort && value.forced.is_none() {
-        return Err(ControlError("teardown stage"));
-    }
-    put_token(out, value.token)?;
-    out.byte(value.stage as u8)?;
-    out.byte(u8::from(value.detached))?;
-    put_optional_work(out, &value.work)?;
-    out.blob(value.detail.as_bytes())?;
-    out.byte(u8::from(value.force_admitted))
-}
-/// Reads the custody body. `forced` says the record carries forced facts after
-/// it, which alone admits the Abort stage; the caller attaches those facts.
-pub(crate) fn custody(
-    input: &mut Reader<'_>,
-    forced: bool,
-) -> Result<TeardownCustody, ControlError> {
-    let token = token(input)?;
-    let stage = match input.byte()? {
-        1 => TeardownStage::Detach,
-        2 => TeardownStage::Join,
-        3 => TeardownStage::Owner,
-        4 => TeardownStage::Requests,
-        5 => TeardownStage::Lane,
-        6 => TeardownStage::Revoke,
-        7 => TeardownStage::Close,
-        8 => TeardownStage::Registry,
-        9 if forced => TeardownStage::Abort,
-        _ => return Err(ControlError("teardown stage")),
-    };
-    Ok(TeardownCustody {
-        token,
-        stage,
-        detached: boolean(input)?,
-        work: optional_work(input)?,
-        detail: input.text(2048)?,
-        forced: None,
-        force_admitted: boolean(input)?,
     })
 }

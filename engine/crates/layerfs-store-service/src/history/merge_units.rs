@@ -6,15 +6,38 @@
 //! merge then runs on the reverted roots, so a decided unit comes whole from
 //! the side with the later write and nothing inside it conflicts.
 use crate::lookup::{self as args, history};
-use crate::store::{CatalogHints, Store};
+use crate::store::{CatalogHints, Store, StorePorts};
 use layerfs_content::filesystem::FilesystemRootId;
 use layerfs_content::merge::{
     decide_units, revert_units, unit_changes, RevertInput, Side, UnitReport, Units,
 };
-use layerfs_content::{ConstructionCapacities, ConstructionPolicy, ContentResult};
+use layerfs_content::{ConstructionCapacities, ConstructionPolicy, ContentError, ContentResult};
+use layerfs_history::HistoryError;
 use layerfs_protocol::sdk::SdkRefusal;
-use layerfs_storage::Save;
+use layerfs_storage::{port::PersistenceError, Save};
 use layerfs_telemetry::timer::{Active, TimingScope};
+
+/// The refusal of a merge step that ended with `error`: the first cause a
+/// binding hint, the merge's records, its Save or its serial reservation
+/// (through `ports`) kept, else the error itself.
+pub(super) fn step_failure(
+    save: &Save<'_>,
+    ports: &StorePorts,
+    hint: Option<HistoryError>,
+    records: Option<PersistenceError>,
+    error: ContentError,
+) -> SdkRefusal {
+    if let Some(failure) = hint {
+        return history(failure);
+    }
+    if let Some(failure) = records {
+        return args::merge_failure(failure);
+    }
+    if let Ok(Some(failure)) = ports.failure() {
+        return args::port_failure(&failure);
+    }
+    args::walk_failure(save.take_failure(), error)
+}
 
 /// The merge's sides with lost units reverted, and the decided units.
 pub(crate) struct Decided {
@@ -30,6 +53,8 @@ pub(crate) struct Sides<'a> {
     pub(crate) theirs: FilesystemRootId,
     pub(crate) policy: ConstructionPolicy,
     pub(crate) capacities: &'a ConstructionCapacities,
+    /// What `fresh` reserves the merge's serials through.
+    pub(crate) ports: &'a StorePorts,
 }
 
 /// Classifies and decides the units, then reverts each losing side.
@@ -42,17 +67,16 @@ pub(crate) fn decide(
     fresh: &mut dyn FnMut() -> ContentResult<u64>,
     timing: &TimingScope<'_, Active>,
 ) -> Result<Decided, SdkRefusal> {
-    let content = |error| match hints.failure.take() {
-        Some(failure) => history(failure),
-        None => args::content(error),
-    };
+    let failed =
+        |records, error| step_failure(save, sides.ports, hints.failure.take(), records, error);
     // Ours first: when ours changed no unit, no unit can be two-sided, so
     // theirs is not classified at all.
     let (ours, theirs) = timing.child("units.classify").run(|_| {
-        let ours =
-            unit_changes(save, Some(hints), sides.base, sides.ours, units).map_err(content)?;
+        let ours = unit_changes(save, Some(hints), sides.base, sides.ours, units)
+            .map_err(|e| failed(None, e))?;
         let theirs = if ours.iter().any(|unit| unit.changed > 0) {
-            unit_changes(save, Some(hints), sides.base, sides.theirs, units).map_err(content)?
+            unit_changes(save, Some(hints), sides.base, sides.theirs, units)
+                .map_err(|e| failed(None, e))?
         } else {
             vec![Default::default(); units.len()]
         };
@@ -85,11 +109,7 @@ pub(crate) fn decide(
                 })
             })
             .map_err(args::failed)?;
-        let reverted = reverted.map_err(|error| match (hints.failure.take(), scratch) {
-            (Some(failure), _) => history(failure),
-            (None, Some(failure)) => args::merge_failure(failure),
-            (None, None) => args::content(error),
-        })?;
+        let reverted = reverted.map_err(|error| failed(scratch, error))?;
         for report in &mut reports {
             report.cross_links += reverted.cross_links[report.unit];
         }

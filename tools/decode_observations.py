@@ -43,6 +43,19 @@ OPERATIONS = {
     13: "Cleanup",
     14: "Branches",
     15: "Sdk",
+    16: "MountNamed",
+    17: "MountPlaced",
+    # The record has no producer version. Before code 21, both requests emitted 18.
+    18: "MountNamedPlaced (or legacy AttachNamed)",
+    19: "AttachWith",
+    20: "Drain",
+    21: "AttachNamed",
+    27: "ForceUnmount",
+    29: "DetachRevoked",
+    30: "RevokeForUnmount",
+    31: "ReleaseUnattached",
+    32: "ResumeRelease",
+    0xE0: "WindowsNfs",
 }
 STATEMENT_KINDS = [
     "startup",
@@ -581,8 +594,7 @@ def main():
     parser.add_argument("--trace", help="SDK trace file (LAYERFS_TRACE) to join by scope")
     args = parser.parse_args()
     traces = trace_scopes(args.trace) if args.trace else {}
-    source = open(args.logs, encoding="utf-8", errors="replace") if args.logs else sys.stdin
-    with source:
+    with open(args.logs, encoding="utf-8", errors="replace") if args.logs else sys.stdin as source:
         for group in decode(source, traces):
             print(json.dumps(group, separators=(",", ":")))
 

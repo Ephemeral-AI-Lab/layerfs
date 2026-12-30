@@ -1,9 +1,8 @@
 //! Bounded public control records preserve exact identities and failure knowledge.
 use layerfs_content::ObjectId;
 use layerfs_history::{
-    error::MovedState, BranchId, BranchRecord, BranchSnapshot, CommitHistoryRequest, CommitId,
-    CommitMeta, CommitOutcome, CommitRecord, CommitVia, ForkRequest, ForkSource, HistoryName,
-    LayerId, LayerStackId, Page, PageResult, WorkspaceId,
+    error::MovedState, BranchId, BranchRecord, BranchSnapshot, CommitId, CommitMeta, CommitOutcome,
+    CommitRecord, CommitVia, HistoryName, LayerId, LayerStackId, WorkspaceId,
 };
 use layerfs_protocol::daemon::*;
 fn binding() -> BranchSnapshot {
@@ -44,28 +43,6 @@ fn record() -> CommitRecord {
 }
 
 #[test]
-fn dirty_reply_flags_a_clipped_path() {
-    let path = format!("/{}", "a".repeat(4096));
-    let answer = Answer {
-        id: 1,
-        reply: Reply::Dirty(Box::new(DirtyReport {
-            token: token(),
-            paths: vec![path.clone()],
-            inodes: 1,
-            entries: 0,
-            pending_merge: false,
-            truncated: false,
-        })),
-    };
-    let decoded = Answer::decode(&answer.encode().unwrap()).unwrap();
-    let Reply::Dirty(report) = decoded.reply else {
-        panic!("expected a dirty reply");
-    };
-    assert!(report.truncated);
-    assert_eq!(report.paths, [&path[..4096]]);
-}
-
-#[test]
 fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
     let binding = binding();
     let token = token();
@@ -103,11 +80,18 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
             message: Some("agent".into()),
             expected: None,
         }),
+        Request::CommitAttempt(
+            CommitControl {
+                caller: Some("builder".into()),
+                token,
+                force: true,
+                message: Some("agent".into()),
+                expected: None,
+            },
+            layerfs_history::CommitAttempt::from_bytes([0x3b; 16]),
+        ),
         Request::Status(token),
-        Request::Unmount(UnmountControl {
-            token,
-            discard: true,
-        }),
+        Request::RevokeForUnmount(token),
         Request::Attach(token),
         Request::AttachNamed {
             token,
@@ -139,7 +123,7 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
             token,
             writeback: false,
             name: Some("feature-login".into()),
-            target: Some("/home/agent/work tree".into()),
+            target: Some(super::host_path("/home/agent/work tree")),
             allow_other: false,
         },
         // host mode `--allow-other` (#1207), with and without a target
@@ -154,33 +138,11 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
             token,
             writeback: true,
             name: Some("feature-login".into()),
-            target: Some("/home/agent/work tree".into()),
+            target: Some(super::host_path("/home/agent/work tree")),
             allow_other: true,
         },
         Request::Drain(token),
         Request::Locate(token.workspace),
-        Request::Fork(ForkRequest {
-            stack: binding.branch.stack,
-            branch: BranchId::from_authority([4; 16]),
-            name: HistoryName::new("fork").unwrap(),
-            source: ForkSource::Commit {
-                branch: binding.branch.id,
-                commit: record().id,
-            },
-        }),
-        Request::Branches {
-            stack: binding.branch.stack,
-            page: Page {
-                cursor: Some(vec![5; 160]),
-                limit: 1,
-            },
-        },
-        Request::History(CommitHistoryRequest {
-            branch: binding.branch.id,
-            start: None,
-            cursor: Some(vec![5; 160]),
-            limit: 1,
-        }),
     ];
     for (index, request) in commands.into_iter().enumerate() {
         let call = Call {
@@ -197,17 +159,6 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
         extra.push(0);
         assert!(Call::decode(&extra).is_err());
     }
-    assert!(Call {
-        id: 1,
-        request: Request::History(CommitHistoryRequest {
-            branch: binding.branch.id,
-            start: None,
-            cursor: None,
-            limit: HISTORY_WINDOW + 1
-        })
-    }
-    .encode()
-    .is_err());
     assert!(Call {
         id: 1,
         request: Request::Status(WorkspaceToken {
@@ -265,7 +216,12 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
         };
         assert!(call.encode().is_err(), "{target:?}");
     }
-    assert_eq!(checked_mount_target("/a/b"), Ok("/a/b"));
+    let valid = super::host_path("/a/b");
+    assert_eq!(checked_mount_target(&valid), Ok(valid.as_str()));
+    #[cfg(windows)]
+    for path in ["C:/", "C:/a/../b", "C:/a/./b", "C:/a\0b"] {
+        assert!(checked_mount_target(path).is_err(), "{path:?}");
+    }
 }
 /// Without a target the attach record keeps the bytes it had before the
 /// field existed; with one it is a separate kind.
@@ -291,7 +247,8 @@ fn an_attach_without_a_target_keeps_its_original_record() {
     };
     let plain = |target: Option<String>| attach(target, false);
     let without = plain(None);
-    let with = plain(Some("/mnt/work".into()));
+    let path = super::host_path("/mnt/work");
+    let with = plain(Some(path.clone()));
     let kind = 5 + 8;
     assert_eq!(without[kind], 22);
     assert_eq!(with[kind], 23);
@@ -300,13 +257,13 @@ fn an_attach_without_a_target_keeps_its_original_record() {
     // `allow_other` (#1207) is its own pair of kinds and changes no other
     // byte, so a mount without it sends what it always sent
     let shared = attach(None, true);
-    let shared_at = attach(Some("/mnt/work".into()), true);
+    let shared_at = attach(Some(path.clone()), true);
     assert_eq!(shared[kind], 24);
     assert_eq!(shared_at[kind], 25);
     assert_eq!(shared[..kind], without[..kind]);
     assert_eq!(shared[kind + 1..], without[kind + 1..]);
     assert_eq!(shared_at[kind + 1..], with[kind + 1..]);
-    for (bytes, target) in [(&shared, None), (&shared_at, Some("/mnt/work"))] {
+    for (bytes, target) in [(&shared, None), (&shared_at, Some(path.as_str()))] {
         match Call::decode(bytes).unwrap().request {
             Request::AttachWith {
                 allow_other,
@@ -334,10 +291,13 @@ fn replies_preserve_scoped_status_conflict_and_known_publication() {
             binding: binding.clone(),
         },
         Reply::Committed(outcome.clone()),
-        Reply::Branches(PageResult {
-            records: vec![binding.branch.clone()],
-            continuation: Some(vec![5; 160]),
-        }),
+        Reply::Folded(outcome.clone()),
+        Reply::MergeFolded(Box::new(layerfs_protocol::daemon::MergedCommit {
+            outcome: outcome.clone(),
+            from: None,
+            head: binding.branch.head_commit,
+            lww: Vec::new(),
+        })),
         Reply::Status(Box::new(WorkspaceStatus {
             token,
             binding: binding.clone(),
@@ -357,15 +317,13 @@ fn replies_preserve_scoped_status_conflict_and_known_publication() {
                 base_readers: 1,
             }),
             local_failure: None,
+            broken: Some("database disk image is malformed".into()),
             kernel: None,
         })),
         Reply::Unmounted(token),
+        Reply::UnmountedWithCommit(token, CommitKnowledge::Unknown),
+        Reply::UnmountedWithCommit(token, CommitKnowledge::Published(Box::new(outcome.clone()))),
         Reply::Drained(token),
-        Reply::Forked(binding.clone()),
-        Reply::History(PageResult {
-            records: vec![record(); HISTORY_WINDOW as usize],
-            continuation: Some(vec![8; 160]),
-        }),
         Reply::Refused(ControlRefusal {
             code: ControlCode::HeadMoved,
             phase: "Commit Publish".into(),
@@ -395,6 +353,16 @@ fn replies_preserve_scoped_status_conflict_and_known_publication() {
         let bytes = answer.encode().unwrap();
         assert!(bytes.len() <= 8192);
         assert_eq!(Answer::decode(&bytes).unwrap(), answer);
+        if matches!(answer.reply, Reply::ForceUnmounted(_)) {
+            // Header, reply tag, workspace id, namespace and abort disposition.
+            let detach = 13 + 1 + 32 + 8 + 1;
+            assert_eq!(bytes[detach], 2);
+            for retired in [1, 3, 4] {
+                let mut old = bytes.clone();
+                old[detach] = retired;
+                assert_eq!(Answer::decode(&old).unwrap_err().0, "detach disposition");
+            }
+        }
         for end in 0..bytes.len() {
             assert!(Answer::decode(&bytes[..end]).is_err());
         }
@@ -455,6 +423,7 @@ fn duplex_replies(binding: &BranchSnapshot, token: WorkspaceToken) -> Vec<Reply>
             published: None,
             detail: "y".repeat(2048),
         }),
+        broken: None,
         kernel,
     };
     let kernel = |phase, ready, detached, work| MountStatus {
@@ -465,6 +434,19 @@ fn duplex_replies(binding: &BranchSnapshot, token: WorkspaceToken) -> Vec<Reply>
     };
     vec![
         Reply::Ready(Box::new(ready.clone())),
+        Reply::ForceUnmounted(Box::new(ForceUnmounted {
+            token,
+            outcome: ForcedOutcome {
+                facts: ForcedFacts {
+                    abort: AbortDisposition::Written,
+                    detach: DetachDisposition::Detached,
+                    commit: CommitKnowledge::Absent,
+                    fenced: 3,
+                },
+                work,
+                cleanup: ForcedCleanup::Queued,
+            },
+        })),
         Reply::Status(Box::new(status(
             Activity::Attaching,
             Some(kernel(MountPhase::Attaching, None, false, None)),
@@ -481,32 +463,13 @@ fn duplex_replies(binding: &BranchSnapshot, token: WorkspaceToken) -> Vec<Reply>
         Reply::Located(Box::new(status(Activity::Idle, None))),
         Reply::Located(Box::new(status(
             Activity::Closing,
-            Some(kernel(MountPhase::Draining, Some(ready), true, Some(work))),
+            Some(kernel(
+                MountPhase::Unmounting,
+                Some(ready),
+                true,
+                Some(work),
+            )),
         ))),
-        Reply::Retained(Box::new(TeardownCustody {
-            token,
-            stage: TeardownStage::Requests,
-            detached: true,
-            work: Some(work),
-            detail: "z".repeat(2048),
-            forced: None,
-            force_admitted: true,
-        })),
-        // Under tag 15 the flag ends the custody body, before the facts.
-        Reply::Retained(Box::new(TeardownCustody {
-            token,
-            stage: TeardownStage::Detach,
-            detached: false,
-            work: None,
-            detail: "forced client unmount: signal: 9 (SIGKILL)".into(),
-            forced: Some(ForcedFacts {
-                abort: AbortDisposition::Written,
-                detach: DetachDisposition::Failed,
-                commit: CommitKnowledge::Absent,
-                fenced: 3,
-            }),
-            force_admitted: false,
-        })),
     ]
 }
 #[test]
@@ -532,6 +495,7 @@ fn duplex_block_is_additive_and_bounded_fields_are_refused_before_send() {
             base_readers: 0,
         }),
         local_failure: None,
+        broken: None,
         kernel: None,
     };
     let original = Answer {
@@ -557,6 +521,24 @@ fn duplex_block_is_additive_and_bounded_fields_are_refused_before_send() {
     // is not a decodable prefix of the extended one.
     // Five magic bytes and the eight-byte correlation precede the reply tag.
     let tag = 13;
+    // Stale peers cannot reinterpret either retired reply as a live result.
+    for retired in [12, 15] {
+        let mut old = original.clone();
+        old[tag] = retired;
+        assert_eq!(Answer::decode(&old).unwrap_err().0, "control reply");
+    }
+    let mut old = additive.clone();
+    for phase in [5, 7] {
+        old[original.len()] = phase;
+        let Reply::Status(value) = Answer::decode(&old).unwrap().reply else {
+            panic!("status")
+        };
+        let mount = value.kernel.unwrap();
+        assert_eq!(mount.phase, MountPhase::Unmounting);
+        assert!(!mount.detached, "phase alone never proves detach");
+    }
+    old[original.len()] = 6;
+    assert_eq!(Answer::decode(&old).unwrap_err().0, "mount phase");
     assert_eq!(original[tag], 3);
     assert_eq!(additive[tag], 13);
     assert_eq!(original[tag + 1..], additive[tag + 1..original.len()]);
@@ -588,40 +570,4 @@ fn duplex_block_is_additive_and_bounded_fields_are_refused_before_send() {
         .encode()
         .is_err());
     }
-}
-
-#[test]
-fn branch_page_bounds_are_checked_before_encoding_or_allocating_records() {
-    let binding = binding();
-    for limit in [0, HISTORY_WINDOW + 1] {
-        assert!(Call {
-            id: 1,
-            request: Request::Branches {
-                stack: binding.branch.stack,
-                page: Page {
-                    cursor: None,
-                    limit
-                },
-            }
-        }
-        .encode()
-        .is_err());
-    }
-    assert!(Answer {
-        id: 1,
-        reply: Reply::Branches(PageResult {
-            records: vec![binding.branch; HISTORY_WINDOW as usize + 1],
-            continuation: None,
-        })
-    }
-    .encode()
-    .is_err());
-    let mut bytes = b"LFSA\x02".to_vec();
-    bytes.extend_from_slice(&1u64.to_be_bytes());
-    bytes.push(17);
-    bytes.extend_from_slice(&(HISTORY_WINDOW + 1).to_be_bytes());
-    assert_eq!(
-        Answer::decode(&bytes).unwrap_err().0,
-        "branches result window"
-    );
 }

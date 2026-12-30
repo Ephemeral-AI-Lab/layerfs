@@ -1,26 +1,24 @@
-//! The `<store>.compact-op` sidecar record, its artifact paths and the crash failpoints.
+//! The `<store>.compact-op` record and its status projection.
 
-use super::types::io_error;
-use super::types::MarkTuple;
-use super::types::ARTIFACT_SUFFIXES;
-use super::types::COMPACT_SUFFIX;
-use super::types::OP_SUFFIX;
-use super::types::VISITED_SUFFIX;
-use crate::gc::compact::CompactFailpoint;
+use super::types::{db_error, io_error, OP_SUFFIX};
 use crate::gc::compact::CompactKeptWaste;
-use crate::gc::compact::CompactRequest;
-use crate::gc::compact::OwnerLiveness;
-use layerfs_history::error::HistoryError;
-use layerfs_history::error::HistoryResult;
+use layerfs_history::error::{HistoryError, HistoryResult};
+use rusqlite::{Connection, OpenFlags};
 use std::collections::BTreeMap;
-use std::path::Path;
-use std::path::PathBuf;
-use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
+use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use {
+    super::{
+        artifacts::{clear_temporary, op_temporary_path},
+        types::MarkTuple,
+    },
+    crate::gc::compact::{CompactFailpoint, CompactRequest, OwnerLiveness},
+};
 
 /// The §11 totals a rebuild recorded once it built the installed Store, so a
 /// later call that adopts an installed `G + 1` leftover answers the original
 /// outcome instead of re-running the decision on the already rebuilt Store.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Clone, Debug)]
 pub(crate) struct InstalledReport {
     pub(crate) dead_bytes: u64,
@@ -32,9 +30,15 @@ pub(crate) struct InstalledReport {
     pub(crate) total_stored: u64,
 }
 
+// Status readers must validate the entire marker, including its optional
+// receipt. Only a rebuild can adopt that receipt and return the totals.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+struct InstalledReport;
+
 impl InstalledReport {
     /// The record's `installed_*` block; appended after the base fields so a
     /// record written before these existed still reads as uninstalled data.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn encode(&self) -> String {
         let references = self
             .kept_waste
@@ -78,220 +82,245 @@ impl InstalledReport {
                     .collect::<Option<Vec<[u8; 32]>>>()
             })
             .unwrap_or(Some(Vec::new()))?;
-        Some(Self {
-            dead_bytes: number("installed_dead")?,
-            logical_discarded: number("installed_logical")?,
-            backend_reusable: number("installed_reusable")?,
-            physical_shrink: number("installed_shrink")?,
-            kept_waste: CompactKeptWaste {
-                dead_in_retained_packs_bytes: number("installed_kept_dead")?,
-                delta_bases_bytes: number("installed_kept_delta")?,
-                delta_base_references: references,
-                delta_base_references_capped: values
-                    .get("installed_kept_capped")
-                    .is_some_and(|value| *value == "1"),
-                inode_blocks_bytes: number("installed_kept_inode")?,
-            },
-            peak_temp: number("installed_peak_temp")?,
-            total_stored: number("installed_total")?,
-        })
+        let dead_bytes = number("installed_dead")?;
+        let logical_discarded = number("installed_logical")?;
+        let backend_reusable = number("installed_reusable")?;
+        let physical_shrink = number("installed_shrink")?;
+        let kept_waste = CompactKeptWaste {
+            dead_in_retained_packs_bytes: number("installed_kept_dead")?,
+            delta_bases_bytes: number("installed_kept_delta")?,
+            delta_base_references: references,
+            delta_base_references_capped: values
+                .get("installed_kept_capped")
+                .is_some_and(|value| *value == "1"),
+            inode_blocks_bytes: number("installed_kept_inode")?,
+        };
+        let peak_temp = number("installed_peak_temp")?;
+        let total_stored = number("installed_total")?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            Some(Self {
+                dead_bytes,
+                logical_discarded,
+                backend_reusable,
+                physical_shrink,
+                kept_waste,
+                peak_temp,
+                total_stored,
+            })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (
+                dead_bytes,
+                logical_discarded,
+                backend_reusable,
+                physical_shrink,
+                kept_waste,
+                peak_temp,
+                total_stored,
+            );
+            Some(Self)
+        }
     }
 }
 
-/// One recorded compaction run beside the Store.
-#[derive(Clone, Debug)]
+/// Keep the v1 fields older engines need to exclude a live worker and replay
+/// an installed rebuild. Lock the staged inode *before* making it visible.
+/// The first lock stays held until its replacement is visible and locked.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn write_marker(
+    store: &Path,
+    request: &CompactRequest,
+    started: i64,
+    tuple: &MarkTuple,
+    digest: [u8; 32],
+    report: Option<&InstalledReport>,
+) -> HistoryResult<nix::fcntl::Flock<std::fs::File>> {
+    use nix::fcntl::{Flock, FlockArg};
+    use std::io::Write;
+    let digest = hex(&digest);
+    let mut text = format!(
+        "version=1\nop_id={}\ngeneration={}\nphase=compact\nstarted_ms={started}\n\
+owner_pid={}\nowner_pid_start={}\nowner_pid_boot={}\nowner_pid_namespace={}\n\
+catalog_id={}\nnext_history_serial={}\nnext_pack_id={}\nnext_ordinal={}\n\
+mark_serial={}\nmark_pack_id={}\nmark_digest={digest}\nmark_totals={},{},{},{}\n\
+mark_stamp={}\nhistory_rows={}\nlive_heads_digest={digest}\n",
+        hex(&request.op_id),
+        tuple.generation,
+        request
+            .owner_pid
+            .map_or_else(String::new, |p| p.to_string()),
+        request
+            .owner_pid_start
+            .map_or_else(String::new, |s| s.to_string()),
+        request
+            .owner_pid_boot
+            .map_or_else(String::new, |b| format!("{b:032x}")),
+        crate::gc::admission::intents::current_namespace()
+            .map_or_else(String::new, |n| n.to_string()),
+        hex(&tuple.catalog_id),
+        tuple.next_history_serial,
+        tuple.next_pack_id,
+        tuple.next_ordinal,
+        tuple.next_history_serial.saturating_sub(1),
+        tuple.next_pack_id,
+        tuple.logical,
+        tuple.canonical,
+        tuple.stored,
+        tuple.metadata,
+        tuple.stamp,
+        tuple.history_rows,
+    );
+    if let Some(report) = report {
+        text.push_str(&report.encode());
+    }
+    let tmp = op_temporary_path(store);
+    clear_temporary(&tmp)?;
+    let mut file = reserve_new_file(&tmp)?;
+    file.write_all(text.as_bytes()).map_err(io_error)?;
+    file.sync_all().map_err(io_error)?;
+    let lock =
+        Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|(_, e)| io_error(e.into()))?;
+    std::fs::rename(tmp, op_path(store)).map_err(io_error)?;
+    super::install::sync_directory(store)?;
+    Ok(lock)
+}
+
 pub(crate) struct RunOp {
-    pub(crate) op_id: [u8; 16],
-    pub(crate) generation: i64,
-    pub(crate) phase: String,
-    pub(crate) started_ms: i64,
-    pub(crate) owner_pid: Option<u32>,
-    pub(crate) owner_pid_start: Option<u64>,
-    pub(crate) owner_pid_boot: Option<u128>,
-    /// The PID namespace the owner's id is meaningful in, when the kernel
-    /// names one. A record written before this fact was kept leaves it unset
-    /// and is matched by pid, start and boot alone.
-    pub(crate) owner_pid_namespace: Option<u64>,
-    pub(crate) tuple: MarkTuple,
-    pub(crate) live_heads_digest: [u8; 32],
-    /// True when the run that wrote this record has returned to its caller.
-    /// Such a record is a leftover the next run judges, never an in-flight
-    /// operation, even while the owner pid is still alive (§9).
-    pub(crate) returned: bool,
-    /// The §11 totals once the rebuild's target is built; `None` before any
-    /// report value exists and in a record written before they were kept.
+    pub(crate) status: CompactOpStatus,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) recovery: Recovery,
+}
+
+/// Only the installer can adopt an existing record. It needs the original
+/// identity and totals, never a saved step.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) struct Recovery {
+    pub(crate) history_rows: u64,
     pub(crate) installed: Option<InstalledReport>,
+    namespace: Option<u64>,
+    pub(crate) catalog_id: Vec<u8>,
 }
 
 impl RunOp {
-    pub(crate) fn encode(&self) -> String {
-        let mut text = format!(
-            "version=1\nop_id={}\ngeneration={}\nphase={}\nstarted_ms={}\n\
-owner_pid={}\nowner_pid_start={}\nowner_pid_boot={}\nowner_pid_namespace={}\n\
-catalog_id={}\nnext_history_serial={}\nnext_pack_id={}\nnext_ordinal={}\n\
-mark_serial={}\nmark_pack_id={}\nmark_digest={}\nmark_totals={},{},{},{}\nmark_stamp={}\nhistory_rows={}\n\
-live_heads_digest={}\nreturned={}\n",
-            hex(&self.op_id),
-            self.generation,
-            self.phase,
-            self.started_ms,
-            self.owner_pid.map_or_else(String::new, |pid| pid.to_string()),
-            self.owner_pid_start.map_or_else(String::new, |start| start.to_string()),
-            self.owner_pid_boot.map_or_else(String::new, |boot| format!("{boot:032x}")),
-            self.owner_pid_namespace.map_or_else(String::new, |namespace| namespace.to_string()),
-            hex(&self.tuple.catalog_id),
-            self.tuple.next_history_serial,
-            self.tuple.next_pack_id,
-            self.tuple.next_ordinal,
-            self.tuple.next_history_serial.saturating_sub(1),
-            self.tuple.next_pack_id,
-            hex(&self.live_heads_digest),
-            self.tuple.logical,
-            self.tuple.canonical,
-            self.tuple.stored,
-            self.tuple.metadata,
-            self.tuple.stamp,
-            self.tuple.history_rows,
-            hex(&self.live_heads_digest),
-            u8::from(self.returned),
-        );
-        if let Some(installed) = &self.installed {
-            text.push_str(&installed.encode());
-        }
-        text
-    }
-
-    pub(crate) fn write(&self, store: &Path) -> HistoryResult<()> {
-        let path = op_path(store);
-        let temporary = op_temporary_path(store);
-        std::fs::write(&temporary, self.encode()).map_err(io_error)?;
-        if let Ok(file) = std::fs::File::open(&temporary) {
-            let _ = file.sync_all();
-        }
-        std::fs::rename(&temporary, &path).map_err(io_error)?;
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::File::open(parent).and_then(|directory| directory.sync_all());
-        }
-        Ok(())
-    }
-
     pub(crate) fn read(store: &Path) -> Option<Self> {
-        let text = std::fs::read_to_string(op_path(store)).ok()?;
-        let mut values = BTreeMap::new();
-        for line in text.lines() {
-            let (key, value) = line.split_once('=')?;
-            values.insert(key, value);
+        Self::read_checked(store).ok().flatten()
+    }
+
+    fn read_checked(store: &Path) -> std::io::Result<Option<Self>> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
         }
-        if values.get("version") != Some(&"1") {
+        let mut file = match options.open(op_path(store)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        use std::io::Read;
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        Self::decode(file, &text)
+            .map(Some)
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))
+    }
+
+    fn decode(_file: std::fs::File, text: &str) -> Option<Self> {
+        let fields: BTreeMap<_, _> = text
+            .lines()
+            .map(|l| l.split_once('='))
+            .collect::<Option<_>>()?;
+        let get = |key: &str| fields.get(key).copied();
+        if get("version")? != "1" {
             return None;
         }
-        let op_id = unhex::<16>(values.get("op_id")?)?;
-        let generation: i64 = values.get("generation")?.parse().ok()?;
-        let phase = (*values.get("phase")?).to_owned();
-        let started_ms: i64 = values.get("started_ms")?.parse().ok()?;
-        let owner_pid = values
-            .get("owner_pid")
-            .filter(|text| !text.is_empty())
-            .and_then(|text| text.parse().ok());
-        let owner_pid_start = values
-            .get("owner_pid_start")
-            .filter(|text| !text.is_empty())
-            .and_then(|text| text.parse().ok());
-        let owner_pid_boot = values
-            .get("owner_pid_boot")
-            .filter(|text| !text.is_empty())
-            .and_then(|text| u128::from_str_radix(text, 16).ok());
-        // Optional: a record written before the namespace was kept leaves the
-        // key out and is adopted by pid, start and boot alone, as it was then.
-        let owner_pid_namespace = values
-            .get("owner_pid_namespace")
-            .filter(|text| !text.is_empty())
-            .and_then(|text| text.parse().ok());
-        let catalog_id = unhex_vec(values.get("catalog_id")?)?;
-        let tuple = MarkTuple {
-            catalog_id,
-            generation,
-            next_history_serial: values.get("next_history_serial")?.parse().ok()?,
-            next_pack_id: values.get("next_pack_id")?.parse().ok()?,
-            next_ordinal: values.get("next_ordinal")?.parse().ok()?,
-            logical: values.get("mark_totals")?.split(',').next()?.parse().ok()?,
-            canonical: values.get("mark_totals")?.split(',').nth(1)?.parse().ok()?,
-            stored: values.get("mark_totals")?.split(',').nth(2)?.parse().ok()?,
-            metadata: values.get("mark_totals")?.split(',').nth(3)?.parse().ok()?,
-            stamp: values.get("mark_stamp")?.parse().ok()?,
-            history_rows: values.get("history_rows")?.parse().ok()?,
+        // Validate the legacy tuple even though it is never a resumption cursor.
+        let catalog_id = unhex_vec(get("catalog_id")?)?;
+        unhex::<32>(get("live_heads_digest")?)?;
+        for key in [
+            "next_history_serial",
+            "next_pack_id",
+            "next_ordinal",
+            "mark_stamp",
+        ] {
+            get(key)?.parse::<i64>().ok()?;
+        }
+        let mut totals = get("mark_totals")?.split(',');
+        for _ in 0..4 {
+            totals.next()?.parse::<i64>().ok()?;
+        }
+        let phase = get("phase")?;
+        let legacy = phase != "compact" || get("returned").is_some();
+        let installed = InstalledReport::read(&fields);
+        if !legacy
+            && fields
+                .keys()
+                .any(|key| *key == "installed" || key.starts_with("installed_"))
+            && (installed.is_none()
+                || get("installed_kept_refs").is_none()
+                || !matches!(get("installed_kept_capped"), Some("0" | "1")))
+        {
+            return None;
+        }
+        let returned = if legacy {
+            get("returned") == Some("1")
+        } else {
+            // Probe the exact inode just decoded. Shared probes never block
+            // each other. An inconclusive probe must not authorize adoption.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                nix::fcntl::Flock::lock(_file, nix::fcntl::FlockArg::LockSharedNonblock).is_ok()
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            {
+                false
+            }
         };
-        let live_heads_digest = unhex::<32>(values.get("live_heads_digest")?)?;
-        // Optional: a record written before this marker existed stays an
-        // in-flight run's until its owner is gone, as it was then.
-        let returned = values.get("returned").is_some_and(|value| *value == "1");
+        let history_rows = get("history_rows")?.parse::<u64>().ok()?;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = (catalog_id, history_rows);
         Some(Self {
-            op_id,
-            generation,
-            phase,
-            started_ms,
-            owner_pid,
-            owner_pid_start,
-            owner_pid_boot,
-            owner_pid_namespace,
-            tuple,
-            live_heads_digest,
-            returned,
-            installed: InstalledReport::read(&values),
+            status: CompactOpStatus {
+                op_id: unhex(get("op_id")?)?,
+                generation: get("generation")?.parse().ok()?,
+                phase: if phase == "compact" { "mark" } else { phase }.to_owned(),
+                started_ms: get("started_ms")?.parse().ok()?,
+                owner_pid: get("owner_pid").and_then(|v| v.parse().ok()),
+                owner_pid_start: get("owner_pid_start").and_then(|v| v.parse().ok()),
+                owner_pid_boot: get("owner_pid_boot")
+                    .and_then(|v| u128::from_str_radix(v, 16).ok()),
+                uncertain: true,
+                returned,
+                legacy,
+            },
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            recovery: Recovery {
+                namespace: get("owner_pid_namespace").and_then(|v| v.parse().ok()),
+                catalog_id,
+                history_rows,
+                installed,
+            },
         })
     }
 
-    /// True when the caller's process facts prove the recorded owner is still
-    /// live *and* the run has not returned, so this record is an in-flight
-    /// run's, not a leftover (§9). A returned run's record stays a leftover
-    /// the next call judges even while the owner pid lives: the run released
-    /// the writer lane and left its state behind. A record with no owner
-    /// facts, or whose owner is gone, is adoptable as before.
-    pub(crate) fn owner_provably_live(&self, owner_live: Option<OwnerLiveness>) -> bool {
-        !self.returned
-            && owner_live.is_some_and(|live| {
-                live(
-                    self.owner_pid,
-                    self.owner_pid_start,
-                    self.owner_pid_boot,
-                    self.owner_pid_namespace,
-                )
-            })
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn busy(&self, owner_live: Option<OwnerLiveness>) -> bool {
+        let s = &self.status;
+        !s.returned
+            && (!s.legacy
+                || owner_live.is_some_and(|live| {
+                    live(
+                        s.owner_pid,
+                        s.owner_pid_start,
+                        s.owner_pid_boot,
+                        self.recovery.namespace,
+                    )
+                }))
     }
-}
-
-/// True when `<store>.compact-op` still names `op_id`.
-pub(crate) fn op_record_names(store: &Path, op_id: &[u8; 16]) -> bool {
-    RunOp::read(store).is_some_and(|recorded| recorded.op_id == *op_id)
-}
-
-/// Removes `<store>.compact-op` only while it still names `op_id`: a record
-/// another run wrote is never deleted. A record that names `op_id` and cannot
-/// be removed is the `Integrity` refusal a settle or abort reports.
-pub(crate) fn remove_op_record(store: &Path, op_id: &[u8; 16]) -> HistoryResult<()> {
-    if !op_record_names(store, op_id) {
-        return Ok(());
-    }
-    let path = op_path(store);
-    if std::fs::remove_file(&path).is_err() && std::fs::symlink_metadata(&path).is_ok() {
-        return Err(HistoryError::Integrity("compaction record"));
-    }
-    Ok(())
-}
-
-/// Marks this run's record as returned to its caller before the call replies,
-/// so the next `store.compact` judges a leftover even though the owner pid is
-/// still alive (§9). Only the run's own record is marked: a record another run
-/// wrote in the settle window is never touched.
-pub(crate) fn mark_returned(store: &Path, op_id: &[u8; 16]) -> HistoryResult<()> {
-    let Some(mut op) = RunOp::read(store) else {
-        return Ok(());
-    };
-    if op.op_id != *op_id || op.returned {
-        return Ok(());
-    }
-    op.returned = true;
-    op.write(store)
 }
 
 /// The operation a Store's `<store>.compact-op` records, as `store.status`
@@ -305,7 +334,8 @@ pub struct CompactOpStatus {
     pub op_id: [u8; 16],
     /// The generation the run started at.
     pub generation: i64,
-    /// The recorded phase: `admission`, `mark`, `build`, `verify` or `install`.
+    /// Coarse `mark` when the record holds `phase=compact` (an admitted run with
+    /// no saved step); a legacy record's phase string verbatim otherwise.
     pub phase: String,
     /// When the run started, in Unix milliseconds.
     pub started_ms: i64,
@@ -319,18 +349,16 @@ pub struct CompactOpStatus {
     /// is unknown. `store.status` reports `busy` while an in-flight owner
     /// lives and `unresolved` for a returned run's leftover or a gone owner.
     pub uncertain: bool,
-    /// True when the run that wrote the record returned to its caller. A
-    /// returned record is a leftover, so its state is `unresolved`, never
-    /// `busy`, even while its owner pid is alive.
+    /// For current records, true once the marker lock is free, including
+    /// after process death. Older records supply the saved returned bit.
     pub returned: bool,
+    // Only legacy markers require process evidence for liveness.
+    legacy: bool,
 }
 
 impl CompactOpStatus {
-    /// The `store.status` projection of this operation; `alive` says whether
-    /// the owning process is still running. An in-flight live owner is `busy`;
-    /// a returned run's leftover is `unresolved` even while its owner pid
-    /// lives, and so is a gone owner's. `uncertain` stays the record's own
-    /// fact: it is true for every unsettled run, live or leftover.
+    /// Project the marker lock for current runs and the caller's process
+    /// evidence for legacy runs that did not lock the marker.
     #[must_use]
     pub fn status(&self, alive: bool) -> crate::gc::compact::CompactStatus {
         // A read in the admission window still projects a §11 phase: the run
@@ -346,7 +374,7 @@ impl CompactOpStatus {
             phase,
             started: self.started_ms,
             uncertain: self.uncertain,
-            state: if alive && !self.returned {
+            state: if !self.returned && (!self.legacy || alive) {
                 "busy"
             } else {
                 "unresolved"
@@ -363,45 +391,22 @@ impl CompactOpStatus {
 #[doc(hidden)]
 #[must_use]
 pub fn compact_op_status(store: &Path) -> Option<CompactOpStatus> {
-    RunOp::read(store).map(|op| CompactOpStatus {
-        op_id: op.op_id,
-        generation: op.generation,
-        phase: op.phase,
-        started_ms: op.started_ms,
-        owner_pid: op.owner_pid,
-        owner_pid_start: op.owner_pid_start,
-        owner_pid_boot: op.owner_pid_boot,
-        uncertain: true,
-        returned: op.returned,
-    })
+    RunOp::read(store).map(|op| op.status)
 }
 
-pub(crate) fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
-        })
+/// Read the same marker as [`compact_op_status`] for recovery. Only a
+/// missing file means absence. Unreadable evidence must not authorize cleanup.
+#[doc(hidden)]
+pub fn checked_compact_op_status(store: &Path) -> std::io::Result<Option<CompactOpStatus>> {
+    Ok(RunOp::read_checked(store)?.map(|op| op.status))
 }
 
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use layerfs_os::clock::now_ms;
 
-pub(crate) fn unhex_vec(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 {
-        return None;
-    }
-    (0..text.len())
-        .step_by(2)
-        .map(|index| u8::from_str_radix(&text[index..index + 2], 16).ok())
-        .collect()
-}
+pub(crate) use layerfs_content::object::hex::hex;
+
+pub(crate) use layerfs_content::object::hex::unhex as unhex_vec;
 
 pub(crate) fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
     let bytes = unhex_vec(text)?;
@@ -414,58 +419,69 @@ pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-pub(crate) fn compact_path(store: &Path) -> PathBuf {
-    with_suffix(store, COMPACT_SUFFIX)
-}
-
-pub(crate) fn visited_path(store: &Path) -> PathBuf {
-    with_suffix(store, VISITED_SUFFIX)
-}
-
 pub(crate) fn op_path(store: &Path) -> PathBuf {
     with_suffix(store, OP_SUFFIX)
 }
 
-/// The incomplete op record an op write leaves when it dies before its rename.
-pub(crate) fn op_temporary_path(store: &Path) -> PathBuf {
-    with_suffix(&op_path(store), ".tmp")
+pub(crate) fn sidecars(path: &Path) -> [PathBuf; 3] {
+    ["-wal", "-shm", "-journal"].map(|suffix| with_suffix(path, suffix))
 }
 
-/// The §9 SQLite artifact set: the fixed suffixes plus every multi-database
-/// super-journal the staged file may have left (`<store>.compact-mj*`).
-pub(crate) fn artifact_paths(store: &Path) -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = ARTIFACT_SUFFIXES
-        .iter()
-        .map(|suffix| with_suffix(store, suffix))
-        .collect();
-    let name = store.file_name().map_or_else(
-        || store.as_os_str().to_os_string(),
-        |name| name.to_os_string(),
-    );
-    let mut prefix = name;
-    prefix.push(".compact-mj");
-    let prefix = prefix.to_string_lossy().into_owned();
-    if let Some(parent) = store.parent() {
-        if let Ok(entries) = std::fs::read_dir(parent) {
-            for entry in entries.flatten() {
-                if entry.file_name().to_string_lossy().starts_with(&prefix) {
-                    paths.push(entry.path());
-                }
-            }
+/// A collision never transfers ownership to the caller.
+pub(crate) fn reserve_new_file(path: &Path) -> HistoryResult<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::AlreadyExists => HistoryError::Exists("staged compaction artifact"),
+            _ => io_error(error),
+        })
+}
+
+/// Opening SQLite with an existing sidecar could adopt unrelated content.
+pub(crate) fn reserve_scratch(path: &Path) -> HistoryResult<std::fs::File> {
+    for sidecar in sidecars(path) {
+        match std::fs::symlink_metadata(sidecar) {
+            Ok(_) => return Err(HistoryError::Exists("staged compaction artifact")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error(error)),
         }
     }
-    paths
+    reserve_new_file(path)
+}
+
+/// Open an already reserved scratch file without CREATE.
+pub(crate) fn open_scratch(path: &Path) -> HistoryResult<Connection> {
+    let connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI,
+    )
+    .map_err(db_error)?;
+    connection
+        .busy_timeout(std::time::Duration::ZERO)
+        .map_err(db_error)?;
+    Ok(connection)
 }
 
 /// Set by the real-process crash harness (T12.2's second arm): when present,
 /// a reached failpoint connects to this Unix socket, writes one readiness
 /// byte and blocks until the harness SIGKILLs the process. Production callers
 /// never set it, so a failpoint keeps its in-process behaviour.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) const CRASH_GATE_ENV: &str = "LAYERFS_COMPACT_CRASH_GATE";
 
 /// Holds a reached failpoint until the test harness kills this process. The
 /// variable being absent is a no-op: the in-process stop applies.
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn crash_gate() -> HistoryResult<()> {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
@@ -481,15 +497,11 @@ pub(crate) fn crash_gate() -> HistoryResult<()> {
     Ok(())
 }
 
-/// A test-only crash stop: records the phase and leaves the state a crash
-/// would leave. `StopBeforeSeal` is no crash: at `BeforeSeal` it sets the
-/// run's own stop flag and the run goes on to its cooperative stop.
-pub(crate) fn stop_at(
-    request: &CompactRequest,
-    point: CompactFailpoint,
-    op: &RunOp,
-    store: &Path,
-) -> HistoryResult<()> {
+/// A test-only crash stop: leaves the state a crash would leave without
+/// writing the marker again. `StopBeforeSeal` is no crash: at `BeforeSeal` it
+/// sets the run's own stop flag and the run goes on to its cooperative stop.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn stop_at(request: &CompactRequest, point: CompactFailpoint) -> HistoryResult<()> {
     if request.failpoint == Some(CompactFailpoint::StopBeforeSeal)
         && point == CompactFailpoint::BeforeSeal
     {
@@ -501,10 +513,6 @@ pub(crate) fn stop_at(
     if request.failpoint != Some(point) {
         return Ok(());
     }
-    let mut stopped = op.clone();
-    stopped.phase = point.phase().to_owned();
-    stopped.write(store)?;
-    #[cfg(unix)]
     crash_gate()?;
     Err(HistoryError::UnknownOutcome)
 }

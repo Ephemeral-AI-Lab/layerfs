@@ -6,8 +6,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-[dependencies]
-
+[target.'cfg(windows)'.dependencies]
+getrandom = "=0.2.17"
 
 [target.'cfg(unix)'.dependencies]
 # The local process identity (`process`): kill and, on macOS, proc_pidinfo.

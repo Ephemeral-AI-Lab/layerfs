@@ -68,16 +68,27 @@ pub fn retired(id: &str, container: Option<&str>) -> SdkRefusal {
 }
 
 /// The refusal of every call but `sandbox.remove` on Sandbox `id`, whose
-/// record an earlier build wrote (records layout 3: one project, one
-/// daemon): it is never migrated or reopened. `sandbox remove` forgets its
+/// record an earlier build wrote (layout 3 or 4): it is never migrated or
+/// reopened. `sandbox remove` forgets its
 /// records (its daemon, if it still runs, is not signalled) and `sandbox
 /// create` makes it again.
 pub fn layout_3(id: &str) -> SdkRefusal {
+    if super::built_ins::is_host(id) {
+        return with_fix(
+            refused(
+                "Unsupported",
+                "The host environment belongs to an earlier build. After its Workspaces are \
+                 unmounted, `layerfs sandbox remove host` forgets its records without stopping \
+                 its processes. The next `layerfs workspace mount --host` recreates it.",
+            ),
+            crate::status::state::remove_fix(id),
+        );
+    }
     let refusal = refused(
         "Unsupported",
         format!(
-            "Sandbox {id} was created by an earlier build (one project, one daemon), which this \
-             build does not run: `layerfs sandbox remove {id}` removes its records, then \
+            "Sandbox {id} was created by an earlier build whose records layout this build does \
+             not run: `layerfs sandbox remove {id}` removes its records, then \
              `layerfs sandbox create {id}` makes it again as an environment its mounts start \
              daemons in"
         ),
@@ -148,12 +159,8 @@ pub fn recorded(host: &Host, id: &str, value: &DaemonRecord) -> Result<Recorded>
     }
 }
 /// Why a local Sandbox record (`runtime` `native` or `namespaces`) is not
-/// one this build reads, or `None` when it is, or is not local. A record
-/// with a `forward` is not local whatever its `runtime` says: the caller's
-/// home keeps only the forward to a worker's Sandbox (its name, runtime,
-/// platform and image), and the worker reads its own local record (B10:
-/// checking it here sent every Sandbox remove on a machine down the
-/// records-only path). A local record is unread when it is a native
+/// one this build reads, or `None` when it is, or is not local. A local
+/// record is unread when it is a native
 /// record on a build that runs no process Sandbox (only macOS and Linux,
 /// for the host environment, run one), or a field a
 /// 2.0 record always has that is missing or of another shape (`directory`,
@@ -161,9 +168,6 @@ pub fn recorded(host: &Host, id: &str, value: &DaemonRecord) -> Result<Recorded>
 /// namespaces record's `image`). Its identity cannot be checked, so
 /// nothing is signalled through it.
 pub fn unread(value: &DaemonRecord) -> Option<String> {
-    if value.forward().is_some() {
-        return None;
-    }
     let runtime = value.runtime()?;
     if runtime == NATIVE && !cfg!(any(target_os = "linux", target_os = "macos")) {
         return Some("a native Sandbox, which this build runs on macOS and Linux only".to_owned());
@@ -394,13 +398,6 @@ fn namespaces(
 }
 
 impl Recorded {
-    /// Stop an exact recorded runtime without endpoint admission or daemon RPC.
-    pub fn stop_now(self) -> Result<()> {
-        match self.for_stop()? {
-            Some(mut owner) => owner.stop(0).map_err(crate::route::daemon::refusal::wire),
-            None => Ok(()),
-        }
-    }
     /// The exact recorded runtime, reopened for a stop that has not started:
     /// nothing is signalled here, so a refusal leaves the runtime as it was.
     /// `None`: the runtime is already stopped.
@@ -535,7 +532,7 @@ impl RecordedDaemon {
     /// The daemon reopened for a stop that has not started: nothing is
     /// signalled here, and a recorded pid that now names another process
     /// is refused. `None` when it is already gone.
-    pub fn for_stop(self) -> Result<Option<crate::Daemon>> {
+    pub fn for_stop(&self) -> Result<Option<crate::Daemon>> {
         let (directory, id, record) = (self.directory.clone(), self.id, self.record.clone());
         match crate::Daemon::reopen_for_stop(directory, id, &record, self.process) {
             Ok(daemon) => Ok(Some(daemon)),
@@ -552,7 +549,7 @@ impl RecordedDaemon {
     /// process could not be read (a permission refusal, a boot id that
     /// cannot be read, a record with no boot), or the reopen refused, so it
     /// may still run and nothing may be deleted under it.
-    pub fn for_close(self) -> Result<Option<crate::Daemon>> {
+    pub fn for_close(&self) -> Result<Option<crate::Daemon>> {
         let process = LocalProcess {
             pid: self.record.pid,
             start: self.record.start_time,

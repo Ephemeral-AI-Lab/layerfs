@@ -1,4 +1,4 @@
-//! The frozen PostgreSQL schema-3 fixture (#804), restored into a fresh
+//! The frozen PostgreSQL fixtures (#804), restored into a fresh
 //! database per test from its plain `pg_dump` (`psql` meta-commands
 //! skipped, `COPY … FROM stdin` blocks sent with `COPY`), and dropped after.
 use std::io::Write;
@@ -29,9 +29,10 @@ pub fn database_url(admin: &str, name: &str) -> String {
 }
 
 impl FixtureDb {
-    /// Restores `postgresql/v3/store.sql` into database `lfs804_<tag>_<pid>`.
+    /// Restores `postgresql/v6/6-upgraded/store.sql`, a schema-6 Store that
+    /// was itself upgraded from schema 3, into database `lfs804_<tag>_<pid>`.
     pub fn restore(admin: &str, tag: &str) -> Self {
-        Self::restore_from(admin, tag, "postgresql/v3")
+        Self::restore_from(admin, tag, "postgresql/v6/6-upgraded")
     }
 
     /// An empty database `lfs804_<tag>_<pid>`.

@@ -203,9 +203,8 @@ impl Sandbox {
             labels: self.labels().to_vec(),
         })
     }
-    /// The daemon's recorded endpoint. Whether it is gone is decided by
-    /// one look at it (one-root §3.4a, `Dial::hello_once`), not from its
-    /// process here. One this process started and
+    /// The daemon's recorded endpoint, used for operations only. Exact-process
+    /// evidence, never this address, decides whether it is gone. One this process started and
     /// has reaped exited: the stopped observation
     /// ([`WireFailure::container_stopped`]).
     pub fn endpoint(&self) -> Result<SocketAddr, Box<WireFailure>> {
@@ -233,6 +232,13 @@ impl Sandbox {
     /// container's end kills what ran in it. A daemon already gone is the
     /// same stopped state. Crash teardown, not a graceful filesystem drain.
     pub fn stop(&mut self, seconds: u16) -> Result<(), Box<WireFailure>> {
+        self.stop_leader(seconds)?;
+        self.end_groups()
+    }
+
+    /// Recorded host reclaim must clear the dead daemon's FUSE mounts
+    /// before Delete waits for its blocked children.
+    pub(crate) fn stop_leader(&mut self, seconds: u16) -> Result<(), Box<WireFailure>> {
         if self.stop_attempted || self.delete_attempted {
             return Err(self.invalid("original local Stop admission"));
         }
@@ -257,8 +263,15 @@ impl Sandbox {
             }
         }
         self.stopped = true;
-        groups::end(&self.directory, self.process, KILL_WAIT).map_err(|error| self.io(error))?;
-        self.ended = true;
+        Ok(())
+    }
+
+    fn end_groups(&mut self) -> Result<(), Box<WireFailure>> {
+        if !self.ended {
+            groups::end(&self.directory, self.process, KILL_WAIT)
+                .map_err(|error| self.io(error))?;
+            self.ended = true;
+        }
         Ok(())
     }
     /// Deletes its directory once, after a known stop: any process left in
@@ -275,11 +288,7 @@ impl Sandbox {
         if self.process.is_some_and(LocalProcess::alive) {
             return Err(self.invalid("local daemon runs again; nothing was deleted"));
         }
-        if !self.ended {
-            groups::end(&self.directory, self.process, KILL_WAIT)
-                .map_err(|error| self.io(error))?;
-            self.ended = true;
-        }
+        self.end_groups()?;
         os::mounts::detach(&self.directory).map_err(|error| self.io(error))?;
         match fs::remove_dir_all(&self.directory) {
             Ok(()) => {}
@@ -366,12 +375,8 @@ impl Sandbox {
             }
         }
         let deadline = Instant::now() + wait;
-        loop {
-            if self.gone(process) || Instant::now() >= deadline {
-                return Ok(());
-            }
-            std::thread::sleep(PAUSE);
-        }
+        layerfs_os::process::wait_while(deadline, PAUSE, || !self.gone(process));
+        Ok(())
     }
     pub(super) fn invalid(&self, message: &'static str) -> Box<WireFailure> {
         self.failure(RuntimeError::Protocol(message))

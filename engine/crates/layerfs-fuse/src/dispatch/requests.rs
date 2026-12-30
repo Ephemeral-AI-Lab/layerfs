@@ -14,23 +14,42 @@ use std::{
 const CAUSE_CHARS: usize = 512;
 enum Failure {
     Request(Box<dyn std::error::Error + Send + Sync>),
-    Panic {
-        payload: Box<dyn Any + Send>,
-        _future: RequestFuture,
-    },
+    Panic(Box<dyn Any + Send>),
 }
 struct State {
-    work: MountWork,
-    failures: Vec<Failure>,
+    requests: u64,
+    completed: u64,
+    terminal: bool,
+    /// The first failure's original cause; later ones are only counted.
+    first: Option<Failure>,
+    failed: usize,
     threads: Vec<thread::Thread>,
     quiescent_waiters: usize,
     finished: bool,
 }
 impl State {
-    fn retain(&mut self, failure: Failure) {
-        self.failures.push(failure);
-        self.work.retained += 1;
-        self.work.terminal = true;
+    fn work(&self) -> MountWork {
+        MountWork {
+            active: self.threads.len(),
+            retained: self.failed,
+            requests: self.requests,
+            completed: self.completed,
+            terminal: self.terminal,
+        }
+    }
+    /// Makes the mount terminal and counts `failure`, keeping it only when
+    /// it is the first; a later one is handed back so the caller drops it
+    /// after releasing the lock.
+    #[must_use]
+    fn retain(&mut self, failure: Failure) -> Option<Failure> {
+        self.terminal = true;
+        self.failed = self.failed.saturating_add(1);
+        if self.first.is_none() {
+            self.first = Some(failure);
+            None
+        } else {
+            Some(failure)
+        }
     }
 }
 struct Shared {
@@ -67,8 +86,11 @@ impl MountRequests {
             mount,
             shared: Arc::new(Shared {
                 state: Mutex::new(State {
-                    work: MountWork::default(),
-                    failures: Vec::new(),
+                    requests: 0,
+                    completed: 0,
+                    terminal: false,
+                    first: None,
+                    failed: 0,
                     threads: Vec::new(),
                     quiescent_waiters: 0,
                     finished: false,
@@ -90,14 +112,13 @@ impl MountRequests {
         if state.finished {
             return Err(DispatchError::Stale);
         }
-        if state.work.terminal {
+        if state.terminal {
             return Err(DispatchError::Stopped);
         }
         let current = thread::current();
         let thread = current.id();
         state.threads.push(current);
-        state.work.active += 1;
-        state.work.requests = state.work.requests.saturating_add(1);
+        state.requests = state.requests.saturating_add(1);
         Ok(Received {
             mount: self.clone(),
             thread,
@@ -108,7 +129,7 @@ impl MountRequests {
         self.shared
             .state
             .lock()
-            .map(|state| state.work)
+            .map(|state| state.work())
             .map_err(|_| DispatchError::Failed)
     }
     pub fn fence(&self) -> Fence {
@@ -119,7 +140,6 @@ impl MountRequests {
             .state
             .lock()
             .map_err(|_| DispatchError::Failed)?
-            .work
             .terminal = true;
         self.shared.changed.notify_all();
         Ok(())
@@ -139,6 +159,27 @@ impl MountRequests {
         }
         Ok(())
     }
+    /// Records an external terminal stop reason (such as a forced abort whose
+    /// lazy detach left the mount in `/proc/self/mountinfo`) so `stopped_by()`
+    /// reports the connection broken rather than healthy.
+    pub fn mark_stopped(&self, reason: impl Into<String>) -> Result<(), DispatchError> {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .map_err(|_| DispatchError::Failed)?;
+        if state.first.is_none() {
+            let kept = state.retain(Failure::Request(Box::new(std::io::Error::other(
+                reason.into(),
+            ))));
+            debug_assert!(kept.is_none());
+        } else {
+            state.terminal = true;
+        }
+        drop(state);
+        self.shared.changed.notify_all();
+        Ok(())
+    }
     /// Waits until no request is active or `deadline` elapses.
     ///
     /// Before receiving stops, this observes an idle point and new requests
@@ -149,11 +190,11 @@ impl MountRequests {
             .state
             .lock()
             .map_err(|_| DispatchError::Failed)?;
-        if state.work.active == 0 {
-            return Ok(state.work);
+        if state.threads.is_empty() {
+            return Ok(state.work());
         }
         state.quiescent_waiters += 1;
-        while state.work.active != 0 && Instant::now() < deadline {
+        while !state.threads.is_empty() && Instant::now() < deadline {
             state = self
                 .shared
                 .changed
@@ -162,25 +203,31 @@ impl MountRequests {
                 .0;
         }
         state.quiescent_waiters -= 1;
-        Ok(state.work)
+        Ok(state.work())
     }
+    /// The session has detached and joined its workers, or never mounted.
+    /// Release the first failure outside the lock without retrying.
     pub fn finish(&self) -> Result<(), DispatchError> {
         let mut state = self
             .shared
             .state
             .lock()
             .map_err(|_| DispatchError::Failed)?;
-        if !state.work.terminal || state.work.active != 0 || state.work.retained != 0 {
+        if !state.terminal || !state.threads.is_empty() {
             return Err(DispatchError::Busy);
         }
         state.finished = true;
+        state.failed = 0;
+        let first = state.first.take();
+        drop(state);
+        drop(first);
         Ok(())
     }
     /// Why the mount stopped, as one bounded line: the cause of its first
     /// retained failure, None while it retains none. The innermost cause: the
     /// outer errors print the whole request.
     pub fn stopped_by(&self) -> Option<String> {
-        self.inspect_failure(0, |failure| match failure {
+        self.inspect_failure(|failure| match failure {
             FailureView::Request(error) => {
                 let mut cause: &dyn std::error::Error = error;
                 while let Some(inner) = cause.source() {
@@ -193,9 +240,10 @@ impl MountRequests {
         })
         .ok()
     }
+    /// Inspects the first failure's original cause in place; `Stale` while
+    /// none is retained.
     pub fn inspect_failure<T>(
         &self,
-        slot: usize,
         inspect: impl FnOnce(FailureView<'_>) -> T,
     ) -> Result<T, DispatchError> {
         let state = self
@@ -203,9 +251,9 @@ impl MountRequests {
             .state
             .lock()
             .map_err(|_| DispatchError::Failed)?;
-        match state.failures.get(slot).ok_or(DispatchError::Stale)? {
+        match state.first.as_ref().ok_or(DispatchError::Stale)? {
             Failure::Request(error) => Ok(inspect(FailureView::Request(error.as_ref()))),
-            Failure::Panic { payload, .. } => Ok(inspect(FailureView::Panic(payload.as_ref()))),
+            Failure::Panic(payload) => Ok(inspect(FailureView::Panic(payload.as_ref()))),
         }
     }
 }
@@ -215,7 +263,6 @@ impl Received {
             return false;
         }
         *active = false;
-        state.work.active -= 1;
         if let Some(index) = state
             .threads
             .iter()
@@ -223,7 +270,7 @@ impl Received {
         {
             state.threads.swap_remove(index);
         }
-        state.work.active == 0 && state.quiescent_waiters != 0
+        state.threads.is_empty() && state.quiescent_waiters != 0
     }
     pub fn request(self, input_bytes: usize) -> Result<RequestOwner, InputFailure> {
         if input_bytes > super::MAX_INPUT_BYTES {
@@ -260,45 +307,43 @@ impl RequestOwner {
         let failure = match result {
             Ok(RequestDisposition::Complete) => {
                 drop(future);
-                None
-            }
-            Ok(RequestDisposition::Retained(error)) => {
-                // Refuse further receives and preserve the original failure
-                // before running the destructor outside the mount lock.
-                self.received
-                    .mount
-                    .shared
-                    .state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .retain(Failure::Request(error));
-                drop(future);
-                // Received's drop releases the permit on return or unwind.
+                let notify = {
+                    let mut state = self
+                        .received
+                        .mount
+                        .shared
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    state.completed = state.completed.saturating_add(1);
+                    Received::finish_locked(
+                        &mut self.received.active,
+                        self.received.thread,
+                        &mut state,
+                    )
+                };
+                if notify {
+                    self.received.mount.shared.changed.notify_all();
+                }
                 return Ok(());
             }
-            Err(payload) => Some(Failure::Panic {
-                payload,
-                _future: future,
-            }),
+            Ok(RequestDisposition::Retained(error)) => Failure::Request(error),
+            Err(payload) => Failure::Panic(payload),
         };
-        let notify = {
-            let mut state = self
-                .received
-                .mount
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(failure) = failure {
-                state.retain(failure);
-            } else {
-                state.work.completed = state.work.completed.saturating_add(1);
-            }
-            Received::finish_locked(&mut self.received.active, self.received.thread, &mut state)
-        };
-        if notify {
-            self.received.mount.shared.changed.notify_all();
-        }
+        // Refuse further receives and keep the first original cause under
+        // the lock; the future (panicked or not) and any later cause drop
+        // only after it is released, so a destructor that panics cannot
+        // poison it. Received's drop releases the permit on return or unwind.
+        let unkept = self
+            .received
+            .mount
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(failure);
+        drop(unkept);
+        drop(future);
         Ok(())
     }
 }

@@ -4,6 +4,7 @@ mod adversary;
 mod base_race;
 #[path = "../../../layerfs-persistence/tests/support/pg/chains.rs"]
 mod chains;
+#[cfg(unix)]
 mod commit_bench;
 mod concurrent_commits;
 mod custody;
@@ -12,6 +13,7 @@ mod custody;
 mod fault_proxy;
 mod interleave;
 mod open;
+#[cfg(unix)]
 mod pack_spill;
 mod phase_attribution;
 mod readdirplus_window;

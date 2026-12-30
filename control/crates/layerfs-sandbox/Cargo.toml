@@ -13,8 +13,6 @@ layerfs-history = { path = "../../../core/crates/layerfs-history" }
 layerfs-persistence = { path = "../../../engine/crates/layerfs-persistence" }
 layerfs-project = { path = "../../../engine/crates/layerfs-project" }
 layerfs-home = { path = "../layerfs-home" }
-layerfs-machine = { path = "../layerfs-machine" }
-layerfs-store = { path = "../layerfs-store" }
 libc = "=0.2.189"
 nix = { version = "=0.31.3", features = [
     "poll",
@@ -35,6 +33,11 @@ nix = { version = "=0.31.3", features = [
 ] }
 layerfs-os = { path = "../../../engine/crates/layerfs-os" }
 
+# Only the Unix Sandbox lifecycle and machine routes use these adapters.
+[target.'cfg(unix)'.dependencies]
+layerfs-machine = { path = "../layerfs-machine" }
+layerfs-store = { path = "../layerfs-store" }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # net: the descriptors of a command, received as owned ones (nix gives numbers);
 # process: a command's raw wait status, which names every signal (nix names 1 to 31)
@@ -43,6 +46,8 @@ rustix = { version = "=1.1.5", features = ["fs", "net", "process"] }
 [features]
 # The machine calls (2.0, #533): host builds only.
 machine = ["layerfs-machine/machine", "layerfs-store/machine"]
+# Deterministic lifecycle fault points; integration tests only.
+sandbox-fault = []
 
 [[test]]
 name = "full_pool"
@@ -86,3 +91,7 @@ layerfs-storage = { path = "../../../core/crates/layerfs-storage" }
 layerfs-store-service = { path = "../../../engine/crates/layerfs-store-service" }
 layerfs-telemetry = { path = "../../../core/crates/layerfs-telemetry" }
 layerfs-vfs = { path = "../../../engine/crates/layerfs-vfs" }
+
+[target.'cfg(windows)'.dev-dependencies]
+# The same NFSv3 test client used by the daemon, over its public RPC codec.
+layerfs-nfs = { path = "../../../engine/crates/layerfs-nfs" }

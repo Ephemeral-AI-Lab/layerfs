@@ -32,10 +32,15 @@ pub struct AllocationState {
 }
 pub(crate) struct Allocation {
     file: File,
+    #[cfg(not(windows))]
     device: u64,
+    #[cfg(not(windows))]
     inode: u64,
+    #[cfg(windows)]
+    _directory: File,
     path: PathBuf,
     work: Cell<AllocationWork>,
+    #[cfg(not(windows))]
     high_water: Cell<u64>,
 }
 /// A checked-closed SQLite file's retained physical identity handle. It has no
@@ -44,6 +49,11 @@ pub struct ClosedFile {
     pub(crate) allocation: Allocation,
 }
 impl ClosedFile {
+    /// Current size of the retained file, independently of physical block counts.
+    #[cfg(windows)]
+    pub fn logical_bytes(&self) -> OverlayResult<u64> {
+        self.allocation.logical_bytes()
+    }
     pub fn allocation(&self) -> OverlayResult<AllocationState> {
         self.allocation.state()
     }
@@ -94,7 +104,39 @@ impl Allocation {
             work: self.work.get(),
         })
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    pub(crate) fn new(file: File, path: &Path, directory: File) -> OverlayResult<Self> {
+        super::windows::check(&file, path)?;
+        Ok(Self {
+            file,
+            _directory: directory,
+            path: path.to_owned(),
+            work: Cell::new(AllocationWork::default()),
+        })
+    }
+
+    #[cfg(windows)]
+    pub(super) fn logical_bytes(&self) -> OverlayResult<u64> {
+        let mut work = self.work.get();
+        work.observations = work.observations.saturating_add(1);
+        self.work.set(work);
+        super::windows::check(&self.file, &self.path)
+    }
+
+    /// A failed writing job must still check its backing even on a host
+    /// without a physical block-count observation.
+    pub(super) fn check_after_rollback(&self) -> OverlayResult<()> {
+        #[cfg(windows)]
+        {
+            self.logical_bytes().map(drop)
+        }
+        #[cfg(not(windows))]
+        {
+            self.state().map(drop)
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     pub(crate) fn new(_file: File, _path: &Path) -> OverlayResult<Self> {
         Err(OverlayError::UnsupportedPlatform)
     }

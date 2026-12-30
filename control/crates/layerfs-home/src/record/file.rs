@@ -2,11 +2,14 @@
 //! (0600 files, 0700 folders), replaced whole by a rename so a reader sees
 //! the old record or the new one, never a part. Bytes are written as
 //! `{"hex": "..."}` and read back as bytes, so a record keeps its types.
+#[cfg(windows)]
+use crate::disk::windows;
 use crate::json;
 use crate::reply::outcome::{failed, refused};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::fs;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 /// `path` as a private folder, with its parents.
+#[cfg(unix)]
 pub fn private_dir(path: &Path) -> Result<(), SdkRefusal> {
     fs::DirBuilder::new()
         .recursive(true)
@@ -22,10 +26,27 @@ pub fn private_dir(path: &Path) -> Result<(), SdkRefusal> {
         .map_err(|error| refused("Failed", format!("{}: {error}", path.display())))
 }
 
+/// On Windows the caller supplies a private root with inheritable ACLs.
+/// Only create descendants under that trust assumption.
+#[cfg(windows)]
+pub fn private_dir(path: &Path) -> Result<(), SdkRefusal> {
+    windows::folders(path, true).map(drop).map_err(failed)
+}
+
+/// Changing namespace permissions has no Windows implementation.
+#[cfg(windows)]
+pub fn traversable(_home: &Path, _dir: &Path) -> Result<(), SdkRefusal> {
+    Err(refused(
+        "Unsupported",
+        "Windows home traversal permissions are unchanged",
+    ))
+}
+
 /// Lets others pass through (o+x, never read) `dir` and each folder from
 /// `home` down to it: a namespaces Sandbox's commands run as another
 /// identity and must reach their Workspace below `dir`. The folders stay
 /// unlistable by others; folders above `home` are not changed.
+#[cfg(unix)]
 pub fn traversable(home: &Path, dir: &Path) -> Result<(), SdkRefusal> {
     use std::os::unix::fs::PermissionsExt;
     for folder in dir.ancestors().take_while(|f| f.starts_with(home)) {
@@ -40,7 +61,11 @@ pub fn traversable(home: &Path, dir: &Path) -> Result<(), SdkRefusal> {
 
 /// The record at `path`, or `None` when there is no file.
 pub fn read_record(path: &Path) -> Result<Option<SdkValue>, SdkRefusal> {
-    let text = match fs::read_to_string(path) {
+    #[cfg(unix)]
+    let read = fs::read_to_string(path);
+    #[cfg(windows)]
+    let read = windows::text(path);
+    let text = match read {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(unreadable(path, &error)),
@@ -80,7 +105,12 @@ pub(crate) fn write_record_as(
     let parent = path
         .parent()
         .ok_or_else(|| refused("Failed", "a record needs a folder"))?;
+    #[cfg(unix)]
     private_dir(parent)?;
+    #[cfg(windows)]
+    let _folders = windows::parents(path, true).map_err(failed)?;
+    #[cfg(windows)]
+    windows::check_destination(path).map_err(failed)?;
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -88,6 +118,9 @@ pub(crate) fn write_record_as(
     // one name per write: threads of one process never share a temporary
     let unique = NEXT.fetch_add(1, Ordering::Relaxed);
     let temporary = parent.join(format!(".{name}.{}.{unique}.tmp", std::process::id()));
+    #[cfg(windows)]
+    let mut file = windows::temporary(&temporary).map_err(failed)?;
+    #[cfg(unix)]
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -109,7 +142,17 @@ pub(crate) fn write_record_as(
     match written.and_then(|()| fs::rename(&temporary, path).map_err(failed)) {
         Ok(()) => Ok(()),
         Err(refusal) => {
+            #[cfg(unix)]
             let _ = fs::remove_file(&temporary);
+            #[cfg(windows)]
+            let refusal = SdkRefusal {
+                detail: with_field(
+                    refusal.detail,
+                    "NOT_CLEANED",
+                    SdkValue::text(temporary.display().to_string()),
+                ),
+                ..refusal
+            };
             Err(refusal)
         }
     }
@@ -145,15 +188,7 @@ fn from_hex(value: SdkValue) -> SdkValue {
     }
 }
 
-fn unhex(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 {
-        return None;
-    }
-    (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
-        .collect()
-}
+use layerfs_protocol::sdk::unhex;
 
 /// The version every entity record carries, `"v": 1` (layout 3, #536 §5).
 pub const RECORD_VERSION: i64 = 1;
@@ -191,8 +226,4 @@ pub fn with_field(value: SdkValue, name: &str, field: SdkValue) -> SdkValue {
 }
 
 /// Milliseconds since the Unix epoch.
-pub fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
-}
+pub use layerfs_os::clock::wrapping_ms as now_ms;

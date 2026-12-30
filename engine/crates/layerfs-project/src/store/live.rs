@@ -15,8 +15,8 @@ use crate::init::init_unknown_state;
 use crate::store::{live_open::Opened, InitError};
 use crate::{CommandUser, InitCounters, InitStep, Initialized, ProjectError};
 use layerfs_history::{
-    BranchId, BranchSnapshot, ForkRequest, ForkSource, HistoryCatalog, HistoryCatalogConfig,
-    HistoryError, HistoryName, HistoryResult, LayerStackId, LayerStackRecord, Page,
+    BranchId, BranchSnapshot, HistoryCatalog, HistoryCatalogConfig, HistoryError, HistoryName,
+    HistoryResult, LayerStackId, LayerStackRecord, Page,
 };
 use layerfs_persistence::{SealedStore, SqliteAcquisitionSchema, SqliteHandles, StoreSelection};
 use layerfs_storage::port::{acquisition::AcquisitionError, PersistenceError};
@@ -49,6 +49,7 @@ pub struct CreateRequest {
 #[derive(Debug)]
 pub struct AddRequest {
     /// Complete source directory, with no Git-ignore filtering.
+    /// Windows currently accepts only a separate, empty local directory.
     pub source: PathBuf,
     /// The live Store: a SQLite file with the explicit Normal profile,
     /// or a PostgreSQL schema ([`StoreSelection::Postgres`]).
@@ -139,6 +140,31 @@ pub(crate) fn add(
     add_with_stop(request, None, timer, counters)
 }
 
+/// A host without the import metadata contract must refuse before opening
+/// a live Store, registering acquisition or inspecting the source.
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn add_with_stop(
+    request: AddRequest,
+    stop: Option<Arc<AtomicBool>>,
+    _timer: &TimingScope<'_, Active>,
+    _counters: Arc<InitCounters>,
+) -> Result<AddedProject, Box<AddFailure>> {
+    let error = if stop
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Acquire))
+    {
+        InitError::History(HistoryError::Stopped)
+    } else {
+        InitError::Project(ProjectError::Unsupported)
+    };
+    Err(Box::new(AddFailure {
+        request,
+        error,
+        initialized: None,
+    }))
+}
+
+#[cfg(any(unix, windows))]
 pub(crate) fn add_with_stop(
     request: AddRequest,
     stop: Option<Arc<AtomicBool>>,
@@ -154,6 +180,8 @@ pub(crate) fn add_with_stop(
             return Err(InitError::History(HistoryError::Stopped));
         }
         normal_profile(&request.store)?;
+        #[cfg(windows)]
+        let source = crate::import::windows::Source::open(&request).map_err(InitError::Project)?;
         let handles = Opened::writable(&request.store, &request.binding, request.cursor_key)?;
         let history = handles.history();
         // A held name (live, retired or deleted) is refused before the folder
@@ -169,8 +197,22 @@ pub(crate) fn add_with_stop(
         {
             return Err(InitError::NameTaken(Box::new(state)));
         }
+        #[cfg(windows)]
+        {
+            // A new session has no operation of its own. An entry in this
+            // bounded page might be live. Refuse without claiming or
+            // discarding it. This also refuses a pre-acquisition schema.
+            if !handles
+                .acquisition()
+                .abandoned(None, 1)
+                .map_err(|e| refused_acquisition(ProjectError::Acquisition(e)))?
+                .is_empty()
+            {
+                return Err(InitError::Busy);
+            }
+        }
         let storage = Storage::new(handles.storage()).map_err(InitError::Storage)?;
-        let imported = crate::import::run::init_observed_stoppable(
+        let (imported, branch) = crate::init::import(
             &storage,
             history,
             crate::InitRequest {
@@ -181,27 +223,23 @@ pub(crate) fn add_with_stop(
                 scope_seed: request.scope_seed,
                 deadline: request.deadline,
             },
-            request.commands,
-            stop,
+            crate::init::ImportControl {
+                #[cfg(unix)]
+                user: request.commands,
+                #[cfg(windows)]
+                source,
+                stop,
+            },
             timer,
             Arc::clone(&counters),
+            |stack, holder| {
+                let history = history.held_by(holder);
+                history.initialize_project(stack, request.branch, request.branch_name.clone())
+            },
         )
         .map_err(refused_acquisition)?;
         counters.step(InitStep::Seal);
-        let source = ForkSource::Layer(imported.stack.head_layer);
         initialized = Some(imported);
-        let branch = history
-            .fork(&ForkRequest {
-                stack: request.stack,
-                branch: request.branch,
-                name: request.branch_name.clone(),
-                source,
-            })
-            .map_err(|error| {
-                InitError::History(
-                    error.with_unknown(init_unknown_state(request.stack_name.as_str(), None)),
-                )
-            })?;
         let sqlite_version = handles.version();
         drop(storage);
         handles.close();

@@ -7,6 +7,7 @@
 //! with `reason` and `fix`, the build's `version` and the home's
 //! `generation`; `home.init` its `outcome` and the build's `version`.
 use layerfs_protocol::sdk::SdkValue;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -109,8 +110,11 @@ fn init_creates_a_home_then_leaves_it_and_get_reads_it_without_a_log_line() {
     );
     assert_eq!(first.get_text("version"), Some(env!("CARGO_PKG_VERSION")));
     assert!(home.join("layerfs.json").is_file());
-    let mode = std::fs::metadata(&home).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o700);
+    #[cfg(unix)]
+    {
+        let mode = std::fs::metadata(&home).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
     // the short form names the home, and says only what is news
     let again = call(&home, "home.init");
     assert_eq!(keys(&again), ["home", "unchanged"]);
@@ -130,10 +134,14 @@ fn init_creates_a_home_then_leaves_it_and_get_reads_it_without_a_log_line() {
         got.get("layout"),
         Some(&SdkValue::Int(layerfs_home::disk::LAYOUT_VERSION))
     );
+    #[cfg(unix)]
     assert_eq!(got.get_text("mode"), Some("0700"));
+    #[cfg(windows)]
+    assert_eq!(got.get("mode"), Some(&SdkValue::Null));
     let _ = std::fs::remove_dir_all(root(&home));
 }
 
+#[cfg(unix)]
 #[test]
 fn the_mode_is_answered_as_it_is() {
     let home = place();
@@ -172,14 +180,19 @@ fn a_foreign_home_is_outdated_and_init_refuses_it_with_the_move_fix() {
     ];
     for (name, text) in cases {
         let home = place();
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .recursive(true)
-            .create(&home)
-            .unwrap();
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder.recursive(true).create(&home).unwrap();
         std::fs::write(home.join(name), text).unwrap();
         let shown = home.display().to_string();
+        #[cfg(unix)]
         let fix = format!("mv {shown} {shown}.old && layerfs home init");
+        #[cfg(windows)]
+        let fix = {
+            let shown = shown.replace('\'', "'\\''");
+            format!("mv '{shown}' '{shown}.old' && layerfs home init")
+        };
         let got = get(&home);
         assert_eq!(got.get_text("state"), Some("broken"), "{name}");
         assert_eq!(got.get_text("reason"), Some("outdated"), "{name}");
@@ -193,6 +206,7 @@ fn a_foreign_home_is_outdated_and_init_refuses_it_with_the_move_fix() {
         assert_eq!(refused.detail.get_text("fix"), Some(fix.as_str()));
         // any other call is refused the same way, and nothing is written, not
         // even the call log
+        #[cfg(unix)]
         for call in ["machine.list", "store.list", "home.log"] {
             let other = layerfs_api::call(Some(root(&home)), call, SdkValue::Null, &mut |_| {})
                 .unwrap_err();
@@ -213,6 +227,7 @@ fn a_foreign_home_is_outdated_and_init_refuses_it_with_the_move_fix() {
     }
 }
 
+#[cfg(unix)]
 /// `home.get` of `home` while `stage` makes the system refuse to read its
 /// `layerfs.json` (restored by `unstage`): `broken` `failed` with the OS
 /// error `expected` as its message and no fix, then `ready` again.
@@ -235,6 +250,7 @@ fn refused_read(
     assert_eq!(get(home).get_text("state"), Some("ready"));
 }
 
+#[cfg(unix)]
 /// A real 2.0 home whose `layerfs.json` the system refuses to read (EISDIR
 /// for every user, EACCES when not root) is `failed` with the OS error, and
 /// is never advised to be moved aside (RC-8, RV5).
@@ -276,6 +292,7 @@ fn a_home_the_system_refuses_to_read_is_failed_with_no_move_aside() {
     let _ = std::fs::remove_dir_all(root(&home));
 }
 
+#[cfg(unix)]
 #[test]
 fn the_generation_moves_when_a_record_is_written_or_removed_and_not_on_a_read() {
     let home = place();
@@ -302,6 +319,7 @@ fn the_generation_moves_when_a_record_is_written_or_removed_and_not_on_a_read() 
     let _ = std::fs::remove_dir_all(root(&home));
 }
 
+#[cfg(unix)]
 /// The `name` list of `home.get --with tree`, long form.
 fn tree_list(home: &Path, name: &str) -> Vec<SdkValue> {
     let asked = SdkValue::map([
@@ -317,12 +335,14 @@ fn tree_list(home: &Path, name: &str) -> Vec<SdkValue> {
 }
 
 /// The node of `list` keyed `key` = `name`.
+#[cfg(unix)]
 fn node<'a>(list: &'a [SdkValue], key: &str, name: &str) -> &'a SdkValue {
     (list.iter())
         .find(|item| item.get_text(key) == Some(name))
         .unwrap_or_else(|| panic!("no {key} {name} in {list:?}"))
 }
 
+#[cfg(unix)]
 /// The names of the machine nodes of `machines`, sorted.
 fn machine_names(machines: &[SdkValue]) -> Vec<String> {
     let mut names: Vec<String> = (machines.iter())
@@ -332,6 +352,7 @@ fn machine_names(machines: &[SdkValue]) -> Vec<String> {
     names
 }
 
+#[cfg(unix)]
 /// The home's tree lists the built-in machines (the host machine and
 /// `docker`, which exist from a home's first call, #535 R6) with or without
 /// their records, and a machine a Store names; its Stores are its own list
@@ -455,6 +476,7 @@ fn home_get_and_init_refuse_a_home_that_lost_its_marker() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+#[cfg(unix)]
 #[test]
 fn home_init_adopt_writes_the_marker_and_answers_its_id() {
     let home = data_home();
@@ -500,6 +522,7 @@ fn home_init_adopt_writes_the_marker_and_answers_its_id() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+#[cfg(unix)]
 #[test]
 fn home_init_adopt_short_form_names_the_id_and_a_current_home_is_unchanged() {
     let home = data_home();
@@ -540,4 +563,25 @@ fn home_init_adopt_short_form_names_the_id_and_a_current_home_is_unchanged() {
     }
     assert_eq!(std::fs::read(home.join("layerfs.json")).unwrap(), marker);
     let _ = std::fs::remove_dir_all(&home);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_refuses_adopt_before_writing_a_marker_or_taking_the_lock() {
+    let home = data_home();
+    let record = home.join("store/shop/record.json");
+    let before = std::fs::read(&record).unwrap();
+    let refused = layerfs_api::call(
+        Some(root(&home)),
+        "home.init",
+        asked(&[("adopt", SdkValue::Bool(true))]),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(refused.code, "InvalidInput");
+    assert!(refused.message.contains("adopt"), "{}", refused.message);
+    assert!(!home.join("layerfs.json").exists());
+    assert!(!home.join("layerfs.lock").exists());
+    assert_eq!(std::fs::read(record).unwrap(), before);
+    std::fs::remove_dir_all(root(&home)).unwrap();
 }

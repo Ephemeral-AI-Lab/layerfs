@@ -6,10 +6,9 @@
 use crate::support;
 
 use layerfs_content::{
-    compare::{memo::Memo, EntryFacts},
-    filesystem::tree::directory::decode_directory_page,
-    object::inode_leaf::InodeKind,
-    AuthenticatedObjects, ContentResult, ObjectId,
+    compare::memo::Memo, filesystem::tree::directory::decode_directory_page,
+    filesystem::tree::entries::EntryFacts, object::inode_leaf::InodeKind, AuthenticatedObjects,
+    ContentResult, ObjectId,
 };
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_store_service::{
@@ -18,6 +17,17 @@ use layerfs_store_service::{
 };
 use std::{cell::Cell, fs, path::Path};
 use support::{Fixture, Work};
+
+#[cfg(windows)]
+#[path = "windows_search.rs"]
+mod windows_search;
+#[cfg(windows)]
+use windows_search::populated;
+
+#[cfg(not(windows))]
+fn populated(label: &str, build: impl FnOnce(&Path) -> usize) -> Fixture {
+    Fixture::new(label, build)
+}
 
 /// The work of one search that finds nothing.
 fn search(fixture: &Fixture, method: &str, pattern: &str, path: &str) -> Work {
@@ -41,7 +51,7 @@ fn search(fixture: &Fixture, method: &str, pattern: &str, path: &str) -> Work {
 
 #[test]
 fn a_demand_of_a_search_holds_one_folder_or_sixty_four_texts() {
-    let fixture = Fixture::new("sdk-search-demands", |source| {
+    let fixture = populated("sdk-search-demands", |source| {
         for (folder, files) in [("few", 16), ("many", 64)] {
             fs::create_dir(source.join(folder)).unwrap();
             for n in 0..files {
@@ -103,6 +113,200 @@ fn walk(fixture: &Fixture, path: &str, names: usize) -> Vec<(usize, bool)> {
     met
 }
 
+#[test]
+fn exclusions_leave_later_siblings_after_an_inclusive_resume() {
+    let fixture = populated("walk-excluded-resume", |source| {
+        folder(source, "a", 2, 1) + folder(source, "b", 1, 1) + folder(source, "c", 1, 1)
+    });
+    let store = &fixture.service.store;
+    let stack = lookup::project(store, "installed").unwrap();
+    let (reader, snap) = root::open(store, &stack, "main").unwrap();
+    for wide in [false, true] {
+        let memo = Memo::new(&*reader);
+        let entry = root::existing(&memo, &snap, "/").unwrap();
+        let mut paths = Vec::new();
+        walk::walk_excluding_after(
+            memo,
+            &snap,
+            "/",
+            entry,
+            None,
+            wide,
+            Some("/a/0"),
+            true,
+            |path| matches!(path, "/a/0" | "/b"),
+            |path, _| {
+                paths.push(path.to_owned());
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(paths, ["/a/1", "/c", "/c/0"]);
+    }
+    drop(reader);
+    fixture.cleanup();
+}
+
+/// A fresh search skips an excluded subtree. A cursor inside it still has to
+/// resolve its components before the walk continues at the next sibling.
+#[test]
+fn nested_resume_preserves_lookup_failures_under_an_exclusion() {
+    use layerfs_content::ContentError;
+
+    struct Missing<'a>(&'a dyn AuthenticatedObjects, ObjectId);
+    impl AuthenticatedObjects for Missing<'_> {
+        fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+            if ids.contains(&self.1) {
+                return Err(ContentError::MissingObject);
+            }
+            self.0.read_canonical_batch(ids)
+        }
+    }
+
+    let fixture = populated("walk-nested-resume", |source| {
+        1 + folder(source, "a/nested", 2, 1) + folder(source, "b", 1, 1)
+    });
+    let store = &fixture.service.store;
+    let stack = lookup::project(store, "installed").unwrap();
+    let (reader, snap) = root::open(store, &stack, "main").unwrap();
+    let nested = root::existing(&*reader, &snap, "/a/nested").unwrap();
+    let missing = Missing(&*reader, nested.value.content_root);
+    for wide in [false, true] {
+        let search = |pages: &dyn AuthenticatedObjects, after: Option<&str>, inclusive| {
+            let memo = Memo::new(pages);
+            let entry = root::existing(&memo, &snap, "/").unwrap();
+            let mut paths = Vec::new();
+            walk::walk_excluding_after(
+                memo,
+                &snap,
+                "/",
+                entry,
+                None,
+                wide,
+                after,
+                inclusive,
+                |path| path == "/a" || path.starts_with("/a/"),
+                |path, _| {
+                    paths.push(path.to_owned());
+                    Ok(true)
+                },
+            )?;
+            Ok::<_, layerfs_protocol::sdk::SdkRefusal>(paths)
+        };
+        assert_eq!(search(&missing, None, false).unwrap(), ["/b", "/b/0"]);
+        for inclusive in [false, true] {
+            let after = Some("/a/nested/0");
+            assert_eq!(search(&*reader, after, inclusive).unwrap(), ["/b", "/b/0"]);
+            assert_eq!(
+                search(&missing, after, inclusive).unwrap_err(),
+                lookup::content(ContentError::MissingObject)
+            );
+        }
+    }
+    drop(reader);
+    fixture.cleanup();
+}
+
+/// A speculative failure can be suppressed until a folder is reached. Check
+/// the requests themselves, including a visible sibling in the same lookahead.
+#[test]
+fn a_wide_walk_skips_hidden_pages_across_the_marker_index_threshold() {
+    use layerfs_history::PathRemovalRecord;
+    use layerfs_store_service::filesystem::tree::visibility::Visibility;
+
+    struct Watch<'a> {
+        reader: &'a dyn AuthenticatedObjects,
+        hidden: ObjectId,
+        visible: ObjectId,
+        saw_ahead: Cell<bool>,
+    }
+    impl AuthenticatedObjects for Watch<'_> {
+        fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+            assert!(!ids.contains(&self.hidden));
+            self.reader.read_canonical_batch(ids)
+        }
+
+        fn read_canonical_each(
+            &self,
+            ids: &[ObjectId],
+        ) -> ContentResult<Vec<ContentResult<Vec<u8>>>> {
+            assert!(!ids.contains(&self.hidden));
+            if ids.contains(&self.visible) {
+                self.saw_ahead.set(true);
+            }
+            self.reader.read_canonical_each(ids)
+        }
+    }
+
+    let fixture = populated("walk-hidden-ahead", |source| {
+        folder(source, "a", 6, 1)
+            + folder(source, "b", 1, 1)
+            + folder(source, "c", 1, 1)
+            + folder(source, "d", 1, 1)
+    });
+    let store = &fixture.service.store;
+    let stack = lookup::project(store, "installed").unwrap();
+    let (reader, snap) = root::open(store, &stack, "main").unwrap();
+    let page = |path| {
+        root::existing(&*reader, &snap, path)
+            .unwrap()
+            .value
+            .content_root
+    };
+    let watch = Watch {
+        reader: &*reader,
+        hidden: page("/c"),
+        visible: page("/d"),
+        saw_ahead: Cell::new(false),
+    };
+    // While entering /b, the walker considers /c on question 7, 8 or 9.
+    let visible = [
+        "/a", "/a/0", "/a/1", "/a/2", "/a/3", "/a/4", "/a/5", "/b", "/d", "/d/0",
+    ];
+    for (after, start, question) in [(Some("/a/1"), 3, 7), (Some("/a/0"), 2, 8), (None, 0, 9)] {
+        let markers = ["c", "b/0"].map(|path| PathRemovalRecord {
+            path: path.as_bytes().to_vec(),
+            frontier_serial: 1,
+            removed_ms: 0,
+        });
+        let visibility = Visibility::from_markers(1, markers.into());
+        let memo = Memo::new(&watch);
+        let entry = root::existing(&memo, &snap, "/").unwrap();
+        let questions = Cell::new(0);
+        let first_hidden = Cell::new(None);
+        let mut paths = Vec::new();
+        walk::walk_excluding_after(
+            memo,
+            &snap,
+            "/",
+            entry,
+            None,
+            true,
+            after,
+            false,
+            |path| {
+                if path != "/" {
+                    questions.set(questions.get() + 1);
+                }
+                if path == "/c" && first_hidden.get().is_none() {
+                    first_hidden.set(Some(questions.get()));
+                }
+                visibility.hidden(path).is_some()
+            },
+            |path, _| {
+                paths.push(path.to_owned());
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert!(watch.saw_ahead.take());
+        assert_eq!(first_hidden.get(), Some(question));
+        assert_eq!(paths, visible[start..]);
+    }
+    drop(reader);
+    fixture.cleanup();
+}
+
 /// The levels of pages below the root page of the folder at `path`.
 fn levels(fixture: &Fixture, path: &str) -> u8 {
     let store = &fixture.service.store;
@@ -133,7 +337,7 @@ fn folder(source: &Path, path: &str, files: usize, length: usize) -> usize {
 fn a_wide_walk_makes_no_demand_for_the_folders_ahead_alone() {
     const FOLDERS: usize = 12;
     const FILES: usize = 400;
-    let fixture = Fixture::new("sdk-walk-demands", |source| {
+    let fixture = populated("sdk-walk-demands", |source| {
         let mut made = 4 + folder(source, "one/a0", FILES, 25);
         for n in 0..FOLDERS {
             made += folder(source, &format!("many/a{n:02}"), FILES, 25);
@@ -164,7 +368,7 @@ fn a_wide_walk_makes_no_demand_for_the_folders_ahead_alone() {
 /// asks as often as if no folder came after it.
 #[test]
 fn a_wide_walk_in_a_folder_of_three_levels_makes_no_demand_for_others() {
-    let fixture = Fixture::new("sdk-walk-levels", |source| {
+    let fixture = populated("sdk-walk-levels", |source| {
         let mut made = 2;
         for (path, behind) in [("last", 0), ("deep", 4)] {
             made += folder(source, &format!("{path}/a0"), 1, 25);
@@ -189,7 +393,7 @@ fn a_wide_walk_in_a_folder_of_three_levels_makes_no_demand_for_others() {
 #[test]
 fn a_wide_walk_reads_no_more_than_1024_names_ahead_at_once() {
     const FOLDERS: usize = 24;
-    let fixture = Fixture::new("sdk-walk-ahead", |source| {
+    let fixture = populated("sdk-walk-ahead", |source| {
         let folders = (0..FOLDERS).map(|n| folder(source, &format!("many/a{n:02}"), 100, 25));
         1 + folders.sum::<usize>()
     });

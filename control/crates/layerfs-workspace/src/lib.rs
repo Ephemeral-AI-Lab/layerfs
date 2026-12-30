@@ -2,7 +2,9 @@
 //! them and the unmount guard.
 #![forbid(unsafe_code)]
 pub mod answers;
+#[cfg(unix)]
 pub mod exec;
+#[cfg(unix)]
 pub mod list;
 pub mod machine;
 pub mod route;

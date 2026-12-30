@@ -12,8 +12,9 @@ use super::{
 };
 use crate::lookup::{self as args, invalid, Answer, Arg};
 use layerfs_content::{
-    compare::{memo::Memo, EntryFacts},
+    compare::memo::Memo,
     filesystem::name::path::PathName,
+    filesystem::tree::entries::EntryFacts,
     filesystem::tree::{
         attribute::{read_portable, AttributeReadWork},
         directory::read::{list_after, DirectoryReadWork},
@@ -60,6 +61,15 @@ pub fn grep_room(mut skeleton: Vec<(&'static str, SdkValue)>) -> usize {
     ]);
     skeleton.push(("nextResume", cursor));
     room(skeleton)
+}
+
+/// List and glob resume at the last admitted row, only when another row exists.
+fn next_text(items: &[SdkValue], field: &str, more: bool) -> SdkValue {
+    if more {
+        SdkValue::opt_text(items.last().and_then(|row| row.get_text(field)))
+    } else {
+        SdkValue::Null
+    }
 }
 
 /// A listing's paging fields at their largest, for [`room`].
@@ -248,8 +258,10 @@ pub fn list(
         let mut taken = Vec::new();
         for (name, serial) in &page.entries {
             if seen.is_some_and(|seen| {
-                seen.hidden(&layerfs_content::compare::tree::join(path, name))
-                    .is_some()
+                seen.hidden(&layerfs_content::filesystem::tree::entries::join(
+                    path, name,
+                ))
+                .is_some()
             }) {
                 continue;
             }
@@ -259,14 +271,14 @@ pub fn list(
             }
             // Charged as answered, the type at its longest name, with the
             // cursor (`nextAfterName`) it would end the page with.
-            let joined = layerfs_content::compare::tree::join(path, name);
+            let joined = layerfs_content::filesystem::tree::entries::join(path, name);
             let cost = facts::value_bytes(&SdkValue::map([
                 ("name", SdkValue::text(name.as_str())),
                 ("path", SdkValue::text(&joined)),
                 ("type", SdkValue::text("symlink")),
                 ("inode", SdkValue::Int(*serial as i64)),
             ])) + 1;
-            let cursor = facts::value_bytes(&SdkValue::text(name.as_str()));
+            let cursor = facts::text_bytes(name.as_str());
             if !args::admit(
                 items.len() + taken.len(),
                 limit,
@@ -302,14 +314,7 @@ pub fn list(
         }
     }
     let next = args::next_page(pos, items.len(), more && !keyed);
-    let next_after_name = if more {
-        items
-            .last()
-            .and_then(|row| row.get_text("name"))
-            .map_or(SdkValue::Null, SdkValue::text)
-    } else {
-        SdkValue::Null
-    };
+    let next_after_name = next_text(&items, "name", more);
     let mut fields = header(snap, path);
     fields.extend([
         ("items", SdkValue::List(items)),
@@ -659,7 +664,8 @@ impl Page<'_> {
                         }
                     },
                 );
-                if result.is_ok() && count > 0 {
+                if count > 0 && (result.is_ok() || matches!(&result, Err(e) if e.code == "Binary"))
+                {
                     let mut item = vec![("path", SdkValue::text(&file))];
                     if options.count {
                         item.push(("count", SdkValue::Int(count)));
@@ -714,8 +720,7 @@ impl Page<'_> {
         let cost = facts::value_bytes(&item) + 1;
         let (file, root) = (&self.active_file, &self.active_root);
         // The cursor this item would end the page with names its file and root.
-        let cursor = facts::value_bytes(&SdkValue::text(file.as_str()))
-            + facts::value_bytes(&SdkValue::text(root.as_str()));
+        let cursor = facts::text_bytes(file) + facts::text_bytes(root);
         match args::admit(
             self.items.len(),
             self.limit,
@@ -782,7 +787,6 @@ pub fn glob<'a>(
     skeleton.extend(paging_fields());
     let room = room(skeleton);
     let (mut items, mut found, mut spent, mut more) = (Vec::new(), 0u64, 0, false);
-    let mut last_path: Option<String> = None;
     // Only the folders the pattern's literal leading folders allow.
     let top = super::super::root::found(snap, path, entry)?;
     let within = globs.leading();
@@ -812,7 +816,7 @@ pub fn glob<'a>(
             // The path answers twice on a page it ends: in its item and as
             // the cursor.
             let cost = facts::value_bytes(&item) + 1;
-            let cursor = facts::value_bytes(&SdkValue::text(file));
+            let cursor = facts::text_bytes(file);
             if !args::admit(items.len(), limit, spent, cost + cursor, room, || {
                 format!("path {file}")
             })? {
@@ -820,17 +824,12 @@ pub fn glob<'a>(
                 return Ok(false);
             }
             spent += cost;
-            last_path = Some(file.to_owned());
             items.push(item);
             Ok(true)
         },
     )?;
     let next = args::next_page(pos, items.len(), more);
-    let next_after = if more {
-        last_path.map(SdkValue::text).unwrap_or(SdkValue::Null)
-    } else {
-        SdkValue::Null
-    };
+    let next_after = next_text(&items, "path", more);
     let mut fields = header(snap, path);
     fields.extend([
         ("items", SdkValue::List(items)),

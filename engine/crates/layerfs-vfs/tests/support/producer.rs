@@ -17,8 +17,8 @@ use layerfs_content::{
 use layerfs_overlay::{
     Capture, CapturedReader, CapturedRunCursor, CapturedRunReply, DirectoryEntry,
     IndexedOperationRecordChange, IndexedOperationRecordKey, IndexedOperationRecordScope, Inode,
-    InodeKind, LookupOwner, MaintenanceCursor, OpenFile, OperationOwner, Overlay, PAGE_ROWS,
-    WRITE_WINDOW,
+    InodeKind, KernelDecision, KernelMount, MaintenanceCursor, OpenFile, OperationOwner, Overlay,
+    PAGE_ROWS, WRITE_WINDOW,
 };
 use layerfs_telemetry::timer::Timing;
 use layerfs_vfs::{
@@ -105,20 +105,21 @@ pub fn construct<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized>
 }
 /// Both engine owners of this attempt are still exactly retained.
 pub fn retained(b: &Bench, taken: &Taken) {
-    assert_eq!(
-        b.overlay
-            .retained_captured_reader(taken.reader_request)
-            .unwrap(),
-        Some(taken.reader),
-        "the captured reader was released"
-    );
-    assert_eq!(
-        b.overlay
-            .retained_operation(taken.operation_request)
-            .unwrap(),
-        Some(taken.operation),
-        "the operation owner was released"
-    );
+    b.overlay
+        .reader_inode(taken.reader, 1)
+        .expect("the captured reader was released");
+    OverlayOperationRecords::operation_record_get(
+        &b.overlay,
+        IndexedOperationRecordScope {
+            owner: taken.operation,
+            file_scope: 0,
+        },
+        IndexedOperationRecordKey {
+            kind: 0,
+            key: [0; 32],
+        },
+    )
+    .expect("the operation owner was released");
 }
 /// One record of the namespace's own scope, read through the port.
 pub fn record(b: &Bench, taken: &Taken, kind: u32, serial: u64) -> Option<Vec<u8>> {
@@ -177,26 +178,64 @@ pub fn fact(b: &Bench, serial: u64) -> Inode {
         inherited_cutoff: stat.logical_len,
         born: 0,
         entries,
-        subdirs: 0,
     }
+}
+fn ensure_mount(b: &Bench) -> KernelMount {
+    b.overlay
+        .retained_kernel_mount()
+        .unwrap()
+        .unwrap_or_else(|| b.overlay.create_kernel_mount_named(1, false).unwrap())
 }
 /// A real writable descriptor of a file: the engine's own open custody.
 pub fn hold(b: &Bench, serial: u64) -> OpenFile {
+    let mount = ensure_mount(b);
     let fact = fact(b, serial);
-    b.window(|view| {
-        b.overlay
-            .open_file(view.source(), request(), &fact, true)
-            .unwrap()
-    })
+    let lookup = b
+        .overlay
+        .observe_kernel_visit(mount, 1, None, Some(b"held"), |_, _| {
+            Ok(KernelDecision::Finished {
+                inode: Some(fact.clone()),
+                value: (),
+            })
+        });
+    assert!(lookup.result.is_ok(), "{:?}", lookup.result);
+    let opened = b
+        .overlay
+        .open_kernel_visit(mount, request(), serial, true, |_, _| {
+            Ok(KernelDecision::Finished {
+                inode: Some(fact.clone()),
+                value: (),
+            })
+        });
+    assert!(opened.result.is_ok(), "{:?}", opened.result);
+    let file = opened.open_candidate.unwrap();
+    b.overlay.kernel_forget(mount, serial, 1).unwrap();
+    file
+}
+pub fn unhold(b: &Bench, file: OpenFile) {
+    let mount = b.overlay.retained_kernel_mount().unwrap().unwrap();
+    b.overlay
+        .kernel_close_file(mount, file.serial(), file.owner_id())
+        .unwrap();
 }
 /// A real kernel-lookup hold of any inode: no descriptor, only the lookup.
-pub fn look(b: &Bench, serial: u64) -> LookupOwner {
+pub fn look(b: &Bench, serial: u64) -> u64 {
+    let mount = ensure_mount(b);
     let fact = fact(b, serial);
-    b.window(|view| {
-        b.overlay
-            .acquire_lookup(view.source(), request(), &fact, 1)
-            .unwrap()
-    })
+    let lookup = b
+        .overlay
+        .observe_kernel_visit(mount, 1, None, Some(b"looked"), |_, _| {
+            Ok(KernelDecision::Finished {
+                inode: Some(fact.clone()),
+                value: (),
+            })
+        });
+    assert!(lookup.result.is_ok(), "{:?}", lookup.result);
+    serial
+}
+pub fn unlook(b: &Bench, serial: u64) {
+    let mount = b.overlay.retained_kernel_mount().unwrap().unwrap();
+    b.overlay.kernel_forget(mount, serial, 1).unwrap();
 }
 /// Bounded maintenance until idle.
 pub fn drain(b: &Bench) {
@@ -1008,18 +1047,6 @@ fn own(scope: IndexedOperationRecordScope) -> bool {
     scope.file_scope == 0
 }
 impl OverlayOperationRecords for Recording<'_> {
-    fn operation_record_contains(
-        &self,
-        scope: IndexedOperationRecordScope,
-        key: IndexedOperationRecordKey,
-    ) -> WorkspaceResult<OperationRecordReply<bool>> {
-        self.enter(if own(scope) {
-            Call::NamespaceContains
-        } else {
-            Call::FileRead
-        })?;
-        OverlayOperationRecords::operation_record_contains(self.overlay, scope, key)
-    }
     fn operation_record_get(
         &self,
         scope: IndexedOperationRecordScope,
@@ -1051,22 +1078,6 @@ impl OverlayOperationRecords for Recording<'_> {
             keys: changes.iter().map(|change| change.key).collect(),
         });
         OverlayOperationRecords::operation_record_apply(self.overlay, scope, changes)
-    }
-    fn operation_record_keys(
-        &self,
-        scope: IndexedOperationRecordScope,
-        kind: u32,
-        excluded: Option<[u8; 32]>,
-    ) -> WorkspaceResult<OperationRecordReply<Vec<[u8; 32]>>> {
-        self.enter(if own(scope) {
-            Call::NamespaceKeys
-        } else {
-            Call::FileRead
-        })?;
-        let reply =
-            OverlayOperationRecords::operation_record_keys(self.overlay, scope, kind, excluded)?;
-        self.page(reply.value.len());
-        Ok(reply)
     }
     fn operation_record_keys_after(
         &self,
@@ -1258,13 +1269,6 @@ impl OverlayCapturedNamespace for Perturbed<'_> {
     }
 }
 impl OverlayOperationRecords for Perturbed<'_> {
-    fn operation_record_contains(
-        &self,
-        scope: IndexedOperationRecordScope,
-        key: IndexedOperationRecordKey,
-    ) -> WorkspaceResult<OperationRecordReply<bool>> {
-        self.inner.operation_record_contains(scope, key)
-    }
     fn operation_record_get(
         &self,
         scope: IndexedOperationRecordScope,
@@ -1278,14 +1282,6 @@ impl OverlayOperationRecords for Perturbed<'_> {
         changes: Vec<IndexedOperationRecordChange>,
     ) -> WorkspaceResult<OperationRecordReply<OperationRecordApply>> {
         self.inner.operation_record_apply(scope, changes)
-    }
-    fn operation_record_keys(
-        &self,
-        scope: IndexedOperationRecordScope,
-        kind: u32,
-        excluded: Option<[u8; 32]>,
-    ) -> WorkspaceResult<OperationRecordReply<Vec<[u8; 32]>>> {
-        self.inner.operation_record_keys(scope, kind, excluded)
     }
     fn operation_record_keys_after(
         &self,

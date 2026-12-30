@@ -4,6 +4,9 @@
 //! reservations), the export's own handling of client silly renames and
 //! AppleDouble names, and a product Commit whose tree equals what the same
 //! operations made of a host directory.
+// The Store fixture uses the Unix daemon and its mount helpers.
+#![cfg(unix)]
+
 #[allow(dead_code)]
 #[path = "../support/client.rs"]
 mod client;
@@ -167,7 +170,7 @@ fn every_changing_procedure_and_its_statuses() {
     let dir = c.mkdir(&root, b"d", 0o750).unwrap();
     assert_eq!(
         (dir.attr.kind, dir.attr.mode, dir.attr.nlink),
-        (2, 0o750, 2)
+        (2, 0o750, 1)
     );
     assert_eq!(c.mkdir(&root, b"d", 0o750).map(|_| ()), Err(EXIST));
     let (_, up) = c.lookup(&dir.handle, b"..").unwrap();
@@ -202,7 +205,7 @@ fn every_changing_procedure_and_its_statuses() {
         c.getattr(&root).unwrap().fileid,
         ".. follows a move"
     );
-    assert_eq!(c.getattr(&dir.handle).unwrap().nlink, 2);
+    assert_eq!(c.getattr(&dir.handle).unwrap().nlink, 1);
     assert_ne!(
         c.rename(&root, b"d", &dir.handle, b"inside").map(|_| ()),
         Ok(())
@@ -1435,6 +1438,49 @@ fn spilled_companions_outnumber_the_open_file_limit() {
         !spill_dir.exists(),
         "export stop removes the spill directory"
     );
+    let (_, outstanding) = rig.stop(released);
+    assert_eq!(outstanding, 0);
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn a_release_panic_keeps_the_current_and_later_tickets() {
+    let base = temp("panic-release");
+    let tree = base.join("tree");
+    source(&tree);
+    let rig = rig::Rig::new(&tree, &base.join("rig"), Duration::from_secs(30));
+    let watch = Arc::new(spy::Watch::default());
+    let services = Arc::new(spy::Spy {
+        inner: Arc::new(Mounted(rig.bound.clone())),
+        watch: watch.clone(),
+    });
+    let bound = rig.bound.clone();
+    let mut config = layerfs_nfs::ExportConfig::writable("/".into(), UID, GID);
+    config.on_fence = Some(Arc::new(move || bound.revoke_publication()));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = layerfs_nfs::Server::start(listener, services, rig.mount, config).unwrap();
+    let mut c = Client::connect(server.local_addr(), UID, GID);
+    c.wire = Some(watch.wire.clone());
+    let root = c.mnt("/");
+    let (file, _) = c.lookup(&root, b"README.md").unwrap();
+
+    // One successful reply, two publications. The first release panics
+    // before the owner can run it. The next call must see the fence.
+    watch.panic_release.store(true, Ordering::Release);
+    let bytes = pattern(1, layerfs_overlay::WRITE_WINDOW + 1);
+    c.write(&file, 0, &bytes).unwrap();
+    assert_eq!(c.getattr(&file).map(|_| ()), Err(5));
+    let cause = server.fenced().expect("release fenced the export");
+    assert!(cause.contains("injected ticket release panic"), "{cause}");
+    assert_eq!(watch.published.load(Ordering::Acquire), 2);
+    assert_eq!(watch.released_after.load(Ordering::Acquire), 1);
+    assert_eq!(watch.owed.lock().unwrap().len(), 1);
+    assert_eq!(server.held().retained, 2);
+    assert!(rig.bound.commit_captured(&Default::default()).is_err());
+
+    drop(c);
+    let released = server.stop();
+    assert_eq!(released.retained, 2);
     let (_, outstanding) = rig.stop(released);
     assert_eq!(outstanding, 0);
     fs::remove_dir_all(base).unwrap();

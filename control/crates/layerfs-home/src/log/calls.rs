@@ -18,14 +18,22 @@
 //! The lines of `log/*.jsonl` rotate the same way ([`rotate`], under
 //! `log/rotate.lock`; layerfs-project#180), all but `log/uncertain.jsonl`.
 use crate::disk::layout::{detect, Layout};
+use crate::disk::paths;
+#[cfg(windows)]
+use crate::disk::windows;
 use crate::json;
+#[cfg(unix)]
+use crate::lock::flock;
 use crate::log::rotate as log_file;
 use crate::log::tail::{Backward, Cursor, Identity, Pair};
 use crate::reply::outcome::{failed, public_code, refused, Outcome};
-use crate::{disk::paths, lock::flock};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+#[cfg(unix)]
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+#[cfg(unix)]
+use std::io::{BufRead, BufReader};
+use std::io::{ErrorKind, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 
@@ -64,6 +72,11 @@ pub fn append(home: &Path, line: &SdkValue) {
         return;
     }
     let dir = paths::trace_dir(home);
+    #[cfg(windows)]
+    let Ok(_folders) = windows::folders(&dir, true) else {
+        return;
+    };
+    #[cfg(unix)]
     match fs::DirBuilder::new().mode(0o700).create(&dir) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
@@ -71,6 +84,9 @@ pub fn append(home: &Path, line: &SdkValue) {
     }
     let mut text = json::print(line);
     text.push('\n');
+    #[cfg(windows)]
+    let file = windows::append(&paths::calls_file(home));
+    #[cfg(unix)]
     let file = OpenOptions::new()
         .append(true)
         .create(true)
@@ -95,6 +111,7 @@ pub fn append(home: &Path, line: &SdkValue) {
 /// when it is past [`ROTATE_AT`] and this process gets the lock file
 /// `lock` without waiting; a writer that does not get it skips rotation.
 /// For logs whose writers open, append one line and close.
+#[cfg(unix)]
 pub(crate) fn rotate(lock: &Path, file: &Path) {
     let Ok(lock) = open_lock(lock) else {
         return;
@@ -107,6 +124,31 @@ pub(crate) fn rotate(lock: &Path, file: &Path) {
     flock::unlock(&lock);
 }
 
+#[cfg(windows)]
+pub(crate) fn rotate(lock: &Path, file: &Path) {
+    let Ok(_guard) = windows::exclusive(lock, false) else {
+        return;
+    };
+    let Ok(_dirs) = windows::parents(file, false) else {
+        return;
+    };
+    if windows::check_destination(file).is_ok()
+        && windows::check_destination(&log_file::rotated(file)).is_ok()
+    {
+        let _ = log_file::rotate(file, ROTATE_AT);
+    }
+}
+
+/// Reset needs file identity checks before removing a rotated file.
+#[cfg(windows)]
+pub fn reset(_home: &Path) -> Result<u64, SdkRefusal> {
+    Err(refused(
+        "Unsupported",
+        "NOT_CLEANED Windows log files retained",
+    ))
+}
+
+#[cfg(unix)]
 fn open_lock(lock: &Path) -> std::io::Result<File> {
     OpenOptions::new()
         .read(true)
@@ -120,6 +162,7 @@ fn open_lock(lock: &Path) -> std::io::Result<File> {
 /// Clears the call log: truncates `calls.jsonl` in place and removes
 /// `calls.1.jsonl` under the lock, and answers how many lines both files
 /// held. A line written meanwhile lands before or after the reset.
+#[cfg(unix)]
 pub fn reset(home: &Path) -> Result<u64, SdkRefusal> {
     if !paths::trace_dir(home).is_dir() {
         return Ok(0);
@@ -131,6 +174,7 @@ pub fn reset(home: &Path) -> Result<u64, SdkRefusal> {
     cleared
 }
 
+#[cfg(unix)]
 fn clear(home: &Path) -> Result<u64, SdkRefusal> {
     let current = paths::calls_file(home);
     let rotated = paths::calls_rotated(home);
@@ -149,6 +193,7 @@ fn clear(home: &Path) -> Result<u64, SdkRefusal> {
 }
 
 /// The lines `path` holds, torn ones included; none when it is absent.
+#[cfg(unix)]
 fn count(path: &Path) -> Result<u64, SdkRefusal> {
     let file = match File::open(path) {
         Ok(file) => file,
@@ -672,7 +717,11 @@ pub fn page(
     let mut more = false;
     let first = start.as_ref().map_or(0, |cursor| cursor.file);
     'files: for (index, path) in pair.files().into_iter().enumerate().skip(first) {
-        let file = match File::open(path) {
+        #[cfg(unix)]
+        let opened = File::open(path);
+        #[cfg(windows)]
+        let opened = windows::reader(path);
+        let file = match opened {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 if start.as_ref().is_some_and(|c| c.file == index) {

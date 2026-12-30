@@ -1,21 +1,23 @@
 //! Host Init and original handoff/failure custody.
 use crate as layerfs_project;
-use crate::init::init_unknown_state;
 use layerfs_history::{
-    error::NameTakenState, BranchId, BranchSnapshot, ForkRequest, ForkSource, HistoryCatalog,
-    HistoryCatalogConfig, HistoryError, HistoryName, InitStatistics, LayerStackId,
+    error::NameTakenState, BranchId, BranchSnapshot, HistoryCatalogConfig, HistoryError,
+    HistoryName, LayerStackId,
 };
-use layerfs_persistence::{
-    PersistenceConfig, SealedStore, SqliteAcquisitionSchema, SqliteHandles,
-    SqlitePersistenceProfile,
-};
-use layerfs_project::{InitCounters, InitStep, Initialized, ProjectError};
-use layerfs_protocol::provision::manifest::{
-    check_destination, ProviderKind, StoreManifest, StoreProfile,
-};
-use layerfs_storage::{port::PersistenceError, Storage, StorageError, StoragePolicy};
+use layerfs_persistence::{PersistenceConfig, SealedStore};
+use layerfs_project::{InitCounters, Initialized, ProjectError};
+use layerfs_protocol::provision::manifest::StoreManifest;
+use layerfs_storage::{port::PersistenceError, StorageError, StoragePolicy};
 use layerfs_telemetry::timer::{Active, TimingScope};
 use std::{fmt, path::PathBuf, sync::Arc, time::Instant};
+#[cfg(unix)]
+use {
+    layerfs_history::{HistoryCatalog, InitStatistics},
+    layerfs_persistence::{SqliteAcquisitionSchema, SqliteHandles, SqlitePersistenceProfile},
+    layerfs_project::InitStep,
+    layerfs_protocol::provision::manifest::{check_destination, ProviderKind, StoreProfile},
+    layerfs_storage::Storage,
+};
 
 /// One host Project Init. The Store is created once with acquisition tables.
 #[derive(Debug)]
@@ -99,6 +101,23 @@ impl fmt::Display for InitFailure {
 }
 impl std::error::Error for InitFailure {}
 
+// Windows adds a project through a live local Store. Refuse sealed
+// imports before creating a destination.
+#[cfg(not(unix))]
+pub(crate) fn initialize(
+    request: InitRequest,
+    _timer: &TimingScope<'_, Active>,
+    _counters: Arc<InitCounters>,
+) -> Result<SealedProject, Box<InitFailure>> {
+    Err(Box::new(InitFailure {
+        request,
+        error: InitError::Project(ProjectError::Unsupported),
+        initialized: None,
+        branch: None,
+    }))
+}
+
+#[cfg(unix)]
 /// Builds and seals one complete Store. It never opens that Store again and
 /// returns no data-serving runtime. On failure, output and original known
 /// outcomes remain owned by the caller; no file deletion or replay occurs.
@@ -129,7 +148,7 @@ pub(crate) fn initialize(
         let handles = SqliteHandles::create(config, request.policy, &request.catalog)
             .map_err(InitError::Persistence)?;
         let storage = Storage::new(handles.storage.clone()).map_err(InitError::Storage)?;
-        let imported = layerfs_project::init_observed(
+        let (imported, first) = crate::init::import(
             &storage,
             &handles.history,
             layerfs_project::InitRequest {
@@ -140,28 +159,21 @@ pub(crate) fn initialize(
                 scope_seed: request.scope_seed,
                 deadline: request.deadline,
             },
+            crate::init::ImportControl::default(),
             timer,
             Arc::clone(&counters),
+            |stack, holder| {
+                handles.history.held_by(holder).initialize_project(
+                    stack,
+                    request.branch,
+                    request.branch_name.clone(),
+                )
+            },
         )
         .map_err(InitError::Project)?;
         counters.step(InitStep::Seal);
-        let source = ForkSource::Layer(imported.stack.head_layer);
         initialized = Some(imported);
-        branch = Some(
-            handles
-                .history
-                .fork(&ForkRequest {
-                    stack: request.stack,
-                    branch: request.branch,
-                    name: request.branch_name.clone(),
-                    source,
-                })
-                .map_err(|error| {
-                    InitError::History(
-                        error.with_unknown(init_unknown_state(request.stack_name.as_str(), None)),
-                    )
-                })?,
-        );
+        branch = Some(first);
         let totals = handles.history.statistics().map_err(InitError::History)?;
         let counts = counters.read();
         handles

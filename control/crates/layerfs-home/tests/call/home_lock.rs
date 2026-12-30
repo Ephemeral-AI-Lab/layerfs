@@ -1,12 +1,15 @@
-//! The home lock's `flock` stays held until the last take of its thread
-//! ends, whichever guard drops first and on whichever thread; a thread
-//! takes it again at once however the home is spelled.
+//! A nested lock survives a guard dropped on either thread. Unix also
+//! shares a lock across different spellings of the same home.
+#[cfg(unix)]
 use layerfs_home::lock::flock::{try_lock, unlock};
 use layerfs_home::lock::home::{self, HomeLock};
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
 use std::sync::{mpsc, Arc};
+#[cfg(unix)]
 use std::time::Duration;
 
 /// A fresh home folder for one test.
@@ -16,6 +19,7 @@ fn fresh(tag: &str) -> PathBuf {
     dir
 }
 
+#[cfg(unix)]
 /// Whether another open file description, as another process holds, can
 /// take `layerfs.lock` now; a lock it takes is released at once.
 fn free_to_others(home: &Path) -> bool {
@@ -29,6 +33,21 @@ fn free_to_others(home: &Path) -> bool {
         unlock(&file);
     }
     taken
+}
+
+// An exclusive Windows handle denies a second open until the last drop.
+// A missing path or any other I/O failure must not count as contention.
+#[cfg(windows)]
+fn free_to_others(home: &Path) -> bool {
+    match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(home.join("layerfs.lock"))
+    {
+        Ok(_) => true,
+        Err(error) if error.raw_os_error() == Some(32) => false, // ERROR_SHARING_VIOLATION
+        Err(error) => panic!("probe home lock: {error}"),
+    }
 }
 
 /// Takes `home` twice on this thread, ends the first take with `end_first`,
@@ -64,6 +83,7 @@ fn home_lock_survives_the_first_guard_dropped_on_another_thread() {
     assert!(after, "the last guard releases the home lock");
 }
 
+#[cfg(unix)]
 /// `path` spelled relative to this process's current folder.
 fn relative(path: &Path) -> PathBuf {
     let cwd = std::env::current_dir().unwrap();
@@ -72,6 +92,7 @@ fn relative(path: &Path) -> PathBuf {
     spelled
 }
 
+#[cfg(unix)]
 /// Takes `home`, then `other` nested on this thread. Answers the second
 /// take's refusal code if it did not come at once (a stop after 5 s stands
 /// in for the 120 s wait), and whether others can take the lock once both
@@ -95,6 +116,7 @@ fn nested(home: &Path, other: &Path) -> (Option<String>, bool) {
     (refused, free_to_others(home))
 }
 
+#[cfg(unix)]
 #[test]
 fn home_lock_takes_every_spelling_of_one_home_at_once() {
     let base = fresh("spellings");

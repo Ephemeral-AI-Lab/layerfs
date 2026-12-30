@@ -288,13 +288,7 @@ fn fix_of(node: &SdkValue) -> Option<String> {
 
 /// One shell word, single-quoted when it holds anything but plain
 /// characters.
-fn quoted(word: &str) -> String {
-    let plain = |c: char| c.is_ascii_alphanumeric() || "_./:@%+=,-".contains(c);
-    match !word.is_empty() && word.chars().all(plain) {
-        true => word.to_owned(),
-        false => format!("'{}'", word.replace('\'', "'\\''")),
-    }
-}
+use layerfs_home::reply::outcome::shell_word as quoted;
 
 /// The worst status a doctor's answer holds, in either form: each node's
 /// own status and rollup (a short form holds only the nodes that are not

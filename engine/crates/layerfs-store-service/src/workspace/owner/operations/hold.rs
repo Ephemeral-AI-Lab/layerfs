@@ -66,7 +66,7 @@ impl OwnerClient {
             shared.foreground(|| shared.state.lock().unwrap_or_else(|e| e.into_inner()));
         state.mutation_holds += 1;
         drop(state);
-        shared.hand_back(false);
+        shared.hand_back();
         Ok(MutationHold {
             shared: Arc::downgrade(shared),
         })

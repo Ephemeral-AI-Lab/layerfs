@@ -2,9 +2,12 @@
 //! daemon is asked (call surface 2.0): a Workspace's default name from its
 //! Branch, the folder a command starts in, its environment, and a stream
 //! past the 1 MiB inline window spilled to a named file with its tail kept.
+#[cfg(unix)]
 use layerfs_sandbox::exec::output::{self, Place, Spool, INLINE};
+#[cfg(unix)]
 use layerfs_workspace::exec::run::{checked_env, start_folder};
 use layerfs_workspace::route::send::default_name;
+#[cfg(unix)]
 use std::io::Write;
 
 #[test]
@@ -22,6 +25,7 @@ fn a_default_name_is_the_branch_s_made_valid() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_command_starts_in_a_folder_of_the_workspace() {
     let root = "/w/1";
@@ -38,6 +42,7 @@ fn a_command_starts_in_a_folder_of_the_workspace() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn env_is_k_equals_v() {
     let env = |entries: &[&str]| {
@@ -50,6 +55,7 @@ fn env_is_k_equals_v() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_stream_past_the_window_spills_to_its_file_and_keeps_its_tail() {
     let scratch = std::env::temp_dir().join(format!("lfs-spool-{}", std::process::id()));

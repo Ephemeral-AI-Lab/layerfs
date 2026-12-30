@@ -1,6 +1,8 @@
 //! One command line, start to exit code.
 use crate::parse::{is_doctor, parse_cli, Usage};
-use crate::{help, output, view, worker};
+#[cfg(unix)]
+use crate::worker;
+use crate::{help, output, view};
 use layerfs_api::Scope;
 use layerfs_protocol::sdk::SdkValue;
 use std::io::{IsTerminal, Write};
@@ -46,6 +48,7 @@ pub fn main(words: Vec<String>) -> ExitCode {
         {
             worker::host_main()
         }
+        #[cfg(unix)]
         Some("worker") if words.len() == 1 => worker::main(),
         Some(family) => {
             let Some(name) = words.get(1) else {
@@ -180,12 +183,26 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
         Ok(scope) => scope,
         Err(refusal) => return output::refusal(&refusal, switches.detail, text),
     };
+    // Only the standalone command owns its standard handles. An SDK
+    // caller and an externally controlled mount never enter this path.
+    #[cfg(windows)]
+    if call.family == "workspace"
+        && call.call == "mount"
+        && args.get("controller").is_none()
+        && layerfs_os::process::isolate_cli_stdio().is_err()
+    {
+        let refusal = layerfs_api::refusal::public(layerfs_protocol::sdk::SdkRefusal {
+            code: "Unavailable".to_owned(),
+            message: "cannot isolate CLI streams before starting the Windows service".to_owned(),
+            detail: SdkValue::Null,
+        });
+        return output::refusal(&refusal, switches.detail, text);
+    }
     // Install the mask before the call starts any thread.
     let doctor = is_doctor(call);
-    let write_test = call.name() == "backup.test_write";
     let verify = matches!(call.name().as_str(), "store.verify" | "project.verify");
     let stop = layerfs_api::Stop::new();
-    if layerfs_api::is_stoppable(&call.name()) || doctor || verify || write_test {
+    if call.handles_stop() {
         if let Err(error) = crate::signals::stop_on_signal(&stop) {
             let refusal = layerfs_api::refusal::public(layerfs_protocol::sdk::SdkRefusal {
                 code: "Failed".to_owned(),

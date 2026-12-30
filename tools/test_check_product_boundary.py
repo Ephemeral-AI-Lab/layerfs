@@ -4,6 +4,7 @@ import tomllib
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from check_product_boundary import (
     AI_AUTHOR,
@@ -23,12 +24,36 @@ from check_product_boundary import (
     production_files,
     retired_name_findings,
     retired_name_violations,
+    shared_part_violations,
     source_findings,
+    test_path_findings,
     test_path_violations,
     unsafe_violations,
     violations,
     worker_fault_violations,
 )
+
+
+class SharedParts(unittest.TestCase):
+    def test_new_file_and_allowed_owner(self):
+        new = Path("control/crates/layerfs-home/src/other.rs")
+        owner = Path("control/crates/layerfs-home/src/lock/flock.rs")
+        self.assertEqual(list(shared_part_violations(owner, "flock(fd, arg)")), [])
+        for example in (
+            "flock(fd, arg)",
+            "impl<T> AuthenticatedObjects for Reader<T> { }",
+            "std::thread::sleep(pause)",
+            "fn now_ms() {}",
+            'read_link("/proc/self/ns/pid")',
+            'File::open("/dev/urandom")',
+            "fn hex(bytes: &[u8]) {}",
+        ):
+            with self.subTest(example=example):
+                comments = f"// {example}\n/* {example} */\n"
+                self.assertEqual(list(shared_part_violations(new, comments)), [])
+                [(line, reason)] = shared_part_violations(new, comments + example)
+                self.assertEqual(line, 3)
+                self.assertIn("use ", reason)
 
 
 class ProductBoundaryTests(unittest.TestCase):
@@ -165,6 +190,39 @@ class ProductBoundaryTests(unittest.TestCase):
             self.assertTrue(worker_fault_violations(f"{user}[{table}]\n{edge}"), table)
         self.assertTrue(worker_fault_violations(user + '[features]\nfault=["layerfs-api/worker-fault"]\n'))
         self.assertTrue(worker_fault_violations(user + "[features]\nworker-fault=[]\n"))
+
+    def test_sandbox_destroy_gate_has_one_owner_and_no_feature_edges(self):
+        crate = Path("control/crates/layerfs-sandbox/src")
+        gate = crate / "lifecycle/stage.rs"
+        enabled = '#[cfg(feature = "sandbox-fault")]\nfn reach() {}'
+        self.assertFalse(violations(gate, enabled))
+        self.assertFalse(violations(gate, '#[cfg(not(feature = "sandbox-fault"))]\nfn reach() {}'))
+        for other in ("lifecycle/destroy.rs", "lifecycle/stage/other.rs", "record/sweep.rs"):
+            self.assertTrue(violations(crate / other, enabled))
+        self.assertTrue(violations(Path("control/crates/layerfs-store/src/lifecycle/stage.rs"), enabled))
+        for condition in (
+            'any(unix, feature = "sandbox-fault")',
+            'all(test, feature = "sandbox-fault")',
+            'all(feature = "sandbox-fault", feature = "store-fault")',
+            "test",
+        ):
+            self.assertTrue(violations(gate, f"#[cfg({condition})] mod gate;"))
+        self.assertTrue(violations(gate, 'fn f() -> bool { cfg!(feature = "sandbox-fault") }'))
+
+        owner = '[package]\nname = "layerfs-sandbox"\n[features]\n'
+        feature = "sandbox-fault = []\n"
+        self.assertFalse(fault_feature_violations(owner + feature))
+        self.assertTrue(fault_feature_violations(owner.replace("layerfs-sandbox", "layerfs-home") + feature))
+        self.assertTrue(fault_feature_violations(owner + 'sandbox-fault = ["machine"]\n'))
+        for name in ("default", "machine"):
+            self.assertTrue(fault_feature_violations(owner + feature + f'{name} = ["sandbox-fault"]'))
+        self.assertTrue(fault_feature_violations('[features]\nx = ["layerfs-sandbox/sandbox-fault"]'))
+        self.assertTrue(fault_feature_violations('[dependencies.layerfs-sandbox]\nfeatures = ["sandbox-fault"]'))
+
+    def test_receipt_and_stop_deadlines_cannot_reintroduce_local_sleeps(self):
+        root = Path("control/crates/layerfs-sandbox/src")
+        for module in ("runtime/stop.rs", "record/receipts.rs"):
+            self.assertTrue(list(shared_part_violations(root / module, "std::thread::sleep(pause);")))
 
     def test_daemon_and_store_fault_features_stay_owned_and_off(self):
         # #214: daemon-fault belongs to layerfs-daemon workspace paths and
@@ -517,6 +575,55 @@ class ProductBoundaryTests(unittest.TestCase):
             )
         )
 
+    def test_only_the_windows_workspace_owner_can_observe_a_lost_export(self):
+        package = '[package]\nname="layerfs-workspace"\n'
+        windows = "[target.'cfg(windows)'.dependencies]\n"
+        crate = 'layerfs-nfs={path="../../../engine/crates/layerfs-nfs"}'
+        self.assertFalse(dependency_violations(package + windows + crate))
+        for section in ("[dependencies]\n", windows.replace("windows", "unix"), windows.replace(".dep", ".build-dep")):
+            self.assertTrue(dependency_violations(package + section + crate))
+        for dep in (
+            crate.replace("engine", "other"),
+            'nfs={package="layerfs-nfs", path="../../../engine/crates/layerfs-nfs"}',
+        ):
+            self.assertTrue(dependency_violations(package + windows + dep))
+        owner = Path("control/crates/layerfs-workspace/src/route/windows/owner.rs")
+        observe = "layerfs_nfs::LostUnc::after_exit(child, path, port)"
+        self.assertFalse(violations(owner, observe))
+        self.assertTrue(violations(owner.with_name("session.rs"), observe))
+        retired = "layerfs_nfs::LostUnc::on_retired_socket(socket, path)"
+        self.assertFalse(violations(owner, retired))
+        self.assertTrue(violations(owner.with_name("session.rs"), retired))
+        self.assertTrue(violations(owner, "layerfs_nfs::LostUnc::start(socket, path)"))
+        self.assertTrue(violations(owner, "layerfs_nfs::Server::start()"))
+        self.assertTrue(violations(owner, "use layerfs_nfs::LostUnc as Observer;"))
+
+    def test_windows_shell_controller_allows_only_os_and_forbids_unsafe(self):
+        windows = '[package]\nname="layerfs-shell"\n' + "[target.'cfg(windows)'.dependencies]\n"
+        self.assertFalse(dependency_violations(windows + 'layerfs-os={path="../layerfs-os"}'))
+        for name in ("layerfs-api", "layerfs-protocol", "layerfs-sandbox", "layerfs-service"):
+            self.assertTrue(dependency_violations(windows + f'{name}={{path="../{name}"}}'))
+        entry = Path("api/crates/layerfs-shell/src/lib.rs")
+        safe = "#![forbid(unsafe_code)]\n"
+        self.assertFalse(unsafe_violations(entry, safe + "mod directory;"))
+        self.assertTrue(unsafe_violations(entry, "mod directory;"))
+        self.assertTrue(unsafe_violations(entry.with_name("directory.rs"), "fn edit() { unsafe { f(); } }"))
+
+    def test_windows_service_depends_only_on_the_daemon_and_forbids_unsafe(self):
+        package = '[package]\nname="layerfs-service"\n'
+        windows = package + "[target.'cfg(windows)'.dependencies]\n"
+        self.assertFalse(dependency_violations(windows + 'layerfs-daemon={path="../layerfs-daemon"}'))
+        for name in ("layerfs-machine", "layerfs-nfs", "layerfs-overlay", "layerfs-store-service"):
+            self.assertTrue(dependency_violations(windows + f'{name}={{path="../{name}"}}'))
+        daemon = '[package]\nname="layerfs-daemon"\n[dependencies]\n'
+        self.assertTrue(dependency_violations(daemon + 'layerfs-service={path="../layerfs-service"}'))
+        entry = Path("engine/crates/layerfs-service/src/main.rs")
+        safe = "#![forbid(unsafe_code)]\n"
+        self.assertFalse(unsafe_violations(entry, safe + "fn main() {}"))
+        self.assertTrue(unsafe_violations(entry, "fn main() {}"))
+        self.assertTrue(unsafe_violations(entry, safe + "fn main() { unsafe { f(); } }"))
+        self.assertTrue(unsafe_violations(entry.with_name("lib.rs"), "pub fn run() {}"))
+
     def test_control_layer_edges(self):
         # core < engine < control < api (#535, #101 D-6): an engine crate
         # reaching a control crate is an upward edge, production or dev.
@@ -804,6 +911,110 @@ class ProductBoundaryTests(unittest.TestCase):
                 self.assertFalse(violations(Path(name), source))
                 self.assertEqual(violations(Path(name), source + "\nextra")[0][0], 1000)
 
+    def test_windows_cli_streams_only_clear_inheritance(self):
+        path = Path("engine/crates/layerfs-os/src/process/windows_stdio.rs")
+        source = (Path(__file__).resolve().parents[1] / path).read_text(encoding="utf8")
+        self.assertFalse(unsafe_violations(path, source))
+        self.assertTrue(unsafe_violations(path.with_name("other.rs"), source))
+        for changed in (
+            source.replace("HANDLE_FLAG_INHERIT: u32 = 1", "HANDLE_FLAG_INHERIT: u32 = 2"),
+            source.replace("HANDLE_FLAG_INHERIT, 0", "HANDLE_FLAG_INHERIT, 1"),
+            source.replace("io::stdout()", "other()"),
+            source.replace("SetHandleInformation", "CloseHandle"),
+            source.replace("kernel32", "other"),
+            source + 'extern "system" { fn Other(); }',
+            source + "unsafe { other(); }",
+        ):
+            with self.subTest(change=changed[:32]):
+                self.assertNotEqual(source, changed)
+                self.assertTrue(unsafe_violations(path, changed))
+
+    def test_windows_credential_permits_only_current_user_dpapi(self):
+        path = Path("engine/crates/layerfs-os/src/windows_credential.rs")
+        source = (Path(__file__).resolve().parents[1] / path).read_text(encoding="utf8")
+        self.assertFalse(unsafe_violations(path, source))
+        self.assertTrue(unsafe_violations(path.with_name("other.rs"), source))
+        for changed in (
+            source.replace("CryptProtectData", "Other"),
+            source.replace("CRYPTPROTECT_UI_FORBIDDEN: u32 = 1", "CRYPTPROTECT_UI_FORBIDDEN: u32 = 5"),
+            source.replace("LocalFree(output.data.cast())", "LocalFree(input.data.cast())"),
+            source.replace("crypt32", "other"),
+            source + "unsafe { other(); }",
+            source + 'extern "system" { fn Other(); }',
+            source + source,
+        ):
+            with self.subTest(change=changed[:32]):
+                self.assertNotEqual(source, changed)
+                self.assertTrue(unsafe_violations(path, changed))
+
+    def test_windows_store_native_queries_and_lane(self):
+        path = Path("engine/crates/layerfs-os/src/windows_store/native.rs")
+        source = (Path(__file__).resolve().parents[1] / path).read_text(encoding="utf8")
+        self.assertFalse(unsafe_violations(path, source))
+        self.assertTrue(unsafe_violations(path.with_name("other.rs"), source))
+        for changed in (
+            source.replace("GetTokenInformation", "Other"),
+            source.replace("-4isize", "-5isize"),
+            source.replace("fn LockFileEx", "fn Other(); fn LockFileEx"),
+            source.replace("GetKernelObjectSecurity", "SetKernelObjectSecurity"),
+            source.replace("SetFileInformationByHandle", "Other"),
+            source.replace("FILE_DISPOSITION_INFO: i32 = 4", "FILE_DISPOSITION_INFO: i32 = 22"),
+            source.replace("let delete: u8 = 1", "let delete: u8 = 0"),
+            source.replace("file.as_raw_handle()", "other_handle"),
+            source.replace("&delete,", "&delete, 4,"),
+            source.replace("high: 1 << 28", "high: 1 << 27"),
+            source.replace("kernel32", "other"),
+            source + "unsafe { other(); }",
+            source + 'extern "system" { fn Other(); }',
+            source + source,
+        ):
+            with self.subTest(change=changed[:32]):
+                self.assertNotEqual(source, changed)
+                self.assertTrue(unsafe_violations(path, changed))
+
+    def test_windows_rename_is_limited_to_one_leaf_only_request(self):
+        path = Path("engine/crates/layerfs-os/src/windows_rename.rs")
+        source = (Path(__file__).resolve().parents[1] / path).read_text(encoding="utf8")
+        self.assertFalse(unsafe_violations(path, source))
+        self.assertTrue(unsafe_violations(path.with_name("other.rs"), source))
+        for changed in (
+            source.replace("INFORMATION: u32 = 10;", "INFORMATION: u32 = 65;"),
+            source.replace("flags: 0,", "flags: 1,"),
+            source.replace("root: 0,", "root: handle,"),
+            source.replace("for (dst,", "request.flags = 1; for (dst,"),
+            source.replace("NtSetInformationFile", "NtDeleteFile"),
+            source.replace("fn NtSetInformationFile", "fn Other(); fn NtSetInformationFile"),
+            source.replace("self.file.as_raw_handle()", "raw"),
+            source.replace("+ self.request.bytes", "+ 8"),
+            source.replace("ntdll", "other"),
+            source + source,
+            source + "unsafe { other(); }",
+            source + 'extern "system" { fn Other(); }',
+        ):
+            with self.subTest(change=changed[:32]):
+                self.assertNotEqual(source, changed)
+                self.assertTrue(unsafe_violations(path, changed))
+
+    def test_windows_only_allows_one_current_drive_query(self):
+        path = Path("engine/crates/layerfs-os/src/windows_drive.rs")
+        declaration = (
+            'unsafe extern "system" { fn QueryDosDeviceW(name:*const u16,target:*mut u16,capacity:u32)->u32; }'
+        )
+        lookup = "unsafe { QueryDosDeviceW(name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) }"
+        checked = declaration + lookup
+        self.assertFalse(unsafe_violations(path, checked))
+        self.assertTrue(unsafe_violations(path.with_name("another.rs"), checked))
+        for bad in (
+            declaration,
+            lookup,
+            checked + lookup,
+            checked + "unsafe { other(); }",
+            checked + 'extern "system" { fn second(); }',
+            checked.replace("QueryDosDeviceW", "Other"),
+            checked.replace("buf.len()", "1000"),
+        ):
+            self.assertTrue(unsafe_violations(path, bad))
+
     def test_unsafe_boundary(self):
         storage = Path("core/crates/layerfs-storage/src")
         audited = storage / "encoding" / "codec.rs"
@@ -859,7 +1070,7 @@ class ProductBoundaryTests(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("")
             self.assertEqual(
-                [str(p.relative_to(core / "crates" / "store")) for p in production_files(core.parent)],
+                [p.relative_to(core / "crates" / "store").as_posix() for p in production_files(core.parent)],
                 ["sql/schema.sql", "src/lib.rs", "src/sql/query.sql"],
             )
 
@@ -873,7 +1084,7 @@ class ProductBoundaryTests(unittest.TestCase):
                 path.write_text("")
             (package / "Cargo.toml").write_text('[package]\nname="layerfs-api"\n')
             self.assertEqual(
-                [str(p.relative_to(package)) for p in production_files(root)],
+                [p.relative_to(package).as_posix() for p in production_files(root)],
                 ["src/fs/read.rs", "src/lib.rs"],
             )
 
@@ -910,12 +1121,12 @@ class ProductBoundaryTests(unittest.TestCase):
             (root / "api/crates/layerfs-node/Cargo.toml").write_text('[package]\nname="layerfs-node"\n')
             for package in ("node", "mcp"):
                 (root / "api" / package / "package.json").write_text('{"name":"x"}\n')
-            everything = [str(p.relative_to(root)) for p in production_files(core.parent)]
+            everything = [p.relative_to(root).as_posix() for p in production_files(core.parent)]
             self.assertIn("api/crates/layerfs-node/src/lib.rs", everything)
             self.assertIn("api/node/src/index.js", everything)
             self.assertIn("api/mcp/src/server.js", everything)
             self.assertEqual(
-                [str(p.relative_to(root)) for p in production_files(core.parent, include_sdk=False)],
+                [p.relative_to(root).as_posix() for p in production_files(core.parent, include_sdk=False)],
                 ["core/crates/store/src/lib.rs"],
             )
 
@@ -943,7 +1154,7 @@ class ProductBoundaryTests(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("")
             self.assertEqual(
-                [str(p.relative_to(root)) for p in production_files(root)],
+                [p.relative_to(root).as_posix() for p in production_files(root)],
                 [
                     "api/mcp/src/server.js",
                     "api/node/src/deep/values.js",
@@ -969,7 +1180,7 @@ class ProductBoundaryTests(unittest.TestCase):
             for path in production_files(root):
                 reasons = violations(path, path.read_text())
                 if reasons:
-                    reported[str(path.relative_to(root))] = [line for line, _ in reasons]
+                    reported[path.relative_to(root).as_posix()] = [line for line, _ in reasons]
             self.assertEqual(reported, {"api/mcp/src/server.js": [1000], "api/node/src/index.js": [1000]})
 
 
@@ -1227,7 +1438,7 @@ class BareThreadStart(unittest.TestCase):
             for path in production_files(root):
                 lines = [line for line, _ in violations(path, path.read_text())]
                 if lines:
-                    scanned[str(path.relative_to(root))] = lines
+                    scanned[path.relative_to(root).as_posix()] = lines
             self.assertEqual(
                 scanned, {"core/crates/store/src/inner/spawn.rs": [1], "core/crates/store/src/lib.rs": [1]}
             )
@@ -1275,6 +1486,28 @@ class LayerBoundaryTests(unittest.TestCase):
         self.assertFalse(
             dependency_violations('[package]\nname="layerfs-persistence"\n[dev-dependencies]\nrusqlite="1"')
         )
+
+    def test_path_scan_resolves_roots_once_and_keeps_each_upward_include(self):
+        with TemporaryDirectory() as directory:
+            base = Path(directory)
+            low, high = base / "content", base / "api"
+            packages = {low: "layerfs-content", high: "layerfs-api"}
+            first, second = low / "tests/a.rs", low / "tests/b.rs"
+            source = '#[path = "../../api/tests/helper.rs"] mod helper;'
+            sources = [(first, source), (second, "\n" + source + "\n" + source), (high / "tests/c.rs", "mod c;")]
+            roots = []
+            resolve = Path.resolve
+
+            def record(path):
+                if path in packages:
+                    roots.append(path)
+                return resolve(path)
+
+            with patch.object(Path, "resolve", record):
+                found = list(test_path_findings(packages, iter(sources)))
+            self.assertCountEqual(roots, [low, high])
+            self.assertEqual([(p, line) for p, line, _ in found], [(first, 1), (second, 2), (second, 3)])
+            self.assertTrue(all("layerfs-content" in reason and "layerfs-api" in reason for _, _, reason in found))
 
     def test_path_escape_rejects_all_upward_includes(self):
         with TemporaryDirectory() as directory:

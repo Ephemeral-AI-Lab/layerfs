@@ -12,7 +12,6 @@ use std::{path::Path, sync::Arc};
 /// overriding the host client's defaults for the NFS route. A mount line must
 /// mount `127.0.0.1:{export}`: the export refuses every other path.
 pub const NFS_MOUNT: &str = "LAYERFS_NFS_MOUNT";
-pub const NFS_UNMOUNT: &str = "LAYERFS_NFS_UNMOUNT";
 pub const NFS_FORCE: &str = "LAYERFS_NFS_FORCE";
 pub const NFS_FLUSH: &str = "LAYERFS_NFS_FLUSH";
 /// The NFS companions' scratch folder in the daemon's own directory.
@@ -26,6 +25,7 @@ pub(super) fn nfs_route(setup: &DaemonSetup) -> bool {
 
 /// The provider's route choice, asserted before anything is served: `fuse`,
 /// `fuse-user` or `nfs`, and only `nfs` on macOS.
+#[cfg(unix)]
 pub(super) fn check_route(route: KernelRoute) -> std::io::Result<()> {
     match route {
         KernelRoute::Nfs => Ok(()),
@@ -41,6 +41,7 @@ pub(super) fn check_route(route: KernelRoute) -> std::io::Result<()> {
 }
 /// Whether this daemon mounts for an ordinary user through `fusermount3`
 /// and its commands share its identity (host mode on Linux).
+#[cfg(unix)]
 pub(super) fn user_route(setup: &DaemonSetup) -> bool {
     setup.route == KernelRoute::FuseUser
 }
@@ -62,7 +63,9 @@ fn write_back() -> Option<Helper> {
 /// NFS serving for the native route, from the protected setup and the
 /// declared helper overrides. Nothing is mounted until an explicit Attach.
 pub(super) fn assemble_export(setup: &DaemonSetup) -> std::io::Result<Option<Arc<ExportServing>>> {
-    if !nfs_route(setup) {
+    // The Windows control route owns a direct endpoint per binding.
+    // Never start the Unix helpers, acquire a mount home or reclaim it.
+    if cfg!(windows) || !nfs_route(setup) {
         return Ok(None);
     }
     let mounts = Path::new(&setup.mounts);
@@ -83,9 +86,6 @@ pub(super) fn assemble_export(setup: &DaemonSetup) -> std::io::Result<Option<Arc
     };
     if let Some(mount) = helper(NFS_MOUNT) {
         mounter.mount = mount;
-    }
-    if let Some(unmount) = helper(NFS_UNMOUNT) {
-        mounter.unmount = unmount;
     }
     if let Some(force) = helper(NFS_FORCE) {
         mounter.force = force;
@@ -138,6 +138,9 @@ pub fn service(
     store.set_serial_low_water(serial_low_water);
     if let Some(folder) = std::path::Path::new(overlay).parent() {
         let scratch = layerfs_persistence::MergeScratch::local(folder.to_path_buf());
+        // Windows starts in a fresh folder. Files retained by any
+        // previous process must stay in their owner's custody.
+        #[cfg(not(windows))]
         scratch.sweep();
         store.set_merge_scratch(scratch);
     }
@@ -198,10 +201,8 @@ mod linux {
         // In the daemon's own directory, which holds the Overlay's (in a
         // Sandbox `/layerfs/daemon`, root's 0700), so no command identity
         // can reach another connection.
-        // Best effort: where the mount is refused (a user namespace refuses
-        // it, though not FUSE mounts) the shared tree, unmounted there, binds
-        // nothing and forced unmount is refused before any effect, as it was
-        // before this mount existed. The refusal is written once to stderr.
+        // If a private fusectl mount is unavailable, try the shared tree.
+        // Attach must bind its own abort descriptor before reporting Ready.
         let own = Path::new(&setup.overlay).parent().and_then(Path::parent);
         let private = own.ok_or_else(|| invalid("Overlay parent"))?;
         let control = match layerfs_fuse::mount::control_root(&private.join("fusectl")) {

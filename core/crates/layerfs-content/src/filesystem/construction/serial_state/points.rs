@@ -1,14 +1,14 @@
 //! Short guarded point transitions; no scope acquisition, release or fallback.
 use super::{codec, DroppedParents};
 use crate::filesystem::construction::input::view::OperationInput;
-use crate::{ConstructionRecordApply, ConstructionRecordChange, IndexedConstructionBacking};
 use crate::{ContentError, ContentResult, ObjectId};
+use crate::{EditRecordApply, EditRecordChange, IndexedEditBacking};
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
 };
 
-type Backing<'a> = RefCell<&'a mut dyn IndexedConstructionBacking>;
+type Backing<'a> = RefCell<&'a mut dyn IndexedEditBacking>;
 pub(crate) struct SerialState<'a> {
     backing: Option<Backing<'a>>,
     parents: RefCell<BTreeMap<u64, bool>>,
@@ -19,7 +19,7 @@ pub(crate) struct SerialState<'a> {
     new_parents: Cell<(u64, u64)>,
 }
 impl<'a> SerialState<'a> {
-    pub fn new(backing: Option<&'a mut dyn IndexedConstructionBacking>) -> Self {
+    pub fn new(backing: Option<&'a mut dyn IndexedEditBacking>) -> Self {
         Self {
             backing: backing.map(RefCell::new),
             parents: RefCell::new(BTreeMap::new()),
@@ -42,7 +42,7 @@ impl<'a> SerialState<'a> {
     pub fn backed(&self) -> bool {
         self.backing.is_some()
     }
-    pub fn begin(&self, input: &dyn OperationInput) -> ContentResult<()> {
+    pub fn begin(&self, input: &OperationInput<'_>) -> ContentResult<()> {
         if self.backed() {
             self.apply(vec![codec::change(
                 codec::CONTEXT,
@@ -76,7 +76,7 @@ impl<'a> SerialState<'a> {
     /// job. Every key is answered and every value is inside the value window.
     pub(crate) fn read_keys(
         &self,
-        keys: &[crate::ConstructionRecordKey],
+        keys: &[crate::EditRecordKey],
     ) -> ContentResult<Vec<Option<Vec<u8>>>> {
         let backing = self
             .backing
@@ -110,10 +110,10 @@ impl<'a> SerialState<'a> {
             .ok_or(ContentError::InvalidRecord("filesystem backing mode"))?;
         backing.borrow_mut().entries_after(kind, after)
     }
-    pub(crate) fn apply(&self, changes: Vec<ConstructionRecordChange>) -> ContentResult<()> {
+    pub(crate) fn apply(&self, changes: Vec<EditRecordChange>) -> ContentResult<()> {
         let mut bytes = changes
             .capacity()
-            .checked_mul(std::mem::size_of::<ConstructionRecordChange>())
+            .checked_mul(std::mem::size_of::<EditRecordChange>())
             .ok_or(ContentError::LengthOverflow)?;
         let mut previous = None;
         for change in &changes {
@@ -124,8 +124,8 @@ impl<'a> SerialState<'a> {
             }
             previous = Some(change.key);
             let expected = match &change.expected {
-                crate::ConstructionRecordExpected::Missing => 0,
-                crate::ConstructionRecordExpected::ExactBytes(value) => value.capacity(),
+                crate::EditRecordExpected::Missing => 0,
+                crate::EditRecordExpected::ExactBytes(value) => value.capacity(),
             };
             bytes = bytes
                 .checked_add(expected)
@@ -144,8 +144,8 @@ impl<'a> SerialState<'a> {
             .as_ref()
             .ok_or(ContentError::InvalidRecord("filesystem backing mode"))?;
         match backing.borrow_mut().apply(changes)? {
-            ConstructionRecordApply::Applied => Ok(()),
-            ConstructionRecordApply::NotApplied { .. } => Err(ContentError::ProviderFailure {
+            EditRecordApply::Applied => Ok(()),
+            EditRecordApply::NotApplied { .. } => Err(ContentError::ProviderFailure {
                 what: "filesystem backing precondition",
             }),
         }
@@ -161,15 +161,6 @@ impl<'a> SerialState<'a> {
             .ok_or(ContentError::InvalidRecord("filesystem backing mode"))?;
         let keys = backing.borrow_mut().keys_after(kind, after)?;
         Self::check_keys(&keys, keys.capacity(), after)?;
-        Ok(keys)
-    }
-    pub(crate) fn first_keys(&self, kind: u32) -> ContentResult<Vec<[u8; 32]>> {
-        let backing = self
-            .backing
-            .as_ref()
-            .ok_or(ContentError::InvalidRecord("filesystem backing mode"))?;
-        let keys = backing.borrow_mut().first_keys(kind, None)?;
-        Self::check_keys(&keys, keys.capacity(), None)?;
         Ok(keys)
     }
     fn check_keys(
@@ -220,10 +211,10 @@ impl<'a> SerialState<'a> {
             Ok(self.parents.borrow().get(&serial).copied())
         }
     }
-    pub fn dropped_view<'s>(&'s self, input: &'s dyn OperationInput) -> DroppedView<'s, 'a> {
+    pub fn dropped_view<'s>(&'s self, input: &'s OperationInput<'s>) -> DroppedView<'s, 'a> {
         DroppedView { state: self, input }
     }
-    pub fn dropped(&self, input: &dyn OperationInput, serial: u64) -> ContentResult<bool> {
+    pub fn dropped(&self, input: &OperationInput<'_>, serial: u64) -> ContentResult<bool> {
         if self.backed() {
             // While nothing is dropped the count answers for every serial.
             if self.dropped.get() == 0 || !tracked(input, serial)? {
@@ -236,7 +227,7 @@ impl<'a> SerialState<'a> {
             Ok(self.parent(serial)? == Some(false))
         }
     }
-    pub fn hold_parent(&self, input: &dyn OperationInput, serial: u64) -> ContentResult<()> {
+    pub fn hold_parent(&self, input: &OperationInput<'_>, serial: u64) -> ContentResult<()> {
         let next;
         if self.backed() {
             if !tracked(input, serial)? {
@@ -285,7 +276,7 @@ impl<'a> SerialState<'a> {
             self.parents.borrow_mut().retain(|_, held| !*held);
         }
     }
-    pub fn initial_counts(&self, input: &dyn OperationInput) -> ContentResult<()> {
+    pub fn initial_counts(&self, input: &OperationInput<'_>) -> ContentResult<()> {
         if self.backed() {
             let mut serials = input.new_inodes()?;
             let mut seen = 0usize;
@@ -370,14 +361,14 @@ impl<'a> SerialState<'a> {
     }
 }
 /// Whether a serial is a new directory with a header, which some name must bind.
-fn tracked(input: &dyn OperationInput, serial: u64) -> ContentResult<bool> {
+fn tracked(input: &OperationInput<'_>, serial: u64) -> ContentResult<bool> {
     Ok(serial != input.root_serial()
         && input.is_new(serial)?
         && input.directory_for(serial)?.is_some())
 }
 pub(crate) struct DroppedView<'s, 'b> {
     state: &'s SerialState<'b>,
-    input: &'s dyn OperationInput,
+    input: &'s OperationInput<'s>,
 }
 impl DroppedParents for DroppedView<'_, '_> {
     fn contains(&self, serial: u64) -> ContentResult<bool> {

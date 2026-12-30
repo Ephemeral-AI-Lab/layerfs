@@ -37,8 +37,9 @@ use std::time::{Duration, Instant};
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// How long a live read waits for its probes, all together. A probe that
-/// has not answered by then is `unknown`.
-const PROBE: Duration = Duration::from_secs(10);
+/// has not answered by then is `unknown`. `LAYERFS_TEST_LIVE_PROBE_MS`
+/// (hidden, for tests only) shortens it.
+pub const PROBE: Duration = Duration::from_secs(10);
 /// How long a probe waits for a worker's hello: a forward that accepts
 /// with no worker behind it must not use up the probe's time.
 const HELLO: Duration = Duration::from_secs(2);
@@ -209,7 +210,7 @@ fn probed(record: &MachineRecord) -> Result<bool> {
         return Ok(false);
     }
     Ok(match record.op() {
-        Some(op) => !op.owner_alive() && op.name() != CREATE,
+        Some(op) => op.owner_gone() && op.name() != CREATE,
         None => true,
     })
 }
@@ -273,10 +274,11 @@ pub(super) fn observe(
     related: Related,
 ) -> Result<Vec<Option<Seen>>> {
     let (send, answers) = mpsc::channel();
-    let late = format!("its probe did not answer within {} s", PROBE.as_secs());
+    let within = crate::test_wait("LAYERFS_TEST_LIVE_PROBE_MS", PROBE);
+    let late = format!("its probe did not answer within {} s", within.as_secs());
     let mut found: Vec<Option<std::result::Result<Found, String>>> = Vec::new();
     let mut waiting = 0;
-    let until = Instant::now() + PROBE;
+    let until = Instant::now() + within;
     // the probes' commands are stopped just after the read stops waiting,
     // so a late probe is reported as late, not as its stopped command
     let stop = until + Duration::from_millis(200);

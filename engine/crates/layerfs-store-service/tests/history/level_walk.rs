@@ -8,7 +8,7 @@
 //! installed-Store fixture); the PostgreSQL work of the walk is pinned in
 //! `read_round_trips`.
 use crate::support;
-use layerfs_content::{compare::EntryFacts, object::inode_leaf::InodeKind};
+use layerfs_content::{filesystem::tree::entries::EntryFacts, object::inode_leaf::InodeKind};
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_store_service::{
     filesystem::{

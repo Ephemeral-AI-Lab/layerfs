@@ -1,8 +1,13 @@
 //! Bounded system-name resolution without a detached resolver thread.
-use std::io::{self, Read};
+use std::io;
+#[cfg(unix)]
+use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
+#[cfg(unix)]
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+#[cfg(unix)]
+use std::time::Duration;
+use std::time::Instant;
 
 /// Resolves one address through the host's system resolver before `deadline`.
 /// Numeric IPs need no helper. On macOS/Linux, a bounded system resolver child
@@ -130,7 +135,11 @@ fn resolve_name(_host: &str, _port: u16, _deadline: Instant) -> io::Result<Vec<S
 fn timeout() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "DNS resolution deadline exceeded")
 }
+
+#[cfg(unix)]
 struct Resolver(Child);
+
+#[cfg(unix)]
 impl Drop for Resolver {
     fn drop(&mut self) {
         let _ = self.0.kill();

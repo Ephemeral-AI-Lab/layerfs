@@ -19,20 +19,13 @@
 use crate::spawn::LocalPaths;
 use crate::RuntimeError;
 use layerfs_os::process::LocalProcess;
-use nix::sys::signal::Signal;
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::time::{Duration, Instant};
 
 /// The file in a process daemon's folder naming the process its start
 /// spawned: `<pid> <start> <boot as 32 hex digits>`, 0600.
 pub(crate) const PROCESS: &str = "daemon.process";
-
-/// How long a stopped daemon may take to end after TERM, then after KILL.
-const TERM_WAIT: Duration = Duration::from_secs(5);
-const KILL_WAIT: Duration = Duration::from_secs(2);
-const PAUSE: Duration = Duration::from_millis(20);
 
 /// Writes [`PROCESS`] for `process` in `directory`, once.
 pub(crate) fn note(directory: &Path, process: &LocalProcess) -> io::Result<()> {
@@ -64,34 +57,22 @@ pub(crate) fn noted(directory: &Path) -> Option<LocalProcess> {
     })
 }
 
-/// Stops the daemon unrecorded folder `paths` may still hold and removes
-/// the folder.
+/// Stops the daemon unrecorded folder `paths` may still hold, with its
+/// process group as a local Stop does, and removes the folder.
 pub(crate) fn reclaim(paths: &LocalPaths) -> Result<(), RuntimeError> {
     let found = match noted(&paths.directory) {
         Some(process) => vec![process],
         None => by_command_line(&paths.config)?,
     };
-    for process in found {
-        for (signal, wait) in [(Signal::SIGTERM, TERM_WAIT), (Signal::SIGKILL, KILL_WAIT)] {
-            if !process.alive() {
-                break;
-            }
-            process.signal(signal)?;
-            let deadline = Instant::now() + wait;
-            while process.alive() && Instant::now() < deadline {
-                std::thread::sleep(PAUSE);
-            }
-        }
-        if process.alive() {
-            return Err(RuntimeError::Protocol(
-                "an unrecorded daemon of this Store still runs after KILL; its folder stays",
-            ));
-        }
-    }
-    match fs::remove_dir_all(&paths.directory) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
-        _ => Ok(()),
-    }
+    crate::lifecycle::destroy::orphan(found, |process| {
+        let mut daemon = super::handle::Sandbox::unstarted(
+            crate::ContainerId::random()?,
+            paths.directory.clone(),
+            Vec::new(),
+        );
+        daemon.process = process;
+        Ok(crate::Daemon::Process(daemon))
+    })
 }
 
 /// The processes of this user whose arguments are exactly a process

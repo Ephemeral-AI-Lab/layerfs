@@ -1,11 +1,7 @@
-//! The `Busy` an unmount or close meets while a command still runs (#1147):
-//! it names the Workspace as its caller writes it, `<sandbox>:<name>` (the
-//! kernel path only for a Workspace with no name), and the CLI's spellings,
-//! `layerfs workspace cancel` and `--force`, with a fix line only when it has
-//! a name (a path is no handle a call takes); a close names the Sandbox and
-//! has no fix line.
+//! Only Sandbox removal can refuse live commands. Workspace cleanup marks
+//! just the commands of the departing generation.
 use layerfs_sandbox::exec::id::ExecId;
-use layerfs_sandbox::exec::settle::{settle, unreached};
+use layerfs_sandbox::exec::settle::settle;
 use layerfs_sandbox::record::exec::{ExecRecord, Running};
 use std::path::{Path, PathBuf};
 
@@ -24,45 +20,26 @@ fn running(dir: &Path, id: &str, workspace: &str, name: Option<&str>) -> Running
         None,
         "sleep 20",
     );
-    Running::start(dir, "box", &made, &mut unreached).unwrap()
+    Running::start(dir, "box", &made).unwrap()
 }
 
 #[test]
-fn an_unmount_refusal_names_the_workspace_and_the_cli_spellings() {
+fn workspace_cleanup_cancels_only_its_own_commands() {
     let dir = folder("named");
     let held = running(&dir, "e-named", "aa", Some("web"));
-    let refused = settle(&dir, "box", Some("aa"), false, &mut unreached).unwrap_err();
-    assert_eq!(refused.code, "Busy");
-    assert_eq!(
-        refused.message,
-        "Workspace box:web still runs 1 command(s): cancel them with \
-         `layerfs workspace cancel box:web`, or pass `--force` to cancel them first"
-    );
-    assert_eq!(
-        refused.detail.get_text("fix"),
-        Some("layerfs workspace cancel box:web")
-    );
-    assert!(
-        !refused.message.contains("workspace.cancel") && !refused.message.contains("force: true")
-    );
-    drop(held);
+    let other = running(&dir, "e-other", "bb", None);
+    layerfs_sandbox::exec::settle::cancel_all(&dir, "box", Some("aa")).unwrap();
+    assert!(held.end().unwrap());
+    assert!(!other.end().unwrap());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
-fn a_workspace_with_no_name_is_named_by_its_path_and_a_close_by_its_sandbox() {
+fn sandbox_removal_names_the_sandbox_and_the_cli_spellings() {
     let dir = folder("unnamed");
     let held = running(&dir, "e-unnamed", "bb", None);
-    let refused = settle(&dir, "box", Some("bb"), false, &mut unreached).unwrap_err();
-    assert_eq!(
-        refused.message,
-        "Workspace box:/layerfs/workspaces/web still runs 1 command(s): cancel them with \
-         `layerfs workspace cancel`, or pass `--force` to cancel them first"
-    );
-    // a path is no handle `workspace cancel` takes: no fix line to run
-    assert_eq!(refused.detail.get_text("fix"), None);
-
-    let closed = settle(&dir, "box", None, false, &mut unreached).unwrap_err();
+    let closed = settle(&dir, "box", false).unwrap_err();
+    assert_eq!(closed.code, "Busy");
     assert_eq!(
         closed.message,
         "Sandbox box still runs 1 command(s): cancel them with `layerfs workspace cancel` \

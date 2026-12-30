@@ -5,8 +5,7 @@ use super::{
 };
 use crate::object::inode_leaf::{InodeKind, InodeValue};
 use crate::{
-    ConstructionRecordChange, ContentError, ContentResult, IndexedConstructionBacking,
-    IndexedRecordPage, ObjectId,
+    ContentError, ContentResult, EditRecordChange, IndexedEditBacking, IndexedRecordPage, ObjectId,
 };
 
 const PROVISIONAL: u32 = serial_state::BINDING_PROVISIONAL;
@@ -17,9 +16,8 @@ const MARKER_BYTES: usize = 41;
 const BLOCK_BYTES: usize = BLOCK_ROWS * (HINT_HEADER + MAXIMUM_NAME_BYTES);
 const APPLY_BLOCKS: usize = 3;
 const PAGE_BYTES: usize = 65_536;
-const _: () = assert!(
-    APPLY_BLOCKS * (BLOCK_BYTES + std::mem::size_of::<ConstructionRecordChange>()) <= PAGE_BYTES
-);
+const _: () =
+    assert!(APPLY_BLOCKS * (BLOCK_BYTES + std::mem::size_of::<EditRecordChange>()) <= PAGE_BYTES);
 
 /// Certified binding rows of the captured namespace, held in its operation records.
 #[derive(Debug, Default)]
@@ -42,7 +40,7 @@ impl BindingChanges {
     /// Reads rows in parent and name order from the original operation scope.
     pub fn visit(
         self,
-        records: &mut dyn IndexedConstructionBacking,
+        records: &mut dyn IndexedEditBacking,
         visit: &mut dyn FnMut(u64, u64, &PathName) -> ContentResult<()>,
     ) -> ContentResult<()> {
         let mut cursor = Cursor::new(self.blocks);
@@ -194,7 +192,7 @@ struct Blocks {
     bytes: Vec<u8>,
     rows: usize,
     written: u64,
-    pending: Vec<ConstructionRecordChange>,
+    pending: Vec<EditRecordChange>,
 }
 
 impl Blocks {
@@ -384,7 +382,7 @@ fn point(
     kind: u32,
     block: u64,
     total: u64,
-    read: impl FnOnce(crate::ConstructionRecordKey) -> ContentResult<Option<Vec<u8>>>,
+    read: impl FnOnce(crate::EditRecordKey) -> ContentResult<Option<Vec<u8>>>,
 ) -> ContentResult<IndexedRecordPage> {
     let key = serial_state::key(kind, block);
     let value = read(key)?.ok_or_else(integrity)?;

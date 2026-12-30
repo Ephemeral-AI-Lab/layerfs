@@ -1,6 +1,8 @@
 //! The Store connection reaper stays under #535 D11 (manual machine
 //! lifecycle): it frees an open Store this process no longer uses. No real
 //! waiting: the reaper's own pass is run with a chosen idle period.
+// Requires the Unix host worker and Store lease management.
+#![cfg(unix)]
 #[path = "../support/root.rs"]
 mod root;
 #[path = "../../../../../control/crates/layerfs-machine/tests/support/thread_limit.rs"]

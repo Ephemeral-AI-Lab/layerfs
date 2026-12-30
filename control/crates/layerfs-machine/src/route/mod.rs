@@ -23,14 +23,14 @@ pub(crate) mod host;
 pub(crate) mod runs_here;
 
 pub use guest::client::{
-    call, hello, hello_within, ping, request, send, send_observed, send_within, Budget, Endpoint,
-    EventSink, Unreached, HELLO_WAIT, PING_WAIT,
+    attempt, call, hello, hello_within, ping, request, send, send_observed, send_within, Budget,
+    Endpoint, EventSink, Unreached, HELLO_WAIT, PING_WAIT,
 };
 pub use guest::diagnostic::{diagnostic_connect, DiagnosticOperation, DiagnosticWorker};
 pub use guest::frame::{
     frame_bytes, read_frame, read_frame_within, write_frame, ATTACHED, MAX_FRAME, MAX_HELLO,
 };
-#[cfg(feature = "machine")]
+#[cfg(all(feature = "machine", unix))]
 pub(crate) use guest::hello::sealed_hash;
 pub use guest::hello::{is_mismatch, other_build, replace_with, Hello, PROTOCOL};
 pub use guest::observation::{ReadCause, ReadFailure};

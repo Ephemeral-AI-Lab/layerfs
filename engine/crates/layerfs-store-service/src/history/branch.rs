@@ -6,6 +6,8 @@
 //! `/.lww`. A saved merge stamps changed file contents relative to `a`.
 //! A conflict creates nothing. Publishing is a compare-and-swap on main's
 //! head by default, and reports the main Layers a forced publication skipped.
+use super::merge_units::step_failure;
+use super::publication::{self, moved_base, skipped, Checked};
 use super::resolve::{self, Named};
 use crate::lookup::{
     self as args, branch_node, hex, history, invalid, layer_value, node_text, refuse, root, short,
@@ -21,12 +23,13 @@ use layerfs_content::{
 };
 use layerfs_history::{
     AddLayerOutcome, AddLayerRequest, BranchId, BranchMergeRequest, CommitHistoryRequest, CommitId,
-    CommitMeta, CommitRecord, CommitVia, ForkRequest, ForkSource, HistoryError, LayerId,
-    LayerStackRecord, MergeCommit, MergeHead, MergeSide, NodeId, Relation, MAXIMUM_PAGE_RECORDS,
+    CommitMeta, CommitRecord, CommitVia, ForkRequest, ForkSource, HistoryCatalog, HistoryError,
+    LayerId, LayerStackRecord, MergeCommit, MergeHead, MergeSide, NodeId, Relation,
+    MAXIMUM_PAGE_RECORDS,
 };
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_vfs::InodeSerials;
-use std::sync::Arc;
+use std::{cell::Cell, sync::Arc};
 
 /// The name of the project's line of Layers.
 pub const MAIN: &str = "main";
@@ -88,13 +91,11 @@ pub fn fork(
     };
     let source = match (node, &named) {
         (NodeId::Layer(layer), _) => ForkSource::Layer(layer),
-        // a Branch's own head is read through that Branch
-        (NodeId::Commit(commit), Named::Branch(branch)) if branch.head_commit == Some(commit) => {
-            ForkSource::Commit {
-                branch: branch.id,
-                commit,
-            }
-        }
+        // a Commit in a named Branch's history is read through that Branch
+        (NodeId::Commit(commit), Named::Branch(branch)) => ForkSource::Commit {
+            branch: branch.id,
+            commit,
+        },
         (NodeId::Commit(commit), _) => {
             let record = args::commit(store, commit)?;
             let branch = record
@@ -259,16 +260,28 @@ pub fn merge(store: &Arc<Store>, stack: &LayerStackRecord, request: &Merge<'_>) 
         stack,
         Some(name),
     )?;
-    match merge_inner(store, stack, request) {
-        Ok(value) => {
-            admission.release()?;
-            Ok(value)
-        }
-        Err(error) => Err(error),
-    }
+    let moving = Cell::new(false);
+    let held = admission.held()?;
+    let publisher = held.as_deref().unwrap_or(store.history());
+    let merged = merge_inner(store, stack, request, publisher, &moving);
+    // Only the write that moves the head can have an unknown outcome.
+    let value = merged.map_err(|error| match moving.get() {
+        true => error,
+        false => args::before("publication", error),
+    })?;
+    admission.release()?;
+    Ok(value)
 }
 
-fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) -> Answer {
+/// `moving` is set before the one write that moves a head, which goes through
+/// `publisher`.
+fn merge_inner(
+    store: &Arc<Store>,
+    stack: &LayerStackRecord,
+    merge: &Merge<'_>,
+    publisher: &dyn HistoryCatalog,
+    moving: &Cell<bool>,
+) -> Answer {
     let (left, right, message, units) = (merge.left, merge.right, merge.message, merge.units);
     if left == right {
         return Err(invalid("merge takes two different sources"));
@@ -323,9 +336,12 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
         sides: [(left_side, ln), (right_side, rn)],
         head,
     };
-    let write = |request: &BranchMergeRequest| match existing {
-        true => catalog.merge_into_branch(request),
-        false => catalog.merge_branch(request),
+    let write = |request: &BranchMergeRequest| {
+        moving.set(true);
+        match existing {
+            true => publisher.merge_into_branch(request),
+            false => publisher.merge_branch(request),
+        }
     };
     let reuse = |node, base, unchanged| -> Answer {
         let (head, root) = if unchanged {
@@ -367,10 +383,10 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
     };
     let no_base = || refuse("NoMergeBase", "the sides share no history", SdkValue::Null);
     let base_node = shared.ok_or_else(no_base)?;
-    let storage = store.lend_producer().map_err(args::failed)?;
+    let storage = store.lend_producer().map_err(args::storage_failure)?;
     // The count and the bindings below read pages this Save writes or read.
     let _pages = storage.carrying_pages();
-    let save = storage.begin_save().map_err(args::failed)?;
+    let save = storage.begin_save().map_err(args::storage_failure)?;
     let save = save.publishing_in_flights();
     let ports = store.ports(stack.scope);
     let mut range = (0u64, 0u64);
@@ -393,10 +409,8 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
     // inherited entries on a side at or below the frontier while a
     // post-frontier re-creation stays and wins the merge.
     let reader = store.ports(stack.scope);
-    let derive = |node, root| {
-        crate::history::whiteout::derive_root(store, stack.id, &*reader, &save, node, root)
-            .map_err(crate::history::whiteout::refusal)
-    };
+    let derive =
+        |node, root| super::whiteout::derive_side(store, stack.id, &reader, &save, node, root);
     let left_root = FilesystemRootId(root(store, ln)?);
     let ours = derive(ln, left_root)?;
     let theirs = derive(rn, FilesystemRootId(root(store, rn)?))?;
@@ -415,6 +429,7 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
             theirs,
             policy,
             capacities: &capacities,
+            ports: &ports,
         };
         if !admitted.is_empty() {
             let units = crate::telemetry::timed("branch.merge.units", |timing| {
@@ -450,11 +465,8 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
             })
         });
         let (merged, scratch) = merged.map_err(args::failed)?;
-        let merged = merged.map_err(|error| match (hints.failure.take(), scratch) {
-            (Some(failure), _) => history(failure),
-            (None, Some(failure)) => args::merge_failure(failure),
-            (None, None) => args::content(error),
-        })?;
+        let merged = merged
+            .map_err(|error| step_failure(&save, &ports, hints.failure.take(), scratch, error))?;
         store.note_merge(&merged);
         let lww = layerfs_protocol::sdk::lww(&merged.lww);
         if !merged.clean() {
@@ -553,10 +565,7 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
         })
     })
     .map_err(args::failed)?;
-    let stamped = stamped.map_err(|error| match scratch {
-        Some(failure) => args::merge_failure(failure),
-        None => args::content(error),
-    })?;
+    let stamped = stamped.map_err(|error| step_failure(&save, &ports, None, scratch, error))?;
     if newer.is_some() && !stamped.content_changed {
         drop(save);
         return reuse(rn, ln, false);
@@ -570,36 +579,22 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
     let lww = layerfs_protocol::sdk::lww(&decisions);
     let lww_truncated = layerfs_protocol::sdk::lww_truncated(&decisions);
     let known = store.logical_size(ln).map_err(history)?;
-    let saved = save.finish().map_err(args::failed)?;
+    let saved = save.finish().map_err(args::storage_failure)?;
     store.note_save(&saved);
     // Counted over finished, reference-closed objects, as a Commit counts.
     let reader = storage.reader_after_save().map_err(args::failed)?;
-    // File lengths from the Store catalogue a window at a time, as a Commit
-    // counts them, never from each changed file's root (#364).
-    let mut refused = None;
-    let logical = layerfs_content::filesystem::construction::statistics::logical_size_after_with(
-        &reader,
-        left_root,
-        merged_root,
-        known,
-        &mut |roots| {
-            reader.file_lengths(roots).map_err(|error| {
-                refused = Some(error);
-                layerfs_content::ContentError::OutputRejected
-            })
-        },
-    )
-    .map_err(|error| match refused.take() {
-        Some(error) => args::failed(error),
-        None => args::content(error),
-    })?;
-    crate::store::record_new_bindings(&reader, catalog, Some(left_root), merged_root).map_err(
-        |error| match error {
-            CommitError::History(error) => history(error),
-            CommitError::Content { error, .. } => args::content(error),
-            error => args::failed(format!("{error:?}")),
-        },
-    )?;
+    // File lengths come from the Store catalogue a window at a time, never from
+    // each changed file's root (#364).
+    let failure = |error| match error {
+        CommitError::History(error) => history(error),
+        CommitError::Storage(error) => args::storage_failure(error),
+        CommitError::Content { error, .. } => args::walk_failure(reader.take_failure(), error),
+        error => args::failed(format!("{error:?}")),
+    };
+    let (logical, directories) =
+        crate::store::changes::between(&reader, left_root, merged_root, known).map_err(failure)?;
+    crate::workspace::commit::hints::record_directory_bindings(&reader, catalog, &directories)
+        .map_err(failure)?;
     reader.leave();
     let base = match (left_side, right_side, rn) {
         (MergeSide::Main, _, _) => match ln {
@@ -689,64 +684,16 @@ pub fn publish(
     expected: Option<&str>,
     force: bool,
 ) -> Answer {
-    let commit = match at {
-        Some(at) => {
-            let node = resolve::commit(store, stack, at)?.node();
-            let name = branch.name.as_str();
-            match super::listing::held(store, name, branch_node(branch), node)? {
-                NodeId::Commit(commit) => commit,
-                NodeId::Layer(_) => {
-                    return Err(invalid(format!(
-                        "{at} is one of main's publications, which main already holds: --at takes a Commit of {name} (`layerfs commit list` lists them)"
-                    )))
-                }
-            }
-        }
-        None => branch.head_commit.ok_or_else(|| {
-            refuse(
-                "NoCommit",
-                format!("{} has no saved Commit to publish", branch.name.as_str()),
-                SdkValue::Null,
-            )
-        })?,
+    let checked = publication::check(store, stack, branch, at, expected, force)
+        .map_err(|error| args::before("publication", error))?;
+    let (commit, expected_base, published) = match checked {
+        Checked::Publish {
+            commit,
+            expected_base,
+            published,
+        } => (commit, expected_base, published),
+        Checked::Held(layer) => return Ok(up_to_date(layer)),
     };
-    let expected_base = match expected {
-        None => None,
-        Some(text) => match resolve::commit(store, stack, text)?.node() {
-            NodeId::Layer(layer) => Some(layer),
-            NodeId::Commit(_) => {
-                return Err(invalid(
-                    "expected names main's head, a publication of main, not a Branch's Commit",
-                ))
-            }
-        },
-    };
-    // A caller-named base is a strict compare-and-swap: main must still be
-    // the Layer the caller read. Without one, publishing is allowed while it
-    // cannot drop a Layer main gained since the Branch forked: main is still
-    // at the fork point, already holds this tree, or its head is this
-    // Branch's own earlier publication.
-    let refusal = match expected_base {
-        Some(expected) if stack.head_layer != expected => {
-            Some(moved_base(expected, stack.head_layer))
-        }
-        _ if !force && !safe_to_publish(store, stack, branch, commit)? => {
-            Some(skipped(branch, branch.base_layer, stack.head_layer))
-        }
-        _ => None,
-    };
-    if let Some(refusal) = refusal {
-        // A Commit already on main answers `UpToDate`, as `add_layer` would:
-        // repeating a publication after main moved on is not a stale one.
-        return match store
-            .history()
-            .published_layer(branch.id, commit)
-            .map_err(history)?
-        {
-            Some(layer) => Ok(up_to_date(layer)),
-            None => Err(refusal),
-        };
-    }
     // The stack head read here is checked in `add_layer`'s write transaction,
     // so a publication that lands between the check above and the write is
     // not overwritten: it is refused instead. `force` asks for the previous
@@ -759,11 +706,7 @@ pub fn publish(
         expected_stack_head: stack.head_layer,
         expected_branch_base: branch.base_layer,
     };
-    let outcome = if catalog
-        .published_layer(branch.id, commit)
-        .map_err(history)?
-        .is_some()
-    {
+    let outcome = if published {
         // Revalidate the stored publication without preparing another root.
         catalog.add_layer(&request)
     } else {
@@ -772,8 +715,11 @@ pub fn publish(
             stack,
             branch.name.as_str(),
         )?;
-        let root = publication_root(store, stack, commit)?;
-        let result = catalog.add_layer_with_root(&request, root.0);
+        let root = publication_root(store, stack, commit)
+            .map_err(|error| args::before("publication", error))?;
+        let held = admission.held()?;
+        let publisher = held.as_deref().unwrap_or(catalog);
+        let result = publisher.add_layer_with_root(&request, root.0);
         if result.is_ok() {
             admission.release()?;
         }
@@ -789,10 +735,12 @@ pub fn publish(
     Ok(match outcome {
         AddLayerOutcome::Added { layer } => {
             // The overwritten Layers, when there are any, are read after the
-            // publication, one page; `store.overwritten` pages the rest.
+            // publication, one page; `store.overwritten` pages the rest. Main
+            // has moved, so a failed read is not the call's answer: the page
+            // is empty and there is more, as `overwrote_count` says.
             let (overwrote, more) = match layer.overwrote_count {
                 0 => (Vec::new(), false),
-                _ => overwritten(store, layer.id, 0, 50)?,
+                _ => overwritten(store, layer.id, 0, 50).unwrap_or((Vec::new(), true)),
             };
             SdkValue::map([
                 ("kind", SdkValue::text("Added")),
@@ -845,12 +793,11 @@ fn publication_root(
     if before == after {
         return Ok(after);
     }
-    let storage = store.lend_producer().map_err(args::failed)?;
-    let save = storage.begin_save().map_err(args::failed)?;
+    let storage = store.lend_producer().map_err(args::storage_failure)?;
+    let save = storage.begin_save().map_err(args::storage_failure)?;
     let save = save.publishing_in_flights();
     let reader = store.ports(stack.scope);
-    let before = super::whiteout::derive_root(store, stack.id, &*reader, &save, previous, before)
-        .map_err(super::whiteout::refusal)?;
+    let before = super::whiteout::derive_side(store, stack.id, &reader, &save, previous, before)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(args::failed)?;
@@ -872,11 +819,8 @@ fn publication_root(
         })
     })
     .map_err(args::failed)?;
-    let stamped = stamped.map_err(|error| match scratch {
-        Some(failure) => args::merge_failure(failure),
-        None => args::content(error),
-    })?;
-    let saved = save.finish().map_err(args::failed)?;
+    let stamped = stamped.map_err(|error| step_failure(&save, &reader, None, scratch, error))?;
+    let saved = save.finish().map_err(args::storage_failure)?;
     store.note_save(&saved);
     Ok(stamped)
 }
@@ -887,86 +831,6 @@ fn up_to_date(layer: LayerId) -> SdkValue {
         ("kind", SdkValue::text("UpToDate")),
         ("layer", SdkValue::text(hex(layer.as_slice()))),
     ])
-}
-
-/// Whether publishing `commit` cannot drop a Layer `main` gained since the
-/// Branch forked: main is at the fork point, main's tree is already the
-/// Commit's (`NoChanges`), or its head is this Branch's own publication and
-/// the Commit contains that publication's source.
-fn safe_to_publish(
-    store: &Arc<Store>,
-    stack: &LayerStackRecord,
-    branch: &layerfs_history::BranchRecord,
-    commit: CommitId,
-) -> Result<bool, SdkRefusal> {
-    if stack.head_layer == branch.base_layer {
-        return Ok(true);
-    }
-    let head = args::layer(store, stack.head_layer)?;
-    let candidate = root(store, NodeId::Commit(commit))?;
-    if head.root == candidate {
-        return Ok(true);
-    }
-    if let Some(source) = head.source_commit {
-        if commit == source || candidate == root(store, NodeId::Commit(source))? {
-            return Ok(true);
-        }
-    }
-    if head.stack != stack.id || head.source_branch != Some(branch.id) {
-        return Ok(false);
-    }
-    let Some(source) = head.source_commit else {
-        return Ok(false);
-    };
-    if source == commit {
-        return Ok(true);
-    }
-    store
-        .history()
-        .is_ancestor(NodeId::Commit(source), NodeId::Commit(commit))
-        .map_err(history)
-}
-
-/// A refusal for a main that is not the Layer the caller expected.
-fn moved_base(expected: LayerId, actual: LayerId) -> SdkRefusal {
-    refuse(
-        "HeadMoved",
-        format!(
-            "main is at {}, not the expected {}; read main again and publish, or pass force to overwrite",
-            prefix(NodeId::Layer(actual)),
-            prefix(NodeId::Layer(expected)),
-        ),
-        SdkValue::map([
-            ("expectedBase", SdkValue::text(hex(expected.as_slice()))),
-            ("actualBase", SdkValue::text(hex(actual.as_slice()))),
-            ("head", SdkValue::text(hex(actual.as_slice()))),
-        ]),
-    )
-}
-
-/// The first 12 characters of a node's id: a prefix the calls take back.
-fn prefix(node: NodeId) -> String {
-    node_text(node)[..12].to_owned()
-}
-
-/// A refusal for a publication that would replace main's head with a tree
-/// that does not contain it.
-fn skipped(branch: &layerfs_history::BranchRecord, base: LayerId, head: LayerId) -> SdkRefusal {
-    refuse(
-        "HeadMoved",
-        format!(
-            "publishing {} would skip main's publication {}: its fork point is {}; merge main into {} and publish again, or pass force to overwrite",
-            branch.name.as_str(),
-            prefix(NodeId::Layer(head)),
-            prefix(NodeId::Layer(base)),
-            branch.name.as_str(),
-        ),
-        SdkValue::map([
-            ("expectedBase", SdkValue::text(hex(base.as_slice()))),
-            ("actualBase", SdkValue::text(hex(head.as_slice()))),
-            ("head", SdkValue::text(hex(head.as_slice()))),
-        ]),
-    )
 }
 
 /// Up to `limit` Layers `layer` overwrote after `position`, newest first, and

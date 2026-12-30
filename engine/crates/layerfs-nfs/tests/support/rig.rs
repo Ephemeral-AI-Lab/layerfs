@@ -194,12 +194,15 @@ impl Rig {
                 uid,
                 gid,
                 read_only,
+                #[cfg(windows)]
+                windows_client: false,
                 refuse_apple_double: true,
                 lookups_held: self.lookups_held,
                 cookies_held: self.cookies_held,
                 companion_spill_dir: Some(self.spill_dir("export")),
                 companion_resident_bytes: self.companion_resident_bytes,
                 companions_held: self.companions_held,
+                on_fence: None,
             },
         )
         .unwrap()
@@ -266,12 +269,15 @@ impl Rig {
                 uid,
                 gid,
                 read_only: true,
+                #[cfg(windows)]
+                windows_client: false,
                 refuse_apple_double: true,
                 lookups_held: self.lookups_held,
                 cookies_held: self.cookies_held,
                 companion_spill_dir: Some(self.spill_dir(&format!("view-{}", view.1.owner_id()))),
                 companion_resident_bytes: self.companion_resident_bytes,
                 companions_held: self.companions_held,
+                on_fence: None,
             },
         )
         .unwrap()

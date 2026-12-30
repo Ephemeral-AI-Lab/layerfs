@@ -10,7 +10,8 @@
 use super::{super::root, walk};
 use crate::lookup;
 use crate::store::{PortError, Store};
-use layerfs_content::compare::{memo::Memo, EntryFacts};
+use layerfs_content::compare::memo::Memo;
+use layerfs_content::filesystem::tree::entries::EntryFacts;
 use layerfs_content::filesystem::{
     name::path::PathName, tree::directory::read as directory, tree::pages::DirectoryRoot,
 };
@@ -67,12 +68,7 @@ impl Visibility {
         removals: root::Removals,
     ) -> Result<Self, SdkRefusal> {
         match removals {
-            Ok(Some((serial, markers))) => Ok(Self {
-                serial,
-                markers,
-                index: OnceLock::new(),
-                queries: AtomicUsize::new(0),
-            }),
+            Ok(Some((serial, markers))) => Ok(Self::from_markers(serial, markers)),
             Ok(None) => Self::for_stack(store, stack.id, snap.serial),
             Err(error) if unsupported(&error) => Self::for_stack(store, stack.id, snap.serial),
             Err(error) => Err(lookup::published(error)),
@@ -83,12 +79,7 @@ impl Visibility {
     pub fn for_snap(store: &Arc<Store>, snap: &root::Snap) -> Result<Self, SdkRefusal> {
         match Self::stack_of(store, snap.node)? {
             Some(stack) => Self::for_stack(store, stack, snap.serial),
-            None => Ok(Self {
-                serial: snap.serial,
-                markers: Vec::new(),
-                index: OnceLock::new(),
-                queries: AtomicUsize::new(0),
-            }),
+            None => Ok(Self::from_markers(snap.serial, Vec::new())),
         }
     }
 
@@ -96,12 +87,7 @@ impl Visibility {
     pub fn for_node(store: &Arc<Store>, node: NodeId) -> Result<Self, SdkRefusal> {
         match Self::stack_of(store, node)? {
             Some(stack) => Self::for_stack(store, stack, Self::node_serial(store, node)?),
-            None => Ok(Self {
-                serial: 0,
-                markers: Vec::new(),
-                index: OnceLock::new(),
-                queries: AtomicUsize::new(0),
-            }),
+            None => Ok(Self::from_markers(0, Vec::new())),
         }
     }
 
@@ -127,12 +113,7 @@ impl Visibility {
             Err(error) if unsupported(&error) => Vec::new(),
             Err(error) => return Err(lookup::published(error)),
         };
-        Ok(Self {
-            serial,
-            markers,
-            index: OnceLock::new(),
-            queries: AtomicUsize::new(0),
-        })
+        Ok(Self::from_markers(serial, markers))
     }
 
     /// The filter over markers and a node position the caller already holds,
@@ -245,6 +226,9 @@ impl Visibility {
         dir: &str,
         entry: Option<&EntryFacts>,
     ) -> Result<i64, SdkRefusal> {
+        if self.markers.is_empty() {
+            return Ok(0);
+        }
         let Some(entry) = entry.filter(|entry| entry.value.kind == InodeKind::Directory) else {
             return Ok(0);
         };
@@ -301,20 +285,15 @@ impl Visibility {
         }
         let root = path.trim_start_matches('/');
         let mut found: BTreeSet<String> = BTreeSet::new();
-        let mut walked: Vec<String> = Vec::new();
+        let mut walked: Vec<&str> = Vec::new();
         for marker in &self.markers {
             let Ok(relative) = std::str::from_utf8(&marker.path) else {
                 continue;
             };
-            if relative.is_empty() {
+            if relative.is_empty() || (!root.is_empty() && !governs(root, relative)) {
                 continue;
             }
-            if Self::under(root, relative).is_none() {
-                continue;
-            }
-            if walked.iter().any(|hidden| {
-                layerfs_history::catalog::path::governs(hidden.as_bytes(), relative.as_bytes())
-            }) {
+            if walked.iter().any(|hidden| governs(hidden, relative)) {
                 // Already counted when the governing hidden directory was walked.
                 continue;
             }
@@ -336,7 +315,7 @@ impl Visibility {
                 // governing frontier and are glob results whenever the pattern
                 // reaches them, so walk the hidden subtree and count each
                 // match; `found` deduplicates a marker on a descendant.
-                walked.push(relative.to_owned());
+                walked.push(relative);
                 walk::walk_excluding(
                     Memo::new(pages),
                     snap,
@@ -356,18 +335,10 @@ impl Visibility {
         }
         Ok(found.len() as i64)
     }
+}
 
-    /// The path `relative` within the query root `root` (both without a
-    /// leading `/`; an empty root is the whole tree), or `None` outside it.
-    fn under<'p>(root: &str, relative: &'p str) -> Option<&'p str> {
-        if root.is_empty() || relative == root {
-            Some(relative)
-        } else {
-            relative
-                .strip_prefix(root)
-                .and_then(|rest| rest.strip_prefix('/'))
-        }
-    }
+fn governs(marker: &str, path: &str) -> bool {
+    layerfs_history::catalog::path::governs(marker.as_bytes(), path.as_bytes())
 }
 
 /// The entry at `path`, the call's one path walk (#818 R3): strict, through

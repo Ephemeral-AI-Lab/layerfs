@@ -1,13 +1,11 @@
 //! A running command's record (compute-plane 2.0 §5.2, D-10):
 //! `<sandbox folder>/workspace/<workspace id>/exec/<exec id>.json`, beside
 //! the Workspace's own record `workspace/<workspace id>.json`, on the side
-//! that keeps that record (the home on `native` and for a Sandbox it reaches
-//! directly, a worker's root on every other machine).
+//! that keeps that record (the home on `native`, a worker's root elsewhere).
 //!
 //! `{ v, id, workspace, path, name, owner, route, stop, started, tag?,
 //! program?, caller?, cancel?, detached? }`: its owner process (pid, kernel start time,
-//! boot, as an `op` names its owner), its route (`local`, or `machine:<name>`
-//! when the command runs in that machine's worker), its stop handle
+//! boot, as an `op` names its owner), its route (`local`), its stop handle
 //! (`{ cgroup: { path } }` or `{ group: { pgid, leader } }`, null until
 //! known), the log tag of the call that started it and the program its
 //! command starts with ([`program`]; each written only when there is one,
@@ -35,9 +33,6 @@ type Result<T> = std::result::Result<T, SdkRefusal>;
 pub enum Route {
     /// In this record's side's own kernel.
     Local,
-    /// In machine `name`'s worker (a Sandbox whose daemon the home reaches
-    /// directly, #535 G4): a cancel travels in `sandbox.host` (D-11).
-    Machine(String),
 }
 
 /// One running command's record.
@@ -183,27 +178,20 @@ impl ExecRecord {
 
     /// Whether this record names a command that is still active: either a
     /// foreground exec whose owner still runs, or a `detached` exec whose
-    /// local stop handle still has running descendants (or whose route is a
-    /// machine worker, until cancel, forced unmount or Sandbox removal settles
-    /// it there).
+    /// stop handle still has running descendants.
     pub fn active(&self) -> bool {
         if !self.detached {
             return self.owned();
         }
-        match (&self.route, &self.stop) {
-            (Route::Local, Some(handle)) => crate::runtime::stop::running(handle).unwrap_or(true),
-            (Route::Local, None) => false,
-            (Route::Machine(_), _) => true,
-        }
+        self.stop
+            .as_ref()
+            .is_some_and(|handle| crate::runtime::stop::running(handle).unwrap_or(true))
     }
 
     /// The record as written.
     pub fn encode(&self) -> SdkValue {
         let text = |text: &str| SdkValue::text(text);
-        let route = match &self.route {
-            Route::Local => "local".to_owned(),
-            Route::Machine(name) => format!("machine:{name}"),
-        };
+        let route = "local".to_owned();
         let mut fields = vec![
             ("id", text(&self.id)),
             ("workspace", text(&self.workspace)),
@@ -238,7 +226,7 @@ impl ExecRecord {
         let text = |name: &str| value.get_text(name).map(str::to_owned);
         let route = match value.get_text("route")? {
             "local" => Route::Local,
-            other => Route::Machine(other.strip_prefix("machine:")?.to_owned()),
+            _ => return None,
         };
         Some(Self {
             id: text("id")?,
@@ -258,7 +246,7 @@ impl ExecRecord {
     }
 }
 
-/// A stop handle as a record (and a worker's `exec_started` event) writes it.
+/// Encodes a stop handle for a record.
 pub fn stop_value(stop: &Stop) -> SdkValue {
     match stop {
         Stop::Cgroup { path } => SdkValue::map([(
@@ -336,7 +324,7 @@ pub fn listed(dir: &Path, workspace: Option<&str>) -> Result<Vec<(PathBuf, ExecR
 
 /// The commands still running in Sandbox folder `dir`, oldest first: every
 /// record active by [`ExecRecord::active`] (its owner process runs, or a
-/// `detached` record with live descendants or a `machine` route), the rule
+/// `detached` record with live descendants), the rule
 /// `sandbox.remove` and `workspace.unmount` refuse `Busy` by
 /// ([`super::cancel::settle`]). An ended stale/detached record is left out and
 /// left alone: this is a read, and the next cancel, settle, unmount or close
@@ -394,16 +382,8 @@ pub struct Running {
 impl Running {
     /// Records `record` new. A live record of the same id is the same
     /// command id running: refused `Exists`. A stale one (its owner gone)
-    /// is ended first and replaced ([`super::cancel::stale`]); one whose
-    /// command runs on a machine is ended in its worker through `remote`
-    /// ([`super::cancel::stale_remote`]), and while that end is not
-    /// confirmed its id stays taken: refused `Exists`.
-    pub fn start(
-        dir: &Path,
-        sandbox: &str,
-        record: &ExecRecord,
-        remote: &mut super::super::exec::settle::Remote<'_>,
-    ) -> Result<Self> {
+    /// is ended first and replaced ([`super::cancel::stale`]).
+    pub fn start(dir: &Path, sandbox: &str, record: &ExecRecord) -> Result<Self> {
         let path = file(dir, &record.workspace, &record.id);
         let exists = |why: &str| {
             refused(
@@ -416,39 +396,12 @@ impl Running {
                 ),
             )
         };
-        let mut lock = lock_in(dir, sandbox)?;
+        let lock = lock_in(dir, sandbox)?;
         if let Some(found) = read(&path)? {
-            if found.detached {
-                if found.active() {
-                    return Err(exists("already runs a command with"));
-                }
-                if let Some(handle) = &found.stop {
-                    crate::runtime::stop::release(handle);
-                }
-                remove(&path)?;
-            } else {
-                match (found.owned(), &found.route) {
-                    (true, _) => return Err(exists("already runs a command with")),
-                    (false, Route::Local) => {
-                        super::super::exec::settle::stale(dir, &path, &found)?;
-                    }
-                    (false, Route::Machine(_)) => {
-                        let claimed = super::super::exec::settle::claim(&path, &found)?;
-                        drop(lock);
-                        let pair = (&found, &claimed);
-                        let ended = super::super::exec::settle::stale_remote(
-                            dir, sandbox, &path, pair, remote,
-                        )?;
-                        if ended == super::super::exec::settle::Outcome::Unknown {
-                            return Err(exists("has a stale command, not confirmed ended, with"));
-                        }
-                        lock = lock_in(dir, sandbox)?;
-                        if read(&path)?.is_some() {
-                            return Err(exists("already runs a command with"));
-                        }
-                    }
-                }
+            if found.active() {
+                return Err(exists("already runs a command with"));
             }
+            crate::exec::settle::reap_inactive(dir, &path, &found)?;
         }
         let mut record = record.clone();
         record.cancel = crate::exec::pending::consume(&path)?.or(record.cancel);
@@ -493,10 +446,8 @@ impl Running {
     }
 
     /// Completes the record once the root command ended. When `keep_detached`
-    /// is true and either a stop handle is known or the route is a machine
-    /// worker (whose cancel derives its stop handle from the workspace and exec
-    /// ids, even if the reply was lost before `exec_started` or raced an early
-    /// cancel), keeps the record marked `detached` (even if a cancel previously
+    /// is true and a stop handle is known, keeps the record marked `detached`
+    /// (even if a cancel previously
     /// marked it, so an unconfirmed or raced cancel never drops custody of live
     /// descendants) so a later `workspace.cancel`, `workspace.unmount`, or
     /// `sandbox.remove` can still end lingering descendants; otherwise removes
@@ -508,7 +459,7 @@ impl Running {
             return Ok(false);
         };
         let cancelled = record.cancel.is_some();
-        if keep_detached && (record.stop.is_some() || matches!(record.route, Route::Machine(_))) {
+        if keep_detached && record.stop.is_some() {
             record.detached = true;
             write_entity(&self.path, &record.encode())?;
         } else {

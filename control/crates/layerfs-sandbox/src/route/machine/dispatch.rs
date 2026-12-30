@@ -35,6 +35,11 @@ pub fn call(
         Call::Create { platform, place } => {
             crate::lifecycle::serve::create(&host, platform.as_deref(), place.as_ref())
         }
+        Call::CloseClaim(_) => {
+            let directory = crate::record::discovery::sandbox_dir(&host)?;
+            let turn = crate::record::discovery::guard(&directory)?;
+            unclosing_held(host, call, &turn)
+        }
         Call::Close { force, held } => {
             crate::lifecycle::serve::close(&host, force, held.as_deref().unwrap_or_default(), drain)
         }
@@ -59,11 +64,95 @@ pub fn unclosing(host: Host, call: Call) -> Outcome {
     self::call(host, call, &Unclosing)
 }
 
-/// The drain [`unclosing`] passes, which no Close ever reaches.
+/// [`unclosing`] for a native create whose caller already owns `turn`.
+#[doc(hidden)]
+pub fn unclosing_held(
+    host: Host,
+    call: Call,
+    turn: &layerfs_store::data::project::record::discovery::Guard,
+) -> Outcome {
+    checked(&host.message)?;
+    match call {
+        Call::Create { platform, place } => {
+            let directory = crate::record::discovery::sandbox_dir(&host)?;
+            crate::lifecycle::serve::create_held(
+                &host,
+                platform.as_deref(),
+                place.as_ref(),
+                &directory,
+                turn,
+            )
+        }
+        Call::CloseClaim(generation) => {
+            let directory = crate::record::discovery::sandbox_dir(&host)?;
+            if let Some(old) = crate::record::SandboxRecord::read_in(&directory, host.sandbox()?)? {
+                if generation.is_empty()
+                    || old.generation() != Some(generation.as_str())
+                    || !old.current()
+                    || old.retired()
+                    || old.id().is_some()
+                    || old
+                        .daemon()
+                        .and_then(crate::record::reopen::unread)
+                        .is_some()
+                {
+                    return Err(refused(
+                        "Busy",
+                        "the previous Sandbox runtime cannot be identified",
+                    ));
+                }
+            }
+            match crate::lifecycle::serve::close_held(
+                &host,
+                false,
+                &[],
+                &Unclosing,
+                &directory,
+                turn,
+            ) {
+                // A daemon lookup can also say NoSuchSandbox. Only absence
+                // of the Sandbox folder under this turn proves it is gone.
+                Err(why) if why.code == "NoSuchSandbox" => {
+                    if directory
+                        .try_exists()
+                        .map_err(layerfs_home::reply::outcome::failed)?
+                    {
+                        return Err(refused(
+                            "Busy",
+                            format!("the previous runtime may still be running: {}", why.message),
+                        ));
+                    }
+                    Ok(layerfs_home::disk::with_field(
+                        why.detail,
+                        "kind",
+                        SdkValue::text("Closed"),
+                    ))
+                }
+                result => result,
+            }
+        }
+        Call::Close {
+            force: true,
+            held: None,
+        } => {
+            let directory = crate::record::discovery::sandbox_dir(&host)?;
+            crate::lifecycle::force_remove::close_held(&host, &[], &directory, turn)
+        }
+        _ => unclosing(host, call),
+    }
+}
+
+/// No Workspace can reach this drain. Claim cleanup refuses active mounts.
 struct Unclosing;
 
 impl crate::lifecycle::serve::WorkspaceDrain for Unclosing {
-    fn drain(&self, _host: &Host, _path: &str) {}
+    fn drain(
+        &self,
+        _host: &Host,
+        _path: &str,
+        _turn: &layerfs_store::data::project::record::discovery::Guard,
+    ) {
+    }
 }
 
 /// `sandbox.list_workspaces`: the daemons' read model without its history

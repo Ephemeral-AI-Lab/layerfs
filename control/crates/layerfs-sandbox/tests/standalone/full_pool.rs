@@ -26,12 +26,13 @@ use layerfs_protocol::{
 };
 use layerfs_sandbox::internal::{workspace, Control};
 use layerfs_sandbox::route::daemon::channel::operator;
-use layerfs_sandbox::route::daemon::channel::pool::{Controls, Dial, Heard};
+use layerfs_sandbox::route::daemon::channel::pool::{Controls, Dial};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -61,6 +62,10 @@ struct Daemon {
 
 impl Daemon {
     fn start(label: &str) -> Self {
+        Self::with_slots(label, SLOTS)
+    }
+
+    fn with_slots(label: &str, slots: u16) -> Self {
         let fixture = support::Fixture::new(label, None);
         fs::set_permissions(&fixture.directory, fs::Permissions::from_mode(0o700)).unwrap();
         let within = |name: &str| fixture.directory.join(name).to_str().unwrap().to_owned();
@@ -75,7 +80,7 @@ impl Daemon {
             command_uid: 65534,
             command_gid: 65534,
             limits: DaemonLimits {
-                connections: SLOTS,
+                connections: slots,
                 handshake_ms: 5_000,
                 idle_ttl_ms: 60_000,
                 request_deadline_ms: 60_000,
@@ -223,6 +228,7 @@ fn a_caller_waits_for_an_ordinary_slot_and_is_then_served_whole() {
 }
 
 #[test]
+#[ignore = "load: tools/run_tests.py load"]
 fn many_callers_at_once_are_all_served() {
     let daemon = Daemon::start("full-pool-many");
     let start = std::sync::Arc::new(std::sync::Barrier::new(12));
@@ -231,13 +237,7 @@ fn many_callers_at_once_are_all_served() {
             let (dial, token, start) = (daemon.dial.clone(), daemon.token, start.clone());
             thread::spawn(move || {
                 start.wait();
-                // as a process does: one look first, whose connection it
-                // keeps when it can
-                let mut control = match dial.hello_kept(WAIT) {
-                    (Heard::Answered(_), Some(control)) => control,
-                    (Heard::Answered(_), None) => dial.open_waiting(WAIT).unwrap(),
-                    (heard, _) => panic!("{heard:?}"),
-                };
+                let mut control = dial.open_waiting(WAIT).unwrap();
                 for _ in 0..8 {
                     workspace(&mut control).status(token).unwrap();
                 }
@@ -295,9 +295,7 @@ fn the_capacity_read_is_answered_on_the_reserved_slot() {
     let held = daemon.fill();
     let (mut control, fence) = daemon.dial.open_within(WAIT).unwrap();
     let model = operator::call(&mut control, OPERATION, SdkValue::Null).unwrap();
-    let running = model
-        .get("admission")
-        .and_then(|a| a.get_int("pool_running"));
+    let running = model.get_int("open");
     assert_eq!(running, Some(i64::from(SLOTS)), "{model:?}");
     drop((fence, control, held));
     daemon.stop();
@@ -322,5 +320,102 @@ fn a_daemon_that_dies_ends_the_wait() {
     assert!(!refusal.detail.get_bool("attempted"), "{refusal:?}");
     assert!(ended.saturating_duration_since(died) < Duration::from_secs(5));
     drop(held);
+    daemon.stop();
+}
+
+/// Ends the busy threads of a scope however it is left: a panic too.
+struct Ends<'a>(&'a AtomicBool);
+impl Drop for Ends<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn recovery_reaches_revocation_while_pool_and_daemon_are_full() {
+    use layerfs_sandbox::lifecycle::serve::DAEMON_CONNECTIONS;
+    use layerfs_sandbox::route::daemon::channel::pool::CONNECTIONS;
+
+    let daemon = Daemon::with_slots("full-pool-revoke", DAEMON_CONNECTIONS);
+    let controls = Controls::new(None, daemon.dial.clone());
+    let lent: Vec<_> = (0..CONNECTIONS).map(|_| controls.lend().unwrap()).collect();
+    let held: Vec<_> = (CONNECTIONS..usize::from(DAEMON_CONNECTIONS))
+        .map(|_| daemon.dial.open_waiting(WAIT).unwrap())
+        .collect();
+    let busy = controls.lend_within(SHORT).err().unwrap();
+    assert_eq!(busy.code, "Busy");
+
+    // A competing recovery caller gets a before-effect refusal.
+    let (mut probe, fence) = daemon.dial.open_within(WAIT).unwrap();
+    let busy = controls
+        .dial()
+        .recovery(SHORT, |_| panic!("no reserved slot"))
+        .unwrap_err();
+    not_attempted(&busy);
+    let model = operator::call(&mut probe, OPERATION, SdkValue::Null).unwrap();
+    assert_eq!(model.get_int("open"), Some(32));
+    assert_eq!(model.get_int("limit"), Some(32));
+    // Only the daemon's close says that the slot is free again.
+    assert!(probe.call(Request::EndSession).is_err());
+    drop((probe, fence));
+
+    let token = daemon.token;
+    // An unmount asks for the slot twice, the second time at once. On busy
+    // CPUs a daemon that closes first is seen with its slot still taken.
+    let dialing = AtomicBool::new(true);
+    let refused = thread::scope(|scope| {
+        let _ends = Ends(&dialing);
+        for _ in 0..thread::available_parallelism().unwrap().get() {
+            scope.spawn(|| {
+                while dialing.load(Ordering::Relaxed) {
+                    std::hint::spin_loop();
+                }
+            });
+        }
+        let dial = || (controls.dial()).recovery(WAIT, |c| workspace(c).status(token));
+        (0..100)
+            .filter(|_| match dial() {
+                Ok(status) => status.is_err(),
+                Err(refusal) => {
+                    not_attempted(&refusal);
+                    true
+                }
+            })
+            .count()
+    });
+    assert_eq!(refused, 0, "of 100 dials, each right after a close");
+    let ticket = controls
+        .dial()
+        .recovery(WAIT, |control| workspace(control).revoke_for_unmount(token))
+        .unwrap()
+        .unwrap();
+    let reply = controls
+        .dial()
+        .recovery(WAIT, |control| {
+            control.call(Request::DetachRevoked(token, ticket))
+        })
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(reply, Reply::UnmountPending(id, _) if id == token),
+        "{reply:?}"
+    );
+    drop((lent, held));
+    daemon.stop();
+}
+
+#[test]
+fn abandoned_reserved_hello_cannot_hold_recovery_open() {
+    let daemon = Daemon::start("full-pool-expire");
+    let held = daemon.fill();
+    let (mut probe, fence) = daemon.dial.open_within(WAIT).unwrap();
+    thread::sleep(Duration::from_secs(6));
+    assert!(probe.call(Request::Status(daemon.token)).is_err());
+    let status = daemon
+        .dial
+        .recovery(WAIT, |control| workspace(control).status(daemon.token))
+        .unwrap();
+    status.unwrap();
+    drop((probe, fence, held));
     daemon.stop();
 }

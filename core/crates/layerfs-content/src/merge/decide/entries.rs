@@ -12,12 +12,13 @@ use crate::compare::bytes::same_content;
 use crate::compare::text::{
     as_text, MAXIMUM_MERGE_TEXT_BYTES, MAXIMUM_MERGE_TEXT_LINES, MAXIMUM_TEXT_BYTES,
 };
-use crate::compare::tree::{EntryFacts, TreeTable};
 use crate::error::{ContentError, ContentResult};
+use crate::filesystem::limits::{MAXIMUM_PATH_BYTES, MAXIMUM_PATH_COMPONENTS};
 use crate::filesystem::name::path::PathName;
 use crate::filesystem::root::FilesystemRootId;
 use crate::filesystem::tree::attribute::{read_portable, AttributeReadWork};
 use crate::filesystem::tree::directory::read::lookup;
+use crate::filesystem::tree::entries::{EntryFacts, TreeTable};
 use crate::filesystem::tree::pages::DirectoryRoot;
 use crate::merge::rule::lww::{Rule, Rules};
 use crate::merge::{Conflict, ConflictKind, LwwDecision};
@@ -83,20 +84,57 @@ impl<'r> Resolver<'r> {
     }
 
     /// The entry at `path` in one tree.
+    ///
+    /// A loop walks the names down, from the nearest folder already asked
+    /// for, and caches each one, absent ones too: a climb from a deleted file
+    /// asks for all of them. An `%include` of `/.lww` can name a path past any
+    /// bound, whose names must cost no stack and no cached path each (#1684):
+    /// it is walked from the root and ends at the first name absent.
     pub(crate) fn entry(&mut self, side: usize, path: &str) -> ContentResult<Option<EntryFacts>> {
         if let Some(hit) = self.cache[side].get(path) {
             return Ok(*hit);
         }
+        if path == "/" {
+            return self.bound(side, None, path);
+        }
+        let within = path.len() <= MAXIMUM_PATH_BYTES
+            && path.matches('/').count() <= MAXIMUM_PATH_COMPONENTS;
+        let mut known = if within { split(path).0 } else { "/" };
+        while known != "/" && !self.cache[side].contains_key(known) {
+            known = split(known).0;
+        }
+        let mut found = self.entry(side, known)?;
+        let walked = known.trim_end_matches('/').len();
+        for (end, _) in path.match_indices('/').filter(|(at, _)| *at > walked) {
+            if found.is_none() && !within {
+                break;
+            }
+            let folder = &path[..end];
+            found = match self.cache[side].get(folder) {
+                Some(hit) => *hit,
+                None => self.bound(side, found, folder)?,
+            };
+        }
+        self.bound(side, found, path)
+    }
+
+    /// What the last name of `path` binds in `dir`, the entry of its parent;
+    /// `/` is the root. The answer is cached.
+    fn bound(
+        &mut self,
+        side: usize,
+        dir: Option<EntryFacts>,
+        path: &str,
+    ) -> ContentResult<Option<EntryFacts>> {
         let tree = self.trees[side];
         let serial = if path == "/" {
             Some(tree.root_serial())
         } else {
-            let (parent, name) = split(path);
-            match self.entry(side, parent)? {
+            match dir {
                 Some(dir) if dir.value.kind == InodeKind::Directory => lookup(
                     self.reader,
                     DirectoryRoot(dir.value.content_root),
-                    &PathName::new(name)?,
+                    &PathName::new(split(path).1)?,
                 )?,
                 _ => None,
             }
@@ -407,7 +445,11 @@ impl<'a> Decider<'a> {
                     return Ok(Pick::Take(like));
                 }
             };
-            let merged = merge3(&base_text, &ot, &tt, self.labels);
+            let Some(merged) = merge3(&base_text, &ot, &tt, self.labels) else {
+                self.conflicts
+                    .push(conflict(ConflictKind::TooLarge, Vec::new()));
+                return Ok(Pick::Take(like));
+            };
             // The inputs are freed before the merged bytes are written.
             drop((base_text, ot, tt));
             if !merged.hunks.is_empty() {

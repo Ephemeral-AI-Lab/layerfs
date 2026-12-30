@@ -45,10 +45,6 @@ postgres = "=0.19.14"
 layerfs-os = { path = "../../../engine/crates/layerfs-os" }
 
 [[test]]
-name = "exec_cancel_forwarded"
-path = "tests/standalone/exec_cancel_forwarded.rs"
-
-[[test]]
 name = "disabled_platforms"
 path = "tests/standalone/disabled_platforms.rs"
 

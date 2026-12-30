@@ -10,7 +10,7 @@ pub use super::gc::mark::history::{KeptHistory, KeptNode, KeptNodeId};
 pub use super::gc::mark::objects::GcTuple;
 pub(crate) use super::gc::mark::objects::{live_heads_digest_in, mark_gc_reached, Reach};
 pub use super::gc::mark::objects::{KeptObjects, KeptWaste, MarkResult};
-pub(crate) use super::gc::spill::sort as spill;
+pub(crate) use super::storage::spill::sort as spill;
 pub use graph::fused::{Committer, Fused, FIXED_ROWS};
 pub use index::hints::HINT_BATCH_ROWS;
 pub(crate) use lineage::backfill::backfill_lineage;

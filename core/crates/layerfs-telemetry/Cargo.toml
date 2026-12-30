@@ -5,24 +5,3 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-
-[features]
-default = []
-platform = ["dep:libproc", "dep:nix"]
-[target.'cfg(target_os = "macos")'.dependencies]
-libproc = { version = "=0.14.11", optional = true }
-nix = { version = "=0.31.3", features = ["resource"], optional = true }
-[target.'cfg(unix)'.dependencies]
-nix = { version = "=0.31.3", features = ["feature", "poll", "fs"], optional = true }
-
-[[test]]
-name = "off_allocations"
-path = "tests/standalone/off_allocations.rs"
-
-[[test]]
-name = "owned_allocations"
-path = "tests/standalone/owned_allocations.rs"
-
-[[test]]
-name = "platform"
-path = "tests/standalone/platform.rs"

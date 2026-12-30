@@ -13,7 +13,7 @@ use layerfs_overlay::DirectoryEntry;
 use layerfs_vfs::{CapturedNamespaceAttempt, WorkspaceError};
 use oracle::value;
 use producer::{
-    build_taken, construct, drain, evidence, look, record, release, retained, slots, take,
+    build_taken, construct, drain, evidence, look, record, release, retained, slots, take, unlook,
     Counting, Drive, Perturbed, Slot, Taken, CONTEXT, HEADER, VALUE,
 };
 
@@ -181,7 +181,7 @@ fn a_name_under_a_parent_created_and_removed_in_the_capture_is_dropped() {
     assert!(log.points.iter().all(|point| point.parent != ghost));
     drop(log);
     built.release(&b);
-    b.overlay.release_lookup(held).unwrap();
+    unlook(&b, held);
 }
 
 #[test]

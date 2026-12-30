@@ -9,7 +9,7 @@ use layerfs_persistence::SqliteAcquisitionSchema;
 use layerfs_persistence::{PersistenceConfig, SqliteHandles, SqlitePersistenceProfile};
 use layerfs_storage::StoragePolicy;
 use support::*;
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 #[test]
 fn an_unsupported_platform_refuses_the_store_before_any_file_exists() {
     use layerfs_storage::port::PersistenceError;

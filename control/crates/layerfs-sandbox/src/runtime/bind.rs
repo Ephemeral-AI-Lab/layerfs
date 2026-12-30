@@ -2,8 +2,11 @@
 //! root's whole `store/` folder (records layout 4), read-write at
 //! [`crate::SANDBOX_STORE`], so the daemon of every sqlite Store on this
 //! side finds its file there; a PostgreSQL Store's daemon uses none of it.
+#[cfg(unix)]
 use crate::RuntimeError;
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
+#[cfg(unix)]
+use std::path::{Component, Path};
 
 /// One host directory, seen inside a Sandbox at `guest`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -16,6 +19,7 @@ pub struct Bind {
     pub read_write: bool,
 }
 
+#[cfg(unix)]
 impl Bind {
     /// The Stores' bind: the side root's `store/` folder `stores`, whose
     /// `<name>/store.sqlite` is sqlite Store `<name>`'s file, read-write at

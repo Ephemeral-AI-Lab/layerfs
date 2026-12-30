@@ -5,17 +5,19 @@
 //! [`StoreKind`]; no caller compares a record's `kind` text, and no caller
 //! reads or writes a Store record's fields but through [`StoreRecord`].
 use crate::admin::record::intent;
+#[cfg(unix)]
 use crate::backup::copy::link::StoreLink;
+use crate::Result;
 use layerfs_home::disk::{self, paths, read_record, with_field, write_entity};
 use layerfs_home::lock::entity::{self, EntityLock};
-use layerfs_home::record::intent::{self as op, Op, Standing};
+use layerfs_home::record::intent::{self as op, Op};
 use layerfs_home::reply::outcome::shell_word;
-use layerfs_home::reply::outcome::{failed, refused, with_fix, with_next};
-use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+#[cfg(unix)]
+use layerfs_home::reply::outcome::{conflict, exists};
+use layerfs_home::reply::outcome::{failed, in_use, invalid_input, not_found, with_fix, with_next};
+use layerfs_protocol::sdk::SdkValue;
 pub use layerfs_protocol::StoreKind;
 use std::path::Path;
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// The record field of a PostgreSQL Store's [`StoreRecord::login_revision`].
 const LOGIN_REVISION: &str = "login_revision";
@@ -26,12 +28,10 @@ const DIAL_REVISION: &str = "dial_revision";
 /// The kind a Store record names; a record with no `kind`, or any other
 /// text, is refused, never read as sqlite.
 pub fn kind_of(record: &SdkValue) -> Result<StoreKind> {
-    match record.get("kind") {
-        Some(SdkValue::Text(text)) => {
-            StoreKind::parse(text).ok_or_else(|| refused("InvalidInput", "Store record kind"))
-        }
-        _ => Err(refused("InvalidInput", "Store record kind")),
-    }
+    record
+        .get_text("kind")
+        .and_then(StoreKind::parse)
+        .ok_or_else(|| invalid_input("Store record kind"))
 }
 
 /// A PostgreSQL Store's server, as its record names it (no password: the
@@ -86,7 +86,7 @@ impl StoreRef {
                         })?
                         .to_owned(),
                     Some(SdkValue::Text(machine)) => machine.clone(),
-                    Some(_) => return Err(unread(refused("InvalidInput", "Store record machine"))),
+                    Some(_) => return Err(unread(invalid_input("Store record machine"))),
                 },
                 name,
             },
@@ -111,17 +111,16 @@ impl StoreRef {
     pub fn machine(&self) -> Result<&str> {
         match self {
             Self::Sqlite { machine, .. } => Ok(machine),
-            Self::Postgres { name, .. } => Err(refused(
-                "InvalidInput",
-                format!("Store {name} is a PostgreSQL database; it is on no machine"),
-            )),
+            Self::Postgres { name, .. } => Err(invalid_input(format!(
+                "Store {name} is a PostgreSQL database; it is on no machine"
+            ))),
         }
     }
 }
 
 /// A field a step needs, refused as a malformed Store record when absent.
 pub fn required(field: Option<String>, key: &str) -> Result<String> {
-    field.ok_or_else(|| refused("InvalidInput", format!("Store record {key}")))
+    field.ok_or_else(|| invalid_input(format!("Store record {key}")))
 }
 
 /// One Store's record as read: its fields in their written order, kept
@@ -156,41 +155,23 @@ pub fn lock_stoppable(
     take_lock(home, name, entity::WAIT, stop)
 }
 
-/// [`lock`] for a record write that follows a run which goes on whatever
-/// the record says (N9): a free lock is taken at once, even with `stop`
-/// raised, so it is always written (S2, B5); a held one is waited for as
-/// [`lock_stoppable`] waits, `Stopped` at once when `stop` is raised.
-pub fn lock_following(
-    home: &Path,
-    name: &str,
-    stop: &std::sync::atomic::AtomicBool,
-) -> Result<EntityLock> {
-    match take_lock(home, name, std::time::Duration::ZERO, None) {
-        Err(error) if error.code == "Unavailable" => {
-            take_lock(home, name, entity::WAIT, Some(stop))
-        }
-        taken => taken,
-    }
-}
-
 /// The machine Store `name` lives on when its record exists and names a sqlite Store.
 pub fn sqlite_machine(home: &Path, name: &str) -> Option<String> {
-    if layerfs_home::names::StoreName::parse(name).is_err() {
-        return None;
-    }
+    layerfs_home::names::StoreName::parse(name).ok()?;
     StoreRecord::read(home, name)
-        .ok()
-        .flatten()
-        .and_then(|record| record.sqlite_machine().map(str::to_owned))
+        .ok()??
+        .sqlite_machine()
+        .map(str::to_owned)
 }
 
+#[cfg(unix)]
 /// A management slot must be available for other work while a record is held.
 pub(crate) fn lock_for_host_close(home: &Path, name: &str) -> Result<EntityLock> {
     take_lock(home, name, std::time::Duration::ZERO, None).map_err(|error| {
         if error.code != "Unavailable" {
             return error;
         }
-        let error = refused("InUse", format!("Store {name}'s record lock is held"));
+        let error = in_use(format!("Store {name}'s record lock is held"));
         let error = with_next(error, "store", SdkValue::text(name));
         with_next(error, "state", SdkValue::text("record-locked"))
     })
@@ -204,7 +185,7 @@ fn take_lock(
 ) -> Result<EntityLock> {
     let dir = paths::store_dir(home, name);
     if !dir.is_dir() {
-        return Err(refused("NotFound", format!("no Store named {name}")));
+        return Err(not_found(format!("no Store named {name}")));
     }
     let held = format!("Store {name}'s lock was held");
     let wait = crate::admin::stage::lock_wait(wait);
@@ -268,6 +249,16 @@ pub fn profile(record: &StoreRecord) -> Option<&str> {
     }
 }
 
+pub(super) fn text_items(value: Option<&SdkValue>) -> impl Iterator<Item = &str> {
+    let items: &[_] = match value {
+        Some(SdkValue::List(items)) => items,
+        _ => &[],
+    };
+    items.iter().filter_map(|item| match item {
+        SdkValue::Text(s) => Some(s.as_str()),
+        _ => None,
+    })
+}
 impl StoreRecord {
     /// Store `name`'s record `value`, as read.
     pub fn from_record(name: &str, value: SdkValue) -> Self {
@@ -302,7 +293,7 @@ impl StoreRecord {
     /// `NotFound`.
     pub fn of(home: &Path, name: &str) -> Result<Self> {
         layerfs_home::names::StoreName::parse(name)?;
-        Self::read(home, name)?.ok_or_else(|| refused("NotFound", format!("no Store named {name}")))
+        Self::read(home, name)?.ok_or_else(|| not_found(format!("no Store named {name}")))
     }
 
     /// The Store's name (its folder's).
@@ -316,6 +307,7 @@ impl StoreRecord {
     }
 
     /// Checks the admission fence of this Store's local host, when it has one.
+    #[cfg(unix)]
     pub(crate) fn admit_machine(&self, home: &Path) -> Result<()> {
         if let StoreRef::Sqlite { machine, .. } = self.store_ref()? {
             layerfs_machine::record::machine::MachineRecord::admit_host(home, machine)?;
@@ -335,9 +327,10 @@ impl StoreRecord {
 
     /// The machine a sqlite Store is on, or `None` for PostgreSQL or unreadable records.
     pub fn sqlite_machine(&self) -> Option<&str> {
-        self.store_ref()
-            .ok()
-            .and_then(|store_ref| store_ref.machine().ok())
+        match &self.parsed {
+            Ok(StoreRef::Sqlite { machine, .. }) => Some(machine),
+            _ => None,
+        }
     }
 
     /// The record as written, for writing it or sending it to a worker.
@@ -345,12 +338,35 @@ impl StoreRecord {
         &self.fields
     }
 
+    #[cfg(unix)]
+    pub(crate) fn into_record(self) -> SdkValue {
+        self.fields
+    }
+
+    // Take an owned field for editing without moving its slot in the record.
+    #[cfg(unix)]
+    pub(super) fn take(&mut self, field: &str) -> SdkValue {
+        let SdkValue::Map(fields) = &mut self.fields else {
+            return SdkValue::Null;
+        };
+        fields
+            .iter_mut()
+            .find(|(name, _)| name == field)
+            .map(|(_, value)| std::mem::take(value))
+            .unwrap_or_default()
+    }
     /// The record with field `field` set to `value` (added when absent).
-    pub fn with(self, field: &str, value: SdkValue) -> Self {
-        Self {
-            home: self.home,
-            ..Self::from_record(&self.name, with_field(self.fields, field, value))
+    pub fn with(mut self, field: &str, value: SdkValue) -> Self {
+        self.fields = with_field(self.fields, field, value);
+        self.reparse(field)
+    }
+
+    // A marker, residue or link update doesn't change the Store's route.
+    fn reparse(mut self, field: &str) -> Self {
+        if matches!(field, "kind" | "machine" | "schema" | "synchronous_commit") {
+            self.parsed = StoreRef::from_record(&self.name, &self.fields);
         }
+        self
     }
 
     /// Writes the record to `store/<name>/record.json` under `home`.
@@ -365,12 +381,24 @@ impl StoreRecord {
 
     /// Recorded [`LEFTOVERS`] entries on this Store, including unknown `kind` values.
     pub fn leftovers(&self) -> Vec<RecordedLeftover> {
-        match self.field(LEFTOVERS) {
-            Some(SdkValue::List(items)) => items
-                .iter()
-                .filter_map(RecordedLeftover::from_record)
-                .collect(),
-            _ => Vec::new(),
+        self.list(LEFTOVERS)
+            .iter()
+            .filter_map(RecordedLeftover::from_record)
+            .collect()
+    }
+
+    pub(super) fn list(&self, field: &str) -> &[SdkValue] {
+        match self.field(field) {
+            Some(SdkValue::List(items)) => items,
+            _ => &[],
+        }
+    }
+
+    pub(super) fn with_list(self, field: &str, items: Vec<SdkValue>) -> Self {
+        if items.is_empty() {
+            self.without(field)
+        } else {
+            self.with(field, SdkValue::List(items))
         }
     }
 
@@ -392,7 +420,11 @@ impl StoreRecord {
 
     /// The Store's binding, as its record holds it.
     pub fn binding(&self) -> Option<&[u8]> {
-        match self.fields.get("binding") {
+        self.bytes("binding")
+    }
+
+    pub(super) fn bytes(&self, field: &str) -> Option<&[u8]> {
+        match self.field(field) {
             Some(SdkValue::Bytes(bytes)) => Some(bytes),
             _ => None,
         }
@@ -430,15 +462,12 @@ impl StoreRecord {
     }
 
     /// The record without field `field`.
-    pub fn without(self, field: &str) -> Self {
-        let fields = match self.fields {
-            SdkValue::Map(fields) => fields.into_iter().filter(|(n, _)| n != field).collect(),
-            _ => Vec::new(),
-        };
-        Self {
-            home: self.home,
-            ..Self::from_record(&self.name, SdkValue::Map(fields))
+    pub fn without(mut self, field: &str) -> Self {
+        match &mut self.fields {
+            SdkValue::Map(fields) => fields.retain(|(name, _)| name != field),
+            other => *other = SdkValue::Map(Vec::new()),
         }
+        self.reparse(field)
     }
 
     /// The operation the record holds (its `op`), if any.
@@ -446,42 +475,95 @@ impl StoreRecord {
         Op::of(&self.fields)
     }
 
+    /// Do not treat an undecodable operation as an empty slot.
+    pub(crate) fn has_intent(&self) -> bool {
+        !matches!(self.field(op::FIELD), None | Some(SdkValue::Null))
+    }
+
+    pub(crate) fn maintenance_op(&self) -> Result<Option<Op>> {
+        if !self.has_intent() {
+            return Ok(None);
+        }
+        let held = self.op().filter(|op| {
+            let owner = match op.to_record().get("owner") {
+                None | Some(SdkValue::Null) => true,
+                Some(value) => value
+                    .get_int("pid")
+                    .is_some_and(|pid| (1..=i64::from(i32::MAX)).contains(&pid)),
+            };
+            owner
+                && !op.id().is_empty()
+                && !op.name().is_empty()
+                && !op.phase().is_empty()
+                && matches!(
+                    op.to_record().get("uncertain"),
+                    None | Some(SdkValue::Bool(_))
+                )
+        });
+        held.map(Some)
+            .ok_or_else(|| invalid_input(format!("Store {} has a malformed op", self.name)))
+    }
+
     /// Returns a copy with settled `op` recorded as `last_op { name, phase, at, outcome }`
     /// and the active `op` field removed.
+    #[cfg(unix)]
     pub(crate) fn settle_op_as(self, op: &Op, outcome: &str, at_ms: i64) -> Self {
         self.without(op::FIELD)
             .with(LAST_OP, op.last_op(outcome, at_ms))
     }
 
-    /// Clears `last_op` when it names `call`, preserving any `last_op` from a
-    /// different operation.
-    pub(crate) fn clear_last_op_for(self, call: &str) -> Self {
-        match self.field(LAST_OP).and_then(|v| v.get_text("name")) {
-            Some(name) if name == call => self.without(LAST_OP),
-            _ => self,
-        }
+    pub(crate) fn last_op_is(&self, call: &str) -> bool {
+        self.field(LAST_OP).and_then(|v| v.get_text("name")) == Some(call)
     }
 
-    /// Drops `op` and clears `last_op` when it names `call`, preserving any
-    /// `last_op` from a different operation.
+    /// Keep the history of a different operation.
     pub(crate) fn finish_op(self, call: &str) -> Self {
-        self.without(op::FIELD).clear_last_op_for(call)
+        let record = self.without(op::FIELD);
+        if record.last_op_is(call) {
+            record.without(LAST_OP)
+        } else {
+            record
+        }
     }
 
     /// Refuses a lease or a Store call while a live process holds an exclusive
     /// `op` on the Store (`Busy`). Dead Store `op`s do not block calls.
     pub fn unblocked(&self) -> Result<()> {
         match self.op() {
-            Some(op) if intent::blocks(&op) => self.refuse(&op),
+            Some(op) if intent::exclusive(op.name()) || op.phase() == intent::WORKER_CLOSE => {
+                self.refuse(&op)
+            }
             _ => Ok(()),
         }
+    }
+
+    /// Recheck after settlement under the Store lock. An operation that
+    /// arrived meanwhile may need recovery, even if its process just died.
+    /// Only settlement can consume its evidence.
+    pub(crate) fn require_settled(&self) -> Result<()> {
+        let Some(held) = self.maintenance_op()? else {
+            return Ok(());
+        };
+        self.refuse(&held)?;
+        if held.phase() == intent::WORKER_CLOSE {
+            return Err(in_use(format!(
+                "Store {} has a pending host worker close fence",
+                self.name
+            )));
+        }
+        Err(layerfs_home::record::settle::busy(
+            "Store",
+            self.name(),
+            &held,
+            "its process ended and it is not settled yet",
+        ))
     }
 
     /// Refuses a new operation while a live process's `op` holds the Store
     /// (`Busy`), whatever the operation. Dead Store `op`s do not refuse.
     pub fn unheld(&self) -> Result<()> {
         match self.op() {
-            Some(op) if op.standing() == Standing::Running => self.refuse(&op),
+            Some(op) => self.refuse(&op),
             _ => Ok(()),
         }
     }
@@ -489,10 +571,7 @@ impl StoreRecord {
     /// The refusal a running `op` makes of a new operation (`Busy`), with
     /// `next.op` set for the caller.
     fn refuse(&self, op: &Op) -> Result<()> {
-        if op.standing() != Standing::Running {
-            return Ok(());
-        }
-        op.blocks("store", &self.name, "store get", "store remove")
+        op.blocks_while_running("store", &self.name)
             .map_err(|refusal| with_next(refusal, op::FIELD, intent::shown(op)))
     }
 
@@ -500,39 +579,30 @@ impl StoreRecord {
     /// `attached`), in record order: the machines its Sandboxes may run on
     /// besides this computer, each dialling the Store's URL with its login.
     pub fn attached(&self) -> Vec<String> {
-        match self.fields.get(ATTACHED) {
-            Some(SdkValue::List(machines)) => (machines.iter())
-                .filter_map(|machine| match machine {
-                    SdkValue::Text(machine) => Some(machine.clone()),
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
-        }
+        text_items(self.field(ATTACHED))
+            .map(str::to_owned)
+            .collect()
     }
 
     /// Whether `machine` is attached to the Store.
     pub fn is_attached(&self, machine: &str) -> bool {
-        self.attached().iter().any(|m| m == machine)
+        text_items(self.field(ATTACHED)).any(|m| m == machine)
     }
 
     /// The record with `machine` attached (`attach`) or not; no
     /// `attached` field when none is.
     pub fn with_attached(self, machine: &str, attach: bool) -> Self {
-        let mut machines: Vec<String> = self.attached();
-        machines.retain(|m| m != machine);
+        let mut machines: Vec<_> = text_items(self.field(ATTACHED))
+            .filter(|m| *m != machine)
+            .map(SdkValue::text)
+            .collect();
         if attach {
-            machines.push(machine.to_owned());
+            machines.push(SdkValue::text(machine));
         }
-        match machines.is_empty() {
-            true => self.without(ATTACHED),
-            false => {
-                let machines = machines.into_iter().map(SdkValue::Text).collect();
-                self.with(ATTACHED, SdkValue::List(machines))
-            }
-        }
+        self.with_list(ATTACHED, machines)
     }
 
+    #[cfg(unix)]
     fn raw_links(&self) -> &[(String, SdkValue)] {
         match self.fields.get("backups") {
             Some(SdkValue::Map(links)) => links,
@@ -540,6 +610,12 @@ impl StoreRecord {
         }
     }
 
+    #[cfg(unix)]
+    pub(crate) fn has_links(&self) -> bool {
+        !self.raw_links().is_empty()
+    }
+
+    #[cfg(unix)]
     /// The Store's link to each bucket, `(bucket, link)` in record order.
     pub fn links(&self) -> Vec<(String, StoreLink)> {
         let links = self.raw_links().iter();
@@ -548,46 +624,38 @@ impl StoreRecord {
             .collect()
     }
 
+    #[cfg(unix)]
     /// The Store's link to `bucket`.
     pub fn link(&self, bucket: &str) -> Option<StoreLink> {
         let link = self.fields.get("backups").and_then(|b| b.get(bucket));
         link.cloned().map(StoreLink::from_record)
     }
 
+    #[cfg(unix)]
     /// The record with its link to `bucket` set to `link`.
-    pub fn with_link(self, bucket: &str, link: &StoreLink) -> Self {
-        let links = SdkValue::Map(self.raw_links().to_vec());
-        let links = with_field(links, bucket, link.to_record().clone());
+    pub fn with_link(mut self, bucket: &str, link: &StoreLink) -> Self {
+        let links = with_field(self.take("backups"), bucket, link.to_record().clone());
         self.with("backups", links)
     }
 
+    #[cfg(unix)]
     /// The record without a link to `bucket`, or `None` when it has none.
-    pub fn without_link(self, bucket: &str) -> Option<Self> {
-        if !self.raw_links().iter().any(|(b, _)| b == bucket) {
+    pub fn without_link(mut self, bucket: &str) -> Option<Self> {
+        let SdkValue::Map(mut links) = self.take("backups") else {
             return None;
-        }
-        let kept = self
-            .raw_links()
-            .iter()
-            .filter(|(b, _)| b != bucket)
-            .cloned();
-        let kept = SdkValue::Map(kept.collect());
-        Some(self.with("backups", kept))
+        };
+        let before = links.len();
+        links.retain(|(b, _)| b != bucket);
+        (links.len() != before).then(|| self.with("backups", SdkValue::Map(links)))
     }
 
     /// A new sqlite Store's record on `machine`: this record (its identity)
     /// with its machine, profile and creation time; its SQLite version is
     /// added once its file is made ([`Self::with`] `sqlite`).
     pub fn created_on(self, machine: &str) -> Self {
-        let mut record = self;
-        for (field, value) in [
-            ("machine", SdkValue::text(machine)),
-            ("profile", SdkValue::text(PROFILE)),
-            ("created", SdkValue::Int(disk::now_ms())),
-        ] {
-            record = record.with(field, value);
-        }
-        record
+        self.with("machine", SdkValue::text(machine))
+            .with("profile", SdkValue::text(PROFILE))
+            .with("created", SdkValue::Int(disk::now_ms()))
     }
 
     /// A sqlite Store restored from a bucket as a new Store on `machine`,
@@ -598,11 +666,8 @@ impl StoreRecord {
             ("kind", SdkValue::text("sqlite")),
             ("binding", SdkValue::Bytes(binding.to_vec())),
             ("cursor", SdkValue::Bytes(cursor.to_vec())),
-            ("machine", SdkValue::text(machine)),
-            ("profile", SdkValue::text(PROFILE)),
-            ("created", SdkValue::Int(disk::now_ms())),
         ]);
-        Self::from_record(name, fields)
+        Self::from_record(name, fields).created_on(machine)
     }
 
     /// A PostgreSQL Store `store.connect` records: its URL without a user
@@ -632,10 +697,10 @@ impl StoreRecord {
 /// now: what this computer and every attached machine dial.
 pub fn url(record: &StoreRecord) -> Result<String> {
     let url = record.text("url").ok_or_else(|| {
-        refused(
-            "Failed",
-            format!("PostgreSQL Store {}'s record has no url", record.name()),
-        )
+        failed(format_args!(
+            "PostgreSQL Store {}'s record has no url",
+            record.name()
+        ))
     })?;
     crate::backend::postgresql::login::dial(record, url)
 }
@@ -649,6 +714,7 @@ pub fn stores(home: &Path) -> Result<Vec<StoreRecord>> {
     Ok(found)
 }
 
+#[cfg(unix)]
 /// Removes the records of Store `name` whose record this build does not
 /// read (no `kind`, one it does not know, or a `machine` that is not text):
 /// under the home lock and the Store's, once nothing uses it, its record
@@ -664,12 +730,13 @@ pub(crate) fn forget_unread(
     let _store = lock(home, name)?;
     let now = StoreRecord::of(home, name)?;
     if now.store_ref().is_ok() {
-        return Err(refused(
-            "Conflict",
-            format!("Store {name}'s record changed meanwhile; nothing was removed"),
-        ));
+        return Err(conflict(format!(
+            "Store {name}'s record changed meanwhile; nothing was removed"
+        )));
     }
+    now.require_settled()?;
     (related.store_idle)(home, name)?;
+    let _users = crate::admin::open::lease::exclude_locked(home, name)?;
     std::fs::remove_file(paths::store_record(home, name)).map_err(failed)?;
     let projects = paths::store_dir(home, name).join("project");
     match std::fs::remove_dir_all(projects) {
@@ -690,6 +757,7 @@ pub(crate) fn forget_unread(
     )])
 }
 
+#[cfg(unix)]
 /// Store `name`'s folder when no record names it, under the home lock,
 /// before a call makes Store `name` (`store.create`, a new
 /// `store.connect`): the ended restore folders are swept first, which
@@ -732,15 +800,13 @@ pub(crate) fn unrecorded(home: &Path, name: &str, then: &str) -> Result<()> {
             ));
         }
     }
-    Err(refused(
-        "Exists",
-        format!(
-            "{} has no Store record but holds {held}; {then}",
-            folder.display()
-        ),
-    ))
+    Err(exists(format!(
+        "{} has no Store record but holds {held}; {then}",
+        folder.display()
+    )))
 }
 
+#[cfg(unix)]
 /// The restore folder (`store/.restore-*`) whose download is the file
 /// `meta` describes, a hard link to it, when one is still there.
 fn restore_folder_of(home: &Path, meta: &std::fs::Metadata) -> Option<std::path::PathBuf> {

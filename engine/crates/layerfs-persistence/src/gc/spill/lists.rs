@@ -15,7 +15,7 @@
 //! ones any later read of a kept leaf can ask for. A rebuild keeps the blocks
 //! that hold one of them and leaves the rest behind.
 use super::records::{self, Number, Span};
-use super::sort::{Sorter, Space};
+use crate::storage::spill::sort::{Sorter, Space};
 use layerfs_history::error::{HistoryError, HistoryResult};
 use std::sync::{Arc, Mutex};
 

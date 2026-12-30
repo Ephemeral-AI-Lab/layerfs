@@ -3,29 +3,39 @@
 //! Each accepted connection is served by its own thread, one call at a time,
 //! in arrival order. A call's reply is written first; only after that single
 //! send attempt returned are the publication tickets of the mutations it
-//! decided released (see [`crate::kernel::mutation::Tickets`]). Stop closes the listener and every connection, joins
-//! their threads and only then gives back the synthetic kernel's holdings,
-//! so no call is running when references are released.
+//! decided released (see [`crate::kernel::mutation::Tickets`]). A dispatch
+//! panic answers I/O failure. A release panic cannot change a sent reply.
+//! Both fence the export and retain all outstanding tickets. The accept
+//! thread owns cleanup, even after a shutdown caller stops waiting.
+//! An interrupted Windows attachment keeps its kernel without release.
+#[cfg(windows)]
+mod windows;
 use crate::{
     kernel::{mutation::Tickets, Kernel, Released},
     procedures::{
         mount,
         program::{self, Policy},
     },
-    protocol::rpc::{self, Accept, Refused},
+    protocol::{
+        attributes::Status,
+        rpc::{self, Accept, Refused},
+    },
 };
 use layerfs_overlay::KernelMount;
 use layerfs_vfs::ports::mount::MountServices;
 use std::{
     io,
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+    panic::{catch_unwind, AssertUnwindSafe},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+#[cfg(windows)]
+use windows::accept_loop;
 
 /// Connections one export serves at once. With all of them taken, a new one
 /// takes the place of the oldest that has not named the export ([`Standing`]),
@@ -43,6 +53,17 @@ const PAUSE: Duration = Duration::from_millis(50);
 const WAKE: Duration = Duration::from_millis(100);
 const WAKE_PAUSE: Duration = Duration::from_millis(1);
 
+/// Limit a short observation pause to the server's wake interval.
+/// Controller calls pass the remaining budget. A connection worker
+/// passes its current backoff before switching to an interruptible park.
+pub(super) fn wake_pause(budget: Duration) {
+    thread::sleep(WAKE_PAUSE.min(budget));
+}
+
+/// Called once, on the connection thread, when the export is fenced; it must
+/// not block (the daemon revokes the Workspace's publication with it, which
+/// wakes a Commit parked behind a ticket the fenced call retained).
+pub type OnFence = Arc<dyn Fn() + Send + Sync>;
 /// What the export shows and allows. It has no `Debug`, which would print
 /// [`path`](Self::path).
 #[derive(Clone)]
@@ -56,6 +77,9 @@ pub struct ExportConfig {
     pub gid: u32,
     /// Changing procedures answer `NFS3ERR_ROFS`.
     pub read_only: bool,
+    /// Present read-only attributes to the Windows system client.
+    #[cfg(windows)]
+    pub windows_client: bool,
     /// Keep macOS AppleDouble `._*` names out of the Workspace: a regular
     /// file lives in the export's memory, any other kind is refused (see
     /// [`crate::apple_double`]).
@@ -78,23 +102,40 @@ pub struct ExportConfig {
     /// Maximum AppleDouble companion index entries held at once;
     /// [`crate::apple_double::companions::HELD`] by default.
     pub companions_held: usize,
+    /// Told once when a panic fences the export (see [`OnFence`]).
+    pub on_fence: Option<OnFence>,
 }
 impl ExportConfig {
-    /// A writable export mounted as `path` and shown as `uid`:`gid`, refusing
-    /// AppleDouble names, with the default reference bound.
+    /// A writable export with the default reference bound. Unix keeps its
+    /// AppleDouble policy. Windows uses ordinary Workspace names for ._* files.
     pub fn writable(path: String, uid: u32, gid: u32) -> Self {
         Self {
             path,
             uid,
             gid,
             read_only: false,
-            refuse_apple_double: true,
+            #[cfg(windows)]
+            windows_client: false,
+            refuse_apple_double: cfg!(unix),
             lookups_held: crate::kernel::LOOKUPS_HELD,
             cookies_held: crate::kernel::COOKIES_HELD,
             companion_spill_dir: None,
             companion_resident_bytes: crate::apple_double::companions::RESIDENT_BYTES,
             companions_held: crate::apple_double::companions::HELD,
+            on_fence: None,
         }
+    }
+
+    /// Check before acquiring a mount or handing a scratch path to the kernel.
+    /// Companion setup and release can remove the configured spill directory.
+    pub fn check_host(&self) -> io::Result<()> {
+        if !cfg!(unix) && (self.refuse_apple_double || self.companion_spill_dir.is_some()) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "AppleDouble companions and spill directories require Unix",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -185,12 +226,58 @@ struct Shared {
     /// The WRITE/COMMIT verifier: fresh for every export.
     verifier: [u8; 8],
     config: ExportConfig,
+    #[cfg(windows)]
+    directory: Option<crate::procedures::unc::Directory>,
     counters: Counters,
+    /// Why the export stopped serving: the first call or release that
+    /// panicked. Set once, never cleared.
+    fenced: OnceLock<String>,
     stopping: AtomicBool,
+    #[cfg(windows)]
+    admission: windows::Admission,
+    #[cfg(windows)]
+    worker_failed: AtomicBool,
+    #[cfg(windows)]
+    mount_replies: AtomicU64,
+    #[cfg(windows)]
+    granting: AtomicU64,
+    #[cfg(windows)]
+    unmount_replies: AtomicU64,
+    #[cfg(windows)]
+    records: crate::windows_stream::Records,
     exited: AtomicBool,
     joined: AtomicBool,
-    /// In the order they were accepted.
-    connections: Mutex<Vec<Connection>>,
+}
+impl Shared {
+    /// Fences the export for good: the engine fence stops (a call waiting on
+    /// an owner job returns at once), one line goes to stderr and the owner
+    /// is told ([`ExportConfig::on_fence`]). Only the first cause is kept.
+    fn fence(&self, cause: String) {
+        let line = format!("layerfs-nfs: export fenced: {cause}\n");
+        if self.fenced.set(cause).is_err() {
+            return;
+        }
+        self.kernel.fence.stop();
+        if let Some(on_fence) = &self.config.on_fence {
+            on_fence();
+        }
+        // Revoke before a slow diagnostic, and tolerate a closed stderr.
+        drop(io::Write::write_all(&mut io::stderr(), line.as_bytes()));
+    }
+}
+/// The accept thread and the last holdings, under one short lock that no
+/// I/O, sleep or join ever runs under.
+#[derive(Default)]
+struct Lifecycle {
+    #[cfg(not(windows))]
+    accept: Option<JoinHandle<Released>>,
+    #[cfg(windows)]
+    accept: Option<JoinHandle<Option<Released>>>,
+    /// The listener once more: a shutdown stops new waits on it, then gives
+    /// its descriptor back to connect with, in a process that may have no
+    /// other left.
+    spare: Option<TcpListener>,
+    released: Option<Result<Released, ()>>,
 }
 /// One accepted connection.
 struct Connection {
@@ -222,11 +309,7 @@ impl Standing {
 pub struct Server {
     address: SocketAddr,
     shared: Arc<Shared>,
-    accept: Option<JoinHandle<()>>,
-    /// The listener once more: [`Self::shutdown`] stops new waits on it, then
-    /// gives its descriptor back to connect with, in a process that may have
-    /// no other left.
-    spare: Option<TcpListener>,
+    lifecycle: Mutex<Lifecycle>,
 }
 impl Server {
     /// Serves the engine mount `mount` over `services` on `listener`.
@@ -236,12 +319,81 @@ impl Server {
         mount: KernelMount,
         config: ExportConfig,
     ) -> io::Result<Self> {
+        Self::start_for_client(
+            listener,
+            services,
+            mount,
+            config,
+            #[cfg(windows)]
+            false,
+        )
+    }
+
+    /// Windows UNC export. Ordinary NFS and drive exports keep
+    /// their normal replacement rules. Only UNC protects same-parent names.
+    #[cfg(windows)]
+    pub fn start_windows_unc(
+        listener: TcpListener,
+        services: Arc<dyn MountServices>,
+        mount: KernelMount,
+        config: ExportConfig,
+    ) -> io::Result<Self> {
+        if !config.windows_client {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a Windows UNC client configuration",
+            ));
+        }
+        Self::start_for_client(listener, services, mount, config, true)
+    }
+
+    fn start_for_client(
+        listener: TcpListener,
+        services: Arc<dyn MountServices>,
+        mount: KernelMount,
+        config: ExportConfig,
+        #[cfg(windows)] unc: bool,
+    ) -> io::Result<Self> {
+        config.check_host()?;
         let address = listener.local_addr()?;
+        #[cfg(windows)]
+        let directory = if unc && !config.read_only {
+            crate::procedures::unc::Directory::parse(&config.path)
+        } else {
+            None
+        };
+        #[cfg(windows)]
+        {
+            let name = config.path.strip_prefix('/').unwrap_or_default();
+            if !address.is_ipv4()
+                || !address.ip().is_loopback()
+                || name.is_empty()
+                || (unc && config.path == crate::procedures::unc::SHARE)
+                || name.len() > 255
+                || (directory.is_none()
+                    && !name
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected IPv4 loopback and a valid export name",
+                ));
+            }
+        }
+        #[cfg(windows)]
+        listener.set_nonblocking(true)?;
         let spare = listener.try_clone()?;
+        #[cfg(windows)]
+        spare.set_nonblocking(true)?;
         let kernel = Kernel::new(services, mount, config.uid, config.gid)
             .refusing_apple_double(config.refuse_apple_double)
             .holding(config.lookups_held)
             .holding_cookies(config.cookies_held);
+        #[cfg(windows)]
+        let kernel = kernel
+            .hiding_write_bits(config.windows_client && config.read_only)
+            .windows_unc(unc);
         kernel.configure_companions(
             config.companion_spill_dir.clone(),
             config.companion_resident_bytes,
@@ -251,21 +403,38 @@ impl Server {
             kernel,
             verifier: fresh_verifier(),
             config,
+            #[cfg(windows)]
+            directory,
             counters: Counters::default(),
+            fenced: OnceLock::new(),
             stopping: AtomicBool::new(false),
+            #[cfg(windows)]
+            admission: windows::Admission::default(),
+            #[cfg(windows)]
+            worker_failed: AtomicBool::new(false),
+            #[cfg(windows)]
+            mount_replies: AtomicU64::new(0),
+            #[cfg(windows)]
+            granting: AtomicU64::new(0),
+            #[cfg(windows)]
+            unmount_replies: AtomicU64::new(0),
+            #[cfg(windows)]
+            records: crate::windows_stream::Records::default(),
             exited: AtomicBool::new(false),
             joined: AtomicBool::new(false),
-            connections: Mutex::default(),
         });
         let accepting = shared.clone();
         let accept = thread::Builder::new()
             .name("layerfs-nfs-accept".into())
-            .spawn(move || accept_loop(&listener, &accepting))?;
+            .spawn(move || accept_loop(listener, &accepting))?;
         Ok(Self {
             address,
             shared,
-            accept: Some(accept),
-            spare: Some(spare),
+            lifecycle: Mutex::new(Lifecycle {
+                accept: Some(accept),
+                spare: Some(spare),
+                released: None,
+            }),
         })
     }
     pub fn local_addr(&self) -> SocketAddr {
@@ -282,6 +451,13 @@ impl Server {
     /// The synthetic kernel's current holdings.
     pub fn held(&self) -> Released {
         self.shared.kernel.held()
+    }
+    /// Status reads never wait on a descriptor or companion table.
+    pub fn retained(&self) -> usize {
+        self.shared.kernel.retained_count()
+    }
+    pub fn collected(&self) -> u64 {
+        self.shared.kernel.collected.load(Ordering::Relaxed)
     }
     /// Closes the implicit file descriptors no silly name needs, for example
     /// before a Commit; the next READ or WRITE reopens one. Returns how many.
@@ -304,6 +480,7 @@ impl Server {
     /// `serials` the client may cache, each with its serial, for the
     /// mode-preserving SETATTR that makes the client drop its cache (see
     /// [`crate::kernel::refresh`]). Marks nothing: [`Refresher::arm`] does, per path.
+    #[cfg(unix)]
     pub fn refresh(
         &self,
         serials: impl IntoIterator<Item = u64>,
@@ -326,72 +503,113 @@ impl Server {
     pub fn verifier(&self) -> [u8; 8] {
         self.shared.verifier
     }
+    /// A published export only stops after detach has been established.
+    pub fn stopping(&self) -> bool {
+        self.shared.stopping.load(Ordering::Acquire)
+    }
     pub fn exited(&self) -> bool {
         self.shared.exited.load(Ordering::Acquire)
     }
     pub fn joined(&self) -> bool {
         self.shared.joined.load(Ordering::Acquire)
     }
-    /// Stops accepting, closes every connection, joins every thread, then
-    /// releases the synthetic kernel's descriptors and references. The engine
-    /// mount itself stays with the caller, who revokes it afterwards.
-    pub fn stop(mut self) -> Released {
+    /// A refused detach must reject even calls that use only cached data.
+    /// Publication has already been revoked by the owner.
+    pub fn revoke(&self) {
+        self.shared.kernel.fence.stop();
+    }
+    /// Why a panic fenced this export, when one did (see the module).
+    pub fn fenced(&self) -> Option<String> {
+        self.shared.fenced.get().cloned()
+    }
+    /// Stop accepting, join the connections and release their holdings once.
+    pub fn stop(self) -> Released {
         self.shutdown()
     }
-    pub fn shutdown(&mut self) -> Released {
-        let Some(accept) = self.accept.take() else {
-            return Released::default();
-        };
+    pub fn shutdown(&self) -> Released {
+        self.drain(None)
+            .expect("unbounded drain")
+            .expect("NFS teardown panicked")
+    }
+    /// A timeout leaves the accept thread in charge of the entire drain,
+    /// including any blocking file closes and lookup releases. Every caller
+    /// observes the same result. Even with no time to wait we initiate one
+    /// loopback wake (up to 1 ms). An overflowing deadline waits indefinitely.
+    pub fn try_shutdown(&self, wait: Duration) -> Option<Released> {
+        self.drain(Instant::now().checked_add(wait))
+            .map(|result| result.expect("NFS teardown panicked"))
+    }
+    fn lifecycle(&self) -> std::sync::MutexGuard<'_, Lifecycle> {
+        self.lifecycle
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+    fn drain(&self, deadline: Option<Instant>) -> Option<Result<Released, ()>> {
         self.shared.stopping.store(true, Ordering::Release);
-        // From here an accept that starts returns at once, so it cannot take
-        // the spare descriptor and wait with it; only one already waiting
-        // needs the wake below.
-        if let Some(spare) = self.spare.take() {
+        // Give a process out of descriptors one back for the wake. Prevent
+        // the listener from entering a new blocking accept with it.
+        let spare = self.lifecycle().spare.take();
+        if let Some(spare) = spare {
             drop(spare.set_nonblocking(true));
         }
-        // Wake the accept thread until it has ended; it sees the flag and
-        // returns. A connect can fail for a moment (another thread took the
-        // descriptor, no local port is free), and the join would then never
-        // return. This repeats no operation: a wake is a signal to this
-        // server's own thread, carries no request and changes nothing.
-        while !accept.is_finished() {
-            drop(TcpStream::connect_timeout(&self.address, WAKE));
-            thread::sleep(WAKE_PAUSE);
+        loop {
+            let mut state = self.lifecycle();
+            if let Some(done) = state.released {
+                return Some(done);
+            }
+            let wake = !self.exited();
+            if state
+                .accept
+                .as_ref()
+                .is_some_and(|thread| thread.is_finished() || (!wake && deadline.is_none()))
+            {
+                let thread = state.accept.take().expect("checked");
+                drop(state);
+                let result = thread.join().map_err(|_| ());
+                #[cfg(windows)]
+                let result = result.and_then(|release| release.ok_or(()));
+                self.lifecycle().released = Some(result);
+                return Some(result);
+            }
+            #[cfg(windows)]
+            if let Some(worker) = &state.accept {
+                worker.thread().unpark();
+            }
+            drop(state);
+            let left = deadline.map_or(WAKE, |end| end.saturating_duration_since(Instant::now()));
+            // Nonblocking mode prevents the next wait but need not wake an
+            // accept already asleep. A zero-budget caller may be the last.
+            #[cfg(not(windows))]
+            if wake {
+                drop(TcpStream::connect_timeout(
+                    &self.address,
+                    left.clamp(WAKE_PAUSE, WAKE),
+                ));
+            }
+            if left.is_zero() {
+                return None;
+            }
+            wake_pause(left);
         }
-        drop(accept.join());
-        self.shared.exited.store(true, Ordering::Release);
-        let connections = std::mem::take(
-            &mut *self
-                .shared
-                .connections
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()),
-        );
-        for connection in &connections {
-            drop(connection.control.shutdown(Shutdown::Both));
-        }
-        for connection in connections {
-            drop(connection.thread.join());
-        }
-        self.shared.joined.store(true, Ordering::Release);
-        self.shared.kernel.release()
     }
 }
 impl Drop for Server {
     fn drop(&mut self) {
-        self.shutdown();
-    }
-}
-fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>) {
-    for stream in listener.incoming() {
-        if shared.stopping.load(Ordering::Acquire) {
-            shared.exited.store(true, Ordering::Release);
+        #[cfg(windows)]
+        if self.shared.admission.interrupted.load(Ordering::Acquire) {
             return;
         }
-        let mut connections = shared
-            .connections
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        // Never panic a second time if a shutdown already reported failure.
+        let _ = self.drain(None);
+    }
+}
+#[cfg(not(windows))]
+fn accept_loop(listener: TcpListener, shared: &Arc<Shared>) -> Released {
+    let mut connections: Vec<Connection> = Vec::new();
+    for stream in listener.incoming() {
+        if shared.stopping.load(Ordering::Acquire) {
+            break;
+        }
         // A closed connection's thread has ended, but its entry still holds a
         // descriptor; forget it, above all when none was left to accept with.
         connections.retain(|connection| !connection.thread.is_finished());
@@ -407,20 +625,36 @@ fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>) {
             thread::sleep(PAUSE);
             continue;
         };
+        if let Ok(peer) = Connection::start(stream, control, shared) {
+            connections.push(peer);
+        }
+    }
+    drop(listener);
+    shared.exited.store(true, Ordering::Release);
+    for connection in &connections {
+        drop(connection.control.shutdown(Shutdown::Both));
+    }
+    for connection in connections {
+        drop(connection.thread.join());
+    }
+    shared.joined.store(true, Ordering::Release);
+    shared.kernel.release()
+}
+
+impl Connection {
+    fn start(stream: TcpStream, control: TcpStream, shared: &Arc<Shared>) -> io::Result<Self> {
         drop(stream.set_nodelay(true));
         let serving = shared.clone();
         let standing = Arc::<Standing>::default();
         let own = standing.clone();
-        let spawned = thread::Builder::new()
+        let thread = thread::Builder::new()
             .name("layerfs-nfs-connection".into())
-            .spawn(move || connection(stream, &serving, &own));
-        if let Ok(thread) = spawned {
-            connections.push(Connection {
-                control,
-                thread,
-                standing,
-            });
-        }
+            .spawn(move || connection(stream, &serving, &own))?;
+        Ok(Self {
+            control,
+            thread,
+            standing,
+        })
     }
 }
 /// Ends the oldest connection that has not named the export; false when every
@@ -436,6 +670,8 @@ fn give_way(connections: &mut Vec<Connection>) -> bool {
         control, thread, ..
     } = connections.remove(at);
     drop(control.shutdown(Shutdown::Both));
+    #[cfg(windows)]
+    thread.thread().unpark();
     drop(thread.join());
     true
 }
@@ -448,6 +684,14 @@ fn names_export(shared: &Shared, record: &[u8]) -> bool {
     };
     match (call.program, call.version) {
         (program::PROGRAM, program::VERSION) => {
+            #[cfg(windows)]
+            if shared
+                .directory
+                .as_ref()
+                .is_some_and(|d| d.names_child(call.procedure, &arguments))
+            {
+                return true;
+            }
             program::names_handle(&shared.kernel, call.procedure, &mut arguments)
         }
         (mount::PROGRAM, mount::VERSION) => {
@@ -456,7 +700,26 @@ fn names_export(shared: &Shared, record: &[u8]) -> bool {
         _ => false,
     }
 }
-fn connection(mut stream: TcpStream, shared: &Shared, standing: &Standing) {
+// Keep a valid grant visible through its write and retirement. A failed
+// first reply cannot leave the preliminary registry check permanently open.
+#[cfg(windows)]
+struct GrantReply<'a>(&'a AtomicU64);
+#[cfg(windows)]
+impl Drop for GrantReply<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+fn connection(stream: TcpStream, shared: &Shared, standing: &Standing) {
+    #[cfg(windows)]
+    let _exit = crate::windows_stream::WorkerExit(&shared.worker_failed);
+    #[cfg(not(windows))]
+    let mut stream = stream;
+    #[cfg(windows)]
+    let mut stream = crate::windows_stream::Stream::new(stream, &shared.records, || {
+        shared.stopping.load(Ordering::Acquire) || standing.ended()
+    });
     let mut records = rpc::Records::new();
     let mut named = false;
     while let Ok(Some(record)) = records.read(&mut stream) {
@@ -471,18 +734,77 @@ fn connection(mut stream: TcpStream, shared: &Shared, standing: &Standing) {
             named = true;
         }
         let mut tickets = Tickets::default();
-        let Some(reply) = answer(shared, &record, &mut tickets) else {
-            tickets.replied(&shared.kernel);
+        #[cfg(windows)]
+        let mut observed = mount::Answer::Other;
+        let Some(reply) = answer(
+            shared,
+            &record,
+            &mut tickets,
+            #[cfg(windows)]
+            &mut observed,
+        ) else {
+            settle(shared, tickets);
+            #[cfg(windows)]
+            stream.completed(records.buffered(), || {});
             continue;
         };
         // The single reply attempt, then the release of every ticket it
         // owed, whether or not the reply reached the client.
+        #[cfg(windows)]
+        stream.begin_reply(records.buffered());
+        // A controller allowed past the first check can immediately
+        // start the drain. Publish pending only after reply admission.
+        #[cfg(windows)]
+        let _grant = matches!(observed, mount::Answer::Grant).then(|| {
+            shared.granting.fetch_add(1, Ordering::Release);
+            GrantReply(&shared.granting)
+        });
         let sent = rpc::write_record(&mut stream, &reply);
-        tickets.replied(&shared.kernel);
+        settle(shared, tickets);
         if sent.is_err() {
             return;
         }
+        // Publish grant and UMNT observations after retiring this record. A
+        // controller can seal immediately after observing the last UMNT.
+        // Buffered data still owns the next record and prevents a seal.
+        #[cfg(windows)]
+        stream.completed(records.buffered(), || match observed {
+            mount::Answer::Grant => {
+                shared.mount_replies.fetch_add(1, Ordering::Release);
+            }
+            mount::Answer::Unmount => {
+                shared.unmount_replies.fetch_add(1, Ordering::Release);
+            }
+            mount::Answer::Other => {}
+        });
     }
+}
+/// The release of one call's tickets; a release that panics fences the
+/// export, and what it had not released yet stays unreleased.
+fn settle(shared: &Shared, mut tickets: Tickets) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| tickets.replied(&shared.kernel))) {
+        shared.fence(format!(
+            "a ticket release panicked: {}",
+            panicked(&*payload)
+        ));
+        tickets.retain(&shared.kernel);
+    }
+}
+/// A panic's message, when it carries one.
+fn panicked(payload: &(dyn std::any::Any + Send)) -> &str {
+    (payload.downcast_ref::<&str>().copied())
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("no message")
+}
+/// The answer of a fenced export: `NFS3ERR_IO` with the procedure's failure
+/// body, or `SYSTEM_ERR` for a call that has no status to carry it.
+fn io_failure(call: &rpc::Call) -> Vec<u8> {
+    let mut out = rpc::accepted(call.xid, Accept::Success);
+    let nfs = (call.program, call.version) == (program::PROGRAM, program::VERSION);
+    if nfs && program::failed(call.procedure, Status::Io, &mut out) {
+        return out.into_bytes();
+    }
+    rpc::accepted(call.xid, Accept::SystemError).into_bytes()
 }
 /// A verifier no earlier export of this process or machine is likely to
 /// have used: the clock and the process, under a per-process random key.
@@ -497,15 +819,69 @@ fn fresh_verifier() -> [u8; 8] {
 }
 /// The reply to one record, or none when the record is not a call.
 /// Mutations the call decided go to `tickets`.
-fn answer(shared: &Shared, record: &[u8], tickets: &mut Tickets) -> Option<Vec<u8>> {
+fn answer(
+    shared: &Shared,
+    record: &[u8],
+    tickets: &mut Tickets,
+    #[cfg(windows)] observed: &mut mount::Answer,
+) -> Option<Vec<u8>> {
     let started = Instant::now();
     let (call, mut arguments) = match rpc::parse_call(record) {
         Ok(parsed) => parsed,
         Err(Refused::Reply(reply)) => return Some(reply),
         Err(Refused::Undecodable) => return None,
     };
+    if shared.kernel.fence.stopped() {
+        return Some(io_failure(&call));
+    }
+    // A panic is answered as the fenced export answers, after the tickets
+    // the call decided were retained: none is released or undone on a guess.
+    let served = catch_unwind(AssertUnwindSafe(|| {
+        dispatch(
+            shared,
+            &call,
+            &mut arguments,
+            tickets,
+            #[cfg(windows)]
+            observed,
+        )
+    }));
+    let reply = served.unwrap_or_else(|payload| {
+        #[cfg(windows)]
+        {
+            *observed = mount::Answer::Other;
+        }
+        shared.fence(format!("a call panicked: {}", panicked(&*payload)));
+        std::mem::take(tickets).retain(&shared.kernel);
+        io_failure(&call)
+    });
+    shared
+        .counters
+        .charge(call.program, call.procedure, started);
+    Some(reply)
+}
+/// The reply to one decoded call.
+fn dispatch(
+    shared: &Shared,
+    call: &rpc::Call,
+    arguments: &mut crate::protocol::xdr::Reader<'_>,
+    tickets: &mut Tickets,
+    #[cfg(windows)] observed: &mut mount::Answer,
+) -> Vec<u8> {
     let mut out = rpc::accepted(call.xid, Accept::Success);
+    #[cfg(windows)]
+    let directory_request = shared.directory.as_ref().and_then(|dir| {
+        dir.request(call.procedure, arguments)
+            .map(|args| (dir, args))
+    });
     let result = match (call.program, call.version) {
+        #[cfg(windows)]
+        (program::PROGRAM, program::VERSION) if directory_request.is_some() => {
+            let (directory, args) = directory_request.unwrap();
+            directory
+                .call(&shared.kernel, call.procedure, args, &mut out)
+                .map(|reply| *observed = reply)
+        }
         (program::PROGRAM, program::VERSION) => program::call(
             &shared.kernel,
             Policy {
@@ -513,7 +889,7 @@ fn answer(shared: &Shared, record: &[u8], tickets: &mut Tickets) -> Option<Vec<u
             },
             call.procedure,
             &call.credentials,
-            &mut arguments,
+            arguments,
             &mut out,
             tickets,
             shared.verifier,
@@ -521,20 +897,22 @@ fn answer(shared: &Shared, record: &[u8], tickets: &mut Tickets) -> Option<Vec<u
         (mount::PROGRAM, mount::VERSION) => mount::call(
             &shared.kernel,
             &shared.config.path,
+            #[cfg(windows)]
+            mount::Observation {
+                directory: shared.directory.as_ref(),
+                granted: shared.has_granted(),
+                answer: observed,
+            },
             call.procedure,
-            &mut arguments,
+            arguments,
             &mut out,
         ),
         (program::PROGRAM, _) => Err(Accept::ProgramMismatch { low: 3, high: 3 }),
         (mount::PROGRAM, _) => Err(Accept::ProgramMismatch { low: 3, high: 3 }),
         _ => Err(Accept::ProgramUnavailable),
     };
-    let reply = match result {
+    match result {
         Ok(()) => out.into_bytes(),
         Err(status) => rpc::accepted(call.xid, status).into_bytes(),
-    };
-    shared
-        .counters
-        .charge(call.program, call.procedure, started);
-    Some(reply)
+    }
 }

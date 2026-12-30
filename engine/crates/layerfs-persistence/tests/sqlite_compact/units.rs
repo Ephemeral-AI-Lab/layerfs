@@ -204,10 +204,14 @@ fn a_sized_fresh_file_loads_and_is_cut_back_to_its_page_count() {
              CREATE TABLE pack(pack_id INTEGER PRIMARY KEY, body BLOB NOT NULL);",
         )
         .unwrap();
-    let schema_only = std::fs::metadata(&staged).unwrap().len();
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&staged)
+        .unwrap();
+    let schema_only = file.metadata().unwrap().len();
 
     // Sized for 1 MiB and a part of a page; the load below writes far less.
-    reserve(&staged, 1024 * 1024 + 100, PAGE).unwrap();
+    reserve(&file, 1024 * 1024 + 100, PAGE).unwrap();
     let sized = std::fs::metadata(&staged).unwrap().len();
     if cfg!(target_os = "macos") {
         assert_eq!(sized, 1024 * 1024, "whole pages only");
@@ -215,7 +219,7 @@ fn a_sized_fresh_file_loads_and_is_cut_back_to_its_page_count() {
         assert_eq!(sized, schema_only, "only macOS sizes the file");
     }
     // A size the file already has is never cut.
-    reserve(&staged, PAGE, PAGE).unwrap();
+    reserve(&file, PAGE, PAGE).unwrap();
     assert_eq!(std::fs::metadata(&staged).unwrap().len(), sized);
 
     connection
@@ -236,12 +240,26 @@ fn a_sized_fresh_file_loads_and_is_cut_back_to_its_page_count() {
         "the load is smaller than its size"
     );
 
-    assert_eq!(trim(&staged, pages, PAGE).unwrap(), pages * PAGE);
+    assert_eq!(trim(&file, pages, PAGE).unwrap(), pages * PAGE);
     assert_eq!(std::fs::metadata(&staged).unwrap().len(), pages * PAGE);
     // Nothing to cut the second time, and a count past the file cuts nothing.
-    assert_eq!(trim(&staged, pages, PAGE).unwrap(), pages * PAGE);
-    assert_eq!(trim(&staged, pages + 8, PAGE).unwrap(), pages * PAGE);
+    assert_eq!(trim(&file, pages, PAGE).unwrap(), pages * PAGE);
+    assert_eq!(trim(&file, pages + 8, PAGE).unwrap(), pages * PAGE);
 
+    // A pathname replacement must never receive a resize intended for
+    // the inode that SQLite loaded.
+    std::fs::rename(&staged, temp.join("original.sqlite")).unwrap();
+    std::fs::File::create(&staged)
+        .unwrap()
+        .set_len((pages + 1) * PAGE)
+        .unwrap();
+    assert_eq!(trim(&file, pages, PAGE).unwrap(), pages * PAGE);
+    assert_eq!(
+        std::fs::metadata(&staged).unwrap().len(),
+        (pages + 1) * PAGE
+    );
+    std::fs::rename(temp.join("original.sqlite"), &staged).unwrap();
+    drop(file);
     let reopened = Connection::open(&staged).unwrap();
     let check: String = reopened
         .query_row("PRAGMA integrity_check", params![], |row| row.get(0))

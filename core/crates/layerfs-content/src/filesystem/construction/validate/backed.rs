@@ -17,7 +17,7 @@ use crate::filesystem::construction::serial_state::{
     TOPOLOGY_TERRITORY, TOPOLOGY_WALKED,
 };
 use crate::object::ObjectId;
-use crate::ConstructionRecordChange;
+use crate::EditRecordChange;
 
 const VERSION: u8 = 1;
 const STORED: u8 = 1;
@@ -308,7 +308,7 @@ impl<'s, 'b> TopologyRecords<'s, 'b> {
     }
 
     /// Applies a full window, or whatever is left when `last` is set.
-    fn flush(&self, changes: &mut Vec<ConstructionRecordChange>, last: bool) -> ContentResult<()> {
+    fn flush(&self, changes: &mut Vec<EditRecordChange>, last: bool) -> ContentResult<()> {
         if changes.is_empty() || (!last && changes.len() < RECORD_WINDOW) {
             return Ok(());
         }

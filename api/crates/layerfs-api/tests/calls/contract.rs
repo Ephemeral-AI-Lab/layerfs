@@ -14,7 +14,10 @@
 //!   its short keys, with no I/O.
 //! - The codes, the fold of today's codes, the states and their companions
 //!   and the progress event are the specification's.
-//! - The three pilot calls answer in the row's shape against a real home.
+//! - Unix checks all three pilot calls against their rows. Native Windows
+//!   checks the shared Home state and refuses sections and log calls.
+//!   Its smaller native table has its own signatures. Rows and answer
+//!   examples of the full specification remain checked on both platforms.
 //!
 //! Every package has landed: [`PENDING_MUST_BE_EMPTY`] holds the pending
 //! file empty.
@@ -181,6 +184,10 @@ fn every_call_is_migrated_or_pending_and_the_table_names_no_other() {
     let pending = read(PENDING);
     let named: Vec<&str> = rows(&spec).into_iter().map(name).collect();
     assert_eq!(named.len(), 92);
+    // The shared specification includes Unix-only routes. Keep its
+    // cardinality check, and require the complete separate native table.
+    #[cfg(windows)]
+    let named: Vec<_> = crate::table::native::ROWS.iter().map(|r| r.0).collect();
     let waiting = texts(at(&pending, "calls"));
     for call in &named {
         let migrated = layerfs_api::find(call).is_some_and(|entry| entry.form.is_some());
@@ -544,9 +551,42 @@ fn a_migrated_entry_declares_what_its_row_says() {
         let Some(entry) = layerfs_api::find(name(row)).filter(|entry| entry.form.is_some()) else {
             continue;
         };
+        // Compare identical entries in full and shared answer shapes
+        // even when Windows accepts different arguments. Native-only
+        // signatures, routes and private fields are checked in native_table.
+        #[cfg(windows)]
+        match name(row) {
+            "branch.fork" | "commit.get" => {}
+            call @ ("project.init" | "home.init" | "home.get" | "store.create") => {
+                check_form(
+                    &pending,
+                    call,
+                    "result",
+                    entry.form.unwrap(),
+                    at(row, "short"),
+                    at(row, "long"),
+                );
+                migrated.push(entry.name());
+                continue;
+            }
+            _ => continue,
+        }
         check_entry(&pending, entry, row);
         migrated.push(entry.name());
     }
+    #[cfg(windows)]
+    assert_eq!(
+        migrated,
+        [
+            "project.init",
+            "branch.fork",
+            "commit.get",
+            "home.init",
+            "home.get",
+            "store.create"
+        ]
+    );
+    #[cfg(unix)]
     assert!(
         ["home.get", "home.log", "home.clear_log"]
             .iter()
@@ -1068,7 +1108,22 @@ fn home_get_answers_in_its_row_s_shape() {
     // a section answers only when asked for, in both forms
     assert!(long.get("tree").is_none() && long.get("platforms").is_none());
     call(&home, "store.create", &[("name", SdkValue::text("shop"))]).unwrap();
-    let short = call(&home, "home.get", &[with(&["tree"])]).unwrap();
+    #[cfg(unix)]
+    check_home_tree(&home, &pending, said);
+    #[cfg(windows)]
+    {
+        let short = call(&home, "home.get", &[]).unwrap();
+        let long = call(&home, "home.get", &[DETAIL]).unwrap();
+        check_answer(&pending, said, &short, &long);
+        assert_eq!(short.get_text("state"), Some("ready"));
+        check_no_home_sections(&home);
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+fn check_home_tree(home: &Path, pending: &SdkValue, said: &SdkValue) {
+    let short = call(home, "home.get", &[with(&["tree"])]).unwrap();
     let tree = at(&short, "tree");
     assert_eq!(keys(tree), texts(at(at(at(said, "with"), "tree"), "keys")));
     // The host and its ready sqlite Store have separate lists.
@@ -1087,8 +1142,8 @@ fn home_get_answers_in_its_row_s_shape() {
     assert_eq!(stores[0].get_text("store"), Some("shop"));
     assert_eq!(stores[0].get_text("engine"), Some("sqlite"));
     assert_eq!(stores[0].get_text("machine"), Some(host));
-    let long = call(&home, "home.get", &[DETAIL, with(&["tree"])]).unwrap();
-    let mut top = spelled(&pending, "home.get", at(said, "long"));
+    let long = call(home, "home.get", &[DETAIL, with(&["tree"])]).unwrap();
+    let mut top = spelled(pending, "home.get", at(said, "long"));
     top.push("tree".to_owned());
     assert_eq!(keys(&long), top);
     let tree = at(&long, "tree");
@@ -1104,16 +1159,36 @@ fn home_get_answers_in_its_row_s_shape() {
     assert_eq!(store.get_text("engine"), Some("sqlite"));
     assert_eq!(store.get_text("state"), Some("ready"));
     // an undeclared section is refused before anything is read
-    let refused = call(&home, "home.get", &[with(&["live"])]).unwrap_err();
+    let refused = call(home, "home.get", &[with(&["live"])]).unwrap_err();
     assert_eq!(
         refused,
         "InvalidInput: home.get: `with` names `live`; this call takes platforms, tree"
     );
-    let _ = std::fs::remove_dir_all(&home);
 }
 
+#[cfg(windows)]
+fn check_no_home_sections(home: &Path) {
+    assert!(layerfs_api::find("home.get").unwrap().with.is_empty());
+    for section in ["tree", "platforms", "live"] {
+        let expected = format!(
+            "InvalidInput: home.get: `with` names `{section}`, and this call takes no section"
+        );
+        for args in [vec![with(&[section])], vec![DETAIL, with(&[section])]] {
+            assert_eq!(call(home, "home.get", &args).unwrap_err(), expected);
+        }
+    }
+}
+
+#[cfg(windows)]
 #[test]
-#[cfg(feature = "machine")]
+fn home_get_refuses_sections_before_opening_a_home() {
+    let home = tempdir("home-sections");
+    check_no_home_sections(&home);
+    assert!(!home.exists());
+}
+
+#[cfg(all(unix, feature = "machine"))]
+#[test]
 fn home_get_with_platforms_answers_its_rows_in_both_forms() {
     let spec = read(SPEC);
     let said = at(at(row(&spec, "home.get"), "with"), "platforms");
@@ -1147,6 +1222,19 @@ fn home_get_with_platforms_answers_its_rows_in_both_forms() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn home_log_calls_are_absent_from_the_native_table() {
+    let home = tempdir("home-log");
+    for name in ["home.log", "home.clear_log", "logs.list", "logs.reset"] {
+        assert!(layerfs_api::find(name).is_none(), "{name}");
+        let refused = call(&home, name, &[]).unwrap_err();
+        assert_eq!(refused, format!("InvalidInput: no call named `{name}`"));
+    }
+    assert!(!home.exists());
+}
+
+#[cfg(unix)]
 #[test]
 fn home_log_and_clear_log_answer_in_their_rows_shapes() {
     let spec = read(SPEC);
@@ -1274,12 +1362,19 @@ fn the_table_s_json_carries_each_migrated_entry_s_forms() {
     }
     // every call of calls.json that is not pending
     let pending = texts(at(&read(PENDING), "calls")).len();
+    #[cfg(unix)]
     assert_eq!(migrated, rows(&read(SPEC)).len() - pending);
+    #[cfg(windows)]
+    {
+        assert_eq!(pending, 0);
+        assert_eq!(migrated, crate::table::native::ROWS.len());
+    }
 }
 
 /// `store.upgrade` (#804, family N): its row in calls.json declares
 /// `PROGRESS` and the answer the table entry gives, and `--with format` is
 /// a section of `store get` (its own map) and of each `store list` item.
+#[cfg(unix)]
 #[test]
 fn store_upgrade_and_the_format_section_are_the_specification_s() {
     let spec = read(SPEC);
@@ -1348,6 +1443,32 @@ fn store_upgrade_and_the_format_section_are_the_specification_s() {
     assert_eq!(stopped.detail.get("where"), Some(&SdkValue::Null));
 }
 
+#[test]
+fn a_stopped_move_keeps_its_commit_and_the_settlement_failure_in_detail() {
+    use layerfs_home::reply::outcome::{refused, stopped};
+    use layerfs_store::admin::record::intent::with_settle;
+
+    let stop = stopped(Some("retire"), true, Some("box"));
+    let failure = refused("Busy", "record lock expired; nothing was changed");
+    let answer = layerfs_api::refusal::public(with_settle(stop, Err(failure)));
+    let short = layerfs_api::refusal::value(&answer, false);
+    assert_eq!(short.get_text("error"), Some("Stopped"));
+    assert!(short.get("detail").is_none());
+    let message = short.get_text("message").unwrap();
+    assert!(message.contains("record lock expired"));
+    assert!(!message.contains("nothing was changed"));
+
+    let long = layerfs_api::refusal::value(&answer, true);
+    assert_eq!(long.get_text("error"), Some("Stopped"));
+    let detail = at(&long, "detail");
+    assert_eq!(detail.get_text("phase"), Some("retire"));
+    assert_eq!(detail.get_text("where"), Some("box"));
+    assert_eq!(detail.get("committed"), Some(&SdkValue::Bool(true)));
+    let settle = at(detail, "settle");
+    assert_eq!(settle.get_text("code"), Some("Busy"));
+    assert_eq!(settle.get_text("message"), Some("record lock expired"));
+}
+
 /// `workspace.commit --detail`: a traced Commit's `timings` are in the long
 /// form, as answered; the short form leaves them out.
 #[test]
@@ -1373,6 +1494,7 @@ fn a_commit_s_timings_are_in_its_long_form_only() {
     assert!(short.get("timings").is_none(), "{short:?}");
 }
 
+#[cfg(unix)]
 /// S1 (Ephemeral-AI-Lab/layerfs#896): the doctors and trees calls.json
 /// names are the table's, its check codes are the probes' one list, and
 /// `--fail-on`, exit 1 and the `--full` that left two doctors are said as
@@ -1390,7 +1512,9 @@ fn the_doctors_trees_and_fail_on_are_the_specification_s() {
     // 33: `workspace exec` without `--stream` or output functions (#1274);
     // 34: `workspace.commit --detail` answers `timings` (layerfs-project#343);
     // 35: `workspace commit`'s `displaced` in the short form.
-    assert_eq!(spec.get_int("version"), Some(35));
+    // 36: lookup of a Workspace publication by caller attempt (#470).
+    // 37: destructive Workspace unmount with a separate cleanup receipt.
+    assert_eq!(spec.get_int("version"), Some(37));
     assert!(spec.get_text("unfrozen").is_some(), "the unfreeze is said");
     let doctor = at(&spec, "doctor");
     // the doctors and the trees: every one in the table, made by its run

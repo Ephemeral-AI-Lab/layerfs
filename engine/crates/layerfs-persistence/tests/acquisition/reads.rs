@@ -1,6 +1,9 @@
 //! Owned read snapshots preserve empty/stale distinction and typed windows.
-#![cfg(target_os = "macos")]
-use crate::support;
+#![cfg(any(target_os = "macos", windows))]
+#[cfg(windows)]
+use crate::ntfs::Temp;
+#[cfg(target_os = "macos")]
+use crate::support::Temp;
 use layerfs_content::{inode_leaf::InodeKind, ObjectId};
 use layerfs_history::{HistoryCatalog, HistoryCatalogConfig};
 use layerfs_persistence::{
@@ -13,7 +16,6 @@ use layerfs_storage::{
     },
     StoragePolicy,
 };
-use support::Temp;
 
 const BINDING_KEY: &[u8] = b"owned-acquisition-reads";
 
@@ -107,6 +109,10 @@ fn stale(port: &dyn Acquisition, owner: Owner) {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "fresh private LAYERFS_TEST_NTFS_ROOT, SQLite Normal"
+)]
 fn valid_empty_missing_released_and_foreign_owners_remain_distinct() {
     for profile in DEVELOPMENT_PROFILES {
         let temp = Temp::new("owned-empty-reads");
@@ -176,6 +182,10 @@ fn entry(parent: Option<u64>, name: Vec<u8>, position: u64, kind: InodeKind) -> 
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "fresh private LAYERFS_TEST_NTFS_ROOT, SQLite Normal"
+)]
 fn typed_reads_and_narrow_bindings_preserve_operation_isolation_order_and_bounds() {
     let temp = Temp::new("owned-window-reads");
     let handles = create(&temp.join("store.sqlite"), SqlitePersistenceProfile::Normal);
@@ -299,6 +309,10 @@ const DEVELOPMENT_PROFILES: [SqlitePersistenceProfile; 1] = [SqlitePersistencePr
 /// `try_lock`, so a read of an existing operation failed `Busy` for as long
 /// as another process held the lane.
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "fresh private LAYERFS_TEST_NTFS_ROOT, SQLite Normal"
+)]
 fn a_live_owner_is_read_while_a_begin_waits_for_another_sessions_lane() {
     use std::sync::mpsc;
     use std::time::Duration;

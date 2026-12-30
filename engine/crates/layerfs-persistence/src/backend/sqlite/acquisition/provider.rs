@@ -35,6 +35,7 @@ impl AcquisitionProvider {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn active_epoch(&self) -> u64 {
         self.epoch.get()
     }

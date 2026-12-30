@@ -1,3 +1,4 @@
+mod artifacts;
 mod capacity;
 mod compact;
 mod crash;

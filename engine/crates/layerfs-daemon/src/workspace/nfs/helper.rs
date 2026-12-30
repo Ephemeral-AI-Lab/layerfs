@@ -1,4 +1,5 @@
 //! One bounded NFS client helper attempt, including post-KILL observation.
+use super::mounter::{Helper, Ran};
 use layerfs_nfs::Server;
 use layerfs_os::process::Retained;
 use nix::fcntl::{fcntl, FcntlArg, OFlag};
@@ -10,44 +11,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How long one helper run may take before it is killed and reported.
-pub const HELPER_WAIT: Duration = Duration::from_secs(60);
-pub const REAP_WAIT: Duration = Duration::from_secs(5);
 const PAUSE: Duration = Duration::from_millis(5);
 const OUTPUT: usize = 2048;
 /// What a helper's reported output shows in place of its export's path.
 const HIDDEN: &str = "<hidden>";
 
-/// A fresh path for one export: `/` and 128 bits of the operating system's
-/// randomness in hexadecimal. This path is what admits a client. The daemon
-/// gives it to the helpers and writes it to no log, record, receipt or error.
-pub(super) fn export_path() -> io::Result<String> {
-    let mut bytes = [0; 16];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(format!("/{:032x}", u128::from_ne_bytes(bytes)))
-}
-
-/// One helper command; `{port}`, `{export}` (the export's path, with its
-/// leading `/`) and `{dir}` in its words are replaced. A mount helper must
-/// mount `127.0.0.1:{export}`: the export refuses every other path.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Helper(pub Vec<String>);
 impl Helper {
-    /// Splits a configured command line on whitespace.
-    pub fn words(line: &str) -> Option<Self> {
-        let words: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
-        (!words.is_empty()).then_some(Self(words))
-    }
-    /// Whether this helper can detach lazily: `-l`/`--lazy` (also inside a
-    /// combined word such as `-fl`) asks the kernel to drop the mount from the
-    /// host's table before its superblock goes. The table then cannot witness
-    /// that the client's mount ended, so a vanished entry proves nothing.
-    pub fn lazy(&self) -> bool {
-        self.0.iter().any(|word| {
-            word == "--lazy"
-                || (word.starts_with('-') && !word.starts_with("--") && word.contains('l'))
-        })
-    }
     fn command(&self, address: &Address, directory: &str) -> Option<Command> {
         let port = address.port.to_string();
         let mut words = self.0.iter().map(|word| {
@@ -77,41 +46,6 @@ impl Address {
     }
 }
 
-pub(super) enum Ran {
-    Done,
-    /// The helper exited with its own failure status and said `busy`.
-    Busy(String),
-    /// The helper exited with its own failure status, or never started.
-    Failed(String),
-    /// The helper ended on a signal it did not exit with: another process's
-    /// kill (an OOM kill, an external `kill`) or a crash. Its effects are
-    /// failed as for `Failed`, but a child it started (Linux `umount.nfs`)
-    /// may outlive it.
-    Signaled(String),
-    /// Timeout or observation failure after spawn: effects are not known.
-    /// The flag says whether the killed helper's exit was then observed: a
-    /// helper still running may still be inside the kernel's unmount.
-    Interrupted(String, bool),
-}
-impl Ran {
-    /// Whether the helper is known to have ended, so no unmount of its own
-    /// is still in progress. On Linux a plain `umount` takes the mount out of
-    /// the table before the superblock shuts down (that shutdown flushes
-    /// through the export), so only an ended helper lets the table witness
-    /// the mount's end.
-    pub fn ended(&self) -> bool {
-        !matches!(self, Ran::Interrupted(_, false))
-    }
-    /// Whether the helper answered with its own exit status (busy or failed),
-    /// or never started, so nothing it began can still be in the kernel's
-    /// unmount and asking for it again cannot overlap it (#1230). A helper
-    /// that ended on a signal never counts, nor one killed at its deadline,
-    /// reaped or not ([`ended`](Self::ended) may still be true for both).
-    pub fn answered(&self) -> bool {
-        matches!(self, Ran::Busy(_) | Ran::Failed(_))
-    }
-}
-
 /// Retained children are never waited on synchronously or signalled twice.
 /// The retained queue's one background thread reaps their exits and records
 /// their status; its bound is that thread, not time.
@@ -135,6 +69,7 @@ impl Helpers {
     pub fn reaped(&self) -> Vec<(u32, String)> {
         self.retained.exits()
     }
+
     pub fn run(self: &Arc<Self>, helper: &Helper, address: &Address, directory: &str) -> Ran {
         self.reap();
         let Some(mut command) = helper.command(address, directory) else {
@@ -173,18 +108,18 @@ impl Helpers {
         }
         let mut output = Vec::new();
         let deadline = Instant::now() + self.helper_wait;
-        let status = loop {
+        let status = layerfs_os::process::wait(deadline, PAUSE, || {
             drain(&mut pipes, &mut output);
             if let Some(error) = pipe_error.take() {
-                break Err(error);
+                return Err(error);
             }
-            match child.try_wait() {
-                Ok(Some(status)) => break Ok(status),
-                Ok(None) if Instant::now() < deadline => std::thread::sleep(PAUSE),
-                Ok(None) => break Err(format!("helper did not finish in {:?}", self.helper_wait)),
-                Err(error) => break Err(format!("helper wait: {error}")),
-            }
-        };
+            child
+                .try_wait()
+                .map_err(|error| format!("helper wait: {error}"))
+        })
+        .and_then(|status| {
+            status.ok_or_else(|| format!("helper did not finish in {:?}", self.helper_wait))
+        });
         let status = match status {
             Ok(status) => Ok(status),
             Err(detail) => {
@@ -193,13 +128,9 @@ impl Helpers {
                 let reaped = if self.reap_wait.is_zero() {
                     None
                 } else {
-                    loop {
-                        match child.try_wait() {
-                            Ok(Some(status)) => break Some(status),
-                            Ok(None) if Instant::now() < deadline => std::thread::sleep(PAUSE),
-                            Ok(None) | Err(_) => break None,
-                        }
-                    }
+                    layerfs_os::process::wait(deadline, PAUSE, || child.try_wait())
+                        .ok()
+                        .flatten()
                 };
                 let pid = child.id();
                 let disposition = match reaped {
@@ -239,23 +170,6 @@ impl Helpers {
             Err((detail, ended)) => Ran::Interrupted(format!("{detail}: {}", output.trim()), ended),
         }
     }
-}
-
-/// Whether the host's table still lists `directory`: the path as configured,
-/// or the same name below the canonical mount home (`/var` and `/tmp` are
-/// `/private/var` and `/private/tmp` on macOS, which is what the table
-/// prints). Only the home is resolved. Resolving the mount directory itself
-/// would look the path up through the mount: against a wedged NFS client that
-/// lookup can block with no bound, and it fails (EIO, ETIMEDOUT) exactly while
-/// the mount is in trouble, which would read as "not mounted".
-pub(super) fn listed(points: &[PathBuf], home: &Path, directory: &Path) -> bool {
-    if points.iter().any(|point| point == directory) {
-        return true;
-    }
-    let (Some(name), Ok(real)) = (directory.file_name(), home.canonicalize()) else {
-        return false;
-    };
-    points.iter().any(|point| point == &real.join(name))
 }
 
 /// Mount points at or under `home`, deepest first, from `table` or the host's

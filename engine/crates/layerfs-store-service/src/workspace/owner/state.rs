@@ -9,9 +9,9 @@ use std::time::Instant;
 pub struct State {
     pub db: Option<Box<Overlay>>,
     pub work: OwnerWork,
-    pub stopping: bool,
-    pub failure: Option<Arc<OwnerError>>,
-    pub maintenance_error: Option<Arc<OverlayError>>,
+    /// A maintenance step refused for lack of space: no step runs until a
+    /// capture asks again (`reclaim::step::ask_again`).
+    pub no_space_maintenance: Option<Arc<OverlayError>>,
     pub cursor: layerfs_overlay::MaintenanceCursor,
     /// Bytes of mutation made while maintenance was due that no step has
     /// matched since (`reclaim::step::charge`).
@@ -34,6 +34,10 @@ pub struct Shared {
     pub route: OnceLock<layerfs_vfs::Route>,
     pub state: Mutex<State>,
     pub changed: Condvar,
+    /// The first failure this Workspace cannot recover from: every later job
+    /// is refused with it, and only a terminal close ends the Workspace. Set
+    /// under the lock, read without it.
+    pub broken: OnceLock<Arc<OwnerError>>,
     /// Live maintenance holds (`hold.rs`): while any is taken, no step of
     /// queued maintenance runs. Outside the lock, so a hold lands while the
     /// reclaim thread keeps retaking it and stops it at its next step.
@@ -41,35 +45,26 @@ pub struct Shared {
     /// Foreground jobs and reply attempts waiting for the lock: the reclaim
     /// thread takes no step while any waits (`reclaim::step::turn`).
     pub waiting: AtomicU32,
-    /// The reclaim thread stood aside for a waiting caller: the next caller
-    /// to give the lock up hands the Workspace back (`hand_back`).
-    pub parked: AtomicBool,
-    /// The Workspace is in the reclaim thread's queue.
-    pub queued: AtomicBool,
-    /// The connection is closing: never queued again.
-    pub retired: AtomicBool,
-    /// A deferred job readied maintenance (a Commit's release, a terminal
-    /// close): no step runs until a later job, reply attempt, `reclaim` or
-    /// an ending hold hands the queue over.
-    pub deferred: AtomicBool,
+    /// Revocation stops maintenance and new admission even while a job
+    /// owns the connection lock. Taking the database ends all access.
+    pub stopping: AtomicBool,
+    /// A caller has handed work to the worker. Only the FIFO owns queue
+    /// membership. A turn yielding to a foreground caller leaves this set.
+    pub runnable: AtomicBool,
     pub reclaimer: Arc<Reclaimer>,
 }
 impl Shared {
     pub fn new(namespace: i64, reclaimer: Arc<Reclaimer>) -> Self {
         Self {
             namespace,
-            parked: AtomicBool::new(false),
-            queued: AtomicBool::new(false),
-            retired: AtomicBool::new(false),
-            deferred: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
+            runnable: AtomicBool::new(false),
             reclaimer,
             route: OnceLock::new(),
             state: Mutex::new(State {
                 db: None,
                 work: OwnerWork::default(),
-                stopping: false,
-                failure: None,
-                maintenance_error: None,
+                no_space_maintenance: None,
                 cursor: layerfs_overlay::MaintenanceCursor::default(),
                 owed: 0,
                 initial: None,
@@ -80,12 +75,28 @@ impl Shared {
                 asleep: 0,
             }),
             changed: Condvar::new(),
+            broken: OnceLock::new(),
             held: AtomicU32::new(0),
             waiting: AtomicU32::new(0),
         }
     }
 }
 impl State {
+    /// Take the connection once. The last file owner needs the checked
+    /// result even when an earlier job already broke the Workspace.
+    pub fn close_database(&mut self) -> Result<(), Arc<OwnerError>> {
+        let mut close = || {
+            self.db.take().map_or(Ok(()), |db| {
+                db.close_database()
+                    .map_err(|cause| Arc::new(OwnerError::Overlay(cause)))
+            })
+        };
+        match &self.backing {
+            Some(backing) => backing.closed.get_or_init(close).clone(),
+            None => close(),
+        }
+    }
+
     /// A later mutation waits behind a waiting Capture or a held merged
     /// install, and a later source acquisition behind a waiting known install.
     pub fn behind_frontier(&self, class: ServiceClass) -> bool {
@@ -106,7 +117,7 @@ impl State {
         let count = match ready {
             Some(super::jobs::Readiness::Capture) => &mut self.captures_waiting,
             Some(super::jobs::Readiness::Install(_)) => &mut self.installs_waiting,
-            None => return false,
+            Some(super::jobs::Readiness::Serving) | None => return false,
         };
         match (*fronted, wanted) {
             (false, true) => *count += 1,
@@ -123,10 +134,20 @@ impl State {
 pub struct HandBack<'a>(pub &'a Arc<Shared>);
 impl Drop for HandBack<'_> {
     fn drop(&mut self) {
-        self.0.hand_back(false);
+        self.0.hand_back();
     }
 }
 impl Shared {
+    /// Marks the Workspace broken with `cause` unless it already is, and
+    /// answers the first cause.
+    pub fn break_with(&self, state: &mut State, cause: OwnerError) -> Arc<OwnerError> {
+        let first = self.broken.get_or_init(|| Arc::new(cause));
+        state.no_space_maintenance = None;
+        self.runnable.store(false, Ordering::Release);
+        // Stop will report any close failure without losing the job's cause.
+        let _ = state.close_database();
+        first.clone()
+    }
     /// Takes the lock as a foreground caller, counted in `waiting` while it
     /// waits, so the reclaim thread takes no step ahead of it. The caller
     /// holds a `HandBack`.
@@ -153,8 +174,13 @@ impl Shared {
     }
     /// Gives the lock up and sleeps until another holder leaves.
     pub fn sleep<'a>(&self, mut state: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+        // Revocation cannot take this lock and may race the transition
+        // to sleep. Recheck admission even if its notification came first.
         state.asleep += 1;
-        let mut state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+        let (mut state, _) = self
+            .changed
+            .wait_timeout(state, std::time::Duration::from_millis(100))
+            .unwrap_or_else(|e| e.into_inner());
         state.asleep -= 1;
         state
     }
@@ -168,22 +194,16 @@ impl Shared {
             self.changed.notify_all();
         }
     }
-    /// Queues this Workspace for the reclaim thread when the caller saw work
-    /// (`wanted`) or the thread had stood aside. A foreground caller calls it
-    /// as it gives the lock up, or before it waits for one of the others.
-    pub fn hand_back(self: &Arc<Self>, wanted: bool) {
-        // The thread parks under the lock, for a caller that waits: that
-        // caller has held the lock since, so a plain read shows it the flag.
-        let parked =
-            self.parked.load(Ordering::Acquire) && self.parked.swap(false, Ordering::AcqRel);
-        if parked | wanted {
+    /// A waiting caller resumes a turn that stood aside for it. A deferred
+    /// release cancels even an old wake already in the FIFO.
+    pub fn hand_back(self: &Arc<Self>) {
+        if self.runnable.load(Ordering::Acquire) {
             self.reclaimer.signal(self);
         }
     }
-    /// Gives the reclaim thread the queue, what a deferred job left included.
     pub fn hand_over(self: &Arc<Self>) {
-        self.deferred.store(false, Ordering::Release);
-        self.hand_back(true);
+        self.runnable.store(true, Ordering::Release);
+        self.hand_back();
     }
 }
 pub fn elapsed(start: Instant) -> u64 {

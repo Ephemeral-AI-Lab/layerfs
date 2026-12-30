@@ -16,24 +16,36 @@
 mod darwin;
 #[cfg(unix)]
 mod exit_on;
+#[cfg(unix)]
+pub mod groups;
 pub mod heap;
+#[cfg(unix)]
 mod identity;
 #[cfg(unix)]
 mod inherit;
 #[cfg(target_os = "linux")]
 mod linux;
+mod namespace;
 mod retained;
 mod trim;
+mod wait;
+#[cfg(windows)]
+mod windows_stdio;
 #[cfg(target_os = "macos")]
 pub use super::mount_table::mount_table;
 #[cfg(target_os = "macos")]
-pub use darwin::{boot, processes, stat, sync_volume_wait};
+pub use darwin::{boot, boots_comparable, processes, stat, sync_volume_wait};
 #[cfg(unix)]
 pub use exit_on::exit_on;
+#[cfg(unix)]
 pub use identity::{pid, LocalProcess, Stat};
 #[cfg(unix)]
 pub use inherit::close_inherited;
 #[cfg(target_os = "linux")]
-pub use linux::{boot, processes, stat};
+pub use linux::{boot, boots_comparable, processes, stat};
+pub use namespace::pid_namespace;
 pub use retained::Retained;
 pub use trim::{trim, TRIMS};
+pub use wait::{wait, wait_bounded, wait_while};
+#[cfg(windows)]
+pub use windows_stdio::isolate_cli_stdio;

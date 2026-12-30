@@ -11,20 +11,13 @@ use super::requests::{FileWrite, Guard};
 use super::Content;
 use crate::admin::route::methods::Args;
 use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::{refused, with_fix, Outcome};
+use layerfs_home::reply::outcome::{invalid_input, with_fix, Outcome};
 use layerfs_home::reply::values::{map_of, shown};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
 /// `text` as one shell word.
-pub(super) fn word(text: &str) -> String {
-    let plain = !text.is_empty()
-        && (text.bytes()).all(|c| c.is_ascii_alphanumeric() || b"/._-:@%+=,".contains(&c));
-    match plain {
-        true => text.to_owned(),
-        false => format!("'{}'", text.replace('\'', "'\\''")),
-    }
-}
+pub(super) use layerfs_home::reply::outcome::shell_word as word;
 
 /// Permission bits given as octal text, `0644`: four digits, `0000` to
 /// `7777`, as `file stat` answers them.
@@ -40,10 +33,9 @@ pub(super) fn mode(text: Option<&str>) -> Result<Option<i64>, SdkRefusal> {
 }
 
 pub(super) fn not_a_mode(text: &str) -> SdkRefusal {
-    refused(
-        "InvalidInput",
-        format!("`mode` is octal text of four digits, 0000 to 7777, such as 0644; not `{text}`"),
-    )
+    invalid_input(format!(
+        "`mode` is octal text of four digits, 0000 to 7777, such as 0644; not `{text}`"
+    ))
 }
 
 /// The paths of a Commit's overwritten (`.lww`) decisions, the first 20,
@@ -155,13 +147,35 @@ pub(super) fn commit(
 
 /// `file.write`: a file written, as one Commit.
 pub fn write(home: &Path, events: &mut Events<'_>, request: &FileWrite) -> Outcome {
+    let args = write_args(request)?;
+    let content = request.content.clone();
+    write_content(home, events, &request.project, args, content)
+}
+
+/// Consume a one-shot request so the Store receives the existing allocation.
+pub fn write_owned(home: &Path, events: &mut Events<'_>, request: FileWrite) -> Outcome {
+    let args = write_args(&request)?;
+    write_content(home, events, &request.project, args, request.content)
+}
+
+fn write_args(request: &FileWrite) -> Result<Args, SdkRefusal> {
     let mut args = base(&request.branch, &request.guard);
     args.text("path", &request.path)
         .int("mode", mode(request.mode.as_deref())?)
         .boolean("create", request.create.then_some(true));
-    match &request.content {
-        Content::Bytes(bytes) => args.put("bytes", SdkValue::Bytes(bytes.clone())),
+    Ok(args)
+}
+
+fn write_content(
+    home: &Path,
+    events: &mut Events<'_>,
+    project: &str,
+    mut args: Args,
+    content: Content,
+) -> Outcome {
+    match content {
+        Content::Bytes(bytes) => args.put("bytes", SdkValue::Bytes(bytes)),
         Content::Text(text) => args.put("content", SdkValue::text(text)),
     };
-    commit(home, events, &request.project, "file.write", args)
+    commit(home, events, project, "file.write", args)
 }

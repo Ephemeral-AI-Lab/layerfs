@@ -18,7 +18,7 @@ IMPL = re.compile(
 DOC_CODE = re.compile(r"^\s*(?:///|//!)\s*```", re.MULTILINE)
 # The test-only cargo features product source may name (worker-fault from
 # layerfs-project#177/#179 E/#828; daemon-fault and store-fault from #214;
-# trial-fault from #433). No
+# trial-fault from #433 and the Sandbox destruction gates). No
 # shipped build turns any of them on: `fault_feature_violations` refuses a
 # default, or a feature or dependency that turns one on, except the declared
 # forward edge from an upper owning crate to its lower owning crate.
@@ -47,6 +47,11 @@ FAULT_FEATURES = {
         "forwards": {
             "layerfs-daemon": ("layerfs-store-service/daemon-fault",),
         },
+    },
+    "sandbox-fault": {
+        "files": {"layerfs-sandbox": ("src/lifecycle/stage.rs",)},
+        "forwards": {},
+        "direct_cfg": True,
     },
     "trial-fault": {
         "files": {
@@ -125,8 +130,13 @@ UNSAFE_AUDITED_MODULE = {
     "layerfs-os": (
         "src/process/darwin.rs",
         "src/process/inherit.rs",
+        "src/process/windows_stdio.rs",
         "src/process/exit_on.rs",
         "src/process/trim.rs",
+        "src/windows_credential.rs",
+        "src/windows_drive.rs",
+        "src/windows_rename.rs",
+        "src/windows_store/native.rs",
     ),
     "layerfs-sandbox": ("src/backend/namespaces/seccomp.rs",),
 }
@@ -141,8 +151,10 @@ UNSAFE_FREE_CRATES = (
     "layerfs-fuse",
     "layerfs-nfs",
     "layerfs-daemon",
+    "layerfs-service",
     "layerfs-api",
     "layerfs-cli",
+    "layerfs-shell",
     "layerfs-home",
     "layerfs-machine",
     "layerfs-store",
@@ -163,8 +175,10 @@ UNSAFE_ROOT_ATTR = {
     "layerfs-fuse": "#![forbid(unsafe_code)]",
     "layerfs-nfs": "#![forbid(unsafe_code)]",
     "layerfs-daemon": "#![forbid(unsafe_code)]",
+    "layerfs-service": "#![forbid(unsafe_code)]",
     "layerfs-api": "#![forbid(unsafe_code)]",
     "layerfs-cli": "#![forbid(unsafe_code)]",
+    "layerfs-shell": "#![forbid(unsafe_code)]",
     "layerfs-home": "#![forbid(unsafe_code)]",
     "layerfs-machine": "#![forbid(unsafe_code)]",
     "layerfs-store": "#![forbid(unsafe_code)]",
@@ -176,12 +190,20 @@ UNSAFE_ROOT_ATTR = {
 # First-party production edges; third-party approvals and the locked graph are
 # checked separately. The combined SQLite adapter is the active provider.
 ALLOWED_DEPENDENCIES = {
+    "layerfs-shell": {"layerfs-os"},
     "layerfs-node": {"layerfs-api", "layerfs-protocol"},
     "layerfs-telemetry": set(),
     "layerfs-content": {"layerfs-telemetry"},
     "layerfs-storage": {"layerfs-content", "layerfs-telemetry"},
     "layerfs-history": {"layerfs-content"},
-    "layerfs-persistence": {"layerfs-storage", "layerfs-history", "layerfs-content", "layerfs-telemetry"},
+    "layerfs-persistence": {
+        "layerfs-storage",
+        "layerfs-history",
+        "layerfs-content",
+        "layerfs-telemetry",
+        # Unix GC ownership plus native NTFS Store identity and writer admission.
+        "layerfs-os",
+    },
     "layerfs-project": {
         "layerfs-content",
         "layerfs-storage",
@@ -227,6 +249,8 @@ ALLOWED_DEPENDENCIES = {
         "layerfs-persistence",
         "layerfs-telemetry",
     },
+    # Windows process entry only. Startup and all Workspace state stay in the daemon library.
+    "layerfs-service": {"layerfs-daemon"},
     # How LayerFS processes talk (#828: the wire half of layerfs-bridge).
     "layerfs-protocol": {"layerfs-content", "layerfs-history"},
     # What this kernel reports (#828: the process half of layerfs-bridge).
@@ -323,6 +347,7 @@ LAYER = {
     "layerfs-protocol": ENGINE,
     "layerfs-os": ENGINE,
     "layerfs-daemon": ENGINE,
+    "layerfs-service": ENGINE,
     "layerfs-fuse": ENGINE,
     "layerfs-nfs": ENGINE,
     "layerfs-overlay": ENGINE,
@@ -344,6 +369,7 @@ LAYER = {
     "layerfs-api": API,
     "layerfs-cli": API,
     "layerfs-node": API,
+    "layerfs-shell": API,
 }
 
 
@@ -368,23 +394,29 @@ def crate_directories(root):
     )
 
 
-def test_path_violations(path, source, packages):
-    """Resolve test includes before checking their owning crate's layer."""
-    packages = {root.resolve(): name for root, name in packages.items()}
-    path = path.resolve()
-    owner = next((root for root in packages if path.is_relative_to(root)), None)
-    if owner is None or packages[owner] not in LAYER:
-        return []
-    found = []
-    for match in re.finditer(r'#\s*\[\s*path\s*=\s*"([^"]+)"\s*\]', source):
-        target = (path.parent / match[1]).resolve()
-        destination = next((root for root in packages if target.is_relative_to(root)), None)
-        if destination is None:
+def test_path_findings(packages, sources):
+    """Resolve the crate roots once per scan, and each include against its own source."""
+    roots = {root.resolve(): name for root, name in packages.items()}
+    for path, source in sources:
+        includes = list(re.finditer(r'#\s*\[\s*path\s*=\s*"([^"]+)"\s*\]', source))
+        if not includes:
             continue
-        name, dependency = packages[owner], packages[destination]
-        for _, reason in layer_violations(name, dependency, "test #[path]"):
-            found.append((source.count("\n", 0, match.start()) + 1, reason))
-    return found
+        resolved = path.resolve()
+        owner = next((root for root in roots if resolved.is_relative_to(root)), None)
+        if owner is None or roots[owner] not in LAYER:
+            continue
+        for include in includes:
+            target = (resolved.parent / include[1]).resolve()
+            destination = next((root for root in roots if target.is_relative_to(root)), None)
+            if destination is None:
+                continue
+            for _, reason in layer_violations(roots[owner], roots[destination], "test #[path]"):
+                yield path, source.count("\n", 0, include.start()) + 1, reason
+
+
+def test_path_violations(path, source, packages):
+    """Check a single in-memory source against the same rules as a full scan."""
+    return [(line, reason) for _, line, reason in test_path_findings(packages, [(path, source)])]
 
 
 ENGINES_AND_CLUSTER2 = {
@@ -397,6 +429,7 @@ ENGINES_AND_CLUSTER2 = {
     "layerfs-fuse",
     "layerfs-nfs",
     "layerfs-daemon",
+    "layerfs-service",
     "layerfs-protocol",
     "layerfs-os",
     "layerfs-home",
@@ -435,11 +468,11 @@ def dependency_violations(source):
     if name not in LAYER:
         return [(1, f"crate missing from layer map: {name}")]
     kinds = ("dependencies", "build-dependencies", "dev-dependencies")
-    sections = [(key, manifest.get(key, {})) for key in kinds]
-    for target in manifest.get("target", {}).values():
-        sections.extend((key, target.get(key, {})) for key in kinds)
+    sections = [(None, key, manifest.get(key, {})) for key in kinds]
+    for selector, target in manifest.get("target", {}).items():
+        sections.extend((selector, key, target.get(key, {})) for key in kinds)
     found = []
-    for kind, section in sections:
+    for selector, kind, section in sections:
         for alias, specification in section.items():
             dependency = specification.get("package", alias) if isinstance(specification, dict) else alias
             found.extend(layer_violations(name, dependency, kind))
@@ -463,6 +496,16 @@ def dependency_violations(source):
                         "acquisition is allowed through that boundary"
                     )
                 found.append((1, f"engine dependency in domain {name} -> {dependency}{guidance}"))
+            # The CLI's own Windows child can leave a late redirector unmount.
+            # Do not give Workspace a portable NFS or a build-time dependency.
+            if (
+                name == "layerfs-workspace"
+                and selector == "cfg(windows)"
+                and kind == "dependencies"
+                and alias == dependency == "layerfs-nfs"
+                and specification == {"path": "../../../engine/crates/layerfs-nfs"}
+            ):
+                continue
             if dependency.startswith("layerfs-") and dependency not in ALLOWED_DEPENDENCIES[name]:
                 found.append((1, f"forbidden production dependency {name} -> {dependency}"))
     return found
@@ -598,6 +641,13 @@ def component_violations(path, source):
                 )
     for match in re.finditer(r"\b(layerfs_[a-z0-9_]+)\s*::", source):
         dependency = match[1].replace("_", "-")
+        if (
+            name == "layerfs-workspace"
+            and dependency == "layerfs-nfs"
+            and path.match("control/crates/layerfs-workspace/src/route/windows/owner.rs")
+            and re.compile(r"\s*LostUnc\s*::\s*(?:after_exit|on_retired_socket)\s*\(").match(source, match.end())
+        ):
+            continue
         if dependency != name and dependency not in ALLOWED_DEPENDENCIES[name]:
             found.append(
                 (
@@ -619,17 +669,273 @@ def crate_name(path):
     return None
 
 
+# Existing sites keep their own policy. A new site needs a reason beside its path.
+SHARED_PARTS = (
+    (
+        "flock",
+        re.compile(r"\bflock\s*\("),
+        "layerfs_home::lock::flock",
+        {
+            "control/crates/layerfs-home/src/lock/flock.rs",
+        },
+    ),
+    (
+        "AuthenticatedObjects",
+        re.compile(r"\bimpl\b[^{};]*\bAuthenticatedObjects\s+for\b"),
+        "an existing object reader",
+        {
+            "core/crates/layerfs-content/src/compare/memo.rs",
+            "core/crates/layerfs-content/src/compare/named.rs",
+            "core/crates/layerfs-content/src/compare/tree.rs",
+            "core/crates/layerfs-content/src/filesystem/objects.rs",
+            "core/crates/layerfs-content/src/merge/pages.rs",
+            "core/crates/layerfs-content/src/verify/window.rs",
+            "core/crates/layerfs-storage/src/read/provider.rs",
+            "core/crates/layerfs-storage/src/save/provider.rs",
+            "engine/crates/layerfs-persistence/src/diagnostic/reader.rs",
+            "engine/crates/layerfs-store-service/src/families/file/list.rs",
+            "engine/crates/layerfs-store-service/src/filesystem/cache.rs",
+            "engine/crates/layerfs-store-service/src/filesystem/versions.rs",
+            "engine/crates/layerfs-store-service/src/store/ports.rs",
+            "engine/crates/layerfs-store-service/src/workspace/commit/captured.rs",
+            "engine/crates/layerfs-store-service/src/workspace/commit/pipeline.rs",
+            "engine/crates/layerfs-vfs/src/base/fetch.rs",
+        },
+    ),
+    (
+        "sleep",
+        re.compile(r"\bthread\s*::\s*sleep\b"),
+        "layerfs_os::process::wait for child and process deadlines",
+        {
+            "api/crates/layerfs-api/src/worker/fault.rs",
+            "api/crates/layerfs-api/src/worker/serve.rs",
+            "control/crates/layerfs-home/src/lock/entity.rs",
+            "control/crates/layerfs-home/src/lock/home.rs",
+            "control/crates/layerfs-machine/src/lifecycle/host.rs",
+            "control/crates/layerfs-machine/src/route/host/client.rs",
+            "control/crates/layerfs-machine/src/setup/tool.rs",
+            "control/crates/layerfs-machine/src/setup/worker.rs",
+            "control/crates/layerfs-sandbox/src/backend/namespaces/instance/create.rs",
+            "control/crates/layerfs-sandbox/src/backend/namespaces/instance/handle.rs",
+            "control/crates/layerfs-sandbox/src/backend/namespaces/network/lock.rs",
+            "control/crates/layerfs-sandbox/src/backend/process/instance/groups.rs",
+            "control/crates/layerfs-sandbox/src/bin/layerfs-sandbox-helper/init.rs",
+            "control/crates/layerfs-sandbox/src/image/copy/lock.rs",
+            "control/crates/layerfs-sandbox/src/route/daemon/channel/pool.rs",
+            "control/crates/layerfs-sandbox/src/spawn/listener.rs",
+            "control/crates/layerfs-store/src/admin/host_worker/server.rs",
+            "control/crates/layerfs-store/src/admin/maintenance/upgrade.rs",
+            "control/crates/layerfs-store/src/admin/open/close.rs",
+            "control/crates/layerfs-store/src/admin/stage.rs",
+            "control/crates/layerfs-store/src/data/project/record/discovery.rs",
+            "engine/crates/layerfs-daemon/src/application/connection/workers.rs",
+            "engine/crates/layerfs-daemon/src/application/startup/idle.rs",
+            "engine/crates/layerfs-fuse/src/fusermount.rs",
+            "engine/crates/layerfs-nfs/src/server.rs",
+            "engine/crates/layerfs-os/src/network.rs",
+            "engine/crates/layerfs-os/src/process/retained.rs",
+            "engine/crates/layerfs-os/src/process/wait.rs",
+            "engine/crates/layerfs-persistence/src/backend/fault.rs",
+            "engine/crates/layerfs-persistence/src/backend/postgresql/compact/cleanup.rs",
+            "engine/crates/layerfs-persistence/src/backend/postgresql/session/publication.rs",
+            "engine/crates/layerfs-persistence/src/backend/postgresql/upgrade/run.rs",
+            "engine/crates/layerfs-persistence/src/backend/sqlite/compact/build.rs",
+            "engine/crates/layerfs-persistence/src/backend/sqlite/upgrade/run.rs",
+            "engine/crates/layerfs-store-service/src/workspace/commit/live.rs",
+        },
+    ),
+    (
+        "now_ms",
+        re.compile(r"\bfn\s+now_ms\b"),
+        "layerfs_os::clock::now_ms",
+        {
+            "engine/crates/layerfs-os/src/clock.rs",
+        },
+    ),
+    (
+        "/proc/self/ns/pid",
+        re.compile(r'"/proc/self/ns/pid"'),
+        "layerfs_os::process::pid_namespace",
+        {
+            "engine/crates/layerfs-os/src/process/namespace.rs",
+        },
+    ),
+    (
+        "/dev/urandom",
+        re.compile(r'"/dev/urandom"'),
+        "layerfs_os::random::fill",
+        {
+            "engine/crates/layerfs-os/src/random.rs",
+        },
+    ),
+    (
+        "hex",
+        re.compile(r"\bfn\s+hex\s*\(\s*bytes\s*:\s*&\s*\[u8\]"),
+        "layerfs_content::object::hex::hex",
+        {
+            "core/crates/layerfs-content/src/object/hex.rs",
+        },
+    ),
+)
+
+
+def shared_part_violations(path, source):
+    """Reject a listed spelling in a new product file, skipping Rust comments."""
+    for word, pattern, alternative, homes in SHARED_PARTS:
+        if word not in source or path.as_posix() in homes:
+            continue
+        match = pattern.search(source)
+        if not match:
+            continue
+        # Only tokenize candidate files. Comments and quoted examples do not count.
+        _, offsets = rust_tokens(source, paths=True)
+        starts = set(offsets)
+        for hit in pattern.finditer(source):
+            if hit.start() in starts:
+                line = source.count("\n", 0, hit.start()) + 1
+                yield line, f"use {alternative} or document why this file needs its own implementation"
+                break
+
+
 def unsafe_violations(path, source):
     """Enforce each crate's documented unsafe boundary."""
     found = []
     crate = crate_name(path)
     if crate is None or crate not in UNSAFE_ROOT_ATTR or path.suffix != ".rs":
         return found
+    # Module allowlists are repository-relative paths on every host.
     relative = Path(*path.parts[path.parts.index("src") :])
     code = "\n".join(line.split("//", 1)[0] for line in source.splitlines())
-    if UNSAFE.search(code) and (crate in UNSAFE_FREE_CRATES or str(relative) not in UNSAFE_AUDITED_MODULE[crate]):
+    if UNSAFE.search(code) and (crate in UNSAFE_FREE_CRATES or relative.as_posix() not in UNSAFE_AUDITED_MODULE[crate]):
         found.append((1, "unsafe outside the audited module boundary; see core/AGENTS.md"))
-    if relative == Path("src/lib.rs") and UNSAFE_ROOT_ATTR[crate] not in source:
+    if crate == "layerfs-os" and relative.as_posix() == "src/process/windows_stdio.rs":
+        compact = "".join(code.split()).replace(",]", "]")
+        declaration = (
+            '#[link(name="kernel32")]unsafeextern"system"{'
+            "fnSetHandleInformation(handle:RawHandle,mask:u32,flags:u32)->i32;}"
+        )
+        streams = ",".join(f"io::{name}().as_raw_handle()" for name in ("stdin", "stdout", "stderr"))
+        clear = "unsafe{SetHandleInformation(handle,HANDLE_FLAG_INHERIT,0)}"
+        if (
+            declaration not in compact
+            or "constHANDLE_FLAG_INHERIT:u32=1;" not in compact
+            or f"forhandlein[{streams}]" not in compact
+            or clear not in compact
+            or compact.count("#[link(") != 1
+            or compact.count("extern") != 1
+            or compact.count("unsafe") != 3
+            or compact.count("SetHandleInformation") != 2
+        ):
+            found.append((1, "only clearing inheritance on the three Windows CLI streams is allowed"))
+    if crate == "layerfs-os" and relative.as_posix() == "src/windows_credential.rs":
+        # Per-user DPAPI with both optional UI pointers absent. Only free its own output.
+        compact = "".join(code.split()).replace(",)", ")")
+        externs = re.findall(r'unsafeextern"system"\{([^{}]*)\}', compact)
+        names = [name for block in externs for name in re.findall(r"fn(\w+)\(", block)]
+        permitted = ["CryptProtectData", "CryptUnprotectData", "LocalFree"]
+        args = "&mutentropy,ptr::null_mut(),ptr::null_mut(),CRYPTPROTECT_UI_FORBIDDEN,&mutoutput)"
+        if (
+            len(externs) != 2
+            or names != permitted
+            or any(len(re.findall(r"\b" + name + r"\s*\(", code)) != 2 for name in permitted)
+            or compact.count("extern") != 2
+            or compact.count("unsafe") != 7
+            or compact.count("#[link(") != 2
+            or '#[link(name="crypt32")]' not in compact
+            or '#[link(name="kernel32")]' not in compact
+            or "constCRYPTPROTECT_UI_FORBIDDEN:u32=1;" not in compact
+            or "CryptProtectData(&mutinput,ptr::null()," + args not in compact
+            or "CryptUnprotectData(&mutinput,ptr::null_mut()," + args not in compact
+            or "unsafe{LocalFree(output.data.cast())}" not in compact
+            or "unsafe{std::slice::from_raw_parts_mut(output.data,len)}" not in compact
+            or "unsafe{ptr::write_volatile(byte,0)}" not in compact
+        ):
+            found.append((1, "Windows credentials permit only current-user DPAPI without UI and release of its output"))
+    if crate == "layerfs-os" and relative.as_posix() == "src/windows_drive.rs":
+        # Owner approval covers this declaration and its single read-only call.
+        compact = "".join(code.split())
+        declaration = 'unsafeextern"system"{fnQueryDosDeviceW(name:*constu16,target:*mutu16,capacity:u32)->u32;}'
+        lookup = "unsafe{QueryDosDeviceW(name.as_ptr(),buf.as_mut_ptr(),buf.len()asu32)}"
+        rest = compact.replace(declaration, "", 1).replace(lookup, "", 1)
+        if (
+            declaration not in compact
+            or lookup not in compact
+            or "unsafe" in rest.replace("unsafe_code", "")
+            or "extern" in rest
+        ):
+            found.append((1, "Windows drive lookup permits only one QueryDosDeviceW declaration and call"))
+    if crate == "layerfs-os" and relative.as_posix() == "src/windows_store/native.rs":
+        # NTFS admission, fixed writer lock and the sole approved
+        # disposition class on the terminal Workspace file handle.
+        permitted = {
+            "GetDriveTypeW",
+            "GetVolumeInformationByHandleW",
+            "GetFinalPathNameByHandleW",
+            "GetFileInformationByHandle",
+            "SetFileInformationByHandle",
+            "GetKernelObjectSecurity",
+            "GetTokenInformation",
+            "LockFileEx",
+            "UnlockFileEx",
+        }
+        compact = "".join(code.split())
+        externs = re.findall(r'unsafeextern"system"\{([^{}]*)\}', compact)
+        names = [name for block in externs for name in re.findall(r"fn(\w+)\(", block)]
+        if (
+            len(externs) != 2
+            or len(names) != len(permitted)
+            or set(names) != permitted
+            or any(len(re.findall(r"\b" + name + r"\s*\(", code)) != 2 for name in permitted)
+            or compact.count("extern") != 2
+            or compact.count("unsafe") != 11
+            or "fnSetFileInformationByHandle(file:Handle,class:i32,info:*constu8,size:u32)->i32;"
+            not in compact.replace(",)", ")")
+            or (
+                "pub(super)fndispose(file:&File)->io::Result<()>{constFILE_DISPOSITION_INFO:i32=4;letdelete:u8=1;"
+                "check(unsafe{SetFileInformationByHandle(file.as_raw_handle(),FILE_DISPOSITION_INFO,&delete,1)})}"
+            )
+            not in compact.replace(",)", ")")
+            or compact.count("#[link(") != 2
+            or '#[link(name="kernel32")]' not in compact
+            or '#[link(name="advapi32")]' not in compact
+            or "letcurrent=(-4isize)asHandle;" not in compact
+            or "GetTokenInformation(current,1,buffer.as_mut_ptr().cast()," not in compact
+            or "constOWNER_AND_DACL:u32=1|4;" not in compact
+            or "GetKernelObjectSecurity(file.as_raw_handle(),OWNER_AND_DACL," not in compact
+            or "low:0,high:1<<28," not in compact
+            or "LockFileEx(raw,EXCLUSIVE|ifwait{0}else{FAIL_IMMEDIATELY},0,1,0,&mutpos" not in compact
+            or "UnlockFileEx(raw,0,1,0,&mutpos" not in compact
+        ):
+            found.append(
+                (1, "Windows NTFS permits reviewed identity checks, fixed lock and Workspace disposition only")
+            )
+    if crate == "layerfs-os" and relative.as_posix() == "src/windows_rename.rs":
+        # One synchronous Windows file operation with an owned source handle.
+        compact = "".join(code.split())
+        approved = (
+            "#![allow(unsafe_code)]",
+            "constFILE_RENAME_INFORMATION:u32=10;",
+            "letmutrequest=Rename{flags:0,root:0,bytes:(name.len()*2)asu32,name:[0;MAXIMUM_NAME_BYTES],};",
+            (
+                '#[link(name="ntdll")]unsafeextern"system"{fnNtSetInformationFile(file:*mutc_void,'
+                "status:*mutIoStatus,info:*constRename,bytes:u32,class:u32,)->i32;}"
+            ),
+            "letbytes=offset_of!(Rename,name)asu32+self.request.bytes;",
+            (
+                "letrc=unsafe{NtSetInformationFile(self.file.as_raw_handle(),&mutstatus,"
+                "&self.request,bytes,FILE_RENAME_INFORMATION,)};"
+            ),
+        )
+        for fragment in approved:
+            if compact.count(fragment) != 1:
+                found.append((1, "Windows rename requires the reviewed non-replacing FileRenameInformation call"))
+                break
+            compact = compact.replace(fragment, "", 1)
+        else:
+            if any(word in compact for word in ("unsafe", "extern", "NtSetInformationFile", ".root=", ".flags=")):
+                found.append((1, "Windows rename permits only one leaf rename on the owned file"))
+    is_root = relative == Path("src/lib.rs") or (crate == "layerfs-service" and relative == Path("src/main.rs"))
+    if is_root and UNSAFE_ROOT_ATTR[crate] not in source:
         found.append((1, f"crate root must declare {UNSAFE_ROOT_ATTR[crate]}"))
     return found
 
@@ -650,6 +956,10 @@ def fault_feature_cfg(path, body):
         if owned is None or not _matches_owned_path(relative, owned):
             continue
         rest, named = FAULT_FEATURE_CFGS[feature].subn("", body)
+        # The Sandbox gate and its empty counterpart must be exact
+        # complements. A platform alone must never select the gate.
+        if spec.get("direct_cfg") and "".join(rest.split()) not in ("cfg()", "cfg(not())"):
+            continue
         if named > 0 and not TEST_CFG.search(rest):
             return True
     return False
@@ -780,7 +1090,7 @@ def block_comment_end(source, start):
     return len(source)
 
 
-def rust_tokens(source):
+def rust_tokens(source, *, paths=False):
     """`([token, …], [offset, …])` of Rust code with comments, strings, characters, lifetimes and
     numbers left out: identifiers (a raw one without `r#`) and punctuation, each at the offset
     where it starts."""
@@ -799,7 +1109,7 @@ def rust_tokens(source):
         elif kind == "comment":
             if text.startswith("/*") and "/*" in text[2:]:
                 position = block_comment_end(source, match.start())
-        elif kind in ("ident", "punct"):
+        elif kind in ("ident", "punct") or (paths and kind == "string" and text.startswith('"/')):
             tokens.append(text.removeprefix("r#"))
             offsets.append(match.start())
     return tokens, offsets
@@ -1634,6 +1944,7 @@ def violations(path, source):
             found.append(
                 (source.count("\n", 0, match.start()) + 1, "engine access under encoding/ or pack/; use source seam")
             )
+    found.extend(shared_part_violations(path, source))
     found.extend(unsafe_violations(path, source))
     found.extend(component_violations(path, source))
     return found
@@ -1808,18 +2119,17 @@ def main():
             print(f"{root_manifest.relative_to(root)}:{line}: {reason}")
             failures += 1
     parsed = {
-        str(path.relative_to(root)): tomllib.loads(path.read_text()) for path in manifests | {root / "Cargo.toml"}
+        path.relative_to(root).as_posix(): tomllib.loads(path.read_text()) for path in manifests | {root / "Cargo.toml"}
     }
     config = root / ".cargo/config.toml"
     config = tomllib.loads(config.read_text()) if config.is_file() else {}
     for name, reason in fuser_source_violations(parsed, tomllib.loads((root / "Cargo.lock").read_text()), config):
         print(f"{name}:1: {reason}")
         failures += 1
-    for package in packages:
-        for path in sorted((package / "tests").rglob("*.rs")):
-            for line, reason in test_path_violations(path, path.read_text(), packages):
-                print(f"{path.relative_to(root)}:{line}: {reason}")
-                failures += 1
+    tests = ((path, path.read_text()) for package in packages for path in sorted((package / "tests").rglob("*.rs")))
+    for path, line, reason in test_path_findings(packages, tests):
+        print(f"{path.relative_to(root)}:{line}: {reason}")
+        failures += 1
     for relative, line, reason in retired_name_findings(root)[1]:
         print(f"{relative}:{line}: {reason}")
         failures += 1

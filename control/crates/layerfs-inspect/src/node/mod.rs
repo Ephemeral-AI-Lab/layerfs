@@ -4,10 +4,14 @@
 //! ([`Node`]), and the one children enumerator ([`children`]). `tree` and
 //! `doctor` both walk with it, so the two cannot drift (D2); `tree` never
 //! imports `doctor`.
+#[cfg(unix)]
 pub mod children;
 pub mod kind;
 
+#[cfg(unix)]
 mod model;
 
+#[cfg(unix)]
 pub use children::locate;
+#[cfg(unix)]
 pub use model::{Children, Node};

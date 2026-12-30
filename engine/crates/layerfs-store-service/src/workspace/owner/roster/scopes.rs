@@ -27,7 +27,7 @@ impl OwnerClient {
             return client.open(None, incarnation, base_root).inspect_err(|_| {
                 // No route was given out: nobody can use or close it.
                 let namespace = client.connection().map(|shared| shared.namespace);
-                let _ = namespace.and_then(|namespace| pool.retire(namespace));
+                let _ = namespace.and_then(|namespace| pool.retire_with(namespace, !cfg!(windows)));
             });
         }
         let shared = self.connection()?.clone();

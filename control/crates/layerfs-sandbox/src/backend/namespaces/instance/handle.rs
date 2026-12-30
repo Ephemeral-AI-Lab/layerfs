@@ -290,6 +290,7 @@ impl Sandbox {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(self.io(error)),
         }
+        crate::lifecycle::destroy::stage("destroy:AfterCgroupKill");
         let wait = Duration::from_secs(u64::from(timeout_seconds)).max(KILL_WAIT);
         let killed = Instant::now();
         let (mut asked, mut freeing) = (false, None);
@@ -319,7 +320,9 @@ impl Sandbox {
                 FREEING.retain(helper);
             }
         }
-        ended
+        ended?;
+        crate::lifecycle::destroy::stage("destroy:AfterKillProven");
+        Ok(())
     }
 
     /// Starts one run of the helper's `free` stage, which ends the FUSE
@@ -350,14 +353,7 @@ impl Sandbox {
             return Err(self.invalid("original namespaces Delete admission; known stop required"));
         }
         self.delete_attempted = true;
-        self.reap();
-        if self.init.is_some_and(LocalProcess::alive) {
-            return Err(self.invalid("namespaces Sandbox init runs again; nothing was deleted"));
-        }
-        // a Sandbox found stopped took no `stop`; what its stage left in
-        // the group ends before the group goes (F3)
-        self.end_group(0)?;
-        cgroup::remove(&self.cgroup).map_err(|error| self.io(error))?;
+        self.remove_group()?;
         match fs::remove_dir_all(self.directory()) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -379,11 +375,27 @@ impl Sandbox {
         if self.delete_attempted || (self.init.is_some() && !self.stopped) {
             return Err(self.invalid("namespaces cgroup release admission; known stop required"));
         }
-        self.reap();
-        if self.init.is_some_and(LocalProcess::alive) {
-            return Err(self.invalid("namespaces Sandbox init runs again; its cgroup is kept"));
+        self.remove_group()
+    }
+
+    fn remove_group(&mut self) -> Result<(), Box<WireFailure>> {
+        // After cgroup.kill, init can lose its network namespace before it
+        // exits. Reopen then sees a stopped Sandbox. Wait for that exact
+        // process to be gone before touching its remaining group or files.
+        if let Some(init) = self.init {
+            layerfs_os::process::wait_while(Instant::now() + KILL_WAIT, PAUSE, || !init.gone());
+            if !init.gone() {
+                return Err(
+                    self.invalid("namespaces Sandbox init may still run; its cgroup is kept")
+                );
+            }
         }
-        self.end_group(0)?;
+        self.reap();
+        // A stopped reopen can still have descendants. A completed Stop
+        // already emptied the group and needs no second cgroup.kill.
+        if !matches!(cgroup::populated(&self.cgroup), Ok(0)) {
+            self.end_group(0)?;
+        }
         cgroup::remove(&self.cgroup).map_err(|error| self.io(error))
     }
 

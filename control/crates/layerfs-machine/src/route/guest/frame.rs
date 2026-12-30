@@ -33,6 +33,12 @@ pub const ATTACHED: u32 = 1 << 31;
 /// frame larger than [`MAX_FRAME`] is refused `TooLarge`, before anything
 /// is sent.
 pub fn frame_bytes(value: &SdkValue) -> Result<Vec<u8>, SdkRefusal> {
+    encode(value, false).map(|(bytes, _)| bytes)
+}
+
+// A large single attachment (including a Store piece) can go straight
+// from its owner to the socket. Check the full length before any write.
+pub(super) fn encode(value: &SdkValue, borrow: bool) -> Result<(Vec<u8>, &[u8]), SdkRefusal> {
     // the JSON is printed after 8 bytes kept for the header and its length
     let mut text = String::from("\0\0\0\0\0\0\0\0");
     let mut attachments = Vec::new();
@@ -54,23 +60,32 @@ pub fn frame_bytes(value: &SdkValue) -> Result<Vec<u8>, SdkRefusal> {
         // a plain frame: the length, then the JSON
         bytes.drain(..4);
         bytes[..4].copy_from_slice(&(length as u32).to_be_bytes());
-        return Ok(bytes);
+        return Ok((bytes, &[]));
     }
     bytes[..4].copy_from_slice(&(length as u32 | ATTACHED).to_be_bytes());
     bytes[4..8].copy_from_slice(&(json as u32).to_be_bytes());
+    if let [payload] = attachments.as_slice() {
+        if borrow && payload.len() >= 64 * 1024 {
+            bytes.extend_from_slice(&1u32.to_be_bytes());
+            bytes.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+            return Ok((bytes, payload));
+        }
+    }
     bytes.reserve_exact(4 + rest);
     bytes.extend_from_slice(&(attachments.len() as u32).to_be_bytes());
     for attachment in attachments {
         bytes.extend_from_slice(&(attachment.len() as u64).to_be_bytes());
         bytes.extend_from_slice(attachment);
     }
-    Ok(bytes)
+    Ok((bytes, &[]))
 }
 
 /// Writes `value` as one frame.
 pub fn write_frame(out: &mut impl Write, value: &SdkValue) -> std::io::Result<()> {
-    let bytes = frame_bytes(value).map_err(|refusal| std::io::Error::other(refusal.message))?;
+    let (bytes, payload) =
+        encode(value, true).map_err(|refusal| std::io::Error::other(refusal.message))?;
     out.write_all(&bytes)?;
+    out.write_all(payload)?;
     out.flush()
 }
 

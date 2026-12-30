@@ -29,5 +29,30 @@ fn main() -> std::process::ExitCode {
             Err(word) => return run::wrong(format!("argument {at} is not valid UTF-8: {word:?}")),
         }
     }
+    #[cfg(windows)]
+    match words.as_slice() {
+        [mode, id] if mode == layerfs_api::WindowsNfsSession::CLI_DRAIN => {
+            return match layerfs_api::WindowsNfsSession::drain_cli_peer(id) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(_) => std::process::ExitCode::FAILURE,
+            };
+        }
+        [mode, id] if mode == layerfs_api::WindowsNfsSession::CLI_OWNER => {
+            return match layerfs_api::WindowsNfsSession::own_cli_service(id) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(_) => std::process::ExitCode::FAILURE,
+            };
+        }
+        [family, name, ..] if family == "workspace" && name == "mount" => {
+            layerfs_api::WindowsNfsSession::enable_cli_owner();
+        }
+        [family, name, ..] if family == "workspace" && name == "unmount" => {
+            // Defer isolation until a proven loss needs an observer.
+            layerfs_api::WindowsNfsSession::enable_cli_unmount(
+                layerfs_os::process::isolate_cli_stdio,
+            );
+        }
+        _ => {}
+    }
     run::main(words)
 }

@@ -14,6 +14,7 @@ use crate::dispatch::table::Call;
 use layerfs_home::disk::with_field;
 use layerfs_home::reply::outcome::refused;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+#[cfg(unix)]
 use layerfs_sandbox::record::WorkspaceScope;
 use std::path::Path;
 
@@ -29,6 +30,7 @@ pub const NAMESPACE: &str = "namespace";
 /// (records layout 4, D4).
 pub const IN_PROJECT: &str = "in_project";
 
+#[cfg(unix)]
 /// The Workspaces a scope binds a call to, from the [`IN_PROJECT`] and
 /// [`NAMESPACE`] it set in `args`; `None` for a call with no scope.
 pub(crate) fn bound_workspaces(args: &SdkValue) -> Option<WorkspaceScope> {
@@ -212,6 +214,7 @@ impl Scope {
         }
     }
 
+    #[cfg(unix)]
     /// The Workspaces this scope holds.
     fn workspaces(&self) -> WorkspaceScope {
         WorkspaceScope {
@@ -406,20 +409,36 @@ impl Scope {
         let Some(workspace) = workspace else {
             return Ok(());
         };
-        let Some(record) = layerfs_sandbox::status::inventory::sandbox(home, sandbox)? else {
-            return Err(out("sandbox"));
-        };
-        let folder = record.dir(home);
-        match layerfs_sandbox::record::discovery::workspace_at(&folder, workspace)? {
-            Some(found) if self.workspaces().holds(&found) => Ok(()),
-            Some(_) => Err(out("workspace")),
-            // the host machine's Workspace records are this home's
-            None if record.machine() == layerfs_home::names::HOST_MACHINE => Err(out("workspace")),
-            None => {
-                let store = self.project.split_once('/').map_or("", |(store, _)| store);
-                match record.daemon_of(store) {
-                    Some(_) => Ok(()),
-                    None => Err(out("workspace")),
+        #[cfg(windows)]
+        {
+            // A scoped call must not guess the project of an unverified Workspace.
+            let _ = (home, workspace);
+            Err(out("workspace"))
+        }
+        #[cfg(unix)]
+        {
+            let Some(record) = layerfs_sandbox::status::inventory::sandbox(home, sandbox)? else {
+                return Err(out("sandbox"));
+            };
+            let folder = record.dir(home);
+            let subject = if call.family == "workspace" && call.call == "unmount" {
+                layerfs_sandbox::record::unmount_guard::subject(&folder, workspace)?
+            } else {
+                layerfs_sandbox::record::discovery::workspace_at(&folder, workspace)?
+            };
+            match subject {
+                Some(found) if self.workspaces().holds(&found) => Ok(()),
+                Some(_) => Err(out("workspace")),
+                // the host machine's Workspace records are this home's
+                None if record.machine() == layerfs_home::names::HOST_MACHINE => {
+                    Err(out("workspace"))
+                }
+                None => {
+                    let store = self.project.split_once('/').map_or("", |(store, _)| store);
+                    match record.daemon_of(store) {
+                        Some(_) => Ok(()),
+                        None => Err(out("workspace")),
+                    }
                 }
             }
         }

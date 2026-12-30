@@ -212,6 +212,17 @@ impl Store {
                 &place,
                 authority,
             );
+            #[cfg(windows)]
+            let intent = {
+                let mut row = intent;
+                if let Some(instance) = self.windows_instance.get() {
+                    row.owner_runtime = Some(crate::history::gc_admission::windows_mount_owner(
+                        std::process::id(),
+                        instance,
+                    ));
+                }
+                row
+            };
             // The bound node's markers come with the registration where the
             // provider reads them after the intent committed (PostgreSQL,
             // #768 step B); otherwise they are read after it, below.
@@ -267,9 +278,10 @@ impl Store {
                 admitted: (gc_op.is_some() && self.batched_chain_reads())
                     .then(|| Arc::new(std::sync::atomic::AtomicBool::new(true))),
                 committing: std::sync::atomic::AtomicBool::new(false),
+                pending_release: std::sync::atomic::AtomicBool::new(false),
+                lost_publication: std::sync::atomic::AtomicBool::new(false),
                 producer: Default::default(),
                 pending: std::sync::Mutex::new(None),
-                retained: std::sync::Mutex::new(None),
                 logical: std::sync::Mutex::new(None),
                 removals: std::sync::Mutex::new(None),
                 release: std::sync::Mutex::new(None),
@@ -285,6 +297,9 @@ impl Store {
             };
             if bound.materialize_removals_with(known).is_err() {
                 let _ = bound.owner.close(route);
+                #[cfg(windows)]
+                let _ = owner.abandon_namespace(route.namespace());
+                #[cfg(not(windows))]
                 let _ = owner.retire_namespace(route.namespace());
                 if let Some(op) = bound.gc_op {
                     let _ = crate::history::gc_admission::release_or_mark(self.history(), &op);

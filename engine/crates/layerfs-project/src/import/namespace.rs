@@ -23,8 +23,8 @@
 use crate::backing::Backing;
 use crate::error::ProjectError as Failure;
 use crate::error::{content, malformed, storage};
-use crate::import::git_index::{GitIndexes, Written};
 use crate::import::observe::InitCounters;
+use crate::import::Host;
 use crate::scan::Scanned;
 use layerfs_content::filesystem::root::{profile_id, FilesystemRoot};
 use layerfs_content::filesystem::tree::directory::update::{build_directory, empty_directory};
@@ -80,6 +80,15 @@ impl ImportProgress {
     }
 }
 
+/// One index file as imported: its position, content root and modification
+/// time.
+pub(crate) struct Written {
+    pub position: u64,
+    pub root: ObjectId,
+    pub mtime_seconds: i64,
+    pub mtime_nanoseconds: u32,
+}
+
 /// Builds one logical namespace and returns its root with the tree save still
 /// open, so the caller removes working state before anything is published. The
 /// git indexes come first: their serials are known only now.
@@ -91,7 +100,7 @@ pub(crate) fn build_namespace<'a>(
     root_serial: u64,
     scanned: &Scanned,
     backing: &Backing<'_>,
-    indexes: GitIndexes,
+    host: Host,
     progress: &mut ImportProgress,
 ) -> Result<(ObjectId, Save<'a>), Failure> {
     root_serial
@@ -99,8 +108,14 @@ pub(crate) fn build_namespace<'a>(
         .filter(|end| *end <= i64::MAX as u64)
         .ok_or(Failure::Capacity)?;
     progress.tick()?;
+    #[cfg(windows)]
+    host.check_directories(backing, progress)?;
     let save = store.begin_save().map_err(storage)?.publishing_in_flights();
-    let written = indexes.save(root_serial, store, &save, progress)?;
+    #[cfg(unix)]
+    let written = host.save(root_serial, store, &save, progress)?;
+    // Windows imports Git index bytes verbatim.
+    #[cfg(windows)]
+    let written = [];
     let built = {
         let mut sink = save.sink();
         let mut objects = FilesystemObjects::new(provider, &mut sink);

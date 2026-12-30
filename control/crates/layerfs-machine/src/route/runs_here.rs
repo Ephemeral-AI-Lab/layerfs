@@ -34,9 +34,9 @@ pub fn runs_here(_: &Path, machine: &str) -> Result<bool, SdkRefusal> {
 /// its name.
 #[cfg(feature = "machine")]
 pub fn in_process() -> Option<&'static str> {
-    layerfs_home::names::BUILT_IN
-        .into_iter()
-        .find(|name| *name == layerfs_home::names::HOST_MACHINE)
+    use crate::platform::{ExecutorKind, HostOs, Platform};
+    (Platform::Host.executor(HostOs::current()) == ExecutorKind::Local)
+        .then_some(layerfs_home::names::HOST_MACHINE)
 }
 
 /// Without the machine adapters (the guest worker's build): the guest's

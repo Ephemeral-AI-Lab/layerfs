@@ -16,7 +16,11 @@
 //!
 //! Cancel is one explicit attempt: nothing here times a command out,
 //! retries or replays.
-use layerfs_os::process::LocalProcess;
+pub(crate) use layerfs_os::process::groups::Stoppable;
+use layerfs_os::process::{
+    groups::{end_groups, KILL_WAIT, PAUSE},
+    LocalProcess,
+};
 use nix::sys::signal::Signal;
 use std::{
     io,
@@ -75,11 +79,6 @@ pub enum Cancelled {
     Signalled(Signal),
 }
 
-/// Pause between two looks at a signalled command.
-const PAUSE: Duration = Duration::from_millis(20);
-/// Wait for its processes to be gone after the kill.
-const KILL_WAIT: Duration = Duration::from_secs(5);
-
 /// A name usable as one path component of a stop handle: 1 to 128 ASCII
 /// letters, digits, `.`, `_` or `-`, not starting with `.` or `-`.
 pub fn component(name: &str) -> bool {
@@ -120,9 +119,29 @@ pub fn release(stop: &Stop) {
     }
 }
 
-/// Ends the command `stop` names once: `SIGTERM` to everything it started,
-/// up to `grace` for it to end, then the kill. A command with nothing left
-/// running is [`Cancelled::Ended`] and is not signalled.
+/// Signal all of a retiring Workspace's groups before waiting. Reserve
+/// the latter half of a short budget for observing the kill. A failure
+/// on one handle never prevents another group receiving its signals.
+pub(crate) fn end_all(stops: &[Stop], deadline: Instant) -> io::Result<()> {
+    let groups: Vec<Box<dyn Stoppable + '_>> = stops
+        .iter()
+        .map(|stop| -> io::Result<Box<dyn Stoppable + '_>> {
+            match stop {
+                #[cfg(target_os = "linux")]
+                Stop::Cgroup { path } => Ok(Box::new(crate::backend::namespaces::ExecGroup(path))),
+                #[cfg(not(target_os = "linux"))]
+                Stop::Cgroup { .. } => Err(io::Error::other("cgroup requires Linux")),
+                Stop::Group { pgid, leader } => Ok(Box::new(
+                    crate::backend::process::instance::groups::Led(*pgid, *leader),
+                )),
+            }
+        })
+        .collect::<io::Result<_>>()?;
+    let groups: Vec<_> = groups.iter().map(|group| group.as_ref()).collect();
+    end_groups(groups, deadline)
+}
+
+/// Ends one command, allowing its individual grace period.
 pub fn cancel(stop: &Stop, grace: Duration) -> io::Result<Cancelled> {
     match stop {
         #[cfg(target_os = "linux")]
@@ -161,21 +180,6 @@ pub fn kill(stop: &Stop) -> io::Result<Cancelled> {
     }
 }
 
-/// What a stop handle acts on: its running processes, a signal to all of
-/// them, and the kill that cannot be refused.
-pub(crate) trait Stoppable {
-    /// Whether any of its processes still runs.
-    fn running(&self) -> io::Result<bool>;
-    /// Sends `signal` to each of its processes once.
-    fn signal(&self, signal: Signal) -> io::Result<()>;
-    /// Ends every one of its processes with `SIGKILL`.
-    fn kill(&self) -> io::Result<()>;
-    /// Once nothing of it runs: removes what the handle names, if anything
-    /// is left of it (a command's own cgroup). Best effort, one attempt;
-    /// what cannot be removed stays and ends with its Sandbox.
-    fn release(&self);
-}
-
 /// Every answer but an error comes once nothing of `group` runs, after its
 /// [`Stoppable::release`].
 fn ended(group: &dyn Stoppable, grace: Duration) -> io::Result<Cancelled> {
@@ -210,13 +214,6 @@ fn killed(group: &dyn Stoppable) -> io::Result<Cancelled> {
 /// Waits up to `wait` for `group` to have no process left.
 fn gone(group: &dyn Stoppable, wait: Duration) -> io::Result<bool> {
     let deadline = Instant::now() + wait;
-    loop {
-        if !group.running()? {
-            return Ok(true);
-        }
-        if Instant::now() >= deadline {
-            return Ok(false);
-        }
-        std::thread::sleep(PAUSE.min(deadline.saturating_duration_since(Instant::now())));
-    }
+    layerfs_os::process::wait_bounded(deadline, PAUSE, || Ok((!group.running()?).then_some(())))
+        .map(|finished| finished.is_some())
 }

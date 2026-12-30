@@ -1,3 +1,5 @@
+// The query and export calls here require the Unix project API.
+#![cfg(unix)]
 mod export;
 mod export_total;
 mod family;

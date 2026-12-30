@@ -19,7 +19,7 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
 /// The layout this build writes.
-pub const LAYOUT_VERSION: i64 = 4;
+pub const LAYOUT_VERSION: i64 = 5;
 
 /// What `layerfs.json` holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,7 +114,7 @@ fn marked(home: &Path) -> Result<Option<Layout>, SdkRefusal> {
         return Ok(None);
     };
     Ok(Some(match value.get_int("layout") {
-        Some(version @ (3 | LAYOUT_VERSION)) => match parse(&value, version) {
+        Some(version @ (3 | 4 | LAYOUT_VERSION)) => match parse(&value, version) {
             Some(file) => {
                 if version == 3 {
                     super::native_names::check(home)?;
@@ -280,10 +280,11 @@ fn has_init_copy(dir: &Path) -> bool {
     })
 }
 
-/// The fix for a machine's worker root mistaken for a home: name the real
-/// home instead. It never moves or initializes the root.
+/// The fix for a machine's worker root mistaken for a home: drop the
+/// [`ROOT_ENV`](super::root::ROOT_ENV) that names it, so the call opens the
+/// default root's home. It never moves or initializes the root.
 pub fn worker_root_fix() -> &'static str {
-    "unset LAYERFS_HOME"
+    "unset LAYERFS_ROOT"
 }
 
 /// The refusal of a machine's worker root mistaken for a home:
@@ -292,7 +293,7 @@ pub fn worker_root(root: &Path) -> SdkRefusal {
     let refusal = refused(
         "Unsupported",
         format!(
-            "{} is a machine's worker root, not a LayerFS home; this build writes nothing in it: point LAYERFS_HOME at your home",
+            "{} is a machine's worker root, not a LayerFS home; this build writes nothing in it: point LAYERFS_ROOT at your LayerFS root",
             root.display()
         ),
     );
@@ -400,9 +401,13 @@ fn parse(value: &SdkValue, layout: i64) -> Option<HomeFile> {
 /// is refused ([`foreign`], or for a machine's worker root [`worker_root`],
 /// or for a home that lost its marker [`data_without_marker`]).
 pub fn ensure(home: &Path) -> Result<HomeFile, SdkRefusal> {
+    ensure_layout::<true>(home)
+}
+
+fn ensure_layout<const ADOPT: bool>(home: &Path) -> Result<HomeFile, SdkRefusal> {
     let initial = detect(home)?;
     let expected = match initial {
-        Layout::Current(file) if file.layout == LAYOUT_VERSION => return Ok(file),
+        Layout::Current(file) if !ADOPT || file.layout == LAYOUT_VERSION => return Ok(file),
         Layout::Current(file) => Some(file.id),
         Layout::Foreign => return Err(foreign(home)),
         Layout::Container => return Err(container(home)),
@@ -413,7 +418,7 @@ pub fn ensure(home: &Path) -> Result<HomeFile, SdkRefusal> {
     let _lock = crate::lock::home::take(home)?;
     match detect(home)? {
         Layout::Current(mut file) if expected.as_ref().is_none_or(|id| id == &file.id) => {
-            if file.layout != LAYOUT_VERSION {
+            if ADOPT && file.layout != LAYOUT_VERSION {
                 file.layout = LAYOUT_VERSION;
                 write(home, &file)?;
             }
@@ -438,10 +443,22 @@ pub fn ensure(home: &Path) -> Result<HomeFile, SdkRefusal> {
 /// A worker's root this process serves is not a home either: it answers
 /// the id its caller sent, and nothing is written.
 pub fn open(home: &Path) -> Result<HomeFile, SdkRefusal> {
+    open_layout::<true>(home)
+}
+
+/// A Windows controller may be talking to an older, live owner. Keep its
+/// recognized layout through both reads, including a concurrent first open.
+/// An empty home still gets a current marker for the ordinary call log.
+#[cfg(windows)]
+pub fn open_controller(home: &Path) -> Result<HomeFile, SdkRefusal> {
+    open_layout::<false>(home)
+}
+
+fn open_layout<const ADOPT: bool>(home: &Path) -> Result<HomeFile, SdkRefusal> {
     if crate::disk::guest::is_root(home) {
         return crate::disk::guest::file(home);
     }
-    let file = ensure(home)?;
+    let file = ensure_layout::<ADOPT>(home)?;
     crate::disk::guest::opened(&file.id);
     Ok(file)
 }

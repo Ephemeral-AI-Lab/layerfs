@@ -349,6 +349,7 @@ fn a_mount_blocks_all_three_removals_until_released() {
     let handles = schema.create(&binding, CURSOR);
     let (project_id, branch, _genesis) = project(&handles.history, 1);
     let mount = mount(project_id, branch, 1);
+    let delete = removal(project_id, 3).named(Some("project-1"), None);
     handles.history.gc_register(&mount).unwrap();
 
     let refusal = handles
@@ -371,7 +372,7 @@ fn a_mount_blocks_all_three_removals_until_released() {
     assert!(matches!(
         handles
             .history
-            .gc_delete_stack(project_id, 1_000, &removal(project_id, 3))
+            .gc_delete_stack(project_id, 1_000, &delete)
             .unwrap_err(),
         HistoryError::MountsActive(_)
     ));
@@ -419,7 +420,7 @@ fn a_mount_blocks_all_three_removals_until_released() {
     assert!(matches!(
         handles
             .history
-            .gc_delete_stack(project_id, 3_000, &removal(project_id, 3))
+            .gc_delete_stack(project_id, 3_000, &delete)
             .unwrap(),
         GcDeletion::Marked { deleted_ms: 3_000 }
     ));
@@ -435,9 +436,10 @@ fn init_and_merge_are_project_holders() {
     let (project_id, _branch, _genesis) = project(&handles.history, 1);
 
     handles.history.gc_register(&init(project_id, 5)).unwrap();
+    let delete = removal(project_id, 6).named(Some("project-1"), None);
     let refusal = handles
         .history
-        .gc_delete_stack(project_id, 1_000, &removal(project_id, 6))
+        .gc_delete_stack(project_id, 1_000, &delete)
         .unwrap_err();
     let HistoryError::BusyOp(state) = &refusal else {
         panic!("an Init is a Busy operation, not a mount: {refusal:?}");
@@ -932,10 +934,16 @@ fn a_project_removal_does_not_take_the_store_key_exclusively() {
     let mount_a = mount(shop_a, work_a, 1).named(Some("project-a"), Some("work-a"));
     handles.history.gc_register(&mount_a).unwrap();
     // Deleting project B registers Store shared + project B exclusive.
-    let removal_b = removal(shop_b, 2).named(Some("project-b"), None);
+    let swapped = removal(shop_b, 2).named(Some("project-1"), None);
+    assert!(matches!(
+        handles.history.gc_delete_stack(shop_b, 1_000, &swapped),
+        Err(HistoryError::Conflict(_))
+    ));
+    assert_eq!(handles.history.stack_deleted_ms(shop_b).unwrap(), None);
+    let removal_b = removal(shop_b, 2).named(Some("project-2"), None);
     handles.history.gc_register(&removal_b).unwrap();
     // The removal's own project is excluded...
-    let mount_b = mount(shop_b, branch_id(2), 3).named(Some("project-b"), Some("work-b"));
+    let mount_b = mount(shop_b, branch_id(2), 3).named(Some("project-2"), Some("work-b"));
     assert!(matches!(
         handles.history.gc_register(&mount_b).unwrap_err(),
         HistoryError::BusyOp(_) | HistoryError::Busy
@@ -1182,7 +1190,10 @@ fn another_boot_stays_conservatively_live_on_a_shared_store() {
     let binding = binding("other_boot");
     let handles = schema.create(&binding, CURSOR);
     let (project_id, branch, _genesis) = project(&handles.history, 1);
-    let mount = mount(project_id, branch, 50).owned(Some("pid:1@1@ns:1"), Some("boot:0:test:50"));
+    let mount = mount(project_id, branch, 50).owned(
+        Some("pid:1@1@ns:1"),
+        Some(&format!("boot:{:032x}:test:50", u128::MAX)),
+    );
     handles.history.gc_register(&mount).unwrap();
     let refusal = handles
         .history
@@ -1465,7 +1476,7 @@ fn this_namespace() -> u64 {
 /// A runtime token whose pid cannot exist: the admission can prove it gone.
 #[cfg(target_os = "linux")]
 fn dead_runtime() -> String {
-    format!("pid:4294967295@0@ns:{}", this_namespace())
+    format!("pid:{}@0@ns:{}", i32::MAX, this_namespace())
 }
 
 /// This boot with the real retry suffix shape (`op:<hex16(op)>`).

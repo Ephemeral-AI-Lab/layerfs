@@ -16,6 +16,19 @@ use super::Context;
 use layerfs_home::reply::outcome::Outcome;
 use layerfs_protocol::sdk::SdkValue;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Route {
+    Direct,
+    Host,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cancellation {
+    Immediate,
+    Cooperative,
+    Cancellable,
+}
+
 /// What one argument accepts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -235,6 +248,17 @@ pub struct Call {
 }
 
 impl Call {
+    /// Whether the CLI may use the host worker on supported platforms.
+    pub fn host_route(&self) -> bool {
+        crate::families::behavior(self.family, self.call).0 == crate::families::Route::Host
+    }
+
+    /// Whether this call handles a stop itself, including partial outcomes.
+    pub fn handles_stop(&self) -> bool {
+        crate::families::behavior(self.family, self.call).1
+            != crate::families::Cancellation::Immediate
+    }
+
     /// `family.call`.
     pub fn name(&self) -> String {
         format!("{}.{}", self.family, self.call)
@@ -390,6 +414,10 @@ pub const fn opt(name: &'static str, kind: Kind) -> Arg {
 }
 
 use Kind::{Function, Text};
+
+/// Native Windows controller authority, never a command-line or log value.
+#[cfg(windows)]
+pub(crate) const CONTROLLER: Arg = opt("controller", Kind::Text).from_stdin("--controller-stdin");
 
 /// A Commit message.
 pub const MESSAGE: Arg = opt("message", Text).redact();

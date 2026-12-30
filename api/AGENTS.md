@@ -17,6 +17,10 @@ public surface:
   (`control/crates/layerfs-inspect`; layerfs-project#101 D-2 supersedes
   #536 C1, which placed it here); see the [control guide](../control/AGENTS.md).
 - `crates/layerfs-cli`: the `layerfs` command and the machine worker.
+- [`crates/layerfs-shell`](crates/layerfs-shell/README.md) holds the opt-in
+  Windows directory view. The Rust owner forbids unsafe code and uses
+  only the Windows process wait in `layerfs-os`. Windows builds its C++ folder
+  and companion separately. All mutation authority stays in the controller.
 - `crates/layerfs-node`: the Node binding, built as the package's addon at
   `node/layerfs.node` by `scripts/native-addon.mjs`; the package loads that
   file or the one `LAYERFS_NATIVE` names, nothing else.

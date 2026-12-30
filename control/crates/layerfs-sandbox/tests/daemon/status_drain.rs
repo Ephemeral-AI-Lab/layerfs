@@ -77,6 +77,7 @@ fn status() -> WorkspaceStatus {
             published: None,
             detail: "engine row".into(),
         }),
+        broken: None,
         kernel: None,
     }
 }

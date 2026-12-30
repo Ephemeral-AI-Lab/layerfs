@@ -15,12 +15,9 @@ use layerfs_sandbox::{MountFailure, OperationCause, OperationFailure, SdkError};
 use std::io;
 
 fn unmount() -> Request {
-    Request::Unmount(layerfs_protocol::daemon::UnmountControl {
-        token: WorkspaceToken {
-            workspace: WorkspaceId::from_authority([5; 32]).unwrap(),
-            namespace: 2,
-        },
-        discard: false,
+    Request::RevokeForUnmount(WorkspaceToken {
+        workspace: WorkspaceId::from_authority([5; 32]).unwrap(),
+        namespace: 2,
     })
 }
 

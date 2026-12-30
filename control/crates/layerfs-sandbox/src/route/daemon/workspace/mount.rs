@@ -31,7 +31,7 @@ impl<'a> WorkspaceApi<'a> {
         Self::from_control(&mut sandbox.control)
     }
     /// Borrows an authenticated control channel directly.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn from_control(control: &'a mut Control) -> Self {
         Self {
             control,

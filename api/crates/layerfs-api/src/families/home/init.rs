@@ -3,8 +3,11 @@
 //! moves it aside, and a home whose data is there but whose `layerfs.json`
 //! is missing is refused until `--adopt` writes the marker without touching
 //! the data (layerfs-project#752, c6).
+#[cfg(unix)]
+use crate::dispatch::table::opt;
+#[cfg(unix)]
 use crate::dispatch::table::Kind::Bool;
-use crate::dispatch::table::{call, opt, Call};
+use crate::dispatch::table::{call, Call};
 use crate::dispatch::{Context, Form};
 use layerfs_home::reply::outcome::Outcome;
 use layerfs_protocol::sdk::SdkValue;
@@ -31,7 +34,10 @@ pub(crate) const CALL: Call = call(
     "home",
     "init",
     &[],
-    &[opt("adopt", Bool)],
+    &[#[cfg(unix)] opt("adopt", Bool)],
+    #[cfg(windows)]
+    "create an empty home or use the current one",
+    #[cfg(unix)]
     "create this home, or adopt one whose data is there but layerfs.json is missing; a current home is left as it is",
     run,
 )

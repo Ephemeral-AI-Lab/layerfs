@@ -203,6 +203,7 @@ fn a_call_to_a_worker_of_another_build_names_its_build_and_the_start() {
     assert_eq!(route::other_build("lima1", other).message, "down");
 }
 
+#[cfg(unix)]
 #[test]
 fn the_library_worker_says_its_protocol_and_answers() {
     deployed_bundle();

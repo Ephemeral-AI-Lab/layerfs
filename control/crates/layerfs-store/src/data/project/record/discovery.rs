@@ -3,11 +3,13 @@
 //! names, a project's folder and record, the turn calls take on one folder,
 //! and the record file format (moved from `sandbox/files.rs`,
 //! layerfs-project#105).
-use layerfs_home::reply::outcome::{failed, refused, shell_word, with_fix};
+use super::project::manifest_field;
+use crate::Result;
+use layerfs_home::reply::outcome::{busy, failed, invalid_input, refused};
 use layerfs_persistence::{SealedStore, SqlitePersistenceProfile};
 use layerfs_protocol::daemon::Reply;
 use layerfs_protocol::provision::manifest::StoreManifest;
-use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_protocol::sdk::SdkValue;
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -16,7 +18,6 @@ use std::{
     sync::Mutex,
     time::Duration,
 };
-type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// One project, read from or saved to its home entry.
 pub struct Project {
@@ -37,7 +38,7 @@ pub fn home_of(home: Option<&Path>) -> Result<PathBuf> {
         None => layerfs_home::disk::root::home(None)?,
     };
     if !home.is_absolute() {
-        return Err(refused("InvalidInput", "the home must be an absolute path"));
+        return Err(invalid_input("the home must be an absolute path"));
     }
     directory(&home)?;
     Ok(home)
@@ -127,17 +128,27 @@ impl Drop for Guard {
 /// is waited for until the bounded wait ends; then the call is refused Busy,
 /// which is not retried.
 pub fn guard(directory: &Path) -> Result<Guard> {
-    guard_within(directory, IN_PROCESS_WAIT)
+    guard_at(directory, &directory.join(TURN))
+}
+/// [`guard`], with its OS lock at the permanent `lock_path` while its
+/// in-process identity remains `directory`. A caller whose directory may be
+/// removed keeps the lock outside that directory.
+pub fn guard_at(directory: &Path, lock_path: &Path) -> Result<Guard> {
+    guard_within(directory, lock_path, IN_PROCESS_WAIT)
 }
 /// [`guard`] of a directory whose turn comes within `wait`; `None` when it
 /// does not.
 pub fn guard_soon(directory: &Path, wait: Duration) -> Result<Option<Guard>> {
-    match guard_within(directory, wait) {
+    guard_soon_at(directory, &directory.join(TURN), wait)
+}
+/// [`guard_soon`], with its OS lock at `lock_path` as [`guard_at`] does.
+pub fn guard_soon_at(directory: &Path, lock_path: &Path, wait: Duration) -> Result<Option<Guard>> {
+    match guard_within(directory, lock_path, wait) {
         Err(refusal) if refusal.code == "Busy" => Ok(None),
         taken => taken.map(Some),
     }
 }
-fn guard_within(directory: &Path, wait: Duration) -> Result<Guard> {
+fn guard_within(directory: &Path, lock_path: &Path, wait: Duration) -> Result<Guard> {
     let deadline = std::time::Instant::now() + wait;
     // a set changed in one step: taken back from a panicked holder, as
     // the guard's drop takes it (layerfs-project#177)
@@ -145,8 +156,7 @@ fn guard_within(directory: &Path, wait: Duration) -> Result<Guard> {
     while held.contains(directory) {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
-            return Err(refused(
-                "Busy",
+            return Err(busy(
                 "another call of this process owns this discovery mutation",
             ));
         }
@@ -157,7 +167,7 @@ fn guard_within(directory: &Path, wait: Duration) -> Result<Guard> {
     }
     held.insert(directory.to_owned());
     drop(held);
-    match os_lock(directory, deadline) {
+    match os_lock(lock_path, deadline) {
         Ok(file) => Ok(Guard {
             file,
             directory: directory.to_owned(),
@@ -178,23 +188,19 @@ pub const TURN: &str = "serve.lock";
 
 /// The OS lock, waited for until `deadline`; it is released even if its
 /// process exits.
-fn os_lock(directory: &Path, deadline: std::time::Instant) -> Result<File> {
-    let path = directory.join(TURN);
+fn os_lock(path: &Path, deadline: std::time::Instant) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .mode(0o600)
         .custom_flags(no_follow())
-        .open(&path)
+        .open(path)
         .map_err(failed)?;
-    private(&path, false)?;
+    private(path, false)?;
     while !layerfs_home::lock::flock::try_lock(&file, true).map_err(failed)? {
         if std::time::Instant::now() >= deadline {
-            return Err(refused(
-                "Busy",
-                "another process owns this discovery mutation",
-            ));
+            return Err(busy("another process owns this discovery mutation"));
         }
         std::thread::sleep(LOCK_PAUSE);
     }
@@ -240,7 +246,7 @@ pub fn load(path: &Path) -> Result<SdkValue> {
         .open(path)
         .map_err(failed)?;
     if file.metadata().map_err(failed)?.len() > 65535 {
-        return Err(refused("InvalidInput", "discovery record too large"));
+        return Err(invalid_input("discovery record too large"));
     }
     let mut bytes = Vec::new();
     file.take(65536).read_to_end(&mut bytes).map_err(failed)?;
@@ -249,10 +255,18 @@ pub fn load(path: &Path) -> Result<SdkValue> {
         .reply
     {
         Reply::Sdk(value) => Ok(value),
-        _ => Err(refused("InvalidInput", "discovery record kind")),
+        _ => Err(invalid_input("discovery record kind")),
     }
 }
 pub fn save_project(path: &Path, project: &Project) -> Result<()> {
+    save_manifests(path, &project.manifest, project.installed.as_ref())
+}
+
+pub(crate) fn save_manifests(
+    path: &Path,
+    manifest: &StoreManifest,
+    installed: Option<&StoreManifest>,
+) -> Result<()> {
     // the record is read, changed and written whole under the lock of the
     // home it is in: `<home>/store/<store>/project/<name>/`
     let home = path
@@ -261,20 +275,16 @@ pub fn save_project(path: &Path, project: &Project) -> Result<()> {
         .filter(|_| path.parent().and_then(Path::file_name) == Some("project".as_ref()));
     let _lock = home.map(layerfs_home::lock::home::take).transpose()?;
     let old = layerfs_home::disk::read_record(&path.join("record.json"))?.unwrap_or_default();
+    let manifest = manifest.encode().map_err(failed)?;
+    let installed = installed
+        .map(StoreManifest::encode)
+        .transpose()
+        .map_err(failed)?;
     let mut record = SdkValue::map([
-        (
-            "manifest",
-            SdkValue::Bytes(project.manifest.encode().map_err(failed)?),
-        ),
+        ("manifest", SdkValue::Bytes(manifest)),
         (
             "installed",
-            project
-                .installed
-                .as_ref()
-                .map(|m| m.encode().map(SdkValue::Bytes))
-                .transpose()
-                .map_err(failed)?
-                .unwrap_or_default(),
+            installed.map(SdkValue::Bytes).unwrap_or_default(),
         ),
     ]);
     // the record's other fields (its name and Store) are kept
@@ -309,44 +319,12 @@ pub fn project_of(
 
 /// The project whose entry is `path` and whose record is `value`.
 fn decoded(path: &Path, value: &SdkValue) -> Result<Project> {
-    let fix = format!(
-        "layerfs project delete {store}/{name}",
-        store = shell_word(
-            path.parent()
-                .and_then(Path::parent)
-                .and_then(Path::file_name)
-                .and_then(|name| name.to_str())
-                .unwrap_or("")
-        ),
-        name = shell_word(
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("")
-        )
-    );
-    let decode = |field| match value.get(field) {
-        Some(SdkValue::Bytes(bytes)) => StoreManifest::decode(bytes).map_err(|error| {
-            with_fix(
-                failed(format!(
-                    "the project record's `{field}` does not decode: {error}"
-                )),
-                fix.clone(),
-            )
-        }),
-        _ => Err(with_fix(
-            refused("Failed", "no complete project manifest"),
-            fix.clone(),
-        )),
-    };
-    let manifest = decode("manifest")?;
+    let manifest =
+        manifest_field(value, "manifest")?.ok_or_else(|| failed("no complete project manifest"))?;
     if manifest.profile != layerfs_protocol::provision::manifest::StoreProfile::Normal {
-        return Err(refused("InvalidInput", "Normal required"));
+        return Err(invalid_input("Normal required"));
     }
-    let installed = if matches!(value.get("installed"), Some(SdkValue::Bytes(_))) {
-        Some(decode("installed")?)
-    } else {
-        None
-    };
+    let installed = manifest_field(value, "installed")?;
     Ok(Project {
         store: SealedStore {
             path: path.join("sealed.sqlite"),

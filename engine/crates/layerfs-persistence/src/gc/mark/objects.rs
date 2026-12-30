@@ -21,6 +21,7 @@
 //! ordinals are listed, when a caller wants them, by reading them once more.
 pub(super) use super::history::{self, KeptHistory};
 pub(super) use crate::backend::seam::Param;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) use crate::backend::sqlite::session::transaction::Completion;
 pub(super) use crate::history::provider::HistoryProvider;
 pub(super) use crate::history::statement::rows::cell;
@@ -28,6 +29,7 @@ pub(super) use crate::history::statement::transaction::Transaction;
 pub(super) use layerfs_content::inode_leaf::INODE_VALUE_BYTES;
 pub(super) use layerfs_content::{ObjectId, ObjectRole};
 pub(super) use layerfs_history::error::{HistoryError, HistoryResult};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) use layerfs_history::records::GcIntent;
 pub(super) use layerfs_storage::{
     encoding::{delta::edge::RecordDirectory, PackAcquisition, PackUnit},
@@ -40,10 +42,10 @@ pub(super) use std::path::Path;
 pub(super) use std::sync::{Arc, Mutex};
 
 pub use super::super::spill::lists::{Sequence, Spans};
-pub(super) use super::super::spill::sort::{Sealed, Sorter, Space};
 pub(super) use super::ids::IdMap;
 pub(super) use super::plan::MarkGroups;
 pub(super) use super::table::Locators;
+pub(super) use crate::storage::spill::sort::{Sealed, Sorter, Space};
 const LIVE_STACKS: &str = "gc_live_stacks";
 const LIVE_BRANCHES: &str = "gc_live_branches";
 pub(super) const INODE_BLOCKS: &str = "gc_inode_blocks";
@@ -193,7 +195,7 @@ pub(crate) fn mark_gc_reached(
 ) -> HistoryResult<(MarkResult, GcTuple, Reach)> {
     let tx = Transaction::new(backend);
     let tuple = gc_tuple(&tx)?;
-    let (mark, reach) = mark_recorded(&tx, false, super::super::spill::sort::BUDGET_BYTES)?;
+    let (mark, reach) = mark_recorded(&tx, false, crate::storage::spill::sort::BUDGET_BYTES)?;
     Ok((mark, tuple, reach))
 }
 
@@ -240,9 +242,9 @@ impl HistoryProvider {
     }
 
     /// The §6.3 compaction mark: the same closure and digest, with every
-    /// reached object written to the compaction's temp-file visited table
-    /// (`<store>.compact-visited`) when the walk is done. The §7 build attaches
-    /// that same file, so it never rebuilds an in-memory `object_id -> pack`
+    /// reached object written to the compaction's temp-file visited table at
+    /// `scratch` when the walk is done. The §7 build attaches that same file, so
+    /// it never rebuilds an in-memory `object_id -> pack`
     /// map from a second `object_location` scan. On PostgreSQL the visited set
     /// is the `pg_temp` table the Phase M mark fills, so the path is unused.
     ///
@@ -286,6 +288,7 @@ impl HistoryProvider {
     /// locators, the nodes stay in `kept_node`, and no copy of either is
     /// held. Nor are the partly dead packs listed: a rebuild reads them as
     /// a stream ([`KeptObjects::each_partly_dead`]).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn mark_for_compaction(
         &self,
         scratch: &Path,

@@ -25,12 +25,13 @@ pub fn made<P: AsRef<Path> + ?Sized>(home: &P) -> &Path {
     let home = home.as_ref();
     if !home.join("layerfs.json").exists() {
         // private, as a call that makes a home makes it
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(home)
-            .unwrap();
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.recursive(true).create(home).unwrap();
         layerfs_api::home::ensure(home).unwrap();
     }
     home

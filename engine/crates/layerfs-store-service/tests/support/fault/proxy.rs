@@ -116,6 +116,7 @@ pub fn proxied_url(url: &str, port: u16) -> (String, SocketAddr) {
     let config = layerfs_persistence::PostgresConfig::from_str(url).unwrap();
     let host = match &config.get_hosts()[0] {
         layerfs_persistence::PostgresHost::Tcp(host) => host.clone(),
+        #[cfg(unix)]
         _ => panic!("the test server must be reached over TCP"),
     };
     let upstream = (
@@ -184,7 +185,10 @@ impl FaultProxy {
                     let (up_from, up_to) =
                         (client.try_clone().unwrap(), server.try_clone().unwrap());
                     std::thread::spawn(move || forward(up_from, up_to));
-                    back(server, client, state, connection, &admin);
+                    back(server, client, state.clone(), connection, &admin);
+                    // Keep the stable index and PID for the trace, but release
+                    // the socket used by cut() even on an injected early return.
+                    state.lock().unwrap().clients[connection] = None;
                 });
             }
         });

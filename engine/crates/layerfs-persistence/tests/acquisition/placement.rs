@@ -55,13 +55,15 @@ impl Rig {
         let (sqlite, postgresql) = match backend {
             Backend::Sqlite => {
                 let temp = Temp::new(&format!("placement-{tag}"));
-                let handles = SqliteHandles::create(
-                    PersistenceConfig::sqlite(temp.join("store.sqlite"))
-                        .with_sqlite_acquisition(SqliteAcquisitionSchema::Tables),
-                    StoragePolicy::frozen_default(),
-                    &catalog,
-                )
-                .unwrap();
+                let selection = PersistenceConfig::sqlite(temp.join("store.sqlite"))
+                    .with_sqlite_acquisition(SqliteAcquisitionSchema::Tables);
+                // Windows admission requires the Normal profile before create.
+                #[cfg(windows)]
+                let selection = selection
+                    .with_sqlite_profile(layerfs_persistence::SqlitePersistenceProfile::Normal);
+                let handles =
+                    SqliteHandles::create(selection, StoragePolicy::frozen_default(), &catalog)
+                        .unwrap();
                 (Some((handles, temp)), None)
             }
             Backend::Postgresql => {

@@ -72,17 +72,20 @@ pub struct Identity {
     pub gid: u32,
     /// `fsid` of every attribute; one export is one filesystem.
     pub fsid: u64,
+    /// Read-only Windows system views project the non-writable attribute.
+    #[cfg(windows)]
+    pub hide_write_bits: bool,
 }
 impl Identity {
-    /// POSIX link count, as the FUSE adapter projects it: a directory's is
-    /// derived (0 once removed, else two plus its child directories); any
-    /// other kind's is its namespace reference count.
+    /// POSIX link count, as the FUSE adapter projects it: a directory's is 0
+    /// once removed (non-root) and 1 for every live directory (including the
+    /// root); any other kind's is its namespace reference count.
     pub fn nlink(self, value: &ViewStat) -> u32 {
         if value.kind == InodeKind::Directory {
             if value.namespace_refs == 0 && value.serial != self.root {
                 0
             } else {
-                u32::try_from(value.subdirs.saturating_add(2)).unwrap_or(u32::MAX)
+                1
             }
         } else {
             u32::try_from(value.namespace_refs).unwrap_or(u32::MAX)
@@ -108,7 +111,14 @@ impl Identity {
         );
         let used = value.logical_len.div_ceil(512).saturating_mul(512);
         out.u32(file_type(value.kind));
-        out.u32(value.metadata.mode & 0o7777);
+        let mode = value.metadata.mode & 0o7777;
+        #[cfg(windows)]
+        let mode = if self.hide_write_bits {
+            mode & !0o222
+        } else {
+            mode
+        };
+        out.u32(mode);
         out.u32(self.nlink(value));
         out.u32(self.uid).u32(self.gid);
         out.u64(value.logical_len).u64(used);

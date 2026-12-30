@@ -99,6 +99,7 @@ pub fn proxied_url(url: &str, port: u16) -> (String, SocketAddr) {
     let config = layerfs_persistence::PostgresConfig::from_str(url).unwrap();
     let host = match &config.get_hosts()[0] {
         layerfs_persistence::PostgresHost::Tcp(host) => host.clone(),
+        #[cfg(unix)]
         _ => panic!("the test server must be reached over TCP"),
     };
     let upstream = (

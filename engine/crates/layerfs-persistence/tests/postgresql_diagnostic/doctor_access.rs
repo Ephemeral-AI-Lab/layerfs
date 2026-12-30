@@ -319,7 +319,7 @@ fn configured_unix_then_tcp_fallback_preserves_saved_options() {
     let parsed = postgres::Config::from_str(&f.selection.url).unwrap();
     let port = parsed.get_ports()[0];
     // The fallback host is the configured server's, which need not be local.
-    let postgres::config::Host::Tcp(host) = &parsed.get_hosts()[0] else {
+    let Some(postgres::config::Host::Tcp(host)) = parsed.get_hosts().first() else {
         panic!("the test server must be reached over TCP");
     };
     let mut conninfo = format!(

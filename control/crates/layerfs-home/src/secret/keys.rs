@@ -1,6 +1,8 @@
 //! Secrets (#536 §9.2): worker secrets in `worker.json` and Sandbox daemon
 //! keys in `control.json`.
-use crate::disk::{paths, read_record, write_record};
+#[cfg(unix)]
+use crate::disk::write_record;
+use crate::disk::{paths, read_record};
 use crate::reply::outcome::{failed, refused};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::net::SocketAddr;
@@ -45,8 +47,18 @@ pub fn daemon_keys(directory: &Path) -> Result<Option<SdkValue>> {
 }
 
 /// Writes `keys` as Sandbox folder `directory`'s `control.json` (0600).
+#[cfg(unix)]
 pub fn save_daemon_keys(directory: &Path, keys: &SdkValue) -> Result<()> {
     write_record(&directory.join("control.json"), keys)
+}
+
+/// Keep Windows daemon secrets on the private setup channel.
+#[cfg(windows)]
+pub fn save_daemon_keys(_directory: &Path, _keys: &SdkValue) -> Result<()> {
+    Err(refused(
+        "Unsupported",
+        "Windows daemon credentials require verified directory permissions",
+    ))
 }
 
 /// One `N`-byte key from daemon keys `keys`.

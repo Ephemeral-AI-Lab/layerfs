@@ -38,6 +38,19 @@ use std::sync::Arc;
 use crate::error::{ContentError, ContentResult};
 use crate::object::{ObjectId, VerifiedObject};
 
+/// A speculative error only becomes the operation's when traversal reaches it.
+/// Dropping the closure abandons the guess without latching a Store failure.
+pub type DeferredError = Box<dyn FnOnce() -> ContentError>;
+/// A prefetched value or its deferred failure.
+pub type AheadResult<T> = Result<T, DeferredError>;
+/// Demanded bytes and one optional result per speculative position.
+pub type AheadBatch = (Arc<Vec<u8>>, Vec<Option<AheadResult<Arc<Vec<u8>>>>>);
+
+/// Defer a plain error from a reader without operation state.
+pub fn deferred(error: ContentError) -> DeferredError {
+    Box::new(move || error)
+}
+
 thread_local! {
     /// Objects hashed by a default verified-read fallback on this thread
     /// (when a provider did not override `read_verified_*` / `read_siblings_verified`).
@@ -231,17 +244,7 @@ pub trait AuthenticatedObjects {
     /// [`Self::read_canonical`] as [`Self::read_canonical_shared_batch`] gives
     /// the bodies.
     fn read_canonical_shared(&self, id: ObjectId) -> ContentResult<Arc<Vec<u8>>> {
-        let mut values = self.read_canonical_shared_batch(std::slice::from_ref(&id))?;
-        if values.len() != 1 {
-            return Err(ContentError::BatchCardinality {
-                requested: 1,
-                returned: values.len(),
-            });
-        }
-        values.pop().ok_or(ContentError::BatchCardinality {
-            requested: 1,
-            returned: 0,
-        })
+        single_reply(self.read_canonical_shared_batch(std::slice::from_ref(&id))?)
     }
 
     /// [`Self::read_canonical_scoped`] as [`Self::read_canonical_shared_batch_scoped`]
@@ -251,18 +254,7 @@ pub trait AuthenticatedObjects {
         id: ObjectId,
         scope: TimingScope<'_>,
     ) -> ContentResult<Arc<Vec<u8>>> {
-        let mut values =
-            self.read_canonical_shared_batch_scoped(std::slice::from_ref(&id), scope)?;
-        if values.len() != 1 {
-            return Err(ContentError::BatchCardinality {
-                requested: 1,
-                returned: values.len(),
-            });
-        }
-        values.pop().ok_or(ContentError::BatchCardinality {
-            requested: 1,
-            returned: 0,
-        })
+        single_reply(self.read_canonical_shared_batch_scoped(std::slice::from_ref(&id), scope)?)
     }
 
     /// [`Self::read_canonical_batch`] as objects that carry the identity
@@ -289,17 +281,7 @@ pub trait AuthenticatedObjects {
 
     /// Reads one object; a point read is a one-ID batch.
     fn read_canonical(&self, id: ObjectId) -> ContentResult<Vec<u8>> {
-        let mut values = self.read_canonical_batch(std::slice::from_ref(&id))?;
-        if values.len() != 1 {
-            return Err(ContentError::BatchCardinality {
-                requested: 1,
-                returned: values.len(),
-            });
-        }
-        values.pop().ok_or(ContentError::BatchCardinality {
-            requested: 1,
-            returned: 0,
-        })
+        single_reply(self.read_canonical_batch(std::slice::from_ref(&id))?)
     }
 
     /// Reads every requested object, each into its own result, in request
@@ -345,6 +327,46 @@ pub trait AuthenticatedObjects {
         false
     }
 
+    /// Whether the reader can fetch a demand and a speculative tail together.
+    /// A dedicated read-ahead port need not batch arbitrary per-object reads.
+    fn batches_read_ahead(&self) -> bool {
+        self.reads_each_at_once()
+    }
+
+    /// Reads `demanded` and, when [`Self::batches_read_ahead`] holds, warms
+    /// speculative `ahead` objects in one demand without letting an ahead
+    /// failure fail `demanded`.
+    fn read_canonical_shared_ahead(
+        &self,
+        demanded: ObjectId,
+        ahead: &[ObjectId],
+    ) -> ContentResult<AheadBatch> {
+        if ahead.is_empty() || !self.reads_each_at_once() {
+            return Ok((
+                self.read_canonical_shared(demanded)?,
+                (0..ahead.len()).map(|_| None).collect(),
+            ));
+        }
+        let mut ids = Vec::with_capacity(1 + ahead.len());
+        ids.push(demanded);
+        ids.extend_from_slice(ahead);
+        let mut results = self.read_canonical_each(&ids)?.into_iter();
+        let first = results.next().ok_or(ContentError::BatchCardinality {
+            requested: ids.len(),
+            returned: 0,
+        })??;
+        let rest: Vec<_> = results
+            .map(|value| Some(value.map(Arc::new).map_err(deferred)))
+            .collect();
+        if rest.len() != ahead.len() {
+            return Err(ContentError::BatchCardinality {
+                requested: ids.len(),
+                returned: 1 + rest.len(),
+            });
+        }
+        Ok((Arc::new(first), rest))
+    }
+
     /// Decoded pages this provider keeps for reuse (#364): a read that
     /// finds a page there skips its copy and decode, never a check that
     /// depends on where the page was found. None keeps nothing.
@@ -358,18 +380,39 @@ pub trait AuthenticatedObjects {
         id: ObjectId,
         scope: TimingScope<'_>,
     ) -> ContentResult<Vec<u8>> {
-        let mut values = self.read_canonical_batch_scoped(std::slice::from_ref(&id), scope)?;
-        if values.len() != 1 {
-            return Err(ContentError::BatchCardinality {
-                requested: 1,
-                returned: values.len(),
-            });
-        }
-        values.pop().ok_or(ContentError::BatchCardinality {
-            requested: 1,
-            returned: 0,
-        })
+        single_reply(self.read_canonical_batch_scoped(std::slice::from_ref(&id), scope)?)
     }
+}
+
+/// Unpack a one-ID demand without changing which provider method served it.
+#[inline]
+pub(crate) fn single_reply<T>(mut values: Vec<T>) -> ContentResult<T> {
+    if values.len() != 1 {
+        return Err(ContentError::BatchCardinality {
+            requested: 1,
+            returned: values.len(),
+        });
+    }
+    values.pop().ok_or(ContentError::BatchCardinality {
+        requested: 1,
+        returned: 0,
+    })
+}
+
+/// Check the entire reply before any caller pairs a page with its request.
+#[inline]
+pub(crate) fn checked_shared_batch(
+    reader: &dyn AuthenticatedObjects,
+    ids: &[ObjectId],
+) -> ContentResult<Vec<Arc<Vec<u8>>>> {
+    let values = reader.read_canonical_shared_batch(ids)?;
+    if values.len() != ids.len() {
+        return Err(ContentError::BatchCardinality {
+            requested: ids.len(),
+            returned: values.len(),
+        });
+    }
+    Ok(values)
 }
 
 /// `values` as the verified objects of `ids`: one answer per id, each

@@ -13,6 +13,7 @@
 pub mod answer;
 mod context;
 pub mod guard;
+#[cfg_attr(windows, path = "windows_guide.rs")]
 pub mod guide;
 pub(crate) mod run;
 pub mod table;

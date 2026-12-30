@@ -8,17 +8,8 @@ pub(crate) const fn kernel_request(request: u64) -> i64 {
     i64::from_ne_bytes(request.to_ne_bytes())
 }
 impl Overlay {
-    /// Validate all connection/route/serial/handle fields before file use.
-    pub fn kernel_file(
-        &self,
-        mount: KernelMount,
-        serial: u64,
-        handle: u64,
-    ) -> OverlayResult<OpenFile> {
-        self.check_kernel_attached(mount)?;
-        self.kernel_file_row(mount, serial, handle)
-    }
-    /// The same descriptor inside a job that already checked its mount.
+    /// The descriptor of one handle, inside a job that already checked its
+    /// mount.
     pub(crate) fn kernel_file_row(
         &self,
         mount: KernelMount,
@@ -34,8 +25,8 @@ impl Overlay {
             .map(|(file, _)| file)
             .ok_or(OverlayError::Stale)
     }
-    /// Close the exact handle once. Existing independently acquired sources/read
-    /// windows survive; foreign or reused encoded handles are rejected.
+    /// Close the exact handle once. Independently acquired sources
+    /// survive; foreign or reused encoded handles are rejected.
     pub fn kernel_close_file(
         &self,
         mount: KernelMount,

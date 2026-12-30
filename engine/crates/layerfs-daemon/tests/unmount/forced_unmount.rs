@@ -1,31 +1,6 @@
-//! Real kernel mounts: forced teardown against what callers hold (FP-33 held
-//! case, FP-19-FS, FP-22-FS and the terminal half of FP-34).
-//!
-//! Staging, hook-free. The control filesystem is mounted by the test before
-//! Attach, so each connection's abort control is bound. A reference is an
-//! external python3 process of the command identity whose working directory,
-//! or one open descriptor, is in the mount; it answers one line for each line
-//! it is sent, so the test decides when it makes its next filesystem call. A
-//! parked request is a cold `O_DIRECT` open of a base file while the test
-//! leases every reader of the Store through its public admission
-//! (`support/holds.rs`): nothing is blocked inside a provider call.
-//!
-//! What is observed: the product's own reply and stored custody, the mount
-//! table row of this mount namespace, the test's own connection entry in the
-//! control filesystem (stat only), control Status, the Store's read-admission
-//! counters, and each external process's own answers and exit status. There
-//! is no syscall trace: "one abort write, one detach" is the product's
-//! receipt and its unchanged mount row, not an independent count. A process
-//! counts as not signalled when it exits by its own status and its handlers
-//! for the catchable termination signals saw none.
-//!
-//! A forced teardown that stops aborted and still mounted, its detach
-//! refused `EBUSY`, keeps that custody: each later terminal call asks again
-//! for the detach only, and the kernel refuses it while the holder lives
-//! (#538). Once the holder has exited, a later call finishes the teardown.
-//! Where the product leaves a mount, the test reaps its own processes and
-//! detaches it with one plain umount(8); a drop guard does a lazy one if the
-//! test unwinds. Nothing is timed.
+//! Real FUSE mounts with a held working directory, descriptor or dirty
+//! mapping. Check immediate lazy detach, stale generation rejection, live
+//! siblings and a failed helper followed by an explicit retry.
 //!
 //! The safety rule of `support/fusectl.rs` binds this file: nothing here
 //! writes under `/sys/fs/fuse/connections` or reads another connection.
@@ -35,8 +10,8 @@ use crate::mounted;
 use crate::rig;
 use layerfs_daemon::workspace::Failure;
 use layerfs_protocol::daemon::{
-    AbortDisposition, Activity, CommitKnowledge, ControlCode, DetachDisposition, ForcedOutcome,
-    MountPhase, MountWork, Reply, Request, TeardownCustody, TeardownStage, WorkspaceToken,
+    AbortDisposition, Activity, CommitControl, CommitKnowledge, ControlCode, DetachDisposition,
+    ForcedOutcome, MountPhase, MountWork, Reply, Request, WorkspaceToken,
 };
 use mounted::{mount_entry, Harness, COMMAND};
 use rig::{bash_in, passed, root, Rig};
@@ -44,8 +19,11 @@ use std::{
     fmt::Debug,
     fs,
     io::{BufRead, BufReader, Read, Write},
-    os::unix::process::{CommandExt, ExitStatusExt},
-    path::Path,
+    os::unix::{
+        fs::PermissionsExt,
+        process::{CommandExt, ExitStatusExt},
+    },
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, Command as Process, ExitStatus, Stdio},
     sync::mpsc::{self, Receiver},
     thread,
@@ -74,6 +52,14 @@ mode, mount = sys.argv[1], sys.argv[2]
 fd = -1
 if mode == "cwd":
     os.chdir(mount)
+elif mode == "mapping":
+    import mmap
+    fd = os.open(os.path.join(mount, "dirty-page"), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    os.ftruncate(fd, mmap.PAGESIZE)
+    page = mmap.mmap(fd, mmap.PAGESIZE, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+    page[:4] = b"held"
+    assert os.pread(fd, 4, 0) == b"held"
+    os.close(fd)  # keep the mapping alive without an explicit flush
 else:
     fd = os.open(os.path.join(mount, "README.md"), os.O_RDONLY | os.O_DIRECT)
 def say(text):
@@ -87,6 +73,9 @@ while True:
         try:
             if mode == "cwd":
                 os.stat("holder-probe-%d" % probes)
+                say("ok")
+            elif mode == "mapping":
+                os.stat(os.path.join(mount, "mapping-probe-%d" % probes))
                 say("ok")
             else:
                 say("ok %d" % len(os.pread(fd, 4096, 0)))
@@ -346,120 +335,32 @@ fn quiet(rig: &Rig, token: WorkspaceToken) {
         settled
     });
 }
-/// What one forced unmount ended as.
-enum Ended {
-    Unmounted(Box<ForcedOutcome>),
-    /// Stopped after an effect; the registry keeps the exact owner.
-    Retained(Box<TeardownCustody>),
-}
 /// One forced terminal unmount, attempted once.
-fn force(harness: &Harness, token: WorkspaceToken) -> Ended {
-    match harness.try_force(token, false) {
+fn force(harness: &Harness, token: WorkspaceToken) -> ForcedOutcome {
+    match harness.try_unmount(token) {
         Ok(done) => match &done.reply {
             Reply::ForceUnmounted(closed) => {
                 assert_eq!(closed.token, token);
-                Ended::Unmounted(Box::new(closed.outcome.clone()))
+                closed.outcome.clone()
             }
             other => panic!("forced unmount replied {other:?}"),
         },
-        Err(Failure::Retained(custody)) => Ended::Retained(custody),
         Err(other) => panic!("forced unmount: {}", brief(&other)),
     }
 }
-/// Every later terminal or attach call on a retained entry, each once.
-fn later(harness: &Harness, token: WorkspaceToken) -> Vec<(&'static str, TeardownCustody)> {
-    [
-        (
-            "ForceUnmount",
-            Request::ForceUnmount {
-                token,
-                relinquish_unknown: false,
-            },
-        ),
-        (
-            "ForceUnmount(relinquish_unknown)",
-            Request::ForceUnmount {
-                token,
-                relinquish_unknown: true,
-            },
-        ),
-        (
-            "Unmount",
-            Request::Unmount(layerfs_protocol::daemon::UnmountControl {
-                token,
-                discard: true,
-            }),
-        ),
-        ("Attach", Request::Attach(token)),
-    ]
-    .into_iter()
-    .map(
-        |(name, request)| match harness.service.execute_control(&request) {
-            Err(Failure::Retained(custody)) => (name, *custody),
-            other => panic!("{name} on a retained entry: {}", brief(&other)),
-        },
-    )
-    .collect()
-}
-/// A custody stopped at the one detach: aborted and still mounted.
-fn aborted_and_mounted(custody: &TeardownCustody, token: WorkspaceToken) -> bool {
-    custody.token == token
-        && custody.stage == TeardownStage::Detach
-        && !custody.detached
-        && custody.force_admitted
-        && custody.forced.as_ref().is_some_and(|facts| {
-            facts.abort == AbortDisposition::Written
-                && facts.detach == DetachDisposition::Busy
-                && facts.commit == CommitKnowledge::Absent
-        })
-}
-/// One plain umount(8) of an aborted mount, launched and reaped by the test.
-fn plain_umount(directory: &str) -> ExitStatus {
-    let mut child = Process::new("umount")
-        .arg(directory)
-        .stdin(Stdio::null())
-        .spawn()
-        .unwrap();
-    match exited(&mut child, WAIT) {
-        Some(status) => status,
-        None => {
-            reap(&mut child, "umount");
-            panic!("umount {directory} did not return within {WAIT:?}")
-        }
-    }
-}
-/// The registry still owns a retained session that nothing can settle. The
-/// kernel mount was detached by the test; the assembly is dropped with that
-/// custody, as `mounted_commit_failures.rs` drops its retained Commits.
-fn abandon(rig: Rig) {
-    let Rig {
-        fixture,
-        store,
-        harness,
-        ..
-    } = rig;
-    let Harness {
-        owner,
-        serving,
-        service,
-        ..
-    } = harness;
-    drop(service);
-    drop(serving);
-    owner.stop().unwrap();
-    drop(store);
-    fixture.cleanup();
-}
-
-/// FP-33, held case. An external process holds `mode` (its working
-/// directory, or one open descriptor) in the mount; Force aborts the
-/// connection and its one plain detach is refused by the kernel. Later
-/// calls ask for the detach again; after the holder exits, force (descriptor
-/// case) or a normal unmount (working-directory case) finishes it.
+/// FP-33, held case (#469): an external process holds `mode` (its working
+/// directory, or one open descriptor) in the mount; a single terminal unmount
+/// aborts the connection and lazily detaches the mount immediately, returning
+/// `ForceUnmounted(Detached)` while the holder remains alive (unsignalled)
+/// and observes `ENOTCONN` on its next call.
 fn held_reference(name: &'static str, label: &str, mode: &str) {
     fusectl::mount();
     let rig = Rig::new(label);
-    let ready = rig.mount(1);
+    let ready = if mode == "mapping" {
+        rig.mount_writeback(1)
+    } else {
+        rig.mount(1)
+    };
     let _guard = Mounted(ready.directory.clone());
     let token = ready.token;
     let mut checks = Checks::default();
@@ -477,7 +378,16 @@ fn held_reference(name: &'static str, label: &str, mode: &str) {
     quiet(&rig, token);
     let before = rig.harness.status(token);
     assert_eq!(before.activity, Activity::Idle);
-    let before_row = row(&ready.directory).expect("mount row");
+    let service = &rig.harness.service;
+    assert!(matches!(
+        service.execute_control(&Request::ReleaseUnattached(token)),
+        Err(Failure::Kernel(error)) if error.code == ControlCode::Busy
+    ));
+    assert!(matches!(
+        service.execute_control(&Request::DetachRevoked(token, 0)),
+        Err(Failure::Rejected(ControlCode::Invalid, _))
+    ));
+    assert_eq!(rig.harness.status(token).epoch, before.epoch);
     println!(
         "{name} before: holder_pid={pid} holds={mode} holder_call={served:?} abort_bound={} minor={} own_connection={} phase={:?} epoch={}",
         ready.receipt.abort_bound,
@@ -487,182 +397,308 @@ fn held_reference(name: &'static str, label: &str, mode: &str) {
         before.epoch
     );
 
-    let custody = match force(&rig.harness, token) {
-        Ended::Retained(custody) => *custody,
-        Ended::Unmounted(outcome) => {
-            panic!("{name}: forced past a held {mode}: {outcome:?}")
-        }
-    };
-    println!("{name} custody={custody:?}");
-    println!(
-        "{name} retained_owner={}",
-        brief(&rig.harness.service.retained_kernel(token))
-    );
-    checks.that(aborted_and_mounted(&custody, token), || {
-        format!("{name}: not Retained at Detach with abort Written and detach Busy: {custody:?}")
-    });
-    // The local drain held before the one detach: every loop joined and no
-    // request left.
+    let outcome = force(&rig.harness, token);
     checks.that(
-        custody.work.is_some_and(|work| {
-            work.active == 0
-                && work.retained == 0
-                && work.loops_joined == work.loops_configured
-                && work.loops_configured != 0
-        }),
-        || {
-            format!(
-                "{name}: the local drain did not hold before the detach: {:?}",
-                custody.work
-            )
-        },
+        outcome.facts.abort == AbortDisposition::Written
+            && outcome.facts.detach == DetachDisposition::Detached
+            && outcome.facts.commit == CommitKnowledge::Absent,
+        || format!("{name}: unexpected forced facts: {:?}", outcome.facts),
     );
-    let after_row = row(&ready.directory);
-    checks.that(after_row.as_deref() == Some(before_row.as_str()), || {
-        format!("{name}: the mount row changed: {before_row:?} -> {after_row:?}")
+    // The mount is immediately gone from `/proc/self/mountinfo` and routing,
+    // even while the external holder is still running.
+    checks.that(mount_entry(&ready.directory).is_none(), || {
+        format!(
+            "{name}: mount row survived lazy detach: {:?}",
+            row(&ready.directory)
+        )
     });
-    let status = rig.harness.status(token);
-    let kernel = status.kernel.as_ref().unwrap();
     checks.that(
-        kernel.phase == MountPhase::Retained
-            && !kernel.detached
-            && status.activity == Activity::Closing,
-        || {
-            format!(
-                "{name}: status after the stop: phase={:?} detached={} activity={:?}",
-                kernel.phase, kernel.detached, status.activity
-            )
-        },
+        matches!(
+            rig.harness.service.execute_control(&Request::Status(token)),
+            Err(Failure::Rejected(ControlCode::Missing, _))
+        ),
+        || format!("{name}: token stayed in registry after ForceUnmounted"),
     );
-    // The holder is alive and its next call on the mount fails by the
-    // kernel's own answer for an aborted connection.
+    // The mapping probe uses an absolute path. Held descriptors and working
+    // directories still refer to the aborted connection.
     let alive = holder.alive();
     let refused = holder.ask("probe");
     checks.that(alive, || format!("{name}: the holder did not survive"));
-    checks.that(errno(&refused).is_some_and(|errno| ABORTED.contains(&errno)), || {
-        format!("{name}: the holder's call after the abort answered {refused:?}, not one of {ABORTED:?}")
-    });
-    println!(
-        "{name} after_force: stage={:?} abort={:?} detach={:?} detached={} fenced={:?} mount_row=unchanged:{} own_connection={} phase={:?} activity={:?} holder_alive={alive} holder_call={refused:?}",
-        custody.stage,
-        custody.forced.as_ref().map(|facts| facts.abort),
-        custody.forced.as_ref().map(|facts| facts.detach),
-        custody.detached,
-        custody.forced.as_ref().map(|facts| facts.fenced),
-        after_row.as_deref() == Some(before_row.as_str()),
-        connection.exists(),
-        kernel.phase,
-        status.activity
-    );
-
-    // Every later terminal call re-attempts the one detach while the holder
-    // is still there: the kernel refuses it `EBUSY` again, so the exact
-    // aborted-and-mounted custody is re-reported (`Attach` does not retry).
-    let again = later(&rig.harness, token);
-    for (call, repeated) in &again {
-        checks.that(aborted_and_mounted(repeated, token), || {
-            format!("{name}: {call} returned another custody: {repeated:?}")
-        });
+    if mode == "mapping" {
+        assert_eq!(errno(&refused), Some("ENOENT"));
+    } else {
+        checks.that(
+            errno(&refused).is_some_and(|errno| ABORTED.contains(&errno)),
+            || format!("{name}: unexpected answer after abort: {refused:?}, expected {ABORTED:?}"),
+        );
     }
-    let repeated_status = rig.harness.status(token);
-    let repeated_row = row(&ready.directory);
-    checks.that(
-        repeated_row.as_deref() == Some(before_row.as_str())
-            && repeated_status.epoch > status.epoch
-            && repeated_status.kernel.as_ref().map(|kernel| kernel.phase)
-                == Some(MountPhase::Retained),
-        || {
-            format!(
-                "{name}: a later call had an effect: row {repeated_row:?}, epoch {} -> {}",
-                status.epoch, repeated_status.epoch
-            )
-        },
-    );
-    let still = holder.ask("probe");
-    println!(
-        "{name} later_calls={:?} aborted_and_mounted={} mount_row=unchanged:{} epoch_advanced={} holder_call={still:?}",
-        again.iter().map(|(call, _)| *call).collect::<Vec<_>>(),
-        again
-            .iter()
-            .all(|(_, repeated)| aborted_and_mounted(repeated, token)),
-        repeated_row.as_deref() == Some(before_row.as_str()),
-        repeated_status.epoch > status.epoch
-    );
-
     // The holder leaves by itself; nothing signalled it.
     let (signals, exit) = holder.leave();
     checks.that(
         exit.code() == Some(0) && exit.signal().is_none() && signals == "signals 0",
         || format!("{name}: the holder ended {exit:?} after {signals:?}"),
     );
-    // Once the holder is gone, a later unmount re-attempts the detach and
-    // completes the teardown: the mount row and the connection's own
-    // directory are removed and the Workspace answers Unmounted.
-    // The descriptor case recovers by force, answered `ForceUnmounted`; the
-    // working-directory case by a normal unmount, answered `Unmounted`.
-    let by_force = mode == "descriptor";
-    let recovered = if by_force {
-        rig.harness.try_force(token, false)
-    } else {
-        rig.harness.try_unmount(token)
-    };
-    let unmounted = match &recovered {
-        Ok(done) if by_force => matches!(
-            &done.reply,
-            Reply::ForceUnmounted(closed)
-                if closed.token == token
-                    && closed.outcome.facts.abort == AbortDisposition::Written
-                    && closed.outcome.facts.detach == DetachDisposition::Detached
-        ),
-        Ok(done) => done.reply == Reply::Unmounted(token),
-        Err(failure) => {
-            println!("{name}: recovery failure: {}", brief(failure));
-            false
-        }
-    };
-    checks.that(unmounted, || {
-        format!("{name}: terminal call after the holder exited: {recovered:?}")
-    });
-    checks.that(mount_entry(&ready.directory).is_none(), || {
-        format!(
-            "{name}: the mount row survived the recovery: {:?}",
-            row(&ready.directory)
-        )
-    });
     within("own connection directory removed", || !connection.exists());
     println!(
-        "{name} after_holder_exit: holder_exit={:?} {signals:?} recovery={} mount_row=None own_connection={}",
+        "{name} after_force: abort={:?} detach={:?} mount_row=None holder_alive={alive} holder_call={refused:?} holder_exit={:?} {signals:?}",
+        outcome.facts.abort,
+        outcome.facts.detach,
         exit.code(),
-        if by_force { "ForceUnmounted" } else { "Unmounted" },
-        connection.exists()
     );
-    abandon(rig);
+    if mode == "mapping" {
+        let replacement = rig.mount_writeback(1);
+        let _replacement_guard = Mounted(replacement.directory.clone());
+        assert_eq!(replacement.token.workspace, token.workspace);
+        assert_ne!(replacement.token.namespace, token.namespace);
+        assert!(matches!(
+            rig.harness.try_unmount(token),
+            Err(Failure::Rejected(ControlCode::Invalid, _))
+        ));
+        passed(
+            &bash_in(
+                COMMAND,
+                root(&replacement),
+                "test ! -e dirty-page && printf new >dirty-page && test \"$(cat dirty-page)\" = new",
+            ),
+            "the replacement accepts fresh writes and inherits no discarded page",
+        );
+        rig.harness.unmount(&replacement);
+    }
+    rig.finish();
     checks.done(name);
 }
 
 #[test]
-fn fp33_a_held_working_directory_leaves_the_mount_aborted_and_retained() {
+fn fp33_a_held_working_directory_force_unmounts_in_one_shot() {
     held_reference("FP-33 cwd", "fp33-cwd", "cwd");
 }
 
 #[test]
-fn fp33_a_held_descriptor_leaves_the_mount_aborted_and_retained() {
+fn a_dirty_shared_mapping_cannot_follow_remount_after_lazy_detach() {
+    held_reference("470 mapping", "force-mapping", "mapping");
+}
+
+#[test]
+fn fp33_a_held_descriptor_force_unmounts_in_one_shot() {
     held_reference("FP-33 descriptor", "fp33-descriptor", "descriptor");
 }
 
-/// `count` cold readers parked behind a fully leased read set, then Force.
-/// Each is parked in its first READ, after an OPEN that needed no reader.
-/// With more readers than handoff slots the mount is saturated: sixteen
-/// READs admitted and parked, the receive unit held by a callback waiting
-/// for a slot, and the rest queued in the kernel.
-///
-/// The staging does not fix how the teardown ends. The kernel's abort returns
-/// every reader's call, but a reader that has not yet dropped the path
-/// reference of that call when the product makes its one detach keeps the
-/// mount busy, and the teardown then stops `Retained` at `Detach`. Both ends
+fn process_thread_count() -> usize {
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Threads:"))
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .expect("Threads count in /proc/self/status")
+}
+
+/// 50 rounds of mount + held open descriptor + force unmount leave no leaked
+/// mount rows, overlay files or threads.
+#[test]
+fn mount_cycle_50_rounds_leaves_no_thread_leak() {
+    fusectl::mount();
+    let rig = Rig::new("force-cycle-50");
+    // Warm up one cycle so lazy globals (pools/reclaimers) reach steady state.
+    {
+        let warm = rig.mount(1);
+        force(&rig.harness, warm.token);
+    }
+    let baseline = process_thread_count();
+    for round in 2..52u8 {
+        let ready = rig.mount(round);
+        let dir = ready.directory.clone();
+        let file_path = Path::new(&dir).join("probe.txt");
+        fs::write(&file_path, b"x").unwrap();
+        let held = fs::File::open(&file_path).unwrap();
+        let outcome = force(&rig.harness, ready.token);
+        assert_eq!(outcome.facts.detach, DetachDisposition::Detached);
+        assert!(
+            mount_entry(&dir).is_none(),
+            "round {round} left mount row at {dir}"
+        );
+        assert!(
+            matches!(
+                rig.harness
+                    .service
+                    .execute_control(&Request::Status(ready.token)),
+                Err(Failure::Rejected(ControlCode::Missing, _))
+            ),
+            "round {round} left registry entry for token"
+        );
+        drop(held);
+        assert!(
+            !Path::new(&dir).exists(),
+            "round {round} left mount directory {dir}"
+        );
+    }
+    within(
+        "thread count returned to baseline after 50 force cycles",
+        || process_thread_count() <= baseline + 1,
+    );
+    rig.finish();
+}
+
+/// When `ForceUnmount` aborts and stops the FUSE session yet lazy detach leaves
+/// the mount in `/proc/self/mountinfo` (`unmount:still_mounted`), `Status` must
+/// report `broken: Some(...)` rather than healthy `Ready`/`Idle`/`broken=null`,
+/// ordinary non-discard `Unmount` must refuse with `workspace:broken`, and a
+/// subsequent `ForceUnmount` must still be admitted and detach cleanly.
+#[test]
+fn still_mounted_marks_aborted_session_broken_and_allows_force_retry() {
+    let fixture = crate::installed::Fixture::built("still-mounted-broken", |source| {
+        fs::write(source.join("a.txt"), b"hello-world").unwrap();
+        1
+    });
+    let store = layerfs_daemon::bootstrap::open_store(
+        fixture.config.clone(),
+        crate::installed::BINDING,
+        crate::installed::CURSOR,
+        4,
+        2 * 1024 * 1024,
+        layerfs_storage::ReservationBlocks::default(),
+    )
+    .unwrap();
+
+    let bin_dir = fixture.directory.join("helper-bin");
+    fs::create_dir(&bin_dir).unwrap();
+    let marker = fixture.directory.join("fail-detach.flag");
+    let helper = bin_dir.join("fusermount3");
+    let script = format!(
+        "#!/bin/sh\nif [ -e \"{}\" ]; then\n  for a in \"$@\"; do\n    if [ \"$a\" = \"-uz\" ] || [ \"$a\" = \"-u\" ]; then\n      echo \"fusermount3: simulated detach failure\" >&2\n      exit 1\n    fi\n  done\nfi\nexec /usr/bin/fusermount3 \"$@\"\n",
+        marker.display()
+    );
+    fs::write(&helper, script).unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    std::env::set_var("PATH", format!("{}:{}", bin_dir.display(), orig_path));
+
+    let harness = Harness::with_mounting(
+        store.clone(),
+        &fixture.directory,
+        fixture.branch,
+        (
+            nix::unistd::Uid::effective().as_raw(),
+            nix::unistd::Gid::effective().as_raw(),
+        ),
+        layerfs_fuse::mount::Mounting::User,
+    );
+    let ready = harness.mount(2);
+    let token = ready.token;
+    let dir = PathBuf::from(&ready.directory);
+    let before_read = fs::read(dir.join("a.txt"));
+    fs::write(&marker, b"1").unwrap();
+
+    let revoke = || {
+        let done = harness
+            .service
+            .execute_control(&Request::RevokeForUnmount(token))
+            .unwrap();
+        let Reply::Revoked(generation, ticket) = done.reply else {
+            panic!("expected a detach ticket");
+        };
+        assert_eq!(generation, token);
+        ticket
+    };
+    let detach = |ticket| {
+        harness
+            .service
+            .execute_control(&Request::DetachRevoked(token, ticket))
+    };
+    let first_ticket = revoke();
+    let first_force = detach(first_ticket);
+    // Allow subsequent helper calls to succeed before inspecting and cleaning up.
+    fs::remove_file(&marker).unwrap();
+
+    let status_after = harness
+        .service
+        .execute_control(&Request::Status(token))
+        .ok()
+        .and_then(|s| match s.reply {
+            Reply::Status(st) => Some(st),
+            _ => None,
+        });
+    let commit_after = harness
+        .service
+        .execute_control(&Request::Commit(CommitControl {
+            caller: None,
+            token,
+            force: false,
+            message: None,
+            expected: None,
+        }));
+    assert!(harness.service.operation(token).is_err());
+    let retry_ticket = revoke();
+    assert_ne!(first_ticket, retry_ticket);
+    assert!(detach(first_ticket).is_err());
+    assert!(matches!(
+        harness
+            .service
+            .execute_control(&Request::ReleaseUnattached(token)),
+        Err(Failure::Kernel(error)) if error.code == ControlCode::Busy
+    ));
+    assert!(mount_entry(&ready.directory).is_some());
+    let retry_force = detach(retry_ticket);
+    if retry_force.is_ok() {
+        within("retry cleanup finished", || {
+            harness.service.workspaces() == Some(0)
+        });
+    }
+    if mount_entry(&ready.directory).is_some() {
+        let _ = Process::new("/usr/bin/fusermount3")
+            .args(["-uz", "--"])
+            .arg(&dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    std::env::set_var("PATH", &orig_path);
+    let mount_gone = mount_entry(&ready.directory).is_none();
+    let dir_exists = dir.exists();
+    if harness.service.workspaces() == Some(0) {
+        harness.stop();
+    } else {
+        harness.stop_retained();
+    }
+    drop(store);
+    fixture.cleanup();
+
+    assert_eq!(before_read.as_deref().ok(), Some(&b"hello-world"[..]));
+    match first_force {
+        Err(Failure::Kernel(k)) => {
+            assert_eq!(k.code, ControlCode::Failed, "{k:?}");
+            assert_eq!(k.phase, "unmount:still_mounted", "{k:?}");
+        }
+        other => panic!("expected unmount:still_mounted refusal, got {other:?}"),
+    }
+    let st = status_after.expect("Status after still_mounted");
+    let broken = st
+        .broken
+        .as_deref()
+        .expect("aborted still_mounted session must report broken in Status");
+    assert_eq!(broken, layerfs_protocol::daemon::DETACH_RETRYABLE);
+    match commit_after {
+        Err(Failure::Kernel(k)) => {
+            assert_eq!(k.code, ControlCode::Failed, "{k:?}");
+            assert_eq!(k.phase, "workspace:broken", "{k:?}");
+        }
+        other => panic!("expected workspace:broken on ordinary Commit, got {other:?}"),
+    }
+    assert!(
+        retry_force.is_ok(),
+        "subsequent --force must still succeed: {retry_force:?}"
+    );
+    assert!(mount_gone, "mount row must be gone after retry --force");
+    assert!(
+        !dir_exists,
+        "mount directory must be removed after retry --force"
+    );
+}
+
 /// FP-22-FS, in this container's single mount namespace: a reference in A
-/// gives the truthful normal Busy on A and never holds sibling B; Force on A
-/// leaves A aborted and mounted, the holder alive and B serving.
+/// never holds sibling B; Force on A aborts and lazily detaches A immediately,
+/// leaving the holder alive and B serving.
 #[test]
 fn fp22_a_reference_in_a_never_holds_b_and_force_on_a_signals_no_process() {
     let name = "FP-22-FS";
@@ -689,55 +725,27 @@ fn fp22_a_reference_in_a_never_holds_b_and_force_on_a_signals_no_process() {
     assert_eq!(holder.ask("probe"), "errno 2 ENOENT");
     quiet(&rig, a.token);
     quiet(&rig, b.token);
-    let a_row = row(&a.directory).expect("A's mount row");
     let b_row = row(&b.directory).expect("B's mount row");
 
-    // Normal Unmount of A: the kernel's reversible answer, nothing else.
-    let busy = match rig.harness.try_unmount(a.token) {
-        Err(Failure::Kernel(refusal)) => (refusal.code, refusal.phase),
-        other => panic!("{name}: Unmount of A beside its holder: {}", brief(&other)),
-    };
-    let probed = rig.harness.status(a.token);
-    let served = holder.ask("probe");
-    checks.that(
-        busy == (ControlCode::Busy, "unmount:kernel")
-            && probed.kernel.as_ref().map(|kernel| kernel.phase) == Some(MountPhase::Ready)
-            && probed.activity == Activity::Idle
-            && served == "errno 2 ENOENT",
-        || {
-            format!(
-                "{name}: normal Unmount of A: {busy:?}, then phase {:?}, activity {:?}, holder call {served:?}",
-                probed.kernel.as_ref().map(|kernel| kernel.phase),
-                probed.activity
-            )
-        },
-    );
-    println!(
-        "{name} normal_unmount_of_a={busy:?} a_phase_after={:?} holder_call={served:?}",
-        probed.kernel.as_ref().map(|kernel| kernel.phase)
-    );
-
     let b_before = work(&rig, b.token);
-    let custody = match force(&rig.harness, a.token) {
-        Ended::Retained(custody) => *custody,
-        Ended::Unmounted(outcome) => panic!("{name}: forced past A's holder: {outcome:?}"),
-    };
-    println!("{name} custody_of_a={custody:?}");
-    checks.that(aborted_and_mounted(&custody, a.token), || {
-        format!("{name}: A is not aborted and mounted at Detach: {custody:?}")
-    });
+    let outcome = force(&rig.harness, a.token);
+    checks.that(
+        outcome.facts.abort == AbortDisposition::Written
+            && outcome.facts.detach == DetachDisposition::Detached,
+        || format!("{name}: A forced facts: {:?}", outcome.facts),
+    );
     let alive = holder.alive();
     let refused = holder.ask("probe");
     checks.that(
         alive && errno(&refused).is_some_and(|errno| ABORTED.contains(&errno)),
         || format!("{name}: the holder after Force on A: alive={alive}, call {refused:?}"),
     );
-    checks.that(row(&a.directory).as_deref() == Some(a_row.as_str()), || {
-        format!("{name}: A's mount row changed")
+    checks.that(mount_entry(&a.directory).is_none(), || {
+        format!("{name}: A's mount row survived lazy detach")
     });
 
     // B is another connection: untouched by A's abort, still serving an
-    // ordinary process, and its normal unmount succeeds beside A's holder.
+    // ordinary process, and its unmount succeeds beside A's holder.
     let mut writer = Proc::bash(
         "write on B after Force on A",
         root(&b),
@@ -763,30 +771,12 @@ fn fp22_a_reference_in_a_never_holds_b_and_force_on_a_signals_no_process() {
         },
     );
     assert_eq!(fs::read(root(&b).join("own.txt")).unwrap(), b"b\nafter\n");
-    println!(
-        "{name} after_force_on_a: a_stage={:?} a_detach={:?} a_mount_row=unchanged holder_alive={alive} holder_call={refused:?} b_write={:?} b_completed={}->{} b_terminal={} b_phase={:?} b_own_connection={}",
-        custody.stage,
-        custody.forced.as_ref().map(|facts| facts.detach),
-        wrote.as_ref().map(|(status, _)| status.code()),
-        b_before.completed,
-        b_after.completed,
-        b_after.terminal,
-        b_status.kernel.as_ref().map(|kernel| kernel.phase),
-        on_b.exists()
-    );
     drop(writer);
     let receipt = rig.unmount(&b);
     let still = holder.alive();
     checks.that(
-        receipt.contains("Drained")
-            && still
-            && row(&a.directory).as_deref() == Some(a_row.as_str()),
+        receipt.contains("Drained") && still && mount_entry(&a.directory).is_none(),
         || format!("{name}: after B's unmount: holder alive={still}, {receipt}"),
-    );
-    println!(
-        "{name} normal_unmount_of_b=Unmounted drained={} holder_alive={still} a_mount_row=unchanged:{}",
-        receipt.contains("Drained"),
-        row(&a.directory).as_deref() == Some(a_row.as_str())
     );
 
     let (signals, exit) = holder.leave();
@@ -794,14 +784,7 @@ fn fp22_a_reference_in_a_never_holds_b_and_force_on_a_signals_no_process() {
         exit.code() == Some(0) && exit.signal().is_none() && signals == "signals 0",
         || format!("{name}: the holder ended {exit:?} after {signals:?}"),
     );
-    let detached = plain_umount(&a.directory);
-    assert!(detached.success(), "{name}: umount: {detached:?}");
-    println!(
-        "{name} teardown: holder_exit={:?} {signals:?} by_test=plain umount(8) of A status={:?} scope=single mount namespace of the test container deviations={}",
-        exit.code(),
-        detached.code(),
-        checks.0.len()
-    );
-    abandon(rig);
+    within("A connection directory removed", || !on_a.exists());
+    rig.finish();
     checks.done(name);
 }

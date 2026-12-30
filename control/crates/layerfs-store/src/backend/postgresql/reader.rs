@@ -1,9 +1,9 @@
 //! A PostgreSQL Store's host read session (#65): the one read-only session
 //! a process holds for a Sandbox's host operations on a PostgreSQL Store.
 //! A status finds its Branch's head on it, on every route: through a
-//! machine's worker, in this process, and straight to a forwarded
-//! Sandbox's daemon ([`branch`]). A mount reads nothing here: its daemon
-//! checks the Store and finds the Branch by name (#64); one that ends a
+//! machine's worker or in this process ([`branch`]). A mount reads nothing
+//! here: its daemon checks the Store and finds the Branch by name (#64);
+//! one that ends a
 //! daemon first, or whose daemon does not start, asks the server on a
 //! session of its own ([`reach_in_time`]). The full Store service
 //! (writer, control reader, overlay template) opens only for Store calls
@@ -19,14 +19,13 @@
 //! call runs on a broken connection and none is retried.
 use crate::admin::open::args::{OpenArgs, PgSelection};
 use crate::admin::record::store::StoreRecord;
+use crate::Result;
 use layerfs_history::HistoryCatalog as _;
 use layerfs_home::reply::outcome::failed;
-use layerfs_home::reply::outcome::refused;
+use layerfs_home::reply::outcome::{invalid_input, refused, unavailable};
 use layerfs_protocol::sdk::SdkRefusal;
 use std::path::Path;
 use std::path::PathBuf;
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
 
 mod held {
     use super::*;
@@ -139,10 +138,9 @@ mod held {
 }
 
 fn another(store: &str) -> SdkRefusal {
-    refused(
-        "Unavailable",
-        format!("the PostgreSQL server holds another Store than {store}"),
-    )
+    unavailable(format!(
+        "the PostgreSQL server holds another Store than {store}"
+    ))
 }
 
 /// The schema's binding was another Store's.
@@ -168,7 +166,8 @@ fn holds(handles: &layerfs_persistence::PostgresHandles, project: &str) -> Resul
 /// records another binding, `Ok(false)` when it holds no such project. A
 /// refusal says why no session was had. It asks on a session of its own,
 /// answered within the URL's dial limit
-/// and `READER_CHECK_TIMEOUT` (5 s) more, and closed with the answer. The
+/// and `READER_CHECK_TIMEOUT` (5 s; `LAYERFS_TEST_LOGIN_CHECK_MS`, hidden and
+/// for tests only, shortens it) more, and closed with the answer. The
 /// driver bounds only the dial, so a server that takes the login and then
 /// answers nothing would otherwise hold the caller, and the lock it holds,
 /// for good: here its connection closes at the limit, which ends the wait.
@@ -180,7 +179,10 @@ pub fn reach_in_time(
     project: &str,
 ) -> Result<std::result::Result<bool, OtherStore>> {
     let limit = layerfs_persistence::postgresql_dial_limit(postgresql.url()?)
-        + layerfs_persistence::READER_CHECK_TIMEOUT;
+        + layerfs_machine::test_wait(
+            "LAYERFS_TEST_LOGIN_CHECK_MS",
+            layerfs_persistence::READER_CHECK_TIMEOUT,
+        );
     let asked = std::time::Instant::now();
     let reached = match held::open(record, postgresql, Some(limit)) {
         Ok(Some(handles)) => holds(&handles, project).map(Ok),
@@ -189,20 +191,17 @@ pub fn reach_in_time(
     };
     reached.map_err(|refusal| match asked.elapsed() < limit {
         true => refusal,
-        false => refused(
-            "Unavailable",
-            format!(
-                "it took the login and did not answer the check within {} s",
-                limit.as_secs()
-            ),
-        ),
+        false => unavailable(format!(
+            "it took the login and did not answer the check within {} s",
+            limit.as_secs()
+        )),
     })
 }
 
 /// The id and head of Branch `name` of project `project`, read on this
 /// process's held session of the PostgreSQL Store `record` keyed by `key`,
-/// dialled with `postgresql` (a forwarded Sandbox's status reads its head
-/// here, not through a Store service): one light-checked connection
+/// dialled with `postgresql` (a Sandbox's status reads its head here, not
+/// through a Store service): one light-checked connection
 /// at most, and none when this process already holds a usable one. The
 /// refusals are the Store service's lookup's.
 pub(crate) fn branch(
@@ -246,10 +245,7 @@ fn held_of(args: &OpenArgs) -> Result<std::sync::Arc<layerfs_persistence::Postgr
     let store = args.store.as_deref().unwrap_or("");
     let record = StoreRecord::from_record(store, args.store_record.clone().unwrap_or_default());
     let postgresql = args.postgresql.as_ref().ok_or_else(|| {
-        refused(
-            "InvalidInput",
-            "a PostgreSQL Sandbox call carries its server's resolved postgresql value",
-        )
+        invalid_input("a PostgreSQL Sandbox call carries its server's resolved postgresql value")
     })?;
     held::session(&key, &record, postgresql)?.ok_or_else(|| another(store))
 }

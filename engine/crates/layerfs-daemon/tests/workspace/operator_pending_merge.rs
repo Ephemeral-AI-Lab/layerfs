@@ -9,7 +9,7 @@ use crate::fixture;
 use layerfs_content::filesystem::PathName;
 use layerfs_daemon::workspace::Service;
 use layerfs_history::{BranchId, ForkRequest, ForkSource, HistoryName, LayerStackId, WorkspaceId};
-use layerfs_protocol::daemon::{CommitControl, Reply, Request, UnmountControl, WorkspaceToken};
+use layerfs_protocol::daemon::{CommitControl, Reply, Request, WorkspaceToken};
 use layerfs_protocol::sdk::{SdkCall, SdkValue};
 use layerfs_vfs::{Operation, Outcome, Position, Time};
 use std::{
@@ -70,10 +70,7 @@ fn released(f: fixture::Fixture, [ours, theirs]: [WorkspaceToken; 2]) {
     for token in [ours, theirs] {
         let closed = f
             .service
-            .execute_control(&Request::Unmount(UnmountControl {
-                token,
-                discard: true,
-            }))
+            .execute_control(&Request::ReleaseUnattached(token))
             .unwrap();
         assert_eq!(closed.reply, Reply::Unmounted(token));
     }

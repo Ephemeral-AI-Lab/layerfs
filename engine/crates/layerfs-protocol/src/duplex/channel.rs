@@ -1,4 +1,5 @@
 //! Independent nonce/record ownership per direction and shared quarantine.
+use super::io::Transfer;
 use super::{io, ChannelError, ChannelResult, ChannelWork, VerifiedPeer, MAX_PLAINTEXT_BYTES};
 use snow::StatelessTransportState;
 use std::{
@@ -13,8 +14,97 @@ use std::{
 struct Shared {
     noise: StatelessTransportState,
     failed: AtomicBool,
+    #[cfg(windows)]
+    cancellable: AtomicBool,
+    #[cfg(windows)]
+    wake: std::sync::Condvar,
+    #[cfg(windows)]
+    waiting: std::sync::Mutex<()>,
 }
+
+#[cfg(windows)]
+struct WindowsSocket<'a> {
+    stream: &'a mut TcpStream,
+    shared: &'a Shared,
+}
+
+#[cfg(windows)]
+impl Transfer for WindowsSocket<'_> {
+    fn transfer(
+        &mut self,
+        attempts: &mut u64,
+        mut part: impl FnMut(&mut TcpStream) -> std::io::Result<usize>,
+    ) -> std::io::Result<usize> {
+        use std::{io::ErrorKind, thread, time::Duration};
+        if !self.shared.cancellable.load(Ordering::Acquire) {
+            return self.stream.transfer(attempts, part);
+        }
+        // Closing a duplicate does not reliably wake a blocking Winsock
+        // receive. Wait only on zero progress, observing the shared fence
+        // before each socket call. A partial transfer belongs to the framer.
+        let mut pause = Duration::ZERO;
+        loop {
+            if self.shared.failed.load(Ordering::Acquire) {
+                return Err(ErrorKind::ConnectionAborted.into());
+            }
+            match self.stream.transfer(attempts, &mut part) {
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if pause.is_zero() {
+                        thread::yield_now();
+                        pause = Duration::from_micros(250);
+                    } else {
+                        self.shared.wait_for_shutdown(pause);
+                        pause = (pause * 2).min(Duration::from_millis(8));
+                    }
+                }
+                result => return result,
+            }
+        }
+    }
+}
+
 impl Shared {
+    // Exactly one caller owns shutdown. Wake both nonblocking directions
+    // on Windows without consuming a caller's thread parking permit.
+    fn begin_shutdown(&self) -> bool {
+        if self.failed.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            // Pair registration with notification so the fence cannot
+            // fall between the last check and entering the timed wait.
+            let _guard = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+            self.wake.notify_all();
+        }
+        true
+    }
+
+    #[cfg(windows)]
+    fn wait_for_shutdown(&self, pause: std::time::Duration) {
+        let guard = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        // The mutex protects only registration. No socket work or frame
+        // state is held under it. The atomic fence remains authoritative.
+        drop(
+            self.wake
+                .wait_timeout_while(guard, pause, |_| !self.failed.load(Ordering::Acquire)),
+        );
+    }
+
+    fn socket<'a>(&'a self, stream: &'a mut TcpStream) -> impl Transfer + 'a {
+        #[cfg(not(windows))]
+        {
+            stream
+        }
+        #[cfg(windows)]
+        {
+            WindowsSocket {
+                stream,
+                shared: self,
+            }
+        }
+    }
+
     fn ready(&self) -> ChannelResult<()> {
         if self.failed.load(Ordering::Acquire) {
             Err(ChannelError::Quarantined)
@@ -26,7 +116,7 @@ impl Shared {
         self.fail_observed(stream, error).0
     }
     fn fail_observed(&self, stream: &TcpStream, error: ChannelError) -> (ChannelError, bool) {
-        if !self.failed.swap(true, Ordering::AcqRel) {
+        if self.begin_shutdown() {
             if let Err(close) = stream.shutdown(Shutdown::Both) {
                 return (
                     ChannelError::CloseFailed {
@@ -53,9 +143,10 @@ pub struct Connection {
     pub handshake_work: ChannelWork,
 }
 impl Connection {
-    /// Creates an independent explicit fence owner before moving directions to
-    /// blocking I/O workers. Shutdown wakes their socket calls; callers still
-    /// join both workers and retain their original partial/error reports.
+    /// Create a fence before moving the directions to separate workers.
+    /// On Windows, prompt cancellation by a duplicate needs clear_io_waits.
+    /// Before that transition the original socket deadlines still apply.
+    /// Callers join both workers and retain partial progress and errors.
     pub fn close_handle(&self) -> ChannelResult<CloseHandle> {
         Ok(CloseHandle {
             stream: self.receive.stream.try_clone()?,
@@ -69,15 +160,27 @@ impl Connection {
     pub fn is_quarantined(&self) -> bool {
         self.receive.shared.ready().is_err()
     }
-    /// Clears explicit handshake I/O waits on the actual shared socket before long-lived operations.
+    /// Clear the handshake wait on each stream that performs the I/O.
+    /// A Winsock duplicate can retain the timeout it had when cloned.
     /// An original policy-change error quarantines/fences this owner once.
     pub fn clear_io_waits(&self) -> ChannelResult<()> {
         self.receive.shared.ready()?;
-        self.receive
+        let changed = self
+            .receive
             .stream
             .set_read_timeout(None)
-            .and_then(|()| self.receive.stream.set_write_timeout(None))
-            .map_err(|error| self.receive.shared.fail(&self.receive.stream, error.into()))
+            .and_then(|()| self.send.stream.set_write_timeout(None));
+        #[cfg(windows)]
+        let changed = changed.and_then(|()| {
+            self.receive.stream.set_nonblocking(true)?;
+            self.send.stream.set_nonblocking(true)?;
+            self.receive
+                .shared
+                .cancellable
+                .store(true, Ordering::Release);
+            Ok(())
+        });
+        changed.map_err(|error| self.receive.shared.fail(&self.receive.stream, error.into()))
     }
     pub(super) fn new(
         stream: TcpStream,
@@ -90,6 +193,12 @@ impl Connection {
         let shared = Arc::new(Shared {
             noise,
             failed: AtomicBool::new(false),
+            #[cfg(windows)]
+            cancellable: AtomicBool::new(false),
+            #[cfg(windows)]
+            wake: std::sync::Condvar::new(),
+            #[cfg(windows)]
+            waiting: std::sync::Mutex::new(()),
         });
         Ok(Self {
             receive: Receiver {
@@ -130,7 +239,7 @@ impl CloseHandle {
     /// Explicitly quarantines and shuts down both directions once. A repeated
     /// close returns Quarantined and never repeats a failed shutdown attempt.
     pub fn close(&self) -> ChannelResult<()> {
-        if self.shared.failed.swap(true, Ordering::AcqRel) {
+        if !self.shared.begin_shutdown() {
             return Err(ChannelError::Quarantined);
         }
         self.stream.shutdown(Shutdown::Both).map_err(Into::into)
@@ -181,7 +290,11 @@ impl Sender {
                 .noise
                 .write_message(self.nonce, plaintext, &mut self.sealed)?;
             self.work.crypto_output_bytes = self.work.crypto_output_bytes.saturating_add(n as u64);
-            io::write_record(&mut self.stream, &self.sealed[..n], &mut self.work)?;
+            io::write_record(
+                self.shared.socket(&mut self.stream),
+                &self.sealed[..n],
+                &mut self.work,
+            )?;
             self.nonce = next;
             self.work.records = self.work.records.saturating_add(1);
             self.work.plaintext_bytes = self
@@ -201,7 +314,7 @@ impl Sender {
     }
     /// Explicitly fences this channel's socket directions once.
     pub fn close(&self) -> ChannelResult<()> {
-        if self.shared.failed.swap(true, Ordering::AcqRel) {
+        if !self.shared.begin_shutdown() {
             return Err(ChannelError::Quarantined);
         }
         self.stream.shutdown(Shutdown::Both).map_err(Into::into)
@@ -231,8 +344,11 @@ impl Receiver {
             let mut byte = [0];
             self.work.zeroed_bytes = self.work.zeroed_bytes.saturating_add(1);
             self.work.stack_window_bytes = self.work.stack_window_bytes.max(1);
-            self.work.io_attempts = self.work.io_attempts.saturating_add(1);
-            let n = match self.stream.read(&mut byte) {
+            let read = self
+                .shared
+                .socket(&mut self.stream)
+                .transfer(&mut self.work.io_attempts, |socket| socket.read(&mut byte));
+            let n = match read {
                 Ok(n) => n,
                 Err(error) => {
                     let (cause, attempted) = self.shared.fail_observed(&self.stream, error.into());
@@ -252,7 +368,7 @@ impl Receiver {
                 return Err(cause);
             }
             phase = super::PeerEndPhase::Fence;
-            if self.shared.failed.swap(true, Ordering::AcqRel) {
+            if !self.shared.begin_shutdown() {
                 return Err(ChannelError::Quarantined);
             }
             fence_attempted = true;
@@ -291,7 +407,7 @@ impl Receiver {
                 .checked_add(1)
                 .ok_or(ChannelError::NonceExhausted)?;
             io::read_record(
-                &mut self.stream,
+                self.shared.socket(&mut self.stream),
                 u16::MAX as usize,
                 &mut self.sealed,
                 &mut self.work,
@@ -325,7 +441,7 @@ impl Receiver {
     /// Explicitly fences both socket directions after a logical protocol refusal.
     /// Already quarantined ownership is not closed/retried a second time.
     pub fn close(&self) -> ChannelResult<()> {
-        if self.shared.failed.swap(true, Ordering::AcqRel) {
+        if !self.shared.begin_shutdown() {
             return Err(ChannelError::Quarantined);
         }
         self.stream.shutdown(Shutdown::Both).map_err(Into::into)

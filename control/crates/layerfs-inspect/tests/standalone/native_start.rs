@@ -13,6 +13,10 @@ use std::path::{Path, PathBuf};
 
 const OURS: &str = "1111111111111111111111111111111111111111";
 const THEIRS: &str = "2222222222222222222222222222222222222222";
+#[cfg(windows)]
+const PROGRAM: &str = "layerfs-service.exe";
+#[cfg(not(windows))]
+const PROGRAM: &str = "layerfs-daemon";
 
 fn folder(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -54,8 +58,7 @@ fn a_native_start_with_a_daemon_of_another_build_names_both_builds_and_the_fix()
         dirty: false,
     };
     // the daemon of the build folder (here named by LAYERFS_BUILD, as a
-    // test binary has no daemon beside it): macOS `bin/layerfs-daemon`,
-    // Linux its bundle's
+    // test binary has no daemon beside it), in bin/ or the Linux bundle
     let build_folder = home.join("build");
     let beside = match cfg!(target_os = "linux") {
         true => build_folder
@@ -63,9 +66,18 @@ fn a_native_start_with_a_daemon_of_another_build_names_both_builds_and_the_fix()
             .join(format!("linux-{}", std::env::consts::ARCH)),
         false => build_folder.join("bin"),
     }
-    .join("layerfs-daemon");
-    daemon(&beside, THEIRS);
+    .join(PROGRAM);
     std::env::set_var("LAYERFS_BUILD", &build_folder);
+    #[cfg(windows)]
+    {
+        // A valid marker under the previous name cannot satisfy discovery.
+        daemon(&beside.with_file_name("layerfs-daemon.exe"), OURS);
+        let absent = HostDaemon::of().unwrap();
+        assert_eq!(absent.path, beside);
+        assert!(!absent.present && absent.stamp.is_none());
+        assert!(absent.missing().contains("`layerfs-service.exe`"));
+    }
+    daemon(&beside, THEIRS);
     // an older home's record that names another daemon: ignored
     let pinned = home.join("old").join("layerfs-daemon");
     daemon(&pinned, OURS);
@@ -97,8 +109,9 @@ fn a_native_start_with_a_daemon_of_another_build_names_both_builds_and_the_fix()
         "{said:?}"
     );
     assert!(
-        said.message
-            .contains("that build folder has to hold this build's `layerfs-daemon`"),
+        said.message.contains(&format!(
+            "that build folder has to hold this build's `{PROGRAM}`"
+        )),
         "{said:?}"
     );
     assert!(!said.message.contains("--daemon"), "{said:?}");

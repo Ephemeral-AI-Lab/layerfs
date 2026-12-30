@@ -1,7 +1,8 @@
 //! The SDK's public surface: the call table, one file per call under its
 //! family (`families/<family>/<call>.rs`: the call's entry and the function
-//! that runs it, one call of a control crate), each family's calls listed in
-//! its `mod.rs`, and the call machinery in `dispatch/` (argument checks,
+//! that runs it, one call of a control crate). Windows selects the smaller
+//! table under `families/windows/`. Each family's `mod.rs` lists its calls.
+//! The call machinery lives in `dispatch/` (argument checks,
 //! folder scope, the one dispatcher, and the forms of an answer and a
 //! refusal; layerfs-project#107, call surface 2.0). Only this crate speaks
 //! the SDK; the control crates' public paths the front ends use are
@@ -17,12 +18,15 @@
 #![deny(missing_docs)]
 
 pub mod dispatch;
+#[cfg_attr(windows, path = "families/windows/mod.rs")]
 mod families;
+#[cfg(unix)]
 pub mod worker;
 
 use dispatch as machinery;
 // the doctors' shared answer (`dispatch/answer/doctor.rs`), which each
 // family's doctor entry names
+#[cfg(unix)]
 use dispatch::answer::doctor;
 
 pub use dispatch::answer::{keys, refusal, shape};
@@ -37,18 +41,23 @@ pub use dispatch::{
 };
 pub use families::families;
 pub use layerfs_home::names;
+#[cfg(windows)]
+pub use layerfs_workspace::route::send::WindowsNfsSession;
 /// The home (`layerfs-home`) and the Store leases, for the front ends and
 /// their tests.
 pub mod home {
     pub use layerfs_home::disk::*;
-    pub use layerfs_home::lock::{entity as entity_lock, flock, home as lock};
+    #[cfg(unix)]
+    pub use layerfs_home::lock::flock;
+    pub use layerfs_home::lock::{entity as entity_lock, home as lock};
     pub use layerfs_home::record::process;
     pub use layerfs_home::secret::saved as secrets;
+    #[cfg(unix)]
     pub use layerfs_store::admin::open::lease;
 }
 /// The worker of machine `name`, started if it does not answer; `None`
 /// when its calls run in this process.
-#[cfg(feature = "machine")]
+#[cfg(all(unix, feature = "machine"))]
 #[doc(hidden)]
 pub fn running(
     home: &std::path::Path,
@@ -60,7 +69,7 @@ pub fn running(
 pub use layerfs_home::reply::events::Stop;
 /// A doctor's statuses and `--fail-on` (layerfs-project#227 §3.2), and the
 /// node kinds whose lists nest its answer, for the front ends.
-pub use layerfs_inspect::doctor::answer::FailOn;
+pub use layerfs_inspect::doctor::verdict::FailOn;
 pub use layerfs_inspect::doctor::verdict::Status;
 pub use layerfs_inspect::node::kind::Kind as NodeKind;
 
@@ -69,10 +78,11 @@ pub use layerfs_inspect::node::kind::Kind as NodeKind;
 pub fn argv(step: &layerfs_inspect::doctor::remedy::Step) -> Option<Vec<String>> {
     dispatch::answer::argv::argv(families(), step)
 }
+#[cfg(unix)]
 pub use layerfs_store::admin::with_users::close_idle;
 /// The Store formats this build writes, per engine, as `layerfs --version
 /// --json` shows them (#804).
-pub use layerfs_store::upgrade::FORMATS;
+pub use layerfs_store::FORMATS;
 
 /// Every call, in table order.
 pub fn calls() -> Vec<CallRef> {
@@ -104,10 +114,10 @@ pub fn is_cancellable(name: &str) -> bool {
 
 /// Whether the last CLI call's deferred `file apply` input was not JSON.
 #[doc(hidden)]
-pub use layerfs_store::admin::host_worker::write::take_input_not_json;
+pub use layerfs_store::admin::input::take_input_not_json;
 /// A write input the CLI has not read yet.
 #[doc(hidden)]
-pub use layerfs_store::admin::host_worker::write::{Input as CliInput, InputKind as CliInputKind};
+pub use layerfs_store::admin::input::{Input as CliInput, InputKind as CliInputKind};
 
 /// Whether the CLI defers the input of write `name` to `project`.
 #[doc(hidden)]

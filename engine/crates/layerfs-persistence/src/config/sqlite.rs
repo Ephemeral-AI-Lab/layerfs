@@ -93,7 +93,9 @@ impl SqliteHandles {
         policy: StoragePolicy,
         history: &HistoryCatalogConfig,
     ) -> Result<Self, PersistenceError> {
-        if !cfg!(any(target_os = "macos", target_os = "linux")) {
+        if !cfg!(any(target_os = "macos", target_os = "linux", windows))
+            || (cfg!(windows) && !matches!(config.sqlite_profile, SqlitePersistenceProfile::Normal))
+        {
             return Err(PersistenceError::BackendUnavailable);
         }
         let policy = policy
@@ -102,7 +104,28 @@ impl SqliteHandles {
         history.check().map_err(|_| PersistenceError::Malformed)?;
         let catalog_id =
             CatalogId::derive(&history.binding_key).map_err(|_| PersistenceError::Malformed)?;
-        OpenOptions::new()
+        #[cfg(windows)]
+        let _directory =
+            layerfs_os::windows_store::Directory::fresh(&config.path).map_err(|_| {
+                PersistenceError::Refused {
+                    status: "expected a fresh private NTFS Store path".into(),
+                }
+            })?;
+        let mut options = OpenOptions::new();
+        #[cfg(windows)]
+        let _file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            options
+                .share_mode(3)
+                .write(true)
+                .create_new(true)
+                .open(&config.path)
+                .map_err(|e| PersistenceError::Refused {
+                    status: e.kind().to_string(),
+                })?
+        };
+        #[cfg(not(windows))]
+        options
             .write(true)
             .create_new(true)
             .open(&config.path)
@@ -132,7 +155,9 @@ impl SqliteHandles {
         binding: &[u8],
         cursor_key: [u8; 32],
     ) -> Result<Self, PersistenceError> {
-        if !cfg!(any(target_os = "macos", target_os = "linux")) {
+        if !cfg!(any(target_os = "macos", target_os = "linux", windows))
+            || (cfg!(windows) && !matches!(config.sqlite_profile, SqlitePersistenceProfile::Normal))
+        {
             return Err(PersistenceError::BackendUnavailable);
         }
         Ok(Self::open(config, binding, cursor_key, true, None)?)
@@ -143,7 +168,9 @@ impl SqliteHandles {
         binding: &[u8],
         cursor_key: [u8; 32],
     ) -> Result<Self, PersistenceError> {
-        if !cfg!(any(target_os = "macos", target_os = "linux")) {
+        if !cfg!(any(target_os = "macos", target_os = "linux", windows))
+            || (cfg!(windows) && !matches!(config.sqlite_profile, SqlitePersistenceProfile::Normal))
+        {
             return Err(PersistenceError::BackendUnavailable);
         }
         Ok(Self::open(config, binding, cursor_key, false, None)?)
@@ -270,6 +297,7 @@ impl SqliteHandles {
                 digest_floor,
                 trace_salt,
                 orphans: Default::default(),
+                holder: None,
                 mark_budget: std::sync::atomic::AtomicU64::new(crate::history::spill::BUDGET_BYTES),
             },
         })

@@ -2,6 +2,8 @@
 //! `commit.get` reads any of them by id or prefix without naming the
 //! Branch; an absent Commit or Branch is refused `NotFound` (their `NoSuch*`
 //! codes fold into it since the call surface 2.0). #533 review, group calls.
+// Commit pagination needs the Unix commit.get, commit.list and file.write calls.
+#![cfg(unix)]
 #[path = "../support/root.rs"]
 mod root;
 use layerfs_api::home;
@@ -148,6 +150,7 @@ fn commit_list_pages_to_the_end_and_an_absent_commit_or_branch_is_not_found() {
         let refused = call(&home, "commit.list", &args);
         assert_eq!(refused.unwrap_err().0, "InvalidInput");
     }
+    check_attempt(&home, &folder, &oldest);
     // by id or a prefix, with no Branch named
     for given in [oldest.as_str(), &oldest[..8], &oldest[..12]] {
         let found = ok(&home, "commit.get", &[p(), ("commit", t(given)), detail()]);
@@ -179,4 +182,53 @@ fn commit_list_pages_to_the_end_and_an_absent_commit_or_branch_is_not_found() {
     assert_eq!(refused.unwrap_err().0, "NotFound");
     std::fs::remove_dir_all(home).unwrap();
     std::fs::remove_dir_all(folder).unwrap();
+}
+
+fn check_attempt(home: &Path, folder: &Path, oldest: &str) {
+    // Recover the key of the first write in this scratch Store after the head moved.
+    let db = rusqlite::Connection::open_with_flags(
+        home::paths::store_file(home, "shop"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let key: String = db
+        .query_row(
+            r#"SELECT lower(hex(attempt)) FROM "commit" WHERE lower(hex(commit_id)) = ?1"#,
+            [oldest],
+            |row| row.get(0),
+        )
+        .unwrap();
+    drop(db);
+    let p = || ("project", t("shop/api"));
+    let attempt = || ("attempt", t(&key));
+    let detail = || ("detail", SdkValue::Bool(true));
+    let get = |args: &[(&str, SdkValue)]| call(home, "commit.get", args);
+    let expected = get(&[p(), ("commit", t(oldest)), detail()]).unwrap();
+    assert_eq!(get(&[p(), attempt(), detail()]).unwrap(), expected);
+    assert!(get(&[p(), attempt(), ("branch", t("fix"))]).is_ok());
+    let wrong = get(&[p(), attempt(), ("branch", t("main"))]).unwrap_err();
+    assert_eq!(wrong.0, "NotFound");
+    ok(
+        home,
+        "project.init",
+        &[
+            ("project", t("shop/other")),
+            ("folder", t(&folder.display().to_string())),
+        ],
+    );
+    let other = get(&[("project", t("shop/other")), attempt()]).unwrap_err();
+    let missing = get(&[p(), ("attempt", t(&"0".repeat(32)))]).unwrap_err();
+    assert_eq!(missing.0, "NotFound");
+    assert_eq!(other, missing);
+    for args in [
+        vec![p()],
+        vec![p(), attempt(), ("commit", t(oldest))],
+        // Malformed keys are rejected before choosing a route to a Store.
+        vec![("project", t("missing/api")), ("attempt", t(""))],
+        vec![p(), ("attempt", t(&key[..31]))],
+        vec![p(), ("attempt", t(&"z".repeat(32)))],
+        vec![p(), ("attempt", t(&"a".repeat(33)))],
+    ] {
+        assert_eq!(get(&args).unwrap_err().0, "InvalidInput");
+    }
 }

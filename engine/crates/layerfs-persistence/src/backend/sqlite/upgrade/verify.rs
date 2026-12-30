@@ -2,7 +2,7 @@
 //! the exact schema, the open-time validation and the touched pages.
 use super::frozen::{self, Row};
 use super::step::error;
-use crate::backend::sqlite::compact::verify::{file_heads_digest, TUPLE_SQL};
+use crate::backend::sqlite::compact::source::{file_heads_digest, TUPLE_SQL};
 use crate::backend::sqlite::schema;
 use crate::upgrade::UpgradeError;
 use crate::{SqliteAcquisitionSchema, SqlitePackLayout};
@@ -251,7 +251,7 @@ fn open_validation(
     Ok(())
 }
 
-/// The engine selection of a schema-3 or 4 `user_version`.
+/// The engine selection of a `user_version`.
 pub(crate) fn selection(user_version: i64) -> (SqlitePackLayout, SqliteAcquisitionSchema) {
     let (acquisition, layout) = frozen::selection(user_version);
     let layout = match layout {

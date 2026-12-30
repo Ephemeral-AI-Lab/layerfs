@@ -2,7 +2,7 @@
 //! Workspace's overlay database, never the base tree from the Store (#508).
 //! State reads call it for every mounted Workspace; walking a large base tree
 //! there cost minutes of Store reads per call and saturated the daemon.
-//! `list_changes` still names the changed paths on request. Normal profile.
+//! Normal profile.
 #![cfg(target_os = "linux")]
 use crate::installed;
 use crate::mounted;
@@ -30,7 +30,7 @@ fn call(harness: &Harness, method: &str, directory: &str) -> SdkValue {
 }
 
 #[test]
-fn storage_reads_no_base_tree_and_changes_are_still_listed() {
+fn storage_reads_no_base_tree() {
     let fixture = installed::Fixture::new(FILES, "storage-reads");
     let opened = open_store_observed(
         fixture.config.clone(),
@@ -70,32 +70,11 @@ fn storage_reads_no_base_tree_and_changes_are_still_listed() {
         "get_storage read the Store"
     );
 
-    let changes = call(
-        &harness,
-        "backend.daemon.workspace.list_changes",
-        &ready.directory,
-    );
-    // The same counter sees a base walk: list_changes still pays one.
+    // The same counter sees a read of an unchanged file.
+    std::fs::read(root.join("file-000002")).unwrap();
     assert!(
         opened.store.work().object_ids > after.object_ids,
-        "list_changes demanded no Store object"
-    );
-    let Some(SdkValue::List(items)) = changes.get("items") else {
-        panic!("{changes:?}");
-    };
-    let listed: Vec<(&str, &str)> = items
-        .iter()
-        .map(|item| {
-            (
-                item.get_text("path").unwrap(),
-                item.get_text("kind").unwrap(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        listed,
-        [("/added.txt", "Added"), ("/file-000001", "Modified")],
-        "{changes:?}"
+        "a file read demanded no Store object"
     );
 
     harness.unmount(&ready);

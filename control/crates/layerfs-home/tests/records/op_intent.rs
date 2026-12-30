@@ -91,9 +91,15 @@ fn an_entity_lock_excludes_a_second_holder_until_dropped() {
 #[test]
 fn op_last_op_and_unowned_clear_ownership_and_build_summary() {
     let op = Op::begin("machine.start", "boot", SdkValue::Null).unwrap();
+    #[cfg(unix)]
     assert!(op.owner_alive());
+    assert!(op.mine());
+    assert!(!op.owner_gone());
     let unowned = op.clone().as_uncertain().unowned();
+    #[cfg(unix)]
     assert!(!unowned.owner_alive());
+    assert!(unowned.owner_gone());
+    assert!(!unowned.mine());
     assert!(unowned.uncertain());
     assert_eq!(unowned.standing(), Standing::Unresolved);
 

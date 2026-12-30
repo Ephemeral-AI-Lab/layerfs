@@ -60,7 +60,7 @@ and setting in a `Spec` and writes every record
 | Finds the bundle | `bundle/linux-<arch>/` beside the `bin/` the running `layerfs` sits in (links resolved), with `bundle.json`; `LAYERFS_BUILD`, an internal setting, names another build folder whose `bundle/linux-<arch>/` it is for a program that sits in no build folder (a `layerfs` with a sealed bundle beside it ignores it); there is no cache place ([where they come from](workers-and-reach.md#where-the-bundle-and-the-host-daemon-come-from)); none is `Unsupported`, naming where it looked and that `tools/linux_bundle.py` seals one; one sealed from another commit than this build's (`source.head`, when the build names its commit) is `Unavailable` | [`bundle.rs`](../../../../control/crates/layerfs-machine/src/setup/bundle.rs) |
 | Host machine's daemon | `host_daemon_place`: on macOS the `layerfs-daemon` beside the running `layerfs` (resolved through links); on Linux the bundle's (its namespaces Sandbox takes the helper beside the daemon); `LAYERFS_DAEMON`, an internal hook, names another. No record chooses it: a `daemon` an older home's record holds is ignored, and `machine update --daemon` is gone | [`bundle.rs`](../../../../control/crates/layerfs-machine/src/setup/bundle.rs), [`deploy.rs`](../../../../control/crates/layerfs-sandbox/src/deploy.rs) |
 | Bundle contents | `layerfs` (guest worker), `layerfs-daemon`, `layerfs-sandbox-helper`, `sandbox-image.tar`, and the Sandbox runtime layer `runtime/` (R5): `lib/` the loader and every library `ldd layerfs-daemon` lists, copied from the daemon's build image, and `bin/` that image's `getent` and Debian's static `bash` and `busybox`; `licenses/` holds the Debian copyright files of each package they come from. `bundle.json` lists every file's sha256 in `files` (so the bundle `hash` covers the runtime) and `sandbox_runtime: {hash, loader, glibc, packages}`; `seal` refuses a library `ldd` lists that it did not copy | [`tools/linux_bundle.py`](../../../../tools/linux_bundle.py), [Sandboxes: backends](../sandboxes/backends.md) |
-| Reaches a running machine | worker client, PostgreSQL `reach`, daemon `forward` | [Workers and reach](workers-and-reach.md) |
+| Reaches a running machine | worker client, PostgreSQL `reach` | [Workers and reach](workers-and-reach.md) |
 
 ### Platforms and profiles
 
@@ -97,7 +97,6 @@ The per-platform values are in [Platforms](platforms.md).
    provider_state(spec)             -> State   no worker or guest contact
    status(spec)                     -> Status  starts nothing
    loopback(spec)                   -> Loopback  Shared, or Apart(this host)
-   forward(spec, guest_port)        -> Forward
 ```
 
 | Public call (`setup/calls.rs`) | Checks first | Then |
@@ -106,7 +105,6 @@ The per-platform values are in [Platforms](platforms.md).
 | `stop`, `remove`, `status` | `validate` (`InUse` is the caller's check) | the adapter |
 | `status_within`, `provider_within` | as `status` | every command killed with its process group at the deadline, answered `Unknown` |
 | `reach`, `loopback_hint` | `validate` | `reach::dial` with the adapter's `loopback`: the URL as given or a refusal; the hint a dial that made no connection adds on an `Apart` machine when the URL names a host by name; nothing runs and no message holds the URL ([Reach](workers-and-reach.md#reach-reachrs)) |
-| `forward`, `forward_close` | `validate`; port 0 is `InvalidInput` | the adapter; close ends only a pid whose command line still names the port |
 | `load_image`, `cached_image` | `validate`; `docker` only | `docker load -i`, answers `sha256:<64 hex>` |
 | `copy_in`, `copy_out` | `validate`; the platform's `guest` | one `tar` stream in, `cat` out to a new 0600 file |
 
@@ -148,6 +146,28 @@ through `with_worker`, where running with no worker hello is `broken`
 | No Sandbox command can create a user namespace: VM guests set `user.max_user_namespaces=0` and read it back; every namespaces command runs under a seccomp filter (the docker worker relies on the filter alone) | [`setup/worker.rs`](../../../../control/crates/layerfs-machine/src/setup/worker.rs), [`seccomp.rs`](../../../../control/crates/layerfs-sandbox/src/backend/namespaces/seccomp.rs) |
 | A removed platform's record (`firecracker`, `microsandbox`, `ssh`) is shown, refused `Unsupported`, and `machine.remove` removes only its record | [`machine.rs`](../../../../control/crates/layerfs-machine/src/record/machine.rs) `removed`, [`removed.rs`](../../../../control/crates/layerfs-machine/src/table/removed.rs) |
 
+### Windows records and host placement
+
+The Windows build reads the same platform profiles and support table as
+other hosts. Profile data can be inspected independently of a driver. The
+Unix provider lifecycle, socket probing, image preparation and guest setup
+are not built for Windows. The host profile describes a worker on Windows. Home has no built-in host
+machine there. A missing Unix host record stays missing, Docker remains the
+only built-in name, and the native NFS experiment grants no Sandbox support.
+The [in-process selection](../../../../control/crates/layerfs-machine/src/route/runs_here.rs)
+uses the host profile's executor. A Windows caller finds the matching
+`layerfs-service.exe` beside its CLI or in the selected build's `bin`
+directory. [Host placement](../../../../control/crates/layerfs-machine/src/setup/bundle.rs)
+selects that name even when only an old executable is present. In that
+case `home.get` reports the service missing. The [controller](../../api/sdk/windows-nfs.md)
+owns foreground startup.
+
+The [machine record](../../../../control/crates/layerfs-machine/src/record/machine.rs)
+requires positive evidence that a start or stop owner is gone before treating
+the operation as stale. An unknown Windows owner blocks removal as well as
+ordinary admission. The record-only status is broken with reason unresolved
+and no suggested destructive fix. A verified live owner still reports Busy.
+
 ## Limits and failures
 
 | Limit or failure | Value or error | Source |
@@ -172,7 +192,7 @@ scripts on `Spec.tools.path` that log and refuse): no VM, Engine or root.
 
 | Test or example | Command | Platform | Shows |
 | --- | --- | --- | --- |
-| `layerfs-sandbox/tests/runtime/platform_conformance.rs` | `cargo +1.85.1 test --locked -p layerfs-sandbox --test runtime platform_conformance` | macOS, Linux | over `Platform::ALL`: profile against the support rows and `SUPPORT.json`; each lifecycle call through its tool or fixed refusal; `reach`, `forward`; options against `Spec::validate` |
+| `layerfs-sandbox/tests/runtime/platform_conformance.rs` | `cargo +1.85.1 test --locked -p layerfs-sandbox --test runtime platform_conformance` | macOS, Linux | over `Platform::ALL`: profile against the support rows and `SUPPORT.json`; each lifecycle call through its tool or fixed refusal; `reach`; options against `Spec::validate` |
 | `layerfs-machine/tests/platform/adapter.rs` | `cargo +1.85.1 test --locked -p layerfs-machine --features machine --test platform adapter` | macOS, Linux | built-in machines refuse create and remove before any tool runs |
 | `layerfs-machine/tests/table/platform.rs` | `cargo +1.85.1 test --locked -p layerfs-machine --features machine --test table platform` | macOS, Linux | names, backend, route, bind and options per platform and host |
 | `layerfs-machine/tests/bundle_preflight.rs` | `cargo +1.85.1 test --locked -p layerfs-machine --features machine --test bundle_preflight` | macOS, Linux | a bad bundle is refused before any effect |
@@ -183,4 +203,4 @@ scripts on `Spec.tools.path` that log and refuse): no VM, Engine or root.
 | Page | What it covers |
 | --- | --- |
 | [Platforms](platforms.md) | `host`, `docker`, `apple-container`, `lima`; the support table, `SUPPORT.json`, removed platforms and adding a platform |
-| [Workers and reach](workers-and-reach.md) | Worker setup and protocol, the worker server, PostgreSQL `reach` and daemon forwards |
+| [Workers and reach](workers-and-reach.md) | Worker setup and protocol, the worker server and PostgreSQL `reach` |

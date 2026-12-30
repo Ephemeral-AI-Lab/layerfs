@@ -1,3 +1,5 @@
+// These fixtures exercise host-tree import through the Unix API.
+#![cfg(unix)]
 mod close;
 mod install;
 #[path = "../support/root.rs"]

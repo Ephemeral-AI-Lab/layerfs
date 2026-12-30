@@ -8,6 +8,7 @@
 //! SQLite Store file under a file name; LayerFS never opens SQLite over the
 //! network. Each request is sent once; nothing is resent after an uncertain
 //! outcome.
+pub(crate) mod guard;
 pub mod heads;
 pub mod link;
 pub mod list;

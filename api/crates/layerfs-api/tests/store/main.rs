@@ -1,3 +1,5 @@
+// These tests exercise Unix Store administration and worker lifetimes.
+#![cfg(unix)]
 mod doctor_busy;
 mod doctor_read_only;
 mod family;

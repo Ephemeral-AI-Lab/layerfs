@@ -13,6 +13,8 @@ use {
 pub(crate) struct Writer {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     lock: Flock<File>,
+    #[cfg(windows)]
+    lock: layerfs_os::windows_store::Writer,
 }
 
 impl Writer {
@@ -37,6 +39,14 @@ impl Writer {
             began.elapsed(),
         );
         waited
+    }
+
+    #[cfg(windows)]
+    fn windows(path: &Path, wait: bool) -> Result<Option<Self>, BackendError> {
+        layerfs_os::windows_store::Store::open(path)
+            .and_then(|file| file.writer(wait))
+            .map(|held| held.map(|lock| Self { lock }))
+            .map_err(|_| BackendError::Integrity)
     }
 
     fn lock(path: &Path) -> Result<Self, BackendError> {
@@ -74,7 +84,11 @@ impl Writer {
                 Err(_) => Err(BackendError::Integrity),
             }
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(windows)]
+        {
+            Self::windows(path, true)?.ok_or(BackendError::Integrity)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             let _ = path;
             Err(BackendError::Integrity)
@@ -109,7 +123,11 @@ impl Writer {
                 Err(_) => Err(BackendError::Integrity),
             }
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(windows)]
+        {
+            Self::windows(path, false)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             // As `acquire`: no advisory lane on these platforms.
             Self::lock(path).map(Some)
@@ -127,7 +145,11 @@ impl Writer {
                 Err((lock, _)) => Err(Self { lock }),
             }
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(windows)]
+        {
+            self.lock.release().map_err(|lock| Self { lock })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             Ok(())
         }

@@ -1,10 +1,12 @@
 //! Record writes in the home from several threads at once (#533 review
 //! P1-11): each write has its own temporary file, the home lock is taken
-//! again at once by the thread that holds it, and concurrent first calls
-//! on a fresh home all succeed.
+//! again at once by the thread that holds it. A competing thread waits
+//! on Unix. Windows returns a sharing conflict without waiting.
 #[path = "../support/root.rs"]
 mod root;
-use layerfs_api::home::{self, lock, paths, read_record, write_record};
+#[cfg(unix)]
+use layerfs_api::home::{self, paths};
+use layerfs_api::home::{lock, read_record, write_record};
 use layerfs_protocol::sdk::SdkValue;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Barrier};
@@ -65,6 +67,7 @@ fn one_record_written_by_many_threads_at_once() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn the_holding_thread_takes_the_home_lock_again_at_once() {
     let home = tempdir("lock");
@@ -89,6 +92,7 @@ fn the_holding_thread_takes_the_home_lock_again_at_once() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn first_calls_on_a_fresh_home_from_several_threads() {
     let root = tempdir("fresh");
@@ -135,4 +139,30 @@ fn first_calls_on_a_fresh_home_from_several_threads() {
         }
     }
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_keeps_the_exclusive_open_until_the_last_nested_guard_drops() {
+    fn another_thread(home: &Path) -> Result<(), layerfs_protocol::sdk::SdkRefusal> {
+        let home = home.to_owned();
+        let (sent, got) = mpsc::channel();
+        let other = std::thread::spawn(move || {
+            sent.send(lock::take(&home).map(drop)).unwrap();
+        });
+        let result = got.recv_timeout(Duration::from_secs(3)).unwrap();
+        other.join().unwrap();
+        result
+    }
+
+    let home = tempdir("lock");
+    let outer = lock::take(&home).unwrap();
+    let inner = lock::take(&home).expect("the same thread takes it again");
+    drop(inner);
+    let conflict = another_thread(&home).unwrap_err();
+    assert_eq!(conflict.code, "Unavailable");
+    assert_eq!(conflict.message, "Windows home is locked");
+    drop(outer);
+    another_thread(&home).unwrap();
+    std::fs::remove_dir_all(home).unwrap();
 }

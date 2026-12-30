@@ -33,7 +33,7 @@ fn version_identifies_source_and_features_without_a_home() {
     );
     assert_eq!(
         features.contains(&SdkValue::text("sandbox-runtime")),
-        layerfs_os::runtime::LOADER.is_some()
+        cfg!(unix) && layerfs_os::runtime::LOADER.is_some()
     );
     // the Store formats this build writes (#804 §2)
     assert_eq!(
@@ -61,9 +61,12 @@ fn capabilities_include_the_table_and_cli_only_commands() {
     assert!(commands
         .iter()
         .all(|c| !c.get_text("name").unwrap_or("").starts_with("doctor")));
-    assert!(commands
-        .iter()
-        .any(|c| c.get_text("name") == Some("worker")));
+    assert_eq!(
+        commands
+            .iter()
+            .any(|c| c.get_text("name") == Some("worker")),
+        cfg!(unix)
+    );
     let Some(SdkValue::List(switches)) = value.get("switches") else {
         panic!("switches list");
     };
@@ -107,6 +110,7 @@ fn invalid_discovery_options_are_usage_errors() {
     std::fs::remove_dir(home.parent().unwrap()).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn explicit_force_options_are_discoverable_alongside_existing_integration_calls() {
     let home = tempdir("force-capabilities").join("missing");
@@ -167,18 +171,22 @@ fn help_json_never_calls_a_required_option_optional() {
             }
         }
     }
-    let edit = (calls.iter())
-        .find(|call| {
-            call.get_text("family") == Some("file") && call.get_text("call") == Some("edit")
-        })
+    #[cfg(unix)]
+    let (family, name, option) = ("file", "edit", "old_string");
+    #[cfg(windows)]
+    let (family, name, option) = ("workspace", "mount", "host");
+    let call = calls
+        .iter()
+        .find(|call| call.get_text("family") == Some(family) && call.get_text("call") == Some(name))
         .unwrap();
-    let Some(SdkValue::List(options)) = edit.get("options") else {
-        panic!("{edit:?}");
+    let Some(SdkValue::List(options)) = call.get("options") else {
+        panic!("{call:?}");
     };
-    let old = (options.iter())
-        .find(|option| option.get_text("name") == Some("old_string"))
+    let arg = options
+        .iter()
+        .find(|arg| arg.get_text("name") == Some(option))
         .unwrap();
-    assert_eq!(old.get("required"), Some(&SdkValue::Bool(true)));
+    assert_eq!(arg.get("required"), Some(&SdkValue::Bool(true)));
     assert!(required > 0);
     assert!(!home.exists());
     std::fs::remove_dir(home.parent().unwrap()).unwrap();

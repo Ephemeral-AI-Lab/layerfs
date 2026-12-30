@@ -14,7 +14,7 @@ pub struct OperationFailure {
 }
 /// Distinct original failure boundaries of one facade operation.
 // Clippy cannot size the recursive `Reply` (a traced answer boxes its inner
-// reply), so it compares `Remote` with `Retained` alone; measured, `Reply`
+// reply), so it compares `Remote` with `Exchange` alone; measured, `Reply`
 // is the largest variant and the spread is within the lint's bound.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
@@ -23,8 +23,6 @@ pub enum OperationCause {
     Exchange(Box<ControlFailure>),
     /// Original correlated daemon refusal; the channel may remain usable.
     Remote(ControlRefusal),
-    /// A terminal operation stopped after effects; the daemon keeps its custody.
-    Retained(Box<layerfs_protocol::daemon::TeardownCustody>),
     /// Original correlated reply that cannot supply the selected typed result.
     Unexpected(Reply),
 }
@@ -51,7 +49,7 @@ pub fn exchange_traced(
     };
     settled(request, reply).map(|reply| (reply, telemetry))
 }
-/// The reply `request` was answered with, unless it refuses or retains it.
+/// The reply `request` was answered with, unless it refuses it.
 fn settled(
     request: Request,
     reply: Result<Reply, Box<ControlFailure>>,
@@ -67,10 +65,6 @@ fn settled(
             request,
             cause: OperationCause::Remote(cause),
         })),
-        Reply::Retained(custody) => Err(Box::new(OperationFailure {
-            request,
-            cause: OperationCause::Retained(custody),
-        })),
         other => Ok(other),
     }
 }
@@ -83,13 +77,12 @@ impl OperationFailure {
     }
     /// The request was sent and no answer settles what it did, so its
     /// outcome is not known: an exchange that stopped after sending began,
-    /// or an answer this call does not expect. A daemon refusal or a
-    /// retained teardown is a known answer.
+    /// or an answer this call does not expect. A daemon refusal is a known answer.
     pub fn attempted(&self) -> bool {
         match &self.cause {
             OperationCause::Exchange(exchange) => exchange.attempted,
             OperationCause::Unexpected(_) => true,
-            OperationCause::Remote(_) | OperationCause::Retained(_) => false,
+            OperationCause::Remote(_) => false,
         }
     }
 }
@@ -99,11 +92,6 @@ impl fmt::Display for OperationFailure {
         match &self.cause {
             OperationCause::Exchange(exchange) => write!(f, "{exchange}"),
             OperationCause::Remote(refused) => f.write_str(&refused.detail),
-            OperationCause::Retained(custody) => write!(
-                f,
-                "the Sandbox's daemon stopped the teardown at its {} step and keeps it",
-                crate::route::daemon::refusal::stage_text(custody.stage)
-            ),
             OperationCause::Unexpected(_) => write!(
                 f,
                 "the Sandbox's daemon answered something this call does not expect; {}",

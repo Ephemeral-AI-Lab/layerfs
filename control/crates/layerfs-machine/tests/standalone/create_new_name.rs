@@ -67,7 +67,7 @@ case "$1" in
   list) [ -f '{root}/made' ] && printf 'Stopped\t{root}/vm\n' ;;
   disk) ;;
   create) cat > /dev/null; stat -f %i '{root}/home/machine/dev/start.lock' > '{root}/inode'
-    [ -e '{root}/home/machine/dev/forward.log' ] && touch '{root}/forward-kept'
+    [ -e '{root}/home/machine/dev/retained.log' ] && touch '{root}/retained-kept'
     [ -f '{root}/keep' ] && touch '{root}/made'; echo 'stand-in create' >&2; exit 1 ;;
   delete) rm -f '{root}/made' ;;
   start) echo 'stand-in start' >&2; exit 1 ;;
@@ -224,7 +224,7 @@ exit 0
             ("op", op),
         ];
         disk::write_record(&paths::machine_record(&h, "dev"), &SdkValue::map(fields)).unwrap();
-        fs::write(folder.join("forward.log"), b"old").unwrap();
+        fs::write(folder.join("retained.log"), b"old").unwrap();
     };
     dead(false);
     fs::write(folder.join("start.lock"), b"").unwrap();
@@ -242,7 +242,7 @@ exit 0
         "the lock file was replaced"
     );
     assert!(
-        !root.join("forward-kept").exists(),
+        !root.join("retained-kept").exists(),
         "the takeover kept the old folder's files"
     );
     assert!(!folder.exists(), "a failed takeover left the folder");

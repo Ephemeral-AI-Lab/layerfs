@@ -43,23 +43,34 @@ was merged in, is the **final checks**: the evidence lists every
 `workspace exec` on a mount of `<task>` after the last change to
 `<task>`. A fix after the gate is a change: gate again.
 
-What the final checks run is the evidence your tier asks for
+When `skills/`, `.agents/skills/` or `.claude/skills/` changes, run
+`python3 tools/sync_skill_formats.py --check` by hand in the task Workspace
+so both mirrors ship the same instructions. Also run the checks your tier asks for
 ([review policy](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/policy/code-review.md#evidence-the-author-reports)),
-nothing more: formatting, the product boundary guard, the tests of a changed
-tool, and a Linux mount proof when a mount can reach the change (write
-`NOT_RUN` with the reason if you cannot run it). For a Rust change it is also the repository's one build shape
+including formatting, the product boundary guard, the tests of a changed
+tool, and the Linux mount proof: always at P0 to P2, at P3 when Rust changed
+(write `NOT_RUN` with the reason if you cannot run it). For a Rust change it is also the repository's one build shape
 over the warm build of `main`
 ([Rust example](../../develop-in-layerfs/examples/rust-layerfs.md#a-task)):
-the clippy line on the whole workspace, never narrowed, then the test
-executables the change reaches, built with `cargo +1.85.1 test --locked
---workspace --test <name> --no-run` (or `--lib`, `--bin <name>`), never with
-`-p`, each run under 120 s. Say in the pull request which tests you did not
-run. A small fix costs the files it rebuilds, not a fresh target: no git
-worktree, no new target per commit compared, no source copy next to the
-evidence.
+run Clippy on the whole workspace, then run
+`python3 tools/run_tests.py default`, once, without and with `--mount` (with Docker,
+`python3 tools/test_container.py default` does both, adds the fault switches when the
+change reaches them, and sets up what they need): every test but the load tests
+([three tiers](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/develop/test-speed.md#1-three-tiers)).
+The run must end in PASS. INCOMPLETE is no pass: run what it names where it can run, or
+say in the pull request why it did not. While you work, `run_tests.py quick` after each
+edit is enough. Say in the pull request which tests did not run; the command lists them.
+
+Reuse the warm build of `main` across comparisons so only changed inputs
+rebuild. Keep the workspace flags intact. Narrowing with `-p` or starting a
+fresh target per commit loses that reuse. Run final checks on `<task>` and
+hash the mounted `<task>-pub` tree so the evidence covers what ships.
+People and agents must never create or use Git worktrees or develop in
+separate clones or source copies. Those edits bypass the task Branch.
 
 Stop after step 6. The pull request continues below, with the evidence;
-never publish `<task>-pub` to `main`.
+never publish `<task>-pub` to `main`. Only a sync of the upstream merge
+advances `main`.
 
 ## Make the evidence
 
@@ -141,7 +152,9 @@ check reads only the head commit. A small conflict with a newer `main` needs
 no round of yours when maintainers may push to your branch: they solve it when
 landing the change.
 
-1. **Fix it on `<task>`** under the same tag, and run the final checks again.
+1. **Fix it on `<task>`** under the same tag, and run the
+   [checks the fix reaches](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/develop/test-speed.md#what-holds-a-merge) again.
+   Name the earlier full round, and the commit it ran on, under Tests.
 2. **Deliver to `<task>-pub-2`** (then `-3`, never the old one), as
    develop-in-layerfs [review rounds](../../develop-in-layerfs/references/deliver.md#review-rounds-and-newer-main)
    steps 1 and 2 show. Take a new `U` if you synced `main`.
@@ -159,8 +172,8 @@ landing the change.
    git -C <dir> merge -s ours -F <scratch>/commit.txt FETCH_HEAD || exit
    ```
 
-4. **[Agent review](../../maintain-layerfs/agent-review.md#start-one) of the new head,** at
-   least of what changed. Replace the report and the evidence block in the
+4. **[Agent review](../../maintain-layerfs/agent-review.md#start-one) of the new head:** the
+   same reviewer reads what changed. Replace the report and the evidence block in the
    body, and show both to the person.
 5. **On their yes,** push `HEAD` to the same branch, `workspace commit` and
    unmount `<task>-pub-2`, and update the body with

@@ -1,10 +1,17 @@
 //! `apple-container` (Apple's `container` CLI; Apple silicon, macOS only).
+#[cfg(unix)]
 mod adapter;
+#[cfg(unix)]
 pub(crate) mod lifecycle;
 mod profile;
+#[cfg(unix)]
 pub(crate) mod status;
+#[cfg(unix)]
 pub(crate) use adapter::ADAPTER;
+#[cfg(unix)]
 pub(crate) use lifecycle::{create, remove};
+#[cfg(unix)]
 pub(crate) use lifecycle::{start, stop};
 pub(crate) use profile::PROFILE;
+#[cfg(unix)]
 pub(crate) use status::{guest, status};

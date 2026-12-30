@@ -1,3 +1,5 @@
+// Exercises the Unix worker server and its Store operations.
+#![cfg(unix)]
 mod doctor_sandbox;
 mod get_live;
 mod local_root_modes;
@@ -5,6 +7,8 @@ mod project_delete;
 mod project_unrecorded;
 #[path = "../support/root.rs"]
 mod root;
+#[path = "../../../../../control/crates/layerfs-machine/tests/support/shortened.rs"]
+mod shortened;
 mod store_compact;
 mod store_doctor;
 mod store_repair;

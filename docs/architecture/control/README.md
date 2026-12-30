@@ -76,7 +76,7 @@ machine's worker, or in a Sandbox's daemon.
 
 | Call | Caller's process | Machine's worker (when the Store's or Sandbox's machine is not local) | Sandbox daemon | Source |
 | --- | --- | --- | --- | --- |
-| `branch.*`, `commit.*`, `file.*` on a PostgreSQL Store | all of it: URL from the record, password resolved now, under the Store's lease; except the CLI's bounded reads, file writes and metadata writes on a Store whose record holds a `login_revision`, which go to the host worker's held sessions (#819 P-B, layerfs-project#274; every pre-send direct fallback emits a `worker.route` trace event and reason counter in `host_worker::read::route_counts()`, layerfs-project#290 R1; the lists are in [Host worker bootstrap](#host-worker-bootstrap)) | — | — | [`call.rs`](../../../control/crates/layerfs-store/src/admin/route/call.rs), [`postgresql.rs`](../../../control/crates/layerfs-store/src/admin/host_worker/postgresql.rs) |
+| `branch.*`, `commit.*`, `file.*` on a PostgreSQL Store | all of it: URL from the record, password resolved now, under the Store's lease; except the CLI's bounded reads, file writes and metadata writes on a Store whose record holds a `login_revision`, which go to the host worker's held sessions (#819 P-B, layerfs-project#274; every pre-send direct fallback emits a `worker.route` trace event with its reason, layerfs-project#290 R1; the lists are in [Host worker bootstrap](#host-worker-bootstrap)) | — | — | [`call.rs`](../../../control/crates/layerfs-store/src/admin/route/call.rs), [`postgresql.rs`](../../../control/crates/layerfs-store/src/admin/host_worker/postgresql.rs) |
 | the same on a sqlite Store, machine local | all of it, on `store/<s>/store.sqlite` | — | — | [`executor.rs`](../../../control/crates/layerfs-store/src/admin/route/executor.rs) |
 | the same on a sqlite Store, other machine | holds the lease, sends the record | `store.call`: opens `<root>/store/<s>/store.sqlite`, holds the lease there | — | `place.rs`, [`serve.rs`](../../../api/crates/layerfs-api/src/worker/serve.rs) |
 | `project.init` | checks; walks and copies the folder | `project.stage` (parts), then `project.init` | — | [`init/run.rs`](../../../control/crates/layerfs-store/src/data/project/init/run.rs), [`init/send.rs`](../../../control/crates/layerfs-store/src/data/project/init/send.rs) |
@@ -90,18 +90,17 @@ machine's worker, or in a Sandbox's daemon.
 | `store.attach` | records; the Store's address and login are dialled here for a locally executing machine | `store.reach`: the machine's check | — | [`src/admin/with_users.rs`](../../../control/crates/layerfs-store/src/admin/with_users.rs) |
 | `backup.create` | uploads to the bucket | `store.file` `stage`, `read`, `unstage` | — | [`jobs/create.rs`](../../../control/crates/layerfs-store/src/backup/jobs/create.rs) |
 | `machine.*`, `store.create`, `store.connect`, `store.disconnect`, `store.detach`, `backup.connect`, `backup.disconnect`, `backup.list`, `backup.restore` | all of it | — | — | [Machines](machines/README.md), [Backups](backups/README.md) |
-| `sandbox.create`, `sandbox.remove` | records, intent | `sandbox.host` with the internal host ops `sandbox.create` and `sandbox.close` (the worker runs the same host code on its own `linux-host`) | started, stopped | [`send.rs`](../../../control/crates/layerfs-sandbox/src/route/machine/send.rs), [`remove.rs`](../../../control/crates/layerfs-sandbox/src/lifecycle/remove.rs), [`machine/call.rs`](../../../control/crates/layerfs-sandbox/src/route/machine/call.rs) |
-| `workspace.mount`, `commit`, `unmount`, `status` on a forwarded Sandbox | dials the daemon directly | — | serves it | [`direct.rs`](../../../control/crates/layerfs-sandbox/src/route/direct.rs) |
-| the same, not forwarded | — (local machine: dials the daemon) | `sandbox.host`; the worker dials the daemon | serves it | `route.rs` |
-| `workspace.exec` | checks the directory; keeps the command's record when forwarded (route `machine:<name>`) | runs `bash -c` through the Sandbox runtime (always the machine) | — | [`exec/call.rs`](../../../control/crates/layerfs-workspace/src/exec/call.rs) |
-| `workspace.cancel` (`--exec E` for one command) | where the record is: here when forwarded (then rides `sandbox.host`) | else here; an unreached worker answers `{outcome: "unknown"}`, nothing changed | — | `workspace/exec.rs`, [`exec/settle.rs`](../../../control/crates/layerfs-sandbox/src/exec/settle.rs) |
+| `sandbox.create`, `sandbox.remove` | records and folder guard | `sandbox.host` with the internal host ops `sandbox.create` and `sandbox.close` (the worker runs the same host code on its own `linux-host`) | started, stopped | [`send.rs`](../../../control/crates/layerfs-sandbox/src/route/machine/send.rs), [`remove.rs`](../../../control/crates/layerfs-sandbox/src/lifecycle/remove.rs), [`machine/call.rs`](../../../control/crates/layerfs-sandbox/src/route/machine/call.rs) |
+| `workspace.mount`, `commit`, `unmount`, `status` | — (local machine: dials the daemon) | `sandbox.host`; the worker dials the daemon | serves it | `route.rs` |
+| `workspace.exec` | sends the command | runs `bash -c` through the Sandbox runtime (always the machine) | — | [`exec/call.rs`](../../../control/crates/layerfs-workspace/src/exec/call.rs) |
+| `workspace.cancel` (`--exec E` for one command) | where the record is | an unreached worker answers `{outcome: "unknown"}`, nothing changed | — | `workspace/exec.rs`, [`exec/settle.rs`](../../../control/crates/layerfs-sandbox/src/exec/settle.rs) |
 
 | Platform | sqlite Store calls on macOS / Linux / Windows | Workspace calls skip the worker? | Source |
 | --- | --- | --- | --- |
 | `host` | caller / caller / worker | yes (the daemon is on this host) | [`host/profile.rs`](../../../control/crates/layerfs-machine/src/platform/host/profile.rs) |
 | `docker` | worker / worker / — | no: ports publish only at container start | [`docker/adapter.rs`](../../../control/crates/layerfs-machine/src/platform/docker/adapter.rs) |
 | `apple-container` | worker / — / — | no: ports publish only at create | [`apple_container/adapter.rs`](../../../control/crates/layerfs-machine/src/platform/apple_container/adapter.rs) |
-| `lima` | worker / — / — | yes: an `ssh -L` forward | [`lima/adapter.rs`](../../../control/crates/layerfs-machine/src/platform/lima/adapter.rs) |
+| `lima` | worker / — / — | no | [`lima/adapter.rs`](../../../control/crates/layerfs-machine/src/platform/lima/adapter.rs) |
 
 The machine whose calls run in this process
 ([`layerfs_machine::in_process`](../../../control/crates/layerfs-machine/src/route/runs_here.rs):
@@ -110,7 +109,7 @@ macOS and Linux, none on Windows) is where a sqlite Store goes when
 `store create` names no machine, one end of every `store move`, and the
 machine a `backup restore` installs on; on a host with none those refuse
 `Unsupported`. This computer is never a machine: see
-[Platforms](machines/platforms.md#host-platformshost).
+[Platforms](machines/platforms.md#host-platformhost).
 
 `plan` reads no worker record and dials nothing; the first worker call
 dials `machine/<m>/worker.json` and a worker not recorded or not answering
@@ -119,8 +118,7 @@ is `Unavailable`, naming `layerfs machine start`. A build without the
 local and every other machine a worker. The daemon serves no Store calls:
 a mount's caller reads no Store (the daemon finds the Branch by name), and
 a status's head read takes the Store's own route
-([`executor.rs`](../../../control/crates/layerfs-store/src/admin/route/executor.rs),
-[`direct.rs`](../../../control/crates/layerfs-sandbox/src/route/direct.rs)).
+([`executor.rs`](../../../control/crates/layerfs-store/src/admin/route/executor.rs)).
 Store calls in a process pass the engine's kernel guard
 ([Stores and projects](stores-and-projects/README.md#invariants)). The
 worker and daemon wire records are in [Bridge](../engine/bridge/README.md)
@@ -177,6 +175,10 @@ The idle drain starts after 60 seconds without an admitted call, checked every
 five seconds. Connections that never submit an authenticated operation leave
 the idle deadline unchanged.
 
+The Store method's access classification selects either the read or the
+write route. Each route checks its own host worker allowlist. A read that
+falls back to direct execution skips the write route.
+
 The CLI can route bounded local SQLite reads to the host worker after
 argument and scope checks: `file.read`, `file.stat`, `file.list`,
 `file.glob`, `file.grep`, `file.history`, `file.blame`, `commit.get`,
@@ -211,14 +213,18 @@ one `store.write` request each (S2.2). For `file write` and an unscoped
 `file apply`, the CLI opens its stdin or `--from` input but leaves it unread
 when the Store looks eligible. At the call boundary an eligible call
 streams that input in bounded frames, and any other call reads it whole
-and runs directly, as before. A single-change write sends one request
+and runs directly, as before. Both paths translate each apply change in
+place, reusing its field list and key buffers. A borrowed request first
+copies the fields once. A single-change write sends one request
 frame when it fits 64 KiB, and otherwise runs directly. The worker
 commits only after it has read the input's end frame. A failure before the
 caller has written that frame commits nothing and is a definite refusal
 (the worker's own, when it refused early). After it, a lost or invalid
 answer is `Unknown` with the request ID. An engine-uncertain outcome and
 an answer the worker could not deliver are kept under
-`machine/<host>/retained/` and reported by `machine.worker.retained`.
+`machine/<host>/retained/`. The [doctor tree](doctor/README.md) omits
+the host worker. For a file mutation sent through that worker, check the
+[Commit attempt](machines/workers-and-reach.md) using the request ID.
 SDK calls, PostgreSQL writes and guest Stores use their existing routes.
 The non-streaming metadata writes `branch.fork`, `branch.remove`,
 `branch.merge`, `branch.publish` and `project.hide_path` go to the worker

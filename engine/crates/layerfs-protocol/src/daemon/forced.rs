@@ -9,6 +9,15 @@ use crate::{
     wire::{Reader, Writer},
 };
 use layerfs_history::CommitOutcome;
+
+/// A revoked generation for which no detach has yet been admitted.
+/// Valid only on Status for the same daemon and token with activity Closing.
+pub const REVOKED_BEFORE_DETACH: &str = "Workspace revoked before detach";
+/// Kernel teardown and reader close finished, but the Store refused the intent release.
+pub const RELEASE_PENDING: &str = "Workspace revoked; Store release refused";
+/// The daemon retained the mount after a definite refusal. Only detach may repeat.
+pub const DETACH_RETRYABLE: &str = "Workspace revoked; detach refused and retryable";
+
 /// Result of the one abort write on the connection's own control.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -20,18 +29,12 @@ pub enum AbortDisposition {
     /// The write returned an error; nothing further was attempted.
     Failed = 3,
 }
-/// Result of the one plain detach that follows a complete local drain.
+/// Wire evidence on completed forced teardown. Tags 1, 3 and 4 are retired.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum DetachDisposition {
-    /// The local drain did not hold, so no detach was attempted.
-    NotAttempted = 1,
     /// Kernel detach is known.
     Detached = 2,
-    /// The kernel kept the aborted mount for an external reference.
-    Busy = 3,
-    /// The detach returned another error; the mount state is not established.
-    Failed = 4,
 }
 /// Commit custody copied at forced admission; never settled by a later read.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -48,7 +51,7 @@ pub enum CommitKnowledge {
 pub struct ForcedFacts {
     /// The abort write.
     pub abort: AbortDisposition,
-    /// The detach attempt.
+    /// Confirmation that the kernel mount was detached.
     pub detach: DetachDisposition,
     /// Commit knowledge at admission.
     pub commit: CommitKnowledge,
@@ -86,9 +89,13 @@ pub struct ForceUnmounted {
     /// What the teardown established.
     pub outcome: ForcedOutcome,
 }
-pub(crate) fn put_facts(out: &mut Writer, value: &ForcedFacts) -> Result<(), ControlError> {
+fn put_facts(out: &mut Writer, value: &ForcedFacts) -> Result<(), ControlError> {
     out.put(&[value.abort as u8, value.detach as u8])?;
-    match &value.commit {
+    put_knowledge(out, &value.commit)?;
+    out.put(&value.fenced.to_be_bytes())
+}
+pub(crate) fn put_knowledge(out: &mut Writer, value: &CommitKnowledge) -> Result<(), ControlError> {
+    match value {
         CommitKnowledge::Absent => out.byte(1)?,
         CommitKnowledge::Published(outcome) => {
             out.byte(2)?;
@@ -96,9 +103,17 @@ pub(crate) fn put_facts(out: &mut Writer, value: &ForcedFacts) -> Result<(), Con
         }
         CommitKnowledge::Unknown => out.byte(3)?,
     }
-    out.put(&value.fenced.to_be_bytes())
+    Ok(())
 }
-pub(crate) fn facts(input: &mut Reader<'_>) -> Result<ForcedFacts, ControlError> {
+pub(crate) fn knowledge(input: &mut Reader<'_>) -> Result<CommitKnowledge, ControlError> {
+    match input.byte()? {
+        1 => Ok(CommitKnowledge::Absent),
+        2 => Ok(CommitKnowledge::Published(Box::new(outcome(input)?))),
+        3 => Ok(CommitKnowledge::Unknown),
+        _ => Err(ControlError("Commit knowledge")),
+    }
+}
+fn facts(input: &mut Reader<'_>) -> Result<ForcedFacts, ControlError> {
     let abort = match input.byte()? {
         1 => AbortDisposition::Written,
         2 => AbortDisposition::Short,
@@ -106,18 +121,10 @@ pub(crate) fn facts(input: &mut Reader<'_>) -> Result<ForcedFacts, ControlError>
         _ => return Err(ControlError("abort disposition")),
     };
     let detach = match input.byte()? {
-        1 => DetachDisposition::NotAttempted,
         2 => DetachDisposition::Detached,
-        3 => DetachDisposition::Busy,
-        4 => DetachDisposition::Failed,
         _ => return Err(ControlError("detach disposition")),
     };
-    let commit = match input.byte()? {
-        1 => CommitKnowledge::Absent,
-        2 => CommitKnowledge::Published(Box::new(outcome(input)?)),
-        3 => CommitKnowledge::Unknown,
-        _ => return Err(ControlError("Commit knowledge")),
-    };
+    let commit = knowledge(input)?;
     Ok(ForcedFacts {
         abort,
         detach,

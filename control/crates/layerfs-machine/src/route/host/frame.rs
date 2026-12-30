@@ -38,7 +38,7 @@ pub fn within_budget(body: &[u8]) -> bool {
 /// adds one level and its own cost; a spilled change, decoded without it,
 /// is then within the budget too.
 pub fn value_within_budget(value: &SdkValue) -> bool {
-    let mut cost = Cost { bytes: 0 };
+    let mut cost = Cost::default();
     cost.container(0, 1, true).is_some()
         && cost.text(b"change").is_some()
         && cost.value(value, 1).is_some()
@@ -46,8 +46,25 @@ pub fn value_within_budget(value: &SdkValue) -> bool {
 
 /// [`budget`]'s count over a value: three per printed byte, 256 per
 /// container, field and comma; `None` once past a bound.
+#[derive(Default)]
 struct Cost {
     bytes: usize,
+    overhead: usize,
+}
+
+/// The decoded budget charges three per wire byte plus structural overhead.
+/// Route selection supplies borrowed arguments in place of the empty slot.
+pub(super) fn request_fits(request: &SdkValue, args: Option<&SdkValue>, max: usize) -> bool {
+    let SdkValue::Map(fields) = request else {
+        return false;
+    };
+    let mut cost = Cost::default();
+    cost.container(0, fields.len(), true).is_some()
+        && fields.iter().all(|(key, value)| {
+            let value = args.filter(|_| key == "args").unwrap_or(value);
+            cost.text(key.as_bytes()).is_some() && cost.value(value, 1).is_some()
+        })
+        && (cost.bytes - cost.overhead) / 3 <= max
 }
 
 impl Cost {
@@ -63,7 +80,9 @@ impl Cost {
             return None;
         }
         let separators = items.saturating_sub(1) + if object { items } else { 0 };
-        self.add(3 * (2 + separators) + 256 * (1 + separators))
+        let overhead = 256 * (1 + separators);
+        self.overhead += overhead;
+        self.add(3 * (2 + separators) + overhead)
     }
 
     fn text(&mut self, text: &[u8]) -> Option<()> {
@@ -83,7 +102,10 @@ impl Cost {
             SdkValue::Null => self.add(3 * 4),
             SdkValue::Bool(true) => self.add(3 * 4),
             SdkValue::Bool(false) => self.add(3 * 5),
-            SdkValue::Int(number) => self.add(3 * number.to_string().len()),
+            SdkValue::Int(number) => {
+                let digits = number.unsigned_abs().checked_ilog10().unwrap_or(0) as usize + 1;
+                self.add(3 * (digits + usize::from(*number < 0)))
+            }
             SdkValue::Text(text) => self.text(text.as_bytes()),
             SdkValue::Bytes(bytes) => match std::str::from_utf8(bytes) {
                 Ok(_) => self.text(bytes),

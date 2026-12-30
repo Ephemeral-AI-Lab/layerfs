@@ -178,7 +178,11 @@ impl MachineRecord {
                     started_ms: op.started_ms(),
                 };
             }
-            if !op.owner_alive() && op.name() == CREATE {
+            #[cfg(windows)]
+            if !op.owner_gone() {
+                return State::broken(Reason::Unresolved, None);
+            }
+            if op.owner_gone() && op.name() == CREATE {
                 let fix = fix(name, Reason::Failed, false);
                 return State::broken(Reason::Failed, fix.as_deref());
             }
@@ -260,7 +264,7 @@ impl MachineRecord {
             Reason::Failed => {
                 if let Some(op) = self
                     .op()
-                    .filter(|op| !op.owner_alive() && op.name() == CREATE)
+                    .filter(|op| op.owner_gone() && op.name() == CREATE)
                 {
                     let fix = settle(self.name(), &op);
                     let stopped = match op.phase() {
@@ -281,7 +285,7 @@ impl MachineRecord {
     /// step.
     pub(crate) fn held_by(&self, op: &Op) -> Result<(), SdkRefusal> {
         let name = self.name();
-        if !op.owner_alive() && matches!(op.name(), CREATE | REMOVE) {
+        if op.owner_gone() && matches!(op.name(), CREATE | REMOVE) {
             let fix = settle(name, op);
             let stopped = match op.phase() {
                 phase @ ("bundle" | "boot" | "worker" | "check" | "delete") => {

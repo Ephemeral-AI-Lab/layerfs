@@ -54,6 +54,7 @@ impl LaneHold {
     /// Takes the cross-process writer lock out of the hold and releases the
     /// connection turn, so a seal can consume the session while the lane is
     /// still held (§7 step 1). The caller becomes the lane's owner.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn into_writer(mut self) -> Writer {
         self.writer
             .take()

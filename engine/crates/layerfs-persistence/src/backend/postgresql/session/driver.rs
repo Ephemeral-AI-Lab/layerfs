@@ -116,12 +116,14 @@ pub(crate) struct Ordinary {
     pub(super) answered: std::cell::Cell<Option<Answered>>,
 }
 
+mod diagnostic;
+
 pub(crate) struct Diagnostic {
     client: tokio_postgres::Client,
     connection: tokio::task::JoinHandle<()>,
     runtime: tokio::runtime::Runtime,
     deadline: Option<Instant>,
-    released: std::cell::Cell<Option<bool>>,
+    released: std::cell::Cell<Option<diagnostic::Release>>,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     cleanup_until: std::sync::Arc<std::sync::OnceLock<Instant>>,
     stopped: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -397,13 +399,20 @@ impl Driver {
             Ok(())
         })
     }
-    pub(crate) fn query_one(
-        &mut self,
+    /// Preflight owns this connection and can borrow the caller's flag for
+    /// both SQL phases without storing it in a reusable diagnostic session.
+    pub(crate) fn preflight_row(
+        &self,
+        cancelled: Option<&std::sync::atomic::AtomicBool>,
         sql: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Row, Error> {
-        let statement = self.prepare(sql)?;
-        let mut rows = self.query(&statement, params)?;
+        let Self::Diagnostic(client) = self else {
+            return Err(Error::Refused(BackendError::Unknown));
+        };
+        let flag = cancelled.unwrap_or(&client.cancelled);
+        let statement = client.run_with_flag(flag, client.client.prepare(sql))?;
+        let mut rows = client.run_with_flag(flag, client.client.query(&statement, params))?;
         if rows.len() != 1 {
             return Err(Error::Refused(BackendError::Integrity));
         }
@@ -639,16 +648,32 @@ impl Driver {
     }
     pub(crate) fn cancellation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
         match self {
-            Self::Ordinary(_) => None,
             Self::Diagnostic(client) => Some(client.cancelled.clone()),
-            Self::Closed => None,
+            _ => None,
         }
     }
+    /// CancelRequest is fire-and-forget. Even a confirmed ROLLBACK on the
+    /// main socket cannot prove that a separate cancel reached the backend.
+    pub(super) fn finish_observation(&mut self) -> bool {
+        let Self::Diagnostic(client) = self else {
+            return true;
+        };
+        if client.cleanup_until.get().is_some() {
+            let Some(until) = std::sync::Arc::get_mut(&mut client.cleanup_until) else {
+                return false;
+            };
+            until.take();
+        }
+        client
+            .released
+            .take()
+            .is_none_or(|r| r.rollback && !r.cancel_sent)
+    }
+
     pub(crate) fn released(&self) -> Option<bool> {
         match self {
-            Self::Ordinary(_) => None,
-            Self::Diagnostic(client) => client.released.get(),
-            Self::Closed => None,
+            Self::Diagnostic(client) => client.released.get().map(|r| r.rollback),
+            _ => None,
         }
     }
     /// Closes the connection; the server ends its backend, rolling back any
@@ -820,60 +845,6 @@ impl CopyRows<'_> {
     }
 }
 
-impl Diagnostic {
-    fn run<T>(&self, future: impl Future<Output = Result<T, postgres::Error>>) -> Result<T, Error> {
-        let result = self.runtime.block_on(async {
-            let mut future = std::pin::pin!(future);
-            loop {
-                if self.cancelled.load(std::sync::atomic::Ordering::Relaxed)
-                    || self
-                        .stopped
-                        .as_ref()
-                        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
-                    || self.deadline.is_some_and(|d| Instant::now() >= d)
-                {
-                    break Err(());
-                }
-                let wait = self.deadline.map_or(Duration::from_millis(20), |d| {
-                    d.saturating_duration_since(Instant::now())
-                        .min(Duration::from_millis(20))
-                });
-                if let Ok(result) = tokio::time::timeout(wait, future.as_mut()).await {
-                    break Ok(result);
-                }
-            }
-        });
-        match result {
-            Ok(result) => result.map_err(Into::into),
-            Err(()) => {
-                if let Some(released) = self.released.get() {
-                    return Err(Error::Deadline { released });
-                }
-                // Cancellation uses the established numeric endpoint, then drains
-                // a ROLLBACK reply before claiming source snapshot release.
-                let token = self.client.cancel_token();
-                let released = self.runtime.block_on(async {
-                    let until = *self
-                        .cleanup_until
-                        .get_or_init(|| Instant::now() + Duration::from_millis(750));
-                    tokio::time::timeout_at(until.into(), async {
-                        token.cancel_query(Tls).await?;
-                        self.client.batch_execute("ROLLBACK").await
-                    })
-                    .await
-                    .is_ok_and(|r| r.is_ok())
-                });
-                self.released.set(Some(released));
-                Err(Error::Deadline { released })
-            }
-        }
-    }
-}
-impl Drop for Diagnostic {
-    fn drop(&mut self) {
-        self.connection.abort();
-    }
-}
 fn connect<T>(
     runtime: &tokio::runtime::Runtime,
     deadline: Option<Instant>,

@@ -95,7 +95,6 @@ mod counted {
             commit(id: CommitId) -> HistoryResult<Option<CommitRecord>>;
             layer(id: LayerId) -> HistoryResult<Option<LayerRecord>>;
             commit_history(request: &CommitHistoryRequest) -> HistoryResult<PageResult<CommitRecord>>;
-            layer_history(request: &LayerHistoryRequest) -> HistoryResult<PageResult<LayerRecord>>;
             initialize_layerstack(request: &StackInitialization) -> HistoryResult<LayerStackRecord>;
             fork(request: &ForkRequest) -> HistoryResult<BranchSnapshot>;
             merge_base(left: NodeId, right: NodeId) -> HistoryResult<Option<NodeId>>;
@@ -302,12 +301,12 @@ impl Fx {
     fn attempts(&self) -> Vec<Attempt> {
         self.history.attempts.lock().unwrap().clone()
     }
-    /// One normal Unmount of a connection the test left quiet. True when it
+    /// One Unmount of a connection the test left quiet. True when it
     /// answered `Unmounted`; its answer is printed either way.
     fn unmount(&self, token: WorkspaceToken, what: &str) -> bool {
         let quiet = quiet(&self.harness, token);
         let closed = self.harness.try_unmount(token);
-        let clean = matches!(&closed, Ok(done) if done.reply == Reply::Unmounted(token));
+        let clean = matches!(&closed, Ok(done) if matches!(&done.reply, Reply::ForceUnmounted(closed) if closed.token == token));
         println!(
             "P2_UNMOUNT {what}: quiet_before={quiet} unmounted={clean} answer={}",
             match &closed {

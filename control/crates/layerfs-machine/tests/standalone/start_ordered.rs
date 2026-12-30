@@ -2,7 +2,7 @@
 //! stop: the provider state and the recorded endpoint must both say the old
 //! worker is gone. Otherwise the start fails before the token is written, so
 //! no Store reconcile can mark that worker's live mounts dead.
-#![cfg(feature = "machine")]
+#![cfg(all(feature = "machine", unix))]
 use layerfs_home::disk;
 use layerfs_machine::record::machine::MachineRecord;
 use layerfs_machine::Related;

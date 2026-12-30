@@ -10,8 +10,7 @@ use crate::thread_limit;
 use layerfs_home::disk::paths;
 use layerfs_home::secret::keys;
 use layerfs_protocol::daemon::{
-    AdmissionModel, Answer, Call, CapacityModel, DaemonPhase, DaemonStatus, Reply, Request,
-    RetainedModel, OPERATION,
+    Answer, Call, CapacityModel, DaemonPhase, DaemonStatus, Reply, Request, OPERATION,
 };
 use layerfs_protocol::duplex;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -62,16 +61,11 @@ fn t(s: &str) -> SdkValue {
     SdkValue::text(s)
 }
 
-/// A model of a pool with no vacant slot (and no retained failure).
+/// A model of a full daemon at limit 32.
 fn model() -> SdkValue {
     CapacityModel {
-        admission: AdmissionModel {
-            pool_vacant: 0,
-            pool_running: 8,
-            reserved_vacant: 1,
-            reserved_running: 0,
-        },
-        retained: RetainedModel::default(),
+        open: 32,
+        limit: 32,
     }
     .to_sdk()
 }
@@ -89,10 +83,14 @@ fn dial(endpoint: SocketAddr) -> Dial {
 #[derive(Default)]
 struct Seen {
     connections: AtomicUsize,
+    /// Connections currently open on the stand-in daemon.
+    live: std::sync::Mutex<usize>,
+    live_changed: std::sync::Condvar,
     /// The connections whose Hello the stand-in read.
     hellos: AtomicUsize,
     queries: AtomicUsize,
     ended: AtomicBool,
+    ended_count: AtomicUsize,
     fenced: AtomicBool,
 }
 
@@ -121,8 +119,13 @@ fn daemon(answer: Behavior) -> (SocketAddr, Arc<Seen>) {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { return };
             counted.connections.fetch_add(1, Ordering::SeqCst);
+            *counted.live.lock().unwrap_or_else(|p| p.into_inner()) += 1;
             let seen = counted.clone();
-            std::thread::spawn(move || serve(stream, answer, &seen));
+            std::thread::spawn(move || {
+                serve(stream, answer, &seen);
+                *seen.live.lock().unwrap_or_else(|p| p.into_inner()) -= 1;
+                seen.live_changed.notify_all();
+            });
         }
     });
     (endpoint, seen)
@@ -162,6 +165,7 @@ fn serve(stream: TcpStream, answer: Behavior, seen: &Seen) {
             }
             Request::EndSession => {
                 seen.ended.store(true, Ordering::SeqCst);
+                seen.ended_count.fetch_add(1, Ordering::SeqCst);
                 if matches!(answer, Behavior::SilentEnd) {
                     // bounded by this stand-in's own 10 s read wait
                     let _ = channel.receive.receive();
@@ -206,8 +210,7 @@ fn trickle(raw: &mut TcpStream, seen: &Seen) {
 }
 
 /// Sandbox `s1`'s folder in `home`, recording the daemon keys its queries
-/// read (`control.json`) and, with `forward`, the record that reaches its
-/// daemon through that forward.
+/// read (`control.json`).
 fn sandbox_folder(home: &Path, endpoint: SocketAddr, registered: bool) {
     let dir = paths::sandbox_dir(home, "s1");
     std::fs::create_dir_all(&dir).unwrap();
@@ -225,7 +228,7 @@ fn sandbox_folder(home: &Path, endpoint: SocketAddr, registered: bool) {
     if registered {
         // records layout 4: the environment, and its daemon of Store `shop`
         let record = SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("name", t("s1")),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("id", t("s-1")),
@@ -261,7 +264,8 @@ fn a_query_ends_its_control_session() {
     let home = tempdir("session");
     sandbox_folder(&home, endpoint, false);
     let got = capacity::read(&home, &record("s1"), endpoint).unwrap();
-    assert_eq!(got.admission.pool_running, 8);
+    assert_eq!(got.open, 32);
+    assert_eq!(got.limit, 32);
     // the one conversation ended before the socket was dropped, which the
     // daemon would otherwise log as an unexpected end
     assert!(seen.ended.load(Ordering::SeqCst), "no EndSession was sent");
@@ -306,8 +310,8 @@ fn a_pooled_read_takes_no_second_connection() {
     let controls = Controls::new(first, dial);
     let one = capacity::lent(&controls).unwrap();
     let two = capacity::lent(&controls).unwrap();
-    assert_eq!(CapacityModel::parse(&one).admission.pool_vacant, 0);
-    assert_eq!(CapacityModel::parse(&two).admission.pool_running, 8);
+    assert_eq!(CapacityModel::parse(&one).open, 32);
+    assert_eq!(CapacityModel::parse(&two).limit, 32);
     // both reads went over the one connection the pool holds, so a get takes
     // a single control slot for the list and the capacity read together
     assert_eq!(seen.connections.load(Ordering::SeqCst), 1);
@@ -333,7 +337,6 @@ fn the_worker_s_side_reads_the_capacity_model() {
         deploy: None,
         postgresql: None,
         message: Message::Absent,
-        started: None,
         reach_hint: None,
         others: Vec::new(),
     };
@@ -367,8 +370,8 @@ fn the_worker_s_side_reads_the_capacity_model() {
         .retain(|(directory, _), _| !directory.starts_with(&home) && !directory.starts_with(&real));
     let answer = answer.unwrap();
     let model = CapacityModel::parse(&answer);
-    assert_eq!(model.admission.pool_vacant, 0, "{answer:?}");
-    assert_eq!(model.admission.reserved_vacant, 1, "{answer:?}");
+    assert_eq!(model.open, 32, "{answer:?}");
+    assert_eq!(model.limit, 32, "{answer:?}");
     assert_eq!(seen.queries.load(Ordering::SeqCst), 1);
     std::fs::remove_dir_all(home).unwrap();
 }
@@ -393,7 +396,7 @@ fn an_exiting_process_ends_its_idle_sessions() {
     );
     // and the pool is whole: a later call opens a connection of its own
     let answer = capacity::lent(&controls).unwrap();
-    assert_eq!(CapacityModel::parse(&answer).admission.pool_vacant, 0);
+    assert_eq!(CapacityModel::parse(&answer).open, 32);
     assert_eq!(seen.connections.load(Ordering::SeqCst), 2);
 }
 
@@ -406,7 +409,7 @@ fn a_process_ends_the_sessions_of_the_sandboxes_it_reached() {
     let (endpoint, seen) = daemon(Behavior::Model);
     let dial = dial(endpoint);
     let first = dial.open().unwrap();
-    // a forwarded Sandbox: its daemon is in a machine, never on this Mac
+    // a daemon this process reached
     let directory = tempdir("registry");
     let state = Arc::new(SandboxState {
         id: "s1".to_owned(),
@@ -495,8 +498,37 @@ fn a_fenced_connection_is_not_lent_again() {
     // and the pool closed it rather than lending it again: the next read
     // opens a connection and answers, instead of reporting the dead one
     let answer = capacity::lent(&controls).unwrap();
-    assert_eq!(CapacityModel::parse(&answer).admission.pool_vacant, 0);
+    assert_eq!(CapacityModel::parse(&answer).open, 32);
     assert_eq!(seen.connections.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn excess_idle_connections_are_closed_on_return() {
+    let (endpoint, seen) = daemon(Behavior::Model);
+    let dial = dial(endpoint);
+    let controls = Controls::new(dial.open().unwrap(), dial);
+    let leases = (0..4).map(|_| controls.lend().unwrap()).collect::<Vec<_>>();
+    assert_eq!(seen.connections.load(Ordering::SeqCst), 4);
+    assert_eq!(*seen.live.lock().unwrap(), 4);
+    drop(leases);
+
+    assert_eq!(seen.ended_count.load(Ordering::SeqCst), 3);
+    let (live, _) = seen
+        .live_changed
+        .wait_timeout_while(seen.live.lock().unwrap(), Duration::from_secs(2), |count| {
+            *count > 1
+        })
+        .unwrap();
+    assert_eq!(*live, 1);
+    drop(live);
+
+    // Next call reuses the single idle connection instead of opening a fifth.
+    capacity::lent(&controls).unwrap();
+    assert_eq!(seen.connections.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        controls.end_idle(Instant::now() + Duration::from_secs(2)),
+        1
+    );
 }
 
 #[test]
@@ -530,7 +562,13 @@ fn a_quarantined_connection_attempts_nothing() {
 pub(crate) struct NoDrain;
 
 impl layerfs_sandbox::lifecycle::serve::WorkspaceDrain for NoDrain {
-    fn drain(&self, _: &layerfs_sandbox::route::machine::Host, _: &str) {}
+    fn drain(
+        &self,
+        _: &layerfs_sandbox::route::machine::Host,
+        _: &str,
+        _: &layerfs_store::data::project::record::discovery::Guard,
+    ) {
+    }
 }
 
 /// `what`'s outcome: an answer, or its refusal.
@@ -570,10 +608,7 @@ fn fence_copy(copy: &thread_limit::Copy) {
     let read = match capacity::lent(&controls) {
         Ok(answer) => {
             let model = CapacityModel::parse(&answer);
-            format!(
-                "vacant={} running={}",
-                model.admission.pool_vacant, model.admission.pool_running
-            )
+            format!("open={} limit={}", model.open, model.limit)
         }
         Err(refusal) => format!("{}: {}", refusal.code, refusal.message),
     };
@@ -636,7 +671,7 @@ fn thread_limit_a_fence_the_os_refused_refuses_the_read_unsent() {
         "something was sent under the limit"
     );
     let line = parent.restored();
-    assert_eq!(line, "vacant=0 running=8");
+    assert_eq!(line, "open=32 limit=32");
     accepted(&seen, 3);
     assert_eq!(saw(), (2, 2, 3, false));
     parent.finish();

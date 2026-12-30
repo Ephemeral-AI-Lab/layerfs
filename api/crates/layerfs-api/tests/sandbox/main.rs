@@ -1,3 +1,5 @@
+// Requires the Unix Sandbox lifecycle and worker protocol.
+#![cfg(unix)]
 mod environments;
 mod exec_background;
 mod family;
@@ -11,6 +13,7 @@ mod retired_docker;
 mod root;
 mod run_root_live;
 mod settle;
+mod stopped_mount_get;
 mod sweep_points;
 mod workspace_names;
 

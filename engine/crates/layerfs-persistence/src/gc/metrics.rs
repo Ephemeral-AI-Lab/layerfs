@@ -726,6 +726,7 @@ impl<'a> RunMetrics<'a> {
     }
 
     /// Reports byte progress within `phase`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn report_bytes(&mut self, phase: &'static str, done: u64, total: u64) {
         (self.on_progress)(phase, Some((done, total)));
     }

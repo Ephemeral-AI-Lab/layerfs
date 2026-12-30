@@ -290,8 +290,13 @@ root with the root manifest:
 
 ```sh
 cargo +1.85.1 test --locked --workspace --tests --no-run
-# Run the compiled test executables the change reaches, each under an explicit
-# timeout <=120 s (docs/develop/test-speed.md).
+# after each edit `quick`; once, on the final version, both of these, the second
+# as root in a Linux container of its own:
+python3 tools/run_tests.py default
+python3 tools/run_tests.py default --mount
+# with Docker, this runs both, and the fault switches when the change reaches them, and
+# sets up the container and the PostgreSQL. It must end in PASS, not in INCOMPLETE:
+python3 tools/test_container.py default
 cargo +1.85.1 clippy --locked --workspace --all-targets -- -D warnings
 cargo +1.85.1 fmt --all -- --check
 python3 -B tools/check_product_boundary.py
@@ -300,12 +305,11 @@ python3 -B -m unittest discover -s tools -p 'test_*.py'
 ```
 
 - **One build shape, scoped builds.** Clippy runs exactly as above, on the
-  whole workspace (`--all-targets`: examples and benches too). The test build
-  may name the targets the change reaches (`--workspace` with `--test
-  <target>`, `--lib` or `--bin <name>`) in place of `--tests`; say which tests
-  you did not run. Nobody runs them before the merge, and after it only a
-  builder of `main` does, without those that need a kernel mount or
-  PostgreSQL: run these yourself when the change may reach them. Both use the
+  whole workspace (`--all-targets`: examples and benches too). `quick` builds only
+  the test programs it runs (`--workspace` with `--test <target>`). Say which
+  tests did not run: nobody runs them before the merge. The tests that need a
+  kernel mount or root run with `--mount`, those that need PostgreSQL with a server
+  ([how](../tools/run_tests.py)). Both use the
   repository profile (`Cargo.toml`) and never `-p` or `--exclude`: those
   resolve features differently and leave a second variant of crates in the
   target (#1344). Inside LayerFS the build starts from the warm build of
@@ -325,11 +329,11 @@ python3 -B -m unittest discover -s tools -p 'test_*.py'
   semantics or runtime. Review macros, helpers, dependency and target
   declarations and generated inputs; extend scanners for new shipped formats.
   A package left out of the workspace is not exercised by passing tests.
-- **Test lanes:** [tools/ci_tests.py](../tools/ci_tests.py): the quick set runs
-  on every change, the slow and mount sets once per new `main`
-  ([when](../docs/develop/test-speed.md#1-two-kinds-of-run)). A new test of
+- **Test tiers:** [tools/run_tests.py](../tools/run_tests.py): `quick` after
+  each edit, `default` once before a merge, `load` before a release
+  ([when](../docs/develop/test-speed.md#1-three-tiers)). A new test of
   0.5 s or more gets a line in `tools/test_seconds.tsv`; Linux-only daemon
-  targets and the named API mount targets go to the nightly mount lane. Do not disable discovery. Report exact checks, failures and
+  targets and the named API mount targets run with `--mount`. Do not disable discovery. Report exact checks, failures and
   gaps; a scan or proposal alone establishes no implementation.
 - **Build flags are part of the check.** aarch64 binaries keep the repository
   ARMv8 AEAD inputs (`--cfg aes_armv8 --cfg polyval_armv8 --cfg
@@ -382,7 +386,12 @@ dependency change is authorized.
 | Crate | Allowed module | Why |
 | --- | --- | --- |
 | `layerfs-persistence` | `src/backend/sqlite/lifecycle/file_control.rs`, macOS only | sets and reads back `SQLITE_FCNTL_PERSIST_WAL` under sole seal ownership and on a live-Store snapshot's own new destination connection (#506); owner authorization 2026-10-07, "Approve the narrowly audited seal wrapper" ([decision](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/307/SEAL-PERSIST-WAL-DECISION-20261007.md)); no manual sidecar deletion |
+| `layerfs-os` | `src/windows_credential.rs`, Windows only | On 2026-12-30 the native-port owner approved current-user `CryptProtectData` and `CryptUnprotectData` with no UI, only `LocalFree` to release their output, and reuse of private NTFS directory and record validation for the CLI. No machine-wide protection, changes to ACLs or credential fallback. |
+| `layerfs-os` | `src/windows_drive.rs`, Windows only | One read-only `QueryDosDeviceW` on the requested drive in the caller’s logon. Owner approved the current-target query only on 2026-12-27. No device changes or file deletion. |
+| `layerfs-os` | `src/windows_rename.rs`, Windows only | The native-port owner approved one synchronous `NtSetInformationFile(FileRenameInformation)` on an existing entry opened by this caller. Same parent, one ASCII destination leaf, no replacement, no copy or delete and no replay. No other call is approved for rename. |
+| `layerfs-os` | `src/windows_store/native.rs`, Windows only | Owner approved private local Store admission on 2026-12-29. Query current TokenUser, owner and DACL, drive type, NTFS volume, normalized name and file identity. Use one fixed byte lock and its unlock for cross-process writers. On 2026-12-30 the native-port owner also approved read-only identity checks of pinned Init inputs. Reject file aliases, reparse points and wrong volumes. The same owner approved Workspace identity checks and one `SetFileInformationByHandle(FileDispositionInfo)` on 2026-12-30. Only the last owner of a new private NTFS Workspace after terminal unmount and checked SQLite close may request disposal, on the same exclusive handle that passed identity and single-link checks. No old-file sweep or path deletion. No changes to privileges, ACLs, mappings or input files. |
 | `layerfs-os` | `src/process/darwin.rs`, macOS only | `proc_pidinfo`, `proc_listallpids` and the `sysctl` boot id, each with its SAFETY comment; moved below the drivers by layerfs-project#112 (finding R10, accepted 2026-11-06, #101 M-3), into `layerfs-bridge` (now `layerfs-os`, #828) |
+| `layerfs-os` | `src/process/windows_stdio.rs`, Windows only | The native-port owner authorized `SetHandleInformation` on 2026-12-30 to clear only `HANDLE_FLAG_INHERIT` on the three standard handles of the standalone Windows CLI before a locally owned mount. The owner also approved reuse immediately before launching a late unmount observer after an unavailable unmount has proved and released its own lost registration. No handle close, normal unmount, SDK or parent changes. |
 | `layerfs-os` | `src/process/inherit.rs`, Unix | `Command::pre_exec` marking every descriptor above stderr close-on-exec in a spawned host worker (Linux `close_range(3, ~0, CLOSE_RANGE_CLOEXEC)`, else `fcntl` over the descriptors listed before the fork), each with its SAFETY comment; #833 review finding 1, owner approved 2026-11-27 ("Approve it") |
 | `layerfs-os` | `src/process/exit_on.rs`, Unix | `sigaction` setting a handler for `SIGINT`/`SIGTERM` once the CLI's signal wait failed, and the handler's `_exit` with the CLI's outcome-unknown code (3) unless its answer is written, each with its SAFETY comment; the handler does only atomic loads and `_exit`; layerfs-project#373 review 7, owner approved 2026-12-08 ("Approve it") |
 | `layerfs-os` | `src/process/trim.rs`, Linux with glibc | `malloc_trim(0)`, giving every arena's whole free pages back to the kernel once the daemon goes quiet after a Commit or an unmount, with its SAFETY comment; elsewhere a no-op; layerfs-project#352, owner approved 2026-12-14 ("Approve it") |

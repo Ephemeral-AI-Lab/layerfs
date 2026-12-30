@@ -252,22 +252,33 @@ pub fn call(
             mutation::call(kernel, procedure, arguments, out, tickets, verifier).map_err(garbage)
         }
         2 | 7..=15 | 21 => {
-            // Each changing procedure's failure carries wcc_data (two absent
-            // optional fields) per directory it names; LINK also its object's
-            // post_op_attr.
-            let absent = match procedure {
-                14 => 4,
-                15 => 3,
-                _ => 2,
-            };
-            out.u32(Status::RoFs.code());
-            for _ in 0..absent {
-                out.bool(false);
-            }
+            failed(procedure, Status::RoFs, out);
             Ok(())
         }
         _ => Err(Accept::ProcedureUnavailable),
     }
+}
+/// Appends `status` with the failure body of `procedure`, every optional
+/// field absent; false (nothing appended) for NULL and unknown procedures,
+/// which carry no status.
+pub fn failed(procedure: u32, status: Status, out: &mut Writer) -> bool {
+    // GETATTR carries the status alone. Each changing procedure's failure
+    // carries wcc_data (two absent optional fields) per directory it names;
+    // RENAME names two, LINK also its object's post_op_attr. Every other
+    // one carries one post_op_attr.
+    let absent = match procedure {
+        1 => 0,
+        3..=6 | 16..=20 => 1,
+        14 => 4,
+        15 => 3,
+        2 | 7..=13 | 21 => 2,
+        _ => return false,
+    };
+    out.u32(status.code());
+    for _ in 0..absent {
+        out.bool(false);
+    }
+    true
 }
 /// Whether a call of `procedure` begins with a handle this export encoded.
 pub fn names_handle(kernel: &Kernel, procedure: u32, arguments: &mut Reader<'_>) -> bool {
@@ -309,7 +320,7 @@ fn read(kernel: &Kernel, serial: u64, offset: u64, count: u32) -> Result<(Vec<u8
     }
 }
 /// FSSTAT, FSINFO and PATHCONF results after the object's attributes.
-fn filesystem(procedure: u32, out: &mut Writer) {
+pub(super) fn filesystem(procedure: u32, out: &mut Writer) {
     match procedure {
         18 => {
             out.u64(DECLARED_BLOCKS * BLOCK_BYTES);

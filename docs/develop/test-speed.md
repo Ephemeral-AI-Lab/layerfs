@@ -7,44 +7,161 @@ and waives none: the 120 s ceiling, one attempt per operation and
 [checks and completion](../../engine/AGENTS.md#checks-and-completion) still
 apply, and the covering checks still run once at final identity.
 
-## 1. Two kinds of run
+## 1. Three tiers
 
-**Which tests run when** (owner, 2026-12-26):
+(owner, 2026-12-28)
 
-| Set | Tests | When |
+| Tier | What runs | When | Holds a merge |
+| --- | --- | --- | --- |
+| **quick** | the tests of the parts you changed, each under 0.5 s, and about 30 basic checks of the whole product | after each edit | yes |
+| **default** | every test but the load tests, mounts too | once, on the final version | yes |
+| **load** | tests that need heavy load or a fast machine: many callers at once, limits on time and memory; and long measurements that check nothing | before a release, or when asked | no |
+
+One command builds and runs a tier, and says at the end what it did not run:
+
+```bash
+python3 tools/run_tests.py quick            # --show: only say what it would take
+python3 tools/run_tests.py default
+sudo python3 tools/run_tests.py default --mount   # the tests that mount or need root: Linux, a container of its own,
+                                                  # for they make Sandboxes in its network
+python3 tools/run_tests.py load             # and with --mount, as default
+```
+
+**With Docker, on Linux or a Mac, let one command set all of it up.** It starts the container and the
+PostgreSQL that the tests need, runs every part, and removes them. Do not build a
+container by hand: a wrong one fails dozens of tests that have nothing wrong
+(68 on 2026-12-28).
+
+```bash
+python3 tools/test_container.py default     # every part; or quick, or load
+```
+
+The first run compiles everything; the next one only what changed.
+
+**How a run ends.** The last lines say one of three things:
+
+| Verdict | Exit code | It means |
 | --- | --- | --- |
-| quick (`ci_tests.py filter fast`) | under 0.5 s each, and a few kept ones | on every change |
-| slow (`filter nightly`) | 0.5 s or more: fault sweeps, sizes, races, waits | once per new `main`, and before a merge when the change touches the code they cover: Commit, publication, storage, upgrade, removal |
-| mount (`mount-targets`) | need `/dev/fuse` and root | with the slow set, and on a change to the daemon or a mount |
+| **PASS** | 0 | every required test ran and passed |
+| **FAIL** | 1 | a test failed, crashed or passed 120 s, or the build failed |
+| **INCOMPLETE** | 2 | none failed, but a required test did not run: the run names each one and why |
 
-**The slow set takes turns** (owner, 2026-12-26). A fault sweep breaks a fifth
-of its steps, a size or chain test takes a fifth of its cases, and a family of
-tests that repeat one check runs a fifth of them; five turns take every case.
-`LAYERFS_TEST_TURN` names the turn, `1` to `5`; without it the day does, so
-name the next one yourself for a second run on one day. Set the same value for
-`ci_tests.py filter nightly` and for the run. A test prints its turn, so a
-failure is repeated with that value. A bug that shows at one step alone can
-take five runs to show: **before a merge that changes Commit, publication,
-storage, upgrade or removal, run all five turns.** `all` takes every case in
-one run, for one test at a time: a long sweep then passes the 120 s ceiling.
+A test that skips itself was required, unless no test container has what it needs, such
+as a bucket or a Mac. `OUTSIDE` in `tools/run_tests.py` lists those needs, so a new kind of
+skip makes a run INCOMPLETE until somebody decides. So does a test program that the build left
+out, and a test in the source that its program does not have, unless a `cfg` says why: those
+for a Mac or behind a cargo feature are counted. A test with `#[ignore]` is off by default and
+only counted. INCOMPLETE is no pass: run what is missing where it can run, or say in the pull
+request why it did not. (A wrong option ends with 2 as well, and nothing ran.)
 
-A quick set that passes does not clear a change to those parts: of five
-faults planted in Commit (2026-12-26), the quick set found three, every turn of
-the slow set a fourth, and only some turns the fifth. Nothing starts the slow
-set by itself, since there is no CI: whoever moves `main` runs it, and a failure
-there is fixed before the next merge. After a run of every test, `python3
-tools/ci_tests.py record <junit.xml>` writes the seconds the split goes by
-(a nextest profile writes the report with `[profile.<name>.junit] path`).
+**The fault switches.** About 270 tests need a switch in the product that no shipped build has
+(the cargo features `*-fault`): a panic, a lost answer or a held step at one exact
+place. `default --fault` builds them apart, in the folder `fault` of the target, and runs only
+them and the modules they are in. `tools/test_container.py default` does it when the change reaches a part that has a switch or such a test, or what runs the tests.
 
-- **Loop run:** after each fix, run the tests that the fix can affect (§2), on
-  the platforms and features it can affect (§3). Record the selection and why.
-- **Final run:** once, at final identity, the full covering checks on every
-  platform, feature set and suite the change needs. Never after each fix.
+**How quick knows what you changed.** It asks git which files differ from where
+the tree left `origin/main`; inside LayerFS that is the last sync from upstream.
+
+| Changed file | What runs |
+| --- | --- |
+| in a part, for example `control/crates/layerfs-store/src/` | all quick tests of that part |
+| a test file, or a helper that several programs load | the programs made of it, in any part |
+| a document or a data file that a test reads | the programs that name it |
+| any other document | nothing |
+| in `tools/` | the tests of the tools |
+| `Cargo.toml`, `Cargo.lock`, or a file it cannot place | all quick tests |
+
+It does not run the parts that *use* what you changed: for the lowest parts that is
+nearly every test. Nor does it run a slow test you just wrote or changed: run that one
+by name. The default tier takes both, before the merge.
+
+**What makes a load test.** It fails when the machine is busy or slow, and what it
+checks is only speed, memory or how many are served at once. A clear refusal, a full
+listing or a caller that is served in the end is a right answer, not speed. It carries
+`#[ignore = "load: tools/run_tests.py load"]`, so no other run takes it. **A test
+that would notice lost, changed or wrong data is never a load test,** however heavy
+it is. Neither is a flaky test: it gets [one fix, then it goes](#what-holds-a-merge).
+
+**Long tests take turns** (owner, 2026-12-26). In a default run a fault sweep breaks
+a fifth of its steps, a size or chain test takes a fifth of its cases, and a family
+of tests that repeat one check runs a fifth of them; five turns take every case.
+`LAYERFS_TEST_TURN` names the turn, `1` to `5`; without it the day does, so name the
+next one yourself for a second run on one day. A test prints its turn, so a failure
+is repeated with that value. A bug that shows at one step alone can take five runs
+to show: **before a merge that changes Commit, publication, storage, upgrade or
+removal, run all five turns.** `all` takes every case in one run, for one test at a
+time: a long sweep then passes the 120 s ceiling.
+
+The Commit model checks one SQLite seed in the quick tier, when the change reaches
+it. Its original eight seeds share a Store, so each turn of a default run replays
+the first 2, 3, 4, 6 or 8 seeds in order. Starting in the middle can change a root. Use
+`LAYERFS_TEST_TURN=all` to check all 120 saved roots on both backends. The move
+and merge cases use fresh Stores and can rotate independently.
+
+A quick run that passes does not clear a change to those parts: of five faults
+planted in Commit (2026-12-26), the quick tests of the whole workspace found three,
+every turn of the slow ones a fourth, and only some turns the fifth. Of two more
+(2026-12-28), quick caught a Commit whose lost answer was read as success, and
+missed names listed in the wrong order during a Commit: only the tests that mount
+found that one. **So a default run is both commands, without and with `--mount`,** or
+`tools/test_container.py default`, which runs both, and the fault switches.
+There is no CI: whoever merges runs the default tier first.
+
+- **After each fix,** run quick. §2 and §3 say what else a fix can affect.
+- **Once, on the final version,** run default, on every platform and feature set the
+  change needs. Never after each fix.
 
 If a loop selection misses something, the final run catches it at the cost of
 one more loop. That is cheaper than a full run after every fix.
 
+### When a test cannot install its listener
+
+If `unmount_stalled` or a thread admission test reports `EBUSY` while
+installing a seccomp filter, check where the test runs. Linux allows one
+notification listener per filter chain. A privileged container can inherit
+one from its host. `Seccomp_filters` in `/proc/self/status` counts filters,
+not listeners. Run the unchanged tests in an isolated Linux VM with a fresh
+kernel and the same mount prerequisites. A failed filter setup leaves the
+operation under test unverified.
+
+### What holds a merge
+
+(owner, 2026-12-28: stop blocking merges.)
+
+| A test fails | Then |
+| --- | --- |
+| every time, and not on `main` | it holds the merge |
+| now and then, and more often than on `main` | it holds the merge: the change did it |
+| now and then, and about as often on `main` | name it in the pull request and merge |
+| in code that the change cannot reach | the same |
+
+- **Compare once, and briefly:** 20 runs on the change and 20 on `main`, side
+  by side, for about a minute. Too rare to show? Then it holds nothing.
+- **Read which check failed.** One that says data is lost, changed or wrong is a
+  bug until shown otherwise: it gets its own issue at once, and the owner hears
+  of it. It holds this merge only if this change can cause it.
+- **One fix, then out.** A flaky test gets one fix. If it still fails, delete
+  it. When only a timing check in it fails, delete that check and keep
+  the checks of the result. Say what is no longer covered. No retry, no sleep,
+  no longer limit.
+- **A new or changed test with threads, waits or a clock** passes 100 runs, four
+  at once, before it merges.
+- **Load tests** hold no merge. They run before a release, and a failure is looked
+  at before it goes out.
+
+**A change after the final checks** repeats only what it reaches, not the round:
+
+| It changes | Repeat |
+| --- | --- |
+| documents or comments | nothing but the documentation checks |
+| the words of a message | the tests that read those words |
+| tests only | those test programs |
+| product code | quick, and default again only when it touches Commit, publication, storage, upgrade or removal |
+
 ## 2. Select tests from the diff
+
+`run_tests.py quick` does this for the changed parts themselves. By hand, for the
+parts that use them:
 
 1. List changed files: `git diff --name-only <merge-base>..HEAD`.
 2. Map files to workspace packages, then add the packages that depend on them:
@@ -64,7 +181,7 @@ By change kind:
 | Test only | the changed tests |
 | Tooling (`tools/`, generators) | the owning `tools/test_*.py` and the generators' `--check` |
 | Spec or `calls.json` | spec rebuild with no diff, generators `--check`, contract and calls_table targets |
-| Docs only | links, anchors, status banner, claims; say why Rust checks do not apply |
+| Docs only | links, anchors, status banner, claims; run `python3 tools/sync_skill_formats.py --check` by hand when `skills/`, `.agents/skills/` or `.claude/skills/` changes; say why Rust checks do not apply |
 
 ## 3. Run a variant only when the diff reaches it
 
@@ -98,17 +215,17 @@ By change kind:
 - **Skip targets that compile to nothing on the platform.** `ci_tests.py`
   detects the Linux-only marker; leave those targets out on macOS instead of
   launching them.
-- **Run the fast lane with cargo-nextest 0.9.146** (owner, 2026-12-08):
-  `cargo nextest run --workspace -E "($(python3 tools/ci_tests.py filter
-  fast)) & not package(layerfs-node)" --build-jobs 8` (the filter, not
-  `--exclude`, leaves `layerfs-node` out, so nextest reuses the one build).
-  It is the quick set that every change runs (§1).
+- **`tools/run_tests.py` needs no other tool.** With cargo-nextest 0.9.146 (owner,
+  2026-12-08) the same tiers are `cargo nextest run --workspace -E "($(python3
+  tools/ci_tests.py filter default)) & not package(layerfs-node)" --build-jobs 8`
+  (the filter, not `--exclude`, leaves `layerfs-node` out, so nextest reuses the
+  one build); a run of every test with a JUnit report also renews
+  `tools/test_seconds.tsv` (`ci_tests.py record <junit.xml>`).
   Every test is its own
-  process and tests of different binaries run at once, so the lane takes about
-  as long as its longest test, not the sum of its binaries:
-  [.config/nextest.toml](../../.config/nextest.toml) stops a test at 120 s, and
-  `FAST_SECONDS` in `ci_tests.py` keeps every test of 0.5 s or more out of the
-  lane, but the few in `FAST_KEPT`. Building is the longer part: a change to
+  process and tests of different binaries run at once, so a run takes about
+  as long as its longest test, not the sum of its binaries: a test is stopped at
+  120 s, and `SLOW_SECONDS` in `ci_tests.py` keeps every test of 0.5 s or more out
+  of quick, but the few in `BASIC`. Building is the longer part: a change to
   one crate links only its own test binaries, while one in
   `layerfs-store-service` relinks about 200 of them (8 min with GNU ld on a
   LayerFS target, 2026-12-08). rust-lld links one binary 4x faster on ext4
@@ -131,10 +248,10 @@ By change kind:
 
 - **One warm target for the whole round.** Inside LayerFS, mount the warm
   build of `main` and keep it mounted from the first round to the last
-  ([Rust example](../../skills/develop-in-layerfs/examples/rust-layerfs.md));
-  in a git checkout, keep its one `target/`. Never start a fresh target per
-  commit compared (main, parent, head): build them one after another in the
-  same target, which recompiles only what differs.
+  ([Rust example](../../skills/develop-in-layerfs/examples/rust-layerfs.md)).
+  Compare main, parent and head in sequence using the same target so only
+  changed inputs rebuild. Use LayerFS Branches for isolation. Never create
+  or use Git worktrees, which bypass the task Branch.
 - **On Docker Desktop, removing a volume frees guest space, not host space.**
   Its VM disk does not shrink, so releasing a warm target volume mid-round does
   not help host free space. Release one mid-round only for Docker guest headroom.

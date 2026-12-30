@@ -12,7 +12,7 @@ call to list or remove it. `home.doctor` is one of
 
 | | |
 | --- | --- |
-| Source | [`crates/layerfs-api/src/families/home`](../../../../api/crates/layerfs-api/src/families/home) (one file per call), [`src/home/get.rs`](../../../../control/crates/layerfs-inspect/src/home/get.rs), [`src/home/relocate.rs`](../../../../control/crates/layerfs-inspect/src/home/relocate.rs), [`src/home/tree.rs`](../../../../control/crates/layerfs-inspect/src/home/tree.rs), [`src/log/calls.rs`](../../../../control/crates/layerfs-home/src/log/calls.rs), [`layerfs-home/src/record/generation.rs`](../../../../control/crates/layerfs-home/src/record/generation.rs) |
+| Source | [`crates/layerfs-api/src/families/home`](../../../../api/crates/layerfs-api/src/families/home) (one file per call), [`src/home/get.rs`](../../../../control/crates/layerfs-inspect/src/home/get.rs), [`src/home/relocate.rs`](../../../../control/crates/layerfs-inspect/src/home/relocate.rs), [`src/tree/build.rs`](../../../../control/crates/layerfs-inspect/src/tree/build.rs), [`src/log/calls.rs`](../../../../control/crates/layerfs-home/src/log/calls.rs), [`layerfs-home/src/record/generation.rs`](../../../../control/crates/layerfs-home/src/record/generation.rs) |
 | Runs by default | the caller's process; `doctor` also asks each running machine's worker. `init`, `get`, `doctor` and `move` are not opened by the dispatcher (`Call.opens` is false): `init` opens the home itself, the others never do. `get`, `log`, `clear_log` and `move` are `quiet`: they write no call-log line |
 | Design | [Home](../../control/home/README.md), [opening a home](../../control/home/README.md#opening-a-home), [Doctors](../../control/doctor/README.md) |
 | Clients | `layerfs.home` is this family (`layerfs.home.get()`, `layerfs.home.init()`); a client's home is the one given to `client()` and is no field of it |
@@ -102,7 +102,7 @@ with the fix `mv <home> <home>.old && layerfs home init`, writing nothing;
 `Unsupported` for a home whose data is there but whose marker is missing
 without `--adopt`, with the fix `layerfs home init --adopt`; `Unsupported`
 for a machine's worker root this process does not serve, with the fix
-`unset LAYERFS_HOME` and never `mv` or `home init`, writing nothing; and as
+`unset LAYERFS_ROOT` and never `mv` or `home init`, writing nothing; and as
 opening a home is refused otherwise (an unreadable `layerfs.json` is
 `Failed`) ([opening a home](../../control/home/README.md#opening-a-home)).
 
@@ -137,7 +137,7 @@ and it answers for a home that does not exist yet, creating nothing.
 | Field | Meaning |
 | --- | --- |
 | `home` | the home's path |
-| `state`, `reason`, `fix` | `ready`, or `broken` with why and the one shell line that fixes it ([`state.rs`](../../../../control/crates/layerfs-home/src/reply/state.rs)): `missing` (no folder, or one holding only `layerfs.lock`, the integration folders `runtime/`, `job/`, `stat/`, `preset/` and `.DS_Store`; `layerfs home init`; or a home whose data is there but whose `layerfs.json` is missing, `layerfs home init --adopt`), `outdated` (a folder that is not a LayerFS 2.0 home: a `layerfs.json` of another layout, or other files and no `layerfs.json`; `mv <home> <home>.old && layerfs home init`), `unsupported` (a machine's worker root, its data disk's content; `unset LAYERFS_HOME`, never `mv` or `home init`), `failed` (a `layerfs.json` this build cannot read; `message` says why; no fix line) |
+| `state`, `reason`, `fix` | `ready`, or `broken` with why and the one shell line that fixes it ([`state.rs`](../../../../control/crates/layerfs-home/src/reply/state.rs)): `missing` (no folder, or one holding only `layerfs.lock`, the integration folders `runtime/`, `job/`, `stat/`, `preset/` and `.DS_Store`; `layerfs home init`; or a home whose data is there but whose `layerfs.json` is missing, `layerfs home init --adopt`), `outdated` (a folder that is not a LayerFS 2.0 home: a `layerfs.json` of another layout, or other files and no `layerfs.json`; `mv <home> <home>.old && layerfs home init`), `unsupported` (a machine's worker root, its data disk's content; `unset LAYERFS_ROOT`, never `mv` or `home init`), `failed` (a `layerfs.json` this build cannot read; `message` says why; no fix line) |
 | `version` | this build's version |
 | `generation` | the home's [generation](../../control/home/README.md#the-generation-counter): a number that moves when a record is written or removed and never for a read. Null unless the home is ready |
 | `message` | a sentence saying what is wrong, null when ready |
@@ -168,7 +168,7 @@ description, socket, candidates`. It needs no home; a build without the
 were `machine.platforms`, removed with no alias.
 
 **`--with tree`** adds `tree: { machines, stores, buckets }` from the home's
-records only ([`tree.rs`](../../../../control/crates/layerfs-inspect/src/home/tree.rs)):
+records only ([`tree/build.rs`](../../../../control/crates/layerfs-inspect/src/tree/build.rs)):
 it dials nothing, and is null unless the home is ready.
 
 | Node | Long form | Short form |
@@ -186,8 +186,7 @@ cannot be read or names none; the key's secret is never answered.
 A sqlite Store is under its machine; a PostgreSQL Store lives on no machine
 and is in the top-level `stores`, with `machines` naming the machines
 attached to it (`store attach`); `store get` answers each one's reach. A Sandbox's `workspaces` are listed
-only where the home keeps their records (on the host machine, or a Sandbox reached
-directly); otherwise `workspaces_not_listed` is true, and for a blocked
+only where the home keeps their records (on the Sandbox's own machine); otherwise `workspaces_not_listed` is true, and for a blocked
 Sandbox `workspaces` is null. States come from the records: a recorded
 operation whose process lives is `busy` with `op { name, phase, started_at }`,
 one whose process is gone with its outcome unknown is `broken` `unresolved`;
@@ -374,7 +373,7 @@ Node    await layerfs.home.move(to)
 
 The supported way to move a home, such as a legacy `~/.layerfs` into
 `~/.layerfs/home`, the default home since 2026-11-28
-([opening a home](../../control/home/README.md#the-default-home)). Under
+([opening a home](../../control/home/README.md#the-root-and-its-home)). Under
 the home lock it renames the home's own top-level entries (`moved`:
 LayerFS's names and the integration folders `runtime/`, `job/`, `stat/`,
 `preset/`) one by one into `<to>`, `layerfs.json` last, so `<to>` may sit
@@ -384,7 +383,7 @@ entries that records hold (`rewritten`, paths relative to the new home): a
 machine record's `daemon` and `image_archive`, every text in a Sandbox
 record's `daemon` (layout 3) and `environment`, the `directory`, `inner`
 and `labels` of each of its Store daemons' records
-(`sandbox/<n>/daemon/<store>/record.json`, records layout 4), each run
+(`sandbox/<n>/daemon/<store>/record.json`, records layout 5), each run
 folder's `owner` marker. A path into a folder
 that stayed is left as it is. It never copies: a copy would keep the id and
 drive the same machines.
@@ -396,7 +395,7 @@ drive the same machines.
 | `<to>` relative, holding `..`, inside a moved entry, or its parent missing | `InvalidInput` | yes |
 | `<to>` not empty | `Exists` | yes |
 | `<to>` on another filesystem | `Unsupported` | yes |
-| an open host-machine Sandbox (its record has a runtime `id` or an `op`; the built-in host environment only while a daemon of it is not gone: a gone one holds nothing, a busy one holds, one-root §3.4a) | `InUse`, fix `layerfs sandbox remove <name>` for each other one, chained; never for the host environment, which is never removed: the message says what frees it ([`inventory.rs`](../../../../control/crates/layerfs-sandbox/src/status/inventory.rs) `freed_by`) | yes |
+| an open host-machine Sandbox (its record has a runtime `id`; the built-in host environment only while a daemon of it is not gone: a gone one holds nothing, a busy one holds, one-root §3.4a) | `InUse`, fix `layerfs sandbox remove <name>` for each other one, chained; never for the host environment, which is never removed: the message says what frees it ([`inventory.rs`](../../../../control/crates/layerfs-sandbox/src/status/inventory.rs) `freed_by`) | yes |
 | a live Store lease, the host worker running, or a backup restore downloading into the home (the lock of its folder under `store/` is held) | `InUse` | yes |
 | a rename fails | `Failed`; the entries already moved are put back | the move is undone |
 | a path cannot be rewritten | `Failed`, naming the new home | the home has moved |

@@ -25,29 +25,29 @@ pub enum BackendError {
     /// name, never misread; nothing converts it (#804).
     SchemaVersion1,
     /// A SQLite Store of schema version 2 (before #776's Commit attempt):
-    /// refused at open by name; only `store upgrade` converts it (#804).
+    /// refused at open by name; [`OLD_STORE_UPGRADER`] converts it (#804).
     SchemaVersion2,
     /// A SQLite Store of schema version 3 (before #1104's Commit author):
-    /// refused at open by name; only `store upgrade` converts it (#804).
+    /// refused at open by name; [`OLD_STORE_UPGRADER`] converts it (#804).
     SchemaVersion3,
     /// A SQLite Store of schema version 4 (before each Commit's author was
-    /// named its caller): refused at open by name; only `store upgrade`
-    /// converts it (#804).
+    /// named its caller): refused at open by name;
+    /// [`OLD_STORE_UPGRADER`] converts it (#804).
     SchemaVersion4,
     /// A PostgreSQL Store of schema version 2, written before 2.0's ancestor
     /// lists and pack directories (#758): refused at open, never converted.
     PostgresSchema2,
     /// A PostgreSQL Store of schema version 3, written before each Commit
-    /// recorded its attempt (#776 R1): refused at open; only `store upgrade`
-    /// converts it (#804).
+    /// recorded its attempt (#776 R1): refused at open;
+    /// [`OLD_STORE_UPGRADER`] converts it (#804).
     PostgresSchema3,
     /// A PostgreSQL Store of schema version 4, written before each Commit
-    /// could record its author (#1104): refused at open; only `store
-    /// upgrade` converts it (#804).
+    /// could record its author (#1104): refused at open;
+    /// [`OLD_STORE_UPGRADER`] converts it (#804).
     PostgresSchema4,
     /// A PostgreSQL Store of schema version 5, written before each Commit's
-    /// author was named its caller: refused at open; only `store upgrade`
-    /// converts it (#804).
+    /// author was named its caller: refused at open;
+    /// [`OLD_STORE_UPGRADER`] converts it (#804).
     PostgresSchema5,
     /// A PostgreSQL Store of schema version 6, written before `object_location`
     /// enforced `UNIQUE (object_id)`: refused at open; only `store upgrade`
@@ -96,34 +96,92 @@ pub(crate) const LOST_BASE: &str = "delta base is no longer stored; nothing was 
 pub(crate) const SCHEMA_VERSION_1: &str =
     "schema version 1 Store (one row per inode value and binding hint, before #91): \
 not supported by this release, which has no upgrade for it";
+/// [`OLD_STORE_UPGRADER`] as a literal, for the refusals: the one place
+/// that names the release. It prints the version of LayerFS 2.0.1, which
+/// answers `Busy` for some of these Stores, so the commit tells it apart.
+macro_rules! old_store_upgrader {
+    () => {
+        "the LayerFS pre-release nightly-20261228-0319 on GitHub (commit c4dda4357882)"
+    };
+}
+/// An earlier release that converts a Store written before LayerFS 2.0.0,
+/// and where to get it.
+pub const OLD_STORE_UPGRADER: &str = old_store_upgrader!();
+/// [`GC_INTENT_COMMIT`] as a literal, for the refusal of schema version 2.
+macro_rules! gc_intent_commit {
+    () => {
+        "dcd0fa2c30"
+    };
+}
+/// A commit whose build adds the table `gc_intent` to an early Store of
+/// schema version 2, which [`OLD_STORE_UPGRADER`] refuses without it.
+pub const GC_INTENT_COMMIT: &str = gc_intent_commit!();
+/// The refusal of a format only builds before LayerFS 2.0.0 wrote: what it
+/// is, and [`OLD_STORE_UPGRADER`]. It names no call that removes the Store.
+macro_rules! before_2_0 {
+    (sqlite, $what:literal) => {
+        concat!(
+            before_2_0!(way, $what),
+            "; if you have only a backup of it, restore that with the same release \
+under a new name and back it up again"
+        )
+    };
+    (postgresql, $what:literal) => {
+        concat!(
+            before_2_0!(way, $what),
+            "; if it is not in the home, connect it with that release first"
+        )
+    };
+    (way, $what:literal) => {
+        concat!(
+            $what,
+            ": written before LayerFS 2.0.0 and not opened by this release; keep it, \
+unmount its Workspaces and run `layerfs store upgrade <store>` on it once with ",
+            old_store_upgrader!()
+        )
+    };
+}
 /// The refusal a schema version 2 SQLite Store gets at open (#776 R1).
-pub(crate) const SCHEMA_VERSION_2: &str =
-    "SQLite Store schema version 2 (before each Commit recorded its attempt, #776): \
-not opened by this release; upgrade it in place with `layerfs store upgrade <store>`";
+pub(crate) const SCHEMA_VERSION_2: &str = concat!(
+    before_2_0!(
+        sqlite,
+        "SQLite Store schema version 2 (before each Commit recorded its attempt, #776)"
+    ),
+    "; if that release answers `no such table: gc_intent`, first restore or open it with a \
+build of commit ",
+    gc_intent_commit!(),
+    " in an empty home of its own, back it up there, and restore that backup with the \
+pre-release"
+);
 /// The refusal a schema version 3 SQLite Store gets at open (#1104).
-pub(crate) const SCHEMA_VERSION_3: &str =
-    "SQLite Store schema version 3 (before each Commit could record its author, #1104): \
-not opened by this release; upgrade it in place with `layerfs store upgrade <store>`";
+pub(crate) const SCHEMA_VERSION_3: &str = before_2_0!(
+    sqlite,
+    "SQLite Store schema version 3 (before each Commit could record its author, #1104)"
+);
 /// The refusal a PostgreSQL Store of schema version 2 gets at open (#758 D5).
 pub(crate) const POSTGRES_SCHEMA_2: &str =
     "PostgreSQL Store schema version 2 (before 2.0's ancestor lists and pack directories, #758): \
 not supported by this release and not migrated; create a new Store";
 /// The refusal a PostgreSQL Store of schema version 3 gets at open (#776 R1).
-pub(crate) const POSTGRES_SCHEMA_3: &str =
-    "PostgreSQL Store schema version 3 (before each Commit recorded its attempt, #776): \
-not opened by this release; upgrade it in place with `layerfs store upgrade <store>`";
+pub(crate) const POSTGRES_SCHEMA_3: &str = before_2_0!(
+    postgresql,
+    "PostgreSQL Store schema version 3 (before each Commit recorded its attempt, #776)"
+);
 /// The refusal a PostgreSQL Store of schema version 4 gets at open (#1104).
-pub(crate) const POSTGRES_SCHEMA_4: &str =
-    "PostgreSQL Store schema version 4 (before each Commit could record its author, #1104): \
-not opened by this release; upgrade it in place with `layerfs store upgrade <store>`";
+pub(crate) const POSTGRES_SCHEMA_4: &str = before_2_0!(
+    postgresql,
+    "PostgreSQL Store schema version 4 (before each Commit could record its author, #1104)"
+);
 /// The refusal a schema version 4 SQLite Store gets at open.
-pub(crate) const SCHEMA_VERSION_4: &str =
-    "SQLite Store schema version 4 (before each Commit's author was named its caller): \
-not opened by this release; upgrade it in place with `layerfs store upgrade <store>`";
+pub(crate) const SCHEMA_VERSION_4: &str = before_2_0!(
+    sqlite,
+    "SQLite Store schema version 4 (before each Commit's author was named its caller)"
+);
 /// The refusal a schema version 5 PostgreSQL Store gets at open.
-pub(crate) const POSTGRES_SCHEMA_5: &str =
-    "PostgreSQL Store schema version 5 (before each Commit's author was named its caller): \
-not opened by this release; upgrade it in place with `layerfs store upgrade <store>`";
+pub(crate) const POSTGRES_SCHEMA_5: &str = before_2_0!(
+    postgresql,
+    "PostgreSQL Store schema version 5 (before each Commit's author was named its caller)"
+);
 /// The refusal a schema version 6 PostgreSQL Store gets at open.
 pub(crate) const POSTGRES_SCHEMA_6: &str =
     "PostgreSQL Store schema version 6 (before object_location enforced UNIQUE on object_id): \
@@ -152,9 +210,18 @@ pub fn outdated_store(text: &str) -> Option<&'static str> {
     OUTDATED.into_iter().find(|status| text.contains(status))
 }
 /// Whether older-format refusal `text` names a Store `store upgrade` brings
-/// to the latest format (SQLite 2 to 4, PostgreSQL 3 to 5), as against
-/// one whose remedy is `store remove` / `store disconnect` (#804).
+/// to the latest format (PostgreSQL 6 and 7), as against one this release
+/// has no step for: a PostgreSQL Store that no release converts is
+/// disconnected, any other kept (#804, #1706).
 pub fn upgradable_store(text: &str) -> bool {
+    [POSTGRES_SCHEMA_6, POSTGRES_SCHEMA_7]
+        .into_iter()
+        .any(|status| text.contains(status))
+}
+/// Whether refusal `text` names a Store only builds before LayerFS 2.0.0
+/// wrote (SQLite 2 to 4, PostgreSQL 3 to 5): [`OLD_STORE_UPGRADER`] upgrades it,
+/// so its refusal names that release and it gets no fix.
+pub fn store_before_2_0(text: &str) -> bool {
     [
         SCHEMA_VERSION_2,
         SCHEMA_VERSION_3,
@@ -162,8 +229,6 @@ pub fn upgradable_store(text: &str) -> bool {
         POSTGRES_SCHEMA_3,
         POSTGRES_SCHEMA_4,
         POSTGRES_SCHEMA_5,
-        POSTGRES_SCHEMA_6,
-        POSTGRES_SCHEMA_7,
     ]
     .into_iter()
     .any(|status| text.contains(status))

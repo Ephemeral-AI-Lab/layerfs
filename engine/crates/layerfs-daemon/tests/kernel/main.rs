@@ -11,9 +11,8 @@ mod fixture;
 mod forget_underflow;
 mod fork_reference;
 #[cfg(target_os = "linux")]
-#[allow(dead_code)]
-#[path = "../support/kernel/fusectl.rs"]
-mod fusectl;
+use mounted::fusectl;
+#[cfg(unix)]
 #[allow(dead_code)]
 #[path = "../support/installed_store.rs"]
 mod installed;
@@ -34,6 +33,11 @@ mod mutating;
 mod mutation;
 mod negative_entries;
 mod reader_health;
+#[cfg(target_os = "linux")]
+#[path = "../support/kernel/reclaim.rs"]
+mod reclaim;
+mod remove_dir_all;
+#[cfg(unix)]
 mod rename_predecessor;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]

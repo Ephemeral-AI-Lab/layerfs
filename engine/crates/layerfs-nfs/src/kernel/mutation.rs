@@ -54,11 +54,22 @@ impl Tickets {
     }
     /// Called only after the reply's single send attempt returned. A release
     /// that fails is retained with its remaining custody.
-    pub fn replied(self, kernel: &Kernel) {
-        for mutation in self.0 {
-            if let Err(failure) = mutation.replied() {
-                kernel.retain(failure);
+    pub fn replied(&mut self, kernel: &Kernel) {
+        // Keep the current and later tickets here through any unwind. Pop
+        // only after the attempt returns, in original publication order.
+        self.0.reverse();
+        while let Some(mutation) = self.0.last_mut() {
+            let result = mutation.release_after_reply();
+            if let (Some(done), Err(reason)) = (self.0.pop(), result) {
+                kernel.retain(done.retain(reason));
             }
+        }
+    }
+    /// Dispatch or release panicked. Keep every outstanding ticket.
+    pub(crate) fn retain(self, kernel: &Kernel) {
+        for mutation in self.0 {
+            let reason = io::Error::other("call or ticket release panicked");
+            kernel.retain(mutation.retain(reason.into()));
         }
     }
 }
@@ -613,7 +624,10 @@ impl Kernel {
             Kept::Workspace => PathName::from_bytes(new_name).map_err(|_| Status::Inval)?,
             _ => self.checked(new_name, true)?,
         };
-        if names::silly(new_name) {
+        // Windows exports have no Unix client temporary-name convention.
+        // Even names matching that pattern go through the atomic rename
+        // below, including UNC's no-replace check for a sibling.
+        if !cfg!(windows) && names::silly(new_name) {
             // The client renamed a file it still has open: only a regular
             // file keeps such a name, so this case reads the entry once.
             let source = self.existing(from, name)?.ok_or(Status::NoEnt)?;
@@ -656,7 +670,15 @@ impl Kernel {
             Expect::Nothing,
             tickets,
             |_| {
-                rename::rename(from, source_name, to, destination_name, 0).map(MutationInput::Named)
+                let no_replace = from == to && self.sibling_no_replace();
+                rename::rename(
+                    from,
+                    source_name,
+                    to,
+                    destination_name,
+                    u32::from(no_replace),
+                )
+                .map(MutationInput::Named)
             },
         )?;
         self.finish_unlink(to, new_name, retire, published.detached.clone());

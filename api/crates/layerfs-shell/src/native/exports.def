@@ -1,0 +1,4 @@
+LIBRARY LayerFSView
+EXPORTS
+  DllCanUnloadNow PRIVATE
+  DllGetClassObject PRIVATE

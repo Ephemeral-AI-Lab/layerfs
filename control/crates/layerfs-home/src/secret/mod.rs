@@ -3,4 +3,6 @@
 //! memory is freed (`wipe`).
 pub mod keys;
 pub mod saved;
+#[cfg(windows)]
+pub mod windows;
 pub mod wipe;

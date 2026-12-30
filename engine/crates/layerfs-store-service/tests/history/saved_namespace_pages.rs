@@ -18,9 +18,24 @@ fn page(f: &Fixture, method: &str, number: i64, size: i64, pattern: Option<&str>
     }
     f.call(method, args)
 }
+#[cfg(windows)]
+#[path = "../support/windows_namespace.rs"]
+mod windows_namespace;
+
+#[cfg(windows)]
+fn empty_namespace() -> Fixture {
+    let root = std::path::PathBuf::from(std::env::var_os("LAYERFS_TEST_NTFS_ROOT").unwrap());
+    assert!(root.is_absolute());
+    windows_namespace::empty(root.join("namespace-empty"))
+}
+
 #[test]
+#[cfg_attr(windows, ignore = "fresh private local NTFS test folder")]
 fn deep_empty_directory_and_filtered_queries_prove_exhaustion_without_ordinal_caps() {
+    #[cfg(not(windows))]
     let f = Fixture::new("namespace-empty", |_| 0);
+    #[cfg(windows)]
+    let f = empty_namespace();
     for (method, pattern) in [
         ("file.list", None),
         ("file.glob", Some("*.missing")),

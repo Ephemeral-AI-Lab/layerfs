@@ -1,8 +1,10 @@
 //! What the CLI tests share: a home, a run with a deadline, and standard
 //! streams that are closed, full or whose reader is gone.
 #![allow(dead_code)]
+#[cfg(unix)]
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -31,7 +33,11 @@ pub fn tempdir(tag: &str) -> PathBuf {
     let name = format!("lfs-cli-{tag}-{}", std::process::id());
     let mut dir = base.join(&name);
     let mut next = 1;
-    while let Err(error) = std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+    #[cfg(unix)]
+    let create = |p: &Path| std::fs::DirBuilder::new().mode(0o700).create(p);
+    #[cfg(windows)]
+    let create = |p: &Path| std::fs::create_dir(p);
+    while let Err(error) = create(&dir) {
         assert_eq!(error.kind(), ErrorKind::AlreadyExists, "{}", dir.display());
         dir = base.join(format!("{name}-{next}"));
         next += 1;
@@ -49,14 +55,14 @@ pub fn remove_home(home: &Path) {
         let _ = std::fs::remove_dir_all(home);
         return;
     }
-    #[cfg(feature = "machine")]
+    #[cfg(all(feature = "machine", unix))]
     end_host_worker(home);
     std::fs::remove_dir_all(home).unwrap();
 }
 
 /// Ends the host worker of `home`, if one runs or is starting, and returns
 /// once it is gone.
-#[cfg(feature = "machine")]
+#[cfg(all(feature = "machine", unix))]
 fn end_host_worker(home: &Path) {
     use layerfs_home::disk::paths;
     let held = |lock: &Path| match std::fs::File::open(lock) {
@@ -104,7 +110,18 @@ pub fn layerfs<S: AsRef<std::ffi::OsStr>>(home: &Path, words: &[S]) -> Command {
 
 /// Run with exactly the given words, including when testing default text.
 pub fn bare_layerfs<S: AsRef<std::ffi::OsStr>>(home: &Path, words: &[S]) -> Command {
+    #[cfg(unix)]
     let mut command = Command::new(LAYERFS);
+    // A transferred test binary cannot use the build machine's absolute
+    // Cargo path. The Windows test runner can supply the verified binary.
+    #[cfg(windows)]
+    let mut command = {
+        let path = std::env::var_os("LAYERFS_TEST_CLI")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(LAYERFS));
+        assert!(path.is_absolute() && path.is_file());
+        Command::new(path)
+    };
     command
         .args(words)
         .env("LAYERFS_ROOT", crate::root::root_of(home))
@@ -270,6 +287,7 @@ pub fn run_with_stdin(command: &mut Command, stdin: &[u8]) -> Output {
 /// A pipe whose reader has already gone: any write to it fails with
 /// `EPIPE`, whenever the child writes. A fifo is opened for reading, then
 /// for writing, and the reader is dropped before the child starts.
+#[cfg(unix)]
 pub fn broken_pipe(tag: &str) -> Stdio {
     let dir = tempdir(&format!("fifo-{tag}"));
     let path = dir.join("pipe");
@@ -298,6 +316,7 @@ fn full() -> Stdio {
 
 /// The standard-stream sinks every write to which fails, by name: a pipe
 /// whose reader has gone, and on Linux a full device.
+#[cfg(unix)]
 pub fn failing_sinks(tag: &str) -> Vec<(&'static str, Stdio)> {
     let sinks = vec![("broken pipe", broken_pipe(tag))];
     #[cfg(target_os = "linux")]
@@ -307,6 +326,19 @@ pub fn failing_sinks(tag: &str) -> Vec<(&'static str, Stdio)> {
         sinks
     };
     sinks
+}
+
+/// A child pipe can have a relay that accepts the CLI's first write.
+/// Give the child a read-only handle and check it rejects writes directly.
+#[cfg(windows)]
+pub fn failing_sinks(_tag: &str) -> Vec<(&'static str, Stdio)> {
+    use std::io::Write;
+    let mut sink = std::fs::File::open("NUL").unwrap();
+    assert_eq!(
+        sink.write(b"x").unwrap_err().kind(),
+        ErrorKind::PermissionDenied
+    );
+    vec![("read-only handle", Stdio::from(sink))]
 }
 
 pub fn text(bytes: &[u8]) -> String {

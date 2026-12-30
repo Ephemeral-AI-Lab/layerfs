@@ -1,3 +1,5 @@
+// All installation fixtures import a Unix host tree.
+#![cfg(unix)]
 #[allow(dead_code)]
 #[path = "../support/complete/bytes.rs"]
 mod bytes;

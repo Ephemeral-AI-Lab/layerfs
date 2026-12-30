@@ -1,18 +1,25 @@
 //! Normal serverless Store proofs through the real public provider.
 use crate::support;
-use layerfs_content::{FinalizedObject, ObjectId, ObjectRole};
-use layerfs_history::{HistoryCatalog, HistoryCatalogConfig, HistoryError, ReserveRequest};
+#[cfg(unix)]
+use layerfs_content::ObjectId;
+use layerfs_content::{FinalizedObject, ObjectRole};
+use layerfs_history::HistoryCatalogConfig;
+#[cfg(unix)]
+use layerfs_history::{HistoryCatalog, HistoryError, ReserveRequest};
 use layerfs_persistence::{
     PersistenceConfig, SqliteHandles, SqlitePackLayout, SqlitePersistenceProfile,
 };
+#[cfg(unix)]
+use layerfs_storage::StorageError;
 use layerfs_storage::{
     port::{PackPersistence, PersistenceError, Reserve},
-    Storage, StorageError, StoragePolicy,
+    Storage, StoragePolicy,
 };
+use std::path::Path;
+#[cfg(unix)]
 use std::{
     io::{Read, Write},
     os::unix::net::{UnixListener, UnixStream},
-    path::Path,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
@@ -62,6 +69,7 @@ fn check(storage: &Storage) {
     );
 }
 
+#[cfg(unix)]
 /// The test harness invokes this body in a real second process. Its socket
 /// timeout ends the original transaction even if its parent disappears.
 #[test]
@@ -90,10 +98,12 @@ fn lock_child() {
     released.unwrap();
 }
 
+#[cfg(unix)]
 struct Held {
     child: Child,
     socket: UnixStream,
 }
+#[cfg(unix)]
 impl Held {
     fn start(path: &Path, socket_path: &Path) -> Self {
         let listener = UnixListener::bind(socket_path).unwrap();
@@ -149,6 +159,7 @@ impl Held {
         }
     }
 }
+#[cfg(unix)]
 impl Drop for Held {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -213,6 +224,7 @@ fn disposable_create_publish_seal_and_reopen_all_layouts() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn second_process_busy_has_no_effect_and_readers_keep_progressing() {
     let temp = support::Temp::new("serverless-busy");

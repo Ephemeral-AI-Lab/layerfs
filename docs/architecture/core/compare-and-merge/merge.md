@@ -145,7 +145,7 @@ come from one side: `RulesFrom::Ours` for `branch.merge`,
 | pattern containing `/` | anchored at the root |
 | `*`, `?` | within one name |
 | `**` | spans names; `**/` at a name boundary is zero or more directories |
-| `%include <file>` | applies another file of the same tree in place at each occurrence. An include back to an active file is skipped. The loader admits at most 16 distinct paths in forward order, including `/.lww` and any absent or non-text paths it reads. |
+| `%include <file>` | applies another file of the same tree in place at each occurrence. The path is read from the root with empty and `.` names dropped, so `./.gitignore`, `/.gitignore` and `.gitignore` are one file and `dir/` reads `/dir` (a directory contributes no rules). A path with no name left, or with a name no tree can hold (`..`, `\`, over 255 bytes), leaves the line an ordinary rule rather than fail the merge; as a lookup does, the check is per name, with no limit on the whole path or on its number of names. An include back to an active file is skipped. The loader admits at most 16 distinct paths in forward order, including `/.lww` and any absent or non-text paths it reads. |
 
 The last matching rule decides. A path both sides changed that a rule matches
 takes the side whose entry has the newer modification time, ours on a tie: the
@@ -285,6 +285,29 @@ existing inode formats. With `/.lww` rules, the restamp of files ours
 changed reads the base→ours, ours→result and base→theirs inode differences
 in one serial order and looks no serial up. [Timestamp construction](../../../../core/crates/layerfs-content/src/merge/branch_time.rs)
 
+What the pass asks the Store for follows windows, not single files and
+folders:
+
+- **Changed files**, 256 at a time. Two whole-file objects differ exactly
+  when their roots do, so one demand for the recorded lengths decides them
+  and their contents are not read; the small states of chunked files are read
+  in one more. Two chunked files of the same length still read their extents
+  one file at a time.
+- **Changed folders**, up to 128 at a time: their old and new listings, then
+  what the names bound to other inodes hold, 256 names at a time. A file that
+  replaces another at a name does not show in the inode of either, so these
+  names are compared too. A folder of more than one page is read alone.
+  At most 1,024 folders and 4,096 names, plus one round, are kept read ahead;
+  at that limit a round reads only folders needed before all that is kept, and
+  gives up as much of what is needed last. Folders with the same two listings
+  are read together.
+- **Not together:** metadata in a tree of its own, as extended attributes need,
+  is read file by file where a time is taken or set.
+
+Only the reads are ahead: the folders are decided one by one, the last
+deferred first, because an inode met under two folders keeps the later
+decision. [Replaced names](../../../../core/crates/layerfs-content/src/merge/replaced.rs)
+
 The stamp is the caller's wall clock, advanced past any later time a
 changed file already holds, never a time derived from the sides: output
 built after both heads were saved (a target kept in another Branch or
@@ -332,10 +355,9 @@ the live view and the Commit hold the same ones.
 | Merged by a `file` call: content the head already holds | the head's time, so a later `--unchanged-since` does not see it as changed |
 | Folders | as merged |
 
-Two whole-file objects differ exactly when their roots do, so the Store's
-recorded lengths, asked for once per 512 changed files, leave only chunked
-files to compare by payload. In the lane no payload is read:
-a file is taken as changed when its root is. Only with `/.lww` rules are the
+Contents and replaced names are read together as for a
+[Branch merge](#branch-merge-timestamps), the changed files 512 at a time.
+In the lane no payload is read: a file is taken as changed when its root is. Only with `/.lww` rules are the
 changed files named: from recorded bindings, one catalogue lookup per 512 files
 and one per folder level not named before, each name then checked in its
 folder's listing. A file whose names are not all recorded, such as one
@@ -459,9 +481,10 @@ consumer.
 
 | Part | Rule | Source |
 | --- | --- | --- |
-| Plan | Values, fresh serials and changed names as point records keyed by serial and name. | [`build.rs`](../../../../core/crates/layerfs-content/src/merge/plan/build.rs), [`rows.rs`](../../../../core/crates/layerfs-content/src/merge/plan/rows.rs) |
+| Plan | Values, fresh serials and changed names as point records keyed by serial and name. Header, value and fresh serial passes use independent key windows. The writer takes each chunk’s first name from its encoded bytes when writing the index. | [`build.rs`](../../../../core/crates/layerfs-content/src/merge/plan/build.rs), [`rows.rs`](../../../../core/crates/layerfs-content/src/merge/plan/rows.rs) |
 | Fresh serials | From the caller's `fresh` callback; a file value keeps its source serial only when that cannot give one serial two values. A mounted Workspace that installs the result may still have the old serial held by its kernel (a cwd, an open descriptor): each request that names it answers ESTALE and the mount keeps serving ([kernel routes](../../engine/kernel-routes/fuse.md#requests-and-replies-request-attributesrs)). | [`build.rs`](../../../../core/crates/layerfs-content/src/merge/plan/build.rs), [`eval.rs`](../../../../engine/crates/layerfs-vfs/src/job/eval.rs) |
-| Spill | Runs of at most 60 KiB chunks; up to 8 MiB held in memory, then the caller's `IndexedConstructionBacking` records. Without records a `Resident` store is used. A second walk (a rerun) adds `1 << 8` to each kind. | [`spill.rs`](../../../../core/crates/layerfs-content/src/merge/plan/spill.rs) |
+| Assignment | A source serial starts with packed carrier and inode pairs. Held points can grow in place. On the first backed overflow (pair 810), the plan indexes each distinct value once and replaces the source point with a flag recording whether the source itself was used. Each later lookup reads the flag and at most one 81-byte pair. The key excludes the derived link count, and a hit must match the full logical value. A failed write abandons this attempt’s scratch. | [`assignment.rs`](../../../../core/crates/layerfs-content/src/merge/plan/assignment.rs) |
+| Spill | Runs use chunks of at most 60 KiB. Decoders borrow held bytes and inline ranks, and take ownership of backing reads. New records fit within an 8 MiB charge or go to the caller's `IndexedEditBacking` records. An existing held assignment can grow past the charge when a hard link receives another distinct value. Without records a `Resident` store is used. Fresh ranks fit inside the existing held entry, so ranking adds no held charge. Spilled ranks retain their eight-byte big-endian encoding. Both in-memory maps read the same ordered 64-key windows. Only a nonempty window from backing records needs combining with held keys. A second walk (a rerun) adds `1 << 8` to each kind. | [`spill.rs`](../../../../core/crates/layerfs-content/src/merge/plan/spill.rs) |
 | Result | One backed update of `into`, the same canonical producer and route as a Workspace Commit. No plan rows: `into`'s root unchanged. | [`build.rs`](../../../../core/crates/layerfs-content/src/merge/plan/build.rs) |
 | Outcome | Conflicts sorted by path, then kind (`mode`, then `attribute`, last), then hunks; `.lww` decisions by path, then rule. `clean()` is true when there are no conflicts. | [`roots.rs`](../../../../core/crates/layerfs-content/src/merge/roots.rs), [`outcome.rs`](../../../../core/crates/layerfs-content/src/merge/outcome.rs) |
 
@@ -475,7 +498,7 @@ Callers in the engine:
 
 Merge records are one operation's working state, kept by the process doing
 the work and never sent to the Store (`Store::merge_records`,
-[`merge_records.rs`](../../../../engine/crates/layerfs-persistence/src/storage/merge_records.rs)):
+[`merge_records.rs`](../../../../engine/crates/layerfs-persistence/src/storage/spill/merge_records.rs)):
 in memory up to `RESIDENT_BYTES` (8 MiB), then in a private, nameless SQLite
 file of that one operation in the folder of the process's overlay template,
 which goes with the operation; a merge costs the Store no transaction on

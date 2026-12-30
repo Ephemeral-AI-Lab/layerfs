@@ -1,11 +1,12 @@
 //! #41 T8: the §7 SQLite rebuild. A compaction takes the writer lane, runs the
 //! mark, chooses `none`/`rebuild` from the wholly dead packs, builds and
-//! verifies `<store>.compact`, installs it at `G → G+1`, and leaves no
+//! verifies a per-run `.lfs-rebuild-*.db` file, installs it at `G → G+1`, and leaves no
 //! artifact; a recorded leftover is judged by the generation and removed by
 //! the next `store.compact`.
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::support;
 
+use crate::artifacts;
 use layerfs_content::{encode_whole_file_payload, FinalizedObject, ObjectId, ObjectRole};
 use layerfs_history::{
     AddLayerOutcome, AddLayerRequest, BranchId, CommitId, CommitMeta, CommitOutcome, CommitRequest,
@@ -368,6 +369,87 @@ fn an_empty_store_takes_the_none_path() {
     let reopened = reopen(&path);
     assert_eq!(generation(&reopened), before);
     reopened.history.mark().unwrap();
+}
+
+#[test]
+fn a_long_store_basename_leaves_space_for_sqlite_scratch() {
+    let (temp, handles, path) = create_store();
+    let live = filesystem_root(&handles, 1);
+    initialize(&handles, 1, live);
+    let dead = whole_file(&handles, b"nobody reaches this object");
+    let before = generation(&handles);
+    drop(handles);
+    let long = temp.join(&"x".repeat(120));
+    std::fs::rename(&path, &long).unwrap();
+    let receipt = reopen(&long).compact(&request(3)).unwrap();
+    assert_eq!(receipt.path, CompactPath::Rebuild);
+    let reopened = reopen(&long);
+    assert_eq!(generation(&reopened), before + 1);
+    assert!(located(&reopened, live));
+    assert!(!located(&reopened, dead));
+    clean(&reopened);
+}
+
+/// A competing file arrives after the visited scratch was created but
+/// before build reserved its target. Abort must remove only files it owns.
+#[test]
+fn a_collision_before_target_reservation_keeps_the_existing_file() {
+    let (_temp, handles, path) = create_store();
+    let live = filesystem_root(&handles, 1);
+    initialize(&handles, 1, live);
+    let dead = whole_file(&handles, b"unreachable data");
+    let before = generation(&handles);
+    let mut collision = None;
+    let result = handles.compact_observed(&request(8), &mut |phase| {
+        if phase == "build" {
+            let target = artifacts::staged_visited(&path).with_extension("db");
+            assert!(!target.exists());
+            std::fs::write(&target, b"existing file").unwrap();
+            collision = Some(target);
+        }
+    });
+    let target = collision.expect("build reached the collision");
+    assert!(matches!(result, Err(HistoryError::Exists(_))), "{result:?}");
+    assert_eq!(std::fs::read(&target).unwrap(), b"existing file");
+    assert_eq!(artifacts::rebuild_entries(&path), vec![target.clone()]);
+    let reopened = reopen(&path);
+    assert_eq!(generation(&reopened), before);
+    assert!(located(&reopened, live));
+    assert!(located(&reopened, dead));
+    std::fs::remove_file(target).unwrap();
+    let receipt = reopened.compact(&request(9)).unwrap();
+    assert_eq!(receipt.generation_after, before + 1);
+    clean(&reopen(&path));
+}
+
+#[test]
+fn replacing_the_verified_target_cannot_install_or_delete_the_substitute() {
+    fn substitute(path: &Path) {
+        let staged = artifacts::staged_target(path);
+        std::fs::remove_file(&staged).unwrap();
+        std::fs::write(staged, b"unrelated replacement").unwrap();
+    }
+
+    let (_temp, handles, path) = create_store();
+    let live = filesystem_root(&handles, 1);
+    initialize(&handles, 1, live);
+    let dead = whole_file(&handles, b"unreachable data");
+    let before = generation(&handles);
+    let mut req = request(10);
+    req.before_install_hook = Some(substitute);
+    let error = handles.compact(&req).unwrap_err();
+    assert!(matches!(error, HistoryError::Conflict(_)), "{error:?}");
+    let unexpected = artifacts::staged_target(&path);
+    assert_eq!(
+        std::fs::read(&unexpected).unwrap(),
+        b"unrelated replacement"
+    );
+    std::fs::remove_file(unexpected).unwrap();
+    let reopened = reopen(&path);
+    assert_eq!(generation(&reopened), before);
+    assert!(located(&reopened, dead));
+    assert!(located(&reopened, live));
+    clean(&reopened);
 }
 
 const FOREIGN_STORE: &str = "LAYERFS_COMPACTION_FOREIGN_STORE";
@@ -771,61 +853,92 @@ fn retained_history_and_its_objects_survive_a_rebuild() {
     clean(&reopened);
 }
 
+/// The Store's logical total, the sum of its Commit and Layer rows, and the
+/// LayerStack, Branch, Commit and Layer rows it holds.
+fn history_rows(path: &Path) -> (i64, i64, [i64; 4]) {
+    let sql = rusqlite::Connection::open(path).unwrap();
+    let count = |text: &str| sql.query_row(text, [], |row| row.get(0)).unwrap();
+    (
+        count("SELECT logical FROM store_totals WHERE id=1"),
+        count(
+            "SELECT (SELECT COALESCE(SUM(logical),0) FROM \"commit\")+\
+(SELECT COALESCE(SUM(logical),0) FROM layer)",
+        ),
+        [
+            count("SELECT count(*) FROM layer_stack"),
+            count("SELECT count(*) FROM branch"),
+            count("SELECT count(*) FROM \"commit\""),
+            count("SELECT count(*) FROM layer"),
+        ],
+    )
+}
+
 #[test]
-fn a_pruned_deleted_project_leaves_clean_totals_and_a_clean_next_rebuild() {
+fn a_rebuild_collects_a_deleted_project_whole_and_keeps_clean_totals() {
+    let (_temp, handles, path) = create_store();
+    let mut stacks = Vec::new();
+    for n in [1, 2] {
+        let genesis = filesystem_root(&handles, n);
+        let committed = filesystem_root(&handles, n + 2);
+        let stack = initialize(&handles, n, genesis);
+        let work = support::branch_id(n);
+        fork(&handles, stack.id, work, n);
+        commit(&handles, work, committed);
+        publish(&handles, stack.id, work);
+        stacks.push(stack.id);
+    }
+    let (logical, rows, held) = history_rows(&path);
+    assert_eq!((logical, held), (rows, [2, 2, 2, 4]));
+
+    // Two projects of the same rows: with one deleted, half stay.
+    handles
+        .history
+        .mark_stack_deleted(stacks[1], 2_000)
+        .unwrap();
+    let receipt = handles.compact(&request(32)).unwrap();
+    assert_eq!(receipt.path, CompactPath::Rebuild);
+    let reopened = reopen(&path);
+    assert_eq!(
+        history_rows(&path),
+        (logical / 2, logical / 2, [1, 1, 1, 2])
+    );
+    assert!(reopened.history.layer_stack(stacks[0]).unwrap().is_some());
+    clean(&reopened);
+
+    // No live project is an empty closure, not the absence of one.
+    reopened
+        .history
+        .mark_stack_deleted(stacks[0], 3_000)
+        .unwrap();
+    let receipt = reopened.compact(&request(33)).unwrap();
+    assert_eq!(receipt.path, CompactPath::Rebuild);
+    let reopened = reopen(&path);
+    assert_eq!(history_rows(&path), (0, 0, [0; 4]));
+    clean(&reopened);
+}
+
+#[test]
+fn history_written_after_a_mark_is_not_collected() {
     let (_temp, handles, path) = create_store();
     let genesis = filesystem_root(&handles, 1);
     let committed = filesystem_root(&handles, 2);
-    let stack = initialize(&handles, 1, genesis);
+    let one = initialize(&handles, 1, genesis);
     let work = support::branch_id(1);
-    fork(&handles, stack.id, work, 1);
+    fork(&handles, one.id, work, 1);
+    handles.history.mark_history_closure().unwrap();
+
+    // The mark is older than this Commit, this fork and this project: the
+    // rebuild marks afresh and keeps all three.
     commit(&handles, work, committed);
-    publish(&handles, stack.id, work);
-
-    // Pruning deletes the project's Commit and Layer rows. Only the AFTER
-    // INSERT triggers maintain `store_totals.logical`, so the prune itself
-    // must retract the bytes those deleted rows contributed.
-    handles.history.mark_stack_deleted(stack.id, 2_000).unwrap();
-    assert_eq!(
-        handles.history.remove_unreachable(stack.id, false).unwrap(),
-        5,
-        "one stack, one branch, two Layers and one Commit"
-    );
-    let sums = "SELECT (SELECT logical FROM store_totals WHERE id=1),\
-(SELECT COALESCE(SUM(logical),0) FROM \"commit\")+\
-(SELECT COALESCE(SUM(logical),0) FROM layer)";
-    let sql = rusqlite::Connection::open(&path).unwrap();
-    let (logical, rows): (i64, i64) = sql
-        .query_row(sums, [], |row| Ok((row.get(0)?, row.get(1)?)))
-        .unwrap();
-    drop(sql);
-    assert_eq!(rows, 0, "the deleted project's history rows are gone");
-    assert_eq!(
-        logical, rows,
-        "the prune retracts exactly the logical bytes it deletes"
-    );
-    // A doctor over the pruned Store must not fail the totals check.
-    clean(&handles);
-
-    // The next rebuild trusts those totals. Before the prune retracted them,
-    // this refused Integrity("Store totals disagree with the history rows"):
-    // the source rows summed to 0 while the totals still said 10.
-    let before = generation(&handles);
-    let receipt = handles.compact(&request(32)).unwrap();
+    fork(&handles, one.id, support::branch_id(2), 2);
+    initialize(&handles, 3, genesis);
+    let before = history_rows(&path);
+    assert_eq!(before.2, [2, 2, 1, 2]);
+    let _ = whole_file(&handles, &[7; 8 * 1024]);
+    let receipt = handles.compact(&request(34)).unwrap();
     assert_eq!(receipt.path, CompactPath::Rebuild);
-    assert_eq!(receipt.generation_after, before + 1);
     let reopened = reopen(&path);
-    assert_eq!(generation(&reopened), before + 1);
-    let sql = rusqlite::Connection::open(&path).unwrap();
-    let (logical, rows): (i64, i64) = sql
-        .query_row(sums, [], |row| Ok((row.get(0)?, row.get(1)?)))
-        .unwrap();
-    drop(sql);
-    assert_eq!(
-        (logical, rows),
-        (0, 0),
-        "the rebuilt Store keeps clean totals"
-    );
+    assert_eq!(history_rows(&path), before);
     clean(&reopened);
 }
 
@@ -859,8 +972,15 @@ fn a_build_failpoint_leaves_a_restartable_artifact() {
         matches!(error, layerfs_history::HistoryError::UnknownOutcome),
         "{error:?}"
     );
-    assert!(compact_path(&path).exists(), "the staged Store remains");
-    assert!(visited_path(&path).exists(), "the visited scratch remains");
+    let (targets, visits) = artifacts::scratch_main(&path);
+    assert_eq!(targets.len(), 1, "the staged .db Store remains");
+    assert_eq!(visits.len(), 1, "the .visited scratch remains");
+    assert!(!compact_path(&path).exists(), "no legacy .compact written");
+    assert!(
+        !visited_path(&path).exists(),
+        "no legacy .compact-visited written"
+    );
+    artifacts::assert_raw_phase_compact(&path);
     assert!(op_path(&path).exists(), "the op record remains");
 
     let reopened = reopen(&path);
@@ -872,6 +992,10 @@ fn a_build_failpoint_leaves_a_restartable_artifact() {
     let receipt = reopened.compact(&request(7)).unwrap();
     assert_eq!(receipt.path, CompactPath::Rebuild);
     assert_eq!(receipt.generation_after, before + 1);
+    assert!(
+        artifacts::rebuild_entries(&path).is_empty(),
+        "no new scratch after recovery"
+    );
     assert!(!compact_path(&path).exists());
     assert!(!visited_path(&path).exists());
     assert!(!op_path(&path).exists());
@@ -1169,27 +1293,35 @@ fn an_observed_run_is_told_each_phase_once_in_order() {
     assert_eq!(phases, ["mark"]);
 }
 
-/// A panic that unwinds out of a run (here the observer's, as the run enters
-/// `mark`, once its record is written) marks the record returned: a worker
-/// that lives on after it would otherwise read the Store `busy` until it
-/// restarts (plan Part 3 fix 2). The record stays for the next run to judge.
+/// Unwinding releases the marker lock without rewriting the file, even
+/// when the worker remains alive and can run another compaction.
 #[test]
-fn a_panic_out_of_a_run_marks_its_record_returned() {
+fn a_panic_releases_the_record_without_rewriting_it() {
     let (_temp, handles, path) = create_store();
     let request = CompactRequest {
         op_id: [36; 16],
         owner_pid: Some(std::process::id()),
         ..CompactRequest::default()
     };
+    let mut held = None;
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         handles.compact_observed(&request, &mut |phase| {
+            held = Some((
+                artifacts::read_op_text(&path),
+                compact_op_status(&path).expect("live marker"),
+            ));
             assert_ne!(phase, "mark", "the observer stops the run in mark");
         })
     }));
     assert!(run.is_err(), "the run unwound");
     let op = compact_op_status(&path).expect("the run left its record");
     assert_eq!(op.op_id, [36; 16]);
-    assert!(op.returned, "an unwound run's record is marked returned");
+    let (text, live) = held.unwrap();
+    assert!(!live.returned);
+    assert_eq!(live.status(true).state, "busy");
+    assert_eq!(artifacts::op_field(&text, "returned"), None);
+    assert_eq!(text, artifacts::read_op_text(&path));
+    assert!(op.returned, "the marker lock was released on unwind");
     assert_eq!(op.status(true).state, "unresolved");
 }
 
@@ -1237,7 +1369,8 @@ fn a_leftover_op_reports_its_phase_and_state() {
     let op = compact_op_status(&path).expect("the leftover op record is readable");
     assert_eq!(op.op_id, [21; 16]);
     assert_eq!(op.generation, i64::try_from(before).unwrap());
-    assert_eq!(op.phase, "build");
+    assert_eq!(op.phase, "mark", "phase=compact projects as coarse mark");
+    artifacts::assert_raw_phase_compact(&path);
     assert_eq!(op.owner_pid, Some(std::process::id()));
     assert!(op.started_ms > 0);
     assert!(
@@ -1250,7 +1383,7 @@ fn a_leftover_op_reports_its_phase_and_state() {
     let leftover = op.status(true);
     assert_eq!(leftover.id, "op-15151515151515151515151515151515");
     assert_eq!(leftover.name, "store.compact");
-    assert_eq!(leftover.phase, "build");
+    assert_eq!(leftover.phase, "mark");
     assert_eq!(leftover.started, op.started_ms);
     assert!(leftover.uncertain, "an unsettled record is uncertain");
     assert_eq!(leftover.state, "unresolved");
@@ -1263,7 +1396,21 @@ fn a_leftover_op_reports_its_phase_and_state() {
     let gone = op.status(false);
     assert!(gone.uncertain);
     assert_eq!(gone.state, "unresolved");
-    assert_eq!(gone.phase, "build");
+    assert_eq!(gone.phase, "mark");
+
+    // The committed compaction admission intent has nullable `phase = None`.
+    {
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        let phases: Vec<Option<String>> = connection
+            .prepare("SELECT phase FROM gc_intent WHERE kind = 'compaction'")
+            .unwrap()
+            .query_map([], |row| row.get::<_, Option<String>>(0))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        assert_eq!(phases, vec![None], "compaction intent phase stays NULL");
+        drop(connection);
+    }
 
     // The next run settles the recorded leftover: artifact, intent and op go.
     let reopened = reopen(&path);
@@ -1562,14 +1709,15 @@ fn table_count(path: &Path, table: &str) -> i64 {
         .unwrap()
 }
 
-/// Writes an op record the way `RunOp` does, with `generation` deliberately
-/// not the Store's.
+/// A v1 marker for the fixture's catalog at the specified generation.
 fn write_op_record(path: &Path, generation: u64) {
     let zeros = "00".repeat(32);
+    let id = layerfs_history::CatalogId::derive(BINDING).unwrap();
+    let catalog = artifacts::hex(id.as_slice());
     let text = format!(
         "version=1\nop_id=00112233445566778899aabbccddeeff\ngeneration={generation}\n\
 phase=mark\nstarted_ms=1\nowner_pid=\nowner_pid_start=\nowner_pid_boot=\n\
-catalog_id=0102030405060708090a0b0c0d0e0f10\nnext_history_serial=1\nnext_pack_id=1\n\
+catalog_id={catalog}\nnext_history_serial=1\nnext_pack_id=1\n\
 next_ordinal=1\nmark_serial=0\nmark_pack_id=1\nmark_digest={zeros}\nmark_totals=0,0,0,0\n\
 mark_stamp=0\nhistory_rows=0\nlive_heads_digest={zeros}\n"
     );
@@ -1641,6 +1789,11 @@ fn hex16(bytes: &[u8; 16]) -> String {
 /// this live process, so the second must refuse it and change nothing.
 fn refuse_live_owner(store: &Path) {
     let first = compact_op_status(store).expect("the first run's record");
+    assert!(!first.returned, "the owner holds the install marker");
+    assert_eq!(first.status(true).state, "busy");
+    // A caller with no process evidence must respect the marker lock too.
+    let error = reopen(store).compact(&request(0x7c)).unwrap_err();
+    assert!(matches!(error, HistoryError::BusyOp(_)), "{error:?}");
     let second = reopen(store);
     let error = second
         .compact(&CompactRequest {
@@ -1654,7 +1807,11 @@ fn refuse_live_owner(store: &Path) {
             assert_eq!(state.kind, GcIntentKind::Compaction);
             assert_eq!(state.scope_kind, GcScopeKind::Store);
             assert_eq!(state.entity, "store");
-            assert_eq!(state.phase.as_deref(), Some("install"));
+            assert_eq!(
+                state.phase.as_deref(),
+                Some("mark"),
+                "live-owner BusyOp uses coarse mark"
+            );
             assert_eq!(state.op, hex16(&first.op_id));
             assert!(!state.uncertain);
         }
@@ -1662,7 +1819,11 @@ fn refuse_live_owner(store: &Path) {
     }
     let recorded = compact_op_status(store).expect("the first run's record survives");
     assert_eq!(recorded.op_id, first.op_id, "the first op record is kept");
-    assert_eq!(recorded.phase, "install", "the first phase is unchanged");
+    assert_eq!(
+        recorded.phase, "mark",
+        "the first phase projects coarse mark"
+    );
+    artifacts::assert_raw_phase_compact(store);
     assert_eq!(recorded.owner_pid, Some(std::process::id()));
     // The record keeps the namespace this process wrote, so a probe in another
     // namespace never reads the owner as live.
@@ -1830,7 +1991,7 @@ fn a_returned_unknown_outcome_is_judged_by_the_next_run() {
     let returned = compact_op_status(&path).expect("the returned run's record");
     assert!(
         returned.returned,
-        "the record is marked returned once the call replies"
+        "the record is unlocked once the call replies"
     );
     assert_eq!(
         returned.owner_pid,
@@ -1896,7 +2057,7 @@ fn a_returned_residue_is_judged_by_the_next_run() {
         receipt.residue
     );
     let returned = compact_op_status(&path).expect("the returned residue's record");
-    assert!(returned.returned, "the record is marked returned");
+    assert!(returned.returned, "the record is unlocked");
     assert_eq!(returned.status(true).state, "unresolved");
 
     // The recorded leftover is not refused `Busy` while the artifact cannot be
@@ -2481,4 +2642,200 @@ fn a_refused_seal_cleans_up_under_the_writer_lane() {
     );
     competitor.join().unwrap();
     drop(held);
+}
+
+fn compact_object_bytes(handles: &SqliteHandles, id: ObjectId) -> Vec<u8> {
+    let storage = Storage::new(handles.storage.clone()).unwrap();
+    storage
+        .reader()
+        .unwrap()
+        .read_objects(&[id])
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("one object")
+}
+
+/// Legacy SQL `gc_op` row on a format-5 Store (layerfs-project#471 PR-6a):
+/// ordinary open/read and current upgrade leave it untouched; compaction
+/// refuses `Busy` before deleting abandoned Init rows, preserving the row,
+/// heads, totals and abandoned working rows; deleting it unblocks compaction.
+#[test]
+fn a_legacy_gc_op_row_refuses_compact_and_survives_open_and_upgrade() {
+    use layerfs_persistence::upgrade::{upgrade_sqlite, UpgradeOutcome, UpgradeRequest};
+    use std::sync::atomic::AtomicBool;
+
+    let temp = Temp::new("sqlite-compact-gc-op-blocker");
+    let path = temp.join("store.sqlite");
+    let config = PersistenceConfig::sqlite(path.clone())
+        .with_sqlite_profile(SqlitePersistenceProfile::Normal)
+        .with_sqlite_acquisition(SqliteAcquisitionSchema::Tables);
+    let handles = SqliteHandles::create(
+        config.clone(),
+        StoragePolicy::frozen_default(),
+        &HistoryCatalogConfig {
+            binding_key: BINDING.to_vec(),
+            cursor_key: [71; 32],
+            incarnation: 7,
+        },
+    )
+    .unwrap();
+    let live = filesystem_root(&handles, 1);
+    let stack = initialize(&handles, 1, live);
+    let live_bytes = compact_object_bytes(&handles, live);
+    let _dead = whole_file(&handles, b"dead");
+
+    // Abandoned Init row from a dead epoch: a normal compact would discard it.
+    {
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute(
+                "INSERT INTO init_operation(owner_epoch,phase,source_device,source_inode,stack_id,scope) \
+                 VALUES(999,1,zeroblob(8),zeroblob(8),zeroblob(16),zeroblob(32))",
+                [],
+            )
+            .unwrap();
+        let uv: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert!((96..=104).contains(&uv), "format 5 user_version: {uv}");
+        drop(connection);
+    }
+    assert_eq!(table_count(&path, "init_operation"), 1);
+    let before = generation(&handles);
+    let heads_before = layerfs_persistence::read_heads(&path).unwrap();
+    let totals_before = pack_totals_and_sums(&path);
+    drop(handles);
+
+    let gc_op_row = |path: &Path| -> (i64, String, i64) {
+        let connection =
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        connection
+            .query_row(
+                "SELECT generation,phase,started_ms FROM gc_op WHERE id=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+    };
+
+    {
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute(
+                "INSERT INTO gc_op(id,generation,phase,started_ms) VALUES(1,?1,'build',1)",
+                rusqlite::params![i64::try_from(before).unwrap()],
+            )
+            .unwrap();
+        drop(connection);
+    }
+    assert_eq!(table_count(&path, "gc_op"), 1);
+
+    // Ordinary open/read preserves the row.
+    let read_only = SqliteHandles::open_read_only(config.clone(), BINDING, [71; 32]).unwrap();
+    assert_eq!(generation(&read_only), before);
+    assert!(read_only.history.layer_stack(stack.id).unwrap().is_some());
+    drop(read_only);
+    let open_rw = SqliteHandles::open_writable(config.clone(), BINDING, [71; 32]).unwrap();
+    assert_eq!(table_count(&path, "gc_op"), 1);
+    assert_eq!(
+        gc_op_row(&path),
+        (i64::try_from(before).unwrap(), "build".to_owned(), 1)
+    );
+
+    // compact refuses Busy before touching abandoned Init rows, heads or totals.
+    let error = open_rw.compact(&request(0xb1)).unwrap_err();
+    assert!(
+        matches!(error, HistoryError::Busy),
+        "expected Busy, got {error:?}"
+    );
+    assert_eq!(table_count(&path, "gc_op"), 1, "gc_op row preserved");
+    assert_eq!(
+        gc_op_row(&path),
+        (i64::try_from(before).unwrap(), "build".to_owned(), 1)
+    );
+    assert_eq!(
+        table_count(&path, "init_operation"),
+        1,
+        "abandoned Init rows preserved by preflight Busy"
+    );
+    assert_eq!(
+        layerfs_persistence::read_heads(&path).unwrap(),
+        heads_before,
+        "heads unchanged"
+    );
+    assert_eq!(
+        pack_totals_and_sums(&path),
+        totals_before,
+        "totals unchanged"
+    );
+    assert!(!op_path(&path).exists(), "no marker written on Busy");
+    assert!(
+        artifacts::rebuild_entries(&path).is_empty(),
+        "no new scratch on Busy"
+    );
+    {
+        let check = SqliteHandles::open_writable(config.clone(), BINDING, [71; 32]).unwrap();
+        assert_eq!(generation(&check), before);
+        assert!(located(&check, live), "live root still readable at G");
+        drop(check);
+    }
+
+    // Current format upgrade leaves the `gc_op` row untouched.
+    let cancel = AtomicBool::new(false);
+    let report = upgrade_sqlite(
+        &path,
+        &UpgradeRequest {
+            cancel: &cancel,
+            failpoint: None,
+        },
+        &mut |_| {},
+    )
+    .expect("upgrade_sqlite on current Store");
+    assert_eq!(report.outcome, UpgradeOutcome::Current);
+    assert_eq!(table_count(&path, "gc_op"), 1);
+    assert_eq!(
+        gc_op_row(&path),
+        (i64::try_from(before).unwrap(), "build".to_owned(), 1)
+    );
+
+    // Removing the row unblocks compaction: abandoned rows cleaned and rebuild runs.
+    {
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute("DELETE FROM gc_op WHERE id=1", [])
+            .unwrap();
+        drop(connection);
+    }
+    let compact_handles = SqliteHandles::open_writable(config, BINDING, [71; 32]).unwrap();
+    let receipt = compact_handles.compact(&request(0xb2)).unwrap();
+    assert_eq!(receipt.path, CompactPath::Rebuild);
+    assert_eq!(receipt.generation_before, before);
+    assert_eq!(receipt.generation_after, before + 1);
+    assert!(receipt.residue.artifacts.is_empty());
+    assert_eq!(table_count(&path, "gc_op"), 0);
+    assert_eq!(
+        table_count(&path, "init_operation"),
+        0,
+        "abandoned Init rows now cleaned"
+    );
+    assert!(artifacts::rebuild_entries(&path).is_empty());
+    assert!(!op_path(&path).exists());
+    let final_handles = SqliteHandles::open_writable(
+        PersistenceConfig::sqlite(path.clone())
+            .with_sqlite_profile(SqlitePersistenceProfile::Normal)
+            .with_sqlite_acquisition(SqliteAcquisitionSchema::Tables),
+        BINDING,
+        [71; 32],
+    )
+    .unwrap();
+    assert!(located(&final_handles, live));
+    assert_eq!(compact_object_bytes(&final_handles, live), live_bytes);
+    assert!(final_handles
+        .history
+        .layer_stack(stack.id)
+        .unwrap()
+        .is_some());
+    clean(&final_handles);
 }

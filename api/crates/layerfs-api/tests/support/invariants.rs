@@ -136,7 +136,14 @@ pub fn assert_settled_invariants_with(
     assert_store_ready(&before, store);
     assert_record_matches_expect(&before, expect, false);
 
-    // I1: `project.list` and `file.read` work (and settle any dead `op` into `last_op`).
+    // I1: ordinary reads leave pending recovery evidence untouched.
+    let evidence = || {
+        let record = read_record(&paths::store_record(home, store))
+            .unwrap()
+            .unwrap();
+        ["op", "last_op", "leftovers", "incoming_on"].map(|key| record.get(key).cloned())
+    };
+    let pending = evidence();
     let listed = call(home, "project.list", &[("store", t(store))]);
     assert_ne!(
         listed.as_ref().err().map(|(c, _)| c.as_str()),
@@ -149,7 +156,10 @@ pub fn assert_settled_invariants_with(
         check_file(home, store, file_check, call);
     }
 
-    // Re-read after `project.list`/`file.read` so settled `last_op` and `op == None` hold.
+    assert_eq!(evidence(), pending, "ordinary read changed recovery state");
+    if pending[0].is_some() {
+        layerfs_store::admin::record::settle::settle_dead(home, store).unwrap();
+    }
     let got = call(home, "store.get", &get_args)
         .unwrap_or_else(|e| panic!("I1/I3 store.get {store}: {e:?}"));
     assert_store_ready(&got, store);
@@ -172,12 +182,7 @@ pub fn assert_settled_invariants_with(
         );
     }
     if let Some(retired) = expect.retired {
-        let rec_retired = record.get("last_transfer").and_then(|lt| lt.get("retired"));
-        assert_eq!(
-            rec_retired,
-            Some(&SdkValue::Bool(retired)),
-            "I2 record last_transfer.retired mismatch: {record:?}"
-        );
+        assert_eq!(transfer_retired(&record), retired, "{record:?}");
     }
 
     assert_last_op(&got, &record, expect);
@@ -198,6 +203,25 @@ pub fn assert_settled_invariants_with(
     }
 
     check_mount(home, store, expect.mount, call);
+}
+
+/// Check the raw move evidence independently of the status projection.
+pub fn transfer_retired(record: &SdkValue) -> bool {
+    let last = record.get("last_transfer").expect("transfer history");
+    let id = last.get_text("by").expect("move identity");
+    assert!(!id.is_empty());
+    let from = last.get_text("from").expect("source machine");
+    let retired = match record.get("leftovers") {
+        Some(SdkValue::List(items)) => !items.iter().any(|item| {
+            item.get_text("kind") == Some("store_copy")
+                && item.get_text("on") == Some(from)
+                && item.get_text("by") == Some(id)
+        }),
+        None => true,
+        _ => panic!("invalid move evidence: {record:?}"),
+    };
+    assert_eq!(last.get("retired"), Some(&SdkValue::Bool(retired)));
+    retired
 }
 
 fn assert_store_ready(got: &SdkValue, store: &str) {
@@ -451,7 +475,9 @@ fn assert_no_disk_leftovers(root: &Path, store: &str) {
             let name = entry.file_name();
             let s = name.to_string_lossy();
             assert!(
-                !s.starts_with(".restore-") && !s.ends_with(".uploading"),
+                !s.starts_with(".restore-")
+                    && !s.ends_with(".uploading")
+                    && !s.starts_with(".lfs-rebuild-"),
                 "I5 staging entry remained: {}",
                 entry.path().display()
             );
@@ -540,11 +566,7 @@ fn check_mount(home: &Path, store: &str, check: MountCheck<'_>, call: CallFn<'_>
     impl Drop for Cleanup<'_, '_> {
         fn drop(&mut self) {
             if let Some(ws) = self.ws.take() {
-                let _ = (self.call)(
-                    self.home,
-                    "workspace.unmount",
-                    &[("workspace", t(&ws)), ("discard", SdkValue::Bool(true))],
-                );
+                let _ = (self.call)(self.home, "workspace.unmount", &[("workspace", t(&ws))]);
                 wait_host_daemon_exit(self.home, self.store);
             }
             if let Some(branch) = self.branch.take() {
@@ -598,15 +620,8 @@ fn check_mount(home: &Path, store: &str, check: MountCheck<'_>, call: CallFn<'_>
         }
     }
     guard.ws = None;
-    (guard.call)(
-        home,
-        "workspace.unmount",
-        &[
-            ("workspace", t(&ws_handle)),
-            ("discard", SdkValue::Bool(true)),
-        ],
-    )
-    .unwrap_or_else(|e| panic!("I1 workspace.unmount {ws_handle}: {e:?}"));
+    (guard.call)(home, "workspace.unmount", &[("workspace", t(&ws_handle))])
+        .unwrap_or_else(|e| panic!("I1 workspace.unmount {ws_handle}: {e:?}"));
     wait_host_daemon_exit(home, store);
     if let Some(tmp) = guard.branch.take() {
         (guard.call)(

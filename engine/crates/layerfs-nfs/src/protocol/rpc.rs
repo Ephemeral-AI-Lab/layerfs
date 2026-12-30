@@ -31,6 +31,8 @@ pub enum Accept {
     },
     ProcedureUnavailable,
     GarbageArguments,
+    /// `SYSTEM_ERR`: the server failed in a way the procedure cannot report.
+    SystemError,
 }
 /// The caller's identity as AUTH_UNIX states it. AUTH_NONE has none.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -89,9 +91,23 @@ impl Records {
             valid: 0,
         }
     }
+    /// A connection with read-ahead is still processing received work,
+    /// even between two calls to the record decoder.
+    #[cfg(windows)]
+    pub(crate) fn buffered(&self) -> bool {
+        self.valid != 0
+    }
     /// Reads one whole record (all fragments), bounded by [`RECORD_LIMIT`].
     /// `Ok(None)` is an orderly end of stream before a record started.
     pub fn read(&mut self, stream: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
+        self.read_limited(stream, RECORD_LIMIT)
+    }
+
+    pub(crate) fn read_limited(
+        &mut self,
+        stream: &mut impl Read,
+        limit: usize,
+    ) -> io::Result<Option<Vec<u8>>> {
         loop {
             if self.valid < 4 {
                 if !self.receive(stream)? {
@@ -106,12 +122,12 @@ impl Records {
                 self.buffer[3],
             ]);
             let length = (header & !LAST_FRAGMENT) as usize;
-            if length > RECORD_LIMIT {
+            if length > limit {
                 return Err(too_large());
             }
             if header & LAST_FRAGMENT == 0 {
                 // A fragment chain: its bodies are not contiguous.
-                return self.chain(stream, length);
+                return self.chain(stream, length, limit);
             }
             if self.valid >= 4 + length {
                 let record = self.buffer[4..4 + length].to_vec();
@@ -168,12 +184,17 @@ impl Records {
         Ok(Some(record))
     }
     /// A fragment chain: each fragment's body follows its own header.
-    fn chain(&mut self, stream: &mut impl Read, mut length: usize) -> io::Result<Option<Vec<u8>>> {
+    fn chain(
+        &mut self,
+        stream: &mut impl Read,
+        mut length: usize,
+        limit: usize,
+    ) -> io::Result<Option<Vec<u8>>> {
         self.consume(4); // the first fragment's header, already framed
         let mut record = Vec::new();
         let mut header = [0; 4];
         loop {
-            if record.len() + length > RECORD_LIMIT {
+            if record.len() + length > limit {
                 return Err(too_large());
             }
             let start = record.len();
@@ -182,11 +203,11 @@ impl Records {
             self.take(stream, &mut header)?;
             let word = u32::from_be_bytes(header);
             length = (word & !LAST_FRAGMENT) as usize;
-            if length > RECORD_LIMIT {
+            if length > limit {
                 return Err(too_large());
             }
             if word & LAST_FRAGMENT != 0 {
-                if record.len() + length > RECORD_LIMIT {
+                if record.len() + length > limit {
                     return Err(too_large());
                 }
                 let start = record.len();
@@ -319,6 +340,7 @@ pub fn accepted(xid: u32, status: Accept) -> Writer {
         Accept::ProgramMismatch { low, high } => reply.u32(2).u32(low).u32(high),
         Accept::ProcedureUnavailable => reply.u32(3),
         Accept::GarbageArguments => reply.u32(4),
+        Accept::SystemError => reply.u32(5),
     };
     reply
 }

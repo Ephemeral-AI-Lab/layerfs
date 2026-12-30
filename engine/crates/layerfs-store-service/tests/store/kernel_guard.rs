@@ -1,8 +1,8 @@
 //! Direct Store access is refused `Unsupported` where the Store's locks do
-//! not reach every opener (#352 F-020): off Linux and macOS, and on Linux for
+//! not reach every opener (#352 F-020): outside the native platforms or on
 //! a filesystem outside the allowlist (here tmpfs). The refusal comes before
 //! any file is opened: the Store file's bytes are unchanged and no overlay
-//! template is created. On macOS a local apfs or hfs directory is allowed.
+//! template is created. Windows also rejects a multiply linked Store on NTFS.
 use layerfs_store_service::{OpenRefusal, StoreService};
 use std::path::{Path, PathBuf};
 
@@ -26,14 +26,20 @@ fn refused(directory: &Path) -> (String, Vec<u8>, Vec<u8>) {
 }
 
 fn scratch(parent: &Path, label: &str) -> PathBuf {
+    #[cfg(unix)]
     use std::os::unix::fs::DirBuilderExt;
     let directory = parent.join(format!("layerfs-guard-{label}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&directory);
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&directory)
-        .unwrap();
+    #[cfg(unix)]
+    {
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir(&directory).unwrap();
     directory
 }
 
@@ -113,6 +119,7 @@ fn direct_access_is_allowed_on_a_local_macos_filesystem() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::installed;
 
 /// Refuse corrupt Store contents at the read-only open, before any call.
@@ -414,7 +421,7 @@ fn three_processes_open_direct_and_commit_concurrently() {
     fixture.cleanup();
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 #[test]
 fn direct_access_is_unsupported_off_linux() {
     let directory = scratch(&std::env::temp_dir(), "host");
@@ -472,4 +479,21 @@ fn direct_access_is_unsupported_on_a_filesystem_outside_the_allowlist() {
     assert!(reason.contains("ext4, xfs or btrfs"), "{reason}");
     assert_eq!(before, after);
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn a_second_link_to_the_ntfs_store_is_refused_before_opening_sqlite() {
+    let directory = scratch(&std::env::temp_dir(), "hard-link");
+    let store = directory.join("store.sqlite");
+    let link = directory.join("second.sqlite");
+    std::fs::File::create_new(&store).unwrap();
+    std::fs::hard_link(&store, &link).unwrap();
+    let (reason, before, after) = refused(&directory);
+    assert!(reason.contains("NTFS"), "{reason}");
+    assert_eq!(after, before);
+    assert_eq!(std::fs::read(&link).unwrap(), before);
+    std::fs::remove_file(link).unwrap();
+    std::fs::remove_file(store).unwrap();
+    std::fs::remove_dir(directory).unwrap();
 }

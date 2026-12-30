@@ -1,8 +1,11 @@
 mod commit_displaced;
 mod contract;
 mod disabled_platforms;
+#[cfg(unix)]
 mod gc;
+#[cfg(unix)]
 mod log;
+#[cfg(unix)]
 mod log_redaction;
 mod panic;
 mod progress_options;

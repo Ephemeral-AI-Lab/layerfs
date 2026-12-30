@@ -1604,6 +1604,8 @@ fn shared_store_lease_and_concurrent_remove_admission() {
         ],
     );
     assert_same_tree(&source, &busy_dest);
+    assert_eq!(read_record(&store_rec_path).unwrap().unwrap(), dead_rec);
+    layerfs_store::admin::record::settle::settle_dead(&home, "shop").unwrap();
     let settled = read_record(&store_rec_path).unwrap().unwrap();
     assert!(settled.get("op").is_none(), "{settled:?}");
     let last_op = settled.get("last_op").expect("last_op written on settle");
@@ -1995,6 +1997,87 @@ fn killed_export_staging_is_swept_without_touching_unrelated_or_live_dirs() {
     }
 }
 
+// The output callback checks cancellation at a part boundary. A later
+// file in the same directory page must not fail an earlier full part.
+#[test]
+fn export_observes_a_later_body_failure_only_after_earlier_parts() {
+    let home = private_home("ordered-home");
+    ok(&home, "store.create", &[("name", t("shop"))]);
+    let source = tempdir("ordered-src");
+    let parent = tempdir("ordered-out");
+    for folder in ["short", "full"] {
+        let dir = source.join(folder);
+        std::fs::create_dir(&dir).unwrap();
+        for i in 0..31 {
+            std::fs::write(dir.join(format!("{i:02}")), vec![i as u8; 64 << 10]).unwrap();
+        }
+        std::fs::write(dir.join("x"), vec![31; 56 << 10]).unwrap();
+        if folder == "full" {
+            std::fs::write(dir.join("y"), vec![32; 8 << 10]).unwrap();
+        }
+        std::fs::write(dir.join("z"), b"last").unwrap();
+    }
+    ok(
+        &home,
+        "project.init",
+        &[
+            ("project", t("shop/app")),
+            ("folder", t(source.to_str().unwrap())),
+        ],
+    );
+    // Only the shared last file is small. Damage its declared length in
+    // this scratch Store, leaving the directory and inode lookups intact.
+    let change_length = |delta: i64| {
+        let db = rusqlite::Connection::open(paths::store_file(&home, "shop")).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE object_location SET canonical_length=canonical_length+?1
+                 WHERE role=?2 AND canonical_length<1024",
+                rusqlite::params![delta, layerfs_content::ObjectRole::WholeFile.code()],
+            )
+            .unwrap(),
+            1
+        );
+    };
+    change_length(1);
+    let dest = parent.join("result");
+    let export = |path: &str, cancel: bool| {
+        let stop = layerfs_api::Stop::new();
+        layerfs_api::call_with_stop(
+            Some(crate::root::root_of(&home)),
+            "project.export",
+            SdkValue::map([
+                ("project", t("shop/app")),
+                ("destination", t(dest.to_str().unwrap())),
+                ("path", t(path)),
+            ]),
+            &mut |event| {
+                if cancel && phase_of(&event).as_deref() == Some("export") {
+                    stop.request();
+                }
+            },
+            &stop,
+        )
+    };
+    let damaged = export("/full", false).unwrap_err();
+    assert_ne!(damaged.code, "Stopped");
+    let short = export("/short", true).unwrap_err();
+    assert_eq!(short.code, damaged.code);
+    assert_eq!(short.message, damaged.message);
+    // With y, payload alone reaches 2 MiB. Even though y and z fit
+    // together in 128 KiB, the stop at the flush comes before z.
+    let full = export("/full", true).unwrap_err();
+    assert_eq!(full.code, "Stopped");
+    assert_eq!(full.detail.get_text("phase"), Some("export"));
+    assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
+    change_length(-1);
+    export("/full", false).unwrap();
+    assert_same_tree(&source.join("full"), &dest);
+    for dir in [home, source, parent] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 #[test]
 fn cooperative_stop_before_and_at_export_commit() {
     let home = private_home("stop-commit-home");
@@ -2098,6 +2181,14 @@ fn path_exports_one_folder_file_or_symlink() {
     ok(&home, "store.create", &[("name", t("shop"))]);
     let source = tempdir("path-src");
     let big = populate_sample(&source);
+    // Cross the listing window, then pop nested frames before shorter siblings.
+    let nested = source.join("window");
+    std::fs::create_dir_all(nested.join("a/long-folder/empty")).unwrap();
+    std::fs::write(nested.join("a/long-folder/leaf"), "deep").unwrap();
+    for n in 0..65 {
+        std::fs::write(nested.join(format!("entry-{n:02}")), [n as u8]).unwrap();
+    }
+    std::fs::write(nested.join("z"), "last").unwrap();
     ok(
         &home,
         "project.init",
@@ -2139,6 +2230,12 @@ fn path_exports_one_folder_file_or_symlink() {
     assert_eq!(last.get_text("phase"), Some("finalize"));
     assert_eq!(last.get_int("total"), res.get_int("size"));
 
+    let window = out_parent.join("window");
+    let result = export(&window, "/window", &mut Vec::new()).unwrap();
+    assert_eq!(result.get_int("file_count"), Some(67));
+    assert_eq!(result.get_int("dir_count"), Some(3));
+    assert_same_tree(&nested, &window);
+
     // a folder below a read-only one, into an existing empty folder
     let sub = out_parent.join("sub");
     std::fs::create_dir(&sub).unwrap();
@@ -2169,8 +2266,18 @@ fn path_exports_one_folder_file_or_symlink() {
         ("/zero.txt", "zero.txt"),
     ] {
         let dest = out_parent.join(format!("one-{name}"));
-        export(&dest, path, &mut Vec::new()).unwrap();
-        assert_same_tree(&source.join(&path[1..]), &dest);
+        let mut events = Vec::new();
+        let answer = export(&dest, path, &mut events).unwrap();
+        let original = source.join(&path[1..]);
+        let size = std::fs::metadata(&original).unwrap().len() as i64;
+        assert_eq!(answer.get_int("size"), Some(size));
+        assert_eq!(answer.get_int("file_count"), Some(1));
+        assert!(!events.is_empty());
+        for event in &events {
+            let progress = event.get("progress").unwrap();
+            assert_eq!(progress.get_int("total"), Some(size), "{event:?}");
+        }
+        assert_same_tree(&original, &dest);
     }
 
     // a symlink: its target, never followed
@@ -2183,7 +2290,7 @@ fn path_exports_one_folder_file_or_symlink() {
     // `/` is the whole tree
     let whole = out_parent.join("whole");
     let res = export(&whole, "/", &mut Vec::new()).unwrap();
-    assert_eq!(res.get_int("file_count"), Some(9));
+    assert_eq!(res.get_int("file_count"), Some(9 + 67));
     assert_same_tree(&source, &whole);
 
     // nothing but the destinations: no staging folder is left

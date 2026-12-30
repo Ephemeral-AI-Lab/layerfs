@@ -5,8 +5,10 @@ use crate::json;
 use crate::record::file::{now_ms, private_dir, to_hex};
 use crate::reply::outcome::failed;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+#[cfg(unix)]
 use std::fs;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
@@ -24,6 +26,17 @@ pub fn log_line(home: &Path, name: &str, value: &SdkValue) -> Result<(), SdkRefu
     let dir = crate::disk::paths::log_dir(home);
     private_dir(&dir)?;
     let path = dir.join(name);
+    #[cfg(windows)]
+    let mut file = {
+        if path.parent() != Some(dir.as_path()) || path.file_name() != Some(name.as_ref()) {
+            return Err(crate::reply::outcome::refused(
+                "InvalidInput",
+                "a log name must be a file name",
+            ));
+        }
+        crate::disk::windows::append(&path).map_err(failed)?
+    };
+    #[cfg(unix)]
     let mut file = fs::OpenOptions::new()
         .append(true)
         .create(true)

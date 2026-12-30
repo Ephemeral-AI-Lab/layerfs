@@ -10,6 +10,12 @@ and carries evidence of it that LayerFS wrote, not the author.
 
 **Contents:** [Where to go](#where-to-go) · [The workflow](#the-workflow) · [Pick the type](#pick-the-type) · [Before you start](#before-you-start) · [Words](#words) · [The tag](#the-tag) · [Rules](#rules) · [A contribution in steps](#a-contribution-in-steps) · [Done when](#done-when) · [Every page](#every-page)
 
+Before proposing work, check the
+[features planned for removal](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/README.md#planned-removals).
+Do not open issues or pull requests to extend them. Direct migration
+questions to [LayerFS Discussions](https://github.com/Ephemeral-AI-Lab/layerfs/discussions).
+Work on replacements, migration and removal follows the usual process.
+
 ## Where to go
 
 | You are | Read |
@@ -73,7 +79,7 @@ Read only the pages your task names.
  What does the change touch?                                         |
    |                                                                 |
    +-- merge, Commit, publish, ---> random-input tests, and all      |
-   |   storage, upgrade, removal    five turns of the slow tests     |
+   |   storage, upgrade, removal    five turns of the default tests  |
    +-- what users see or call ---> public change block, and the      |
    |                                command table before and after   |
    +-- perf, or a path where -----> mini benchmark                   |
@@ -159,7 +165,7 @@ is only the short word in the title.
 | When | Bring |
 | --- | --- |
 | always | tests inside the [test time](guides/tests.md) |
-| it touches merge, Commit, publish, storage, upgrade or removal | random-input tests, and all five turns of the slow tests, once ([test speed](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/develop/test-speed.md)) |
+| it touches merge, Commit, publish, storage, upgrade or removal | random-input tests, and all five turns of the default tests, once ([test speed](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/develop/test-speed.md)) |
 | it changes what users see or call: a command, option, answer or error code | what its class of [public change](guides/public-changes.md) asks |
 | it touches a speed-sensitive path, or adds work for each file, line or request | a [mini benchmark](guides/mini-bench.md#when-to-run-one) |
 
@@ -170,8 +176,9 @@ contribution is developed inside LayerFS with it: the project, the task
 Branch, `file` edits, builds and tests with `workspace exec`, delivery.
 This skill only adds what a contribution needs around that work and never
 repeats it. Without develop-in-layerfs, stop and install it: never edit a
-host checkout instead. The one exception is a change to
-[documentation only](types/docs.md).
+host checkout instead. The [documentation-only exemptions](types/docs.md)
+cover evidence and review. The same Branch workflow and ban on Git worktrees
+apply to people and agents for every change.
 
 ## Words
 
@@ -234,6 +241,7 @@ call, and `layerfs home log --tag gh:layerfs:1234` reads them back.
    opens, and after every push, a fresh agent session that never saw the
    author's work tries to break the head commit, and every finding is fixed
    or answered. Merge, Commit and storage changes need two ([start one](../maintain-layerfs/agent-review.md#start-one)).
+   After a push, the same reviewer reads only the difference.
 9. **Say what got worse.** Every cost of a change is reported, also when
    nobody asked. A small, honest cost is fine; a hidden one is not
    ([trade-offs](guides/trade-offs.md)).

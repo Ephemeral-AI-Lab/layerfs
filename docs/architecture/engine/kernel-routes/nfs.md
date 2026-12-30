@@ -10,9 +10,317 @@ The loopback NFSv3 route of [Kernel routes](README.md), used by the macOS `host`
 
 `layerfs-nfs` serves one mounted Workspace as an NFSv3 export on a loopback
 TCP port, over the same mount ports FUSE uses. XDR, RPC record marking, NFS
-and MOUNT are written over `std::net` with no third-party dependency and no
-platform `cfg` ([`lib.rs`](../../../../engine/crates/layerfs-nfs/src/lib.rs)).
-The daemon starts it and has the host's own NFS client mount it.
+and MOUNT share one implementation over `std::net`
+([`lib.rs`](../../../../engine/crates/layerfs-nfs/src/lib.rs)).
+On macOS the daemon starts it and has the host's own NFS client mount it.
+
+## Windows library checks
+
+The same library builds for `x86_64-pc-windows-msvc` with the
+[Overlay build settings](../overlay/README.md#database). Unix keeps its
+mode-preserving refresh and AppleDouble spill operations. On Windows,
+`Server::refresh` is absent and `ExportConfig::writable` leaves names such
+as `._notes` to the Workspace. `Server::start` calls
+[`ExportConfig::check_host`](../../../../engine/crates/layerfs-nfs/src/server.rs)
+before creating the kernel. On a non-Unix host, selecting AppleDouble
+companions or supplying a spill directory returns `Unsupported`, even for a
+read-only export. The server never takes custody of that directory.
+
+From the root, first build the test targets with
+`cargo +1.85.1 test --locked --workspace --test nfs_host --test export --test apple_double --test directory_link_count_cases --no-run`.
+Run the same selection without `--no-run` within the repository test
+timeout. On Windows these targets check the export policy, wire format,
+handles, directory link counts and the AppleDouble codec without a Store.
+The [attribute tests](../../../../engine/crates/layerfs-nfs/tests/directory_link_count_cases.rs)
+check the live root, removed directories and exact hard-link counts both
+directly and on the wire. The Unix integration
+fixtures stay in their original targets. The two Store examples exit with
+an explanation on other hosts.
+
+### Windows TCP export
+
+A Windows seal closes admission under the same connection lock that
+publishes each worker. The accept thread owns shutdown, peer joins and
+the final kernel release. A timed shutdown can leave this work running.
+Later observers see the original result. An interrupted client is
+different. The controller stops discovery and transfers the worker
+handle and kernel to the binding. The accept thread wakes the peers
+and leaves the kernel there. A dispatch or ticket release panic fences
+that export and revokes the Workspace publication lane. Further calls
+get an I/O failure and no successful client grant.
+The [Windows admission tests](../../../../engine/crates/layerfs-nfs/tests/windows_export/admission.rs)
+check panic isolation, release after timeout and interrupted custody.
+The [service test](../../../../engine/crates/layerfs-service/tests/windows_service/process.rs)
+interrupts a record after a successful UNC write. A second authenticated
+connection checks the retained binding, the unchanged head and the
+refused Commit. This exercises the RPC transport and service without
+requiring a mapped drive.
+
+The Windows daemon can also serve the [direct client stage](../daemon/control-calls.md#windows-direct-nfs)
+of a bound Workspace. It uses this same server and the existing mount ports.
+The Windows [accept loop](../../../../engine/crates/layerfs-nfs/src/server/windows.rs)
+holds the connection table lock from a nonblocking accept through socket
+setup, worker creation and registration. It releases the lock before
+parking for up to 4 ms on an empty queue or 50 ms on error. The workers
+never take it. The Unix listener keeps its blocking accept. A Windows
+listener error other than WouldBlock, a refused connection, a setup
+failure or a worker panic prevents a clean release for this export.
+
+The [connection reader](../../../../engine/crates/layerfs-nfs/src/windows_stream.rs)
+can stop even during a partial RPC record. A named connection cannot be
+evicted to claim successful completion. The controller closes its direct
+clients first. After the workers finish, direct and drive drains probe the
+same listener under the table lock. They register any queued connection
+and wait for it within the original drain budget. Only an empty probe
+(WouldBlock) can close admission. They also require healthy workers and
+complete records, including those of departed clients. A later connection
+cannot dispatch. Neither mode accepts the UNC acknowledgement.
+
+The server library can explicitly publish a loopback
+[Portmapper v2 service](../../../../engine/crates/layerfs-nfs/src/discovery.rs)
+over UDP and TCP on the same port. It advertises the TCP port for MOUNT3
+and NFSv3 only. It cannot register other services, forward calls or return
+the export path. An occupied socket refuses publication. Discovery is off
+by default. The [daemon's opt-in discovery stage](../daemon/control-calls.md#optional-discovery-for-the-controller)
+keeps the advertised export separate from direct completion. A private
+MNT or an exact private child LOOKUP can grant the Workspace root. The
+controller can enter a drain during that reply. The worker counts each
+pending grant until its send fails or the record completes. Only a
+successful write publishes the grant required for a clean release.
+A listening socket alone proves neither a Windows mapping nor client flush.
+A temporary socket error during discovery drops just that UDP datagram or
+pending TCP connection. The mapper never resends a reply. A failed listener
+still prevents a clean detach.
+
+For a writable Windows UNC, the redirector needs a listed share to
+recognize two ordinary paths on the same volume. On the tested client,
+an empty MOUNT EXPORT list let reads succeed but a path rename returned
+Windows error 17 before the server received RENAME. The
+[Windows directory](../../../../engine/crates/layerfs-nfs/src/procedures/unc.rs)
+provides a fixed `/layerfs` parent. MOUNT EXPORT lists only this name.
+DUMP stays empty. No Workspace name, path component or handle appears in
+the list. Other export modes keep empty lists for both procedures.
+
+MNT of the public parent returns a constant, read-only directory handle,
+distinct from every Workspace handle. READDIR and READDIRPLUS have no
+entries. ACCESS admits only read and lookup. Attempts to change the
+directory fail with `NFS3ERR_ROFS`. Only the exact private child name in
+a complete LOOKUP or the entire private path in MNT can return the
+Workspace root. A public MNT cannot qualify a drain. The
+[wire tests](../../../../engine/crates/layerfs-nfs/tests/windows_export/unc.rs)
+compare the public replies across distinct private names. Anyone who
+obtains the private path can use it on this host. Loopback and AUTH_SYS
+do not establish Windows account isolation.
+
+On read-only Windows UNC and drive exports, fattr3 masks all three write
+bits so the redirector sees a read-only object. The NFS procedures still
+enforce read-only policy. Direct clients and stored inode modes are unchanged.
+
+The [per-record grant observation](../../../../engine/crates/layerfs-nfs/src/procedures/mount.rs)
+compiles only on Windows. Unix retains the shared server's original
+MOUNT call arguments and result. Its UMNT handler decodes the path
+without copying and comparing it to track a Windows client.
+
+On Windows, MNT requires a complete path argument without trailing data.
+An export counts successful replies to complete UMNT calls naming its
+private path, using the same trailing slash rule as MNT. Once the server
+has sent the Workspace root, it also counts the Windows redirector's UMNT
+for the fixed parent of that writable UNC. UMNTALL and other paths do not
+count. The worker publishes both observations
+after completing that record. A sampled change locates publication of the
+count, which may follow the send. Buffered successors still prevent a seal.
+Neither a probe nor a later increment identifies the client or proves the
+last handle has closed.
+
+After a [prepared Windows Commit](../../api/sdk/windows-nfs.md#commit-on-a-live-writable-export)
+installs a different tree, Windows may still serve stale content and both
+positive and negative name lookups. Listing the directory can leave old
+attributes for a removed name. The Windows service closes the implicit
+server descriptors and observes one client idle cycle. It opens and closes
+the private root, samples completed UMNT replies and waits for an increase.
+It then samples completed private grants and opens the same private root
+once. A later successful private MNT or child LOOKUP must be observed.
+The two waits share a 23-second observation budget. They hold neither
+the Workspace registry nor a Store writer. This uses no directory scan,
+synthetic edit or platform settings change.
+
+The trusted controller owns all access and must keep other clients out
+through the answer. The counters alone cannot establish who sent a request.
+The engine mount, export, path and Workspace token stay in place.
+A failed observation blocks further live Commit and controller rename on
+the offer. It never authorizes a detach, retry, discard or deletion.
+
+A separate [UNC controller](../daemon/control-calls.md#letterless-unc)
+can close after checking its writers even when the Windows redirector keeps
+idle TCP sockets. Before an idle stream attempts a nonblocking read it
+reserves one poll. Under the record lock it converts a positive read to
+an active record or releases the poll on EOF, error or WouldBlock. Idle
+readiness waits hold nothing. Admission spans any buffered successors,
+the last reply and its publication ticket.
+
+UNC closing sets one two-second deadline before taking the connection
+table lock. It takes both the table lock and the record lock with
+nonblocking probes. Only the closing controller waits between probes,
+requesting a sleep of at most 1 ms, limited by the remaining time. It
+keeps the table locked while it waits for reserved polls and final
+replies. It drops the record lock before each wait. No record lock spans
+socket I/O or kernel work. Only complete requests with a reply being
+sent and no read-ahead qualify for the reply wait.
+
+While waiting for records the controller pauses new first reads. The
+pause expires at the same deadline even if the controller cannot take
+the record lock again. An earlier refusal clears it under that lock.
+The final decision checks the loss flag, zero active records, successful
+MNT and the original deadline under the record lock. A late wake cannot
+turn a timeout into success. Only a server opened for UNC accepts this
+release.
+
+The Windows [registration regression](../../../../engine/crates/layerfs-nfs/tests/windows_admission.rs)
+holds a connection during worker setup in an isolated test executable.
+It checks that closing refuses before registration resumes and that
+the established peer can still use the export. The fixture pauses a
+thread-name allocation and fails at setup if that allocation changes.
+The release build has no allocation gate.
+
+A successful seal prevents new dispatch. On shutdown, the acceptor closes
+the peer sockets and wakes their workers. The caller joins them and releases
+the kernel. A refused library seal leaves admission open. After an admitted
+drain fails, the daemon instead interrupts the export. This signals the
+acceptor and leaves the kernel and thread handles with the retained binding.
+It neither joins a blocked filesystem procedure nor revokes its mount.
+The procedure may still finish. Its outcome stays uncertain.
+
+[Server::start_windows_unc](../../../../engine/crates/layerfs-nfs/src/server.rs)
+selects no replacement for same-directory RENAME requests.
+NFSv3 does not carry the Windows no-replace flag. Every client of this
+UNC export therefore gets the same rule, including a direct NFS client.
+The [kernel mutation](../../../../engine/crates/layerfs-nfs/src/kernel/mutation.rs)
+sets the existing VFS no-replace flag inside the operation. It does not
+check the destination in a separate lookup. A collision returns NFS3ERR_EXIST
+(17) with both entries intact. Windows error 17 in a path-based rename is
+a different failure. Drive and ordinary direct exports keep their
+replacement policy. Windows exports treat both Unix `.nfs` temporary-name
+patterns as ordinary filenames, so a successful rename persists across
+Commit and restart. Unix clients on Unix servers keep their open-file
+temporary-name handling.
+
+The Windows socket worker checks cancellation before each transfer of
+the remaining bytes. When a nonblocking transfer would wait, the worker
+yields for the first 200 microseconds. For the remainder of the first
+32 ms it requests sleeps starting at 250 microseconds and doubling up to
+1 ms. This gives an active reader time to consume a directory reply.
+Thereafter the worker parks for up to 16 ms per wait. Cancellation wakes
+a parked worker. Scheduling can extend the requested intervals.
+
+The opt-in Rust SDK case
+`system_unc_sdk_lists_every_directory_across_restart` creates 311 named
+directories through Windows, spanning several directory replies. It
+requires every expected name and directory type exactly once in both
+the writable view and the reopened read-only view. It also checks the
+original SDK file, the independent protocol read, path-specific UMNT
+replies, explicit close and the committed version in a fresh process.
+
+The Windows tests in [windows_export.rs](../../../../engine/crates/layerfs-nfs/tests/windows_export.rs)
+exercise a real KernelMount, including a caller-owned spill sentinel and
+listener shutdown. The [admission tests](../../../../engine/crates/layerfs-nfs/tests/windows_export/admission.rs)
+cover a half-closed queued request, a full connection table and an interrupted
+GETATTR that can finish only after the controller receives custody.
+The [daemon tests](../../../../engine/crates/layerfs-daemon/tests/windows_nfs.rs)
+cover NFSv3 and PostgreSQL over loopback. The [service tests](../../../../engine/crates/layerfs-service/tests/windows_service.rs)
+own process startup and the [system client cases](../../../../engine/crates/layerfs-service/tests/windows_service/system.rs).
+Run the opt-in tests serially. When transferring the tests, verify the
+binaries and set `LAYERFS_TEST_DAEMON` to the absolute path of the matching
+`layerfs-service.exe`. A local service test uses Cargo's own executable.
+Both discovery cases require exclusive loopback TCP and UDP port
+111 on 127.0.0.1 and 127.0.0.2. The concurrent view test uses the same
+address selection as the controller and checks that each transport releases
+its socket before reopening a committed version. Host drive support, same-mount
+Commit and the public Windows API remain outside this stage.
+
+The opt-in test `process::system::system_unc_writes_and_reopens_the_committed_version`
+requires a private PostgreSQL database and a non-elevated Windows session
+with Client for NFS running and both anonymous IDs at their defaults. Only
+on such a host, set `LAYERFS_TEST_WINDOWS_UNC=default-ids` for this test.
+It uses port 111 on 127.0.87.87 and 127.0.88.88, no drive letters. It checks
+the original file, Windows writes, directory operations and an independent
+server read before close and Commit. A new daemon must observe the Commit
+and a read-only Windows view. Cleanup failures retain the overlay files.
+The companion `system_unc_parallel_commit_and_loss_of_the_dirty_peer` test
+uses the same preconditions and port 111 on 127.0.91.91, 127.0.92.92 and
+127.0.93.93. It compares different bytes under one filename in two live
+views, then interrupts the daemon while the second view is dirty. The
+fresh view must recover only the published version. Both tests require
+fresh fixtures and check that the test's own listeners go away.
+
+Two more opt-in tests separate nested Windows filesystem renames (addresses
+127.0.97.97 and 127.0.98.98) from explicit NFSv3 RENAME operations on
+different fixtures (127.0.99.99 and 127.0.100.100). Each compares handles
+and verifies the published namespace after a daemon restart. A failed
+Windows rename must fail that test even when the original name survives
+Commit. No failed operation is repeated or translated into copy and delete.
+`system_unc_root_renames_without_a_direct_mount` uses 127.0.121.121 and
+127.0.122.122 for a file and a nonempty directory at the root. It uses
+only the system client for data access. An independent MNT would mask a
+missing grant on Windows LOOKUP. It checks the exact Commit, bytes, new
+names and absence of the old names after restarting the service.
+The [Windows controller tests](../../api/sdk/windows-nfs.md#checks-and-limits)
+separately exercise an explicit handle-based rename on a fresh export.
+
+The opt-in `system_unc_idle_requests_after_last_read` observation uses
+127.0.104.104 and the same client and Store prerequisites. The export
+stays available while the test observes requests after the Windows file
+closes, up to 55 seconds. An UMNT already counted at close can be from
+the initial mount probe. Only additional requests count during idle.
+A late UMNT or its absence grants no authority to drop dirty data.
+
+### After loss of a Windows UNC daemon
+
+When the foreground process dies with an active UNC client, the redirector
+can keep connecting to the retired NFS port and to port 111 before sending
+its idle unmount for a different export. The old connection attempts can
+outlast the new client's entire normal observation window.
+
+The [controller](../../api/sdk/windows-nfs.md#if-the-foreground-daemon-dies)
+can supply the original child handle and private offer to
+[`LostUnc`](../../../../engine/crates/layerfs-nfs/src/discovery/lost.rs).
+The controller owns the association. The helper checks for an unsuccessful
+exit on that handle and binds only the former high TCP port on its exact
+UNC loopback address. No portmapper, NFS server, mount grant, Store or
+Workspace is created. A bind conflict is final.
+
+For a standalone Windows CLI mount the
+[private owner](../../../../control/crates/layerfs-workspace/src/route/windows/owner.rs)
+waits on the actual service. After abnormal exit and a confirmed
+[registration release](../store/sqlite.md#lost-windows-mount-registrations)
+it takes the UNC path and NFS port from the verified offer and calls this
+same helper once. The service image pin ends before the observer waits.
+
+If the owning process is also gone, the next same-Branch CLI mount or
+an unavailable local CLI unmount of that Workspace can settle the old
+registration. New standalone offers permit one [private handoff](../../control/home/README.md#native-windows-cli-controller-records)
+after a **confirmed** conditional release. The receiving process verifies
+the grant and the original guard. It derives the host from the original
+Workspace id, checks it against the private path and binds the original
+high port once. `LostUnc::on_retired_socket` requires a matching bound
+socket and can only observe the two unmount procedures below. A guard
+still held, a legacy offer without consent, missing proof or a busy
+socket gives no observation. No process recreates the old service.
+
+The controller supplies the complete original UNC path. For a writable
+`\\host\layerfs\<private>` offer the redirector unmounts `/layerfs`.
+For a single-component offer it unmounts that component. Only a complete
+MOUNT v3 UMNT for the expected name on that socket followed by an
+argument-free UMNTALL from the same loopback IP completes the observer.
+Windows can use different connections for them. The latter has no name,
+so on its own it is never evidence of a specific release. The old observer
+has no mount table to clear. It cannot affect a live export's state or its
+reply counts. See [RFC 1813 sections 5.2.3–4](https://www.rfc-editor.org/rfc/rfc1813#section-5.2.3).
+
+The worker has one 23-second window. Failure, cancellation and timeout
+carry no release authority. The two replies do not authenticate a caller
+or decide the fate of dirty writes. The tests require a new post-close
+count on the fresh export as well as both old replies and rebind the old
+socket to check that the worker has stopped.
 
 ## Server (`server.rs`, `kernel.rs`, `read.rs`, `block.rs`)
 
@@ -24,6 +332,7 @@ The daemon starts it and has the host's own NFS client mount it.
  |  thread layerfs-nfs-accept                                     |
  |  thread layerfs-nfs-connection (one per TCP connection, <= 16) |
  |    Records::read -> answer(call) -> write_record -> Tickets::replied
+ |      (each of answer and Tickets::replied under catch_unwind)
  |  Kernel (synthetic kernel, shared by all connections)          |
  |    lookups, parents, files, directories, silly names,          |
  |    verifiers, names, refreshing;  Companions (AppleDouble)     |
@@ -35,9 +344,10 @@ The daemon starts it and has the host's own NFS client mount it.
 | Item | Meaning | Source |
 | --- | --- | --- |
 | `Server::start` | Starts the accept thread; one connection serves one call at a time, in arrival order | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
-| `ExportConfig` | `path` (what MNT accepts: [Who can reach an export](#who-can-reach-an-export)), `uid`/`gid` shown on every inode, `read_only`, `refuse_apple_double`, `lookups_held`, `companion_spill_dir`, `companion_resident_bytes`, `companions_held`; `writable(path, uid, gid)` is the default. It has no `Debug`, which would print the path | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
+| `ExportConfig` | `path` (what MNT accepts: [Who can reach an export](#who-can-reach-an-export)), `uid`/`gid` shown on every inode, `read_only`, `refuse_apple_double`, `lookups_held`, `companion_spill_dir`, `companion_resident_bytes`, `companions_held`, `on_fence` ([A call that panics](#a-call-that-panics)); `writable(path, uid, gid)` is the default. It has no `Debug`, which would print the path | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 | `Server::stop` | Stop accepting, shut down and join every connection, then `Kernel::release`: descriptors first, then lookup references. The engine mount stays with the caller. The accept thread is woken by a connection of the export's own, for which it keeps one spare descriptor; the wake is repeated until that thread has ended, so a connect that fails for a moment does not leave the stop waiting | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
-| `CONNECTIONS_HELD` | 16 connections at once, counted after the ended ones are forgotten. With all of them taken, a new one takes the place of the oldest that has not named the export: sent MNT or UMNT of its path, or an NFS call on a handle of it. When every one has, the new one is closed as soon as it is accepted, with no thread. The host's client keeps one for NFS, opens a short one for MNT and UMNT, and may leave an old one behind for a moment when it reconnects. When an accept or the copy of a connection's descriptor fails (the process is out of descriptors), the ended connections are forgotten too, and the next accept waits 50 ms | `accept_loop` in [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
+| `Server::try_shutdown(wait)` | The accept thread owns the connection list, closes and joins the connections, then releases descriptors and references. The deadline covers the whole wait, including release. A timeout returns `None` without transferring ownership. Shutdown callers share one join result, including after timeout. An overflowing deadline has no limit. | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
+| `CONNECTIONS_HELD` | 16 connections at once, counted after the ended ones are forgotten. With all of them taken, a new one takes the place of the oldest that has not named the export: sent MNT or UMNT for its private path, a Windows LOOKUP of the exact private child, or an NFS call on a Workspace handle. When every one has, the new one is closed as soon as it is accepted, with no thread. The host's client keeps one for NFS, opens a short one for MNT and UMNT, and may leave an old one behind for a moment when it reconnects. When an accept or the copy of a connection's descriptor fails (the process is out of descriptors), the ended connections are forgotten too, and the next accept waits 50 ms | `accept_loop` in [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 | `Kernel` | What a FUSE kernel would hold for a stateless client: one lookup reference per handed-out serial, implicit file and directory descriptors with the facts last published through them, a parent index for `..` | [`references.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/references.rs) |
 | Verifier | One WRITE/COMMIT verifier per export, from the clock and process id under a random key | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 | Futures | Run to completion on the connection thread; not ready parks the thread until woken | [`wait.rs`](../../../../engine/crates/layerfs-vfs/src/ports/wait.rs) |
@@ -46,6 +356,24 @@ Every NFSv3 procedure is served; MKNOD answers `NFS3ERR_NOTSUPP`, and a
 read-only export answers each changing procedure `NFS3ERR_ROFS`
 ([`program.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/program.rs)). FSINFO declares
 `TRANSFER_WINDOW` = 256 KiB, asserted equal to the overlay `WRITE_WINDOW`.
+
+### A call that panics
+
+```text
+ answer(call) panics      -> tickets it decided: retained (Kernel::retain), none released
+                          -> fence: Server::fenced = cause (set once), engine Fence::stop,
+                             one stderr line, ExportConfig::on_fence once
+                          -> reply NFS3ERR_IO with the procedure's failure body
+ Tickets::replied panics  -> fence and retain the current and later tickets
+ any later call           -> NFS3ERR_IO at once, no engine request
+                             (SYSTEM_ERR for a call with no status: NULL, MOUNT)
+```
+
+| Rule | Source |
+| --- | --- |
+| A panic ends no connection thread and no other export: the call is answered, the connection goes on, and every later call of any connection to that export is answered `NFS3ERR_IO` (`program::failed`: the status with every optional field of the procedure's failure body absent). The first cause is kept; nothing clears it | `answer`, `settle`, `Shared::fence` in [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
+| A publication ticket the panicking call decided is never released on a guess: its mutation's custody joins the export's retained failures. A Commit parked behind it is woken by the daemon's `on_fence`, which revokes the Workspace's publication (`BoundWorkspace::revoke_publication`); it then fails `Stopped` instead of waiting | `Tickets::retain` in [`mutation.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/mutation.rs), `export_admitted` in [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs) |
+| The daemon reads the fence as the entry's stop cause (`Kernel::stopped_by`), so that Workspace alone is broken: Commit, Attach and Drain are refused `workspace:broken`, and its unmount runs the one terminal path. Every other Workspace of the daemon serves on | [`kernel.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/kernel.rs) |
 
 ## RPC and XDR (`rpc.rs`, `xdr.rs`)
 
@@ -145,7 +473,7 @@ mount (#1254). Handles still carry the serial.
 | READDIRPLUS reports the effective inode attributes, including overlay edits to names inherited from the base. A resident page reads missing overrides by serial in the listing visit. A cold page with possible overrides checks its reply prefix in a bounded local visit after returning the Store reader, and checks those bindings if publication intervened. An unverified entry can carry its name and cookie with both optional fields absent | [`directory.rs`](../../../../engine/crates/layerfs-vfs/src/operations/kernel/directory.rs), [`directory_attrs.rs`](../../../../engine/crates/layerfs-overlay/src/kernel/directory_attrs.rs) |
 | Each handle sent in READDIRPLUS takes its lookup reference when its cookie is published. Reused offsets take no new references | [`directory.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/directory.rs), [`cookie.rs`](../../../../engine/crates/layerfs-overlay/src/kernel/cookie.rs) |
 | A window's inherited inode values cost one batch inode demand for each level of the inode tree the cache does not already answer (`lookup_many` reads a level's pages in one `read_canonical_batch`, resident levels cost none) and its ordinary file lengths one batch length demand (`provide_lengths`) while the cache can remember them (too small for one entry remembers nothing, so each file asks for its own length); entries memory already answers cost no Store reader. Names and kinds come first, the offer then truncates the window to the names the reply publishes, and only those names' facts are read, so a re-sent reply reads nothing for a name it does not send. Test counts where earlier visits warmed upper levels are not a fresh mount's first window | [`directory.rs`](../../../../engine/crates/layerfs-vfs/src/operations/kernel/directory.rs), [`fetch.rs`](../../../../engine/crates/layerfs-vfs/src/base/fetch.rs) |
-| Those batches are not everything an entry costs, and this route changes none of the rest: an inherited inode whose metadata is not inline reports one portable-metadata demand per distinct metadata root, a listed subdirectory one listing of that subdirectory for its child-directory count, and a symlink entry one read of its target; only ordinary files with inline metadata pay only those batches (when the cache remembers lengths) | [`directory.rs`](../../../../engine/crates/layerfs-vfs/src/operations/kernel/directory.rs), [`read.rs`](../../../../engine/crates/layerfs-vfs/src/base/read.rs), [`link_counts.rs`](../../../../engine/crates/layerfs-vfs/src/base/link_counts.rs) |
+| Those batches are not everything an entry costs, and this route changes none of the rest: an inherited inode whose metadata is not inline reports one portable-metadata demand per distinct metadata root, and a symlink entry one read of its target; directories project `st_nlink = 1` without listing subdirectories, so ordinary files and directories with inline metadata pay only those batches (when the cache remembers lengths) | [`directory.rs`](../../../../engine/crates/layerfs-vfs/src/operations/kernel/directory.rs), [`read.rs`](../../../../engine/crates/layerfs-vfs/src/base/read.rs) |
 | READDIR has one count, which bounds the whole reply; READDIRPLUS sends `dircount` before it, and only `maxcount` bounds this reply | [`program.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/program.rs), [`directory.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/directory.rs) |
 | A reply's `dir_attributes` are the facts of the listed directory its window read — a local row, fresh from that visit, costing no extra read. An inherited directory has no local row, so its window reads none and the reply carries no attributes; the client then falls back to its own `actimeo` rather than restarting it on facts nothing refreshes | [`directory.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/directory.rs), [`directory.rs`](../../../../engine/crates/layerfs-vfs/src/operations/kernel/directory.rs) |
 | `.` and `..` carry no attributes; `..` comes from the parent recorded at lookup, create, move or listing | [`references.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/references.rs) |
@@ -403,26 +731,26 @@ or container, where the environment is passed differently.
                on macOS, sync(2) elsewhere), close_files, Commit
  Drain:        on an idle Workspace the same flush alone, on macOS ended after 60 s
                (a status sends it first)
- Unmount:      without discard, idle and with no known change, the same
-               flush, on macOS ended after 60 s, then the dirty check;
-               unmount helper (busy is reversible); failure or deadline
-               settled by the mount table; Server::stop, revoke, Close
- ForceUnmount: one forced client unmount (umount -f, or umount -f -l on
-               Linux), then the same teardown
+ Unmount:      revoke admission, attempt forced client unmount
+               (umount -f, or umount -f -l on Linux), verify the mount table
+               and settle commands of the revoked generation. Stop the server
+               (inline waits up to drain_wait, otherwise retirement waits),
+               revoke the export and close when safe. Not detached: the entry
+               keeps its Exported, revoked; unmount:still_mounted.
 ```
 
 | Mount-table and helper rule | Source |
 | --- | --- |
 | Every step above is one attempt; the mount table is the only witness for a failed or timed-out unmount helper. | [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs) |
-| A helper that exits non-zero saying `busy` is `Busy`; any other non-zero exit is a failure. Its answer keeps its exit status and what it printed, except that a line ending in macOS `umount`'s advice ` -- try 'diskutil unmount'` loses that suffix: `diskutil` would unmount around the daemon. Other text is kept, ` -- try ` included, except the export's path, which reads `<hidden>`; a helper that ran out of time is reported as it printed, its path hidden the same way. A busy unmount leaves the export serving and the Workspace Ready (`Busy` at `unmount:kernel`); the caller's `fix` is the forced unmount with `--discard`. A failure with a line ending in macOS `umount`'s kernel refusal, `unmount(<path>): Operation not permitted`, also says where its cause is: a macOS policy that refused the unmount is named in the kernel log (`log show --last 1h --predicate 'sender == "Sandbox" AND eventMessage CONTAINS "file-unmount"'`), and a `System Policy` refusal judges the helper as the app that started the daemon (#1243, below). | `without_path`, `without_advice`, `refused_cause` in [`helper.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/helper.rs), `unmount_export` in [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs) |
-| Attach reads the host's mount table once after the mount helper returns: one `/sbin/mount` run (macOS) or `/proc/self/mountinfo` read (Linux) per Attach; unmount timing is unaffected. The macOS run is bounded (500 ms, then killed and read as an unreadable table) by the listing the driver's inspection reads share, [`process::mount_table`](../../../../engine/crates/layerfs-os/src/mount_table.rs). | `Exported::tracked` in [`custody.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/custody.rs) |
-| The mount point itself is never resolved (a lookup through a wedged mount can block or fail); `listed` compares the configured path and the same name below the canonical mount home. | [`helper.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/helper.rs) `listed` |
-| A failed or timed-out unmount helper completes teardown only when Attach saw it listed, the helper has ended, and the table no longer lists it; a still-listed mount, an unreadable table, a helper that detaches lazily (`-l`), or a killed helper whose exit was not observed keeps `Retained(Detach)` and the export serving. A plain Linux `umount` drops the table entry before the superblock's shutdown, which flushes the client's writes through this export, so only an ended helper lets the table witness the end (`Ran::ended`). | `detached_export` in [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs) |
-| A forced client unmount (`umount -f`) that did not detach while the mount is still listed, answered `busy` (#538) or failed otherwise (#1230), keeps `Retained(Detach)` with its abort written (the same set `detached_export` keeps: a listed mount, an unreadable table, an untracked mount or a lazy helper); when that helper answered with its own exit status, each later explicit force runs it once more, and a success finishes the teardown. A helper killed at its deadline is never asked again, reaped or not, nor one another process ended by a signal (an OOM kill, an external `kill`; `Ran::Signaled`, #1242): it, or the `umount.nfs` child a Linux `umount` starts, may still be unmounting. The custody says whether a later force is admitted (`force_admitted`), and the refusal's advice names a later `--force` only then; otherwise it says not to resend. Every `Retained` refusal's message ends with what the helper printed. | `ExportKept::restartable` in [`custody.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/custody.rs), `refusal` in [`daemon/refusal.rs`](../../../../control/crates/layerfs-sandbox/src/route/daemon/refusal.rs) |
-| On macOS every helper is the daemon's child, and macOS judges a process's access to a network volume (an NFS mount is one) by its responsible process, which the daemon inherits from the process that started it: the first host mount of its Store, made by whichever agent or terminal ran it. So the caller of an unmount does not decide whether macOS lets the daemon's `umount` through, and a caller's own `umount` of the same path can pass where the daemon's is refused. On 2026-12-13 the System Policy refused `file-unmount` to one daemon's `umount` for about 20 minutes without asking TCC, while the callers' own `umount` passed; its Workspaces stayed `Retained(Detach)` until a later `--force` asked again (#1230). The daemon is started with the starter's responsibility; nothing in LayerFS changes it (#1243). | `Mounter::host` in [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs), the process backend's [`create.rs`](../../../../control/crates/layerfs-sandbox/src/backend/process/instance/create.rs) |
+| A helper that exits non-zero saying `busy` is `Busy`; any other non-zero exit is a failure. Its answer keeps its exit status and what it printed, except that a line ending in macOS `umount`'s advice ` -- try 'diskutil unmount'` loses that suffix: `diskutil` would unmount around the daemon. Other text is kept, ` -- try ` included, except the export's path, which reads `<hidden>`; a helper that ran out of time is reported as it printed, its path hidden the same way. After a confirmed refusal, the revoked Workspace stays closed to new work. A later unmount may retry the detach if the helper has definitively exited. A failure with a line ending in macOS `umount`'s kernel refusal, `unmount(<path>): Operation not permitted`, also says where its cause is: a macOS policy that refused the unmount is named in the kernel log (`log show --last 1h --predicate 'sender == "Sandbox" AND eventMessage CONTAINS "file-unmount"'`), and a `System Policy` refusal judges the helper as the app that started the daemon (#1243, below). | `without_path`, `without_advice`, `refused_cause` in [`helper.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/helper.rs), `force_export`, `detach_helper` in [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs) |
+| Attach reads the host's mount table once after the mount helper returns: one `/sbin/mount` run (macOS) or `/proc/self/mountinfo` read (Linux) per Attach; an unmount helper that exits successfully also requires a fresh listing. A still-listed mount keeps the export for another explicit unmount. If verification fails after a successful forced helper, the daemon keeps the export and refuses to repeat that helper. A mount helper killed at its deadline keeps the export serving (`Exported::settled` false, the Workspace `Uncertain`): its unmount is refused `Unknown` before any helper runs. The macOS run is bounded (500 ms, then killed and read as an unreadable table) by the listing the driver's inspection reads share, [`process::mount_table`](../../../../engine/crates/layerfs-os/src/mount_table.rs). | `Exported::tracked` in [`custody.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/custody.rs) |
+| The mount point itself is never resolved (a lookup through a wedged mount can block or fail); `listed` compares the configured path and the same name below the canonical mount home. | [`mounter.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/mounter.rs) `listed` |
+| A failed or timed-out unmount helper completes teardown only when Attach saw it listed, the helper has ended, and the table no longer lists it; a still-listed mount, an unreadable table, a helper that detaches lazily (`-l`), or a killed helper whose exit was not observed keeps the export in the entry, serving, and answers `unmount:still_mounted`. A non-lazy Linux `umount` drops the table entry before the superblock's shutdown flushes the client's writes through this export, so only an ended helper lets the table witness the end (`Ran::ended`). | `detach_helper` in [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs) |
+| A forced client unmount (`umount -f`) that did not detach while the mount is still listed, answered `busy` (#538) or failed otherwise (#1230), keeps the export in the entry, revoked, marks the entry `Uncertain` and answers `unmount:still_mounted` (the same set `detach_helper` keeps: a listed mount, an unreadable table, an untracked mount or a lazy helper). When that helper answered with its own exit status the code is `Failed` and the generation records `Retirement::retry`: each later explicit unmount (a fresh ticket of the same generation) runs it once more, and a success finishes the teardown. A helper killed at its deadline is never asked again, reaped or not, nor one another process ended by a signal (an OOM kill, an external `kill`; `Ran::Signaled`, #1242): it, or the `umount.nfs` child a Linux `umount` starts, may still be unmounting, so the code is `Unknown` and a later unmount is refused `Unknown` at `force:admission`. Every such refusal's message is `forced client unmount: ` and what the helper printed. | `still_mounted` in [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs), `stage_unmount` in [`forced.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/forced.rs) |
+| On macOS every helper is the daemon's child, and macOS judges a process's access to a network volume (an NFS mount is one) by its responsible process, which the daemon inherits from the process that started it: the first host mount of its Store, made by whichever agent or terminal ran it. So the caller of an unmount does not decide whether macOS lets the daemon's `umount` through, and a caller's own `umount` of the same path can pass where the daemon's is refused. On 2026-12-13 the System Policy refused `file-unmount` to one daemon's `umount` for about 20 minutes without asking TCC, while the callers' own `umount` passed; its Workspaces stayed mounted (then `Retained(Detach)`, now `unmount:still_mounted`) until a later unmount asked again (#1230). The daemon is started with the starter's responsibility; nothing in LayerFS changes it (#1243). | `Mounter::host` in [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs), the process backend's [`create.rs`](../../../../control/crates/layerfs-sandbox/src/backend/process/instance/create.rs) |
 | A helper past `KILL` and `REAP_WAIT` is reaped in the background by the shared retained queue, with nothing waiting for it or signalling twice. | [`process/retained.rs`](../../../../engine/crates/layerfs-os/src/process/retained.rs) |
 
-| MOUNT procedure | Answer |
+| Unix MOUNT procedure | Answer |
 | --- | --- |
 | 0 `NULL`, 4 `UMNTALL` | Empty success |
 | 1 `MNT` | The export's path (trailing slashes ignored): `MNT3_OK`, root handle, `AUTH_UNIX`; else `MNT3ERR_NOENT` |
@@ -440,11 +768,13 @@ Forced teardown on this route is in
 
 ### Who can reach an export
 
-The export listens on `127.0.0.1`. Its path is what admits a client:
+For the [Windows TCP export](#windows-tcp-export), the client needs the
+private path to reach Workspace data. The following rules cover the Unix
+host export on `127.0.0.1`.
 
 | Rule | Source |
 | --- | --- |
-| Each Attach draws 128 bits from `/dev/urandom`; the export's path is `/` and those bits as 32 hexadecimal digits. MNT of anything else, `/` included, answers `MNT3ERR_NOENT`, no MOUNT procedure tells the path, and every NFS procedure that reads or changes a file needs a [handle](#handles-handlers), which only MNT and the answers to an admitted client give | `export_path` in [`helper.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/helper.rs), [`mount.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/mount.rs) |
+| Each Attach draws 128 bits from [the OS random source](../../shared-parts.md#operating-system-randomness); the export's path is `/` and those bits as 32 hexadecimal digits. MNT of anything else, `/` included, answers `MNT3ERR_NOENT`, no MOUNT procedure tells the path, and every NFS procedure that reads or changes a file needs a [handle](#handles-handlers), which only MNT and the answers to an admitted client give | `export_path` in [`mounter.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/mounter.rs), [`mount.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/mount.rs) |
 | The path goes to the helpers as `{export}`, beside `{port}` and `{dir}`. LayerFS writes it to no log, record, receipt, status or error; a helper's reported output has `<hidden>` in its place | [`helper.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/helper.rs) |
 | A `LAYERFS_NFS_MOUNT` override must mount `127.0.0.1:{export}`. One that mounts `127.0.0.1:/` is refused by the export, and the Attach fails at `attach:mount` | [`startup/serving.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/serving.rs) |
 

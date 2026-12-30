@@ -2,10 +2,11 @@
 pub use check::project::{ProjectCoverage, CHECK as PROJECT_CHECK};
 pub(crate) mod pipeline;
 pub(crate) mod reader;
-mod scratch;
+#[doc(hidden)]
+pub mod scratch;
 pub(crate) mod verify;
 pub use super::backend::postgresql::server::reach::ConnectionStep;
-pub use super::backend::sqlite::diagnostic::structure::sqlite_structure;
+pub use super::backend::sqlite::diagnostic::structure::{sqlite_copy_identity, sqlite_structure};
 pub(crate) mod view;
 pub use super::backend::postgresql::diagnostic::connection::connection as postgresql_connection;
 pub(crate) use super::backend::postgresql::diagnostic::run::with_cancellation;

@@ -10,6 +10,7 @@
 //! Workspace is kept here with the original failure, unless the Commit is known
 //! to be published, or PostgreSQL lost its reply, the backend is proven gone and
 //! the mount intent was released: then it is closed.
+use crate::history::gc_admission::{release_or_give_up, release_or_mark, Release};
 use crate::store::kernel_guard::{self, Unsupported};
 use crate::store::open::{open_sqlite_for_calls, open_store_observed, OpenedStore};
 use crate::store::{
@@ -374,14 +375,25 @@ impl StoreService {
 
     /// Closes a private Workspace, gives its admission back and retires its
     /// overlay namespace. Its call is over and nobody else has it, so it ends
-    /// whatever failed: a broken overlay is closed and its file deleted too.
-    /// The first failure is reported after all of it.
+    /// whatever failed. Windows keeps a broken or unconfirmed file.
+    /// The first failure is reported after all of it. Nothing releases its
+    /// mount intent again, so one whose release is lost is given up.
     pub fn release(&self, workspace: &BoundWorkspace) -> Result<(), String> {
+        self.release_with(workspace, release_or_give_up)
+    }
+
+    fn release_with(&self, workspace: &BoundWorkspace, release: Release) -> Result<(), String> {
         let closed = workspace
-            .close_private()
+            .close_private(release)
             .map_err(|error| format!("{error:?}"));
         self.bound.fetch_sub(1, Ordering::AcqRel);
         let retired = self.owner().and_then(|owner| {
+            #[cfg(windows)]
+            if closed.is_err() {
+                return owner
+                    .abandon_namespace(workspace.route().namespace())
+                    .map_err(|error| error.to_string());
+            }
             owner
                 .retire_namespace(workspace.route().namespace())
                 .map_err(|error| error.to_string())
@@ -447,8 +459,9 @@ impl StoreService {
             return refusal;
         }
         if self.gave_up(&workspace) {
-            // Nothing depends on the Workspace any more.
-            let _ = self.release(&workspace);
+            // Nothing depends on the Workspace any more, and its intent has
+            // had its one try.
+            let _ = self.release_with(&workspace, release_or_mark);
             return refusal;
         }
         self.retained

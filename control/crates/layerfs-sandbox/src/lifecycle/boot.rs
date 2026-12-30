@@ -286,7 +286,7 @@ pub fn start_daemon(
     // a host daemon ends itself once idle (H-5), under the guard placement
     // and mount hold
     if id == layerfs_home::names::HOST_ENVIRONMENT {
-        let guard = directory.join(layerfs_store::data::project::record::discovery::TURN);
+        let guard = crate::record::discovery::turn_path(&directory);
         setup.idle_exit = Some(layerfs_protocol::provision::daemon_setup::IdleExit {
             after_ms: host_idle_ms(),
             guard: path_text(&guard)?,
@@ -657,7 +657,7 @@ fn abandon(
     let mut log = None;
     let mut last_line = None;
     let mut left = None;
-    if let Some(mut sandbox) = sandbox {
+    if let Some(sandbox) = sandbox {
         match sandbox.log_tail(
             crate::lifecycle::serve::LOG_LINES,
             crate::lifecycle::serve::LOG_BYTES,
@@ -672,11 +672,12 @@ fn abandon(
             }
             Err(error) => cause = format!("{cause}; its daemon's log could not be read: {error}"),
         }
-        let removed = sandbox.stop(1).and_then(|()| sandbox.delete());
+        let removed = crate::lifecycle::destroy::unrecorded(*sandbox, 1);
         left = removed.err().map(|error| {
             format!(
-                "its daemon {} could not be stopped and removed: {error}",
-                sandbox.identity()
+                "its daemon {} could not be stopped and removed: {}",
+                container.as_deref().unwrap_or(""),
+                error.message
             )
         });
     }
@@ -713,15 +714,7 @@ fn abandon(
 /// saying what is left.
 fn abandon_environment(id: &str, cause: String, sandbox: Option<Box<Sandbox>>) -> SdkRefusal {
     let container = sandbox.as_ref().map(|s| s.identity().to_string());
-    let left = sandbox.and_then(|mut sandbox| {
-        let removed = sandbox.stop(1).and_then(|()| sandbox.delete());
-        removed.err().map(|error| {
-            format!(
-                "its runtime {} could not be stopped and removed: {error}",
-                sandbox.identity()
-            )
-        })
-    });
+    let left = sandbox.and_then(|sandbox| crate::lifecycle::destroy::abandon(sandbox).err());
     let (code, message, removed) = match left {
         None => ("Failed", cause, container.is_some()),
         Some(left) => (

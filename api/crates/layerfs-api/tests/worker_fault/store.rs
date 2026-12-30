@@ -123,7 +123,7 @@ fn a_stalled_export_ends_and_gives_up_the_store() {
     let taken = route::call(
         &placed.endpoint,
         "store.file",
-        snapshot.encode(),
+        snapshot.placement("snapshot").encode(),
         &mut |_| {},
     );
     let taken = taken.unwrap_or_else(|refusal| panic!("store.file snapshot: {refusal:?}"));
@@ -141,6 +141,65 @@ fn a_stalled_export_ends_and_gives_up_the_store() {
     assert_eq!(value.get_int("bytes"), Some((24 << 20) + 14), "{value:?}");
     assert!(count >= 3, "a prepare event and the parts: {count}");
     placed.remove();
+}
+
+/// The phase callback may unwind before the sender has run. A stop
+/// raised there must survive, but a later use of the same flag must not.
+#[test]
+fn worker_cancel_ends_at_return_even_when_the_sink_panics() {
+    use layerfs_home::reply::events::{Events, Stop};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for early in [true, false] {
+        let tag = if early {
+            "cancel-unwind"
+        } else {
+            "cancel-late"
+        };
+        let (placed, faults) = with(tag, Faults::default());
+        faults.on("store.cancel", OpFault::Panic);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut phase = false;
+        let call = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut sink = |event: SdkValue| {
+                if event
+                    .get("progress")
+                    .and_then(|p| p.get_text("phase"))
+                    .is_some()
+                {
+                    phase = true;
+                    if early {
+                        stop.store(true, Ordering::SeqCst);
+                        panic!("stop during worker upgrade");
+                    }
+                }
+            };
+            layerfs_store::upgrade::upgrade_with(
+                &placed.home,
+                &mut Events::with_stop(&mut sink, Stop::from_flag(stop.clone())),
+                "shop",
+                layerfs_store::StoreUsers::related(&layerfs_sandbox::users::STORE),
+            )
+        }));
+        assert!(phase);
+        if early {
+            assert!(call.is_err());
+        } else {
+            call.unwrap().unwrap();
+            stop.store(true, Ordering::SeqCst);
+        }
+        until(
+            Duration::from_secs(5),
+            "the sender released the flag",
+            || Arc::strong_count(&stop) == 1,
+        );
+        // A cancellation consumes the one-shot fault and is logged.
+        let cancelled = faults
+            .lines()
+            .iter()
+            .any(|l| l.starts_with("store.cancel panicked:"));
+        assert_eq!(cancelled, early);
+        placed.remove();
+    }
 }
 
 /// C1: a worker compaction stopped once its first phase came back sends
@@ -247,17 +306,25 @@ fn a_lost_init_names_its_copy_and_its_delete_removes_it() {
     assert_eq!(deleted.get_text("outcome"), Some("deleted"), "{deleted:?}");
     assert!(!staged.exists(), "the settled Init's copy is removed");
     let swept = std::fs::read_to_string(paths::log_dir(&placed.home).join("sweep.jsonl")).unwrap();
-    assert!(
-        swept.contains("\"init_copy\"") && swept.contains(&format!("init-{copy}")),
-        "{swept}"
-    );
+    assert!(swept.contains(&format!("init-{copy}")), "{swept}");
+    assert_eq!(swept.matches("\"init_copy\"").count(), 1, "{swept}");
     assert_eq!(std::fs::read_to_string(&log).unwrap(), text);
     placed.remove();
 }
 
 #[test]
 fn a_send_unknown_records_init_staged_and_compact_cleans_it() {
-    let (placed, faults) = with("sendunknown", Faults::default());
+    compact_after_an_unknown_send("sendunknown", true);
+}
+
+#[test]
+fn a_copy_that_never_arrived_is_not_logged_as_removed() {
+    compact_after_an_unknown_send("sendnothing", false);
+}
+
+/// `arrived`: a part of the copy did reach the machine.
+fn compact_after_an_unknown_send(tag: &str, arrived: bool) {
+    let (placed, faults) = with(tag, Faults::default());
     let folder = worker_store::folder(&placed.scratch, 4096);
     // Drop reply during staging (`project.stage`) so `init` hits `Unknown` in phase `"send"`.
     faults.on("project.stage", OpFault::Panic);
@@ -279,7 +346,16 @@ fn a_send_unknown_records_init_staged_and_compact_cleans_it() {
         }),
         "expected init_staged leftover in StoreRecord: {visible:?}"
     );
+    let staged = visible.iter().find(|l| l.kind == "init_staged").unwrap();
+    let id = staged.by.as_deref().unwrap().strip_prefix("op-").unwrap();
+    assert_eq!(staged.copy.as_deref(), Some(id));
     assert!(!paths::project_dir(&placed.root, "shop", "web").exists());
+
+    let copy = placed.root.join("incoming").join(format!("init-{id}"));
+    if arrived {
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::write(copy.join("README.md"), "on the caller\n").unwrap();
+    }
 
     // `OpFault::Panic` was consumed by the failed `project.stage`; `store.compact` cleans it up.
     let mut sink = |_| {};
@@ -296,6 +372,12 @@ fn a_send_unknown_records_init_staged_and_compact_cleans_it() {
         layerfs_store::admin::record::settle::leftovers(&sr_after).is_empty(),
         "store.compact should clear init_staged leftovers"
     );
+    assert!(!copy.exists(), "store.compact removes the copy");
+    let swept = std::fs::read_to_string(paths::log_dir(&placed.home).join("sweep.jsonl"));
+    let swept = swept.unwrap_or_default();
+    assert_eq!(swept.contains(&format!("init-{id}")), arrived, "{swept}");
+    let lines = swept.matches("\"init_copy\"").count();
+    assert_eq!(lines, usize::from(arrived), "{swept}");
     placed.remove();
 }
 
@@ -354,7 +436,7 @@ fn a_move_install_lost_reply_returns_unknown_and_settles_without_resending() {
     )
     .unwrap();
 
-    faults.on("store.file:install", OpFault::DropReply);
+    faults.on("store.file:install-copy", OpFault::DropReply);
     let lost = call(
         "store.move",
         SdkValue::map([
@@ -369,6 +451,8 @@ fn a_move_install_lost_reply_returns_unknown_and_settles_without_resending() {
         "install ran on worker before reply was dropped"
     );
 
+    let record = || layerfs_store::admin::record::store::StoreRecord::of(&home, "shop").unwrap();
+    let pending = record().op().unwrap();
     // I1: Store is not blocked (`ready`, project.list and file.read work immediately).
     let status = call(
         "store.get",
@@ -396,6 +480,8 @@ fn a_move_install_lost_reply_returns_unknown_and_settles_without_resending() {
     .unwrap_or_else(|e| panic!("I1 file.read blocked after lost reply: {e:?}"));
     assert_eq!(read.get_text("text"), Some("on the caller\n"));
 
+    assert_eq!(record().op().unwrap().id(), pending.id());
+    layerfs_store::admin::record::settle::settle_dead(&home, "shop").unwrap();
     // I2/I3: settled into last_op, machine stays host, leftover copy recorded on box.
     let after_settle = call(
         "store.get",

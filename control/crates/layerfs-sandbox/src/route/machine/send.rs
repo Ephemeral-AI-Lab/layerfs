@@ -88,7 +88,6 @@ fn host_args(
         // a PostgreSQL Store's URL with its password, never written (H §7.4)
         postgresql,
         message,
-        started: None,
         reach_hint: None,
         others: Vec::new(),
     })
@@ -220,6 +219,11 @@ fn store_path(home: &Path, store: &str, record: &StoreRecord, kind: StoreKind) -
 /// for the Workspace calls and a worker's requests (layerfs-project#106).
 pub type Local = fn(Host, Call) -> Outcome;
 
+/// A native host-operation runner reusing its caller's Sandbox discovery
+/// turn instead of deadlocking on the same non-reentrant guard.
+pub type LocalHeld =
+    fn(Host, Call, &layerfs_store::data::project::record::discovery::Guard) -> Outcome;
+
 /// One host operation as its caller asks it: the operation with its
 /// fields, its Commit message, and the image a `sandbox.create` names.
 pub struct Asked {
@@ -278,6 +282,42 @@ pub fn reach(
     asked: impl Into<Asked>,
     local: Local,
 ) -> std::result::Result<Outcome, Unreached> {
+    reach_held(home, events, record, asked, local, None)
+}
+
+/// [`on_machine`], reusing `turn` when `record`'s machine runs the call in
+/// this process. A remote worker takes its own sibling lock as usual.
+pub fn on_machine_guarded(
+    home: &Path,
+    events: &mut Events<'_>,
+    record: &SandboxRecord,
+    asked: impl Into<Asked>,
+    local: Local,
+    local_held: Option<LocalHeld>,
+    turn: &layerfs_store::data::project::record::discovery::Guard,
+) -> Outcome {
+    reach_held(
+        home,
+        events,
+        record,
+        asked,
+        local,
+        local_held.map(|local_held| (local_held, turn)),
+    )
+    .unwrap_or_else(|Unreached(refusal)| Err(refusal))
+}
+
+fn reach_held(
+    home: &Path,
+    events: &mut Events<'_>,
+    record: &SandboxRecord,
+    asked: impl Into<Asked>,
+    local: Local,
+    held: Option<(
+        LocalHeld,
+        &layerfs_store::data::project::record::discovery::Guard,
+    )>,
+) -> std::result::Result<Outcome, Unreached> {
     let mut unreached = None;
     let asked = asked.into();
     let op = asked.call.op();
@@ -292,7 +332,7 @@ pub fn reach(
         _ => None,
     };
     let create = started_store.is_some();
-    let outcome = host_op(home, events, record, asked, local, &mut unreached);
+    let outcome = host_op(home, events, record, asked, local, held, &mut unreached);
     // the mount intents a close or unmount's side could not end for want
     // of a PostgreSQL Store URL are ended here, where PostgreSQL Store calls
     // run, with this process's own URL
@@ -300,6 +340,14 @@ pub fn reach(
         (Op::SandboxClose, Ok(answer)) => Ok(crate::lifecycle::mount_intents::end_handed(
             home, record, answer,
         )),
+        (Op::SandboxClose, Err(mut refusal)) if refusal.detail.get_bool("containerGone") => {
+            refusal.detail = crate::lifecycle::mount_intents::end_handed(
+                home,
+                record,
+                std::mem::take(&mut refusal.detail),
+            );
+            Err(refusal)
+        }
         (Op::Unmount, Ok(answer)) => Ok(crate::lifecycle::mount_intents::end_reclaimed_handed(
             home, record, answer,
         )),
@@ -331,6 +379,10 @@ fn host_op(
     record: &SandboxRecord,
     asked: Asked,
     local: Local,
+    held: Option<(
+        LocalHeld,
+        &layerfs_store::data::project::record::discovery::Guard,
+    )>,
     unreached: &mut Option<Unreached>,
 ) -> Outcome {
     let home = home.to_path_buf();
@@ -508,56 +560,37 @@ fn host_op(
                     RunRoot::Made,
                 )?
             };
-            // the host code reads the project's Branches through its open
-            // Store, which this process leases. A PostgreSQL Store opens no
-            // Store service (#65): the lease covers this call, and a read
-            // (a status's head) runs on the
-            // process's one held read session, opened when one is needed;
-            // a mount, exec, Commit, unmount and close open nothing. A create runs
-            // on no Store. A sqlite Store of an older format, which this
-            // build does not open, does not stop an unmount ([`opened_for`]):
-            // the lease alone covers it then. A close here keeps the
-            // refusal, with its forced fix (a worker's close goes on). A
-            // mount keeps a use of the lease until its daemon is recorded:
-            // the open Store counts no running call for it, so a machine
-            // stop in this process may close that and its lease meanwhile.
+            // Unmount needs the lease but must reach the daemon even when
+            // a SQLite writer holds the Store lock. Reclaim opens on demand.
+            // Mount keeps its own lease until the daemon is recorded.
             let (_lease, opened) = match &target {
                 None => (None, None),
                 Some(target) => {
                     let lease = layerfs_store::admin::open::lease::hold(&home, &target.store)?;
-                    match target.store_ref.kind() == StoreKind::Postgresql {
+                    match target.store_ref.kind() == StoreKind::Postgresql || op == Op::Unmount {
                         true => (Some(lease), None),
                         false => {
                             let kept = (op == Op::Mount).then(|| lease.share());
                             let held = layerfs_store::admin::open::cache::hold(
                                 &host.open_args(),
                                 Some(lease),
-                            );
-                            let opened = match op {
-                                Op::Unmount => opened_for(op, held)?,
-                                _ => Some(held?),
-                            };
-                            match opened {
-                                Some(path) => (kept, Some(path)),
-                                None => (
-                                    Some(layerfs_store::admin::open::lease::hold(
-                                        &home,
-                                        &target.store,
-                                    )?),
-                                    None,
-                                ),
-                            }
+                            )?;
+                            (kept, Some(held))
                         }
                     }
                 }
             };
+            let run = |host, call| match held {
+                Some((local_held, turn)) => local_held(host, call, turn),
+                None => local(host, call),
+            };
             if op == Op::Status {
-                return local(host, call);
+                return run(host, call);
             }
             let out = match op {
-                Op::SandboxCreate => events.run_alive("start", || local(host, call))??,
-                Op::SandboxClose => events.run_alive("stop", || local(host, call))??,
-                _ => local(host, call)?,
+                Op::SandboxCreate => events.run_alive("start", || run(host, call))??,
+                Op::SandboxClose => events.run_alive("stop", || run(host, call))??,
+                _ => run(host, call)?,
             };
             let out: Outcome = Ok(out);
             closed(op, opened.as_deref(), &out);
@@ -640,7 +673,11 @@ fn in_scope(root: &Path, sandbox: Option<&str>, call: &Call, scope: &WorkspaceSc
     };
     let name = layerfs_home::names::SandboxName::parse(sandbox)?;
     let directory = paths::sandbox_dir(root, &name);
-    match crate::record::discovery::workspace_at(&directory, path)? {
+    let record = match call {
+        Call::Unmount { .. } => crate::record::unmount_guard::subject(&directory, path)?,
+        _ => crate::record::discovery::workspace_at(&directory, path)?,
+    };
+    match record {
         Some(found) if scope.holds(&found) => Ok(()),
         _ => Err(out()),
     }
@@ -655,7 +692,7 @@ fn in_scope(root: &Path, sandbox: Option<&str>, call: &Call, scope: &WorkspaceSc
 pub fn in_worker(
     root: &Path,
     sent: Sent,
-    events: &mut dyn FnMut(SdkValue),
+    _events: &mut dyn FnMut(SdkValue),
     runner: Local,
 ) -> Outcome {
     let Sent {
@@ -776,7 +813,7 @@ pub fn in_worker(
         ));
     }
     let postgresql = postgresql.filter(|_| pg);
-    let held = pg || !named;
+    let held = pg || !named || op == Op::Unmount;
     let host = Host {
         reach_hint,
         others: selections,
@@ -803,14 +840,7 @@ pub fn in_worker(
     if op == Op::Status {
         return runner(host, call);
     }
-    let out = match &call {
-        // a command whose record its caller keeps: its start goes back to
-        // that caller as an event while it runs
-        Call::Exec {
-            workspace: Some(_), ..
-        } => reporting(host, call, runner, events),
-        _ => runner(host, call),
-    };
+    let out = runner(host, call);
     closed(op, opened.as_deref(), &out);
     let out = out?;
     if op == Op::SandboxCreate {
@@ -827,58 +857,6 @@ fn touched(side: &Side<'_>, choice: &deploy::Choice, out: &SdkValue) {
     }
 }
 
-/// Runs `call` (an exec whose record its caller keeps) with `runner` on a
-/// thread of its own, passing each event its exec sends through `started`
-/// to `events` as it comes, until it returns. The wait for events ends when
-/// the runner does: nothing here times it.
-fn reporting(
-    mut host: Host,
-    call: Call,
-    runner: Local,
-    events: &mut dyn FnMut(SdkValue),
-) -> Outcome {
-    let (sender, received) = std::sync::mpsc::channel();
-    host.started = Some(sender.clone());
-    // the runner serves the same request: it keeps the home id the request
-    // carried (`disk::guest`), which is this thread's
-    let home_id = layerfs_home::disk::guest::current_id();
-    std::thread::scope(|scope| {
-        let ran = std::thread::Builder::new()
-            .name("layerfs-exec-report".into())
-            .spawn_scoped(scope, move || {
-                let _home = layerfs_home::disk::guest::sent(home_id.as_deref());
-                // its end is told even when the runner panics
-                let _ended = Ended(sender);
-                runner(host, call)
-            })
-            // both senders went with the closure, so nothing is received
-            // and the runner never ran
-            .map_err(|error| {
-                refused(
-                    "Unavailable",
-                    format!("the exec could not start: its thread did not start ({error})"),
-                )
-            })?;
-        while let Ok(event) = received.recv() {
-            if event == SdkValue::Null {
-                break;
-            }
-            events(event);
-        }
-        ran.join()
-            .unwrap_or_else(|_| Err(refused("Failed", "the exec stopped before it answered")))
-    })
-}
-
-/// Tells [`reporting`] that its runner ended, when dropped.
-struct Ended(std::sync::mpsc::Sender<SdkValue>);
-
-impl Drop for Ended {
-    fn drop(&mut self) {
-        let _ = self.0.send(SdkValue::Null);
-    }
-}
-
 /// A closed Sandbox's sqlite Store, held open here at `opened`: its log is
 /// checkpointed and truncated before the close is answered (#86).
 /// The Store a call holds open while it runs, from its attempted open
@@ -888,8 +866,8 @@ impl Drop for Ended {
 /// `left`; an unmount asks only the Workspace's daemon, and one whose
 /// daemon is gone is forgotten from records alone
 /// (`discovery::forget_orphan`), so `store upgrade` is not needed first.
-/// Every other call keeps the refusal. The home side asks this for an
-/// unmount alone: a close there keeps `OldStore`, with its forced fix.
+/// Every other call keeps the refusal. Unmount skips opening on both paths.
+/// A home-side close keeps `OldStore`, with its forced fix.
 pub fn opened_for(op: Op, held: Result<PathBuf>) -> Result<Option<PathBuf>> {
     match held {
         Ok(path) => Ok(Some(path)),

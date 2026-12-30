@@ -60,7 +60,7 @@ pub struct Listing {
 /// `post_op_attr` (reserved present, so a reply never exceeds the client's
 /// budget by it), `cookieverf`, the list terminator and the EOF flag, plus
 /// the RPC reply header.
-const FIXED: usize = 4 + 4 + ATTR_BYTES + 8 + 4 + 4 + 24;
+pub(super) const FIXED: usize = 4 + 4 + ATTR_BYTES + 8 + 4 + 4 + 24;
 /// `fattr3` in one `post_op_attr`: 21 thirty-two-bit fields.
 const ATTR_BYTES: usize = 84;
 /// Bytes one READDIRPLUS entry adds besides its name: the attribute that

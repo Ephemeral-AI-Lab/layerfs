@@ -33,6 +33,7 @@ fn the_frame_names_the_store_stack_and_optional_context() {
         deleted_ms: Some(5),
         op_id: Some(op),
         pending_retry: Some(true),
+        can_defer_cleanup: false,
         store_record: Some(record.clone()),
     };
     let encoded = frame.encode();
@@ -236,6 +237,7 @@ fn the_reply_round_trips_and_requires_removed() {
         stack,
         deleted_ms: 42,
         retired: Some(true),
+        cleanup_pending: false,
     };
     let encoded = reply.encode();
     assert_eq!(

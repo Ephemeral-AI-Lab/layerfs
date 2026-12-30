@@ -303,14 +303,11 @@ pub(crate) fn first_wave_loses_before(
     let (handle, script) = Peered::new(store.clone());
     let storage = under_test(handle);
     let (gate, other) = (script.clone(), store.clone());
-    script
-        .steps
-        .lock()
-        .unwrap()
-        .push_back(Step::Other(Box::new(move || {
-            other_stores(&other, &theirs);
-            gate.wait();
-        })));
+    let wins = Box::new(move || {
+        other_stores(&other, &theirs);
+        gate.wait();
+    });
+    *script.named.lock().unwrap() = Some((first[0].id(), Step::Other(wins)));
     let handed = Arc::new(AtomicUsize::new(0));
     // The Save may wait for the wave before it was handed all of `first`.
     let before = if late.is_empty() { 0 } else { first.len() };
@@ -482,12 +479,10 @@ fn a_file_waits_while_the_other_writers_is_met(reads: bool) {
 
     let (handle, script) = Peered::new(store.clone());
     let storage = under_test(handle);
-    let (gate, other, stores) = (script.clone(), store.clone(), theirs.clone());
-    let wins = Box::new(move || {
-        gate.wait();
-        other_stores(&other, &stores);
-    });
-    script.steps.lock().unwrap().push_back(Step::Other(wins));
+    // Held by the base it carries: a later wave may start before it.
+    let base = large(3).id();
+    *script.gated.lock().unwrap() = Some(base);
+    script.rivals.lock().unwrap().insert(base, theirs);
     // The files fill a pack, which the first wave carries; the chunks fill
     // waves and leave the pack of files open.
     let mut objects = vec![large(3)];
@@ -868,15 +863,11 @@ pub(crate) fn a_later_wave_loses_too(
 ) -> WriteOutcome {
     let (handle, script) = Peered::new(store.clone());
     let storage = under_test(handle);
-    let (gate, other) = (script.clone(), store.clone());
-    script
-        .steps
-        .lock()
-        .unwrap()
-        .push_back(Step::Other(Box::new(move || {
-            gate.wait();
-            other_stores(&other, &theirs);
-        })));
+    // Peer threads may start out of order. Hold the wave carrying the
+    // base and run the competing writer before that wave commits.
+    let base = objects[0].id();
+    *script.gated.lock().unwrap() = Some(base);
+    script.rivals.lock().unwrap().insert(base, theirs);
     let handed = Arc::new(AtomicUsize::new(0));
     let release = release_when_reached(&script, &handed, 0);
     let ended = saved(&storage, &script, objects, |at| {
@@ -884,6 +875,7 @@ pub(crate) fn a_later_wave_loses_too(
     });
     release.join().unwrap();
     assert!(!script.timed_out(), "the wave was released by an event");
+    assert!(script.rivals.lock().unwrap().is_empty(), "base never sent");
     let outcome = outcome_of(store, &storage, objects, ended);
     all_lost(&script, &outcome);
     outcome
@@ -998,13 +990,13 @@ fn the_next_save_of_a_handle_builds_on_what_another_writer_stored() {
         let fails = first.is_some() || second.is_some();
         let stored_after = first.is_some();
         {
-            let mut steps = script.steps.lock().unwrap();
             let other = store.clone();
-            steps.push_back(first.map_or_else(
+            let step = first.map_or_else(
                 || Step::Other(Box::new(move || other_stores(&other, &chain(cap())))),
                 Step::Fail,
-            ));
-            steps.extend(second.map(Step::Fail));
+            );
+            *script.named.lock().unwrap() = Some((objects[0].id(), step));
+            script.steps.lock().unwrap().extend(second.map(Step::Fail));
         }
         let unfinished = || {
             let save = storage.begin_save().unwrap();
@@ -1012,7 +1004,15 @@ fn the_next_save_of_a_handle_builds_on_what_another_writer_stored() {
             for object in &objects {
                 sink.accept(object.clone()).unwrap();
             }
-            assert!(script.sent.load(Ordering::SeqCst) > 0, "{case}: no wave");
+            // The thread of a wave that was sent may not have run yet.
+            let started = Instant::now();
+            while script.sent.load(Ordering::SeqCst) == 0 {
+                assert!(
+                    started.elapsed() < Duration::from_secs(8),
+                    "{case}: no wave"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
             if case == "panicked" {
                 std::panic::resume_unwind(Box::new(Ended));
             }
@@ -1064,7 +1064,7 @@ fn an_index_read_late_proposes_a_file_built_on_this_very_one() {
     let mut objects = unlike_chunks(0, 700);
     let (other, lost) = (store.clone(), objects[0].clone());
     let wins = Box::new(move || other_stores(&other, &[lost]));
-    script.steps.lock().unwrap().push_back(Step::Other(wins));
+    *script.named.lock().unwrap() = Some((objects[0].id(), Step::Other(wins)));
     let other = store.clone();
     *script.at_index.lock().unwrap() = Some(Box::new(move || {
         other_stores(&other, &[version(5), version(6)]);

@@ -1,32 +1,44 @@
 //! Frozen resource-growth selections over original product operations.
+#[cfg(unix)]
 #[path = "resource_growth/allocation.rs"]
 mod allocation;
+#[cfg(unix)]
 #[allow(dead_code)]
 #[path = "../tests/support/complete/bytes.rs"]
 mod bytes;
+#[cfg(unix)]
 #[allow(dead_code)]
 #[path = "../tests/support/complete/fixture.rs"]
 mod fixture;
+#[cfg(unix)]
 #[path = "resource_growth/observe.rs"]
 mod observe;
+#[cfg(unix)]
 #[path = "resource_growth/operations.rs"]
 mod operations;
+#[cfg(unix)]
 #[allow(dead_code)]
 #[path = "store_accounting/produce.rs"]
 mod produce;
+#[cfg(unix)]
 #[global_allocator]
 static ALLOCATOR: allocation::Observed = allocation::Observed;
+#[cfg(unix)]
 #[allow(dead_code)]
 #[path = "../tests/support/install/host.rs"]
 mod support;
+#[cfg(unix)]
 use layerfs_history::{BranchId, WorkspaceId};
+#[cfg(unix)]
 use layerfs_store_service::{store::BindRequest, Owner, OwnerConfig};
+#[cfg(unix)]
 use std::{
     fs,
     io::Write,
     path::Path,
     time::{Duration, Instant},
 };
+#[cfg(unix)]
 fn main() {
     let args = std::env::args().collect::<Vec<_>>();
     assert_eq!(
@@ -117,4 +129,10 @@ fn main() {
         f.directory.display()
     );
     observe::phase("finished");
+}
+
+#[cfg(not(unix))]
+fn main() -> std::process::ExitCode {
+    eprintln!("resource_growth requires a Unix host fixture and process counters");
+    std::process::ExitCode::FAILURE
 }

@@ -186,6 +186,20 @@ meets: `fs.list { path: "/absent", pageSize: 0 }` is `NoSuchPath`, not
 
 ### File changes
 
+The file family hands its argument vector to the Store route by value.
+Only a known write settles a torn project init. The route checks the
+Store block before refusing an unknown method. After the host routes
+decline, the caller keeps the lease through the worker reply or passes
+it to the local service. The record read under that lease moves into
+the frame or local open arguments.
+
+The guest worker takes the first `op` and `args` fields from the owned `store.call`
+frame. An ordinary single-change method borrows that map, including the
+write payload, and supplies its method kind only when `op` is absent.
+The first supplied `op` keeps precedence. The engine sees a list of one
+parsed result, so a project or Branch refusal can still precede a bad
+change. Streamed writes keep an owned header for the source to yield.
+
 ```text
 files::commit(service, project, branch, changes, message)
   bind     fresh WorkspaceId; private Workspace (never listed or mounted),
@@ -214,6 +228,11 @@ files::commit(service, project, branch, changes, message)
 | `chmod` | `path`, `mode` | Set permission bits. | same |
 | `rm`, `cp`, `mv` | `path` / `from`, `to` | Recursive remove; recursive copy keeping hard links; one rename. Overlap and an existing `to` are refused. | [`change/recursive.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/recursive.rs) |
 | `cp` | `from`, `to`, `at?`, `overwrite?` | `at` (a Branch, `main`, or a Commit id or prefix) reads `from` in that Commit's tree instead of the overlay; `overwrite` replaces an existing `to`: a file onto a file is refilled in place, as a write compares and rewrites its pieces, anything else is removed recursively first. | [`change/copy_at.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/copy_at.rs) |
+
+When copying a committed directory, the walker checks the binding before
+excluding a hidden entry. It keeps its own path for descent through visible
+folders. Copy reuses the returned path for the destination by replacing
+only the source prefix, keeping the slash before the first child.
 
 An ambiguous edit reports up to eight distinct start lines. Counting
 LF through each match end and subtracting the pattern's LF count gives
@@ -267,7 +286,9 @@ with its markers (`copy_at::Sources`). The source path is looked up there
 walked with the read calls' bounded `Walker` (one directory window per
 level; hidden entries skipped), and each entry made in the overlay: a
 folder or file with the source's mode, a symlink with its target, a file's
-bytes read through one `FileView` per file in `READ_WINDOW` pieces; a file
+bytes read through one `FileView` per file in `READ_WINDOW` pieces.
+New files and in-place refills borrow each whole-file piece directly from
+the view. Only chunked files need a separate source buffer. A file
 with several names (`namespace_ref_count` > 1) is linked through the same
 operation-record map. The bytes stay in the Store process; the overlay has
 no operation that binds a committed content root to a new inode, so they
@@ -276,12 +297,11 @@ already holds (identical chunks have one id) and stores none again. The
 plan walks only `to` for such a `cp`.
 
 **Path walks.** A change resolves its paths from the root, overlay first,
-with a full stat of each component on a Store that plans no reads (SQLite:
-a directory's stat reads its children's values, which the lookup below it
-reuses). On a Store whose provider pays a round trip per demand
+with a full stat of each component on a Store that plans no reads (SQLite).
+On a Store whose provider pays a round trip per demand
 (PostgreSQL), the directories a walk passes are bound by kind only
-(`SourceView::lookup_kind`: serial and kind, no metadata, length or
-child-directory count); only the last component of a path the change reads
+(`SourceView::lookup_kind`: serial and kind, no metadata or length read);
+only the last component of a path the change reads
 gets a full stat, and a parent only its serial (#818 W6). The checks keep
 their order either way: the name's grammar, then `NotDirectory` at the
 entry before it, then `NoSuchPath`. On that Store (PostgreSQL,
@@ -289,10 +309,8 @@ entry before it, then `NoSuchPath`. On that Store (PostgreSQL,
 ([`change/plan.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/plan.rs)):
 the change list's paths, `PLAN_PATHS` (1,024) changes at a time, are
 walked level by level, each level's directory pages read as one grouped
-demand (at most 128 directories, 1 MiB of names) and the children found,
-with all children of each directory whose root page holds its entries and
-whose count is not remembered (the count is then remembered, as the
-directory's full stat would derive it), as one inode wave of at most
+demand (at most 128 directories, 1 MiB of names) and the children found
+as one inode wave of at most
 `BaseView::PLAN_SERIALS` (1,024) serials (`BaseView::plan_level`). The plan
 only fills the Workspace client's caches; every change still resolves on
 its own, so answers are unchanged. A window's plan stops at its first
@@ -345,7 +363,13 @@ tree and the Commit's tree, each through the project's markers at its own
 node's serial, and any that differs (kind, content or metadata; a folder
 walked serial by serial while its listings are one object) refuses the call
 `Conflict` with `reason` `changed` and the paths as `conflicts`. A path absent
-at both is the same. `create` asks the private overlay, before a write,
+at both is the same. The guard sorts the paths and compares each distinct
+path once, recursively if any change requires it. Consecutive siblings
+reuse their parent in each tree. Each comparison finishes before the next
+lookup begins. Even matching file bytes can require a read to compare
+inline metadata with a rooted attribute tree. Reading ahead could demand
+objects after a failure or report a later lookup error first.
+`create` asks the private overlay, before a write,
 whether its path exists, and refuses `Conflict` with `reason` `exists`.
 Nothing is committed on either refusal. A Commit that lands after the bind
 merges with the call's change at its Commit, where a path both changed
@@ -369,6 +393,20 @@ when such a refusal asks (#818 W1). When the bind kept none (no admission,
 or markers charging over `KEPT_REMOVAL_BYTES`), the call reads the markers
 and the node's serial and opens the tree first, as before, so a failed
 marker read still refuses every change (SPEC D16).
+
+Whiteout derivation checks marker order once. With many distinct sorted
+markers it looks up slash-boundary ancestors by binary search over earlier
+rows. Smaller, unordered or duplicate input keeps the linear frontier scan.
+For each inherited marker the Commit checks all its components before
+looking them up in the base and then the candidate. The two lookups share
+names only. Each uses its own tree to resolve serials.
+Diff and search share component-order cursor descent. An initial diff reuses
+the resolved entry and starts a walk memo only for visible scopes.
+Guarded writes resolve one marker frontier per path and compare it to both
+snapshots' serials. They still look up hidden entries in order, so invalid
+objects keep the same refusal precedence. Consecutive siblings reuse the
+parent's listing root or its absence separately in each snapshot, even when
+the first child is absent.
 
 ### Branch history
 
@@ -476,7 +514,7 @@ not in `methods::call`, and in this repository only tests call it.
 | --- | --- | --- |
 | Unsupported directory, platform or filesystem | `OpenRefusal::Unsupported`, nothing opened or created | [`kernel_guard.rs`](../../../../engine/crates/layerfs-store-service/src/store/kernel_guard.rs) |
 | Store file absent | `OpenRefusal::Missing` | [`service.rs`](../../../../engine/crates/layerfs-store-service/src/service.rs) |
-| Store of an older schema version (SQLite 2 to 4, PostgreSQL 2 to 5; #776) | `OpenRefusal::Outdated` with the persistence refusal's exact status (`layerfs_persistence::outdated_store`), nothing opened or changed; control answers it `OldStore` (public `Unsupported`) with a fix | same |
+| Store of an older schema version (SQLite 2 to 4, PostgreSQL 2 to 7; #776) | `OpenRefusal::Outdated` with the persistence refusal's exact status (`layerfs_persistence::outdated_store`), nothing opened or changed; control answers it `OldStore` (public `Unsupported`), with a fix when this release has one | same |
 | Private Workspaces per process | 64; then `Capacity` | same |
 | The overlay of a call breaks (a disk error, a file size limit) | That call is refused `Failed`, with nothing committed, or, when the overlay broke after the Commit was published, answered `Unknown` with `published: true`. Either way its Workspace is closed and its overlay file deleted. Every call has an overlay file of its own, so no other call is refused, and the next one starts afresh. An overlay or template that fails to open leaves no file and keeps no slot | same, [`workspaces.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/roster/workspaces.rs) |
 | `pageSize` | 1..=1000, default 50 | [`families/args.rs`](../../../../engine/crates/layerfs-store-service/src/families/args.rs), [`paged/query.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/paged/query.rs) |
@@ -486,6 +524,7 @@ not in `methods::call`, and in this repository only tests call it.
 | Merge on a Store without merge scratch | `BackendUnavailable` | [`store/open.rs`](../../../../engine/crates/layerfs-store-service/src/store/open.rs) |
 | Unknown method, bad argument | `UnknownMethod`, `InvalidInput` at the argument's first use | [`families/dispatch.rs`](../../../../engine/crates/layerfs-store-service/src/families/dispatch.rs), [`families/args.rs`](../../../../engine/crates/layerfs-store-service/src/families/args.rs) |
 | History errors | `HeadMoved`/`StackMoved` → `HeadMoved`; `Missing` → `NoSuchBranch`/`NoSuchCommit`/`NotFound`; `Busy`, `Capacity`; `UnknownOutcome` → `Unknown`; else `Failed` | [`src/lookup.rs`](../../../../engine/crates/layerfs-store-service/src/lookup.rs) |
+| The Store refuses a merge or a publication before its head moves | `Busy`, `Capacity`, else `Failed`, with the Store's own message. `Unknown` only when the reply to the registration of the call's `gc_intent` row was lost | [`src/lookup.rs`](../../../../engine/crates/layerfs-store-service/src/lookup.rs), [`history/publication.rs`](../../../../engine/crates/layerfs-store-service/src/history/publication.rs), [`history/merge_units.rs`](../../../../engine/crates/layerfs-store-service/src/history/merge_units.rs) |
 | Workspace errors in a change | `NoSuchPath`, `Exists`, `IsDirectory`, `NotDirectory`, `NotEmpty`, `InvalidInput`; no-space `Capacity`; a busy Store `Busy`; anything else `Failed`. The Workspace is closed; only an uncertain Commit answers `Unknown` | [`change/mutation.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/mutation.rs) |
 
 ## Demonstration

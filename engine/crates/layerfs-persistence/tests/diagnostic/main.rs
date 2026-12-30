@@ -1,3 +1,4 @@
+mod connection;
 mod content;
 mod dependencies;
 mod facts;
@@ -7,6 +8,7 @@ mod inventory;
 mod namespace;
 mod overwrite;
 mod schema;
+mod scratch;
 mod sidecars;
 mod snapshot;
 mod sqlite_structure;

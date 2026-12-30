@@ -1,4 +1,7 @@
 //! Real control Service with process helpers, no kernel NFS mount required.
+// The Store fixture uses the Unix daemon and its mount helpers.
+#![cfg(unix)]
+
 #[allow(dead_code)]
 #[path = "../support/rig.rs"]
 mod rig;
@@ -7,8 +10,7 @@ use layerfs_daemon::workspace::{
 };
 use layerfs_history::WorkspaceId;
 use layerfs_protocol::daemon::{
-    AbortDisposition, CleanupObservation, DetachDisposition, ForcedCleanup, MountPhase, Reply,
-    Request, TeardownStage, UnmountControl,
+    ControlCode, DetachDisposition, ForcedCleanup, MountPhase, Reply, Request,
 };
 use std::{
     fs,
@@ -34,6 +36,35 @@ fn run_case_within(
     wait: Duration,
     before: impl FnOnce(),
 ) -> (String, MountPhase) {
+    let mounter = Mounter {
+        mount: Helper::words("true").unwrap(),
+        force: helper,
+        flush: None,
+    };
+    with_binding(label, mounter, wait, |service, token| {
+        service.execute_control(&Request::Attach(token)).unwrap();
+        before();
+        let reply = format!("{:?}", force(service, token));
+        let phase = match service.execute_control(&Request::Status(token)) {
+            Ok(done) => match done.reply {
+                Reply::Status(status) => status.kernel.unwrap().phase,
+                other => panic!("{other:?}"),
+            },
+            Err(_) => MountPhase::Unattached,
+        };
+        (reply, phase)
+    })
+}
+
+fn with_binding<T>(
+    label: &str,
+    mounter: Mounter,
+    wait: Duration,
+    check: impl FnOnce(
+        &layerfs_daemon::workspace::Service,
+        layerfs_protocol::daemon::WorkspaceToken,
+    ) -> T,
+) -> T {
     let base = base(label);
     fs::create_dir_all(base.join("src")).unwrap();
     fs::create_dir_all(base.join("mounts")).unwrap();
@@ -43,17 +74,7 @@ fn run_case_within(
         &base.join("work"),
         Duration::from_secs(5),
     );
-    let mut config = ExportServingConfig::new(
-        base.join("mounts"),
-        501,
-        20,
-        Mounter {
-            mount: Helper::words("true").unwrap(),
-            unmount: helper,
-            force: Helper::words("true").unwrap(),
-            flush: None,
-        },
-    );
+    let mut config = ExportServingConfig::new(base.join("mounts"), 501, 20, mounter);
     assert_eq!(config.helper_wait, HELPER_WAIT, "the default deadline");
     config.helper_wait = wait;
     let service = rig.service(Arc::new(ExportServing::start(config)));
@@ -68,42 +89,53 @@ fn run_case_within(
         Reply::Bound { token, .. } => token,
         other => panic!("{other:?}"),
     };
-    service.execute_control(&Request::Attach(token)).unwrap();
-    before();
-    let reply = format!(
-        "{:?}",
-        service.execute_control(&Request::Unmount(UnmountControl {
-            token,
-            discard: true
-        }))
-    );
-    let phase = match service.execute_control(&Request::Status(token)) {
-        Ok(done) => match done.reply {
-            Reply::Status(status) => status.kernel.unwrap().phase,
-            other => panic!("{other:?}"),
-        },
-        Err(_) => MountPhase::Unattached,
-    };
-    if phase == MountPhase::Retained {
-        let repeated = format!(
-            "{:?}",
-            service.execute_control(&Request::Unmount(UnmountControl {
-                token,
-                discard: true
-            }))
-        );
-        assert_eq!(
-            reply, repeated,
-            "retained request must not launch another helper"
-        );
-    }
-    // No actual kernel mount exists in this fixture. Service owns retained
-    // export custody until drop.
+    let result = check(&service, token);
+    // No actual kernel mount exists in this fixture. The entry keeps its
+    // export until drop.
     drop(service);
     drop(rig);
     fs::remove_dir_all(base).unwrap();
-    (reply, phase)
+    result
 }
+
+#[test]
+fn timed_out_attach_never_claims_ready_or_runs_detach() {
+    let label = "attach-timeout";
+    let marker = base(label).join("detach");
+    let mounter = Mounter {
+        mount: Helper::words("sleep 20").unwrap(),
+        force: Helper(vec!["touch".into(), marker.to_str().unwrap().into()]),
+        flush: None,
+    };
+    with_binding(
+        label,
+        mounter,
+        Duration::from_millis(300),
+        |service, token| {
+            let error = service
+                .execute_control(&Request::Attach(token))
+                .unwrap_err()
+                .wire();
+            assert_eq!(error.code, ControlCode::Unknown);
+            assert_eq!(error.phase, "attach:mount");
+            let Reply::Status(status) = service
+                .execute_control(&Request::Status(token))
+                .unwrap()
+                .reply
+            else {
+                panic!("expected workspace status");
+            };
+            assert!(status.broken.is_some());
+            let kernel = status.kernel.unwrap();
+            assert_eq!(kernel.phase, MountPhase::Attaching);
+            assert!(kernel.ready.is_none() && !kernel.detached);
+            never_asked_again(&force(service, token).unwrap_err());
+            assert!(!marker.exists());
+            assert!(service.export_held(token).is_some());
+        },
+    );
+}
+
 #[test]
 fn exited_helper_does_not_wait_for_a_descendants_pipe_eof() {
     let root = base("pipe-holder");
@@ -127,10 +159,37 @@ fn exited_helper_does_not_wait_for_a_descendants_pipe_eof() {
     worker.join().unwrap();
     fs::remove_dir_all(root).unwrap();
     let (reply, _) = result.expect("exited helper blocked on descendant's open pipe");
-    assert!(reply.contains("Unmounted"), "{reply}");
+    assert!(reply.contains("ForceUnmounted"), "{reply}");
+}
+/// A detach that was not established: the refusal is `unmount:still_mounted`
+/// and the entry keeps its export, revoked. True when a later unmount may ask
+/// the helper again (it answered `Failed` with its own exit status), false
+/// when its outcome is unknown (`Unknown`: killed, ended by a signal, or a
+/// detach nothing could verify).
+fn still_mounted(failure: &Failure) -> bool {
+    let Failure::Kernel(refusal) = failure else {
+        panic!("expected unmount:still_mounted, got {failure:?}");
+    };
+    assert_eq!(refusal.phase, "unmount:still_mounted", "{refusal:?}");
+    match refusal.code {
+        ControlCode::Failed => true,
+        ControlCode::Unknown => false,
+        other => panic!("{other:?}: {refusal:?}"),
+    }
+}
+/// The detail of a refusal.
+fn detail(failure: &Failure) -> String {
+    failure.wire().detail
+}
+/// A later unmount after an unknown detach is refused before any effect:
+/// no second helper runs over the first.
+fn never_asked_again(failure: &Failure) {
+    let refusal = failure.wire();
+    assert_eq!(refusal.phase, "force:admission", "{failure:?}");
+    assert_eq!(refusal.code, ControlCode::Unknown, "{failure:?}");
 }
 #[test]
-fn timed_out_helper_returns_retained_and_does_not_replay() {
+fn timed_out_helper_returns_still_mounted_unknown() {
     // STOP makes the helper ignore TERM; KILL must reap it without wait().
     // A normal process cannot ignore SIGKILL: this tests the actual deadline,
     // not the kernel's uninterruptible U state. The deadline is 300 ms here;
@@ -142,10 +201,12 @@ fn timed_out_helper_returns_retained_and_does_not_replay() {
         || {},
     );
     assert!(
-        reply.contains("Retained") && reply.contains("300ms"),
+        reply.contains("unmount:still_mounted")
+            && reply.contains("Unknown")
+            && reply.contains("300ms"),
         "{reply}"
     );
-    assert_eq!(phase, MountPhase::Retained);
+    assert_eq!(phase, MountPhase::Ready);
     assert_eq!(HELPER_WAIT, Duration::from_secs(60));
 }
 
@@ -162,8 +223,7 @@ fn verbose_helper_preserves_busy_refusal_without_pipe_deadlock() {
 
 /// A busy answer keeps what the operating system said and drops the advice
 /// macOS `umount` ends it with (`diskutil unmount`), which would unmount
-/// around the daemon; any other ` -- try ` text stays. The Workspace stays
-/// Ready.
+/// around the daemon. The Workspace keeps the export.
 #[test]
 fn busy_refusal_keeps_the_os_words_without_the_helpers_advice() {
     let (reply, phase) = run_case(
@@ -178,8 +238,8 @@ fn busy_refusal_keeps_the_os_words_without_the_helpers_advice() {
         || {},
     );
     assert!(
-        reply.contains("Busy")
-            && reply.contains("unmount:kernel")
+        reply.contains("unmount:still_mounted")
+            && reply.contains("forced client unmount")
             && reply.contains("): Resource busy\\nnote -- try this stays"),
         "{reply}"
     );
@@ -187,9 +247,9 @@ fn busy_refusal_keeps_the_os_words_without_the_helpers_advice() {
     assert_eq!(phase, MountPhase::Ready);
 }
 
-/// A plain client unmount the kernel refused (macOS `umount`'s
+/// A forced client unmount the kernel refused (macOS `umount`'s
 /// `unmount(<path>): Operation not permitted`; a System Policy refusal,
-/// #1243) keeps `Retained(Detach)` and what the helper printed, and says
+/// #1243) answers `unmount:still_mounted` with what the helper printed, and says
 /// where the refusal's cause is logged. Another failure gets no such words.
 #[test]
 fn a_kernel_refused_unmount_says_where_its_cause_is_logged() {
@@ -205,7 +265,7 @@ fn a_kernel_refused_unmount_says_where_its_cause_is_logged() {
         )
     };
     let (reply, phase) = refused("eperm", "Operation not permitted");
-    assert_eq!(phase, MountPhase::Retained);
+    assert_eq!(phase, MountPhase::Ready);
     assert!(
         reply.contains(
             "): Operation not permitted; a macOS policy that refused it is named in the kernel log"
@@ -214,7 +274,7 @@ fn a_kernel_refused_unmount_says_where_its_cause_is_logged() {
         "{reply}"
     );
     let (reply, phase) = refused("eacces", "Permission denied");
-    assert_eq!(phase, MountPhase::Retained);
+    assert_eq!(phase, MountPhase::Ready);
     assert!(
         reply.contains("): Permission denied") && !reply.contains("System Policy"),
         "{reply}"
@@ -252,7 +312,7 @@ fn assert_not_zombie(pid: u32) {
 }
 
 #[test]
-fn timed_out_helper_when_mount_remains_stays_retained_reaps_zombie_and_forces_cleanly() {
+fn timed_out_helper_when_mount_remains_stays_retained_reaps_zombie_without_replay() {
     let (send, receive) = mpsc::channel();
     let worker = std::thread::spawn(move || {
         let base = base("mount-remains");
@@ -277,15 +337,10 @@ fn timed_out_helper_when_mount_remains_stays_retained_reaps_zombie_and_forces_cl
                     "-c".into(),
                     format!("echo '{{dir}}' > {}", table.display()),
                 ]),
-                unmount: Helper(vec![
-                    "sh".into(),
-                    "-c".into(),
-                    format!("echo $$ > {}; sleep 5", pidfile.display()),
-                ]),
                 force: Helper(vec![
                     "sh".into(),
                     "-c".into(),
-                    format!("rm -f {}", table.display()),
+                    format!("echo $$ > {}; sleep 5", pidfile.display()),
                 ]),
                 flush: None,
             },
@@ -315,23 +370,25 @@ fn timed_out_helper_when_mount_remains_stays_retained_reaps_zombie_and_forces_cl
             other => panic!("{other:?}"),
         };
 
-        // Mount remains in table when unmount helper times out: keep Retained(Detach).
-        let err = service
-            .execute_control(&Request::Unmount(UnmountControl {
-                token,
-                discard: true,
-            }))
-            .unwrap_err();
-        match &err {
-            Failure::Retained(custody) => {
-                assert_eq!(custody.stage, TeardownStage::Detach);
-                assert!(!custody.detached);
-                let work = custody.work.expect("mount work");
+        // Mount remains in table when unmount helper times out: the export
+        // stays, still serving (no thread stopped), its outcome unknown.
+        let err = force(&service, token).unwrap_err();
+        assert!(!still_mounted(&err));
+        match service
+            .execute_control(&Request::Status(token))
+            .unwrap()
+            .reply
+        {
+            Reply::Status(status) => {
+                let kernel = status.kernel.expect("kernel block");
+                assert_eq!(kernel.phase, MountPhase::Ready);
+                assert!(!kernel.detached);
+                let work = kernel.work.expect("mount work");
                 assert_eq!(work.loops_entered, 1);
                 assert_eq!(work.loops_exited, 0);
                 assert_eq!(work.loops_joined, 0);
             }
-            other => panic!("expected Retained, got {other:?}"),
+            other => panic!("{other:?}"),
         }
 
         // With no new Helpers::run call, background reaper reaps the child and records exit.
@@ -347,39 +404,10 @@ fn timed_out_helper_when_mount_remains_stays_retained_reaps_zombie_and_forces_cl
         );
         assert_not_zombie(pid);
 
-        // Explicit ForceUnmount on ExportKept(Detach) finishes teardown and closes Workspace.
-        match service
-            .execute_control(&Request::ForceUnmount {
-                token,
-                relinquish_unknown: false,
-            })
-            .unwrap()
-            .reply
-        {
-            Reply::ForceUnmounted(done) => {
-                assert_eq!(done.outcome.facts.detach, DetachDisposition::Detached);
-                assert_eq!(done.outcome.work.loops_entered, 1);
-                assert_eq!(done.outcome.work.loops_exited, 1);
-                assert_eq!(done.outcome.work.loops_joined, 1);
-                assert!(matches!(
-                    done.outcome.cleanup,
-                    ForcedCleanup::Queued | ForcedCleanup::Gone
-                ));
-            }
-            other => panic!("expected ForceUnmounted, got {other:?}"),
-        }
-        let released = service.export_released(token).expect("export released");
-        assert_eq!(released.retained, 0);
-        assert!(!Path::new(&ready.directory).exists());
-        assert!(service.execute_control(&Request::Status(token)).is_err());
-        match service
-            .execute_control(&Request::Cleanup(token))
-            .unwrap()
-            .reply
-        {
-            Reply::Cleanup { state, .. } => assert_eq!(state, CleanupObservation::Gone),
-            other => panic!("expected Cleanup, got {other:?}"),
-        }
+        // Reaping the killed helper cannot authorize another detach.
+        never_asked_again(&force(&service, token).unwrap_err());
+        assert!(Path::new(&ready.directory).exists());
+        assert_eq!(fs::read_to_string(pidfile).unwrap().trim(), pid.to_string());
 
         drop(service);
         drop(rig);
@@ -418,7 +446,7 @@ fn timed_out_helper_when_mount_already_gone_completes_teardown() {
                     "-c".into(),
                     format!("echo '{{dir}}' > {}", table.display()),
                 ]),
-                unmount: Helper(vec![
+                force: Helper(vec![
                     "sh".into(),
                     "-c".into(),
                     format!(
@@ -427,7 +455,6 @@ fn timed_out_helper_when_mount_already_gone_completes_teardown() {
                         pidfile.display()
                     ),
                 ]),
-                force: Helper::words("true").unwrap(),
                 flush: None,
             },
         );
@@ -460,26 +487,24 @@ fn timed_out_helper_when_mount_already_gone_completes_teardown() {
 
         // Helper timed out and ended, and the mount table confirms the mount
         // is gone: teardown completes.
-        let reply = service
-            .execute_control(&Request::Unmount(UnmountControl {
-                token,
-                discard: true,
-            }))
-            .expect("unmount should complete teardown when mount is gone")
-            .reply;
-        assert_eq!(reply, Reply::Unmounted(token));
+        match force(&service, token).unwrap() {
+            Reply::ForceUnmounted(done) => {
+                assert_eq!(done.token, token);
+                assert_eq!(done.outcome.facts.detach, DetachDisposition::Detached);
+                assert_eq!(done.outcome.work.loops_entered, 1);
+                assert_eq!(done.outcome.work.loops_exited, 1);
+                assert_eq!(done.outcome.work.loops_joined, 1);
+                assert!(matches!(
+                    done.outcome.cleanup,
+                    ForcedCleanup::Queued | ForcedCleanup::Gone
+                ));
+            }
+            other => panic!("expected ForceUnmounted, got {other:?}"),
+        }
         let released = service.export_released(token).expect("export released");
         assert_eq!(released.retained, 0);
         assert!(!Path::new(&ready.directory).exists());
         assert!(service.execute_control(&Request::Status(token)).is_err());
-        match service
-            .execute_control(&Request::Cleanup(token))
-            .unwrap()
-            .reply
-        {
-            Reply::Cleanup { state, .. } => assert_eq!(state, CleanupObservation::Gone),
-            other => panic!("expected Cleanup, got {other:?}"),
-        }
 
         // The timed-out helper is still reaped in the background without becoming a zombie.
         let pid: u32 = fs::read_to_string(&pidfile)
@@ -507,7 +532,7 @@ fn a_helper_still_running_never_proves_a_vanished_mount_gone() {
     // A plain Linux `umount` drops the table entry before the superblock's
     // shutdown, which flushes the client's writes through the export. While
     // the killed helper's exit is not observed, the vanished entry is no
-    // proof: the export is kept at Detach, and Force finishes it.
+    // proof: the export is kept at Detach.
     let (send, receive) = mpsc::channel();
     let worker = std::thread::spawn(move || {
         let base = base("helper-running");
@@ -531,12 +556,11 @@ fn a_helper_still_running_never_proves_a_vanished_mount_gone() {
                     "-c".into(),
                     format!("echo '{{dir}}' > {}", table.display()),
                 ]),
-                unmount: Helper(vec![
+                force: Helper(vec![
                     "sh".into(),
                     "-c".into(),
                     format!("rm -f {}; sleep 5", table.display()),
                 ]),
-                force: Helper::words("true").unwrap(),
                 flush: None,
             },
         );
@@ -556,32 +580,9 @@ fn a_helper_still_running_never_proves_a_vanished_mount_gone() {
             other => panic!("{other:?}"),
         };
         service.execute_control(&Request::Attach(token)).unwrap();
-        match service
-            .execute_control(&Request::Unmount(UnmountControl {
-                token,
-                discard: true,
-            }))
-            .unwrap_err()
-        {
-            Failure::Retained(custody) => {
-                assert_eq!(custody.stage, TeardownStage::Detach);
-                assert!(!custody.detached);
-            }
-            other => panic!("expected Retained, got {other:?}"),
-        }
-        match service
-            .execute_control(&Request::ForceUnmount {
-                token,
-                relinquish_unknown: false,
-            })
-            .unwrap()
-            .reply
-        {
-            Reply::ForceUnmounted(done) => {
-                assert_eq!(done.outcome.facts.detach, DetachDisposition::Detached);
-            }
-            other => panic!("expected ForceUnmounted, got {other:?}"),
-        }
+        assert!(!still_mounted(&force(&service, token).unwrap_err()));
+        // A vanished mount does not authorize another detach.
+        never_asked_again(&force(&service, token).unwrap_err());
         drop(service);
         drop(rig);
         fs::remove_dir_all(base).unwrap();
@@ -621,7 +622,6 @@ fn a_lazily_detached_force_helper_never_completes_teardown() {
                     "-c".into(),
                     format!("echo '{{dir}}' > {}", table.display()),
                 ]),
-                unmount: Helper(vec!["sh".into(), "-c".into(), "exit 1".into()]),
                 // `-l` is what the Linux force helper (`umount -f -l`) passes:
                 // the helper fails, yet the entry is gone from the table.
                 force: Helper(vec![
@@ -656,54 +656,25 @@ fn a_lazily_detached_force_helper_never_completes_teardown() {
             other => panic!("{other:?}"),
         };
 
-        // The plain helper fails while the table still lists the mount.
-        let err = service
-            .execute_control(&Request::Unmount(UnmountControl {
-                token,
-                discard: true,
-            }))
-            .unwrap_err();
-        match &err {
-            Failure::Retained(custody) => {
-                assert_eq!(custody.stage, TeardownStage::Detach);
-                assert!(!custody.detached);
-            }
-            other => panic!("expected Retained, got {other:?}"),
-        }
-
-        // The forced helper fails too, and the entry is gone from the table:
-        // a lazy detach, so the mount is not known gone.
-        let err = service
-            .execute_control(&Request::ForceUnmount {
-                token,
-                relinquish_unknown: false,
-            })
-            .unwrap_err();
-        match &err {
-            Failure::Retained(custody) => {
-                assert_eq!(custody.stage, TeardownStage::Detach);
-                assert!(!custody.detached);
-                assert_eq!(
-                    custody.forced.as_ref().map(|facts| facts.detach),
-                    Some(DetachDisposition::Failed)
-                );
-            }
-            other => panic!("expected Retained, got {other:?}"),
-        }
+        // The forced helper fails, and the entry is gone from the table:
+        // a lazy detach, so the mount is not known gone. It answered with
+        // its own exit status, so a later unmount may ask again.
+        let err = force(&service, token).unwrap_err();
+        assert!(still_mounted(&err));
         assert!(Path::new(&ready.directory).exists());
         match service.execute_control(&Request::Status(token)) {
             Ok(done) => match done.reply {
                 Reply::Status(status) => assert_eq!(
                     status.kernel.map(|kernel| kernel.phase),
-                    Some(MountPhase::Retained)
+                    Some(MountPhase::Ready)
                 ),
                 other => panic!("{other:?}"),
             },
             Err(error) => panic!("{error:?}"),
         }
         assert!(
-            service.retained_export(token).unwrap().is_some(),
-            "the export stays in custody"
+            service.export_held(token).is_some(),
+            "the export stays in the entry"
         );
         assert!(service.export_released(token).is_none());
         assert!(!table.exists(), "the lazy helper removed the table entry");
@@ -747,7 +718,6 @@ fn canonical_mount_paths_and_unreadable_table_preserve_detach_safety() {
                     "-c".into(),
                     format!("cd '{{dir}}' && pwd -P > {}", table.display()),
                 ]),
-                unmount: Helper(vec!["sh".into(), "-c".into(), "exit 1".into()]),
                 force: Helper(vec!["sh".into(), "-c".into(), "exit 1".into()]),
                 flush: None,
             },
@@ -776,32 +746,18 @@ fn canonical_mount_paths_and_unreadable_table_preserve_detach_safety() {
         };
 
         // M1: Replace mount.table with a directory so reading fails with a non-NotFound error.
-        // Unmount must NOT treat the read error as an empty mount table; it must keep Retained.
+        // Unmount must NOT treat the read error as an empty mount table; it
+        // must keep the export.
         fs::remove_file(&table).unwrap();
         fs::create_dir(&table).unwrap();
-        let err = service
-            .execute_control(&Request::Unmount(UnmountControl {
-                token,
-                discard: true,
-            }))
-            .unwrap_err();
-        assert!(
-            matches!(err, Failure::Retained(_)),
-            "expected Retained, got {err:?}"
-        );
+        let err = force(&service, token).unwrap_err();
+        assert!(still_mounted(&err));
         assert!(Path::new(&ready.directory).exists());
 
         // M2: Once mount.table is removed (NotFound -> mount gone), even if force helper exits 1
         // ("not currently mounted"), canonicalized tracked path recognizes the mount is gone.
         fs::remove_dir(&table).unwrap();
-        match service
-            .execute_control(&Request::ForceUnmount {
-                token,
-                relinquish_unknown: false,
-            })
-            .unwrap()
-            .reply
-        {
+        match force(&service, token).unwrap() {
             Reply::ForceUnmounted(done) => {
                 assert_eq!(done.outcome.facts.detach, DetachDisposition::Detached);
                 assert_eq!(done.outcome.work.loops_joined, 1);
@@ -823,7 +779,7 @@ fn canonical_mount_paths_and_unreadable_table_preserve_detach_safety() {
 
 /// The mount home is a symbolic link (macOS `/var`, `/tmp` are
 /// `/private/...`), so the host's table prints the resolved point. A still
-/// mounted Workspace must stay `Retained(Detach)` even when the mount
+/// mounted Workspace must keep its export even when the mount
 /// directory itself cannot be resolved: that lookup would go through the
 /// mount, which is exactly what a wedged client makes fail.
 #[test]
@@ -854,8 +810,7 @@ fn a_listed_canonical_mount_stays_retained_when_the_mount_point_does_not_resolve
                     "-c".into(),
                     format!("cd '{{dir}}' && pwd -P > {}", table.display()),
                 ]),
-                unmount: Helper(vec!["sh".into(), "-c".into(), "exit 1".into()]),
-                force: Helper::words("true").unwrap(),
+                force: Helper(vec!["sh".into(), "-c".into(), "exit 1".into()]),
                 flush: None,
             },
         );
@@ -894,20 +849,9 @@ fn a_listed_canonical_mount_stays_retained_when_the_mount_point_does_not_resolve
         fs::remove_dir(&ready.directory).unwrap();
         std::os::unix::fs::symlink(base.join("gone"), &ready.directory).unwrap();
 
-        // The table still lists it, so the mount is not gone: keep custody.
-        let err = service
-            .execute_control(&Request::Unmount(UnmountControl {
-                token,
-                discard: true,
-            }))
-            .unwrap_err();
-        match &err {
-            Failure::Retained(custody) => {
-                assert_eq!(custody.stage, TeardownStage::Detach);
-                assert!(!custody.detached);
-            }
-            other => panic!("expected Retained, got {other:?}"),
-        }
+        // The table still lists it, so the mount is not gone: keep the export.
+        let err = force(&service, token).unwrap_err();
+        assert!(still_mounted(&err));
         assert_eq!(
             listed(),
             canonical.display().to_string(),
@@ -957,21 +901,80 @@ fn force(
     service: &layerfs_daemon::workspace::Service,
     token: layerfs_protocol::daemon::WorkspaceToken,
 ) -> Result<Reply, Failure> {
-    service
-        .execute_control(&Request::ForceUnmount {
-            token,
-            relinquish_unknown: false,
-        })
-        .map(|done| done.reply)
+    service.unmount(token).map(|done| done.reply)
 }
 
 fn runs(count: &Path) -> usize {
     fs::read_to_string(count).map_or(0, |text| text.lines().count())
 }
 
+/// An exit status of zero alone must never release the only export.
+#[test]
+fn successful_helpers_need_mount_table_confirmation() {
+    let base = base("zero-exit");
+    drop(fs::remove_dir_all(&base));
+    fs::create_dir_all(base.join("src")).unwrap();
+    fs::create_dir_all(base.join("mounts")).unwrap();
+    fs::write(base.join("src/file"), b"fixture").unwrap();
+    let table = base.join("mount.table");
+    let rig = rig::Rig::new(
+        &base.join("src"),
+        &base.join("work"),
+        Duration::from_secs(5),
+    );
+    let mut config = ExportServingConfig::new(
+        base.join("mounts"),
+        501,
+        20,
+        Mounter {
+            mount: Helper(vec![
+                "sh".into(),
+                "-c".into(),
+                "echo \"$1\" > \"$2\"".into(),
+                "mount".into(),
+                "{dir}".into(),
+                table.display().to_string(),
+            ]),
+            force: Helper::words("true").unwrap(),
+            flush: None,
+        },
+    );
+    config.mount_table = Some(table.clone());
+    let service = rig.service(Arc::new(ExportServing::start(config)));
+    let (token, directory) = attached(&service, rig.branch, 44);
+    assert_eq!(fs::read_to_string(&table).unwrap().trim(), directory);
+
+    // Forced teardown may not close a still-listed export.
+    let err = force(&service, token).unwrap_err();
+    assert!(still_mounted(&err) && detail(&err).contains("still mounted"));
+    assert_eq!(service.workspaces(), Some(1));
+    assert!(Path::new(&directory).is_dir());
+
+    // An explicit retry can complete once the table confirms removal.
+    fs::write(&table, b"").unwrap();
+    assert!(matches!(
+        force(&service, token),
+        Ok(Reply::ForceUnmounted(_))
+    ));
+    assert!(!Path::new(&directory).exists());
+    assert_eq!(service.workspaces(), Some(0));
+
+    // A table read error after a zero exit leaves the original export held.
+    let (token, directory) = attached(&service, rig.branch, 45);
+    fs::remove_file(&table).unwrap();
+    fs::create_dir(&table).unwrap();
+    let err = force(&service, token).unwrap_err();
+    assert!(!still_mounted(&err) && detail(&err).contains("cannot verify detach"));
+    assert_eq!(service.workspaces(), Some(1));
+    assert!(Path::new(&directory).is_dir());
+    drop(service);
+    drop(rig);
+    fs::remove_dir_all(base).unwrap();
+}
+
 /// A forced client unmount that fails without `busy` while the host still
 /// lists the mount (macOS `umount -f` that cannot reach the mount point,
-/// #1230) keeps `Retained(Detach)` with `detach: Failed` and what the helper
+/// #1230) answers `unmount:still_mounted` (`Failed`) with what the helper
 /// printed. That helper ended, so the next explicit force asks for the
 /// detach again, once, and finishes the teardown when it succeeds.
 #[test]
@@ -1003,7 +1006,6 @@ fn a_forced_detach_that_failed_is_asked_again_by_the_next_force() {
                     "-c".into(),
                     format!("echo '{{dir}}' > {}", table.display()),
                 ]),
-                unmount: Helper(vec!["sh".into(), "-c".into(), refused.into()]),
                 force: Helper(vec![
                     "sh".into(),
                     "-c".into(),
@@ -1021,35 +1023,9 @@ fn a_forced_detach_that_failed_is_asked_again_by_the_next_force() {
         let service = rig.service(Arc::new(ExportServing::start(config)));
         let (token, directory) = attached(&service, rig.branch, 40);
 
-        // The plain client unmount fails without `busy`: its words are kept.
-        match service
-            .execute_control(&Request::Unmount(UnmountControl {
-                token,
-                discard: true,
-            }))
-            .unwrap_err()
-        {
-            Failure::Retained(custody) => {
-                assert_eq!(custody.stage, TeardownStage::Detach);
-                assert!(custody.forced.is_none());
-                assert!(custody.force_admitted, "{custody:?}");
-                assert!(custody.detail.contains("Permission denied"), "{custody:?}");
-            }
-            other => panic!("expected Retained, got {other:?}"),
-        }
-
-        // The one forced client unmount fails the same way.
-        match force(&service, token).unwrap_err() {
-            Failure::Retained(custody) => {
-                assert_eq!(custody.stage, TeardownStage::Detach);
-                let facts = custody.forced.as_ref().expect("forced facts");
-                assert_eq!(facts.abort, AbortDisposition::Written);
-                assert_eq!(facts.detach, DetachDisposition::Failed);
-                assert!(custody.force_admitted, "{custody:?}");
-                assert!(custody.detail.contains("Permission denied"), "{custody:?}");
-            }
-            other => panic!("expected Retained, got {other:?}"),
-        }
+        let err = force(&service, token).unwrap_err();
+        assert!(still_mounted(&err));
+        assert!(detail(&err).contains("Permission denied"), "{err:?}");
         assert_eq!(runs(&count), 1);
 
         // Its cause gone, the next force asks for the detach once more.
@@ -1077,7 +1053,7 @@ fn a_forced_detach_that_failed_is_asked_again_by_the_next_force() {
 
 /// A forced client unmount killed at its deadline may still be inside the
 /// kernel's unmount, itself or through a child it started, whether or not
-/// its own exit was then observed: its custody is kept, and a later force
+/// its own exit was then observed: its export is kept, and a later force
 /// never runs a second helper over it (#1230).
 #[test]
 fn a_forced_detach_still_running_is_never_asked_again() {
@@ -1138,7 +1114,6 @@ fn killed_force_helper(label: &'static str, seed: u8, kill: Kill) {
                     "-c".into(),
                     format!("echo '{{dir}}' > {}", table.display()),
                 ]),
-                unmount: Helper(vec!["sh".into(), "-c".into(), "exit 1".into()]),
                 force: Helper(vec![
                     "sh".into(),
                     "-c".into(),
@@ -1160,47 +1135,30 @@ fn killed_force_helper(label: &'static str, seed: u8, kill: Kill) {
         let export = Arc::new(ExportServing::start(config));
         let service = rig.service(export.clone());
         let (token, _) = attached(&service, rig.branch, seed);
-        assert!(matches!(
-            service.execute_control(&Request::Unmount(UnmountControl {
-                token,
-                discard: true,
-            })),
-            Err(Failure::Retained(_))
-        ));
-        let first = match force(&service, token).unwrap_err() {
-            Failure::Retained(custody) => {
-                let facts = custody.forced.clone().expect("forced facts");
-                assert_eq!(facts.detach, DetachDisposition::Failed);
-                assert!(!custody.force_admitted, "{kill:?}: {custody:?}");
-                let pid: u32 = fs::read_to_string(&pidfile)
-                    .unwrap()
-                    .trim()
-                    .parse()
-                    .unwrap();
-                let reaped = || export.reaped_helpers().iter().any(|(p, _)| *p == pid);
-                let said = |words: &str| custody.detail.contains(words);
-                match kill {
-                    Kill::Running => {
-                        assert!(said("exit not observed"), "{custody:?}");
-                        assert!(!said("exit reaped"), "{custody:?}");
-                    }
-                    Kill::Reaped => {
-                        assert!(said("exit reaped"), "{custody:?}");
-                        assert!(reaped(), "helper {pid} recorded as reaped");
-                    }
-                    Kill::Signaled => {
-                        assert!(said("signal"), "{custody:?}");
-                        assert!(!said("did not finish"), "{custody:?}");
-                    }
-                }
-                format!("{custody:?}")
+        let err = force(&service, token).unwrap_err();
+        assert!(!still_mounted(&err), "{kill:?}: {err:?}");
+        let pid: u32 = fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let reaped = || export.reaped_helpers().iter().any(|(p, _)| *p == pid);
+        let said = |words: &str| detail(&err).contains(words);
+        match kill {
+            Kill::Running => {
+                assert!(said("exit not observed"), "{err:?}");
+                assert!(!said("exit reaped"), "{err:?}");
             }
-            other => panic!("expected Retained, got {other:?}"),
-        };
-        match force(&service, token).unwrap_err() {
-            Failure::Retained(custody) => assert_eq!(format!("{custody:?}"), first),
-            other => panic!("expected Retained, got {other:?}"),
+            Kill::Reaped => {
+                assert!(said("exit reaped"), "{err:?}");
+                assert!(reaped(), "helper {pid} recorded as reaped");
+            }
+            Kill::Signaled => {
+                assert!(said("signal"), "{err:?}");
+                assert!(!said("did not finish"), "{err:?}");
+            }
         }
+        never_asked_again(&force(&service, token).unwrap_err());
         assert_eq!(runs(&count), 1, "no second helper over a running one");
 
         drop(service);
@@ -1212,4 +1170,82 @@ fn killed_force_helper(label: &'static str, seed: u8, kill: Kill) {
         .recv_timeout(Duration::from_secs(10))
         .expect("bounded test timed out");
     worker.join().unwrap();
+}
+
+/// Attaching an NFS export on a broken Workspace must refuse with
+/// `workspace:broken` before launching any mount helper, matching FUSE.
+#[test]
+fn attach_export_refuses_broken_workspace_without_running_mount_helper() {
+    let base = base("attach-broken");
+    drop(fs::remove_dir_all(&base));
+    fs::create_dir_all(base.join("src")).unwrap();
+    fs::create_dir_all(base.join("mounts")).unwrap();
+    fs::write(base.join("src/file"), b"fixture").unwrap();
+    let count = base.join("mount.count");
+    let rig = rig::Rig::new(
+        &base.join("src"),
+        &base.join("work"),
+        Duration::from_secs(5),
+    );
+    let config = ExportServingConfig::new(
+        base.join("mounts"),
+        501,
+        20,
+        Mounter {
+            mount: Helper(vec![
+                "sh".into(),
+                "-c".into(),
+                format!("echo x >> {}", count.display()),
+            ]),
+            force: Helper::words("true").unwrap(),
+            flush: None,
+        },
+    );
+    let service = rig.service(Arc::new(ExportServing::start(config)));
+    let token = match service
+        .execute_control(&Request::Mount {
+            workspace: WorkspaceId::from_authority([46; 32]).unwrap(),
+            branch: rig.branch,
+        })
+        .unwrap()
+        .reply
+    {
+        Reply::Bound { token, .. } => token,
+        other => panic!("{other:?}"),
+    };
+    let op = service.operation(token).unwrap();
+    let route = op.workspace().route();
+    let _ = op
+        .overlay()
+        .call(
+            route,
+            layerfs_daemon::ServiceClass::General,
+            None,
+            |_| -> Result<(), layerfs_overlay::OverlayError> { panic!("nfs-broken-attach") },
+        )
+        .expect_err("panicking owner job breaks the Workspace");
+    drop(op);
+
+    let err = service
+        .execute_control(&Request::Attach(token))
+        .unwrap_err();
+    match err {
+        Failure::Kernel(refusal) => {
+            assert_eq!(refusal.phase, "workspace:broken", "{refusal:?}");
+            assert!(
+                refusal.detail.contains("nfs-broken-attach"),
+                "expected original broken cause, got {refusal:?}"
+            );
+        }
+        other => panic!("expected workspace:broken refusal, got {other:?}"),
+    }
+    assert_eq!(
+        runs(&count),
+        0,
+        "mount helper must not run for a broken Workspace"
+    );
+
+    drop(service);
+    drop(rig);
+    fs::remove_dir_all(base).unwrap();
 }

@@ -44,8 +44,11 @@ pub fn compact(
 /// gets the call that clears it as its `fix`: the machine start or worker
 /// replacement compaction names, the same `store upgrade` after a lost
 /// reply or an unresolved earlier run, and for a format this build cannot
-/// upgrade (not one newer than this build) the Store's `store remove`
-/// (sqlite) or `store disconnect` (PostgreSQL, which keeps its data).
+/// upgrade a PostgreSQL Store's `store disconnect`, which keeps its data. A
+/// sqlite Store of such a format gets no fix: `store remove` would delete a
+/// file that another LayerFS version can still read, and the refusal says to
+/// keep it (#1706). Neither does a Store written before LayerFS 2.0.0, whose
+/// refusal names the release that upgrades it (#1704), nor a newer one.
 pub fn upgrade(
     home: &Path,
     events: &mut Events<'_>,
@@ -64,15 +67,15 @@ pub fn upgrade(
             return with_store_fix(store, refusal, "upgrade");
         }
         let kind = StoreRecord::read(home, store).ok().flatten();
-        let call = match kind.and_then(|record| record.kind().ok()) {
-            Some(StoreKind::Postgresql) => "disconnect",
-            Some(StoreKind::Sqlite) => "remove",
-            None => return refusal,
-        };
-        with_fix(
-            refusal,
-            format!("layerfs store {call} {}", shell_word(store)),
-        )
+        match kind.and_then(|record| record.kind().ok()) {
+            Some(StoreKind::Postgresql)
+                if !layerfs_persistence::store_before_2_0(&refusal.message) =>
+            {
+                let fix = format!("layerfs store disconnect {}", shell_word(store));
+                with_fix(refusal, fix)
+            }
+            _ => refusal,
+        }
     })
 }
 
@@ -410,7 +413,6 @@ pub fn attach(
 ) -> Outcome {
     let machine = machine.as_str();
     let record = attachable(home, name, machine)?;
-    let record = crate::admin::record::settle::settle_dead(home, name)?.unwrap_or(record);
     runs_postgresql_sandboxes(home, name, machine)?;
     let attached = record.is_attached(machine);
     let checked = check_from(home, events, &record, machine, users).1;
@@ -453,7 +455,6 @@ pub fn detach(
 ) -> Outcome {
     let machine = machine.as_str();
     attachable(home, name, machine)?;
-    crate::admin::record::settle::settle_dead(home, name)?;
     let idle = |home: &Path| users.store_idle_on(home, name, machine);
     check::detach(home, name, machine, &idle)?;
     Ok(SdkValue::map([

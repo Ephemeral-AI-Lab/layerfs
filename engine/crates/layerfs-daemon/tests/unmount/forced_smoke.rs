@@ -45,7 +45,7 @@ fn an_idle_workspace_is_forced_with_one_abort_and_one_detach() {
     );
     let done = rig
         .harness
-        .try_force(ready.token, false)
+        .try_unmount(ready.token)
         .unwrap_or_else(|failure| panic!("forced unmount: {failure:?}"));
     let outcome = match &done.reply {
         Reply::ForceUnmounted(closed) => {
@@ -78,14 +78,7 @@ fn an_idle_workspace_is_forced_with_one_abort_and_one_detach() {
     until("own connection directory removed", || !connection.exists());
     // The incarnation left routing: every later call finds nothing.
     for request in [
-        Request::ForceUnmount {
-            token: ready.token,
-            relinquish_unknown: false,
-        },
-        Request::Unmount(layerfs_protocol::daemon::UnmountControl {
-            token: ready.token,
-            discard: true,
-        }),
+        Request::RevokeForUnmount(ready.token),
         Request::Status(ready.token),
         Request::Attach(ready.token),
     ] {

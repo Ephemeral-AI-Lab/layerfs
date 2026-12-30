@@ -66,7 +66,7 @@ Front-end problems: none.
 | `branch.publish` | project, branch | at, expected, force | yes | yes | admin |
 | `branch.remove` | project, branch | - | yes | yes | admin |
 | `commit.list` | project, branch | at, limit, cursor | yes | yes | yes |
-| `commit.get` | project, commit | branch | yes | yes | admin |
+| `commit.get` | project, ?commit | branch, attempt | yes | yes | admin |
 | `commit.diff` | project, ref | from, path, limit, cursor | yes | yes | yes |
 | `file.read` | project, branch, path | at, line, limit, offset, offset_proof | yes | yes | yes |
 | `file.stat` | project, branch, path | at | yes | yes | admin |
@@ -94,8 +94,8 @@ Front-end problems: none.
 | `workspace.mount` | project, branch | sandbox, host, path, name, writeback, allow_other, force | yes | yes | admin |
 | `workspace.exec` | workspace, command | cwd, env, stdin, on_progress() | yes | yes (--progress) | yes |
 | `workspace.cancel` | workspace | exec | yes | yes | yes |
-| `workspace.commit` | workspace | message, expected, force | yes | yes | yes |
-| `workspace.unmount` | workspace | discard, force | yes | yes | admin |
+| `workspace.commit` | workspace | message, expected, attempt, force | yes | yes | yes |
+| `workspace.unmount` | workspace | - | yes | yes | admin |
 | `workspace.status` | workspace | path | yes | yes | yes |
 | `workspace.changes` | workspace | path, limit, cursor | yes | yes | admin |
 | `workspace.doctor` | workspace | on_progress() | yes | yes (--progress) | admin |

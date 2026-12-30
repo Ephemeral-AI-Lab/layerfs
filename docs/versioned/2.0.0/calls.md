@@ -433,9 +433,13 @@ An export is a read and records no `op`.
   (the project is retired; run `delete` again to remove the entry); long:
   `ok, home_entry_kept, outcome ("deleted"), deleted_at`; a folder with no
   record, which the Store does not hold, is removed alone with
-  `outcome: "entry_removed"`. Running it again
-  clears a `broken` `unresolved` project, including the entry of an Init
-  that never reached the Store.
+  `outcome: "entry_removed"`. A delete can clear a `broken` `unresolved`
+  project, including the entry of an Init that never reached the Store.
+  After a lost worker reply, the same home can use its saved receipt to
+  finish deleting the original Stack. Once the entry and receipt are gone,
+  deleting the absent project again returns `NotFound` (long form
+  `detail.code: "NoSuchProject"`). Check before issuing another delete.
+  A new project can reuse the name.
 - **`prune`** removes only a real folder under
   `store/<store>/project/<project>/` that has no `record.json`, under the
   home lock and without opening the Store. It is the fix for the leftover
@@ -990,13 +994,13 @@ alias: `sandbox.close` (now `remove`) and `logs.sandbox` (now `log`); the
   `broken` `unresolved` once one lost its answer and its process ended;
   `broken` `missing` with no runtime id; `blocked` with
   `blocked_by { machine, reason }` while its machine is not ready;
-  `broken` `unsupported` for the retired docker backend; `broken` `lost` or
-  `not_answering` when a `get` recorded it; else `ready`. Every broken
+  `broken` `unsupported` for the retired docker backend; else `ready`.
+  Every broken
   Sandbox's `fix` is `layerfs sandbox remove <sandbox>`; the long form's
   `message` says why. `list` reads records only and asks no machine or
   daemon; `list` and `get` start no machine (#535 P4).
-- **`get`** starts from the records and, for a Sandbox they say is ready
-  (or `lost`, or `not_answering`), asks each of its daemons once, on the
+- **`get`** starts from the records and, for a Sandbox they say is ready,
+  asks each of its daemons once, on the
   route its other calls take: for its Workspaces once per project its
   Workspace records name, and a daemon with no Workspace records here for
   its capacity model, so every daemon is asked; a host daemon that does
@@ -1006,14 +1010,12 @@ alias: `sandbox.close` (now `remove`) and `logs.sandbox` (now `log`); the
   answers, the others' refusals kept in their `daemons` rows; when none
   answers, the first refusal decides: a machine that says the Sandbox does
   not run is `broken` `lost`; a daemon that admits no control connection
-  is `broken` `not_answering`, its `message` carrying the refusal's counts
-  (`(Capacity on daemon_control_slot: 0 pool and 1 reserved slots vacant,
-  3 failures retained)`); a daemon that does not admit the read in the
+  is `broken` `not_answering`, its `message` naming the refusal
+  (`(Capacity on daemon_control_slot)`); a daemon that does not admit the read in the
   bound, and a machine or forward that does not answer, is `unknown`, with
-  `observed_at` (when its state was last known) and why in `message`. The record is written only when that
-  changes its `reason` (which moves the home's `generation`); when it was
-  observed is kept in `observed.json` beside the record, which does not.
-  Reading never clears an `op`.
+  `observed_at` (when its state was last known) and why in `message`. When
+  it was observed is kept in `observed.json` beside the record. Reading
+  never clears an `op`.
 - **`get`'s Workspaces**: each by its handle `workspace`
   (`<sandbox>:<name>` when named, else `<sandbox>:<path>`), `branch`, the
   exec ids `running` in it now (whichever client started them; one whose
@@ -1028,9 +1030,8 @@ alias: `sandbox.close` (now `remove`) and `logs.sandbox` (now `log`); the
   what its next daemon starts with), `daemons` and `network` (a namespaces
   Sandbox's host end and its commands' address, `lfs<id12> <address>/31`;
   null for a `process` one). `daemons` is one row per daemon its record
-  names: `store`, its K as recorded when it started (`workspaces`),
-  `started` (false while a mount starts it), how many Workspaces it
-  `mounted` when it answered, `ended` for a gone host daemon (it ended
+  names: `store`, its K as recorded when it started (`workspaces`), how
+  many Workspaces it `mounted` when it answered, `ended` for a gone host daemon (it ended
   itself idle, crashed or was killed; one-root §3.4a, [the
   rule](machines-and-stores.md)), and the `message` of one that did not
   answer.
@@ -1198,7 +1199,7 @@ $ layerfs workspace mount shop/api agent --sandbox tests
 $ layerfs sandbox get tests
 {"state":"ready","workspaces":[{"workspace":"tests:agent","branch":"agent"}]}
 $ layerfs sandbox get tests --with stats
-{"state":"ready","workspaces":[{"workspace":"tests:agent","branch":"agent"}],"stats":{"usage_reason":"host_process","daemon_capacity":{"admission":{"pool_vacant":7,"pool_running":1,"reserved_vacant":1,"reserved_running":0},"retained":{"limit":64,"ttl_ms":3600000,"count":0,"dropped":0,"recorded":0}},"workspaces":[{"workspace":"tests:agent","overlay_bytes":77824,"usage_reason":"host_process"}]}}
+{"state":"ready","workspaces":[{"workspace":"tests:agent","branch":"agent"}],"stats":{"usage_reason":"host_process","daemon_capacity":{"open":1,"limit":32},"workspaces":[{"workspace":"tests:agent","overlay_bytes":77824,"usage_reason":"host_process"}]}}
 $ layerfs sandbox log tests --limit 2
 {"items":[{"text":"LAYERFS_DAEMON_LISTEN 127.0.0.1:64603"}]}
 $ layerfs sandbox files tests
@@ -1229,7 +1230,7 @@ $ layerfs workspace mount docs/web agent --sandbox tests --name web
 $ layerfs sandbox list
 {"items":[{"sandbox":"tests","stores":["shop","docs"],"workspaces":[{"workspace":"tests:agent","branch":"agent"},{"workspace":"tests:web","branch":"agent"}]}]}
 $ layerfs sandbox get tests --detail
-{"state":"ready","workspaces":[…],"op":null,"blocked_by":null,"reason":null,"fix":null,"observed_at":null,"message":null,"sandbox":"tests","stores":["shop","docs"],"machine":"macos-host","platform":"mac","image":"local","backend":"process","route":"nfs","created_at":"2026-11-30T02:06:05Z","workspace_capacity":4,"daemons":[{"store":"shop","workspaces":4,"started":true,"mounted":1,"ended":false,"message":null},{"store":"docs","workspaces":4,"started":true,"mounted":1,"ended":false,"message":null}],"network":null}
+{"state":"ready","workspaces":[…],"op":null,"blocked_by":null,"reason":null,"fix":null,"observed_at":null,"message":null,"sandbox":"tests","stores":["shop","docs"],"machine":"macos-host","platform":"mac","image":"local","backend":"process","route":"nfs","created_at":"2026-11-30T02:06:05Z","workspace_capacity":4,"daemons":[{"store":"shop","workspaces":4,"mounted":1,"ended":false,"message":null},{"store":"docs","workspaces":4,"mounted":1,"ended":false,"message":null}],"network":null}
 $ layerfs sandbox log tests --limit 1
 {"error":"InvalidInput","message":"Sandbox tests runs a daemon of each of the Stores docs, shop: name one with --store","fix":"layerfs sandbox log tests --store docs"}
 $ layerfs sandbox log tests --store docs --limit 1
@@ -1492,7 +1493,7 @@ $ layerfs store remove shop
 $ layerfs sandbox remove host
 {"error":"InvalidInput","message":"host is the built-in host environment and is never removed: unmount its Workspaces (`layerfs workspace list --sandbox host`), and its daemons end by themselves once idle"}
 $ layerfs sandbox get host --detail
-{"state":"ready","workspaces":[],…,"sandbox":"host","stores":["shop"],"machine":"macos-host","platform":"mac","image":"local","backend":"process","route":"nfs","created_at":"2026-11-30T02:04:57Z","workspace_capacity":16,"daemons":[{"store":"shop","workspaces":16,"started":true,"mounted":null,"ended":true,"message":null}],"network":null}
+{"state":"ready","workspaces":[],…,"sandbox":"host","stores":["shop"],"machine":"macos-host","platform":"mac","image":"local","backend":"process","route":"nfs","created_at":"2026-11-30T02:04:57Z","workspace_capacity":16,"daemons":[{"store":"shop","workspaces":16,"mounted":null,"ended":true,"message":null}],"network":null}
 $ layerfs store remove shop
 {"ok":true}
 $ layerfs sandbox get host
@@ -1841,23 +1842,29 @@ attached to the Store and dial with both.
 - **A Store's state** comes from its records only, with no probe: `busy`
   while an operation it records (`op: { name, phase, started_at }`: a
   move, a remove, a create on a machine, a compaction, a backup or a
-  restore) has a live owner; `broken` `unresolved` once a gone owner left
-  that operation's outcome unknown, with `fix` naming the call that clears
-  it (`store move` again for a move, `store remove` for a remove,
-  `store compact` for a compaction, `store get <store> --with live` for a
-  backup or a restore); `blocked` when its machine is not ready, with
+  restore) has a live owner. The 2.0.0 guidance for `broken` `unresolved`
+  after the owner exits names the operation to repeat or, for backup and
+  restore, a live read. Current builds ignore a dead owner when deriving
+  state from records. A live read cannot resolve the transfer.
+  The Store is `blocked` when its machine is not ready, with
   `blocked_by: { machine, reason }`; `broken` with the reason the last live
   read found (`missing`, `unreachable`, `unresolved`) or `unsupported` for
   a record kind this build does not read; else `ready`. A move or remove
   holds the Store exclusively; a compaction, backup or restore does not
   refuse reads.
 - **`get`**, short: `{ engine, state }`, with `machine`, `url`, `user`,
-  `machines`, `projects`, `projects_count`, `backups` (each `{ bucket }`)
-  and the state's companion when they say something. Long: `engine, state,
+  `machines`, `projects`, `projects_count`, `backups` (each `{ bucket }`),
+  `last_op`, `leftovers`, `leftover_bytes` and the state's companion
+  when they say something. Long: `engine, state,
   machine, url, user, password_saved, password_changed_at, binding, reach,
   machines, projects, projects_count, backups, op, blocked_by, reason, fix,
   observed_at, store, profile, synchronous_commit, sqlite_version,
-  created_at, last_transfer`. A sqlite Store answers `machine`, `profile`
+  created_at, last_transfer, last_op, leftovers, leftover_bytes`.
+  `last_op` reports a past operation and its outcome. `leftovers` lists
+  cleanup work by kind and machine. `leftover_bytes` sums known sizes and
+  is null in the long form when no size is known. In current builds,
+  reading these fields leaves pending work in place.
+  A sqlite Store answers `machine`, `profile`
   and `sqlite_version`; a PostgreSQL Store `url` (exactly as connected, no
   login), `user`, `password_saved`, `password_changed_at`, `binding` (the
   first 8 bytes of the id in its schema as 16 hex: one database behind two
@@ -1886,9 +1893,9 @@ attached to the Store and dial with both.
   machine or worker does not answer. The record is written only when what
   the read found wrong changed (which moves the home's `generation`);
   `observed_at` goes to `store/<store>/observed.json`, which does not. A
-  backup or restore whose owner is gone with its outcome unknown is settled
-  here: the read drops the `op` and writes what was tried to the bucket
-  row's `attempt`. The `live` section: `holders` (pids of other live
+  live read in current builds leaves a dead owner's `op` in place. The
+  2.0.0 description of moving it to the bucket row's `attempt` during
+  this read no longer applies. The `live` section: `holders` (pids of other live
   processes holding the Store), `phases` (the steps a running compaction's
   record can show, in order: on SQLite `mark, build, verify, install,
   cleanup`, the record writing `cleanup` in its final step, while `store
@@ -1919,7 +1926,9 @@ attached to the Store and dial with both.
   PostgreSQL 3, 4; null when unrecognized), the format this build writes,
   and `current`, `outdated` (an upgrade path exists; `fix: layerfs store
   upgrade <store>`), `unsupported` (none; `fix: layerfs store remove
-  <store>` for sqlite, `layerfs store disconnect <store>` for PostgreSQL)
+  <store>` for sqlite, but none in builds after 2.0.1, as that deletes the
+  file; `layerfs store disconnect <store>` for PostgreSQL, but in builds after
+  2.0.1 none for formats 3 to 5)
   or `newer` (written by a newer build; no fix). It reads only the version,
   a sqlite Store's header on a raw read-only connection (through its
   machine's worker on another machine) or one `SELECT` on PostgreSQL, so it
@@ -1975,8 +1984,12 @@ attached to the Store and dial with both.
 - **`upgrade`** (#804) brings a Store written in an earlier format in
   place, in one transaction, to the latest format this build writes,
   keeping everything it holds; nothing else converts a Store, open never
-  does. Today's steps: SQLite 2 → 3 and PostgreSQL 3 → 4. One argument and
-  nothing to choose; it runs where the Store's record says (a sqlite Store
+  does. Today's steps: SQLite 2 → 3 and PostgreSQL 3 → 4. Builds after 2.0.1
+  have no step for a Store written before LayerFS 2.0.0 (SQLite 2 to 4,
+  PostgreSQL 3 to 5): they refuse it `Unsupported`, with no `fix`, and the
+  message says to keep it and [which release upgrades
+  it](../../architecture/engine/store/README.md#a-store-written-before-layerfs-200).
+  One argument and nothing to choose; it runs where the Store's record says (a sqlite Store
   on another machine in that machine's worker). Short `{ outcome }`
   (`upgraded`, or `current` for a Store already at the latest format, which
   is not changed); long `outcome, store, engine, format_before,
@@ -1995,8 +2008,10 @@ attached to the Store and dial with both.
   upgrade <store>`, which adopts and settles it), `Unavailable` (the
   machine stopped or its worker of another build, fixes as for `compact`),
   `Unsupported` (an unrecognized source, a version with no step, a pre-2.0
-  Store, or one newer than this build; `fix: layerfs store remove <store>`
-  or `layerfs store disconnect <store>`, none for a newer Store), `Failed`
+  Store, or one newer than this build; `fix: layerfs store remove <store>`,
+  but none in builds after 2.0.1, or `layerfs store disconnect <store>`, but
+  in builds after 2.0.1 none for PostgreSQL 3 to 5; none for a newer Store),
+  `Failed`
   (a check before COMMIT, named). `Unknown` (a lost reply, a killed
   process) does not say whether the Store changed; its fix `layerfs store
   upgrade <store>` then answers `current` or does the work.
@@ -2130,9 +2145,11 @@ the Store.
   (from a machine), `hash`, `upload` for a backup; `check`, `download`,
   `verify`, `install` for a restore. A failure leaves the link as it was
   and writes what was tried to its `attempt` (`store get --detail` shows
-  it); a lost reply to the upload, or a restore killed at its install,
-  leaves the Store `broken` `unresolved` until `layerfs store get <store>
-  --with live` settles it.
+  it). After a lost upload reply or an interruption during install,
+  the 2.0.0 guidance called for `layerfs store get <store> --with live`.
+  In current builds this only observes the Store. Explicit maintenance
+  checks the [transfer evidence](../../architecture/control/stores-and-projects/explicit-recovery.md#backup-and-restore)
+  before resolving the operation.
 - **`doctor`** makes one signed request: `bucket.reach` (it does not
   answer) and `bucket.credentials` (it refuses the key, or a record with no
   key id or a home with no saved secret). `--full` is removed with no
@@ -2395,7 +2412,7 @@ $ layerfs sandbox remove tests
 {"error":"InUse","message":"Sandbox tests still holds 1 Workspace(s); commit or unmount them first","workspaces":["tests:agent"]}
 ```
 
-`error` is one of thirteen codes:
+`error` is one of fourteen codes:
 
 | Code | Meaning |
 | --- | --- |
@@ -2410,8 +2427,13 @@ $ layerfs sandbox remove tests
 | `InvalidInput` | the request is wrong for this name or kind (a file where a folder is needed, a reserved name, a write to `main`, a Commit prefix several Commits start with (`matches`), an edit text found more than once (`matches`), a cursor of another call or of other filters); nothing happened |
 | `Unsupported` | not possible here, or not built (see [limitations](limitations.md)); a missing tool is listed in the long form's `detail.missing` |
 | `Unavailable` | a server, bucket, worker or host cannot be reached, refused the login or secret, or did not answer in time |
-| `Failed` | it was tried and did not happen; whatever exists is kept |
-| `Unknown` | the outcome is not known; both sides are kept and logged in `log/uncertain.jsonl`, and the entity keeps an uncertain `op` (later calls on it are `Unresolved`) |
+| `Stopped` | the call honored a stop request. Check `detail.committed` in the long form before acting again. The result may already be installed. `detail.phase` and `detail.where` identify the checkpoint when known |
+| `Failed` | the operation failed. Check for `attempted: true` below |
+| `Unknown` | the outcome is uncertain. A lost reply can follow a successful write. When the host worker reports `detail.recorded: false`, it could not log the result |
+
+A failure to settle the record can accompany the original refusal. The
+long form reports that additional failure under `detail.settle` with its
+own `code` and `message`. The original refusal code stays the same.
 
 The control and engine crates raise more specific codes; the dispatcher
 folds each into its public one, and the long form keeps the raised one as

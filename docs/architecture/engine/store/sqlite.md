@@ -8,6 +8,127 @@ The SQLite backend of the [Store](README.md): one WAL file every opener shares t
 | --- | --- |
 | Source | [`backend/sqlite/`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite), [`sql/sqlite/`](../../../../engine/crates/layerfs-persistence/sql/sqlite), [`config/sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs), [`config/sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs) |
 
+## Native Windows Store admission
+
+The experimental MSVC path uses the existing SQLite Normal profile,
+schema and transaction lane. Its Windows-only dependency on
+[the OS crate](../bridge/README.md#windows-store-queries-and-locks)
+keeps the native ABI out of Persistence and Store service. It changes
+neither the Unix lane nor the Store format.
+
+- Require an absolute drive path and a separate, pre-provisioned private
+  directory on a local fixed NTFS volume. Check owner, file and directory
+  allow entries and inheritance before creation. The only accepted
+  principals are the current process user and optionally SYSTEM. The
+  owner needs full control. Provisioning and host isolation remain the
+  operator's responsibility. Do not use another volume, a network share,
+  a mounted directory or an untrusted caller under the owner's account.
+- [Creation](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs)
+  uses a fresh name and refuses existing main, WAL, SHM or journal files.
+  No repair or deletion follows a refusal. The caller retains partial
+  state after a later error. [Direct open](../../../../engine/crates/layerfs-store-service/src/store/kernel_guard.rs)
+  requires an existing private Store. Writable and checkpoint handles
+  reject SQLite [read-only fallback](https://www.sqlite.org/c3ref/db_readonly.html)
+  before configuration. An intentional read-only session is distinct.
+- [Session setup](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/session/connection.rs)
+  pins the directory chain and main file. Existing WAL and SHM files
+  are held through the initial open, checked again, and released before
+  normal last-close housekeeping by SQLite. An existing rollback journal
+  requires independent review. A retained sidecar after a failed or lost
+  open never authorizes deletion. The [identity fence](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/identity.rs)
+  uses the NTFS volume serial and file index. Multiple hard links, reparse
+  points and aliases fail admission. Keep the directory, volume and owner
+  stable until the last connection closes.
+- [Writer admission](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lane/writer_admission.rs)
+  uses one cooperative Windows file lock. The normal wait, the idle
+  checkpoint's nonblocking probe, and release all use independent
+  open-file handles for contenders. There is no sidecar for the lane.
+  One SQL attempt still has zero busy timeout and no handler.
+- A [plain seal](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/seal.rs)
+  keeps the writer through close and the file checks. A refused seal also
+  gives up any returned writer after connection teardown. Only an install
+  needs to keep the captured identity, modification time and change
+  counter beyond the seal.
+- [Compaction](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/run.rs)
+  returns `Unsupported` on Windows before marking, sealing or creating
+  scratch files. Only Linux and macOS build, verify and install a replacement
+  SQLite file. The [status reader](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/op.rs)
+  still validates a v1 marker and its installed totals on Windows. Without
+  a lock observation it cannot report that a current worker returned.
+  The [source queries](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/source.rs)
+  also serve upgrade checks. The shared pack reader and staging checks
+  remain available to the PostgreSQL path.
+- This covers native Store creation and ordinary sessions only. It does
+  not enable the installer, filesystem maintenance, diagnostic sessions
+  or production Windows support. A passing NTFS test does not establish
+  cross-kernel safety, general Windows ACL support or crash recovery.
+
+### Lost Windows mount registrations
+
+For a private installed NTFS Store the foreground service marks a mount
+with its [random instance](../../../../engine/crates/layerfs-store-service/src/history/gc_admission.rs)
+and process ID. The boot token still says `unknown` and identifies the
+Workspace. Generic owner probes cannot adopt these rows.
+
+The [Rust session](../../api/sdk/windows-nfs.md#if-the-foreground-daemon-dies)
+can settle one Workspace explicitly after witnessing abnormal exit of the
+original child. The standalone CLI also records the precise admission
+operation in its [private receipt](../../control/home/README.md#native-windows-cli-controller-records).
+Its [exit owner](../../../../control/crates/layerfs-workspace/src/route/windows/owner.rs)
+waits on the actual service. If both processes disappear, the next
+local mount of that Branch can establish loss independently. A failed
+local unmount can check its own registration. A read-only status or
+history lookup makes no changes.
+
+The [controller](../../../../control/crates/layerfs-store/src/backend/sqlite/windows_registration.rs)
+requires sole access to the original session guard. It checks the
+installation, database file, stack, Branch id, Workspace, owner and
+operation against the sealed binding. A fresh mount reads the scoped
+catalog once and groups its candidates in place, without walking the
+runtime directories. An active, uncertain, ambiguous, legacy or
+unverifiable owner remains protected.
+
+Before writing, the CLI creates one sealed claim. A lost acknowledgement
+cannot trigger another automatic release. The
+[conditional delete](../../../../engine/crates/layerfs-persistence/sql/sqlite/gc/intent/release_windows_mount.sql)
+uses the primary key and rechecks the exact kind, scope, names, Workspace
+and both owner tokens in the write transaction. Only a live, certain
+mount with no placement, phase or evidence qualifies. Exactly one
+returned operation confirms release. Keep custody on a mismatch or
+unknown answer. Release neither changes history nor settles a Commit,
+closes a client, recovers an overlay or deletes any of the retained files.
+
+Only the command receiving that exact successful result can authorize
+the [CLI handoff](../../control/home/README.md#native-windows-cli-controller-records).
+The observer never reopens the Store and never issues another release.
+A missing row, an old claim or an interrupted write gives no handoff.
+
+### Native test setup
+
+For a dedicated Windows test account, first build `windows_store` and
+`windows_sqlite` with `cargo test --locked --workspace --no-run` and one
+`--test` per target. Run each ignored case separately with a fresh
+`LAYERFS_TEST_NTFS_ROOT` owned by that account and inheritable by its
+children. Use a wall limit of 120 seconds. The
+[OS cases](../../../../engine/crates/layerfs-os/tests/windows_store.rs)
+exercise exclusive ownership and file identity. For `local_store_files`
+also supply an empty `target` directory and `redirect` junction to it,
+both in this fresh root. The
+[SQLite cases](../../../../engine/crates/layerfs-persistence/tests/windows_sqlite.rs)
+exercise Normal creation and reopen, writer release on both seal outcomes,
+refusal before compaction work, and intact and malformed status records.
+Each retains its own files and requires no permission changes.
+
+The Windows [search demand fixtures](../../../../engine/crates/layerfs-store-service/tests/filesystem/windows_search.rs)
+need a fresh, private NTFS temporary directory. They start with the same
+[empty project](../../../../engine/crates/layerfs-store-service/tests/support/windows_namespace.rs)
+as the saved namespace test. They apply the generated directories and
+regular files in [Project Init order](../../../../engine/crates/layerfs-project/src/import/scan.rs)
+on a temporary Branch, publish it and open a fresh Store reader before
+making the shared assertions. This exercises reads from
+a saved Layer. It does not qualify importing a populated Windows folder.
+The seed Store and its first overlay remain in the isolated test root.
+
 ## Schema
 
 ```text
@@ -43,9 +164,15 @@ UPDATE and DELETE on `pack` and `pack_unit`. Open checks `application_id`,
 | Open | Steps | Source |
 | --- | --- | --- |
 | `create` | platform check; policy and catalog config valid; `create_new` (an existing file refuses); schema scripts, `application_id`, `user_version`, `store_policy` and `history_meta` rows | [`sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs) |
-| `open_writable` | `user_version` 96–98 or 102–104, schema version 5 (#776 R1: `commit.attempt` and its partial unique index `commit_attempt`; #1104's Commit author renamed `commit.caller`); 76–78 and 82–84 (schema version 4) get `SchemaVersion4`, 56–58 and 62–64 (schema version 3, no Commit author) get `SchemaVersion3` and 36–38 and 42–44 (schema version 2, no Commit attempt) `SchemaVersion2`, each (naming `layerfs store upgrade <store>`, see [Format upgrade](#format-upgrade)), 16–18 and 22–24 `SchemaVersion1`, others `Integrity`; then one read (`needs_migration`): a Store that recorded this build's schema source and has `history_meta.next_history_serial` is current and runs no in-place migration and no write transaction for one (#776). Only a Store that recorded an older source (one whose first open was interrupted between steps) runs the additive steps `add_gc_columns`, `add_binding_hints`, `add_lineage` (with backfill), `add_merge_scratch`, `add_file_digests`, `add_gc_columns` again, `add_gc`, `add_kept_node`, `add_position_state`, each in its own write transaction and only when the recorded schema is exactly the one before; then sweep merge records of expired owners | [`sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs), [`connection.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/session/connection.rs) |
+| `open_writable` | `user_version` 96–98 or 102–104, schema version 5 (#776 R1: `commit.attempt` and its partial unique index `commit_attempt`; #1104's Commit author renamed `commit.caller`); 76–78 and 82–84 (schema version 4) get `SchemaVersion4`, 56–58 and 62–64 (schema version 3, no Commit author) get `SchemaVersion3` and 36–38 and 42–44 (schema version 2, no Commit attempt) `SchemaVersion2`, each naming an earlier release that upgrades it (see [Format upgrade](#format-upgrade)), 16–18 and 22–24 `SchemaVersion1`, others `Integrity`; then one read (`needs_migration`): a Store that recorded this build's schema source and has `history_meta.next_history_serial` is current and runs no in-place migration and no write transaction for one (#776). Only a Store that recorded an older source (one whose first open was interrupted between steps) runs the additive steps `add_gc_columns`, `add_binding_hints`, `add_lineage` (with backfill), `add_merge_scratch`, `add_file_digests`, `add_gc_columns` again, `add_gc`, `add_kept_node`, `add_position_state`, each in its own write transaction and only when the recorded schema is exactly the one before; then sweep merge records of expired owners | [`sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs), [`connection.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/session/connection.rs) |
 | `open_read_only` | same checks, no migrations; every write refused before `BEGIN` | same |
 | `open_diagnostic` | read-only, never changes journal or checkpoint settings; see [Diagnostics](diagnostics.md) | [`sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs) |
+
+The native [NTFS route](#native-windows-store-admission) checks
+directory ownership before Store creation. Compiling the shared NFS
+server alone does not qualify a Windows Store. Unix immutable-URI handling for compaction and file-backed pack
+spill are unavailable on Windows. The Windows Workspace uses a separate
+[overlay](../overlay/README.md#database).
 
 ## Session
 
@@ -267,13 +394,32 @@ wait for (#776 S4).
 ## Compaction rebuild
 
 `SqliteHandles::compact` marks under the writer lane, seals the file, builds
-`<store>.compact` beside it from the retained rows, checks it through an
+`.lfs-rebuild-<scope>-<op>-<nonce>.db` beside it from the retained rows, checks it through an
 `immutable=1` reader and renames it into place. The build's cost is the copy
 of the retained packs, so its steps are shaped around that copy.
 
+The engine creates both scratch files exclusively with mode `0600`. The
+scope is the first 16 bytes of BLAKE3 over the catalog id followed by the
+Store's raw filename. Scope, operation id and random nonce are each 32
+lowercase hex digits. This keeps components short and separates sibling
+Stores even when their catalogs match. The engine reserves those exact
+names and SQLite sidecars for cleanup, including after an older build
+settled the marker. A matching non-regular entry blocks cleanup. A legacy
+fixed name such as `<store>.compact` or `<store>.compact-visited` without a
+record still refuses `Exists`. A regular `.compact-op.tmp` can be discarded.
+
+The marker stays locked through settlement, including the gap between
+writer holds. A panic or process exit releases the lock without another
+write. On restart the engine redecides at the original generation and
+replays the saved receipt only one generation later. A future generation
+in the marker blocks recovery. Legacy markers keep their original phases,
+owner evidence and optional `returned` bit. A reader that predates the lock
+can consider a leftover busy while its recorded process is still alive.
+The current engine can settle it immediately once the lock is free.
+
 | Step | Rule | Source |
 | --- | --- | --- |
-| Op record | `<store>.compact-op` is rewritten by rename at admission and at the build, verify, install and cleanup phases. The admission record stands through the mark: a later call judges a leftover by the run, generation and owner it names, and `store get --with live` reads its phase as `mark` | [`op.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/op.rs), [`run.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/run.rs) |
+| Op record | Publish a locked v1 `<store>.compact-op` before marking, then replace it after verification with the original totals before renaming the Store. Sync each file and its parent directory. The constant `phase=compact` projects as `mark` to live readers. Progress never rewrites the marker and new SQLite `gc_intent.phase` values are null. | [`op.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/op.rs), [`run.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/run.rs) |
 | Fresh file | The sealed Store's tables, then the rows, then its indexes and triggers; `journal_mode=OFF` and `synchronous=OFF` while loading, then WAL. The sealed file is attached `immutable=1` with a 256 MiB `mmap_size`. The build's connection has a 64 MiB page cache for the load and 8 MiB while the secondary indexes are built, and its temporary storage is files (`temp_store=FILE`): SQLite sorts an index's keys in memory only up to the cache size and then through runs in a temporary file, and a statement of the copy it answers from a temporary table (the history copies' `IN` lists, the `reach` union, a window's pack list) spills the same way, so nothing the build sorts or lists is held whole. Those files are SQLite's own, unnamed, in its temporary directory (`SQLITE_TMPDIR`, `TMPDIR`, `/var/tmp`, `/usr/tmp`, `/tmp`, then the working directory), not beside the Store and not in `peakTempBytes`; they are bounded by that directory's space, and by memory where it is a memory file system. In memory (the earlier `temp_store=MEMORY`) the index sorts of a Store of 426 thousand Commits held 34 MB at once, about 80 bytes a Commit, and a window of 375 thousand small packs about 4 bytes a pack; with files the same build holds 4 MB for the indexes and takes the same time (0.50 s against 0.47 s for the indexes), and one sort of the copy may hold up to the cache size (20 MB there) | [`build.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/build.rs) |
 | File size | macOS sizes the fresh file for the retained pack bytes before the load (one advisory `F_PREALLOCATE`, one `set_len`), because on APFS a page write that also moves the end of the file costs about four times one inside a sized file. The closed file is cut to the pages its header counts. Linux leaves the file to grow | [`space.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/space.rs) |
 | Pack copy | The table that holds the pack payload (`pack`, or `pack_unit` in the group-row layouts) is copied one window per statement: `WINDOW_BYTES` (64 MiB) of retained payload, ended early by a dead run longer than `GAP_BYTES` (8 MiB). No plan of windows is held: they are cut from the stream of pack lengths in pack order and each is copied as soon as it is cut. Every other table is one statement. When that table is `pack`, each window's rows are summed for `store_totals` (`stored`, `metadata`) right after the window is written, while its pages are in the build's cache: a pass over `pack` after the load reads one page per pack back from the file, spread over the whole file (22,729 page reads on a 4.9 GB Store of 38,666 packs; 65 ms with the file in memory, 11.9 s in one run under memory pressure). The verification still recomputes both sums from the closed file | [`window.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/window.rs), [`build.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/build.rs) |
@@ -281,12 +427,12 @@ of the retained packs, so its steps are shaped around that copy.
 | Read-ahead | Before each window the sealed file's matching range is asked for once, through a second read-only descriptor: `F_RDADVISE` on macOS, `POSIX_FADV_WILLNEED` in 128 KiB steps on Linux. Without it a source that is not in memory is read one pack per device round trip. The range assumes packs lie in the file in id order; a hint only, so another layout loses the benefit and nothing else | [`window.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/window.rs) |
 | Locators | The mark never holds the locator table. It reads `object_location` once in key order, 512 rows a statement (`WHERE object_id > ? ORDER BY object_id LIMIT ?`), and keeps the last identity of every block: 32 bytes per 512 objects, in an array of which a fixed number of pages is in memory and the rest in a file (the mark's memory, below). An object's position in that order is its rank; what the walk reached is two bits per rank, in an array of the same kind. An identity is resolved by a binary search of the kept identities, which first tries the block of the identity before it and the block after that, and one read of its block, and the walk resolves each wave's identities in identity order, so the blocks are read forward, 16 at a time. A wave with fewer identities than one in 128 of the Store's objects (the retained roots, a Store whose kept set is small) reads no blocks: each identity is one statement on the table's own key that returns its row and counts the rows between it and the end of the block before, which is its rank. The same first pass counts each pack's located records and sorts the locators of the non-payload objects by pack for the walk. On a 4.9 GB Store of 1,693,320 objects a mark reads the table about five times (8.6 million rows and 4,516 single lookups, about 3 s of an 18 to 26 s mark) where one whole read took 1.5 to 2 s; a wave that reaches more identities than the table has leaf pages cannot do better than one forward pass | [`table.rs`](../../../../engine/crates/layerfs-persistence/src/gc/mark/table.rs), [`metadata/locations.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/metadata/locations.rs) |
 | Pack lengths | The decision (dead bytes against a tenth of the stored bytes) and the copy's windows need every pack's length: `gc_pack_lengths`, 4,096 packs a statement in pack order, run inside the mark's transaction after the walk. Where a pack's payload is in its row (the `Monolithic` layout), that scan visits one table page per pack, 38,680 scattered pages on a 4.9 GB Store: about 2.5 s read cold before the mark, 0.1 to 0.9 s after the walk has read the same pages for the packs it reached. The run does not hold them as one entry a pack: they go to a list of bounded memory (65,536 packs, 1 MiB, in memory; past that the list writes sorted runs of 16 bytes a pack to an unnamed file beside the Store, counted in `peakTempBytes`), which gives the total, the retained bytes and the packs back in pack order as often as they are asked for | [`lengths.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/lengths.rs), [`run.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/run.rs), [`pack_lengths.sql`](../../../../engine/crates/layerfs-persistence/sql/sqlite/gc/mark/pack_lengths.sql) |
-| Visited scratch | The mark hands the sink no objects while it walks; what it reached is the two bits it keeps for each rank. A `none` run writes no visited file. A `rebuild` writes `<store>.compact-visited` before the mark's transaction commits, in one transaction of its own: the locator blocks are read once more and each reached object goes to `visited` as it is met, so the rows arrive in identity order, and the retained packs go to `live_pack` in pack order from the mark's list of retained packs, read as a stream, 128 rows a statement; both tables are filled by appending and nothing is listed in memory. A `visited` row is the object's whole locator, as the mark read it with the writer lane held, and whether the walk reached it only as a delta base: the build writes the kept `object_location` rows from this table in one forward scan and looks nothing up in the sealed Store's (on a 4.9 GB Store of 1.5 million kept objects the copy went from 5.1 million page-cache lookups and 1.7 to 1.9 s to 0.7 million and about 1 s, and writing the wider rows took the sink about 0.4 s longer; on a Store of 3.0 million one-object packs the two together went from 5.8 s to 4.5 s), after checking that the fresh table has exactly the six locator columns. Writing one row per object during the walk put each row on a random page of the table and took about a third of a `none` run on a 4.9 GB Store. Either path reports as `peakTempBytes` at least the most the run's sort files held at one time, the mark's and the compaction's together (see the mark's memory below) | [`visit.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/visit.rs) |
+| Visited scratch | The mark hands the sink no objects while it walks; what it reached is the two bits it keeps for each rank. A `none` run writes no visited file. A `rebuild` writes `.lfs-rebuild-<scope>-<op>-<nonce>.visited` before the mark's transaction commits, in one transaction of its own: the locator blocks are read once more and each reached object goes to `visited` as it is met, so the rows arrive in identity order, and the retained packs go to `live_pack` in pack order from the mark's list of retained packs, read as a stream, 128 rows a statement; both tables are filled by appending and nothing is listed in memory. A `visited` row is the object's whole locator, as the mark read it with the writer lane held, and whether the walk reached it only as a delta base: the build writes the kept `object_location` rows from this table in one forward scan and looks nothing up in the sealed Store's (on a 4.9 GB Store of 1.5 million kept objects the copy went from 5.1 million page-cache lookups and 1.7 to 1.9 s to 0.7 million and about 1 s, and writing the wider rows took the sink about 0.4 s longer; on a Store of 3.0 million one-object packs the two together went from 5.8 s to 4.5 s), after checking that the fresh table has exactly the six locator columns. Writing one row per object during the walk put each row on a random page of the table and took about a third of a `none` run on a 4.9 GB Store. Either path reports as `peakTempBytes` at least the most the run's sort files held at one time, the mark's and the compaction's together (see the mark's memory below) | [`visit.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/visit.rs) |
 | Repack (accepted by the owner, [decision D6](https://github.com/Ephemeral-AI-Lab/layerfs-project/blob/fafdcc917d8069f6506472ba0f2931d058dfed9d/issues/layerfs-project/41/gc-42-decisions.md)) | A retained pack in which the mark found a record no reached object owns leaves `live_pack` before the pack copy and is written again after the `object_location` copy, from the kept locators in `repack_kept` (a table in the visited scratch, keyed by pack, group and record, read one pack at a time). The plan and its outcome are tables in the scratch as well, not lists in memory: `repack` names the planned packs with the dead bytes the mark found in each, and `rewritten` the packs written with their digest, length and record count, which the verification reads back in pack order through its own read-only connection. The pack keeps its id; its bytes are built by `layerfs-storage`, and its kept objects' locators move to their new group and record numbers. The report's `keptWaste` states the Store the rebuild installs, in all three parts, so a mark of that Store finds the same figures. The dead records of a pack written again leave `dead_in_retained_packs_bytes`. `delta_bases_bytes` charges a record kept only as a delta base the stored width a read of it pays, and a record in a compressed group pays the group's whole decoded length, which shrinks when the group is written again: each `repack_kept` row carries the mark's delta-base-only flag, and the rewrite takes the width of those records in the old pack off the mark's figure and adds their width in the new one, by the function the mark charges them with (on a 4.9 GB Store with 1,063 packs written again the mark's 16,364,922 became 8,263,626, the figure a mark of the rebuilt Store reports) | [`repack.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/repack.rs) |
 | Inode value blocks (accepted by the owner, [decision D7](https://github.com/Ephemeral-AI-Lab/layerfs-project/blob/fafdcc917d8069f6506472ba0f2931d058dfed9d/issues/layerfs-project/41/gc-42-decisions.md)) | The mark notes every ordinal its walk asks the Store for, which is every ordinal a read of a kept inode leaf can ask for. The mark keeps them as runs of consecutive ordinals in a list of bounded memory (8 bytes a run, sorted and joined when read). The build writes those runs to `live_ordinal` in the visited scratch and copies an `inode_value_block` row only when it holds one of them, whole and unchanged; `next_ordinal` does not move. The report's `inode_blocks_bytes` is then the bytes of the blocks the rebuilt Store holds | [`values.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/values.rs), [`lists.rs`](../../../../engine/crates/layerfs-persistence/src/gc/spill/lists.rs) |
 | Verification | One `immutable=1` reader of the fresh file. Its passes over the objects and the packs read their tables forward and need no cache; it has the build's 64 MiB cache (`CACHE_KIB`, which the build's connection has given back) for the foreign keys of the history tables, which are still SQLite's check, one lookup per key at random over those tables (a Store of 426 thousand Commits read 453 thousand pages for it through the default 2 MiB cache and 65 thousand through this one). The passes: the schema check, the pass by pack, one statement for the history row count, the logical sum and the foreign keys of every table but `object_location`, the inode value blocks, the live-heads digest and the tuple. The pass by pack is what checks that every locator's pack is in the file (`object_location` has that one foreign key, and the verification refuses a schema that gives it another). One plain scan of `object_location` counts the objects, sums their canonical lengths and puts every locator into a sorter of bounded memory (8 MiB held, 16 bytes an object in an unnamed file beside the Store past 524,288 objects, counted in `peakTempBytes`); read back they are in pack, group and record order. The `pack` rows are then read in pack order and each takes its locators off that stream: a locator whose pack the file does not hold is the foreign-key failure. SQLite's own check looks the pack row of every object up in object identity order, at random over the pack table's pages: with the earlier 64 MiB cache that was 224,418 page reads and 3.2 s on a 4.9 GB Store of 38,666 packs, and 2.4 million page reads and 4.9 s on a Store of 3.0 million packs, where the merge reads 53,584 and 108,582 pages for the whole verification (0.8 s and 1.0 s, against 4.3 s and 5.4 s). The same pass counts the packs and sums their stored and metadata bytes, and checks each pack the build wrote again: its stored bytes are read whole and hashed against its row and the build's digest, and its locators, which arrive in group and record order, must be exactly the records its own directories state. The `pack` rows are read one window at a time, by the same cut over the retained packs alone (the fresh file holds them in the order they were written), made again from the stream of pack lengths and not held: before a window's rows are read the file is asked for the window's range in one sequential request, when the window's packs average under 512 KiB. A pack's row is one page beside its payload, so read in one pass the rows of a file the kernel no longer holds cost one device round trip per pack (23,330 page reads on a 4.9 GB Store of 38,666 packs: 2.3 s with the file out of memory and 3.9 s as the build left it, against 0.7 s and 0.6 s window by window). The windows only place the read-ahead; the ranges read are consecutive and cover every pack identity, so the pass is one scan of the table. One ordered pass over the block keys requires every ordinal the mark read to be inside a staged block. The sealed file's tuple and digest are read back through one reader as well | [`verify.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/verify.rs), [`staged.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/staged.rs), [`values.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/values.rs) |
 | Synchronization | The op record is synchronized at each write, the fresh file before the rename and the directory after it | [`op.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/op.rs), [`install.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/install.rs) |
-| Settle | The run lets go of the writer lane after the rename, removes its artifacts, then takes the lane again for the one transaction that clears its admission intent and the `kept_node` rows in the installed Store. A writer waits at most 1 s for the write lock when it begins, so a settle that wrote beside one could still leave it `Busy`; the settle waits its turn instead. The op record is removed last. A definite failure before the rename clears the intent the same way under the run's own lane, and a stop asked before the seal takes that same path as a failure there does (D5): a refused seal hands it back, and a session another holder still shares is `Busy`, its lane released before that clone is dropped (the clone's close may be the last and waits for the lane). `clear_installed_mark` sets no busy handler | [`install.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/install.rs) |
+| Settle | The run lets go of the writer lane after the rename, removes its artifacts, then takes the lane again for the one transaction that clears its admission intent and the `kept_node` rows in the installed Store. A writer waits at most 1 s for the write lock when it begins, so a settle that wrote beside one could still leave it `Busy`; the settle waits its turn instead. The op record is removed last. A definite failure before the rename clears the intent the same way under the run's own lane, and a stop asked before the seal takes that same path as a failure there does (D5): a refused seal hands it back, and a session another holder still shares is `Busy`, its lane released before that clone is dropped (the clone's close may be the last and waits for the lane). `clear_installed_mark` sets no busy handler | [`install.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/install.rs), [`artifacts.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/artifacts.rs) |
 
 ### The mark's reads
 
@@ -351,8 +497,8 @@ every buffer at a fraction of its size.
 | Block identities | 4 MiB of pages (the blocks of 67 million objects); the array is 32 bytes per 512 located objects, in a file | one page | [`table.rs`](../../../../engine/crates/layerfs-persistence/src/gc/mark/table.rs), [`paged.rs`](../../../../engine/crates/layerfs-persistence/src/gc/mark/paged.rs) |
 | Reached as a logical reference, reached as a delta base | 8 MiB of pages (33.5 million objects); the array is two bits an object, in a file | one page | same |
 | Read-ahead of locator blocks | 16 blocks of 512 rows | the same | [`table.rs`](../../../../engine/crates/layerfs-persistence/src/gc/mark/table.rs) |
-| Sorters | one buffer each, allocated once at its size, and as much again in windows while its runs are merged: reached identities awaiting their locator 8 MiB, the next wave's locators 8 MiB, reached records for kept waste 4 MiB, the non-payload inventory 4 MiB, located records per pack 4 MiB, group layouts 4 MiB, body reads 1 MiB, objects first reached as a delta base 1 MiB, retained packs 1 MiB, runs of inode value ordinals 1 MiB, history nodes still to follow 1 MiB twice, partly dead packs 256 KiB | 32 KiB each | [`sort.rs`](../../../../engine/crates/layerfs-persistence/src/gc/spill/sort.rs), [`records.rs`](../../../../engine/crates/layerfs-persistence/src/gc/spill/records.rs), [`lists.rs`](../../../../engine/crates/layerfs-persistence/src/gc/spill/lists.rs) |
-| A sorter's runs | 16 bytes a run, at most as many runs a level as the sorter merges at a time (128 for 8 MiB), one level for each such factor of items: three levels of an 8 MiB sorter are 16 TiB of items | two runs a level | [`sort.rs`](../../../../engine/crates/layerfs-persistence/src/gc/spill/sort.rs) |
+| Sorters | one buffer each, allocated once at its size, and as much again in windows while its runs are merged: reached identities awaiting their locator 8 MiB, the next wave's locators 8 MiB, reached records for kept waste 4 MiB, the non-payload inventory 4 MiB, located records per pack 4 MiB, group layouts 4 MiB, body reads 1 MiB, objects first reached as a delta base 1 MiB, retained packs 1 MiB, runs of inode value ordinals 1 MiB, history nodes still to follow 1 MiB twice, partly dead packs 256 KiB | 32 KiB each | [`sort.rs`](../../../../engine/crates/layerfs-persistence/src/storage/spill/sort.rs), [`records.rs`](../../../../engine/crates/layerfs-persistence/src/gc/spill/records.rs), [`lists.rs`](../../../../engine/crates/layerfs-persistence/src/gc/spill/lists.rs) |
+| A sorter's runs | 16 bytes a run, at most as many runs a level as the sorter merges at a time (128 for 8 MiB), one level for each such factor of items: three levels of an 8 MiB sorter are 16 TiB of items | two runs a level | [`sort.rs`](../../../../engine/crates/layerfs-persistence/src/storage/spill/sort.rs) |
 | The non-payload inventory, once sorted | one sealed run in pack order and at most 65,536 pack ids (512 KiB): the id of every 128th row, and of every 256th, 512th and so on once those are that many; a pack's rows are found by that index and read through one 64 KiB window | 16 ids | same |
 | The pack being walked | its non-payload objects' locators and the headers of at most 256 payload packs or 16,384 rows; bounded by the pack format (256 groups of 8,191 records), not by the Store | 64 rows | [`walk.rs`](../../../../engine/crates/layerfs-persistence/src/gc/mark/walk.rs) |
 | Kept-waste round | the reached records of at most 4,096 retained packs, 256 packs whose directory is still unread or 262,144 records | 16 packs, 1,024 records | [`waste.rs`](../../../../engine/crates/layerfs-persistence/src/gc/mark/waste.rs) |
@@ -678,7 +824,7 @@ step drops them, with this sweep, the doctor's check and compaction's checks.
 
 | Rule | Value | Source |
 | --- | --- | --- |
-| No writes | No merge writes `merge_operation` or `merge_record` | [`merge_records.rs`](../../../../engine/crates/layerfs-persistence/src/storage/merge_records.rs) |
+| No writes | No merge writes `merge_operation` or `merge_record` | [`merge_records.rs`](../../../../engine/crates/layerfs-persistence/src/storage/spill/merge_records.rs) |
 | Lease sweep | `MERGE_LEASE` 600 s; a writable open removes rows an older process's merge left, so they never block compaction | [`merge_records.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/merge_records.rs) |
 
 ## Related
@@ -691,41 +837,47 @@ step drops them, with this sweep, the doctor's check and compaction's checks.
 
 ## Format upgrade
 
-`upgrade_sqlite` (#804 §5.1) brings a schema-2, schema-3 or schema-4 Store
-to schema 5 (#1104: step 3 → 4 runs `ADD COLUMN author` with its 1 to 255
-byte CHECK and moves the versions and the recorded source on by 20, as
-step 2 → 3 does; it recognizes a fresh schema-3 Store, variant `3`, and one
-step 2 → 3 left, variant `3-upgraded`. Step 4 → 5 runs `RENAME COLUMN author
-TO caller`, which keeps the column's place and rewrites its CHECK with the
-new name, then the same version record, on by 20 to `user_version` 96–98 or
-102–104; it recognizes a fresh schema-4 Store, variant `4`, and one step
-3 → 4 left, variant `4-upgraded`) in place
-([`backend/sqlite/upgrade/`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/upgrade)).
-It opens one raw connection (DEFENSIVE off, `busy_timeout=0`), sets
+`upgrade_sqlite` (#804 §5.1) brings an older Store to the latest format in
+place ([`backend/sqlite/upgrade/`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/upgrade)).
+This release ships no SQLite step: schema 5 is the format LayerFS 2.0.0 wrote,
+so a Store of 2.0.0 or later answers `current`, unchanged. Schemas 2 to 4 were
+written before LayerFS 2.0.0: the run refuses them, with the words their open
+is refused with, which name [an earlier release that upgrades
+them](README.md#a-store-written-before-layerfs-200).
+The run below stays for the next step; the crate's tests take it through
+a small step of their own
+([`tests/support/small_step.rs`](../../../../engine/crates/layerfs-persistence/tests/support/small_step.rs)).
+A raw format probe and an upgrade in one process must not overlap on the
+same file. Closing a second descriptor releases POSIX locks held by the
+process on that inode. Both paths register the device and inode before
+opening the file and return `Busy` on conflict. The registry mutex protects
+only registration and removal. Concurrent probes and other Stores proceed
+independently. Normal workspace execution and Commit do not use this registry.
+
+The upgrade opens one raw connection (DEFENSIVE off, `busy_timeout=0`), sets
 `locking_mode=EXCLUSIVE` before the first read, then the Normal profile's
 `synchronous=NORMAL`, `checkpoint_fullfsync=1` and `wal_autocheckpoint=0`.
 
 | Phase | What runs | Refusal |
 | --- | --- | --- |
 | (before) | the first read takes the exclusive file lock: every open WAL connection holds a SHARED lock, so any other opener refuses it; then `Writer::try_acquire`; then the cancel watcher thread is admitted, before the transaction it guards | `InUse`; `Busy`; a watcher thread the OS refused: `Failed` naming it, the Store not changed |
-| `check` | `BEGIN IMMEDIATE`; `application_id` and `user_version` classified (2 to 4 upgrade, 5 answers `current` with no write, anything else `Unsupported` by name, a newer one said as newer); every provably dead `gc_intent` row settled with the GC admission's judgment (another boot of this machine, or a vanished or reused pid in this namespace; an uncertain row, or one this build cannot decode, is never settled and refuses `Busy` by its op), rolled back with a refusal (#300); the before values: compaction's Commit tuple, the live-heads digest, the Commit count, `page_count`, `freelist_count` | `Unsupported`, `Busy` |
-| `convert` | the chain: step 2 → 3 recognizes source (d) exactly (the recorded source equals the frozen one for its `user_version`, the recorded definition equals the live one, each live row is the frozen (d) row, variant `d`, or its position-migrated form, variant `d-appended`) and runs `ADD COLUMN attempt`, `CREATE UNIQUE INDEX commit_attempt`, `ignore_check_constraints=ON`, the two `writable_schema` CHECK rewrites, `writable_schema=RESET`, `user_version`, `store_policy`, `history_meta` (version, frozen schema-3 source, live definition), `ignore_check_constraints=OFF` | `Unsupported`, `Failed` |
-| `verify` | §7 on the same transaction: before values unchanged; the live rows equal the frozen target (the exact rows before with the attempt text after `history_serial`, the new CHECK versions and the index); the open-time checks (`schema::check`, the `history_meta` and `store_policy` comparison against this build's source); `quick_check` of `sqlite_schema`, `history_meta` and `store_policy`; no page freed | `Failed` naming the check |
+| `check` | `BEGIN IMMEDIATE`; `application_id` and `user_version` classified (a format with a step is upgraded, 5 answers `current` with no write, anything else `Unsupported` by name, a newer one said as newer); every provably dead `gc_intent` row settled with the GC admission's judgment (another boot of this machine, or a vanished, ended or reused pid in this PID namespace, or this kernel on macOS; a pid this process may not read proves nothing; an uncertain row, or one this build cannot decode, is never settled and refuses `Busy` by its op), rolled back with a refusal (#300); the before values: compaction's Commit tuple, the live-heads digest, the Commit count, `page_count`, `freelist_count` | `Unsupported`, `Busy` |
+| `convert` | the chain: each step recognizes the Store exactly (the recorded source and definition, and each live row) and applies its statements | `Unsupported`, `Failed` |
+| `verify` | §7 on the same transaction: before values unchanged; the live rows equal the rows the chain says its steps leave; the open-time checks (`schema::check`, the `history_meta` and `store_policy` comparison against this build's source); `quick_check` of `sqlite_schema`, `history_meta` and `store_policy`; no page freed | `Failed` naming the check |
 | `commit` | the cancel watcher stops (the commit path sets its stop flag under the lock the watcher holds around each `interrupt()`, and SQLite clears an earlier interrupt when the next statement starts, so `COMMIT` cannot be interrupted); `COMMIT` (refused with the transaction still open: rolled back, `Failed`; otherwise uncertain: `Unknown`); `wal_checkpoint(TRUNCATE)`; close; release the lane; a `-wal` left, or a `-shm` that was not there before the run (the exclusive connection keeps its WAL index in heap memory and never opens one, so a `-shm` a read-only session left is not the run's); `open_read_only` and `open_diagnostic` with this build | after COMMIT only warnings |
 
 Any failure or panic before COMMIT stops and joins the cancel watcher (via `Drop` guard inside the scope), rolls back, closes the connection (never reused after a `writable_schema` change) and releases the Writer lane in that order (`Cleanup` guard). A cancel flag set before `commit` interrupts the running statement through the connection's interrupt handle and answers `Cancelled`; from `commit` on it is not read.
 A test-only failpoint (`UpgradeRequest::failpoint`, statement `n` counted
-from `BEGIN` to `COMMIT`, 13 statements for step 2 → 3) stops the run, and
+from `BEGIN` to `COMMIT`) stops the run, and
 with `LAYERFS_UPGRADE_CRASH_GATE` naming a Unix socket reports there and
 blocks until the harness kills the process, as compaction's crash gate does.
 With the test-only `store-fault` feature the run also has four stage
 boundaries (`store.upgrade:AfterCheck`, `AfterConvert`, `AfterVerify`, the
 last stop check before `commit`, and `AfterCommit`;
 [`fault.rs`](../../../../engine/crates/layerfs-persistence/src/backend/fault.rs)
-`stage`), the same gate as `layerfs-store`'s `admin/stage.rs`, where
-[`stage_stop/upgrade_stages.rs`](../../../../api/crates/layerfs-cli/tests/stage_stop/upgrade_stages.rs)
-parks the real `layerfs store upgrade` and `SIGKILL`s it or sends `SIGINT`
-(`cargo +1.85.1 test --locked -p layerfs-cli --features store-fault --test stage_stop upgrade_`, Linux).
+`stage`), the same gate as `layerfs-store`'s `admin/stage.rs`. The `stage_stop`
+cases that parked `layerfs store upgrade` there needed a Store to convert and
+went with the last SQLite step; the next step brings them back.
 
 The doctor's evidence (`sqlite_format_evidence`) names the same variant:
 it reads the main file on an immutable connection when the WAL holds no
@@ -741,7 +893,7 @@ Measured by `mount::round_trips` and `postgresql_gc::sessions`:
 | Mount release (`gc_release`) | `3 / 1` | `BEGIN IMMEDIATE`, `DELETE … RETURNING`, `COMMIT`. Accepted floor: every SQLite write runs inside a directory-flocked, file-identity-checked `BEGIN IMMEDIATE` transaction. A release refused `Busy` ran nothing and still answers `Busy`; its row is then an orphan of this Store handle (`HistoryProvider::orphans`), which the handle's next history write deletes inside its own transaction, one `DELETE` more, before it admits anything (#1415). Until then the row holds its scope for every handle. A handle that closes without another history write forgets the orphan: the row then holds its scope until its owner's process ends, which leaves a dead owner the next admission settles. A release whose outcome is unknown is never an orphan. |
 | `Store::bind` pooled readers | `46 / 4` (first), `6 / 2` (repeated) | Readers are lent per demand from the daemon-wide pool (`POOL_CAP` = 8; `POOL_MIN` = 2 idle kept after last close) and mount opens none itself; the first pool reader pays its `open_read_only` profile/schema check plus the root's first content reads (`[0, 0, 46, 4]`), and a repeated mount borrows the pooled reader kept idle across unmount so `KeptReads` answers the root's content reads and only the snapshot and removal markers run (`[0, 0, 6, 2]`; [`round_trips.rs`](../../../../engine/crates/layerfs-store-service/tests/mount/round_trips.rs)). Pooled idle connections keep `-wal`/`-shm` open until trimmed or closed; they are closed and dropped before the deferred SQLite writer so last-close WAL checkpoint and cleanup still run when `Store` drops (field order keeps `readers` ahead of `sqlite_writer`, [`handle.rs`](../../../../engine/crates/layerfs-store-service/src/store/handle.rs)). |
 
-The publication lane (`Storage::publish`, `commit_branch`, fused Commit) never reads `gc_intent`, enforced by runtime and static contract tests.
+`Storage::publish`, and a history write without a label, never read `gc_intent`, enforced by runtime and static contract tests. A held write (layerfs-project#471) first reads its own label, by its key, inside its `BEGIN IMMEDIATE` transaction: one statement more ([one label check](postgresql.md#one-label-check-layerfs-project471)).
 
 ### GC admission refusal
 

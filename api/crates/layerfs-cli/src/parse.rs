@@ -365,6 +365,10 @@ fn parse_with(
                             call.name()
                         )));
                     }
+                    #[cfg(windows)]
+                    if secret.is_some() {
+                        return Err(usage("only one private input can be read from stdin"));
+                    }
                     secret = Some(arg);
                     continue;
                 }
@@ -372,17 +376,14 @@ fn parse_with(
                     return Err(fail());
                 };
                 let name = name.replace('-', "_");
-                if let Some(base) = name.strip_suffix("_from") {
-                    if matches!(call.arg(base), Some(a) if a.optional && a.kind == Kind::Text) {
-                        let bytes = read_file(&take(&mut i)?)?;
-                        let arg = call.arg(base).expect("checked option");
-                        if arg.repeat {
-                            push_text_option(&mut fields, base, content(bytes));
-                        } else {
-                            fields.push((base.to_owned(), content(bytes)));
-                        }
-                        continue;
+                if let Some(arg) = from_base(call, &name) {
+                    let bytes = read_file(&take(&mut i)?)?;
+                    if arg.repeat {
+                        push_text_option(&mut fields, arg.name, content(bytes));
+                    } else {
+                        fields.push((arg.name.to_owned(), content(bytes)));
                     }
+                    continue;
                 }
                 match call.options.iter().find(|a| a.name == name) {
                     Some(arg) if arg.shell.is_some() => {
@@ -484,6 +485,13 @@ fn parse_with(
     for (arg, word) in on_line.iter().zip(&positionals) {
         if call.family == "file" && matches!(arg.name, "path" | "from" | "to") {
             absolute(word)?;
+        }
+        if fields.iter().any(|(name, _)| name == arg.name) {
+            let flag_name = arg.name.replace('_', "-");
+            return Err(usage(format!(
+                "{}: give `{flag_name}` positionally or with --{flag_name}-from, not both",
+                call.name()
+            )));
         }
         fields.push((arg.name.to_owned(), value(call, arg, word)?));
     }
@@ -674,32 +682,64 @@ fn sections_known(call: &Call, sections: &str) -> Result<(), Usage> {
     Ok(())
 }
 
+/// The optional `Text` argument whose `--<arg>-from` form `name` names.
+fn from_base<'a>(call: &'a Call, name: &str) -> Option<&'a Arg> {
+    let base = name.strip_suffix("_from")?;
+    #[cfg(windows)]
+    if call.arg(base).is_some_and(|arg| arg.shell.is_some()) {
+        // The controller is available only on stdin, never from a file.
+        return None;
+    }
+    call.arg(base)
+        .filter(|a| a.optional && a.kind == Kind::Text)
+}
+
 /// Refuses option `flag` given a second time, naming it: only `--with`
 /// (its sections add up) and an option the row marks `repeat` (`--env`)
-/// may be given more than once (RF re-check N-F). `-m` is `--message`.
+/// may be given more than once (RF re-check N-F). `-m` is `--message`, and
+/// both underscored inline spellings and non-repeating `--<option>-from`
+/// share their canonical `--<option>`.
 fn once(call: &Call, flag: &str, given: &mut Vec<String>) -> Result<(), Usage> {
-    let flag = match flag {
-        "-m" => "--message",
-        flag => flag,
+    let canonical = match flag {
+        "-m" => "--message".to_owned(),
+        flag => flag
+            .strip_prefix("--")
+            .and_then(|name| {
+                let name = name.replace('-', "_");
+                from_base(call, &name)
+                    .map(|arg| {
+                        let stem = arg.name.replace('_', "-");
+                        if call.options.iter().any(|opt| opt.name == arg.name) {
+                            format!("--{stem}")
+                        } else {
+                            format!("--{stem}-from")
+                        }
+                    })
+                    .or_else(|| {
+                        call.options
+                            .iter()
+                            .find(|arg| arg.name == name)
+                            .map(|arg| format!("--{}", arg.name.replace('_', "-")))
+                    })
+            })
+            .unwrap_or_else(|| flag.to_owned()),
     };
-    let repeat = flag.strip_prefix("--").is_some_and(|name| {
+    let repeat = canonical.strip_prefix("--").is_some_and(|name| {
         let name = name.replace('-', "_");
-        (call.options.iter()).any(|arg| {
-            arg.repeat
-                && (arg.name == name
-                    || (arg.kind == Kind::Text && name.strip_suffix("_from") == Some(arg.name)))
-        })
+        call.options
+            .iter()
+            .any(|arg| arg.repeat && arg.name == name)
     });
-    if flag == "--with" || repeat {
+    if canonical == "--with" || repeat {
         return Ok(());
     }
-    if given.iter().any(|seen| seen == flag) {
+    if given.iter().any(|seen| seen == &canonical) {
         return Err(usage(format!(
-            "{}: {flag} is given more than once; give it once",
+            "{}: {canonical} is given more than once; give it once",
             call.name()
         )));
     }
-    given.push(flag.to_owned());
+    given.push(canonical);
     Ok(())
 }
 

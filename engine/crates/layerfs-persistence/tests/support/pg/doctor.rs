@@ -124,7 +124,7 @@ impl Drop for Fixture {
 pub fn server_addr(url: &str) -> SocketAddr {
     use std::{net::ToSocketAddrs, str::FromStr};
     let config = postgres::Config::from_str(url).unwrap();
-    let postgres::config::Host::Tcp(host) = &config.get_hosts()[0] else {
+    let Some(postgres::config::Host::Tcp(host)) = config.get_hosts().first() else {
         panic!("the test server must be reached over TCP");
     };
     let port = config.get_ports().first().copied().unwrap_or(5432);

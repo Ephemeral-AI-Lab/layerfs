@@ -3,6 +3,8 @@
 //! and the next process that makes one in the same folder removes those
 //! whose process was killed, never a live one (in any PID namespace: the
 //! lock, not the pid, decides).
+// Exercises Unix private mode and process ownership checks.
+#![cfg(unix)]
 use layerfs_store::admin::open::args::OpenArgs;
 use layerfs_store::admin::open::service::{overlay_directory, private_in};
 use std::io::{BufRead, BufReader};

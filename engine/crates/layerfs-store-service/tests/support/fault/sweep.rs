@@ -27,9 +27,7 @@
 //!   one fallback; only a raced Commit falls back, at most once, and never
 //!   when the fault came at or before the fused attempt's race refusal
 //!   (the client then never saw a definite race: an unknown outcome);
-//! * the Workspace is never locked out: its follow-up Commit is refused
-//!   `InFlight` only while a retained Commit waits for its resolution
-//!   (`BoundWorkspace::has_retained`), never with nothing to resolve;
+//! * an unsettled Workspace is broken and refuses a follow-up Commit;
 //! * a connection dropped after the race refusal reached the client but
 //!   before the rest of the fused message's replies did (the session is
 //!   quarantined with the race in hand) does not fall back on that session:
@@ -165,8 +163,8 @@ struct Run {
     old: Option<CommitId>,
     /// `fused_counts` growth over the armed Commit: (fused, fallbacks).
     counts: (u64, u64),
-    /// Whether the Workspace kept a retained Commit after the armed one.
-    retained: bool,
+    /// Whether the armed Commit broke the Workspace.
+    broken: bool,
     /// Whether the follow-up Commit was refused `InFlight`.
     follow_in_flight: bool,
     /// The writer's reopens by the end of the run.
@@ -372,7 +370,7 @@ fn run(
     let window = proxy.disarm();
     let after = service.service.store.fused_counts();
     let counts = (after.0 - before.0, after.1 - before.1);
-    let retained = workspace.has_retained();
+    let broken = workspace.broken().is_some();
     let followed = commit(&workspace);
     let follow_in_flight = matches!(
         &followed,
@@ -399,7 +397,7 @@ fn run(
         rebound,
         old,
         counts,
-        retained,
+        broken,
         follow_in_flight,
         reopens,
     }
@@ -433,9 +431,9 @@ fn check(
         "{name}: fired {:?}, fused counts {:?}, first {:?}",
         run.window.fired, run.counts, run.first
     );
-    assert!(
-        !run.follow_in_flight || run.retained,
-        "{label}: the follow-up was refused InFlight with no retained Commit to resolve"
+    assert_eq!(
+        run.follow_in_flight, run.broken,
+        "{label}: broken admission"
     );
     let (fused, fallbacks) = run.counts;
     assert!(

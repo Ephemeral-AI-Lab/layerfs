@@ -12,6 +12,7 @@
 //! their reach in `store.get`, names in a `store.list` item); the other
 //! engine's keys are null. The password is never answered.
 use crate::admin::record::intent;
+use crate::admin::record::leftovers::retired;
 use crate::admin::record::store::{StoreRecord, StoreRef};
 use crate::admin::status::state;
 use crate::backup::copy::link::StoreLink;
@@ -126,7 +127,7 @@ fn last_transfer(record: &StoreRecord) -> SdkValue {
         ("size", copied("bytes")),
         ("sha256", hex_of(last.get("sha256"))),
         ("heads_sha256", hex_of(last.get("heads"))),
-        ("retired", copied("retired")),
+        ("retired", retired(record, last)),
     ])
 }
 
@@ -160,7 +161,7 @@ pub fn leftovers_shown(home: &Path, record: &StoreRecord) -> (SdkValue, SdkValue
         .into_iter()
         .map(|mut item| {
             item.bytes = (item.bytes)
-                .or_else(|| moved(last, &item.kind, &item.on))
+                .or_else(|| moved(last, &item.kind, &item.on, item.by.as_deref()))
                 .or_else(|| local_size(home, record, &item.kind, &item.on));
             if let Some(bytes) = item.bytes {
                 total_bytes = Some(total_bytes.unwrap_or(0).saturating_add(bytes));
@@ -184,8 +185,12 @@ pub fn leftovers_shown(home: &Path, record: &StoreRecord) -> (SdkValue, SdkValue
 
 /// The bytes the move recorded in `last` (`last_transfer`) moved, for the
 /// `store_copy` it left on machine `on`, its source.
-fn moved(last: Option<&SdkValue>, kind: &str, on: &str) -> Option<i64> {
-    let last = last.filter(|last| kind == "store_copy" && last.get_text("from") == Some(on))?;
+fn moved(last: Option<&SdkValue>, kind: &str, on: &str, by: Option<&str>) -> Option<i64> {
+    let last = last.filter(|last| {
+        kind == "store_copy"
+            && last.get_text("from") == Some(on)
+            && last.get_text("by").is_none_or(|id| Some(id) == by)
+    })?;
     last.get_int("bytes")
 }
 

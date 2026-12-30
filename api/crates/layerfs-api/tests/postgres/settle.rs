@@ -121,6 +121,43 @@ fn postgresql_torn_init_reads_do_not_settle_and_writes_forward_fork_or_remove() 
     );
     let empty_root = root_of_hex(seeded.get_text("root").expect("seed root"));
 
+    use layerfs_store::data::project::record::{
+        intent,
+        settle::{settle_project, SettleOutcome},
+    };
+    let seed = ProjectRecord::read(&home, "pg", "seed").unwrap().unwrap();
+    let reserved = LayerStackId::from_authority([65; 16]);
+    for (name, stack) in [
+        ("uninstalled", reserved),
+        ("seed", reserved),
+        ("seed", seed.stack_id().unwrap()),
+    ] {
+        intent::remove_entry(&home, "pg", name).unwrap();
+        let args = SdkValue::map([("folder", t(&seed_dir.display().to_string()))]);
+        let claim = intent::claim_with(&home, "pg", name, "check", args).unwrap();
+        let pin = intent::install(&home, "pg", name, &claim, Some(stack)).unwrap();
+        claim.end_in_process();
+        let result = settle_project(&home, "pg", name);
+        if name == "uninstalled" {
+            assert_eq!(result.unwrap(), SettleOutcome::RemovedEntry);
+        } else if stack == reserved {
+            assert_eq!(result.unwrap_err().code, "Conflict");
+            assert_eq!(
+                ProjectRecord::read(&home, "pg", name)
+                    .unwrap()
+                    .unwrap()
+                    .to_record(),
+                pin.to_record()
+            );
+            Op::clear_ended_in_process(claim.id());
+        } else {
+            assert_eq!(
+                result.unwrap(),
+                SettleOutcome::Settled { forked_main: false }
+            );
+        }
+    }
+
     let store_record = StoreRecord::of(&home, "pg").unwrap();
     let open = OpenArgs::of_record(&home, "pg", &store_record).unwrap();
     let stack_id = LayerStackId::from_authority([9u8; 16]);

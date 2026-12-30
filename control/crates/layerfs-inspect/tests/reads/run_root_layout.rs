@@ -101,7 +101,7 @@ fn recorded(root: &Path, name: &str, directory: &Path) {
         &SdkValue::map([
             ("v", SdkValue::Int(disk::RECORD_VERSION)),
             ("name", t(name)),
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("machine", t(HOST_MACHINE)),
             ("id", t(name)),
             ("runtime", t("process")),

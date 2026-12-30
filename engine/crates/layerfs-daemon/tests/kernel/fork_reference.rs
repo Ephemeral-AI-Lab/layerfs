@@ -1,12 +1,14 @@
 //! F-046: a process forked by another thread of the test process copies the
-//! whole descriptor table. Until that child's exec closes its close-on-exec
-//! copies, a mount file this thread had open still references the mount, and
-//! the plain unmount gets the kernel's reversible EBUSY with no product fault.
+//! whole descriptor table. Under single-path `abort + lazy detach` (#1774),
+//! a close-on-exec mount descriptor held between fork and exec does not block
+//! terminal unmount: detach succeeds immediately while the child still holds
+//! the copied fd, and the child exits cleanly once released.
 #![cfg(target_os = "linux")]
+use crate::mounted::{mount_entry, until};
 use crate::mutating;
 use layerfs_daemon::workspace::Failure;
-use layerfs_protocol::daemon::{ControlCode, MountPhase};
-use mutating::{harness, quiet, unmounted};
+use layerfs_protocol::daemon::{AbortDisposition, ControlCode, DetachDisposition, Reply, Request};
+use mutating::{harness, quiet};
 use nix::libc;
 use std::{
     fs::{self, File},
@@ -54,7 +56,7 @@ fn descriptors(pid: libc::pid_t) -> Vec<String> {
 }
 
 #[test]
-fn a_descriptor_copied_by_another_threads_fork_keeps_the_plain_unmount_busy() {
+fn a_descriptor_copied_by_another_threads_fork_does_not_block_detach() {
     let (f, h) = harness("-f046");
     let ready = h.mount(3);
     let root = Path::new(&ready.directory);
@@ -97,26 +99,30 @@ fn a_descriptor_copied_by_another_threads_fork_keeps_the_plain_unmount_busy() {
     assert!(copies.contains(&held), "child {child} holds {copies:?}");
     quiet(&h, ready.token);
 
-    // The test's own thread holds nothing: the copy alone keeps it busy.
-    match h.try_unmount(ready.token) {
-        Err(Failure::Kernel(failure)) => {
-            assert_eq!(
-                (failure.code, failure.phase),
-                (ControlCode::Busy, "unmount:kernel")
-            );
-            println!("F046_REPRODUCED child={child} copies={copies:?} failure={failure:?}");
-        }
-        other => panic!("expected the kernel's Busy: {other:?}"),
-    }
-    let kernel = h.status(ready.token).kernel.unwrap();
-    assert_eq!(kernel.phase, MountPhase::Ready);
-    assert!(!kernel.detached);
-
-    // Once the child's exec closes the copy, the same mount unmounts normally.
+    // The child's copied descriptor must not block lazy detach.
+    let done = h.try_unmount(ready.token).unwrap_or_else(|error| {
+        panic!("copied fork descriptor must not block lazy detach: {error:?}")
+    });
+    let Reply::ForceUnmounted(closed) = &done.reply else {
+        panic!("expected ForceUnmounted reply, got {:?}", done.reply);
+    };
+    assert_eq!(closed.token, ready.token);
+    assert_eq!(closed.outcome.facts.abort, AbortDisposition::Written);
+    assert_eq!(closed.outcome.facts.detach, DetachDisposition::Detached);
+    assert!(
+        mount_entry(&ready.directory).is_none(),
+        "mount row survived lazy detach"
+    );
+    until("retired token leaves registry", || {
+        matches!(
+            h.service.execute_control(&Request::Status(ready.token)),
+            Err(Failure::Rejected(ControlCode::Missing, _))
+        )
+    });
+    // Release the forked child so its exec closes the copy and it exits cleanly.
     drop(release_write);
     assert!(spawner.join().unwrap().success());
-    let receipt = unmounted(&h, &ready);
-    println!("F046_AFTER_EXEC receipt={receipt}");
+    assert!(!Path::new(&ready.directory).exists());
     h.stop();
     f.cleanup();
 }

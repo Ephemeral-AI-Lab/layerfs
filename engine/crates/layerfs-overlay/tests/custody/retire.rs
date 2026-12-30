@@ -82,11 +82,9 @@ fn a_small_generation_is_retired_in_one_step() {
     db.release_captured_reader(reader).unwrap();
     let step = db.maintain(MaintenanceCursor::default()).unwrap().unwrap();
     assert_eq!((step.work.rows, step.work.done), (16, true));
-    // Its one item was ready, so no wake-up was queued.
     assert_eq!(left(&db), [0; 5]);
     assert_eq!(db.maintain(step.cursor).unwrap(), None);
-    // A step while the reader holds the generation parks the retirement, and
-    // the reader's release wakes it.
+    // The reader keeps retirement on hold even after install.
     let source = db.acquire_base_source(1).unwrap();
     named(&db, source, 105, "g".into(), 10);
     db.release_base_source(source).unwrap();
@@ -231,7 +229,7 @@ fn rows_an_orphan_reads_part_the_page_and_stay_for_its_release() {
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([5; 32]).unwrap();
-    let mount = db.create_kernel_mount(1).unwrap();
+    let mount = db.create_kernel_mount_named(1, false).unwrap();
     let source = db.acquire_base_source(1).unwrap();
     // More files that orphans read than one page holds, among as many others.
     let read = |serial: u64| serial % 2 == 0 || (140..220).contains(&serial);

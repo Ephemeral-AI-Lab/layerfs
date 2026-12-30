@@ -13,10 +13,9 @@ use layerfs_storage::port::acquisition::{
     WRITE_ROW_BYTES, WRITE_WINDOW_BYTES, WRITE_WINDOW_ROWS,
 };
 use layerfs_storage::port::PersistenceError;
-use std::{
-    cell::Cell, collections::VecDeque, ffi::OsString, fs::Metadata, os::unix::ffi::OsStringExt,
-    os::unix::fs::MetadataExt, path::PathBuf,
-};
+use std::{cell::Cell, collections::VecDeque};
+#[cfg(unix)]
+use std::{fs::Metadata, os::unix::fs::MetadataExt};
 
 /// Rows the job queue or one resident child buffer may hold.
 pub(crate) const WINDOW_ROWS: usize = 512;
@@ -34,6 +33,7 @@ pub(crate) struct Stamp {
     pub ctime_nsec: i64,
 }
 impl Stamp {
+    #[cfg(unix)]
     pub(crate) fn of(metadata: &Metadata) -> Self {
         Self {
             dev: metadata.dev(),
@@ -47,6 +47,7 @@ impl Stamp {
         }
     }
     /// True while `metadata` is still the same unchanged regular file.
+    #[cfg(unix)]
     pub(crate) fn matches_file(&self, metadata: &Metadata) -> bool {
         metadata.is_file() && !metadata.file_type().is_symlink() && *self == Self::of(metadata)
     }
@@ -241,11 +242,13 @@ impl<'a> Backing<'a> {
         placed.clear();
         Ok(())
     }
+    #[cfg(unix)]
     pub(crate) fn directory_path(&self, position: u64) -> Result<Vec<u8>, Failure> {
         self.read_units.set(self.read_units.get() + 1);
         let path = self.port.directory_path(self.owner, position);
         path.map_err(acquisition)?.ok_or_else(malformed)
     }
+    #[cfg(unix)]
     pub(crate) fn job(&self, position: u64) -> Result<Job, Failure> {
         self.read_units.set(self.read_units.get() + 1);
         let job = self.port.job(self.owner, position);
@@ -377,7 +380,9 @@ pub(crate) fn window_full(rows: usize, held: usize, bytes: usize) -> bool {
 fn changed_source(error: AcquisitionError, path: impl Fn(u64) -> Option<Vec<u8>>) -> Failure {
     if let AcquisitionError::Changed { position } = error {
         if let Some(path) = path(position) {
-            let path = PathBuf::from(OsString::from_vec(path));
+            let Ok(path) = super::host_path(path) else {
+                return malformed();
+            };
             return Failure::refused(SourceRefusal::Changed, path);
         }
     }

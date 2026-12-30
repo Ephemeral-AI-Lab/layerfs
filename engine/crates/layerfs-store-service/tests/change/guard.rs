@@ -51,6 +51,47 @@ fn read(fixture: &Fixture, path: &str) -> String {
 }
 
 #[test]
+fn host_attempt_tracks_only_the_original_file_publication() {
+    let fixture = Fixture::new("host-attempt", |source| {
+        fs::write(source.join("a"), b"base").unwrap();
+        1
+    });
+    fixture.fork("feat");
+    let lookup = || {
+        fixture.call(
+            "commit.get",
+            vec![("attempt", t("abababababababababababababababab"))],
+        )
+    };
+    let field = ("_host_attempt", SdkValue::Bytes(vec![0xab; 16]));
+    let first = write(&fixture, "/a", "first", std::slice::from_ref(&field));
+    let second = write(&fixture, "/a", "second", &[]);
+    assert_ne!(head(&first), head(&second));
+    let found = lookup();
+    assert_eq!(found.get_text("commit"), first.get_text("head"));
+    assert_eq!(found.get_text("via"), Some("file"));
+    for attempt in [SdkValue::Bytes(vec![0; 15]), t("bad")] {
+        let error = refused(
+            &fixture,
+            "file.write",
+            vec![
+                ("path", t("/a")),
+                ("content", t("bad")),
+                ("_host_attempt", attempt),
+            ],
+        );
+        assert_eq!(error.code, "InvalidInput");
+    }
+    refused(
+        &fixture,
+        "file.write",
+        vec![("path", t("/a")), ("content", t("duplicate")), field],
+    );
+    assert_eq!(lookup().get_text("commit"), first.get_text("head"));
+    assert_eq!(read(&fixture, "/a"), "second");
+}
+
+#[test]
 fn create_refuses_a_path_the_head_holds() {
     let fixture = Fixture::new("guard-create", |source| {
         fs::write(source.join("a.txt"), b"a\n").unwrap();
@@ -228,6 +269,18 @@ fn unchanged_since_compares_everything_under_a_folder_it_removes_or_moves() {
         let refusal = refused(&fixture, method, fields);
         assert_eq!(conflicts(&refusal), ["/dir"], "{method}");
     }
+    // Duplicate guard paths must keep the deep check even when a shallow
+    // change of the same name comes first.
+    let changes = SdkValue::List(vec![
+        SdkValue::map([
+            ("op", t("chmod")),
+            ("path", t("/dir")),
+            ("mode", SdkValue::Int(0o750)),
+        ]),
+        SdkValue::map([("op", t("mv")), ("from", t("/dir")), ("to", t("/moved"))]),
+    ]);
+    let refusal = refused(&fixture, "file.apply", vec![("changes", changes), guard()]);
+    assert_eq!(conflicts(&refusal), ["/dir"]);
     // a folder whose children are unchanged moves
     fixture.call(
         "file.mv",
@@ -287,5 +340,87 @@ fn a_refused_change_is_named_by_its_index_op_and_path() {
     assert_eq!(refusal.detail.get_text("op"), Some("mv"));
     assert_eq!(refusal.detail.get_text("path"), Some("/nope"));
     assert_eq!(refusal.detail.get_text("to"), Some("/b"));
+    fixture.cleanup();
+}
+
+#[test]
+fn guarded_siblings_keep_sorted_conflicts_and_distinct_parents() {
+    let fixture = Fixture::new("guard-siblings", |source| {
+        for dir in ["a", "ab"] {
+            fs::create_dir(source.join(dir)).unwrap();
+            for name in ["first", "last"] {
+                fs::write(source.join(dir).join(name), b"original").unwrap();
+            }
+        }
+        6
+    });
+    fixture.fork("feat");
+    let since = head(&write(&fixture, "/base", "base", &[]));
+    write(&fixture, "/a/last", "changed", &[]);
+    write(&fixture, "/ab/first", "changed", &[]);
+    let changes = ["/ab/last", "/a/last", "/a/first", "/ab/first", "/a/new"]
+        .map(|path| support::write(path, "mine"));
+    let refusal = refused(
+        &fixture,
+        "file.apply",
+        vec![
+            ("changes", SdkValue::List(changes.into())),
+            ("unchangedSince", t(&since)),
+        ],
+    );
+    assert_eq!(conflicts(&refusal), ["/a/last", "/ab/first"]);
+    assert_eq!(read(&fixture, "/a/first"), "original");
+    fixture.cleanup();
+}
+
+#[test]
+fn guarded_siblings_resolve_absent_parents_and_leaves_per_snapshot() {
+    let fixture = Fixture::new("guard-absent-siblings", |source| {
+        fs::write(source.join("keep"), b"same").unwrap();
+        1
+    });
+    fixture.fork("feat");
+    let since = head(&write(&fixture, "/base", "base", &[]));
+    write(&fixture, "/added/z", "new child", &[]);
+    write(&fixture, "/z", "new root file", &[]);
+    // Several first names are absent at both snapshots. Only the
+    // head has /added, so its listing must never serve the earlier tree.
+    let changes = ["/z", "/added/z", "/added/a", "/y", "/keep", "/missing"]
+        .map(|path| support::write(path, "mine"));
+    let refusal = refused(
+        &fixture,
+        "file.apply",
+        vec![
+            ("changes", SdkValue::List(changes.into())),
+            ("unchangedSince", t(&since)),
+        ],
+    );
+    assert_eq!(conflicts(&refusal), ["/added/z", "/z"]);
+    assert_eq!(read(&fixture, "/added/z"), "new child");
+    assert_eq!(read(&fixture, "/keep"), "same");
+    fixture.cleanup();
+}
+
+#[test]
+fn a_recreated_path_is_visible_only_above_its_frontier() {
+    let fixture = Fixture::new("guard-frontier", |source| {
+        fs::write(source.join("a"), "original").unwrap();
+        1
+    });
+    fixture.fork("feat");
+    let since = head(&write(&fixture, "/base", "base", &[]));
+    fixture.call("project.hide_path", vec![("path", t("/a"))]);
+    write(&fixture, "/a", "original", &[]);
+    let refusal = refused(
+        &fixture,
+        "file.write",
+        vec![
+            ("path", t("/a")),
+            ("content", t("mine")),
+            ("unchangedSince", t(&since)),
+        ],
+    );
+    assert_eq!(conflicts(&refusal), ["/a"]);
+    assert_eq!(read(&fixture, "/a"), "original");
     fixture.cleanup();
 }

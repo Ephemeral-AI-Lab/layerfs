@@ -10,12 +10,11 @@
 use crate::admin::open::lease;
 use crate::admin::record::store::{self, StoreKind, StoreRecord};
 use crate::Related;
+use crate::Result;
 use layerfs_home::record::intent::{self, Op};
-use layerfs_home::reply::outcome::refused;
-use layerfs_protocol::sdk::SdkRefusal;
+use layerfs_home::reply::outcome::{in_use, invalid_input};
 use std::path::Path;
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
+use std::sync::atomic::AtomicBool;
 
 /// Writes `op` into PostgreSQL Store `name`'s record once `check` lets it
 /// and nothing uses the Store; answers `check`'s answer. A sqlite record
@@ -25,16 +24,16 @@ pub fn begin<T>(
     name: &str,
     op: &Op,
     related: Related,
+    stop: Option<&AtomicBool>,
     check: impl FnOnce(&StoreRecord) -> Result<T>,
 ) -> Result<T> {
-    let lock = layerfs_home::lock::home::take(home_dir)?;
-    let store = store::lock(home_dir, name)?;
+    let lock = layerfs_home::lock::home::take_stoppable(home_dir, stop)?;
+    let store = store::lock_stoppable(home_dir, name, stop)?;
     let record = StoreRecord::of(home_dir, name)?;
     if record.kind()? != StoreKind::Postgresql {
-        return Err(refused(
-            "InvalidInput",
-            format!("Store {name} is not a PostgreSQL Store"),
-        ));
+        return Err(invalid_input(format!(
+            "Store {name} is not a PostgreSQL Store"
+        )));
     }
     let answer = check(&record)?;
     (related.store_idle)(home_dir, name)?;
@@ -58,17 +57,19 @@ pub fn begin<T>(
 /// PostgreSQL Store `record` (`InUse` while a call runs on it), then, under
 /// the locks, finds the Store idle once more and answers this process's
 /// lease, taken there.
-pub fn settle(home_dir: &Path, record: &StoreRecord, related: Related) -> Result<lease::Lease> {
+pub fn settle(
+    home_dir: &Path,
+    record: &StoreRecord,
+    related: Related,
+    stop: Option<&AtomicBool>,
+) -> Result<lease::Lease> {
     let name = record.name();
     crate::admin::open::close::close(&record.postgresql_key(home_dir, name))?;
-    let _lock = layerfs_home::lock::home::take(home_dir)?;
-    let _store = store::lock(home_dir, name)?;
+    let _lock = layerfs_home::lock::home::take_stoppable(home_dir, stop)?;
+    let _store = store::lock_stoppable(home_dir, name, stop)?;
     if lease::held_here(home_dir, name) {
-        return Err(refused(
-            "InUse",
-            format!("Store {name} is in use in this process"),
-        ));
+        return Err(in_use(format!("Store {name} is in use in this process")));
     }
     (related.store_idle)(home_dir, name)?;
-    lease::hold_locked(home_dir, name)
+    lease::hold_exclusive_locked(home_dir, name)
 }

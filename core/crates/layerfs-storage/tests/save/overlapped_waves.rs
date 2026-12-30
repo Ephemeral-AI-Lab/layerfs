@@ -46,6 +46,9 @@ pub(crate) type AtRead = Box<dyn FnMut(&'static str) -> Result<(), PersistenceEr
 #[derive(Default)]
 pub(crate) struct Script {
     pub(crate) steps: Mutex<VecDeque<Step>>,
+    /// The step of the publication that carries this object, whichever
+    /// publication thread runs first. That one takes none of `steps`.
+    pub(crate) named: Mutex<Option<(ObjectId, Step)>>,
     /// Publications sent on the peer, and the threads they ran on.
     pub(crate) sent: AtomicUsize,
     threads: Mutex<Vec<ThreadId>>,
@@ -74,7 +77,7 @@ pub(crate) struct Script {
     pub(crate) at_index: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// The publication that carries this object waits at the gate, whichever
     /// publication thread runs first.
-    gated: Mutex<Option<ObjectId>>,
+    pub(crate) gated: Mutex<Option<ObjectId>>,
     /// A pack, and whether the Save has read it.
     awaited: Mutex<Option<i64>>,
     has_read: AtomicBool,
@@ -257,11 +260,16 @@ impl Peered {
         let now = script.inside.fetch_add(1, Ordering::SeqCst) + 1;
         script.most.fetch_max(now, Ordering::SeqCst);
         script.threads.lock().unwrap().push(thread::current().id());
+        let carries = |id: ObjectId| batch.objects.iter().any(|row| row.object_id == id);
         let gated = *script.gated.lock().unwrap();
-        if gated.is_some_and(|id| batch.objects.iter().any(|row| row.object_id == id)) {
+        if gated.is_some_and(carries) {
             script.wait();
         }
-        let step = script.steps.lock().unwrap().pop_front();
+        let named = script.named.lock().unwrap().take_if(|(id, _)| carries(*id));
+        let step = match named {
+            Some((_, step)) => Some(step),
+            None => script.steps.lock().unwrap().pop_front(),
+        };
         let result = match step {
             Some(Step::Gate) => {
                 script.wait();

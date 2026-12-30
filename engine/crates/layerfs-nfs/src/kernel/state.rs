@@ -250,7 +250,9 @@ impl Table {
 /// One kernel mount served over NFS: its ports and its synthetic kernel state.
 pub struct Kernel {
     pub(super) services: Arc<dyn MountServices>,
-    pub(super) fence: Fence,
+    pub(crate) fence: Fence,
+    #[cfg(windows)]
+    pub(super) windows_unc: bool,
     pub(super) mount: KernelMount,
     pub(super) identity: Identity,
     pub(super) handles: SqliteHandles,
@@ -274,7 +276,7 @@ pub struct Kernel {
     pub(super) cookies_held: usize,
     /// References collected, handles resolved again, and resolutions that
     /// found another serial or none (stale), over the export's life.
-    pub(super) collected: AtomicU64,
+    pub(crate) collected: AtomicU64,
     pub(super) resolved: AtomicU64,
     pub(super) unresolved: AtomicU64,
     /// Silly renames served as unlinks, and creations refused by name.
@@ -289,12 +291,16 @@ impl Kernel {
         Self {
             services,
             fence: Fence::default(),
+            #[cfg(windows)]
+            windows_unc: false,
             mount,
             identity: Identity {
                 root,
                 uid,
                 gid,
                 fsid: mount.owner_id(),
+                #[cfg(windows)]
+                hide_write_bits: false,
             },
             handles: SqliteHandles::new(mount.owner_id()),
             table: Mutex::default(),
@@ -313,6 +319,37 @@ impl Kernel {
             names_detached: AtomicU64::new(0),
         }
     }
+    // NFSv3 cannot carry Windows' non-replacement intent. Apply it in the
+    // VFS mutation, including when another writer races this rename.
+    pub(super) fn sibling_no_replace(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.is_windows_unc()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn is_windows_unc(&self) -> bool {
+        self.windows_unc
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn windows_unc(mut self, unc: bool) -> Self {
+        self.windows_unc = unc;
+        self
+    }
+
+    /// The presented mode changes only on the wire, never in the Workspace.
+    #[cfg(windows)]
+    pub(crate) fn hiding_write_bits(mut self, hide: bool) -> Self {
+        self.identity.hide_write_bits = hide;
+        self
+    }
+
     /// Whether creating `._*` names is refused (see [`crate::kernel::names`]).
     pub fn refusing_apple_double(mut self, refuse: bool) -> Self {
         self.refuse_apple_double = refuse;

@@ -1,11 +1,12 @@
 //! Refuse new work on removed platforms before home creation, locks, or
 //! dispatch. Read-only inspection and explicit teardown retain their routes.
 //! This also runs in builds without machine adapters, so a recorded worker or
-//! a forwarded daemon cannot bypass the product policy. Each table entry
+//! a daemon cannot bypass the product policy. Each table entry
 //! says which [`Policy`] checks it, so no call name is written here.
 use layerfs_home::reply::outcome::refused;
 use layerfs_machine::record::machine::MachineRecord;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+#[cfg(unix)]
 use layerfs_sandbox::record::SandboxRecord;
 use layerfs_store::admin::record::store::{StoreKind, StoreRecord};
 use std::path::Path;
@@ -74,6 +75,7 @@ fn project(home: &Path, name: &str) -> Result {
     Ok(())
 }
 
+#[cfg(unix)]
 fn sandbox(home: &Path, name: &str) -> Result {
     layerfs_home::names::SandboxName::parse(name)?;
     if let Some(record) = SandboxRecord::read(home, name)? {
@@ -88,6 +90,7 @@ fn sandbox(home: &Path, name: &str) -> Result {
     Ok(())
 }
 
+#[cfg(unix)]
 fn transfer(home: &Path, name: &str) -> Result {
     store(home, name)?;
     if let Some(record) = StoreRecord::read(home, name)? {
@@ -99,6 +102,22 @@ fn transfer(home: &Path, name: &str) -> Result {
         }
     }
     Ok(())
+}
+
+// Do not admit a Unix sandbox or a Store transfer on a host without its inventory.
+#[cfg(windows)]
+fn sandbox(_home: &Path, _name: &str) -> Result {
+    Err(refused(
+        "Unsupported",
+        "this Windows build cannot inspect a Sandbox record",
+    ))
+}
+#[cfg(windows)]
+fn transfer(_home: &Path, _name: &str) -> Result {
+    Err(refused(
+        "Unsupported",
+        "Store transfer requires a Unix worker",
+    ))
 }
 
 /// Checks the fully validated public call, independent of front end or features.
@@ -120,6 +139,8 @@ pub(crate) fn check(home: &Path, policy: Policy, args: &SdkValue) -> Result {
             project(home, text(project_field))
         }
         Policy::Workspace(field) => match text(field).split_once(':') {
+            #[cfg(windows)]
+            Some(("host", id)) if layerfs_home::names::is_workspace_id(id) => Ok(()),
             Some((name, _)) => sandbox(home, name),
             None => Ok(()),
         },

@@ -28,7 +28,7 @@
 //! the test profile, a container on the server's network, and observer
 //! queries between steps). `CONNECT <json>` lines time one connection's
 //! parts. Needs `LAYERFS_TEST_POSTGRES_URL`; NOT_RUN without it. Run with
-//! `--test-threads=1 --nocapture`.
+//! `--test-threads=1 --nocapture`, and `--ignored` for the cases.
 use layerfs_history::{
     BranchId, ForkRequest, ForkSource, HistoryCatalog, HistoryCatalogConfig, HistoryName,
     LayerStackId, WorkspaceId,
@@ -76,6 +76,7 @@ const PHASES: &[&str] = &[
 ];
 
 #[test]
+#[ignore = "load: tools/run_tests.py load"]
 fn postgresql_case_attribution() {
     let Ok(url) = std::env::var("LAYERFS_TEST_POSTGRES_URL") else {
         eprintln!("NOT_RUN: LAYERFS_TEST_POSTGRES_URL is unset");
@@ -226,6 +227,7 @@ fn connect_anatomy(url: &str, selection: &PostgresSelection) {
     let config: postgres::Config = url.parse().unwrap();
     let host = match &config.get_hosts()[0] {
         postgres::config::Host::Tcp(host) => host.clone(),
+        #[cfg(unix)]
         _ => panic!("a TCP host"),
     };
     let port = config.get_ports().first().copied().unwrap_or(5432);

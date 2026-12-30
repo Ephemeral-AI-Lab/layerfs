@@ -23,12 +23,13 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use layerfs_content::compare::BindingHints;
+use layerfs_content::compare::{name_from_hints, BindingHints, NamingWork};
 use layerfs_content::filesystem::tree::attribute::patch::visit_keys;
 use layerfs_content::filesystem::tree::attribute::{
     build_attribute_tree, decode_attribute_page, emit_value, read_portable, read_value,
     AttributeEntry, AttributeKey, AttributePage, AttributeReadWork, PortableMetadata,
 };
+use layerfs_content::filesystem::tree::entries::{locate, TreeTable};
 use layerfs_content::filesystem::{scope_for_seed, FilesystemRootId, SymlinkTarget};
 use layerfs_content::inode_leaf::{InodeKind, InodeMetadata, InodeValue};
 use layerfs_content::merge::{
@@ -37,11 +38,10 @@ use layerfs_content::merge::{
 };
 use layerfs_content::{
     build_filesystem, construct_bytes, read_all, update_filesystem, AuthenticatedObjects,
-    ConstructionPolicy, ConstructionRecordApply, ConstructionRecordChange,
-    ConstructionRecordExpected, ConstructionRecordKey, ContentError, ContentResult,
-    DirectoryUpdate, FilesystemInput, FilesystemObjects, FilesystemRead, FilesystemResources,
-    FinalizedConsumer, FinalizedObject, IndexedConstructionBacking, InodeUpdate, ObjectId,
-    PathName,
+    ConstructionPolicy, ContentError, ContentResult, DirectoryUpdate, EditRecordApply,
+    EditRecordChange, EditRecordExpected, EditRecordKey, FilesystemInput, FilesystemObjects,
+    FilesystemRead, FilesystemResources, FinalizedConsumer, FinalizedObject, IndexedEditBacking,
+    InodeUpdate, ObjectId, PathName,
 };
 use layerfs_telemetry::timer::Timing;
 
@@ -87,7 +87,7 @@ impl FinalizedConsumer for Pool {
 /// One operation's records in memory, counting the jobs a Store would run.
 #[derive(Default)]
 struct Records {
-    rows: BTreeMap<ConstructionRecordKey, Vec<u8>>,
+    rows: BTreeMap<EditRecordKey, Vec<u8>>,
     /// Jobs asked of the records: on PostgreSQL, one transaction each.
     jobs: u64,
     /// Records written, inserted or replaced.
@@ -111,7 +111,7 @@ impl Records {
     }
 
     fn window(&self, kind: u32, after: Option<[u8; 32]>) -> Vec<[u8; 32]> {
-        let start = ConstructionRecordKey {
+        let start = EditRecordKey {
             kind,
             key: after.unwrap_or([0; 32]),
         };
@@ -126,35 +126,27 @@ impl Records {
     }
 }
 
-impl IndexedConstructionBacking for Records {
-    fn contains(&mut self, key: ConstructionRecordKey) -> ContentResult<bool> {
-        self.jobs += 1;
-        Ok(self.rows.contains_key(&key))
-    }
-
-    fn get(&mut self, key: ConstructionRecordKey) -> ContentResult<Option<Vec<u8>>> {
+impl IndexedEditBacking for Records {
+    fn get(&mut self, key: EditRecordKey) -> ContentResult<Option<Vec<u8>>> {
         self.jobs += 1;
         Ok(self.rows.get(&key).cloned())
     }
 
-    fn get_many(&mut self, keys: &[ConstructionRecordKey]) -> ContentResult<Vec<Option<Vec<u8>>>> {
+    fn get_many(&mut self, keys: &[EditRecordKey]) -> ContentResult<Vec<Option<Vec<u8>>>> {
         self.jobs += 1;
         Ok(keys.iter().map(|key| self.rows.get(key).cloned()).collect())
     }
 
-    fn apply(
-        &mut self,
-        changes: Vec<ConstructionRecordChange>,
-    ) -> ContentResult<ConstructionRecordApply> {
+    fn apply(&mut self, changes: Vec<EditRecordChange>) -> ContentResult<EditRecordApply> {
         self.jobs += 1;
         for (index, change) in changes.iter().enumerate() {
             let actual = self.rows.get(&change.key);
             let matches = match &change.expected {
-                ConstructionRecordExpected::Missing => actual.is_none(),
-                ConstructionRecordExpected::ExactBytes(bytes) => actual == Some(bytes),
+                EditRecordExpected::Missing => actual.is_none(),
+                EditRecordExpected::ExactBytes(bytes) => actual == Some(bytes),
             };
             if !matches {
-                return Ok(ConstructionRecordApply::NotApplied {
+                return Ok(EditRecordApply::NotApplied {
                     index,
                     key: change.key,
                     actual: actual.cloned(),
@@ -173,18 +165,7 @@ impl IndexedConstructionBacking for Records {
                 }
             }
         }
-        Ok(ConstructionRecordApply::Applied)
-    }
-
-    fn first_keys(
-        &mut self,
-        kind: u32,
-        excluded: Option<[u8; 32]>,
-    ) -> ContentResult<Vec<[u8; 32]>> {
-        self.jobs += 1;
-        let mut keys = self.window(kind, None);
-        keys.retain(|key| Some(*key) != excluded);
-        Ok(keys)
+        Ok(EditRecordApply::Applied)
     }
 
     fn keys_after(&mut self, kind: u32, after: Option<[u8; 32]>) -> ContentResult<Vec<[u8; 32]>> {
@@ -1614,6 +1595,72 @@ fn symlinks_and_an_included_rule() {
     );
 }
 
+/// `%include ./.gitignore` reads `/.gitignore`. `dir/` over the directory
+/// `/dir`, `a//b` below `/a` and `../x` refused the merge with `InvalidPath`;
+/// now the first two read a directory and an absent file, and the last is a
+/// rule.
+#[test]
+fn an_include_path_is_normalized_and_an_unnamable_one_is_ignored() {
+    let pool = Pool::default();
+    let mut base = Model::new();
+    seed(&mut base);
+    base.write(
+        "/.lww",
+        "%include ./.gitignore\n%include ../x\n%include dir/\n%include a//b\n",
+    )
+    .write("/.gitignore", "*.gen\n")
+    .mkdir("/dir");
+    let mut ours = base.fork(10_000, 2_000_000);
+    ours.write("/a/g.gen", "g ours\n");
+    let mut theirs = base.fork(20_000, 3_000_000);
+    theirs.write("/a/g.gen", "g theirs\n");
+    let roots = roots(&pool, &base, &ours, &theirs);
+    let merged = merge(&pool, roots, WalkSide::Ours, RulesFrom::Ours).expect("merge");
+    assert!(conflict_kinds(&merged).is_empty());
+    let lww = &merged.outcome.lww;
+    assert_eq!(lww.len(), 1);
+    assert_eq!(
+        (lww[0].path.as_str(), lww[0].rule.as_str()),
+        ("/a/g.gen", "*.gen")
+    );
+}
+
+/// An `%include` path of 100,000 names, past what a call per name has stack
+/// for, reads no file when no such path exists: at the root, below a real
+/// folder, or below a file (#1684). A real file some folders down still
+/// contributes its rules.
+#[test]
+fn an_include_of_any_depth_loads() {
+    let pool = Pool::default();
+    let deep = vec!["d"; 100_000].join("/");
+    let mut base = Model::new();
+    seed(&mut base);
+    base.mkdir("/r")
+        .mkdir("/r/s")
+        .mkdir("/r/s/t")
+        .write("/r/s/t/rules", "*.gen\n")
+        .write(
+            "/.lww",
+            &format!(
+                "%include {deep}\n%include r/s/{deep}\n%include top.txt/{deep}\n\
+                 %include r/s/t/rules\n"
+            ),
+        );
+    let mut ours = base.fork(10_000, 2_000_000);
+    ours.write("/a/g.gen", "g ours\n");
+    let mut theirs = base.fork(20_000, 3_000_000);
+    theirs.write("/a/g.gen", "g theirs\n");
+    let roots = roots(&pool, &base, &ours, &theirs);
+    let merged = merge(&pool, roots, WalkSide::Ours, RulesFrom::Ours).expect("merge");
+    assert!(conflict_kinds(&merged).is_empty());
+    let lww = &merged.outcome.lww;
+    assert_eq!(lww.len(), 1);
+    assert_eq!(
+        (lww[0].path.as_str(), lww[0].rule.as_str()),
+        ("/a/g.gen", "*.gen")
+    );
+}
+
 // The left side of `a_trigger_mid_folder_stops_the_walk_there`.
 fn mid_folder_left(model: &mut Model) {
     model
@@ -1668,6 +1715,41 @@ fn a_trigger_mid_folder_stops_the_walk_there() {
 }
 
 // Cases the review lists as walk-independent today.
+
+#[test]
+fn hard_link_replacement_splits_distinct_merges_and_reuses_equal_ones() {
+    let pool = Pool::default();
+    let mut base = Model::new();
+    for path in ["/a", "/b", "/c"] {
+        base.write(path, "x\ny\nz\n");
+    }
+    let mut ours = base.fork(10_000, 3_000_000);
+    ours.rm("/a")
+        .rm("/b")
+        .rm("/c")
+        .write("/a", "ours\ny\nz\n")
+        .link("/a", "/b")
+        .link("/a", "/c");
+    let mut theirs = base.fork(20_000, 2_000_000);
+    theirs
+        .write("/a", "x\ny\na\n")
+        .write("/b", "x\ny\nb\n")
+        .write("/c", "x\ny\na\n");
+    let roots = roots(&pool, &base, &ours, &theirs);
+    for side in [WalkSide::Ours, WalkSide::Theirs] {
+        let walked = merge(&pool, roots, side, RulesFrom::Ours).unwrap();
+        assert!(walked.outcome.conflicts.is_empty());
+        let lines = dump(&pool, walked.outcome.root);
+        for (path, suffix) in [
+            ("/a ", r#""ours\ny\na\n" link=/a"#),
+            ("/b ", r#""ours\ny\nb\n""#),
+            ("/c ", r#""ours\ny\na\n" link=/a"#),
+        ] {
+            let line = lines.iter().find(|line| line.starts_with(path)).unwrap();
+            assert!(line.ends_with(suffix), "{lines:?}");
+        }
+    }
+}
 
 #[test]
 fn hard_links() {
@@ -2539,6 +2621,37 @@ fn the_lane_names_on_the_side_it_walks() {
         "recorded bindings named every path: {:?}",
         outcome.naming
     );
+}
+
+/// A file below thousands of folders is named: from recorded bindings up to
+/// their bound of 4,096 names, past it by the breadth-first walk a merge then
+/// takes. A call per folder had no stack for either (#1691).
+#[test]
+fn a_file_below_thousands_of_folders_is_named() {
+    let pool = Pool::default();
+    let mut model = Model::new();
+    let mut folder = String::new();
+    for depth in 1..=4_096 {
+        folder.push_str("/d");
+        model.mkdir(&folder);
+        if depth >= 4_095 {
+            model.write(&format!("{folder}/f"), "f\n");
+        }
+    }
+    let (past, within) = (format!("{folder}/f"), format!("{}/f", &folder[2..]));
+    let read = TreeTable::open(&pool, tree(&pool, &model, None)).expect("tree");
+    let hints = Hints::of(&[&model]);
+    for (path, hinted) in [(within, true), (past, false)] {
+        let serial = model.get(&path);
+        let wanted = BTreeSet::from([serial]);
+        let named = name_from_hints(&pool, &hints, &read, &wanted, &mut NamingWork::default());
+        let walked = locate(&pool, &read, &wanted, usize::MAX).expect("walk");
+        assert!(walked == BTreeMap::from([(serial, path)]), "walked");
+        assert!(
+            named.expect("hints") == hinted.then_some(walked),
+            "{hinted}"
+        );
+    }
 }
 
 /// A file whose content only one side changed is decided without its path,

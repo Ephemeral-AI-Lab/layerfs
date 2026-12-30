@@ -1,7 +1,7 @@
 {
- "version": 35,
+ "version": 37,
  "frozen": "2026-11-19",
- "unfrozen": "2026-12-03, deliberately, by S1 (Ephemeral-AI-Lab/layerfs#896): the tree calls (machine.tree, sandbox.tree, store.tree), workspace.doctor (Ephemeral-AI-Lab/layerfs#829) and backup.test_write are added; the doctors answer one node tree (doctor); project.doctor and backup.doctor lose --full with no alias; --fail-on gains warning and not_checked. S2 (Ephemeral-AI-Lab/layerfs#897) adds store.verify and project.verify. This file is edited directly: build.py and families/*.json still describe version 23. Version 26 (Ephemeral-AI-Lab/layerfs#1104): every call takes the global option author, required (else LAYERFS_AUTHOR), and commit.list rows and commit.get answer the Commit's author. Version 27: the global option author is renamed caller (else LAYERFS_CALLER), with no alias or fallback; commit.list rows and commit.get answer the Commit's caller. Call-log rows, running commands and Workspace list rows name their caller; home log filters by caller and Workspace, and workspace list filters by project and caller. Version 28: every row says whether its call is of the write class (writes: the call is made to change state; false for the read class), and the call table's form carries it; home log gains --store (calls that named a Store or one of its projects), --not-by and --not-tag (exclusions, repeatable), --untagged and --writes, and a page holds its limit up to 1 MiB of stored lines (64 KiB before). Version 29: file.write gains --create (refuse `Conflict` when the path exists at the head), and file.write, file.edit, file.rm, file.mv, file.cp and file.apply gain --unchanged-since C (refuse `Conflict` when a path the call changes differs at the head from Commit C, which must be in the Branch's history); both name the paths as `conflicts`, with the detail's `reason` `exists` or `changed`, and combine with --expected. A refused change of file.apply, or pair of file.edit, is named in the message. Version 30: commit.list answers forked_from on a Branch's last page (the node it was forked at: the list holds only the Branch's own Commits, so a fresh fork lists none); commit.diff --with patch adds no_text to an item, why a changed file has no lines (binary, or too_large past 1 MiB). Version 31: file.cp gains --from R (copy the path as Branch, main or Commit R holds it, read at the one Commit R stands at when the call starts; the bytes stay in the Store) and --overwrite (replace what the destination holds instead of refusing `Exists`: a file onto a file in place, anything else removed first); its positionals are renamed `<path> <to>` (were `<from> <to>`), since `from` now names the reference, as `commit diff --from` does. A file.apply `cp` change takes the same fields: `path`, `to`, `from` (the reference) and `overwrite`; one without `path` is refused `InvalidInput`. An unknown reference is `NotFound` (detail code `NoSuchBranch` or `NoSuchCommit`), a path it does not hold `NotFound` naming it (`NoSuchPath`). file.read's short form always answers `size`, the whole file's bytes, so a window that is not the whole text shows it (before: only for a file that is not text). Version 32: file.glob answers each path as an object, {path, type} as file.list answers an entry (the long form adds inode), and gains --patterns (more globs, given as extra positionals in the CLI; a path matches when any glob does); commit.get's short form adds root; file.read's --limit takes any number of lines (it was 1 to 2000): the answer still stops at the 48 KiB reply budget and answers next_line; file.grep takes -i for --ignore-case and accepts -n, which changes nothing (every match answers its line). A publication of main answers the message of the Commit it published in commit.get and commit.list (it answered none). Version 33 (Ephemeral-AI-Lab/layerfs#1274): workspace.exec loses --stream and the Node and Python stdout and stderr functions: its output is in the answer only, and the call sends no output events. Version 34 (layerfs-project#343): workspace.commit's long form adds timings: where the time of the traced Commit that --detail asks for went (null when the daemon's timing did not fit beside its answer, or a worker of an earlier build ran the call). Version 35: workspace.commit's short form adds displaced, the head a forced Commit replaced, when there is one.",
+ "unfrozen": "2026-12-03, deliberately, by S1 (Ephemeral-AI-Lab/layerfs#896): the tree calls (machine.tree, sandbox.tree, store.tree), workspace.doctor (Ephemeral-AI-Lab/layerfs#829) and backup.test_write are added; the doctors answer one node tree (doctor); project.doctor and backup.doctor lose --full with no alias; --fail-on gains warning and not_checked. S2 (Ephemeral-AI-Lab/layerfs#897) adds store.verify and project.verify. This file is edited directly: build.py and families/*.json still describe version 23. Version 26 (Ephemeral-AI-Lab/layerfs#1104): every call takes the global option author, required (else LAYERFS_AUTHOR), and commit.list rows and commit.get answer the Commit's author. Version 27: the global option author is renamed caller (else LAYERFS_CALLER), with no alias or fallback; commit.list rows and commit.get answer the Commit's caller. Call-log rows, running commands and Workspace list rows name their caller; home log filters by caller and Workspace, and workspace list filters by project and caller. Version 28: every row says whether its call is of the write class (writes: the call is made to change state; false for the read class), and the call table's form carries it; home log gains --store (calls that named a Store or one of its projects), --not-by and --not-tag (exclusions, repeatable), --untagged and --writes, and a page holds its limit up to 1 MiB of stored lines (64 KiB before). Version 29: file.write gains --create (refuse `Conflict` when the path exists at the head), and file.write, file.edit, file.rm, file.mv, file.cp and file.apply gain --unchanged-since C (refuse `Conflict` when a path the call changes differs at the head from Commit C, which must be in the Branch's history); both name the paths as `conflicts`, with the detail's `reason` `exists` or `changed`, and combine with --expected. A refused change of file.apply, or pair of file.edit, is named in the message. Version 30: commit.list answers forked_from on a Branch's last page (the node it was forked at: the list holds only the Branch's own Commits, so a fresh fork lists none); commit.diff --with patch adds no_text to an item, why a changed file has no lines (binary, or too_large past 1 MiB). Version 31: file.cp gains --from R (copy the path as Branch, main or Commit R holds it, read at the one Commit R stands at when the call starts; the bytes stay in the Store) and --overwrite (replace what the destination holds instead of refusing `Exists`: a file onto a file in place, anything else removed first); its positionals are renamed `<path> <to>` (were `<from> <to>`), since `from` now names the reference, as `commit diff --from` does. A file.apply `cp` change takes the same fields: `path`, `to`, `from` (the reference) and `overwrite`; one without `path` is refused `InvalidInput`. An unknown reference is `NotFound` (detail code `NoSuchBranch` or `NoSuchCommit`), a path it does not hold `NotFound` naming it (`NoSuchPath`). file.read's short form always answers `size`, the whole file's bytes, so a window that is not the whole text shows it (before: only for a file that is not text). Version 32: file.glob answers each path as an object, {path, type} as file.list answers an entry (the long form adds inode), and gains --patterns (more globs, given as extra positionals in the CLI; a path matches when any glob does); commit.get's short form adds root; file.read's --limit takes any number of lines (it was 1 to 2000): the answer still stops at the 48 KiB reply budget and answers next_line; file.grep takes -i for --ignore-case and accepts -n, which changes nothing (every match answers its line). A publication of main answers the message of the Commit it published in commit.get and commit.list (it answered none). Version 33 (Ephemeral-AI-Lab/layerfs#1274): workspace.exec loses --stream and the Node and Python stdout and stderr functions: its output is in the answer only, and the call sends no output events. Version 34 (layerfs-project#343): workspace.commit's long form adds timings: where the time of the traced Commit that --detail asks for went (null when the daemon's timing did not fit beside its answer, or a worker of an earlier build ran the call). Version 35: workspace.commit's short form adds displaced, the head a forced Commit replaced, when there is one. Version 36 (layerfs-project#470): workspace.commit and commit.get take --attempt. The Commit progress event names the attempt before dispatch. The workspace.unmount form records the existing commit and warning fields. A folded workspace.commit returns a local warning.",
  "base": "caff58a43b",
  "states": [
   "ready",
@@ -4071,7 +4071,7 @@
       "workspace.commit"
      ],
      "help": "commit a Workspace's changes to its Branch",
-     "cli": "layerfs workspace commit <workspace> [-m msg] [--expected C] [--force]",
+     "cli": "layerfs workspace commit <workspace> [-m msg] [--expected C] [--attempt <attempt>] [--force]",
      "positionals": [
       {
        "name": "workspace",
@@ -4091,6 +4091,11 @@
        "help": "refuse `Conflict` unless the Branch's head is this Commit"
       },
       {
+       "name": "attempt",
+       "kind": "Name",
+       "help": "a fresh 32-hex-digit identity for looking up this publication"
+      },
+      {
        "name": "force",
        "kind": "Bool",
        "help": "commit over a head that moved since the mount instead of merging with it"
@@ -4099,7 +4104,7 @@
      "stdin": null,
      "with": {},
      "paging": null,
-     "progress": false,
+     "progress": true,
      "quiet": false,
      "writes": true,
      "profile": "agent",
@@ -4112,7 +4117,8 @@
        "merged",
        "overwritten",
        "overwritten_count",
-       "displaced"
+       "displaced",
+       "warning"
       ]
      },
      "long": [
@@ -4129,6 +4135,7 @@
       "created_at",
       "merged_from",
       "displaced",
+      "warning",
       "timings"
      ],
      "item": null,
@@ -4140,7 +4147,7 @@
        "a rule decided a path: {\"commit\":\"8d2e44f1\",\"merged\":true,\"overwritten\":[\"/package-lock.json\"]}",
        "--force replaced another head: {\"commit\":\"8d2e44f1\",\"displaced\":\"3f90b2c7\"}"
       ],
-      "long": "{\"commit\":\"5c77a1d0\",\"unchanged\":false,\"merged\":false,\"overwritten\":[],\"overwritten_count\":null,\"outcome\":\"committed\",\"branch\":\"agent\",\"parent\":\"32ab9e01\",\"root\":\"c41d77e2\",\"message\":\"fix login options\",\"created_at\":\"2026-11-18T09:16:59Z\",\"merged_from\":null,\"displaced\":null,\"timings\":{\"total_us\":21952,\"phases\":{\"drain_us\":5,\"uptodate_state_us\":354,\"capture_us\":938,\"producer_us\":64,\"begin_us\":292,\"construct_us\":12927,\"removals_us\":6,\"head_us\":4,\"logical_known_us\":2,\"finish_us\":3020,\"logical_count_us\":1899,\"bindings_us\":4,\"validate_us\":192,\"publish_fused_us\":1166,\"install_us\":156},\"producer\":{\"read_us\":1492,\"chunk_us\":0,\"queue_wait_us\":40,\"answer_wait_us\":1524},\"save\":{\"producer_wait_us\":10848,\"accept_us\":1443,\"locate_us\":217,\"compress_us\":578,\"compress_wait_us\":3,\"delta_us\":123,\"pack_us\":57,\"flush_us\":0,\"publish_us\":306,\"close_us\":83},\"background\":{\"compress_us\":6,\"publish_us\":0,\"publications\":0}}}"
+      "long": "{\"commit\":\"5c77a1d0\",\"unchanged\":false,\"merged\":false,\"overwritten\":[],\"overwritten_count\":null,\"outcome\":\"committed\",\"branch\":\"agent\",\"parent\":\"32ab9e01\",\"root\":\"c41d77e2\",\"message\":\"fix login options\",\"created_at\":\"2026-11-18T09:16:59Z\",\"merged_from\":null,\"displaced\":null,\"warning\":null,\"timings\":{\"total_us\":21952,\"phases\":{\"drain_us\":5,\"uptodate_state_us\":354,\"capture_us\":938,\"producer_us\":64,\"begin_us\":292,\"construct_us\":12927,\"removals_us\":6,\"head_us\":4,\"logical_known_us\":2,\"finish_us\":3020,\"logical_count_us\":1899,\"bindings_us\":4,\"validate_us\":192,\"publish_fused_us\":1166,\"install_us\":156},\"producer\":{\"read_us\":1492,\"chunk_us\":0,\"queue_wait_us\":40,\"answer_wait_us\":1524},\"save\":{\"producer_wait_us\":10848,\"accept_us\":1443,\"locate_us\":217,\"compress_us\":578,\"compress_wait_us\":3,\"delta_us\":123,\"pack_us\":57,\"flush_us\":0,\"publish_us\":306,\"close_us\":83},\"background\":{\"compress_us\":6,\"publish_us\":0,\"publications\":0}}}"
      },
      "dropped": [
       {
@@ -4151,6 +4158,13 @@
      ],
      "new_work": "`--expected` is new: today the call has no head guard; it merges when the Branch moved and is refused `Conflict` only when a path conflicts. Renames on what the call answers today: `head` to `commit`, `kind: UpToDate` to `unchanged: true`, `merged {from, head}` to `merged: true` with `merged_from` (the head merged in), `lww` to `overwritten` (paths) with `lww_truncated` as `overwritten_count`, `displaced_head` to `displaced`, the Commit's `time` to `created_at`. The Commit's other facts (`second_parent`, `base`, `via`, `logical`, the new-bytes counts) are `commit get`'s. The `Conflict` refusal carries `commit` (the head), `conflicts` (paths, the first 20) and `conflicts_count` (`detail.head`, `detail.conflicts`, `detail.conflicts_truncated` today).",
      "refusals": [
+      {
+       "error": "Unknown",
+       "when": "publication could not be confirmed",
+       "adds": [
+        "attempt"
+       ]
+      },
       {
        "error": "Conflict",
        "when": "a path conflicts, or the head is not --expected; nothing is committed",
@@ -4168,26 +4182,15 @@
      "today": [
       "workspace.unmount"
      ],
-     "help": "end a Workspace",
-     "cli": "layerfs workspace unmount <workspace> [--discard] [--force]",
+     "help": "stop commands and permanently destroy the Workspace and its uncommitted changes",
+     "cli": "layerfs workspace unmount <workspace>",
      "positionals": [
       {
        "name": "workspace",
        "kind": "Text"
       }
      ],
-     "options": [
-      {
-       "name": "discard",
-       "kind": "Bool",
-       "help": "drop its uncommitted changes"
-      },
-      {
-       "name": "force",
-       "kind": "Bool",
-       "help": "cancel its running commands and abort its connection"
-      }
-     ],
+     "options": [],
      "stdin": null,
      "with": {},
      "paging": null,
@@ -4197,23 +4200,32 @@
      "profile": "full",
      "short": {
       "always": [
-       "ok"
+       "ok",
+       "outcome",
+       "warning"
       ],
-      "sometimes": []
+      "sometimes": [
+       "abort",
+       "detach",
+       "cleanup",
+       "commit"
+      ]
      },
      "long": [
       "ok",
       "outcome",
       "abort",
       "detach",
-      "cleanup"
+      "cleanup",
+      "commit",
+      "warning"
      ],
      "item": null,
      "examples": {
       "short": [
-       "{\"ok\":true}"
+       "{\"ok\":true,\"outcome\":\"unmounted\",\"warning\":\"Uncommitted changes and command output are discarded.\"}"
       ],
-      "long": "{\"ok\":true,\"outcome\":\"unmounted\",\"abort\":null,\"detach\":null,\"cleanup\":null}"
+      "long": "{\"ok\":true,\"outcome\":\"unmounted\",\"abort\":null,\"detach\":null,\"cleanup\":null,\"commit\":null,\"warning\":\"Uncommitted changes and command output are discarded.\"}"
      },
      "dropped": [
       {
@@ -4222,30 +4234,12 @@
        "why": "a thing goes by its own word; the handle is always `sandbox:name`"
       }
      ],
-     "new_work": "No new capability. `outcome` is `unmounted` or `force_unmounted` (`kind` today); `abort`, `detach` and `cleanup` are a forced unmount's three steps as it answers them today, lowercase, and null otherwise. The `Dirty` refusal carries `changes` (the first 20 entries, as `workspace status` lists them), `changes_count` and `pending_merge` (`detail.changed`, `detail.truncated` today); the `Busy` refusal carries `running` (`detail.execs` today).",
+     "new_work": "Permanently destroy this Workspace. Stop its commands and discard uncommitted work. Report detach, cleanup and Commit knowledge separately.",
      "refusals": [
       {
-       "error": "Dirty",
-       "when": "uncommitted changes and no --discard",
-       "adds": [
-        "changes",
-        "changes_count",
-        "pending_merge"
-       ]
-      },
-      {
-       "error": "Busy",
-       "when": "a command runs and no --force",
-       "adds": [
-        "running"
-       ]
-      },
-      {
        "error": "Unknown",
-       "when": "--force, and a command's cancel was not confirmed",
-       "adds": [
-        "running"
-       ]
+       "when": "the daemon reply was lost and the outcome is ambiguous",
+       "adds": []
       }
      ]
     },
@@ -4289,7 +4283,9 @@
        "state",
        "op",
        "reason",
-       "fix"
+       "fix",
+       "warning",
+       "published"
       ]
      },
      "long": [
@@ -4301,6 +4297,8 @@
       "op",
       "reason",
       "fix",
+      "warning",
+      "published",
       "branch",
       "commit",
       "base_layer",
@@ -4321,7 +4319,7 @@
        "the bound was hit: {\"changes\":[{\"path\":\"/node_modules\",\"change\":\"added\",\"type\":\"dir\"}],\"changes_count\":256,\"partial\":true}",
        "a Commit is running: {\"changes\":[{\"path\":\"/src/app.ts\",\"change\":\"modified\"}],\"state\":\"busy\",\"op\":{\"name\":\"commit\",\"phase\":\"publish\",\"started_at\":\"2026-11-18T09:16:59Z\"}}"
       ],
-      "long": "{\"changes\":[{\"path\":\"/src/app.ts\",\"change\":\"modified\",\"type\":\"file\"}],\"changes_count\":null,\"partial\":false,\"branch_moved\":false,\"state\":\"ready\",\"op\":null,\"reason\":null,\"fix\":null,\"branch\":\"agent\",\"commit\":\"5c77a1d0\",\"base_layer\":\"a1e4c7d2\",\"branch_head\":\"5c77a1d0\",\"activity\":\"idle\",\"overlay\":{\"inode_count\":3,\"entry_count\":4},\"pending_merge\":false,\"writeback\":false,\"drain\":null}"
+      "long": "{\"changes\":[{\"path\":\"/src/app.ts\",\"change\":\"modified\",\"type\":\"file\"}],\"changes_count\":null,\"partial\":false,\"branch_moved\":false,\"state\":\"ready\",\"op\":null,\"reason\":null,\"fix\":null,\"branch\":\"agent\",\"commit\":\"5c77a1d0\",\"base_layer\":\"a1e4c7d2\",\"branch_head\":\"5c77a1d0\",\"activity\":\"idle\",\"overlay\":{\"inode_count\":3,\"entry_count\":4},\"pending_merge\":false,\"writeback\":false,\"drain\":null,\"warning\":null,\"published\":null}"
      },
      "dropped": [
       {
@@ -5116,8 +5114,8 @@
       "commit.get",
       "branch.get_commit"
      ],
-     "help": "one Commit, by its id or a prefix of 8 or more characters",
-     "cli": "layerfs commit get <project> <commit> [--branch B]",
+     "help": "one Commit, by id, prefix of 8 or more characters, or attempt",
+     "cli": "layerfs commit get <project> [commit] [--branch B] [--attempt <attempt>]",
      "positionals": [
       {
        "name": "project",
@@ -5125,7 +5123,8 @@
       },
       {
        "name": "commit",
-       "kind": "Name"
+       "kind": "Name",
+       "optional": true
       }
      ],
      "options": [
@@ -5133,6 +5132,11 @@
        "name": "branch",
        "kind": "Name",
        "help": "refuse unless the Commit is in this Branch's history"
+      },
+      {
+       "name": "attempt",
+       "kind": "Name",
+       "help": "look up a Commit by its 32-character hex attempt key"
       }
      ],
      "stdin": null,
@@ -7799,7 +7803,7 @@
         "status",
         "fix"
        ],
-       "help": "the Store's format, read without opening it and starting nothing (#804): a sqlite Store's file header on a raw read-only connection (through its machine's worker on another machine), one SELECT on a PostgreSQL Store; it answers on a Store this build refuses to open, where live and stats fail. version: the format, an integer per engine (SQLite 2, 3; PostgreSQL 3, 4), null when unrecognized; latest: the format this build writes; status: current, outdated (an upgrade path exists), unsupported (none: below the floor, transient or unrecognized) or newer (written by a newer build); fix: layerfs store upgrade <store> when outdated, layerfs store remove <store> (sqlite) or layerfs store disconnect <store> (PostgreSQL) when unsupported, else null"
+       "help": "the Store's format, read without opening it and starting nothing (#804): a sqlite Store's file header on a raw read-only connection (through its machine's worker on another machine), one SELECT on a PostgreSQL Store; it answers on a Store this build refuses to open, where live and stats fail. version: the format, an integer per engine (SQLite 2 to 5; PostgreSQL 2 to 8), null when unrecognized; latest: the format this build writes; status: current, outdated (an upgrade path exists), unsupported (none: below the floor, transient or unrecognized) or newer (written by a newer build); fix: layerfs store upgrade <store> when outdated, layerfs store disconnect <store> for an unsupported PostgreSQL Store, unless it is of format 3 to 5 (an earlier release upgrades it), else null (for sqlite, store remove would delete the file)"
       }
      },
      "paging": null,
@@ -8484,7 +8488,7 @@
        "{\"outcome\":\"upgraded\"}",
        "already at the latest format: {\"outcome\":\"current\"}"
       ],
-      "long": "{\"outcome\":\"upgraded\",\"store\":\"shop\",\"engine\":\"sqlite\",\"format_before\":2,\"format_after\":3,\"steps\":[\"2->3\"],\"warnings\":[]}"
+      "long": "{\"outcome\":\"upgraded\",\"store\":\"shop\",\"engine\":\"postgresql\",\"format_before\":6,\"format_after\":8,\"steps\":[\"6->7\",\"7->8\"],\"warnings\":[]}"
      },
      "dropped": [],
      "new_work": "New (#804, owner 2026-11-25): the only call that converts a Store; open never does. SQLite: the exclusive op store.upgrade under the home and Store locks, locking_mode=EXCLUSIVE before the first read, Writer::try_acquire, one transaction checked before COMMIT, wal_checkpoint(TRUNCATE) after. PostgreSQL: one check SELECT, then one message that locks, converts, verifies and commits on the server. Exact frozen recognition of every source a step accepts. Stop: a caller's per-call stop request stops it before COMMIT (CLI turns the first SIGINT or SIGTERM into that stop request and exits 130 with Stopped; a second signal exits at once without answering); a worker takes store.cancel {op} on a second connection; PostgreSQL sends its cancel request. Stopping returns the public Stopped refusal with detail {phase, committed: false, where} (where is the Store's machine for sqlite, null for PostgreSQL).",
@@ -8519,11 +8523,11 @@
       },
       {
        "error": "Unsupported",
-       "when": "not a format this build can upgrade: an unrecognized source, a version with no step, a pre-2.0 Store, or one newer than this build (said as such, never as outdated)",
+       "when": "not a format this build can upgrade: an unrecognized source, a version with no step, a 1.x Store, one written before LayerFS 2.0.0 (the message says to keep it and which release upgrades it), or one newer than this build (said as such, never as outdated)",
        "adds": [
         "fix"
        ],
-       "fix": "layerfs store remove <store> (sqlite) / layerfs store disconnect <store> (PostgreSQL); none for a newer Store"
+       "fix": "layerfs store disconnect <store> (PostgreSQL, but not for formats 3 to 5); none for a sqlite Store or a newer one: for a LayerFS format without a step the message says to keep the Store, for a foreign file it does not"
       },
       {
        "error": "Failed",

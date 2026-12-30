@@ -283,7 +283,7 @@ fn path_removals(store: &TestStore) {
 }
 
 /// One compaction on a session of its own: "Ok" or the refusal's class.
-fn compact(store: &TestStore, op: u8) -> String {
+pub fn compact(store: &TestStore, op: u8) -> String {
     let request = CompactRequest {
         op_id: [op; 16],
         ..CompactRequest::default()
@@ -383,11 +383,13 @@ fn compaction(store: &TestStore) {
         store.kind, after
     );
     // SQLite compacts only a Store no other session holds open: with the old
-    // service still open it refuses, and runs once that service is gone.
+    // service still open it refuses, and runs once that service is gone. The
+    // refusal is `Busy` when that service reads or writes back its log at the
+    // moment of the seal, else the sidecar its open connection keeps.
     match store.kind {
         Kind::Postgres => assert_eq!(after, "Ok(rebuild)", "the dead file is collected"),
         Kind::Sqlite => assert!(
-            after == "Ok(rebuild)" || after.contains("sidecar remains"),
+            after == "Ok(rebuild)" || after == "Busy" || after.contains("sidecar remains"),
             "{after}"
         ),
     }

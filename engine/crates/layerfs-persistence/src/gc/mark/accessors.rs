@@ -269,6 +269,7 @@ impl MarkResult {
 
     /// Where the sort files of this mark went: the one space every sort
     /// file of a compaction is created in and counted by.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn sort_space(&self) -> &Arc<super::objects::Space> {
         &self.space
     }

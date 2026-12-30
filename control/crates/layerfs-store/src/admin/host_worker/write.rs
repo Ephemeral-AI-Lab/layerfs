@@ -17,9 +17,8 @@
 //! no secret itself. A PostgreSQL Store whose record holds no login
 //! revision, or whose host machine is stopped, keeps its writes direct.
 use crate::admin::route::resolve::Target;
-use layerfs_home::reply::outcome::{refused, Outcome};
+use layerfs_home::reply::outcome::{invalid_input, unsupported, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
-use std::cell::RefCell;
 use std::io::Read;
 use std::path::Path;
 
@@ -68,70 +67,9 @@ const FIELDS: [&str; 17] = [
     "streamed",
 ];
 
-/// What a deferred CLI input holds.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum InputKind {
-    /// `file write`'s content.
-    Content,
-    /// `file apply`'s JSON list of changes.
-    Changes,
-}
-
-thread_local! {
-    /// Set when a deferred `file apply` input this thread's call read is not
-    /// JSON: the CLI parsed such an input itself before, and a wrong command
-    /// line is exit 2, whichever route reads it.
-    static NOT_JSON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Records that the deferred input is not JSON.
-pub(crate) fn note_not_json() {
-    NOT_JSON.with(|flag| flag.set(true));
-}
-
-/// Whether the last CLI call's deferred `file apply` input was not JSON;
-/// clears the record.
-pub fn take_input_not_json() -> bool {
-    NOT_JSON.with(|flag| flag.replace(false))
-}
-
-/// A CLI input not yet read: stdin or an opened `--from` file.
-pub struct Input {
-    /// What it holds.
-    pub kind: InputKind,
-    /// Where it is read from, once.
-    pub source: Box<dyn Read + Send>,
-    /// The same open file when the input is a regular file, sharing its
-    /// offset: a `file apply` list is checked against the worker's budget
-    /// through it before anything is sent, and the offset restored. Any
-    /// other input gets one when the route is chosen (its spool file).
-    pub file: Option<std::fs::File>,
-}
-
-thread_local! {
-    static INPUT: RefCell<Option<Input>> = const { RefCell::new(None) };
-}
-
-/// Runs `call` with the CLI's deferred `input`, taken by the first write
-/// whose route is chosen; an input nothing took is dropped unread.
-pub fn with_input<T>(input: Option<Input>, call: impl FnOnce() -> T) -> T {
-    struct Clear;
-    impl Drop for Clear {
-        fn drop(&mut self) {
-            INPUT.with(|held| held.borrow_mut().take());
-        }
-    }
-    NOT_JSON.with(|flag| flag.set(false));
-    INPUT.with(|held| *held.borrow_mut() = input);
-    let _clear = Clear;
-    call()
-}
-
-/// Whether this thread's call has a deferred input not yet taken.
-pub fn deferred() -> bool {
-    INPUT.with(|held| held.borrow().is_some())
-}
-
+pub(crate) use crate::admin::input::note_not_json;
+use crate::admin::input::take;
+pub use crate::admin::input::{deferred, take_input_not_json, with_input, Input, InputKind};
 /// Whether a deferred file apply input starts, after JSON whitespace,
 /// with an opening bracket: only a list streams; anything else runs direct
 /// and is read whole, as the CLI reads it when it does not defer.
@@ -208,12 +146,9 @@ fn materialize(input: Input, args: &mut Vec<(String, SdkValue)>) -> Result<(), S
                         .collect::<Result<Vec<_>, _>>()?,
                 ),
                 // JSON null is a missing argument, as the call machinery reads it
-                SdkValue::Null => {
-                    return Err(refused("InvalidInput", "file.apply: `changes` is required"))
-                }
+                SdkValue::Null => return Err(invalid_input("file.apply: `changes` is required")),
                 _ => {
-                    return Err(refused(
-                        "InvalidInput",
+                    return Err(invalid_input(
                         "`changes` must be a list of changes or unified diff text",
                     ))
                 }
@@ -226,19 +161,19 @@ fn materialize(input: Input, args: &mut Vec<(String, SdkValue)>) -> Result<(), S
 }
 
 fn input_error(error: std::io::Error) -> SdkRefusal {
-    refused("InvalidInput", format!("cannot read the input: {error}"))
+    invalid_input(format!("cannot read the input: {error}"))
 }
 
 fn not_json(why: &str) -> SdkRefusal {
     note_not_json();
-    refused("InvalidInput", format!("the input is not JSON: {why}"))
+    invalid_input(format!("the input is not JSON: {why}"))
 }
 
 /// One public change record as the Store takes it.
 pub(crate) fn store_change(change: SdkValue) -> Result<SdkValue, SdkRefusal> {
     match change {
         SdkValue::Map(fields) => crate::data::file::owned_change(fields),
-        _ => Err(refused("InvalidInput", "each change is a record")),
+        _ => Err(invalid_input("each change is a record")),
     }
 }
 
@@ -296,9 +231,7 @@ pub(crate) fn routed(
     method: &str,
     args: &mut Vec<(String, SdkValue)>,
 ) -> Option<Outcome> {
-    use crate::admin::host_worker::read::{
-        record_direct, record_worker, record_worker_unavailable, DirectReason, ReadMethod,
-    };
+    use crate::admin::host_worker::read::{record_direct, DirectReason};
     use crate::admin::record::store::StoreRef;
     use layerfs_machine::route::HostPaths;
 
@@ -320,9 +253,7 @@ pub(crate) fn routed(
     }
     let allowed = METHODS.contains(&method) || METADATA_METHODS.contains(&method);
     if !allowed {
-        // Read methods already emitted their own direct reason in `read::routed`
-        // or `postgresql::routed`; only report unlisted methods once.
-        if ReadMethod::of(method).is_none() && layerfs_machine::in_process().is_some() {
+        if layerfs_machine::in_process().is_some() {
             record_direct(worker, method, DirectReason::MethodNotAllowlisted);
         }
         return direct(args, input);
@@ -401,7 +332,6 @@ pub(crate) fn routed(
     if input.as_ref().is_some_and(|held| held.file.is_none()) {
         match paths.direct_unless_published(OP) {
             Ok(true) => {
-                record_worker_unavailable();
                 return direct(args, input);
             }
             Ok(false) => {}
@@ -437,16 +367,7 @@ pub(crate) fn routed(
     // None from the worker: none was ready, nothing was sent, and the
     // write goes direct with its input unread (#833)
     match input {
-        None => match paths.call_validated(OP, header, |value| valid_answer_for(method, value)) {
-            Some(outcome) => {
-                record_worker(&outcome);
-                Some(outcome)
-            }
-            None => {
-                record_worker_unavailable();
-                None
-            }
-        },
+        None => paths.call_validated(OP, header, |value| valid_answer_for(method, value)),
         Some(Input { kind, source, file }) => {
             // the source alone reads the input from here: the spool's
             // other descriptor goes now, and the file with the source, once
@@ -461,7 +382,6 @@ pub(crate) fn routed(
             });
             match (routed, source) {
                 (None, Some(source)) => {
-                    record_worker_unavailable();
                     let input = Input {
                         kind,
                         source,
@@ -469,14 +389,7 @@ pub(crate) fn routed(
                     };
                     direct(args, Some(input))
                 }
-                (Some(outcome), _) => {
-                    record_worker(&outcome);
-                    Some(outcome)
-                }
-                (None, None) => {
-                    record_worker_unavailable();
-                    None
-                }
+                (outcome, _) => outcome,
             }
         }
     }
@@ -491,13 +404,6 @@ pub(crate) fn routed(
 ) -> Option<Outcome> {
     let input = take(method);
     input.and_then(|input| materialize(input, args).err().map(Err))
-}
-
-/// The deferred input, for the one method that reads it.
-fn take(method: &str) -> Option<Input> {
-    matches!(method, "file.write" | "file.apply")
-        .then(|| INPUT.with(|held| held.borrow_mut().take()))
-        .flatten()
 }
 
 /// A write's success as the Store answers it.
@@ -558,7 +464,7 @@ fn merge_unit(value: &SdkValue) -> bool {
 /// and `password` (#819 P-B writes). Either Store's write may name a
 /// non-streaming metadata write in [`METADATA_METHODS`].
 pub fn header(request: &SdkValue) -> Result<(&str, &str, &str, &str, &SdkValue), SdkRefusal> {
-    let invalid = || refused("InvalidInput", "invalid native Store write request");
+    let invalid = || invalid_input("invalid native Store write request");
     let login = ["login_revision", "password"]
         .map(|name| request.get_text(name).is_some_and(|text| !text.is_empty()));
     match request {
@@ -583,8 +489,7 @@ pub fn header(request: &SdkValue) -> Result<(&str, &str, &str, &str, &SdkValue),
         _ if METHODS.contains(&method) => "none",
         _ if METADATA_METHODS.contains(&method) => "none",
         _ => {
-            return Err(refused(
-                "Unsupported",
+            return Err(unsupported(
                 "the host worker serves only Store reads, file writes and metadata writes",
             ))
         }

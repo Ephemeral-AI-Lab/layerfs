@@ -12,7 +12,6 @@ CREATE TABLE fs_inode (
     inherited_cutoff INTEGER NOT NULL CHECK(inherited_cutoff>=0),
     born INTEGER NOT NULL CHECK(born>=0 AND (generation=-1 OR born<=generation)),
     entries INTEGER NOT NULL CHECK(entries>=0 AND (kind=2 OR entries=0)),
-    subdirs INTEGER NOT NULL CHECK(subdirs>=0 AND (kind=2 OR subdirs=0)),
     epoch INTEGER NOT NULL CHECK(epoch>=0),
     height INTEGER NOT NULL CHECK(height>=0 AND height<=epoch),
     -- Whether this layer of the file has ever held a reference piece.
@@ -88,18 +87,16 @@ CREATE INDEX fs_truncate_generation ON fs_truncate(generation,inode,depth);
 PRAGMA application_id=1279676210;
 
 CREATE TABLE cleanup_task (
-    kind INTEGER NOT NULL CHECK(kind BETWEEN 1 AND 12),
+    kind INTEGER NOT NULL CHECK(kind BETWEEN 1 AND 4),
     resource INTEGER NOT NULL CHECK(resource>=0),
-    target INTEGER NOT NULL CHECK(target<>0),
+    target INTEGER NOT NULL,
     phase INTEGER NOT NULL DEFAULT 0 CHECK(phase>=0),
-    cursor INTEGER NOT NULL DEFAULT 0 CHECK(cursor>=-1),
-    aux INTEGER NOT NULL DEFAULT -1 CHECK(aux>=-1),
+    cursor INTEGER NOT NULL DEFAULT 0,
+    aux INTEGER NOT NULL DEFAULT -1,
+    bound INTEGER NOT NULL DEFAULT 0,
     name BLOB NOT NULL DEFAULT X'' CHECK(length(name)<=255),
-    ready INTEGER NOT NULL DEFAULT 1 CHECK(ready IN(0,1)),
     PRIMARY KEY(kind,resource,target)
 ) STRICT, WITHOUT ROWID;
-CREATE INDEX cleanup_task_ready ON cleanup_task(ready,kind,resource,target);
-CREATE INDEX cleanup_task_generation ON cleanup_task(target,kind,resource);
 
 
 CREATE TABLE commit_record (
@@ -111,4 +108,4 @@ CREATE TABLE commit_record (
     PRIMARY KEY(operation,file_scope,kind,key)
 ) STRICT, WITHOUT ROWID;
 
-PRAGMA user_version=39;
+PRAGMA user_version=42;
