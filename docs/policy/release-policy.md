@@ -9,7 +9,8 @@ immutable manual under `docs/versioned/<release>/` for each release.
 
 A release candidate is eligible only when:
 
-- the workspace builds and all tests pass;
+- the workspace builds and all tests pass, with
+  [every step of the long ones](../develop/test-speed.md#1-three-tiers);
 - formatting, warning-denying Clippy, and `git diff --check` pass;
 - the public SDK and CLI reference match their exported surface;
 - the SQLite schema and static SQL manifest pass their structural tests;
