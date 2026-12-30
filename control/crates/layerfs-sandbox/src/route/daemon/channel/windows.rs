@@ -35,6 +35,7 @@ pub(super) fn matches(offer: &WindowsNfsControl, result: &WindowsNfsReply) -> bo
         (
             WindowsNfsStep::Finish(mount)
             | WindowsNfsStep::ClosedUnc(mount)
+            | WindowsNfsStep::UnmountUnc(mount)
             | WindowsNfsStep::Detached { mount, .. },
             None,
         ) => result.mount == mount,

@@ -122,7 +122,16 @@ An unsupported writeback or `allow_other` Attach can release only a
 binding that has never served a client. The registry checks admission
 and revokes that binding under the same lock.
 
-While a writable UNC export is active, `ReleaseUnattached` can only
+The public Windows terminal operation is `UnmountUnc(mount)`. It follows
+the mainline destructive unmount contract after the RFC W5 live-client
+guard. `ClosedUnc(mount)` records the generation only after seal, drain
+and kernel revoke succeed. It leaves the Workspace open for Commit.
+The next Attach admission invalidates that proof. Terminal admission
+checks the token, matching closed mount and idle state under the same
+registry lock as revocation. It discards any remaining edits and waits
+for logical Close. A stale mount never authorizes disposal.
+
+While a writable UNC export is active, both this call and `ReleaseUnattached` can only
 refuse. It reports `windows:dirty` for observed edits if the same export,
 Workspace and admission epoch still hold after the unlocked check.
 A clean observation leaves the binding busy. Neither result closes the

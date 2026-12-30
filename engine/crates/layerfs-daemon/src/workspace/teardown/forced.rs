@@ -60,7 +60,12 @@ impl Service {
     /// A refused Attach has no discovery record to own pending cleanup.
     /// Claim only an idle logical binding and wait for Close before replying.
     pub(crate) fn release_unattached(&self, token: WorkspaceToken) -> Result<Success, Failure> {
-        let workspace = self.claim_unattached(token, false)?;
+        let workspace = self.claim_unattached(
+            token,
+            false,
+            #[cfg(windows)]
+            None,
+        )?;
         self.finish_unattached(token, workspace)
     }
 
@@ -68,9 +73,17 @@ impl Service {
         &self,
         token: WorkspaceToken,
         refused_attach: bool,
+        #[cfg(windows)] unc: Option<u64>,
     ) -> Result<std::sync::Arc<crate::store::BoundWorkspace>, Failure> {
         let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
         let value = bound_mut(&mut entries, token)?;
+        #[cfg(windows)]
+        if unc.is_some_and(|id| !value.windows.owns_unc(id)) {
+            return Err(Failure::Rejected(
+                ControlCode::Invalid,
+                "Windows UNC export not current",
+            ));
+        }
         if refused_attach {
             super::super::registry::attachable(token, value)?;
             #[cfg(windows)]
@@ -120,7 +133,17 @@ impl Service {
             ));
         }
         #[cfg(windows)]
-        let value = if !refused_attach && value.windows.served {
+        if unc.is_some() && unc != value.windows.closed_unc {
+            return Err(Failure::kernel(
+                ControlCode::Busy,
+                ADMISSION,
+                "export not closed",
+            ));
+        }
+        // Only the exact, positively closed UNC generation grants destructive
+        // unmount. Generic release and failed Attach retain their old guards.
+        #[cfg(windows)]
+        let value = if unc.is_none() && !refused_attach && value.windows.served {
             let epoch = value.epoch;
             let workspace = value.workspace.clone();
             drop(entries);

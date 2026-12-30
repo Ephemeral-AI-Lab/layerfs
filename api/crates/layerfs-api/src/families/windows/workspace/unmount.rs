@@ -1,4 +1,4 @@
-//! End a clean native Workspace or confirm closure of its UNC export.
+//! Destroy a closed Workspace or confirm closure of its UNC export.
 use crate::dispatch::table::Kind::{Bool, Text};
 use crate::dispatch::table::{a, call, opt, Call};
 use crate::dispatch::{Context, Form};
@@ -17,7 +17,7 @@ pub(super) const CALL: Call = call(
     "unmount",
     &[a("workspace", Text)],
     &[opt("confirm_unc_closed", Bool), super::CONTROLLER],
-    "end a clean Workspace, or drain just the verified export with --confirm-unc-closed",
+    "destroy the closed Workspace and lose uncommitted edits, or only drain with --confirm-unc-closed",
     run,
 )
 .form(&FORM);

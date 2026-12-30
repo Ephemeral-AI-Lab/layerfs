@@ -232,8 +232,9 @@ fn commit_restart(check: impl Fn(&Offered)) {
         SdkValue::text("09".repeat(32)),
     );
     first.run(&wrong, &["status", &a.ws], Some("Unavailable"));
-    a.drain(&first, "receipt.txt");
     first.run(&a.receipt, &["unmount", &a.ws], Some("Dirty"));
+    a.drain(&first, "receipt.txt");
+    first.run(&a.receipt, &["status", &a.ws], None);
     let commit = first.run(
         &a.receipt,
         &["commit", &a.ws, "--message", "Windows NFS CLI"],
@@ -674,8 +675,9 @@ fn cli_unc_crash() {
     b.check("pending", None);
     b.write("pending", b"not published");
     b.check("pending", Some(b"not published"));
-    b.drain(&first, "pending");
     first.run(&b.receipt, &["unmount", &b.ws], Some("Dirty"));
+    b.drain(&first, "pending");
+    first.run(&b.receipt, &["status", &b.ws], None);
     // Leave a third export in Attaching, without the ClosedUnc handshake.
     // Only the handles for our own writes have been flushed and closed.
     let live = Offered::open(&first, 152, true);

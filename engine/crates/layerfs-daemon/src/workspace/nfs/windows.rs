@@ -260,6 +260,12 @@ impl WindowsNfs<'_> {
                 Box::new((self.mount, released, failure)),
             ));
         }
+        if self.target == Target::Unc {
+            // Still exclusively in Work::Mount. Failed drain or revoke
+            // never grants a subsequent terminal release.
+            let mut entries = self.service.entries.lock().map_err(|_| Failure::Poisoned)?;
+            bound_mut(&mut entries, self.token)?.windows.closed_unc = Some(self.mount.owner_id());
+        }
         if let Ok(mut last) = self.service.released.lock() {
             *last = Some((self.token, released));
         }
@@ -298,10 +304,19 @@ type Evidence = Box<dyn std::fmt::Debug + Send>;
 #[derive(Default)]
 pub(crate) struct Attachment {
     pub(in crate::workspace) served: bool,
+    // Set only between an acknowledged drain and the next Attach admission.
+    pub(in crate::workspace) closed_unc: Option<u64>,
     pub(in crate::workspace) pending: Option<Arc<Direct>>,
     retained: Option<(layerfs_protocol::daemon::ControlRefusal, Evidence)>,
 }
 impl Attachment {
+    pub(in crate::workspace) fn owns_unc(&self, mount: u64) -> bool {
+        self.closed_unc == Some(mount)
+            || self.pending.as_ref().is_some_and(|active| {
+                active.target == Target::Unc && active.mount.owner_id() == mount
+            })
+    }
+
     pub(in crate::workspace) fn fenced(&self) -> Option<String> {
         self.pending.as_ref()?.server.fenced()
     }
@@ -454,6 +469,16 @@ impl Service {
         };
         let token = control.token;
         let reply = match control.step {
+            WindowsNfsStep::UnmountUnc(mount) => {
+                let workspace = self.claim_unattached(token, false, Some(mount))?;
+                self.finish_unattached(token, workspace)?;
+                WindowsNfsReply {
+                    token,
+                    mount,
+                    unmount_replies: None,
+                    endpoint: None,
+                }
+            }
             WindowsNfsStep::ObserveUnc(mount) | WindowsNfsStep::ForRename(mount) => {
                 let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
                 let binding = crate::workspace::registry::bound(&entries, token)?;

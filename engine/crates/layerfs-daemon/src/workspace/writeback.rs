@@ -134,7 +134,12 @@ impl Service {
         phase: &str,
         message: &str,
     ) -> Result<Success, Failure> {
-        let workspace = self.claim_unattached(token, true)?;
+        let workspace = self.claim_unattached(
+            token,
+            true,
+            #[cfg(windows)]
+            None,
+        )?;
         let released = self.finish_unattached(token, workspace).is_ok();
         Ok(Success::reply(Reply::SdkRefused(SdkRefusal {
             code: "Unsupported".into(),

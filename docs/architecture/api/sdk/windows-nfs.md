@@ -234,7 +234,8 @@ The controller must capture the first answer with `--detail` privately.
    optional. Keep the returned Commit ID. The call publishes the Workspace
    frontier to its Branch. A lost reply leaves publication uncertain.
 7. Run `unmount $ws --controller-stdin --detail --json`. The terminal call
-   refuses uncommitted edits with `Dirty`. A successful release reports
+   permanently destroys that closed Workspace, including uncommitted edits.
+   Commit first to keep changes. A successful release reports
    `unmounted=true` and `cleanup=NOT_CLEANED`. Keep the backing file.
    There is no authorized handle-identity deletion in this build.
 8. To read back after a daemon restart, use fresh startup authority, a new

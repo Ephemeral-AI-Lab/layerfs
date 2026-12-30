@@ -241,8 +241,14 @@ fn explicit_discard_only_after_close() {
     );
     view.check(file, Some(b"private"));
     println!("CHECK live discard refused and view remains readable");
-    view.drain(&first, file);
     first.run(&view.receipt, &["unmount", &view.ws], Some("Dirty"));
+    view.drain(&first, file);
+    let refused = api.release_unattached(token).unwrap_err();
+    assert!(matches!(
+        refused.cause,
+        layerfs_sandbox::OperationCause::Remote(ref why)
+            if why.code == ControlCode::Busy && why.phase == "windows:dirty"
+    ));
     let ticket = api.revoke_for_unmount(token).unwrap();
     assert_ne!(ticket, 0);
     // The wire route hands Close to the owner. Require the exact receipt
@@ -288,5 +294,37 @@ fn explicit_discard_only_after_close() {
     assert_eq!(snapshot.head, view.head);
     snapshot.wire_only(&first, file);
     println!("CHECK explicit discard preserved Branch and left backing in custody");
+    first.process.terminate();
+}
+
+#[test]
+#[ignore = "needs Windows Client for NFS, two free slots and isolated test Store"]
+fn ordinary_unmount_discards_only_the_confirmed_generation() {
+    let (_store, _temp, mut first) = session("terminal");
+    let view = Offered::open(&first, 200, true);
+    let file = "unpublished.bin";
+    view.check(file, None);
+    first.run(&view.receipt, &["unmount", &view.ws], Some("Busy"));
+    view.write(file, b"unsaved");
+    first.run(&view.receipt, &["unmount", &view.ws], Some("Dirty"));
+    view.check(file, Some(b"unsaved"));
+    let wrong = with_field(
+        view.receipt.clone(),
+        "mount",
+        SdkValue::text(u64::MAX.to_string()),
+    );
+    first.run(
+        &wrong,
+        &["unmount", &view.ws, "--confirm-unc-closed"],
+        Some("InvalidInput"),
+    );
+    view.drain(&first, file);
+    first.run(&wrong, &["unmount", &view.ws], Some("InvalidInput"));
+    first.run(&view.receipt, &["status", &view.ws], None);
+    view.end(&first);
+    let snapshot = Offered::open(&first, 201, false);
+    assert_eq!(snapshot.head, view.head);
+    snapshot.wire_only(&first, file);
+    println!("CHECK live Busy and Dirty retained, stale confirmation and unmount refused, terminal edits absent");
     first.process.terminate();
 }

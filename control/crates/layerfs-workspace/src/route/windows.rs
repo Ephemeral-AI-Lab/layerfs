@@ -196,14 +196,14 @@ pub fn commit(source: &str, ws: &str, message: Option<&str>, caller: Option<&str
 }
 
 /// Confirming verified Windows closure drains just the named attachment.
-/// A separate normal terminal unmount refuses dirty edits. This Windows
-/// build has no authority to delete a backing file by its pathname.
+/// Only a separate normal unmount of that closed generation destroys edits.
+/// No Windows operation here deletes a backing file by its pathname.
 pub fn unmount(source: &str, ws: &str, confirm_unc_closed: bool) -> Outcome {
     let who = Controller::read(source)?;
     let token = who.binding(ws)?;
-    let confirm = confirm_unc_closed.then(|| who.mount()).transpose()?;
+    let id = who.mount()?;
     who.run(|api| {
-        if let Some(id) = confirm {
+        if confirm_unc_closed {
             api.windows_nfs(token, WindowsNfsStep::ClosedUnc(id))
                 .map_err(failure)?;
             return Ok(SdkValue::map([
@@ -212,7 +212,7 @@ pub fn unmount(source: &str, ws: &str, confirm_unc_closed: bool) -> Outcome {
                 ("cleanup", SdkValue::Null),
             ]));
         }
-        api.release_unattached(token)
+        api.windows_nfs(token, WindowsNfsStep::UnmountUnc(id))
             .map_err(|error| match &error.cause {
                 OperationCause::Remote(why)
                     if why.code == ControlCode::Busy && why.phase == "windows:dirty" =>

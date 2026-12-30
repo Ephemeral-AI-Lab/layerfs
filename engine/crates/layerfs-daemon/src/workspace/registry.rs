@@ -377,6 +377,10 @@ impl Service {
         let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
         let value = bound_mut(&mut entries, token)?;
         attachable(token, value)?;
+        #[cfg(windows)]
+        {
+            value.windows.closed_unc = None;
+        }
         value.attach_started = true;
         value.writeback = writeback;
         value.enter(Work::Mount);

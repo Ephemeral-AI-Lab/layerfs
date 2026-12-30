@@ -104,6 +104,8 @@ pub enum WindowsNfsStep {
     /// The controller flushed and closed the UNC writers and verified the bytes.
     /// This may end idle redirector connections only for this UNC attachment.
     ClosedUnc(u64),
+    /// Destroy the named binding only after this exact UNC export drained.
+    UnmountUnc(u64),
     /// Count replies to UMNT for this one UNC mount. Never detaches.
     ObserveUnc(u64),
     /// Return the current writable UNC endpoint to its authenticated
@@ -195,6 +197,10 @@ impl WindowsNfsControl {
                 out.byte(10)?;
                 out.put(&mount(id)?.to_be_bytes())
             }
+            WindowsNfsStep::UnmountUnc(id) => {
+                out.byte(12)?;
+                out.put(&mount(id)?.to_be_bytes())
+            }
             WindowsNfsStep::ClosedUnc(id) => {
                 out.byte(9)?;
                 out.put(&mount(id)?.to_be_bytes())
@@ -223,6 +229,7 @@ impl WindowsNfsControl {
                 tag @ (7 | 8) => WindowsNfsStep::Unc {
                     read_only: tag == 7,
                 },
+                12 => WindowsNfsStep::UnmountUnc(mount(u64::from_be_bytes(input.array()?))?),
                 11 => WindowsNfsStep::ForRename(mount(u64::from_be_bytes(input.array()?))?),
                 10 => WindowsNfsStep::ObserveUnc(mount(u64::from_be_bytes(input.array()?))?),
                 9 => WindowsNfsStep::ClosedUnc(mount(u64::from_be_bytes(input.array()?))?),
