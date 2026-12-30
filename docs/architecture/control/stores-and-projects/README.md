@@ -28,7 +28,11 @@ and its fault injection compile only on Unix, where the
 uses them. The operation stage hooks, machine admission for these
 transfers, and saved PostgreSQL login rollback compile with their Unix
 callers. Windows keeps the shared Store record lock wait setting and the
-record readers.
+record readers. The shared [intent code](../../../../control/crates/layerfs-store/src/admin/record/intent.rs)
+checks the complete previously held operation under the record lock
+when advancing a move or restore. Compiling that check on Windows
+does not enable either operation. The helper for editing backup links and leftover
+records by taking an owned field remains Unix-only.
 
 The experimental [Windows SQLite backend](../../../../control/crates/layerfs-store/src/backend/sqlite/windows.rs)
 creates a new directory below the private home's `store` folder. It records

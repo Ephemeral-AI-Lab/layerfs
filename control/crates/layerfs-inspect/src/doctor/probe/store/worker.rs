@@ -3,7 +3,7 @@
 //! verify cut delegates to the Store's audit.
 use crate::doctor::probe::Probe;
 use layerfs_home::disk::paths;
-use layerfs_home::reply::outcome::{refused, Outcome};
+use layerfs_home::reply::outcome::{invalid_input, unavailable, Outcome};
 use layerfs_home::reply::values::map_of;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store::admin::record::identity::{self, Identity};
@@ -25,7 +25,7 @@ pub fn ask(
 ) -> Result<SdkValue, SdkRefusal> {
     use layerfs_machine::route::{diagnostic_connect, Endpoint};
     let saved = layerfs_home::secret::keys::worker_secret(probe.home, machine)?
-        .ok_or_else(|| refused("Unavailable", "it records no worker endpoint"))?;
+        .ok_or_else(|| unavailable("it records no worker endpoint"))?;
     let endpoint = Endpoint {
         address: saved.address,
         secret: saved.secret,
@@ -66,15 +66,12 @@ pub fn in_worker_cancellable(
 ) -> Outcome {
     let name = args
         .get_text("store")
-        .ok_or_else(|| refused("InvalidInput", "store required"))?;
+        .ok_or_else(|| invalid_input("store required"))?;
     layerfs_home::names::StoreName::parse(name)?;
     use layerfs_store::admin::verify;
     let cut = args.get_text("cut");
     if !matches!(cut, Some(CUT | verify::CUT)) {
-        return Err(refused(
-            "InvalidInput",
-            "store.diagnose takes cut: schema or verify",
-        ));
+        return Err(invalid_input("store.diagnose takes cut: schema or verify"));
     }
     if cut == Some(CUT) {
         if let Some(project) = args.get_text("project") {
@@ -83,14 +80,14 @@ pub fn in_worker_cancellable(
     }
     let bytes = |key: &str| match args.get(key) {
         Some(SdkValue::Bytes(bytes)) => Ok(bytes.clone()),
-        _ => Err(refused("InvalidInput", format!("{key} bytes required"))),
+        _ => Err(invalid_input(format!("{key} bytes required"))),
     };
     let identity = Identity {
         kind: identity::Kind::Sqlite,
         binding: bytes("binding")?,
         cursor_key: bytes("cursor")?
             .try_into()
-            .map_err(|_| refused("InvalidInput", "cursor width"))?,
+            .map_err(|_| invalid_input("cursor width"))?,
     };
     let _guard = paths::store_file(root, name)
         .is_file()

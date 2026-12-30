@@ -13,15 +13,15 @@
 use super::super::frame::{StageFrame, StageStep};
 use super::send::{left, log_left, Copy, Left};
 use crate::admin::route::executor::Worker;
+use crate::Result;
 use layerfs_home::log::trace;
 use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::{refused, Outcome};
+use layerfs_home::reply::outcome::{failed, refused, Outcome};
 use layerfs_machine::route::Unreached;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::sync::mpsc;
 use std::time::Duration;
 
-type Result<T> = std::result::Result<T, SdkRefusal>;
 type Steps = Vec<(String, Duration)>;
 
 /// The most parts held at once, in flight or being filled (4 x 8 MiB):
@@ -269,8 +269,5 @@ impl Parts {
 }
 
 fn not_started() -> SdkRefusal {
-    refused(
-        "Failed",
-        "project.stage: no thread could be started to send a part; it was not sent",
-    )
+    failed("project.stage: no thread could be started to send a part; it was not sent")
 }

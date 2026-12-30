@@ -19,14 +19,13 @@
 //! call runs on a broken connection and none is retried.
 use crate::admin::open::args::{OpenArgs, PgSelection};
 use crate::admin::record::store::StoreRecord;
+use crate::Result;
 use layerfs_history::HistoryCatalog as _;
 use layerfs_home::reply::outcome::failed;
-use layerfs_home::reply::outcome::refused;
+use layerfs_home::reply::outcome::{invalid_input, refused, unavailable};
 use layerfs_protocol::sdk::SdkRefusal;
 use std::path::Path;
 use std::path::PathBuf;
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
 
 mod held {
     use super::*;
@@ -139,10 +138,9 @@ mod held {
 }
 
 fn another(store: &str) -> SdkRefusal {
-    refused(
-        "Unavailable",
-        format!("the PostgreSQL server holds another Store than {store}"),
-    )
+    unavailable(format!(
+        "the PostgreSQL server holds another Store than {store}"
+    ))
 }
 
 /// The schema's binding was another Store's.
@@ -193,13 +191,10 @@ pub fn reach_in_time(
     };
     reached.map_err(|refusal| match asked.elapsed() < limit {
         true => refusal,
-        false => refused(
-            "Unavailable",
-            format!(
-                "it took the login and did not answer the check within {} s",
-                limit.as_secs()
-            ),
-        ),
+        false => unavailable(format!(
+            "it took the login and did not answer the check within {} s",
+            limit.as_secs()
+        )),
     })
 }
 
@@ -250,10 +245,7 @@ fn held_of(args: &OpenArgs) -> Result<std::sync::Arc<layerfs_persistence::Postgr
     let store = args.store.as_deref().unwrap_or("");
     let record = StoreRecord::from_record(store, args.store_record.clone().unwrap_or_default());
     let postgresql = args.postgresql.as_ref().ok_or_else(|| {
-        refused(
-            "InvalidInput",
-            "a PostgreSQL Sandbox call carries its server's resolved postgresql value",
-        )
+        invalid_input("a PostgreSQL Sandbox call carries its server's resolved postgresql value")
     })?;
     held::session(&key, &record, postgresql)?.ok_or_else(|| another(store))
 }

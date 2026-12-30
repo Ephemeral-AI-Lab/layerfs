@@ -17,7 +17,7 @@
 //! no secret itself. A PostgreSQL Store whose record holds no login
 //! revision, or whose host machine is stopped, keeps its writes direct.
 use crate::admin::route::resolve::Target;
-use layerfs_home::reply::outcome::{refused, Outcome};
+use layerfs_home::reply::outcome::{invalid_input, unsupported, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::io::Read;
 use std::path::Path;
@@ -146,12 +146,9 @@ fn materialize(input: Input, args: &mut Vec<(String, SdkValue)>) -> Result<(), S
                         .collect::<Result<Vec<_>, _>>()?,
                 ),
                 // JSON null is a missing argument, as the call machinery reads it
-                SdkValue::Null => {
-                    return Err(refused("InvalidInput", "file.apply: `changes` is required"))
-                }
+                SdkValue::Null => return Err(invalid_input("file.apply: `changes` is required")),
                 _ => {
-                    return Err(refused(
-                        "InvalidInput",
+                    return Err(invalid_input(
                         "`changes` must be a list of changes or unified diff text",
                     ))
                 }
@@ -164,19 +161,19 @@ fn materialize(input: Input, args: &mut Vec<(String, SdkValue)>) -> Result<(), S
 }
 
 fn input_error(error: std::io::Error) -> SdkRefusal {
-    refused("InvalidInput", format!("cannot read the input: {error}"))
+    invalid_input(format!("cannot read the input: {error}"))
 }
 
 fn not_json(why: &str) -> SdkRefusal {
     note_not_json();
-    refused("InvalidInput", format!("the input is not JSON: {why}"))
+    invalid_input(format!("the input is not JSON: {why}"))
 }
 
 /// One public change record as the Store takes it.
 pub(crate) fn store_change(change: SdkValue) -> Result<SdkValue, SdkRefusal> {
     match change {
         SdkValue::Map(fields) => crate::data::file::owned_change(fields),
-        _ => Err(refused("InvalidInput", "each change is a record")),
+        _ => Err(invalid_input("each change is a record")),
     }
 }
 
@@ -467,7 +464,7 @@ fn merge_unit(value: &SdkValue) -> bool {
 /// and `password` (#819 P-B writes). Either Store's write may name a
 /// non-streaming metadata write in [`METADATA_METHODS`].
 pub fn header(request: &SdkValue) -> Result<(&str, &str, &str, &str, &SdkValue), SdkRefusal> {
-    let invalid = || refused("InvalidInput", "invalid native Store write request");
+    let invalid = || invalid_input("invalid native Store write request");
     let login = ["login_revision", "password"]
         .map(|name| request.get_text(name).is_some_and(|text| !text.is_empty()));
     match request {
@@ -492,8 +489,7 @@ pub fn header(request: &SdkValue) -> Result<(&str, &str, &str, &str, &SdkValue),
         _ if METHODS.contains(&method) => "none",
         _ if METADATA_METHODS.contains(&method) => "none",
         _ => {
-            return Err(refused(
-                "Unsupported",
+            return Err(unsupported(
                 "the host worker serves only Store reads, file writes and metadata writes",
             ))
         }

@@ -19,14 +19,13 @@
 //! ([`Op::end_in_process`]) while the failure says the record still names
 //! it ([`unended`]).
 use crate::admin::record::store::{self, StoreRecord};
+use crate::Result;
 use layerfs_home::record::intent::{self, Op};
 use layerfs_home::reply::outcome::refused;
 use layerfs_home::reply::time;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// A sqlite Store's move between this computer and a machine.
 pub const MOVE: &str = "store.move";
@@ -179,10 +178,7 @@ pub fn exclusive(name: &str) -> bool {
 /// Store is made on a machine); any other name by its last word.
 pub fn word(name: &str) -> &str {
     match name {
-        _ if is_move(name) => "move",
-        UPGRADE => "upgrade",
         BACKUP => "backup",
-        RESTORE => "restore",
         other => other.rsplit('.').next().unwrap_or(other),
     }
 }
@@ -190,8 +186,7 @@ pub fn word(name: &str) -> &str {
 /// `op` as a refusal's next step and a state's companion show it:
 /// `{ name, phase, started_at }`.
 pub fn shown(op: &Op) -> SdkValue {
-    let started = op.to_record().get_int("started");
-    shown_as(word(op.name()), op.phase(), started)
+    shown_as(word(op.name()), op.phase(), op.started_ms())
 }
 
 /// An operation `name` in `phase`, started at `started` (ms since 1970),
@@ -200,10 +195,7 @@ pub fn shown_as(name: &str, phase: &str, started: Option<i64>) -> SdkValue {
     SdkValue::map([
         ("name", SdkValue::text(name)),
         ("phase", SdkValue::text(phase)),
-        (
-            "started_at",
-            started.map_or(SdkValue::Null, |ms| SdkValue::Text(time::iso(ms))),
-        ),
+        ("started_at", SdkValue::opt_text(started.map(time::iso))),
     ])
 }
 
@@ -261,12 +253,10 @@ pub(crate) fn mark_locked(
     phase: &str,
     args: SdkValue,
 ) -> Result<Option<Op>> {
-    let op = Op::begin(name, phase, args)?;
-    let op = if name == COMPACT {
-        op.as_uncertain()
-    } else {
-        op
-    };
+    let mut op = Op::begin(name, phase, args)?;
+    if name == COMPACT {
+        op = op.as_uncertain();
+    }
     if record.has_intent() {
         return Ok(None);
     }
@@ -298,18 +288,14 @@ pub fn advance_stop(
         return Ok(());
     }
     let mut next = op.clone().at(phase);
-    let moving = op.name() == MOVE;
-    if moving && phase == "install" {
+    if op.name() == MOVE && phase == "install" {
         next = next.as_uncertain();
     }
-    replace_if(
-        home,
-        store,
-        op.id(),
-        Some(&next),
-        stop,
-        (moving || op.name() == RESTORE).then_some(op),
-    )?;
+    if matches!(op.name(), MOVE | RESTORE) {
+        replace_held(home, store, op, &next, stop)?;
+    } else {
+        replace_stop(home, store, op.id(), Some(&next), stop)?;
+    }
     *op = next;
     Ok(())
 }
@@ -427,13 +413,6 @@ pub(crate) fn end_refusal_at(
     if uncertain {
         return leave_if(home, store, op, &refusal.message, expected);
     }
-    let stopped = (refusal.code == "Stopped").then(|| {
-        let phase = refusal
-            .detail
-            .get_text("phase")
-            .unwrap_or_else(|| op.phase());
-        op.clone().at(phase)
-    });
     let result = (|| {
         let _store = store::lock(home, store)?;
         let record = StoreRecord::of(home, store)?;
@@ -443,12 +422,17 @@ pub(crate) fn end_refusal_at(
         if expected.is_some_and(|held| record.field(intent::FIELD) != Some(held.to_record())) {
             return Ok(());
         }
-        let target = stopped.as_ref().unwrap_or(op);
-        let next = match &stopped {
-            Some(stopped) => record.settle_op_as(stopped, "stopped", layerfs_home::disk::now_ms()),
-            None => record.without(intent::FIELD),
+        let next = if refusal.code == "Stopped" {
+            let stopped = refusal.detail.get_text("phase").map(|p| op.clone().at(p));
+            let target = stopped.as_ref().unwrap_or(op);
+            extra(
+                record.settle_op_as(target, "stopped", layerfs_home::disk::now_ms()),
+                target,
+            )
+        } else {
+            extra(record.without(intent::FIELD), op)
         };
-        extra(next, target).write(home)
+        next.write(home)
     })();
     ended_here(store, op, result)
 }
@@ -478,30 +462,25 @@ pub(crate) fn clear_last_op(home: &Path, store: &str, call: &str) -> Result<()> 
 /// was not written, and the failure is answered as [`unended`] for the
 /// caller to carry beside its own answer (B6).
 pub fn leave(home: &Path, store: &str, op: &Op, message: &str) -> Result<()> {
-    leave_if(
-        home,
-        store,
-        op,
-        message,
-        (op.name() == RESTORE).then_some(op),
-    )
+    let expected = (op.name() == RESTORE).then_some(op);
+    leave_if(home, store, op, message, expected)
 }
 
 fn leave_if(home: &Path, store: &str, op: &Op, message: &str, expected: Option<&Op>) -> Result<()> {
     let left = op.clone().as_uncertain().unowned();
     let written = replace_if(home, store, op.id(), Some(&left), None, expected);
-    match &written {
-        Ok(()) => left.log_uncertain(home, "store", store, message),
-        Err(cause) => left.log_uncertain(
-            home,
-            "store",
-            store,
-            &format!(
+    let error;
+    let message = match &written {
+        Ok(()) => message,
+        Err(cause) => {
+            error = format!(
                 "{message}; the record could not be written: {}",
                 cause.message
-            ),
-        ),
-    }
+            );
+            &error
+        }
+    };
+    left.log_uncertain(home, "store", store, message);
     written.map_err(|cause| {
         op.end_in_process();
         unended(store, op, &cause)
@@ -527,7 +506,6 @@ pub fn replace_stop(
     replace_if(home, store, id, op, stop, None)
 }
 
-#[cfg(unix)]
 pub(crate) fn replace_held(
     home: &Path,
     store: &str,

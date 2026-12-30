@@ -29,13 +29,17 @@ use crate::admin::record::leftovers::{self, Caller, Kinds, When};
 use crate::admin::record::settle::{self, Kind};
 use crate::admin::record::store::{StoreRecord, StoreRef};
 use crate::admin::route::executor::{self, Executor, Worker};
-use crate::backend::sqlite::family;
+use crate::backend::{postgresql, sqlite::family};
 use crate::Related;
+use crate::Result;
 use layerfs_home::disk::paths;
 use layerfs_home::record::intent::Op;
 use layerfs_home::record::settle::Reach;
 use layerfs_home::reply::events::{Events, PhaseUpdate, Stop};
-use layerfs_home::reply::outcome::{refused, stopped, Outcome};
+use layerfs_home::reply::outcome::{
+    busy, conflict, in_use, invalid_input, not_found, refused, stopped, unavailable, unsupported,
+    Outcome,
+};
 use layerfs_persistence::upgrade::{
     postgresql_format, sqlite_format, upgrade_postgresql, upgrade_sqlite_bound, FormatStatus,
     UpgradeError, UpgradeReport, UpgradeRequest,
@@ -46,8 +50,6 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// The worker op that upgrades a sqlite Store on that machine:
 /// `{ store, store_record, op }`; its phases go out as events.
@@ -98,6 +100,7 @@ pub fn upgrade_with(
         return Err(stopped(Some("check"), false, where_machine.as_deref()));
     }
     let stop_flag = events.stop().share();
+    let stop = Some(stop_flag.as_ref());
     let planned = StoreRecord::of(home, store)?;
     planned.admit_machine(home)?;
     let reference = planned.store_ref()?;
@@ -110,7 +113,7 @@ pub fn upgrade_with(
         kinds: Kinds::Except(Kind::InitStaged),
         ..Caller::before(related)
     };
-    leftovers::clean(home, store, caller, Some(&stop_flag))
+    leftovers::clean(home, store, caller, stop)
         .map_err(|r| stop_as(planned.sqlite_machine(), r))?;
     crate::admin::stage::stage!("store.upgrade", "BeforeAdmission", events.stopped());
     let op = Op::begin(intent::UPGRADE, "check", SdkValue::Null)?;
@@ -119,48 +122,26 @@ pub fn upgrade_with(
     let check = |record: &StoreRecord| {
         record.require_settled()?;
         if record.kind()? != planned.kind()? || record.binding() != planned.binding() {
-            return Err(refused("Conflict", "Store changed before upgrade"));
+            return Err(conflict("Store changed before upgrade"));
         }
         Ok(record.clone())
     };
     let (record, worker) = if postgres {
         (
-            crate::backend::postgresql::family::begin(
-                home,
-                store,
-                &op,
-                related,
-                Some(&stop_flag),
-                check,
-            )
-            .map_err(|r| stop_as(None, r))?,
+            postgresql::family::begin(home, store, &op, related, stop, check)
+                .map_err(|r| stop_as(None, r))?,
             None,
         )
     } else {
         let seen = StoreRecord::of(home, store)?;
         let worker = handoff::observe(home, &seen);
-        family::begin_maintenance_stoppable(
-            home,
-            store,
-            &op,
-            related,
-            worker,
-            Some(&stop_flag),
-            check,
-        )
-        .map_err(|r| stop_as(seen.sqlite_machine(), r))?
+        family::begin_maintenance_stoppable(home, store, &op, related, worker, stop, check)
+            .map_err(|r| stop_as(seen.sqlite_machine(), r))?
     };
     drop(planned);
     let where_machine = record.sqlite_machine();
-    handoff::finish_stoppable(
-        home,
-        store,
-        &op,
-        worker.as_ref(),
-        Some(related),
-        Some(&stop_flag),
-    )
-    .map_err(|r| stop_as(where_machine, r))?;
+    handoff::finish_stoppable(home, store, &op, worker.as_ref(), Some(related), stop)
+        .map_err(|r| stop_as(where_machine, r))?;
     let mut run = Run {
         home,
         store,
@@ -174,17 +155,15 @@ pub fn upgrade_with(
             worker.ready()?;
         }
         let _lease = match store_ref {
-            StoreRef::Postgres { .. } => {
-                crate::backend::postgresql::family::settle(home, &record, related, Some(&stop_flag))
-                    .map_err(|r| stop_as(None, r))?
-            }
+            StoreRef::Postgres { .. } => postgresql::family::settle(home, &record, related, stop)
+                .map_err(|r| stop_as(None, r))?,
             StoreRef::Sqlite { .. } => {
-                family::settle_stoppable(home, store, related, &run.op, Some(&stop_flag))
+                family::settle_stoppable(home, store, related, &run.op, stop)
                     .map_err(|r| stop_as(where_machine, r))?
             }
         };
         let gate = if postgres { "convert" } else { "commit" };
-        intent::advance_stop(home, store, &mut run.op, gate, Some(&stop_flag))
+        intent::advance_stop(home, store, &mut run.op, gate, stop)
             .map_err(|r| stop_as(where_machine, r))?;
         match (store_ref, executor) {
             (StoreRef::Postgres { .. }, _) => {
@@ -194,7 +173,8 @@ pub fn upgrade_with(
                     cancel: &stop_flag,
                     failpoint: None,
                 };
-                run.in_process(events, None, |phase| {
+                run.state = Dispatch::Sent;
+                in_process(store, events, None, |phase| {
                     upgrade_postgresql(&url, &schema, &request, phase)
                 })
             }
@@ -209,8 +189,9 @@ pub fn upgrade_with(
                 };
                 let binding = record
                     .binding()
-                    .ok_or_else(|| refused("InvalidInput", "Store record binding"))?;
-                run.in_process(events, record.sqlite_machine(), |phase| {
+                    .ok_or_else(|| invalid_input("Store record binding"))?;
+                run.state = Dispatch::Sent;
+                in_process(store, events, where_machine, |phase| {
                     upgrade_sqlite_bound(&path, binding, &request, phase)
                 })
             }
@@ -233,7 +214,7 @@ pub fn upgrade_with(
     // a PostgreSQL Store connected while its format was older has no
     // project records yet: the upgraded schema now lists them
     let found = match postgres {
-        true => crate::backend::postgresql::connect::record_projects(home, store).map(|_| ()),
+        true => postgresql::connect::record_projects(home, store).map(|_| ()),
         false => Ok(()),
     };
     Ok([cleaned, projects, found]
@@ -243,9 +224,9 @@ pub fn upgrade_with(
 }
 
 /// `answer` with `warning` added to its `warnings`.
-fn warned(answer: SdkValue, warning: &str) -> SdkValue {
-    let mut warnings = match answer.get("warnings") {
-        Some(SdkValue::List(items)) => items.clone(),
+fn warned(mut answer: SdkValue, warning: &str) -> SdkValue {
+    let mut warnings = match layerfs_home::reply::values::take_field(&mut answer, "warnings") {
+        Some(SdkValue::List(items)) => items,
         _ => Vec::new(),
     };
     warnings.push(SdkValue::text(warning));
@@ -327,29 +308,6 @@ impl Run<'_> {
         }
     }
 
-    fn in_process(
-        &mut self,
-        events: &mut Events<'_>,
-        where_machine: Option<&str>,
-        upgrade: impl FnOnce(&mut dyn FnMut(&'static str)) -> std::result::Result<UpgradeReport, UpgradeError>
-            + Send,
-    ) -> Outcome {
-        self.state = Dispatch::Sent;
-        let mut reached = String::from("check");
-        let report = events.run_phased_with(
-            None,
-            |tx| {
-                upgrade(&mut |phase| {
-                    let _ = tx.send(PhaseUpdate::Phase(phase.to_owned()));
-                })
-            },
-            &mut |phase| phase.clone_into(&mut reached),
-        )?;
-        report
-            .map(|report| answer(self.store, &report))
-            .map_err(|error| refusal(error, &reached, where_machine))
-    }
-
     /// A sqlite Store on another machine: one worker request, its events
     /// passed on, stopped through [`call_stoppable`].
     fn worker(
@@ -362,23 +320,39 @@ impl Run<'_> {
         if cancel.load(Ordering::SeqCst) {
             return Err(stopped(Some("check"), false, record.sqlite_machine()));
         }
-        let op = self.op.id().to_owned();
-        let request = SdkValue::map([
-            ("store", SdkValue::text(self.store)),
-            ("store_record", record.to_record().clone()),
-            ("op", SdkValue::text(&op)),
-        ]);
+        let op = self.op.id();
+        let request = worker_request(record, op);
         #[cfg(feature = "store-fault")]
         crate::admin::fault::hit(crate::admin::fault::FaultPoint::WorkerUpgrade);
         self.state = Dispatch::Sent;
         call_stoppable(
             &mut worker,
             (WORKER_OP, request),
-            (&op, "upgrade"),
+            (op, "upgrade"),
             cancel,
             &mut |event| events.event(event),
         )
     }
+}
+
+fn in_process(
+    store: &str,
+    events: &mut Events<'_>,
+    where_machine: Option<&str>,
+    upgrade: impl FnOnce(&mut dyn FnMut(&'static str)) -> std::result::Result<UpgradeReport, UpgradeError>
+        + Send,
+) -> Outcome {
+    let (report, reached) = events.run_phased(None, |tx| {
+        let mut reached = "check";
+        let report = upgrade(&mut |phase| {
+            reached = phase;
+            let _ = tx.send(PhaseUpdate::Phase(phase.to_owned()));
+        });
+        (report, reached)
+    })?;
+    report
+        .map(|report| answer(store, &report))
+        .map_err(|error| refusal(error, reached, where_machine))
 }
 
 /// Legacy pre-dispatch phases settle stopped. A run marked for recovery
@@ -405,10 +379,9 @@ pub(crate) fn recover(
             layerfs_home::disk::now_ms(),
         )))
     };
+    let current = || Ok(Some(record.clone().finish_op(op.name())));
     let by = |status: FormatStatus| match status {
-        FormatStatus::Current | FormatStatus::Newer => {
-            Ok(Some(record.clone().finish_op(op.name())))
-        }
+        FormatStatus::Current | FormatStatus::Newer => current(),
         FormatStatus::Outdated | FormatStatus::Unsupported => before(),
     };
     let cannot = |why: &str| settle::unresolved(reach, settle::busy(store, op, why));
@@ -427,13 +400,10 @@ pub(crate) fn recover(
         StoreRef::Sqlite { .. } => match executor::plan(home, store_ref) {
             Ok(Executor::Local) => match sqlite_format(&paths::store_file(home, store)) {
                 Ok(format) => by(format.status),
-                Err(error) => cannot(
-                    format!(
-                        "its format could not be read: {}",
-                        refusal(error, "commit", None).message
-                    )
-                    .as_str(),
-                ),
+                Err(error) => cannot(&format!(
+                    "its format could not be read: {}",
+                    refusal(error, "commit", None).message
+                )),
             },
             Ok(Executor::Worker(_)) if reach == Reach::Records => Ok(None),
             Ok(Executor::Worker(mut worker)) => {
@@ -446,14 +416,11 @@ pub(crate) fn recover(
                         cannot("the worker did not exclude an upgrade during its format check")
                     }
                     Ok(section) => match section.get_text("status") {
-                        Some("current" | "newer") => by(FormatStatus::Current),
-                        Some("outdated" | "unsupported") => by(FormatStatus::Outdated),
-                        other => cannot(
-                            format!(
+                        Some("current" | "newer") => current(),
+                        Some("outdated" | "unsupported") => before(),
+                        other => cannot(&format!(
                             "its machine's worker answered no format status it names ({other:?})"
-                        )
-                            .as_str(),
-                        ),
+                        )),
                     },
                     Err(refusal) => settle::unresolved(reach, refusal),
                 }
@@ -486,10 +453,9 @@ pub(crate) fn call_stoppable(
             }
         })
         .map_err(|error| {
-            refused(
-                "Unavailable",
-                format!("the {what}'s cancel sender did not start ({error}); no {what} request was sent"),
-            )
+            unavailable(format!(
+                "the {what}'s cancel sender did not start ({error}); no {what} request was sent"
+            ))
         })?;
     let mut watch = Watch {
         signal,
@@ -549,10 +515,10 @@ pub fn postgresql_schema(record: &StoreRecord) -> Result<String> {
         StoreRef::Sqlite { .. } => None,
     };
     schema.ok_or_else(|| {
-        refused(
-            "InvalidInput",
-            format!("Store {} records no PostgreSQL schema", record.name()),
-        )
+        invalid_input(format!(
+            "Store {} records no PostgreSQL schema",
+            record.name()
+        ))
     })
 }
 
@@ -574,9 +540,9 @@ fn answer(store: &str, report: &UpgradeReport) -> SdkValue {
 /// and a server that did not answer is `Failed`, as before #1287.
 fn refusal(error: UpgradeError, phase: &str, where_machine: Option<&str>) -> SdkRefusal {
     match error {
-        UpgradeError::InUse(message) => refused("InUse", message),
-        UpgradeError::Busy(message) => refused("Busy", message),
-        UpgradeError::Unsupported(message) => refused("Unsupported", message),
+        UpgradeError::InUse(message) => in_use(message),
+        UpgradeError::Busy(message) => busy(message),
+        UpgradeError::Unsupported(message) => unsupported(message),
         UpgradeError::Failed(message) | UpgradeError::Unreachable(message) => {
             refused("Failed", message)
         }
@@ -601,10 +567,7 @@ impl Running {
     pub fn register(op: &str) -> Result<Self> {
         let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
         if running.contains_key(op) {
-            return Err(refused(
-                "Busy",
-                format!("upgrade {op} is running on this machine"),
-            ));
+            return Err(busy(format!("upgrade {op} is running on this machine")));
         }
         let flag = Arc::new(AtomicBool::new(false));
         running.insert(op.to_owned(), flag.clone());
@@ -632,6 +595,45 @@ impl Drop for Running {
     }
 }
 
+pub(super) fn worker_request(record: &StoreRecord, op: &str) -> SdkValue {
+    SdkValue::map([
+        ("store", SdkValue::text(record.name())),
+        ("store_record", record.to_record().clone()),
+        ("op", SdkValue::text(op)),
+    ])
+}
+
+pub(super) fn worker_store<'a>(args: &'a SdkValue, call: &str) -> Result<&'a str> {
+    let store = args
+        .get_text("store")
+        .ok_or_else(|| invalid_input(format!("{call} names its Store")))?;
+    layerfs_home::names::StoreName::parse(store)?;
+    Ok(store)
+}
+
+pub(super) fn worker_record(args: &SdkValue, store: &str, call: &str) -> Result<StoreRecord> {
+    let fields = args
+        .get("store_record")
+        .ok_or_else(|| invalid_input(format!("{call} sends the Store's record")))?;
+    let record = StoreRecord::from_record(store, fields.clone());
+    match record.store_ref()? {
+        StoreRef::Sqlite { .. } => Ok(record),
+        StoreRef::Postgres { .. } => Err(invalid_input(format!(
+            "Store {store} is not a sqlite Store"
+        ))),
+    }
+}
+
+pub(super) fn worker_file(root: &Path, store: &str) -> Result<std::path::PathBuf> {
+    let file = paths::store_file(root, store);
+    if !file.is_file() {
+        return Err(not_found(format!(
+            "no file of Store {store} is on this machine"
+        )));
+    }
+    Ok(file)
+}
+
 /// The worker's side of `store.upgrade`: `{ store, store_record, op }`,
 /// the Store file under the worker's `root`, never a path the caller
 /// sends. It closes the worker's own open copy, is refused `InUse` while
@@ -645,37 +647,18 @@ pub fn in_worker(
     args: &SdkValue,
     events: &mut dyn FnMut(SdkValue) -> std::result::Result<(), SdkRefusal>,
 ) -> Outcome {
-    let store = args
-        .get_text("store")
-        .ok_or_else(|| refused("InvalidInput", "store.upgrade names its Store"))?;
-    layerfs_home::names::StoreName::parse(store)?;
+    let store = worker_store(args, "store.upgrade")?;
     let op = args
         .get_text("op")
-        .ok_or_else(|| refused("InvalidInput", "store.upgrade names its op"))?;
-    let fields = args
-        .get("store_record")
-        .cloned()
-        .ok_or_else(|| refused("InvalidInput", "store.upgrade sends the Store's record"))?;
-    let record = StoreRecord::from_record(store, fields);
-    if !matches!(record.store_ref()?, StoreRef::Sqlite { .. }) {
-        return Err(refused(
-            "InvalidInput",
-            format!("Store {store} is not a sqlite Store"),
-        ));
-    }
+        .ok_or_else(|| invalid_input("store.upgrade names its op"))?;
+    let record = worker_record(args, store, "store.upgrade")?;
     let binding = record
         .binding()
-        .ok_or_else(|| refused("InvalidInput", "Store record binding"))?;
+        .ok_or_else(|| invalid_input("Store record binding"))?;
     // The caller can die while the worker still owns the SQLite transaction.
     // Keep file steps out through engine close, even when progress delivery fails.
     let _step = crate::backend::sqlite::step_run::take_step_lock(root, store, Duration::ZERO)?;
-    let file = paths::store_file(root, store);
-    if !file.is_file() {
-        return Err(refused(
-            "NotFound",
-            format!("no file of Store {store} is on this machine"),
-        ));
-    }
+    let file = worker_file(root, store)?;
     crate::admin::open::close::close(&file)?;
     let _users = lease::exclusive(root, store, lease::Access::Upgrade(upgrade_receipt(op)))?;
     crate::admin::maintenance::compact::refuse_while_running(&file, store)?;
@@ -689,19 +672,9 @@ pub fn in_worker(
         cancel: running.flag(),
         failpoint: crash_failpoint(),
     };
-    let (report, current_phase) = events.run_phased(None, |tx| {
-        let mut current_phase = String::from("check");
-        let report = upgrade_sqlite_bound(&file, binding, &request, &mut |phase| {
-            current_phase.clear();
-            current_phase.push_str(phase);
-            let _ = tx.send(PhaseUpdate::Phase(phase.to_owned()));
-        });
-        (report, current_phase)
-    })?;
-    let where_machine = record.sqlite_machine().map(str::to_owned);
-    report
-        .map(|report| answer(store, &report))
-        .map_err(|error| refusal(error, &current_phase, where_machine.as_deref()))
+    in_process(store, &mut events, record.sqlite_machine(), |phase| {
+        upgrade_sqlite_bound(&file, binding, &request, phase)
+    })
 }
 
 /// The worker's `store.cancel { op }`: sets the running upgrade's flag and
@@ -710,14 +683,11 @@ pub fn in_worker(
 pub fn cancel_in_worker(args: &SdkValue) -> Outcome {
     let op = args
         .get_text("op")
-        .ok_or_else(|| refused("InvalidInput", "store.cancel names its op"))?;
+        .ok_or_else(|| invalid_input("store.cancel names its op"))?;
     let running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-    let flag = running.get(op).ok_or_else(|| {
-        refused(
-            "NotFound",
-            format!("no upgrade {op} is running on this machine"),
-        )
-    })?;
+    let flag = running
+        .get(op)
+        .ok_or_else(|| not_found(format!("no upgrade {op} is running on this machine")))?;
     flag.store(true, Ordering::SeqCst);
     Ok(SdkValue::Map(Vec::new()))
 }
@@ -730,10 +700,7 @@ fn upgrade_receipt(op: &str) -> [u8; 32] {
 /// The worker's `store.format { store }`: the format section of the file
 /// under the worker's `root` (`crate::admin::status::formats`), read from its header.
 pub fn format_in_worker(root: &Path, args: &SdkValue) -> Outcome {
-    let store = args
-        .get_text("store")
-        .ok_or_else(|| refused("InvalidInput", "store.format names its Store"))?;
-    layerfs_home::names::StoreName::parse(store)?;
+    let store = worker_store(args, FORMAT_OP)?;
     use crate::admin::status::formats;
     let file = paths::store_file(root, store);
     if !file.is_file() {
@@ -752,7 +719,7 @@ pub fn format_in_worker(root: &Path, args: &SdkValue) -> Outcome {
         if !matches!(section.get_text("status"), Some("current" | "newer"))
             && guard.remembered()? != Some(upgrade_receipt(op))
         {
-            return Err(refused("Busy", "the worker has not seen this upgrade"));
+            return Err(busy("the worker has not seen this upgrade"));
         }
         Ok(layerfs_home::disk::with_field(
             section,

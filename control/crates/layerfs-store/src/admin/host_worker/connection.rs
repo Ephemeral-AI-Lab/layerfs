@@ -2,7 +2,7 @@
 //! its operation and the answer, within absolute deadlines. A PostgreSQL
 //! request goes to the PostgreSQL queue and a streamed write to the write
 //! queue; the guest worker's connections are `layerfs-api`'s.
-use layerfs_home::reply::outcome::refused;
+use layerfs_home::reply::outcome::{failed, invalid_input, refused, unavailable};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::time::{Duration, Instant};
 
@@ -156,19 +156,13 @@ fn answer_host_request(
     let outcome = match refusal {
         Some(refusal) => Err(refusal),
         None => match (request.get_text("op"), request.get("args")) {
-            _ if request.get_text("generation") != Some(server.hello.generation.as_str()) => {
-                Err(refused(
-                    "Unavailable",
-                    "the request names another host worker generation",
-                ))
-            }
+            _ if request.get_text("generation") != Some(server.hello.generation.as_str()) => Err(
+                unavailable("the request names another host worker generation"),
+            ),
             (Some(op), Some(args @ SdkValue::Map(_))) => {
                 server.dispatch(management, op, args, admitted)
             }
-            _ => Err(refused(
-                "InvalidInput",
-                "the host request needs op and args",
-            )),
+            _ => Err(invalid_input("the host request needs op and args")),
         },
     };
     reply(socket, request_id, traced, outcome).is_ok()
@@ -234,10 +228,9 @@ fn held_write(
             traced: request.get_bool("trace_step"),
             postgresql,
         }),
-        Err(error) => Err(refused(
-            "Failed",
-            format!("cannot hold the write's connection: {error}; nothing was committed"),
-        )),
+        Err(error) => Err(failed(format_args!(
+            "cannot hold the write's connection: {error}; nothing was committed"
+        ))),
     })
 }
 

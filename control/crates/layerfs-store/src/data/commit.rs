@@ -2,6 +2,7 @@
 //! translated to the Store method that does it, its answer the call's full
 //! map (the keys of its long form; the dispatcher shapes it). A paged call's
 //! cursor carries its filters and the Commits it pinned.
+use super::page::{items, text};
 use crate::admin::route::methods::{next_fields, on_project, StoreOp};
 use layerfs_home::reply::cursor;
 use layerfs_home::reply::events::Events;
@@ -84,17 +85,6 @@ pub struct DiffPage {
 /// The calls the cursors belong to.
 const LIST: &str = "commit.list";
 const DIFF: &str = "commit.diff";
-
-fn text(value: &Option<String>) -> SdkValue {
-    value.clone().map_or(SdkValue::Null, SdkValue::Text)
-}
-
-fn items(value: &SdkValue, each: impl Fn(&SdkValue) -> SdkValue) -> SdkValue {
-    match value.get("items") {
-        Some(SdkValue::List(items)) => SdkValue::List(items.iter().map(each).collect()),
-        _ => SdkValue::List(Vec::new()),
-    }
-}
 
 /// `commit.list`: one page of a Branch's Commits, newest first; on main,
 /// its publications. The cursor carries `--at` as given and the Commit the

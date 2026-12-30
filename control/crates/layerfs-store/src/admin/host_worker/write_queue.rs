@@ -37,7 +37,7 @@
 //! Store's close never do.
 use super::server::{log, HostServer};
 use crate::backend::postgresql::pool::Reservation;
-use layerfs_home::reply::outcome::{refused, Outcome};
+use layerfs_home::reply::outcome::{unavailable, Outcome};
 use layerfs_machine::route::StreamReader;
 #[cfg(doc)]
 use layerfs_machine::route::HOST_HELD_WRITES;
@@ -157,8 +157,7 @@ impl HostServer {
         let mut activity = self.lock();
         if activity.draining {
             drop(activity);
-            let mut refusal = refused(
-                "Unavailable",
+            let mut refusal = unavailable(
                 "the host worker is draining; the write was not run and nothing was committed",
             );
             refusal.detail = SdkValue::map([
@@ -311,8 +310,7 @@ impl HostServer {
         // a single-change write has no input to ask for
         let streamed = matches!(held.args.get_text("body"), Some("content" | "changes"));
         if streamed && !super::connection::go(&held.stream, &held.request_id) {
-            return Err(refused(
-                "Unavailable",
+            return Err(unavailable(
                 "the write's caller was gone before its input was sent; nothing was committed",
             ));
         }

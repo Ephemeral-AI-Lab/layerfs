@@ -7,12 +7,11 @@
 //! into the address a call dials, only when it dials.
 use super::address::with_login;
 use crate::admin::record::store::StoreRecord;
-use layerfs_home::reply::outcome::{refused, shell_word, with_fix};
+use crate::Result;
+use layerfs_home::reply::outcome::{failed, invalid_input, shell_word, with_fix};
 use layerfs_home::secret::saved::{read_secret, remove_secret, save_secret};
-use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_protocol::sdk::SdkValue;
 use std::path::Path;
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// The secret kind a Store's password is kept as.
 pub const KIND: &str = "login";
@@ -109,17 +108,13 @@ pub fn dial(record: &StoreRecord, url: &str) -> Result<String> {
 pub(crate) fn saved(record: &StoreRecord) -> Result<Saved> {
     let name = record.name();
     let home = record.home().ok_or_else(|| {
-        refused(
-            "Failed",
-            format!("PostgreSQL Store {name}'s record was not read from a home; its login cannot be read"),
-        )
+        failed(format_args!(
+            "PostgreSQL Store {name}'s record was not read from a home; its login cannot be read"
+        ))
     })?;
     let Some(saved) = read(home, name)? else {
         let message = format!("PostgreSQL Store {name}'s password is not saved in this home");
-        return Err(with_fix(
-            refused("InvalidInput", message),
-            password_fix(record),
-        ));
+        return Err(with_fix(invalid_input(message), password_fix(record)));
     };
     Ok(saved)
 }
