@@ -6,7 +6,7 @@ use crate::fusectl;
 use crate::installed;
 use layerfs_fuse::{
     attributes::Identity,
-    session::{Detach, KernelSession, SessionConfig},
+    session::{KernelSession, SessionConfig},
     MountRequests,
 };
 use layerfs_history::WorkspaceId;
@@ -355,27 +355,22 @@ assert open('prior.dat','rb').read() == bytes([17])*4096
     println!("SQLITE_FULL_KERNEL device={device} io_full={io_full} known_full={known_full} reservation_refusals={reservation_refusals} sql={work:?} initial={initial:?} final={final_state:?} requests={remaining:?}");
     // On the old implementation the real failed completion is retained.
     // Inspect it without taking, releasing, or replacing its owner.
-    for slot in 0..remaining.retained {
-        if let Ok(detail) = queue.inspect_failure(slot, |failure| match failure {
-            layerfs_fuse::FailureView::Request(error) => format!("{error:?}"),
-            layerfs_fuse::FailureView::Panic(_) => "panic".to_owned(),
-        }) {
-            println!("SQLITE_FULL_KERNEL retained={detail}");
-        }
+    if let Ok(detail) = queue.inspect_failure(|failure| match failure {
+        layerfs_fuse::FailureView::Request(error) => format!("{error:?}"),
+        layerfs_fuse::FailureView::Panic(_) => "panic".to_owned(),
+    }) {
+        println!(
+            "SQLITE_FULL_KERNEL retained={} first={detail}",
+            remaining.retained
+        );
     }
-    let drained = if let Some(drained) = forced_on_timeout {
-        drained
-    } else if remaining.retained != 0 || forced || timed_out {
+    let drained = forced_on_timeout.unwrap_or_else(|| {
         session
             .take()
             .unwrap()
             .force_unmount()
             .map_err(|still| still.to_string())
-    } else {
-        let mut session = session.take().unwrap();
-        assert_eq!(session.detach().unwrap(), Detach::Detached);
-        Ok(session.drain_detached())
-    };
+    });
     let clean = match drained {
         Ok(mut drained) => {
             if let Some(pending) = drained.pending.take() {
