@@ -358,8 +358,21 @@ is, against the node the private Workspace bound to
 must be an ancestor of that node (`NotInHistory` otherwise), resolved before
 any change. Each change records the paths it changes (a folder that `rm`
 removes recursively, `mv` moves away or `cp` copies onto, with everything
-under it); after the last change those paths are looked up in the bound
-tree and the Commit's tree, each through the project's markers at its own
+under it). The guard tracks shared files throughout the call, including
+unified patches. An applied write or attribute change to a multiply linked
+regular file records its serial so the guard covers its other visible names.
+Deleting a name and adding a new file there leaves the original file alone.
+The first 64 distinct serials stay in memory. The private overlay indexes
+any more under a separate operation owner, using the copy map's key format.
+The guard takes one window of up to 64 serials at a time and checks recent
+binding hints against the bound tree, following parents to the root. Up to
+256 names, including parents, can be checked together. With incomplete or
+excess hints the guard walks directory pages for that window and compares
+each visible name as it arrives. The walk must account for every reference
+declared at the bound head. Only differing paths survive a window for the
+sorted, duplicate-free conflict answer.
+After the last change the guard compares the paths in the bound tree and
+the Commit's tree, each through the project's markers at its own
 node's serial, and any that differs (kind, content or metadata; a folder
 walked serial by serial while its listings are one object) refuses the call
 `Conflict` with `reason` `changed` and the paths as `conflicts`. A path absent

@@ -3,8 +3,10 @@ use crate::lookup as args;
 use crate::store::{BoundWorkspace, StoreOperation};
 use layerfs_content::filesystem::PathName;
 use layerfs_content::object::inode_leaf::InodeKind;
+use layerfs_overlay::IndexedOperationRecordScope;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_vfs::{Operation, Outcome, OverlayJobs, SourceView, Time, ViewStat, WorkspaceError};
+use std::collections::BTreeSet;
 pub type Result<T> = std::result::Result<T, SdkRefusal>;
 pub struct Mutation<'a> {
     pub workspace: &'a BoundWorkspace,
@@ -14,6 +16,10 @@ pub struct Mutation<'a> {
     serials: (u64, u64),
     pub(super) parent_floor: Option<&'a str>,
     pub(super) create_parents: bool,
+    /// Track shared files updated in place across the whole guarded call.
+    pub(super) guard_links: bool,
+    pub(super) linked: BTreeSet<u64>,
+    pub(super) overflow: Option<IndexedOperationRecordScope>,
 }
 /// A name of the caller's `path`; one the name grammar refuses (a `\` or
 /// more than 255 bytes) is invalid input, as on the read route.
@@ -159,9 +165,51 @@ impl<'a> Mutation<'a> {
             serials: (0, 0),
             parent_floor: None,
             create_parents: false,
+            guard_links: false,
+            linked: BTreeSet::new(),
+            overflow: None,
         })
     }
+    /// Keep the first serial window local. Index further serials in the
+    /// private overlay, using the copy map with its own owner and identity
+    /// values. Repeated pieces of one streamed write need only one record.
+    fn track_link(&mut self, serial: u64) -> Result<()> {
+        if self.linked.len() < super::guard::SERIALS {
+            self.linked.insert(serial);
+            return Ok(());
+        }
+        if self.linked.contains(&serial) {
+            return Ok(());
+        }
+        let scope = match self.overflow {
+            Some(scope) => scope,
+            None => {
+                let owner = self
+                    .op
+                    .overlay()
+                    .acquire_operation(self.workspace.route(), 1)
+                    .map_err(args::failed)?;
+                let scope = IndexedOperationRecordScope {
+                    owner,
+                    file_scope: 0,
+                };
+                self.overflow = Some(scope);
+                scope
+            }
+        };
+        if self.copied(scope, serial)?.is_none() {
+            self.remember(scope, serial, serial)?;
+        }
+        Ok(())
+    }
+
     pub fn finish(self) -> Result<()> {
+        if let Some(scope) = self.overflow {
+            self.op
+                .overlay()
+                .release_operation(self.workspace.route(), scope.owner)
+                .map_err(args::failed)?;
+        }
         self.op
             .overlay()
             .release_base_source(self.workspace.route(), self.view.source())
@@ -177,6 +225,11 @@ impl<'a> Mutation<'a> {
         Ok(value)
     }
     pub fn apply(&mut self, operation: Operation) -> Result<Option<ViewStat>> {
+        let in_place = self.guard_links
+            && matches!(
+                operation,
+                Operation::Write { .. } | Operation::SetAttributes { .. }
+            );
         let serial = if operation.creates() {
             Some(self.serial()?)
         } else {
@@ -198,6 +251,11 @@ impl<'a> Mutation<'a> {
                         .overlay()
                         .reply_attempted(publication)
                         .map_err(args::failed)?;
+                    if let Some(file) = stat.as_ref().filter(|s| {
+                        in_place && s.kind == InodeKind::RegularFile && s.namespace_refs > 1
+                    }) {
+                        self.track_link(file.serial)?;
+                    }
                     return Ok(stat);
                 }
                 Some(Outcome::Unchanged { stat }) => return Ok(stat),

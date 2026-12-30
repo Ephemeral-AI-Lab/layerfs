@@ -494,7 +494,9 @@ fn change(
             .flatten()
             .map(|frontier| Visibility::refusal(path, frontier)))
     };
+    let guarded = since.is_some_and(|since| since.root != base.effective_root);
     let mut mutation = Mutation::new(workspace)?;
+    mutation.guard_links = guarded;
     mutation.parent_floor = options.parent_floor;
     mutation.create_parents = options.create_parents;
     let (mut result, mut replaced) = (Ok(()), 0u64);
@@ -502,7 +504,6 @@ fn change(
     let mut sources = Sources::default();
     // Listed changes own their paths until the end of the call. Only
     // streamed records expire before the guard compares the snapshots.
-    let guarded = since.is_some_and(|since| since.root != base.effective_root);
     let mut changed = Vec::new();
     for index in 0.. {
         // #818 W6: the next window of changes is planned before its first
@@ -634,6 +635,10 @@ fn change(
             head,
             visibility: &visibility,
             head_root: base.effective_root,
+            linked: &mutation.linked,
+            overflow: mutation
+                .overflow
+                .map(|scope| (mutation.op.overlay(), scope)),
         };
         if let Changes::Listed(listed) = changes {
             if guarded {

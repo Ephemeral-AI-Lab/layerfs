@@ -14,17 +14,20 @@
 //! `create` path is not refused.
 use super::run::Change;
 use crate::filesystem::root;
-use crate::filesystem::tree::visibility::Visibility;
+use crate::filesystem::tree::{visibility::Visibility, walk};
 use crate::lookup::{self as args, node_text, refuse};
 use crate::store::{Store, StorePorts};
 use layerfs_content::compare::tree::{same_inode, same_metadata};
+use layerfs_content::compare::{checked_bindings, Bindings, Memo};
 use layerfs_content::filesystem::tree::attribute::AttributeReadWork;
 use layerfs_content::filesystem::tree::entries::{list_directory, EntryFacts, TreeTable};
-use layerfs_content::filesystem::FilesystemRootId;
+use layerfs_content::filesystem::{FilesystemRootId, PathName};
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
-use layerfs_content::ObjectId;
-use layerfs_history::{LayerStackRecord, NodeId};
+use layerfs_content::{AuthenticatedObjects, ObjectId};
+use layerfs_history::{LayerStackRecord, NodeId, RecentBindings};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_vfs::OverlayOperationRecords;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
@@ -33,6 +36,8 @@ type Result<T> = std::result::Result<T, SdkRefusal>;
 const NAMED: usize = 10;
 /// Child serials one inode read takes while folders are compared.
 const WINDOW: usize = 256;
+/// One operation-record key page, including when no spill is needed.
+pub(super) const SERIALS: usize = 64;
 
 /// The Commit `unchanged_since` names, resolved before any change.
 pub struct Since {
@@ -139,6 +144,185 @@ pub struct Sides<'a> {
     pub visibility: &'a Visibility,
     /// The head's root.
     pub head_root: ObjectId,
+    /// Shared files updated in place by the call.
+    pub linked: &'a BTreeSet<u64>,
+    /// Further serials in the private overlay, sealed before this comparison.
+    pub overflow: Option<(
+        &'a crate::OwnerClient,
+        layerfs_overlay::IndexedOperationRecordScope,
+    )>,
+}
+
+impl Sides<'_> {
+    /// A page is owned by the caller, so no overlay lock covers a Store read.
+    fn windows(&self, mut visit: impl FnMut(&BTreeSet<u64>) -> Result<()>) -> Result<()> {
+        debug_assert!(self.linked.len() <= SERIALS);
+        visit(self.linked)?;
+        let Some((overlay, scope)) = self.overflow else {
+            return Ok(());
+        };
+        let kind = super::recursive::link_key(0).kind;
+        let mut after = None;
+        loop {
+            let keys = overlay
+                .operation_record_keys_after(scope, kind, after)
+                .map_err(super::mutation::failure)?
+                .value;
+            if keys.is_empty() {
+                return Ok(());
+            }
+            debug_assert!(keys.len() <= SERIALS);
+            after = keys.last().copied();
+            let mut ids = BTreeSet::new();
+            for key in &keys {
+                ids.insert(u64::from_be_bytes(
+                    key[..8].try_into().map_err(args::failed)?,
+                ));
+            }
+            visit(&ids)?;
+            if keys.len() < SERIALS {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Find the shared files and their ancestors at the bound head. Recent names are hints only.
+/// Keep at most one window of names across all levels. An incomplete or
+/// larger set takes the streaming walk instead.
+fn linked_bindings(
+    store: &Store,
+    sides: &Sides<'_>,
+    reader: &dyn AuthenticatedObjects,
+) -> Result<Option<Bindings>> {
+    let mut budget = WINDOW;
+    let root = sides.head.root_serial();
+    let mut known = Bindings::new();
+    let mut wanted = sides.linked.clone();
+    while !wanted.is_empty() {
+        let ids: Vec<_> = wanted.iter().copied().collect();
+        let mut hints = store
+            .published(|history| history.recent_bindings(&ids, &mut RecentBindings::default()))
+            .map_err(args::published)?;
+        let Some(left) = budget.checked_sub(hints.values().map(Vec::len).sum()) else {
+            return Ok(None);
+        };
+        budget = left;
+        let recorded = ids.into_iter().map(|id| {
+            let names = hints
+                .remove(&id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|row| Some((row.parent, PathName::from_bytes(&row.name).ok()?)));
+            (id, names.collect())
+        });
+        let (found, left) =
+            checked_bindings(reader, sides.head, recorded.collect()).map_err(args::content)?;
+        if !left.is_empty() {
+            return Ok(None);
+        }
+        wanted = found
+            .values()
+            .flatten()
+            .map(|(parent, _)| *parent)
+            .filter(|p| *p != root && !known.contains_key(p) && !found.contains_key(p))
+            .collect();
+        known.extend(found);
+    }
+    Ok(Some(known))
+}
+
+/// Add a window of visible names unless the snapshots prove them equal.
+/// False means the caller must stream the names from the bound tree.
+fn linked_paths(
+    store: &Store,
+    sides: &Sides<'_>,
+    reader: &dyn AuthenticatedObjects,
+    then: &TreeTable,
+    paths: &mut Vec<String>,
+) -> Result<bool> {
+    let root = sides.head.root_serial();
+    let Some(known) = linked_bindings(store, sides, reader)? else {
+        return Ok(false);
+    };
+    // Check each shared file once in this window. A match needs
+    // the same bindings all the way to the root, including moved folders.
+    // Anything less goes through the ordinary path comparison below.
+    let files: Vec<_> = sides.linked.iter().copied().collect();
+    let unchanged = root == then.root_serial()
+        && sides.head.values(reader, &files).map_err(args::content)?
+            == then.values(reader, &files).map_err(args::content)?
+        && {
+            let (before, _) =
+                checked_bindings(reader, then, known.clone()).map_err(args::content)?;
+            before == known
+        };
+    for serial in sides.linked {
+        for (parent, name) in &known[serial] {
+            let mut names = vec![name.as_str()];
+            let mut at = *parent;
+            while at != root {
+                let [(above, folder)] = known[&at].as_slice() else {
+                    return Err(args::failed("expected one parent directory binding"));
+                };
+                if names.len() > known.len() {
+                    return Err(args::failed("cycle in directory bindings"));
+                }
+                names.push(folder.as_str());
+                at = *above;
+            }
+            names.reverse();
+            let path = format!("/{}", names.join("/"));
+            let frontier = sides.visibility.hidden_at(&path, 0);
+            if (!unchanged || frontier.is_some())
+                && frontier.is_none_or(|f| f < sides.visibility.serial())
+            {
+                paths.push(path);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Count references at the bound head before walking. A file made in this
+/// call has no entry there. For a saved file, exhausting the namespace with
+/// outstanding references is an invalid tree, even if no name was seen.
+fn walk_links(
+    reader: &dyn AuthenticatedObjects,
+    bound: &root::Snap,
+    linked: &BTreeSet<u64>,
+    mut visit: impl FnMut(&str, EntryFacts) -> Result<()>,
+) -> Result<()> {
+    let ids: Vec<_> = linked.iter().copied().collect();
+    let values = bound.tree.values(reader, &ids).map_err(args::content)?;
+    let mut left: BTreeMap<_, _> = ids
+        .into_iter()
+        .zip(values)
+        .filter_map(|(id, value)| Some((id, value?.namespace_ref_count)))
+        .collect();
+    debug_assert!(left.len() <= SERIALS);
+    if left.is_empty() {
+        return Ok(());
+    }
+    let invalid = || {
+        args::content(layerfs_content::ContentError::InvalidRecord(
+            "inode reference count",
+        ))
+    };
+    walk::walk_within(reader, bound, "/", None, |path, entry| {
+        if let Some(count) = left.get_mut(&entry.serial) {
+            *count = count.checked_sub(1).ok_or_else(invalid)?;
+            if *count == 0 {
+                left.remove(&entry.serial);
+            }
+            visit(path, entry)?;
+        }
+        Ok(!left.is_empty())
+    })?;
+    if !left.is_empty() {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 /// Refuses `Conflict` when a path of `paths` differs at the head (`sides`)
@@ -154,6 +338,15 @@ pub fn unchanged(
     if since.root == sides.head_root || paths.is_empty() {
         return Ok(());
     }
+    let memo;
+    let reader: &dyn AuthenticatedObjects = if sides.linked.is_empty() {
+        sides.reader
+    } else {
+        memo = Memo::new(sides.reader);
+        &memo
+    };
+    let then = TreeTable::open(reader, FilesystemRootId(since.root)).map_err(args::content)?;
+    let serial = Visibility::node_serial(store, since.node)?;
     paths.sort_unstable();
     // one row per path, deep when any change of it was
     paths.dedup_by(|later, kept| {
@@ -161,9 +354,6 @@ pub fn unchanged(
         kept.1 |= same && later.1;
         same
     });
-    let then =
-        TreeTable::open(sides.reader, FilesystemRootId(since.root)).map_err(args::content)?;
-    let serial = Visibility::node_serial(store, since.node)?;
     let mut differing = Vec::new();
     // Only reuse a parent in the same immutable tree. Resolve each path in
     // order so a later lookup cannot mask an earlier comparison failure.
@@ -172,17 +362,56 @@ pub fn unchanged(
         // A single marker frontier governs both snapshots. Still resolve
         // hidden paths so corruption wins over a later comparison failure.
         let frontier = sides.visibility.hidden_at(path, 0);
-        let [now, before] =
-            root::find_siblings(sides.reader, [sides.head, &then], path, &mut parents)?;
+        let [now, before] = root::find_siblings(reader, [sides.head, &then], path, &mut parents)?;
         let now = now.filter(|_| frontier.is_none_or(|f| f < sides.visibility.serial()));
         let before = before.filter(|_| frontier.is_none_or(|f| f < serial));
-        if !same(sides.reader, sides.head, &then, now, before, *deep)? {
-            differing.push(path.as_ref());
+        if !same(reader, sides.head, &then, now, before, *deep)? {
+            differing.push(std::borrow::Cow::Borrowed(path.as_ref()));
         }
+    }
+    if !sides.linked.is_empty() {
+        let bound = root::Snap {
+            kind: root::Kind::Branch,
+            label: branch.to_owned(),
+            node: head,
+            root: sides.head_root,
+            tree: *sides.head,
+            serial: sides.visibility.serial(),
+        };
+        sides.windows(|linked| {
+            let window = Sides {
+                linked,
+                overflow: None,
+                ..*sides
+            };
+            let mut names = Vec::new();
+            let mut compare = |path: &str, entry: EntryFacts| {
+                let frontier = sides.visibility.hidden_at(path, 0);
+                if frontier.is_none_or(|f| f < bound.serial) {
+                    let before = root::find(reader, &then, path)?
+                        .filter(|_| frontier.is_none_or(|f| f < serial));
+                    if !same(reader, sides.head, &then, Some(entry), before, false)? {
+                        differing.push(std::borrow::Cow::Owned(path.to_owned()));
+                    }
+                }
+                Ok(())
+            };
+            if linked_paths(store, &window, reader, &then, &mut names)? {
+                for path in names {
+                    compare(&path, root::existing(reader, &bound, &path)?)?;
+                }
+                Ok(())
+            } else {
+                walk_links(reader, &bound, linked, compare)
+            }
+        })?;
+        differing.sort_unstable();
+        differing.dedup();
     }
     if differing.is_empty() {
         return Ok(());
     }
+    let differing: Vec<_> = differing.iter().map(|path| path.as_ref()).collect();
     let message = format!(
         "{} changed on Branch {branch} since {}: {}; nothing was committed",
         match differing.len() {
@@ -206,7 +435,7 @@ pub fn unchanged(
 /// changed only by what is in it is the same unless `deep`, which compares
 /// everything under it too.
 fn same(
-    reader: &StorePorts,
+    reader: &dyn AuthenticatedObjects,
     now: &TreeTable,
     then: &TreeTable,
     left: Option<EntryFacts>,
