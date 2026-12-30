@@ -1,3 +1,5 @@
+// These tests use the Unix administration and worker APIs.
+#![cfg(unix)]
 mod connect_leftover;
 mod dead_compaction;
 mod held_sessions;

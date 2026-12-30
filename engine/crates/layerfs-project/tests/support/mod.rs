@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+#[cfg(unix)]
 use layerfs_content::{
     filesystem::tree::attribute::read::{read_portable, AttributeReadWork},
     read_all, FilesystemRead, LogicalPath,
@@ -13,7 +14,6 @@ use layerfs_telemetry::timer::Timing;
 use std::{
     collections::BTreeMap,
     fs,
-    os::unix::fs::MetadataExt,
     path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -92,12 +92,14 @@ impl Fixture {
         .0
         .unwrap()
     }
+    #[cfg(unix)]
     pub fn verify_namespace(
         &self,
         storage: &Storage,
         history: &dyn HistoryCatalog,
         initialized: &Initialized,
     ) {
+        use std::os::unix::fs::MetadataExt;
         let reader = storage.reader().unwrap();
         let root = initialized.root;
         let stack = history.layer_stack(initialized.stack.id).unwrap().unwrap();

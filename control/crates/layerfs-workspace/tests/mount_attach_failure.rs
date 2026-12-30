@@ -8,6 +8,8 @@
 //!
 //! Nothing runs: a stand-in daemon answers Hello, binds, and answers the
 //! Attach and the Unmount as each case says, recording what it was sent.
+// Requires the Unix Sandbox registry and daemon discovery route.
+#![cfg(unix)]
 use layerfs_content::ObjectId;
 use layerfs_history::{
     BranchId, BranchRecord, BranchSnapshot, HistoryName, LayerId, LayerStackId, WorkspaceId,

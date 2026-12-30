@@ -1,3 +1,5 @@
+// Exercises the Unix backup and bucket transports.
+#![cfg(unix)]
 mod doctor_connection;
 mod doctor_deadline;
 mod folder_pieces;

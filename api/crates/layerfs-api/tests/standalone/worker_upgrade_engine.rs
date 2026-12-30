@@ -5,6 +5,8 @@
 //! here fails; they run at integration. The SQLite files of other formats
 //! for the `format` display (M) are copies of a current Store whose header
 //! `user_version` is rewritten: a display test, never an upgrade test.
+// Exercises the Unix worker server and its Store operations.
+#![cfg(unix)]
 #[path = "../support/postgres_url.rs"]
 mod postgres_url;
 #[path = "../support/root.rs"]

@@ -5,6 +5,8 @@
 //! `edit --replace-all`, `rm --recursive`, `apply` with the
 //! single calls' field names, and cursor pages that carry their filters
 //! and the Commit their first page read. Store calls: Linux only.
+// The Windows NFS controller exposes Workspace I/O, not the file call family.
+#![cfg(unix)]
 #[path = "../support/root.rs"]
 mod root;
 use layerfs_api::home;

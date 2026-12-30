@@ -6,13 +6,18 @@
 //! is the same.
 #[path = "../support/root.rs"]
 mod root;
+#[cfg(unix)]
 use layerfs_home::log::trace;
 use layerfs_machine::route::{
     self, read_frame, read_frame_within, write_frame, Endpoint, Hello, MAX_HELLO, PROTOCOL,
 };
 use layerfs_protocol::sdk::SdkValue;
-use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::net::TcpListener;
+#[cfg(unix)]
+use std::net::TcpStream;
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -110,6 +115,7 @@ fn one_worker_call_is_one_traced_connection() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[cfg(unix)]
 /// This build's worker, serving under a new root in `dir`.
 fn served(dir: &Path) -> Endpoint {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -122,6 +128,7 @@ fn served(dir: &Path) -> Endpoint {
     }
 }
 
+#[cfg(unix)]
 /// The answer frame of one raw `worker.ping` request `request`.
 fn raw_ping(endpoint: &Endpoint, request: SdkValue) -> SdkValue {
     let mut stream = TcpStream::connect(endpoint.address).unwrap();
@@ -138,6 +145,7 @@ fn raw_ping(endpoint: &Endpoint, request: SdkValue) -> SdkValue {
     read_frame(&mut stream).unwrap().unwrap()
 }
 
+#[cfg(unix)]
 /// The `step` names of the step lines of `text` for call `op`.
 fn steps(text: &str, op: &str) -> Vec<String> {
     let at = format!("\"op\":\"{op}\"");
@@ -154,6 +162,7 @@ fn steps(text: &str, op: &str) -> Vec<String> {
         .collect()
 }
 
+#[cfg(unix)]
 #[test]
 fn a_stepped_call_traces_its_steps_and_the_workers() {
     let _settings = SETTINGS

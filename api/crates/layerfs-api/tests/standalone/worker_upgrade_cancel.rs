@@ -1,6 +1,8 @@
 //! Each call's stop request belongs only to that call (#225 step 4):
 //! requesting stop on one `Events` stops only that call (`Stopped`) and
 //! does not affect another `upgrade` call on its own `Events`.
+// Exercises the Unix worker server and its Store operations.
+#![cfg(unix)]
 #[path = "../support/root.rs"]
 mod root;
 #[path = "../support/worker_store.rs"]

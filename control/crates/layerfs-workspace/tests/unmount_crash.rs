@@ -8,6 +8,8 @@
 //!
 //! The stand-in's Status also stands for a mount a failed kernel request
 //! stopped (#1426): `workspace.status` reads that mount as broken.
+// Requires the Unix Sandbox registry and daemon discovery route.
+#![cfg(unix)]
 use layerfs_content::ObjectId;
 use layerfs_history::{
     BranchId, BranchRecord, BranchSnapshot, CommitId, HistoryName, LayerId, LayerStackId,

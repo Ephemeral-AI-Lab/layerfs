@@ -2,10 +2,12 @@
 //! preservation across reads and rewrites (#225 step 2e).
 use layerfs_home::disk::{self, paths, write_entity};
 use layerfs_protocol::sdk::SdkValue;
+#[cfg(unix)]
 use layerfs_store::admin::record::settle;
 use layerfs_store::admin::record::store::{StoreRecord, LEFTOVERS};
 use std::path::PathBuf;
 
+#[cfg(unix)]
 #[path = "support/not_run.rs"]
 mod not_run;
 
@@ -22,6 +24,7 @@ fn new_home(tag: &str) -> PathBuf {
     root
 }
 
+#[cfg(unix)]
 #[test]
 fn concurrent_missing_answers_respect_the_cap_and_preserve_unknowns() {
     use layerfs_home::reply::outcome::refused;
@@ -48,6 +51,7 @@ fn concurrent_missing_answers_respect_the_cap_and_preserve_unknowns() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn one_request_id_never_claims_a_different_write_outcome() {
     use layerfs_home::reply::outcome::refused;
@@ -150,6 +154,7 @@ fn store_record_preserves_unknown_top_level_fields_and_decodes_all_leftover_kind
     let _ = std::fs::remove_dir_all(&home);
 }
 
+#[cfg(unix)]
 #[test]
 fn visible_leftovers_surfaces_recorded_stale_pull_and_legacy_entries_without_duplication() {
     let host = layerfs_home::names::HOST_MACHINE;
@@ -598,6 +603,7 @@ mod q78_settle_attempt_and_last_op {
 
 /// The settle core on Store records (stopfix J1): A3, B3, D2, and the
 /// `project.init` A4 path.
+#[cfg(unix)]
 mod settle_core {
     use layerfs_home::disk::{self, paths, write_entity};
     use layerfs_home::names::HOST_MACHINE;
@@ -1182,6 +1188,7 @@ mod settle_core {
 
 /// The one cleanup entry point (stopfix J2) with its idle check (C2) and
 /// its rule that an entry leaves the record only once its bytes are gone (F6).
+#[cfg(unix)]
 mod clean_entry {
     use layerfs_home::disk::{self, paths, write_entity};
     use layerfs_home::names::HOST_MACHINE;

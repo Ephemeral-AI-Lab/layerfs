@@ -2,6 +2,8 @@
 //! its call opened before it ends, folding the write-ahead log in, even
 //! while that call's idle checkpoint is still running. Its own test binary:
 //! `close_idle` acts on every Store this process holds.
+// Requires the Unix host worker and Store lease management.
+#![cfg(unix)]
 #[path = "../support/root.rs"]
 mod root;
 use layerfs_api::home::{self};

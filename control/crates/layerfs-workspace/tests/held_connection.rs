@@ -3,6 +3,8 @@
 //! process holds to it, which then carries the mount.
 //!
 //! Nothing runs: a stand-in daemon answers Hello, binds and attaches.
+// Requires the Unix Sandbox registry and daemon discovery route.
+#![cfg(unix)]
 use layerfs_content::ObjectId;
 use layerfs_history::{BranchId, BranchRecord, BranchSnapshot, HistoryName, LayerId, LayerStackId};
 use layerfs_home::disk::{paths, write_record};

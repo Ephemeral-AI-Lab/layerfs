@@ -1,5 +1,8 @@
 //! A kernel request's owner job runs in the port's call, on the calling
 //! thread, and a stopped mount runs none.
+#[cfg(windows)]
+use crate::sdk::lane;
+#[cfg(unix)]
 use crate::sdk::support::Fixture;
 use layerfs_history::{BranchId, HistoryName, LayerStackId, WorkspaceId};
 use layerfs_store_service::store::BindRequest;
@@ -12,13 +15,20 @@ use layerfs_vfs::{
 };
 use std::sync::Arc;
 
+#[cfg(unix)]
+fn lane(label: &str, build: impl FnOnce(&std::path::Path) -> usize) -> Fixture {
+    let fixture = Fixture::new(label, build);
+    fixture.fork("lane");
+    fixture
+}
+
 #[test]
+#[cfg_attr(windows, ignore = "fresh private local NTFS test folder")]
 fn a_request_runs_its_job_in_the_call_and_a_stopped_mount_runs_none() {
-    let fixture = Fixture::new("port-call", |source| {
+    let fixture = lane("port-call", |source| {
         std::fs::write(source.join("a"), "a\n").unwrap();
         1
     });
-    fixture.fork("lane");
     let client = fixture.owner.client();
     let bound = fixture
         .service
@@ -78,6 +88,7 @@ fn a_request_runs_its_job_in_the_call_and_a_stopped_mount_runs_none() {
 /// #1727: two concurrent MountRequest writes to the same `[offset, end)` must
 /// not stamp W1's publication revision onto W2's carried chunk in Recognizer.
 #[test]
+#[cfg_attr(windows, ignore = "fresh private local NTFS test folder")]
 fn concurrent_same_range_writes_through_mount_request_keep_carried_chunks_isolated() {
     use layerfs_content::file::cdc::FastCdc;
     use layerfs_content::filesystem::PathName;
@@ -127,11 +138,10 @@ fn concurrent_same_range_writes_through_mount_request_keep_carried_chunks_isolat
     let r2_end = bounds[j + 3];
     let r4 = r2 - RECOGNIZE_BYTES;
 
-    let fixture = Fixture::new("port-carry-token", |source| {
+    let fixture = lane("port-carry-token", |source| {
         std::fs::write(source.join("big"), &committed).unwrap();
         1
     });
-    fixture.fork("lane");
     let client = fixture.owner.client();
     let bound = Arc::new(
         fixture

@@ -5,8 +5,12 @@ use layerfs_machine::route::{
     Hello, MAX_HELLO, PROTOCOL,
 };
 use layerfs_protocol::sdk::SdkValue;
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::{atomic::AtomicBool, mpsc};
+#[cfg(unix)]
+use std::net::{Shutdown, SocketAddr};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::AtomicBool;
+#[cfg(unix)]
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 fn t(s: &str) -> SdkValue {
     SdkValue::text(s)
@@ -147,6 +151,7 @@ fn sandbox_operation_is_allowlisted_and_event_refusal_is_not_swallowed() {
     assert_eq!(result.code, "Cancelled");
     assert_eq!(server.join().unwrap(), "doctor.sandbox");
 }
+#[cfg(unix)]
 /// The request's send fails (the client's write half is shut down under it):
 /// the call answers `Unknown` at once. Its cancel watcher, which waits for the
 /// request to go out, is released instead of keeping the join waiting forever.
@@ -210,6 +215,7 @@ fn verify_whose_request_send_fails_answers_without_waiting_on_its_watcher() {
     assert_eq!(refusal.code, "Unknown", "{}", refusal.message);
 }
 
+#[cfg(unix)]
 /// Shuts down the write half of this process's socket from `local` to `peer`,
 /// found among the open descriptors; its peer address stays readable.
 fn shut_down_writes(local: SocketAddr, peer: SocketAddr) {

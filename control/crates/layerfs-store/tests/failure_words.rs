@@ -69,6 +69,7 @@ fn a_history_failure_keeps_the_history_crates_words() {
     );
 }
 
+#[cfg(unix)]
 /// An older-format Store's refusal (#776): `OldStore` carries the version
 /// refusal as its message; a daemon's `Store open: ...` text wrapping it
 /// is read back to it, as `sandbox remove` reads a refusal; any other
@@ -146,6 +147,7 @@ fn a_store_written_before_2_0_is_named_by_its_version_and_never_to_be_removed() 
     );
 }
 
+#[cfg(unix)]
 /// The `format` section's fix: a format with a step names `store upgrade`,
 /// one written before LayerFS 2.0.0 names nothing. One no build converts is
 /// disconnected on PostgreSQL, which keeps its data, and names nothing on
@@ -176,6 +178,7 @@ fn a_format_section_never_advises_removing_a_store_written_before_2_0() {
     assert_eq!(fix(Some(10), FormatStatus::Newer, true), None);
 }
 
+#[cfg(unix)]
 /// The refusal an open of sqlite Store `shop` gets once its header says
 /// `user_version` (at offset 60 of the closed file), which leaves the file
 /// as it was; `None` where this filesystem cannot hold a directly opened

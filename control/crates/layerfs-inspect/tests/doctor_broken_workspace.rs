@@ -3,6 +3,8 @@
 //! `stopped` field) is reported as a `workspace.activity` error whose message
 //! states that uncommitted changes are lost and names
 //! `workspace unmount`, across activities.
+// Probes the Unix Sandbox registry and its local daemon.
+#![cfg(unix)]
 use layerfs_home::disk::{paths, private_dir, write_entity, write_record};
 use layerfs_home::record::process;
 use layerfs_inspect::doctor::probe::{budget, workspace, Options, Probe};

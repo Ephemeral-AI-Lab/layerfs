@@ -1,3 +1,5 @@
+// Backup and restore use the Unix worker and Store administration APIs.
+#![cfg(unix)]
 mod family;
 #[path = "../support/invariants.rs"]
 mod invariants;

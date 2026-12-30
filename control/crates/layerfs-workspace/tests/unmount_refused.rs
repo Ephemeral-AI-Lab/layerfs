@@ -1,5 +1,7 @@
 //! A pre-revocation refusal must not prevent a subsequent Commit or
 //! an explicit fresh destructive unmount from reaching the daemon.
+// Requires the Unix Sandbox registry and daemon discovery route.
+#![cfg(unix)]
 use layerfs_content::ObjectId;
 use layerfs_history::{
     BranchId, BranchRecord, BranchSnapshot, CommitId, CommitOutcome, HistoryName, LayerId,

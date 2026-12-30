@@ -1,32 +1,44 @@
 //! Whole Store-half Commit over one writable clone of the retained wide preparation.
+#[cfg(unix)]
 #[allow(dead_code)]
 #[path = "../tests/support/complete/bytes.rs"]
 mod bytes;
+#[cfg(unix)]
 #[allow(dead_code)]
 #[path = "store_accounting/engine_records.rs"]
 mod engine_records;
+#[cfg(unix)]
 #[allow(dead_code)]
 #[path = "../tests/support/complete/fixture.rs"]
 mod fixture;
+#[cfg(unix)]
 #[allow(dead_code)]
 #[path = "store_accounting/json.rs"]
 mod json;
+#[cfg(unix)]
 #[path = "store_accounting/produce.rs"]
 mod produce;
+#[cfg(unix)]
 #[path = "store_accounting/records.rs"]
 mod records;
+#[cfg(unix)]
 #[allow(dead_code)]
 #[path = "../tests/support/install/host.rs"]
 mod support;
+#[cfg(unix)]
 use layerfs_content::filesystem::{FilesystemRootId, PathName};
+#[cfg(unix)]
 use layerfs_history::{CommitOutcome, WorkspaceId};
+#[cfg(unix)]
 use layerfs_store_service::{store::BindRequest, Owner, OwnerConfig};
+#[cfg(unix)]
 use std::{
     fs::OpenOptions,
     io::{BufRead, Write},
     path::Path,
     time::{Duration, Instant},
 };
+#[cfg(unix)]
 fn phase(name: &str) {
     println!("ENGINE_PHASE {name} pid={}", std::process::id());
     std::io::stdout().flush().unwrap();
@@ -34,6 +46,7 @@ fn phase(name: &str) {
     assert!(std::io::stdin().lock().read_line(&mut line).unwrap() > 0);
     assert_eq!(line, "continue\n");
 }
+#[cfg(unix)]
 fn main() {
     let args = std::env::args_os().collect::<Vec<_>>();
     assert_eq!(
@@ -166,4 +179,10 @@ fn main() {
         f.directory.display()
     );
     phase("finished");
+}
+
+#[cfg(not(unix))]
+fn main() -> std::process::ExitCode {
+    eprintln!("store_accounting requires a Unix host fixture and allocation accounting");
+    std::process::ExitCode::FAILURE
 }

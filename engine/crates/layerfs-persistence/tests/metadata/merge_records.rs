@@ -494,6 +494,7 @@ fn spill_refused(scratch: &MergeScratch) -> Option<PersistenceError> {
     failure
 }
 
+#[cfg(unix)]
 /// A spill directory that is missing, or that this user cannot write,
 /// refuses the merge at its first spill, naming the directory; the next
 /// merge in a good directory runs.
@@ -574,6 +575,7 @@ fn a_tmpfs_spill_directory_is_refused() {
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
+#[cfg(unix)]
 /// #414: a Save's pack spill is a nameless file of the same container in
 /// the same folder: each open is its own empty file, it answers the bytes
 /// put exactly, its bytes count in the process budget until it drops, a

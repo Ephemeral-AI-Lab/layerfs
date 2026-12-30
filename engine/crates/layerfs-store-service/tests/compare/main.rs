@@ -2,6 +2,7 @@ mod diff_entries;
 mod diff_no_text;
 mod diff_pages;
 mod diff_replay;
+#[cfg(unix)]
 mod diff_resume;
 mod diff_size;
 mod file_compare_budget;

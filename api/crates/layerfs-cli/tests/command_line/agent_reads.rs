@@ -2,12 +2,17 @@
 //! `file glob`, `grep -i` and `-n`, a `file read --limit` past 2000 lines,
 //! a grep page's next command line, and the message of a publication of
 //! main.
-use crate::common::{bare_layerfs, remove_home, run, run_with_stdin, tempdir, text, LAYERFS};
+#[cfg(unix)]
+use crate::common::LAYERFS;
+use crate::common::{bare_layerfs, remove_home, run, run_with_stdin, tempdir, text};
+#[cfg(unix)]
 use layerfs_cli::view::quote;
 use layerfs_home::json;
 use layerfs_protocol::sdk::SdkValue;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::Output;
+#[cfg(unix)]
+use std::process::{Command, Stdio};
 
 fn ok(out: Output) -> String {
     assert!(out.status.success(), "{}", text(&out.stderr));
@@ -181,6 +186,7 @@ fn a_publication_shows_the_message_of_the_commit_it_published() {
     remove_home(&home);
 }
 
+#[cfg(unix)]
 #[test]
 fn more_line_handles_double_dash_on_file_and_paged_calls() {
     let home = session("agent-more-ddash");

@@ -1,6 +1,8 @@
 //! A worker's folder copy is counted against what the caller sent before
 //! the add: a copy that does not match is refused whole, with nothing added
 //! to the Store.
+// Import progress requires the Unix host importer.
+#![cfg(unix)]
 use layerfs_home::names::StoreName;
 use layerfs_store::data::project::frame::{CopyCounts, InitFrame};
 use layerfs_store::data::project::init::{send, staged};

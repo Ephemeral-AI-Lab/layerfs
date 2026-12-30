@@ -283,6 +283,7 @@ fn the_cli_reads_a_sandbox_s_daemon_log_by_cursor_and_logs_no_line() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn the_cli_reads_a_sandbox_s_files_and_logs_no_line() {
     let home = tempdir("files-inspect");

@@ -1,6 +1,8 @@
 //! Acceptance check for `WorkspaceStatus.broken` on `Request::Status`:
 //! a broken Workspace reports its first cause in `broken`, while a healthy peer
 //! on the same daemon reports `broken: None`.
+// The control fixture installs a project from a Unix host tree.
+#![cfg(unix)]
 #[allow(dead_code)]
 #[path = "support/install/control_fixture.rs"]
 mod fixture;

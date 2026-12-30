@@ -1,3 +1,5 @@
+// Exercises the Unix worker server and its Store operations.
+#![cfg(unix)]
 mod doctor_sandbox;
 mod get_live;
 mod local_root_modes;

@@ -5,7 +5,7 @@
 //! `doctor_fixes_host_machine.rs` and `host.rs`'s host daemon case: their
 //! detection is kept, their fix lines are `no_fix_reason`s now. The probe
 //! writes nothing in the home.
-#![cfg(feature = "machine")]
+#![cfg(all(feature = "machine", unix))]
 use layerfs_home::disk::{paths, write_entity};
 use layerfs_home::names::HOST_MACHINE;
 use layerfs_inspect::doctor::probe::machine::install::bundle_at;

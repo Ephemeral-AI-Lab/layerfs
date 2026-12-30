@@ -11,6 +11,7 @@ mod gc_calls;
 mod global_options;
 mod history_reads;
 mod logs;
+#[cfg(unix)]
 mod more_from;
 #[path = "../../../layerfs-api/tests/support/postgres_url.rs"]
 mod postgres_url;

@@ -576,6 +576,41 @@ These calls do not provide a drive mapping, a standalone installation,
 a general machine or Sandbox backend, an OS-wide rename fix or automatic
 recovery of unpublished edits. They do not change Unix call availability.
 
+### Windows test builds
+
+Use `cargo +1.85.1 check --locked --workspace --all-targets` to check
+the default MSVC target graph. Build the tests with `--no-run` before
+running a selection. Use `--list` to check which cases the host can
+actually run. A Unix-only test target may contain no cases on Windows.
+If the CLI tests are moved to another host, set `LAYERFS_TEST_CLI` to the
+verified absolute path of the matching executable.
+
+The [request tests](../../../../engine/crates/layerfs-daemon/tests/store/port_call.rs)
+and [registry test](../../../../engine/crates/layerfs-daemon/tests/workspace/doctor_registry.rs)
+are opt-in on Windows. Build with
+`cargo +1.85.1 test --locked -p layerfs-daemon --test store --test workspace --no-run`.
+Use a fresh private local NTFS directory for `LAYERFS_TEST_NTFS_ROOT`
+per invocation and leave `LAYERFS_TEST_POSTGRES_URL` unset. Run only the
+`port_call::` and `doctor_registry::` selections with `--ignored`.
+The [fixture](../../../../engine/crates/layerfs-daemon/tests/support/windows_store.rs)
+creates a Normal SQLite Store. Both tests of mount requests seed the
+input bytes through `file.apply` before the request. The registry starts
+empty. Each case checks the two retained overlays after the owner stops.
+
+The [empty namespace test](../../../../engine/crates/layerfs-store-service/tests/history/saved_namespace_pages.rs)
+uses the same private NTFS prerequisite. Select `history` in
+`layerfs-store-service` and run `saved_namespace_pages::deep_empty_directory`
+with `--ignored`. Windows adds an empty project through `ProjectApi` and
+reopens it before checking list, glob and grep at page 10,001.
+This does not exercise nonempty Unix source imports.
+
+The frozen `resource_prepare`, `resource_growth`, `store_accounting`
+and `publication_counters` examples require Unix host import or Unix
+allocation counters. On Windows they report that prerequisite and exit
+with code 1 before acquiring any data directory. The MSVC build provides
+no measurements for these examples. The separate `storage_gate_bench`
+B7 row reports both process RSS fields as `NA` on Windows.
+
 ### Optional drive checks
 
 The ignored `cli_unc_alias_rename_restart` and `system_unc_sdk_alias_rename_restart`

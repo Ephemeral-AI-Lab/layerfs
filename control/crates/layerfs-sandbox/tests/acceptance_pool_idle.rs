@@ -1,4 +1,6 @@
 //! Independent acceptance checks for the client pool's single idle slot.
+// The Unix Sandbox capacity monitor owns this pool.
+#![cfg(unix)]
 use layerfs_protocol::daemon::{
     Answer, Call, DaemonBuild, DaemonPhase, DaemonStatus, Reply, Request, StoreSession, OPERATION,
 };

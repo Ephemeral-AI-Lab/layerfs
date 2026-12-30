@@ -1,4 +1,6 @@
 //! Authenticated control over an actually installed Store and one real owner.
+// The real control fixture imports a Unix host tree.
+#![cfg(unix)]
 #[path = "../../../../../engine/crates/layerfs-daemon/tests/support/install/control_fixture.rs"]
 mod fixture;
 #[path = "../../../../../engine/crates/layerfs-daemon/tests/support/gate/held_writer.rs"]

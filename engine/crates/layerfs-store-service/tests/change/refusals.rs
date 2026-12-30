@@ -4,10 +4,13 @@
 //! engine failure. Nothing is committed.
 use crate::support;
 
-use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+#[cfg(unix)]
+use layerfs_protocol::sdk::SdkRefusal;
+use layerfs_protocol::sdk::SdkValue;
 use std::fs;
 use support::Fixture;
 
+#[cfg(unix)]
 fn refused(fixture: &Fixture, method: &str, path: &str) -> SdkRefusal {
     let mut fields = vec![
         ("branch", SdkValue::text("feat")),
@@ -21,6 +24,7 @@ fn refused(fixture: &Fixture, method: &str, path: &str) -> SdkRefusal {
         .expect_err("the call is refused")
 }
 
+#[cfg(unix)]
 #[test]
 fn a_write_refusal_names_its_cause() {
     let fixture = Fixture::new("write-refusals", |source| {
@@ -66,6 +70,7 @@ fn a_write_refusal_names_its_cause() {
     fixture.cleanup();
 }
 
+#[cfg(unix)]
 /// A name below a file or a symlink (which is not followed) is refused
 /// `NotDirectory` at that entry by every write call, as `file.mkdir` answers.
 /// Such a call keeps no Store call Workspace: more of them than the Store

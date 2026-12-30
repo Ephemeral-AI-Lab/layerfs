@@ -1,3 +1,5 @@
+// Tests the Unix machine and Sandbox inspection calls.
+#![cfg(unix)]
 mod files;
 mod images;
 mod list_live;

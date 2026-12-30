@@ -1,3 +1,5 @@
+// The Sandbox resolver runs in the Unix network backend.
+#![cfg(unix)]
 use layerfs_sandbox::network::resolver::{resolver_file, Resolver, LAUNCHER, SYSTEMD_UPSTREAM};
 
 #[test]

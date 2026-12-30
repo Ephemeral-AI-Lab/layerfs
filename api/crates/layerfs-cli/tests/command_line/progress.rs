@@ -129,6 +129,7 @@ fn without_progress_stderr_is_empty() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_closed_stderr_does_not_fail_the_call() {
     let (home, folder) = fixture("closed", 3);

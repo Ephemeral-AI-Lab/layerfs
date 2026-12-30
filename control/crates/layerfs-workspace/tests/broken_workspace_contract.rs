@@ -1,6 +1,8 @@
 //! Acceptance checks for broken-Workspace refusals, `unmount_guard`
 //! non-persistence of `workspace:broken`, and consistent `broken`/`failed`/
 //! destructive unmount status projections.
+// Requires the Unix Sandbox registry and daemon discovery route.
+#![cfg(unix)]
 use layerfs_content::ObjectId;
 use layerfs_history::{
     BranchId, BranchRecord, BranchSnapshot, CommitId, HistoryName, LayerId, LayerStackId,

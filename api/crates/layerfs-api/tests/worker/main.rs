@@ -1,3 +1,5 @@
+// Exercises the Unix worker server and its Store operations.
+#![cfg(unix)]
 mod fd_limit;
 mod frames;
 mod layout;

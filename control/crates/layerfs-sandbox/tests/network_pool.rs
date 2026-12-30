@@ -1,3 +1,5 @@
+// The Sandbox network pool belongs to the Unix backend.
+#![cfg(unix)]
 use layerfs_sandbox::network::pool::{
     is_link, link_name, pool, slot, unavailable_in, Facts, Ipv4Net,
 };

@@ -3,6 +3,8 @@
 //! `mountStopped` field) is always projected as `state: "broken"`,
 //! `reason: "failed"`, and `fix: "layerfs workspace unmount <ws>"`
 //! regardless of its activity (`idle`, `uncertain`, `closing`), never `fix: null`.
+// Requires the Unix Sandbox lifecycle and worker protocol.
+#![cfg(unix)]
 #[path = "support/root.rs"]
 mod root;
 

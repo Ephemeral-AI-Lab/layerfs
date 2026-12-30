@@ -9,20 +9,29 @@ use layerfs_content::ObjectId;
 use layerfs_history::records::GcScopeKind;
 use layerfs_history::*;
 use layerfs_persistence::SqliteHandles;
-use layerfs_protocol::sdk::{SdkCall, SdkRefusal, SdkValue};
+use layerfs_protocol::sdk::SdkValue;
+#[cfg(unix)]
+use layerfs_protocol::sdk::{SdkCall, SdkRefusal};
 use layerfs_storage::location::{InodeValueRow, LocatedObject, SignatureRow};
 use layerfs_storage::port::{
     AcquiredPackRead, PackPersistence, PackReadPlan, PersistedPack, PersistedPackRead,
     PersistenceError, Publication, Published, Reserve, Reserved,
 };
 use layerfs_storage::{ReservationBlocks, Storage, StoragePolicy};
+#[cfg(unix)]
 use layerfs_store_service::families::{call_streamed, Source};
 use layerfs_store_service::history::whiteout::KEPT_REMOVAL_BYTES;
 use layerfs_store_service::store::{ReaderFactory, Store, StoreReader};
+#[cfg(unix)]
 use layerfs_store_service::telemetry::{mark_phases, Recording};
-use layerfs_store_service::{lookup, Owner, OwnerConfig, OwnerError};
+use layerfs_store_service::{lookup, OwnerConfig};
+#[cfg(unix)]
+use layerfs_store_service::{Owner, OwnerError};
+#[cfg(unix)]
 use nix::sys::resource::{getrlimit, setrlimit, Resource};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 type Answer<T> = Result<T, PersistenceError>;
@@ -269,12 +278,14 @@ fn a_change_with_no_space_for_its_overlay_is_capacity() {
 }
 
 /// Set in the children of [`under_file_limit`].
+#[cfg(unix)]
 const LIMITED: &str = "LAYERFS_TEST_LIMITED_OVERLAY";
 
 /// Runs the test `name` of this file, with `value` in [`LIMITED`], in a child
 /// process whose files end at `blocks` blocks of 512 bytes. An ignored SIGXFSZ
 /// stays ignored after exec: a write past the limit fails with an error, as on
 /// a failing disk.
+#[cfg(unix)]
 fn under_file_limit(name: &str, value: &std::ffi::OsStr, blocks: u32) {
     let child = std::process::Command::new("sh")
         .arg("-c")
@@ -295,11 +306,13 @@ fn under_file_limit(name: &str, value: &std::ffi::OsStr, blocks: u32) {
 }
 
 /// The input of a streamed write that runs `during` before its last piece.
+#[cfg(unix)]
 struct During<F> {
     pieces: u32,
     during: F,
 }
 
+#[cfg(unix)]
 impl<F: FnMut()> Source for During<F> {
     fn next(&mut self) -> Result<Option<SdkValue>, SdkRefusal> {
         Ok(None)
@@ -359,6 +372,7 @@ fn two_branches(label: &str) -> Fixture {
 }
 
 /// A child of [`a_broken_overlay_ends_with_its_own_write`].
+#[cfg(unix)]
 #[test]
 fn broken_overlay_child() {
     if std::env::var_os(LIMITED).is_none() {
@@ -405,6 +419,7 @@ fn broken_overlay_child() {
 /// A child of [`a_broken_overlay_ends_with_its_own_write`]. Of many small
 /// files the last changes fit, and the overlay breaks when the Commit writes
 /// its own records there. Nothing was published yet.
+#[cfg(unix)]
 #[test]
 fn broken_in_commit_child() {
     if std::env::var_os(LIMITED).is_none() {
@@ -441,6 +456,7 @@ fn broken_in_commit_child() {
 /// when the published Commit is installed there. The outcome is known, so the
 /// Workspace is not kept, and while the call still holds its broken overlay a
 /// write that starts commits.
+#[cfg(unix)]
 #[test]
 fn broken_in_install_child() {
     if std::env::var_os(LIMITED).is_none() {
@@ -489,6 +505,7 @@ fn broken_in_install_child() {
 /// A disk error breaks the overlay of one write. That write fails with its
 /// own error and leaves nothing behind; the next write, and one that was on
 /// its way, commit.
+#[cfg(unix)]
 #[test]
 fn a_broken_overlay_ends_with_its_own_write() {
     under_file_limit("broken_overlay_child", "1".as_ref(), 4096);
@@ -518,6 +535,7 @@ fn an_overlay_that_fails_to_open_gives_its_slot_back() {
 }
 
 /// The child of [`a_failed_start_deletes_only_its_own_template`].
+#[cfg(unix)]
 #[test]
 fn failed_start_child() {
     let Some(template) = std::env::var_os(LIMITED) else {
@@ -527,6 +545,7 @@ fn failed_start_child() {
     println!("CHILD DONE");
 }
 
+#[cfg(unix)]
 fn start(template: &std::path::Path) -> Result<(), OwnerError> {
     let profile = layerfs_overlay::ProfileConfig::default();
     Owner::start(template, profile, OwnerConfig::default())?.stop()
@@ -535,6 +554,7 @@ fn start(template: &std::path::Path) -> Result<(), OwnerError> {
 /// A template that cannot be written whole goes with the failed start, so the
 /// next start is not refused for finding it. A file that was there before a
 /// refused start stays.
+#[cfg(unix)]
 #[test]
 fn a_failed_start_deletes_only_its_own_template() {
     let host = installed::Fixture::new(1, "refused-start");

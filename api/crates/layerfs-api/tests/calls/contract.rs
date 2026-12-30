@@ -1373,6 +1373,7 @@ fn a_commit_s_timings_are_in_its_long_form_only() {
     assert!(short.get("timings").is_none(), "{short:?}");
 }
 
+#[cfg(unix)]
 /// S1 (Ephemeral-AI-Lab/layerfs#896): the doctors and trees calls.json
 /// names are the table's, its check codes are the probes' one list, and
 /// `--fail-on`, exit 1 and the `--full` that left two doctors are said as

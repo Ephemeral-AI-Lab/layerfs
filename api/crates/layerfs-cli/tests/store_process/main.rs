@@ -1,3 +1,5 @@
+// These Store process tests import nonempty host trees or send Unix signals.
+#![cfg(unix)]
 mod backup_kill;
 mod closed;
 #[path = "../support/mod.rs"]

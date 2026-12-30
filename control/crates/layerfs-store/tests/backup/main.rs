@@ -1,3 +1,5 @@
+// These proofs use the Unix backup provider, restore guards and host locks.
+#![cfg(unix)]
 mod copies;
 #[path = "../../src/backup/copy/guard.rs"]
 mod guard;

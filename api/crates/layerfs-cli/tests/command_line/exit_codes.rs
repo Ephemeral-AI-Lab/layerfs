@@ -364,7 +364,7 @@ fn from_option_cannot_duplicate_an_inline_option_or_positional() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-#[cfg(feature = "machine")]
+#[cfg(all(feature = "machine", unix))]
 #[test]
 fn a_stopped_call_exits_130() {
     use layerfs_api::home::{paths, write_record};

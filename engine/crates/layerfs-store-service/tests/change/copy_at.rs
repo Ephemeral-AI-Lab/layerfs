@@ -5,6 +5,7 @@
 //! hold is `NoSuchPath` naming it.
 use crate::support::Fixture;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+#[cfg(unix)]
 use std::fmt::Write as _;
 use std::fs;
 
@@ -12,6 +13,7 @@ fn t(text: &str) -> SdkValue {
     SdkValue::text(text)
 }
 
+#[cfg(unix)]
 /// Lines enough to pass the chunking cutoff and several read windows.
 fn big() -> String {
     (0..6000).fold(String::new(), |mut out, n| {
@@ -91,6 +93,7 @@ fn text(fixture: &Fixture, path: &str) -> String {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_copy_from_main_takes_its_bytes_and_folders() {
     let fixture = Fixture::new("copy-at", |source| {

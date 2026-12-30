@@ -202,6 +202,7 @@ fn a_broken_workspace_is_broken_failed_whatever_the_activity() {
     assert_eq!(older.get("fix"), Some(&SdkValue::Null));
 }
 
+#[cfg(unix)]
 /// `workspace commit --expected` compares with the head `branch get`
 /// answers (RC-A F2): the listed Branch's `commit`, which is the Layer it
 /// was forked at while it has no Commit of its own, and only for the
@@ -256,6 +257,7 @@ fn a_status_during_a_commit_never_counts_zero() {
     assert_eq!(status.get("changes_count"), Some(&SdkValue::Null));
 }
 
+#[cfg(unix)]
 /// A refused writeback attach whose bind the daemon kept (`released:
 /// false`) names the Workspace and a fix that ends it; one it released is
 /// answered as it came.

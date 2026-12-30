@@ -1,15 +1,22 @@
 //! Separate host-only preparation for the registered growth cases.
+#[cfg(unix)]
 use layerfs_history::{BranchId, HistoryCatalogConfig, HistoryName, LayerStackId};
+#[cfg(unix)]
 use layerfs_persistence::{PersistenceConfig, SqlitePersistenceProfile};
+#[cfg(unix)]
 use layerfs_project::store::{InitRequest, ProjectApi};
+#[cfg(unix)]
 use layerfs_storage::StoragePolicy;
+#[cfg(unix)]
 use layerfs_telemetry::timer::Timing;
+#[cfg(unix)]
 use std::{
     fs,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::PathBuf,
     time::{Duration, Instant, SystemTime},
 };
+#[cfg(unix)]
 fn main() {
     let args = std::env::args().collect::<Vec<_>>();
     assert_eq!(args.len(), 3, "resource_prepare FRESH_DIRECTORY FILES");
@@ -79,4 +86,10 @@ fn main() {
     .unwrap();
     fs::remove_dir_all(source).unwrap();
     println!("GROWTH_PREPARED files={count} entries={} bytes={} sqlite={} source_removed=true single_sealed_file=true",project.initialized.entries,project.store.bytes,project.store.sqlite_version);
+}
+
+#[cfg(not(unix))]
+fn main() -> std::process::ExitCode {
+    eprintln!("resource_prepare requires Unix host-tree import");
+    std::process::ExitCode::FAILURE
 }

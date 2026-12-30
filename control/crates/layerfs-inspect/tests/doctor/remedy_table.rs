@@ -62,7 +62,15 @@ fn ignores(line: &str) -> bool {
 #[test]
 fn every_proof_names_a_test_that_runs() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let read = |file: &str| std::fs::read_to_string(root.join(file)).ok();
+    let read = |file: &str| {
+        // The Windows test executable can run away from its build checkout.
+        // Check the very same proof source from that build.
+        #[cfg(windows)]
+        if file == "tests/standalone/doctor_remedy_proofs.rs" {
+            return Some(include_str!("../standalone/doctor_remedy_proofs.rs").to_owned());
+        }
+        std::fs::read_to_string(root.join(file)).ok()
+    };
     let problems = unproven(PROOFS, &read);
     assert!(problems.is_empty(), "{problems:#?}");
 }

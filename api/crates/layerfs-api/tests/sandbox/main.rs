@@ -1,3 +1,5 @@
+// Requires the Unix Sandbox lifecycle and worker protocol.
+#![cfg(unix)]
 mod environments;
 mod exec_background;
 mod family;

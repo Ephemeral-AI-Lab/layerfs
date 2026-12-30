@@ -126,6 +126,7 @@ fn the_remove_file_path_grammar_is_refused() {
     fixture.cleanup();
 }
 
+#[cfg(unix)]
 #[test]
 fn a_symlink_component_is_refused_while_a_leaf_symlink_is_hidden() {
     let fixture = Fixture::new("sdk-path-symlink", |source| {

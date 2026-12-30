@@ -191,6 +191,7 @@ fn diff_preserves_hardlink_identity_type_changes_and_hunk_omission() {
     fixture.cleanup();
 }
 
+#[cfg(unix)]
 #[test]
 fn directory_metadata_is_emitted_and_counted_by_both_diff_routes() {
     let fixture = Fixture::new("sdk-diff-directory-metadata", |source| {
@@ -221,6 +222,7 @@ fn directory_metadata_is_emitted_and_counted_by_both_diff_routes() {
     fixture.cleanup();
 }
 
+#[cfg(unix)]
 /// layerfs-project#280: a changed row names which saved metadata differs. A
 /// file whose content was edited and then restored keeps the edit's time,
 /// so only its `mtime` differs; a chmod names `mode`.
@@ -295,6 +297,7 @@ fn traversal_continues_at_64_and_65_children_in_component_order() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn byte_limited_windows_preserve_diff_grep_and_glob_membership() {
     for count in [32usize, 65] {

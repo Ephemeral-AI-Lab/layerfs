@@ -1,4 +1,6 @@
 //! workspace.list's public cursor and its worker-side ordered record window.
+// Exercises the Unix worker listing and its host record permissions.
+#![cfg(unix)]
 use layerfs_home::disk::{paths, write_entity};
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_workspace::list::{in_worker, list, ListRequest};

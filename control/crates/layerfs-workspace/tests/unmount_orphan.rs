@@ -5,6 +5,8 @@
 //! left alone. Unmount cancels commands and discards any remaining
 //! overlay before removing the records. A nameless legacy record is
 //! unmounted by its id (`host:<id>`).
+// Requires the Unix Sandbox registry and daemon discovery route.
+#![cfg(unix)]
 use layerfs_home::disk::{paths, write_entity};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::record::discovery;

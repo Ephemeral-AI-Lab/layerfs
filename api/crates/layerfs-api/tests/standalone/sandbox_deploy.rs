@@ -8,7 +8,7 @@
 //! A machine that needs the Linux bundle names `linux-<arch>` beside the
 //! program and the tool that seals one. One test, because it sets the
 //! process's environment.
-#![cfg(feature = "machine")]
+#![cfg(all(feature = "machine", unix))]
 #[path = "../support/root.rs"]
 mod root;
 use layerfs_api::home;

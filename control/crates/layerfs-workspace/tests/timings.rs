@@ -2,8 +2,10 @@
 //! from the telemetry a daemon answers beside a traced Commit.
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_workspace::answers::committed;
+#[cfg(unix)]
 use layerfs_workspace::machine::timings::timings;
 
+#[cfg(unix)]
 fn node(name: &str, parent: i64, us: i64) -> SdkValue {
     SdkValue::List(vec![
         SdkValue::text(name),
@@ -14,6 +16,7 @@ fn node(name: &str, parent: i64, us: i64) -> SdkValue {
     ])
 }
 
+#[cfg(unix)]
 fn telemetry(nodes: Vec<SdkValue>, parts: &[(&str, &[(&str, i64)])]) -> SdkValue {
     let timing = SdkValue::map([
         ("nodes", SdkValue::List(nodes)),
@@ -29,10 +32,12 @@ fn telemetry(nodes: Vec<SdkValue>, parts: &[(&str, &[(&str, i64)])]) -> SdkValue
     SdkValue::Map(fields)
 }
 
+#[cfg(unix)]
 fn print(value: &SdkValue) -> String {
     layerfs_home::json::print(value)
 }
 
+#[cfg(unix)]
 #[test]
 fn a_commit_s_timings_are_its_phases_and_what_ran_at_once() {
     let nodes = vec![
@@ -77,6 +82,7 @@ fn a_commit_s_timings_are_its_phases_and_what_ran_at_once() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn an_unchanged_commit_has_phases_and_no_save() {
     let nodes = vec![node("commit", -1, 30), node("uptodate.state", 0, 12)];
@@ -86,6 +92,7 @@ fn an_unchanged_commit_has_phases_and_no_save() {
     );
 }
 
+#[cfg(unix)]
 /// Telemetry too large for its reply gives way to a note, and a daemon's
 /// answer is never trusted to be well formed: no timings, and no failure.
 #[test]

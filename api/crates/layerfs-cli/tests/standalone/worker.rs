@@ -1,5 +1,7 @@
 //! `layerfs worker` (#533 step 15): it serves behind its secret file and
 //! answers a ping; without its settings it refuses to start.
+// The CLI worker and its Unix socket transport are built on Unix.
+#![cfg(unix)]
 #[path = "../support/mod.rs"]
 mod common;
 #[path = "../../../layerfs-api/tests/support/root.rs"]

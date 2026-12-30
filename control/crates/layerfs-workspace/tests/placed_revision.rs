@@ -4,6 +4,8 @@
 //! on it. A refusal that left a daemon as it was says that one runs and no
 //! more, or `sandbox doctor` would stop warning of a daemon that still dials
 //! the earlier login.
+// Exercises the Unix cross-login placement route.
+#![cfg(unix)]
 use layerfs_home::disk::with_field;
 use layerfs_home::reply::outcome::refused;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};

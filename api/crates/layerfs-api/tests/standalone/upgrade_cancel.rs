@@ -5,6 +5,8 @@
 //! is unchanged byte for byte and the Store works on. This release has no
 //! SQLite step, so no later phase runs here: `layerfs-persistence`'s
 //! `upgrade` tests stop the run in each of them.
+// Requires the Unix host worker and Store lease management.
+#![cfg(unix)]
 #[path = "../support/invariants.rs"]
 mod invariants;
 #[path = "../support/root.rs"]

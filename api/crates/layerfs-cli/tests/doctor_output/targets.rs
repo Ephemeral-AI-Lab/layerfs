@@ -2,6 +2,7 @@
 //! (layerfs-project#227 §6): their help, a wrong command line and a node
 //! that is not there never make a home, and each doctor answers without
 //! making one. The home doctor's answer reaches the walk (S1 piece C).
+#[cfg(unix)]
 #[path = "../../../../../control/crates/layerfs-store/tests/support/doctor_s3.rs"]
 mod peer;
 
@@ -18,6 +19,7 @@ fn remove(home: &std::path::Path) {
     std::fs::remove_dir_all(home.parent().unwrap()).unwrap();
 }
 
+#[cfg(unix)]
 fn setup_bucket(root: &std::path::Path, endpoint: &str) {
     use layerfs_home::disk::{self, paths, write_entity};
     use layerfs_protocol::sdk::SdkValue;
@@ -46,6 +48,7 @@ fn layerfs(root: &PathBuf, args: &[&str]) -> Output {
         .unwrap()
 }
 
+#[cfg(unix)]
 #[test]
 fn bucket_write_test_exits_one_and_reports_the_retained_version() {
     let root = home("retained");

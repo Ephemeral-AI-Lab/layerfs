@@ -1,7 +1,7 @@
 //! Exactly one opt-in Store source for Windows integration tests.
 //! A prepared fixture verifies the service, not platform provisioning.
 use super::fixture;
-use layerfs_history::{BranchId, HistoryCatalogConfig};
+use layerfs_history::{BranchId, HistoryCatalogConfig, LayerStackId};
 use layerfs_persistence::{
     PersistenceConfig, PostgresSelection, SqliteHandles, SqlitePersistenceProfile,
 };
@@ -26,13 +26,17 @@ pub(super) fn seed(label: &str, name: &str) -> (DaemonStore, BranchId) {
             assert!(root.is_absolute());
             let dir = root.join(id);
             fs::create_dir(&dir).unwrap();
-            sqlite(dir.join("store.sqlite"), name)
+            sqlite(
+                dir.join("store.sqlite"),
+                name,
+                LayerStackId::from_authority([12; 16]),
+            )
         }
         _ => panic!("choose one isolated Store fixture"),
     }
 }
 
-fn sqlite(path: PathBuf, name: &str) -> (DaemonStore, BranchId) {
+pub(super) fn sqlite(path: PathBuf, name: &str, stack: LayerStackId) -> (DaemonStore, BranchId) {
     let catalog = HistoryCatalogConfig {
         binding_key: fixture::BINDING.to_vec(),
         cursor_key: fixture::CURSOR,
@@ -52,6 +56,7 @@ fn sqlite(path: PathBuf, name: &str) -> (DaemonStore, BranchId) {
         Storage::new(handles.storage.clone()).unwrap(),
         &handles.history,
         name,
+        stack,
     );
     let sealed = handles.seal().unwrap();
     assert_eq!(sealed.path, path);

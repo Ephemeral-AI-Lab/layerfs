@@ -2,6 +2,8 @@
 //! `Hello` reply (such as a daemon running another protocol version) yields a
 //! readable `Failed` refusal with `layerfs home doctor` as its fix, never raw
 //! protocol debug text.
+// Exercises the Unix Sandbox daemon handshake.
+#![cfg(unix)]
 use layerfs_protocol::duplex;
 use layerfs_sandbox::route::daemon::channel::pool::Dial;
 use std::net::{SocketAddr, TcpListener, TcpStream};

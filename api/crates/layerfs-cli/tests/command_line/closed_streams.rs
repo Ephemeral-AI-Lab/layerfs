@@ -5,14 +5,19 @@
 //! stdout that fails while printing exits 125, though the call was made;
 //! a stderr that fails loses its line and the exit code stays the outcome's.
 use crate::common;
-use common::{failing_sinks, finish, layerfs, run, tempdir, text, LAYERFS};
-use std::process::{Command, Stdio};
+use common::{failing_sinks, finish, layerfs, tempdir, text};
+#[cfg(unix)]
+use common::{run, LAYERFS};
+#[cfg(unix)]
+use std::process::Command;
+use std::process::Stdio;
 
 fn no_panic(stderr: &[u8]) {
     let stderr = text(stderr);
     assert!(!stderr.contains("panicked"), "{stderr}");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_closed_stdout_is_not_an_error() {
     let home = tempdir("closed-out");
@@ -29,12 +34,23 @@ fn a_closed_stdout_is_not_an_error() {
 fn a_stdout_that_cannot_be_written_exits_125_without_panicking() {
     let home = tempdir("broken-out");
     for (what, words) in [
+        #[cfg(unix)]
         ("store list", &["store", "list"][..]),
+        #[cfg(unix)]
         ("store list --text", &["store", "list", "--text"]),
+        #[cfg(unix)]
         ("home doctor", &["home", "doctor"]),
+        #[cfg(windows)]
+        ("home get", &["home", "get"][..]),
+        #[cfg(windows)]
+        ("home get --text", &["home", "get", "--text"]),
         ("help", &["help"]),
         ("help family", &["help", "store"]),
+        #[cfg(unix)]
         ("help call", &["help", "store", "get"]),
+        #[cfg(windows)]
+        ("help call", &["help", "store", "create"]),
+        #[cfg(unix)]
         ("help machine doctor", &["help", "machine", "doctor"]),
         ("--version", &["--version"]),
     ] {
@@ -56,8 +72,18 @@ fn a_stdout_that_cannot_be_written_exits_125_without_panicking() {
 fn a_stderr_that_cannot_be_written_keeps_the_outcomes_code() {
     let home = tempdir("broken-err");
     for (what, words, code) in [
+        #[cfg(unix)]
         ("a refusal", &["store", "get", "nope"][..], 125),
+        #[cfg(windows)]
+        (
+            "a refusal",
+            &["branch", "fork", "nope/web", "work"][..],
+            125,
+        ),
+        #[cfg(unix)]
         ("a wrong command line", &["store", "get"], 2),
+        #[cfg(windows)]
+        ("a wrong command line", &["store", "create"], 2),
         ("a wrong command", &["nope", "x"], 2),
         ("unknown help", &["help", "nope"], 2),
     ] {

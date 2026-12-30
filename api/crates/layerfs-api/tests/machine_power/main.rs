@@ -1,3 +1,5 @@
+// Machine power calls and their executable fixtures require Unix.
+#![cfg(unix)]
 mod docker_default_image;
 mod force;
 mod no_start;

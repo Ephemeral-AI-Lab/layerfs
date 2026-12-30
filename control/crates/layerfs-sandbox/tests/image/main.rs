@@ -1,3 +1,5 @@
+// Image deployment and its shell scripts require the Unix backend.
+#![cfg(unix)]
 mod candidates;
 mod copy;
 mod export;

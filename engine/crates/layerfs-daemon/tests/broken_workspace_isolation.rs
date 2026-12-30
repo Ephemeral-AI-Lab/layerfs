@@ -1,5 +1,7 @@
 //! Acceptance checks for broken Workspace isolation, resource release, and
 //! `doctor` `store_custody_uncertain` exemption on `layerfs-daemon::Service`.
+// The control fixture installs a project from a Unix host tree.
+#![cfg(unix)]
 #[allow(dead_code)]
 #[path = "support/install/control_fixture.rs"]
 mod fixture;

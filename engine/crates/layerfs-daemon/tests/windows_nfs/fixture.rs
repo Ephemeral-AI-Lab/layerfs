@@ -59,13 +59,20 @@ pub(super) fn seed_named(selection: &PostgresSelection, name: &str) -> BranchId 
     )
     .unwrap();
     let storage = Storage::new(handles.storage.clone()).unwrap();
-    seed_stack(storage, &handles.history, name).0
+    seed_stack(
+        storage,
+        &handles.history,
+        name,
+        LayerStackId::from_authority([12; 16]),
+    )
+    .0
 }
 
 pub(super) fn seed_stack(
     storage: Storage,
     history: &dyn HistoryCatalog,
     name: &str,
+    stack: LayerStackId,
 ) -> (BranchId, LayerStackId, ObjectId) {
     let scope = scope_for_seed([11; 32]);
     let serial = history
@@ -114,7 +121,7 @@ pub(super) fn seed_stack(
     save.finish().unwrap();
     let stack = history
         .initialize_layerstack(&StackInitialization {
-            stack: LayerStackId::from_authority([12; 16]),
+            stack,
             name: HistoryName::new("windows").unwrap(),
             scope: scope.object(),
             profile: profile_id(),

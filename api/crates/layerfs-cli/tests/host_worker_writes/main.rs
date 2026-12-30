@@ -1,3 +1,5 @@
+// The CLI worker and its Unix socket transport are built on Unix.
+#![cfg(unix)]
 mod bounds;
 mod empty_guards;
 #[path = "../support/host_worker.rs"]

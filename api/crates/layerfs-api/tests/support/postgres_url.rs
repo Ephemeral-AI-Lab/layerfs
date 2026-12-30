@@ -123,11 +123,13 @@ impl TestPostgres {
             );
             let mut params = Vec::new();
             let host = match (hosts.first(), addrs.first()) {
-                (Some(Host::Tcp(host)), Some(addr)) => {
-                    params.push(format!("hostaddr={addr}"));
+                // On Windows libpq socket paths parse as TCP host strings.
+                (Some(Host::Tcp(host)), addr) if !host.starts_with('/') => {
+                    if let Some(addr) = addr {
+                        params.push(format!("hostaddr={addr}"));
+                    }
                     host.clone()
                 }
-                (Some(Host::Tcp(host)), None) => host.clone(),
                 (None, Some(addr)) => addr.to_string(),
                 (Some(_), _) => {
                     panic!(

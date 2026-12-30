@@ -1,3 +1,5 @@
+// Uses the Unix Store project API and host importer.
+#![cfg(unix)]
 mod add_unknown;
 mod delete;
 mod delete_frames;

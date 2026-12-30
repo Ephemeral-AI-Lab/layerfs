@@ -1,3 +1,5 @@
+// Command execution through a Sandbox worker requires Unix.
+#![cfg(unix)]
 mod cancel;
 mod cancel_worker;
 #[path = "../support/mod.rs"]

@@ -1,5 +1,5 @@
 //! Concurrent homes and binary-only rebuilds share one import on each Engine.
-#![cfg(feature = "machine")]
+#![cfg(all(feature = "machine", unix))]
 use layerfs_home::disk;
 use layerfs_machine::{docker_default, ensure_built_ins, record::machine::MachineRecord};
 use layerfs_protocol::sdk::SdkValue;

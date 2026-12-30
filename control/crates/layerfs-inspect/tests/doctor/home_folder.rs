@@ -84,7 +84,13 @@ fn a_folder_of_home_and_client_folders_is_a_container_never_moved_aside() {
         );
         let fix = refused.detail.get_text("fix").unwrap();
         assert_eq!(fix, container_fix(&folder));
+        #[cfg(unix)]
         assert_eq!(fix, format!("export LAYERFS_ROOT={}", folder.display()));
+        #[cfg(windows)]
+        {
+            let shown = folder.display().to_string().replace('\'', "'\\''");
+            assert_eq!(fix, format!("export LAYERFS_ROOT='{shown}'"));
+        }
         assert!(!fix.contains("mv "), "{fix}");
     }
     let got = layerfs_inspect::home::init::init(&folder, false).unwrap_err();

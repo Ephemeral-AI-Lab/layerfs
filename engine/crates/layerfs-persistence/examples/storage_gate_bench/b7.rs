@@ -83,7 +83,8 @@
 //!    process-wide and monotone, so a later step shows only when it raises
 //!    it. Beside it, the product's own bookkeeping
 //!    `locator_bookkeeping_live_peak_bytes` (not a process measurement) of
-//!    the cold-read, Save and head-mount `Storage`s.
+//!    the cold-read, Save and head-mount `Storage`s. On Windows, both
+//!    process measurements are unavailable and print as `NA`.
 use crate::b1::classes_line;
 use crate::b8;
 use crate::common::*;
@@ -531,6 +532,7 @@ fn closure_levels(
 
 /// `getrusage(2)`'s layout on 64-bit macOS and Linux: two 16-byte timevals,
 /// then fourteen `long`s, `ru_maxrss` first.
+#[cfg(unix)]
 #[repr(C)]
 struct Rusage {
     times: [i64; 4],
@@ -538,12 +540,14 @@ struct Rusage {
     rest: [i64; 13],
 }
 
+#[cfg(unix)]
 extern "C" {
     fn getrusage(who: i32, usage: *mut Rusage) -> i32;
 }
 
 /// (peak resident bytes of this process, current resident bytes), each
 /// `None` when unavailable. See the module doc, row 7.
+#[cfg(unix)]
 fn memory_sample() -> (Option<u64>, Option<u64>) {
     let mut usage = Rusage {
         times: [0; 4],
@@ -564,4 +568,15 @@ fn memory_sample() -> (Option<u64>, Option<u64>) {
         .and_then(|t| t.trim().parse::<u64>().ok())
         .map(|kib| kib * 1024);
     (peak, now)
+}
+
+#[cfg(not(unix))]
+fn memory_sample() -> (Option<u64>, Option<u64>) {
+    (None, None)
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn missing_rss_counters_are_unavailable() {
+    assert_eq!(memory_sample(), (None, None));
 }

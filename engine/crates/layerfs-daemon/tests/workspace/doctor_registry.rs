@@ -1,6 +1,10 @@
 //! The diagnostic endpoint reads registry facts without Store SQL or overlay jobs.
+#[cfg(unix)]
 #[path = "../../../layerfs-store-service/tests/support/installed_store.rs"]
 #[allow(dead_code)]
+mod installed;
+#[cfg(windows)]
+#[path = "../support/windows_store.rs"]
 mod installed;
 #[path = "../../../layerfs-store-service/tests/support/sdk.rs"]
 #[allow(dead_code)]
@@ -26,6 +30,7 @@ fn page(service: &Service, offset: i64, generation: Option<String>) -> Reply {
         .reply
 }
 #[test]
+#[cfg_attr(windows, ignore = "fresh private local NTFS test folder")]
 fn registry_observation_is_complete_read_only_and_detects_membership_changes() {
     let fixture = support::Fixture::new("doctor-registry", |_| 0);
     let service = Service::new(fixture.service.store.clone(), &fixture.owner);

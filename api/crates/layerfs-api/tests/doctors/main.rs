@@ -1,3 +1,5 @@
+// These doctor and tree calls are exposed only by the Unix call table.
+#![cfg(unix)]
 mod home_machine;
 mod nodes;
 mod read_only;

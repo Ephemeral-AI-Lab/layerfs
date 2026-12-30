@@ -1,3 +1,4 @@
+#[cfg(unix)]
 mod batched_base_files;
 mod batched_directories;
 mod batched_reads;
@@ -22,10 +23,12 @@ mod publish_expected_base;
 mod reclaim;
 mod refused_again;
 mod relink_commit;
+#[cfg(unix)]
 mod replaced_files;
 mod sealed_unlink;
 mod settle;
 #[allow(dead_code)]
 #[path = "../support/sdk.rs"]
 mod support;
+#[cfg(unix)]
 mod vanished_base;

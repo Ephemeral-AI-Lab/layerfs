@@ -2,6 +2,7 @@
 #[path = "../support/verify/adversary.rs"]
 mod adversary;
 mod bind_named_fault;
+#[cfg(unix)]
 mod copied_folder;
 mod counts;
 mod edit_large;
@@ -14,6 +15,7 @@ mod lost_slots;
 mod named_refusals;
 mod planned_files;
 mod planned_paths;
+#[cfg(unix)]
 mod recursive_kinds;
 #[path = "../support/verify/round_trips.rs"]
 mod rt;
