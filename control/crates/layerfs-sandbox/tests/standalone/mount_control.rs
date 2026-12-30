@@ -31,6 +31,24 @@ fn destroy_unknown(client: &mut Control, token: WorkspaceToken) {
     );
 }
 
+/// The first byte of the Workspace's file `file`, as it is now.
+fn first_byte(service: &Service, token: WorkspaceToken) -> Vec<u8> {
+    let op = service.operation(token).unwrap();
+    let route = op.workspace().route();
+    let source = op.overlay().acquire_base_source(route, 1).unwrap();
+    let view = op.workspace().view_for_source(source).unwrap();
+    let name = layerfs_content::filesystem::PathName::new("file").unwrap();
+    let file = view
+        .lookup(op.overlay(), view.root_serial(), &name)
+        .unwrap();
+    let mut bytes = Vec::new();
+    view.read(op.overlay(), file.serial, 0, 1, &mut bytes)
+        .unwrap();
+    drop(view);
+    op.overlay().release_base_source(route, source).unwrap();
+    bytes
+}
+
 fn identity(tag: u8) -> WorkspaceId {
     WorkspaceId::from_authority([tag; 32]).unwrap()
 }
@@ -124,7 +142,9 @@ fn control_busy_keeps_the_channel_healthy_for_a_later_explicit_call() {
     writer.release();
     let observed = status(&mut client, token);
     assert_eq!(observed.activity, Activity::Idle);
-    assert!(observed.local.as_ref().unwrap().dirty_inodes > 0);
+    // The status may count no change yet: the reclaim thread can give them back
+    // after the answer. A read finds what was written at any time.
+    assert_eq!(first_byte(&f.service, token), b"Q");
     committed(&mut client, token);
     close(&mut client, token);
     assert_eq!(worker.join(), 5);
