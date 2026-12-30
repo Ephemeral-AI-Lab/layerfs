@@ -283,28 +283,12 @@ pub struct Admission {
     pub op: [u8; 16],
     /// The project scope it holds.
     pub stack: LayerStackId,
-    /// The catalog committed the admission row.
-    pub registered: bool,
 }
 
 impl Admission {
-    /// One admission of `stack` under operation `op`, on a catalog without
-    /// admission: nothing was registered for it.
+    /// One admission of `stack` under operation `op`.
     pub const fn new(stack: LayerStackId, op: [u8; 16]) -> Self {
-        Self {
-            op,
-            stack,
-            registered: false,
-        }
-    }
-
-    /// An admission whose row the catalog committed: the marker is held by it.
-    pub const fn registered(stack: LayerStackId, op: [u8; 16]) -> Self {
-        Self {
-            op,
-            stack,
-            registered: true,
-        }
+        Self { op, stack }
     }
 
     // A provider without admission still admits in the marker. A real
@@ -316,7 +300,7 @@ impl Admission {
     ) -> Result<Self> {
         let intent = store_admission::project_removal_at(self.stack, self.op, project);
         match history.gc_register(&intent) {
-            Ok(()) => Ok(Self::registered(self.stack, self.op)),
+            Ok(()) => Ok(self),
             Err(error) if error.no_admission() => Ok(self),
             Err(error) => {
                 let entity = project
@@ -682,14 +666,8 @@ impl Effects for Local {
         let open = &self.open;
         crate::admin::route::place_view::scoped(open, || {
             service::with_service(open, |service| {
-                delete_stack_with(
-                    &service.store,
-                    admission.stack,
-                    deleted_ms,
-                    &intent,
-                    admission.registered,
-                )
-                .map(|deletion| (deletion, false))
+                delete_stack_with(&service.store, admission.stack, deleted_ms, &intent)
+                    .map(|deletion| (deletion, false))
             })
         })
     }

@@ -37,9 +37,6 @@ pub(crate) fn history(key: &str) -> Result<&'static str, BackendError> {
         "commit_snapshot_epoch" => Ok(include_str!(
             "../../../sql/sqlite/history/commit/snapshot_epoch.sql"
         )),
-        "commit_snapshot_epoch_held" => Ok(include_str!(
-            "../../../sql/sqlite/history/commit/snapshot_epoch_held.sql"
-        )),
         "branch_snapshot_named" => Ok(include_str!(
             "../../../sql/sqlite/history/branch/snapshot_named.sql"
         )),
@@ -47,9 +44,6 @@ pub(crate) fn history(key: &str) -> Result<&'static str, BackendError> {
             "../../../sql/sqlite/history/lineage/parent.sql"
         )),
         "branch_branch_by_id" => Ok(include_str!("../../../sql/sqlite/history/branch/by_id.sql")),
-        "branch_branch_by_id_held" => Ok(include_str!(
-            "../../../sql/sqlite/history/branch/by_id_held.sql"
-        )),
         "branch_branch_by_id_any" => Ok(include_str!(
             "../../../sql/sqlite/history/branch/by_id_any.sql"
         )),
@@ -108,12 +102,6 @@ pub(crate) fn history(key: &str) -> Result<&'static str, BackendError> {
         )),
         "layerstack_layer_root" => Ok(include_str!("../../../sql/sqlite/history/layer/root.sql")),
         "layerstack_stack_by_id" => Ok(include_str!("../../../sql/sqlite/history/stack/by_id.sql")),
-        "layerstack_stack_by_id_held" => Ok(include_str!(
-            "../../../sql/sqlite/history/stack/by_id_held.sql"
-        )),
-        "layerstack_init_held" => Ok(include_str!(
-            "../../../sql/sqlite/history/stack/init_held.sql"
-        )),
         "layerstack_stack_first_page" => Ok(include_str!(
             "../../../sql/sqlite/history/stack/first_page.sql"
         )),
@@ -205,6 +193,7 @@ pub(crate) fn history(key: &str) -> Result<&'static str, BackendError> {
         "gc_intent_mount_insert" => Ok(include_str!(
             "../../../sql/sqlite/gc/intent/mount_insert.sql"
         )),
+        "gc_intent_live" => Ok(include_str!("../../../sql/sqlite/gc/intent/live.sql")),
         "gc_intent_release" => Ok(include_str!("../../../sql/sqlite/gc/intent/release.sql")),
         "gc_intent_release_done" => Ok(include_str!(
             "../../../sql/sqlite/gc/intent/release_done.sql"
@@ -245,7 +234,6 @@ pub(crate) fn history(key: &str) -> Result<&'static str, BackendError> {
         )),
 
         "gc_epoch_read" => Ok(include_str!("../../../sql/sqlite/gc/epoch/read.sql")),
-        "gc_epoch_read_held" => Ok(include_str!("../../../sql/sqlite/gc/epoch/read_held.sql")),
         "gc_epoch_share" => Ok(include_str!("../../../sql/sqlite/gc/epoch/share.sql")),
         "gc_epoch_lock" => Ok(include_str!("../../../sql/sqlite/gc/epoch/lock.sql")),
         "gc_live_stacks" => Ok(include_str!("../../../sql/sqlite/gc/mark/live_stacks.sql")),
