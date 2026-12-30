@@ -1,5 +1,5 @@
 //! Keep the independent CLI's inherited standard handles out of its
-//! long-lived Windows service. The service has separate setup pipes.
+//! Windows service or one-shot lost-client observer. Each uses its own pipes.
 //! Never call this from an embedding library or the service itself.
 #![allow(unsafe_code)]
 use std::io;
@@ -13,7 +13,8 @@ unsafe extern "system" {
 }
 
 /// Clear inheritance on this CLI process's own standard handles before
-/// starting a service. A missing standard stream has no handle to inherit.
+/// a local mount or a lost-client handoff after a confirmed release.
+/// A missing standard stream has no handle to inherit.
 /// This neither closes a stream nor changes the parent's handle table.
 pub fn isolate_cli_stdio() -> io::Result<()> {
     for handle in [
@@ -25,7 +26,7 @@ pub fn isolate_cli_stdio() -> io::Result<()> {
             continue;
         }
         // SAFETY: these are the standard handles of the one-shot CLI,
-        // before it launches the service. The system checks each handle.
+        // before it launches a child. The system checks each handle.
         // Only the inheritance bit is selected and its new value is zero.
         if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0 {
             return Err(io::Error::last_os_error());

@@ -9,12 +9,17 @@ use std::{
     os::windows::process::CommandExt,
     path::Path,
     process::{ChildStdout, Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::OnceLock,
 };
 
 // Only the entry point of the standalone binary opts in. A library
 // caller must never relaunch an embedding application as a subprocess.
-static STANDALONE: AtomicBool = AtomicBool::new(false);
+static STANDALONE: OnceLock<Role> = OnceLock::new();
+
+enum Role {
+    Mount,
+    Unmount(fn() -> io::Result<()>),
+}
 
 impl WindowsNfsSession {
     /// Private invocation used only by the Windows executable.
@@ -28,7 +33,14 @@ impl WindowsNfsSession {
     /// The one-command binary supports the private process roles.
     #[doc(hidden)]
     pub fn enable_cli_owner() {
-        STANDALONE.store(true, Ordering::Relaxed);
+        let _ = STANDALONE.set(Role::Mount);
+    }
+
+    /// The executable supplies its own stream boundary. Registering it
+    /// does nothing to the streams of a normal unmount.
+    #[doc(hidden)]
+    pub fn enable_cli_unmount(isolate: fn() -> io::Result<()>) {
+        let _ = STANDALONE.set(Role::Unmount(isolate));
     }
 
     /// Answer late Windows unmounts after both original processes were
@@ -126,19 +138,19 @@ impl WindowsNfsSession {
 }
 
 pub(super) fn standalone() -> bool {
-    STANDALONE.load(Ordering::Relaxed)
+    matches!(STANDALONE.get(), Some(Role::Mount))
 }
 
-// Only the standalone mount command has isolated its own inherited
-// streams. Its client does not wait for the old redirector's UMNT.
+// Only the executable can delegate an old UMNT. The conditional
+// release is already final even if this optional observation fails.
 pub(super) fn drain_peer(
     root: &Path,
     id: &str,
     released: layerfs_store::backend::sqlite::ReleasedCliMount,
 ) {
-    if !standalone() {
+    let Some(role) = STANDALONE.get() else {
         return;
-    }
+    };
     let Some(grant) = released.into_drain_grant() else {
         return;
     };
@@ -148,6 +160,13 @@ pub(super) fn drain_peer(
     let Some(parent) = program.parent() else {
         return;
     };
+    // Mount isolated its streams before service launch. An unavailable
+    // unmount does so only here, after the release yielded a usable grant.
+    if let Role::Unmount(isolate) = role {
+        if isolate().is_err() {
+            return;
+        }
+    }
     if let Ok(mut child) = Command::new(&program)
         .arg(WindowsNfsSession::CLI_DRAIN)
         .arg(id)

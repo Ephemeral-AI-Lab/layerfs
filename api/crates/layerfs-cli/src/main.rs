@@ -46,6 +46,12 @@ fn main() -> std::process::ExitCode {
         [family, name, ..] if family == "workspace" && name == "mount" => {
             layerfs_api::WindowsNfsSession::enable_cli_owner();
         }
+        [family, name, ..] if family == "workspace" && name == "unmount" => {
+            // Defer isolation until a proven loss needs an observer.
+            layerfs_api::WindowsNfsSession::enable_cli_unmount(
+                layerfs_os::process::isolate_cli_stdio,
+            );
+        }
         _ => {}
     }
     run::main(words)

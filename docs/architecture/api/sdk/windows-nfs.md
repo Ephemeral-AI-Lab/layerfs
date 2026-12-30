@@ -431,17 +431,23 @@ Branch checks earlier registrations. A standalone unmount that cannot
 reach its service also checks its own registration. The unmount still
 fails. A reported release applies only to the Store registration.
 
-For a new standalone offer, the same-Branch mount that releases a lost
-peer can pass a one-use [protected grant](../../control/home/README.md#native-windows-cli-controller-records)
+For a new standalone offer, whichever of these commands releases the
+lost registration can pass a one-use [protected grant](../../control/home/README.md#native-windows-cli-controller-records)
 to a short-lived copy of the installed CLI. It can answer the old
 unmount sequence for up to 23 seconds without delaying the new mount.
 It cannot grant new access, close the new client or change any files
 in the old Workspace. The attempt marker is no evidence of a reply.
 If the observer cannot start or the port is occupied, Windows can still
-delay a later unmount. A separate unavailable unmount can settle the
-registration but cannot start this observer. If it ran first, the next
-mount has no registration from which to recover the old address.
-Keep custody until the new client's own closure is verified.
+delay a later unmount. Keep custody until the new client's own
+closure is verified.
+
+Only an unavailable standalone unmount with a confirmed release and a
+grant [isolates its three standard streams](../../engine/bridge/README.md#windows-attachment-records)
+just before it starts the observer. Callers can read the refusal and
+reach EOF without waiting for a late Windows notification. Failure to
+isolate skips that observer. The command still returns `Unavailable`
+and never repeats the release. Successful unmount and SDK calls do
+not use this handoff path.
 
 `workspace status` and `commit get` stay read-only. A missing file,
 different file identity, old credential, uncertain operation or a

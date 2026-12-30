@@ -202,7 +202,12 @@ impl<'a> WindowsCalls<'a> {
                 return Err(why);
             };
             let note = match release_cli_loss(self.home, id, None) {
-                Ok(Some(_)) => ". Released only the lost registration. Unmount remains unconfirmed",
+                Ok(Some(receipt)) => {
+                    if let Some(root) = self.home.parent() {
+                        super::owner::drain_peer(root, id, receipt);
+                    }
+                    ". Released only the lost registration. Unmount remains unconfirmed"
+                }
                 Ok(None) => "",
                 Err(_) => ". Registration release unconfirmed. Retain the runtime",
             };

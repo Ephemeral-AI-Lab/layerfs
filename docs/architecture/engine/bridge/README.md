@@ -220,6 +220,11 @@ It clears only `HANDLE_FLAG_INHERIT` with [SetHandleInformation](https://learn.m
 on the CLI's existing standard handles. The service gets its own startup
 pipes. This lets a parent observe CLI exit and the end of both output
 streams while the Workspace remains live. A failure stops the launch.
+An unavailable standalone unmount uses the same boundary only when it
+has released its own lost registration and is about to pass a protected
+grant to a [late observer](../kernel-routes/nfs.md#after-loss-of-a-windows-unc-daemon).
+If isolation fails, the observer stays off. The release stands and the
+unmount remains unconfirmed. A normal unmount never calls this boundary.
 This changes no parent handles and does not cover other inheritable
 handles. SDK hosts control their own inheritance. An external controller
 also owns its own service startup.

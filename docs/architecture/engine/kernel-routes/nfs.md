@@ -295,9 +295,9 @@ waits on the actual service. After abnormal exit and a confirmed
 it takes the UNC path and NFS port from the verified offer and calls this
 same helper once. The service image pin ends before the observer waits.
 
-If the owning process is also gone, the next same-Branch CLI mount
-can settle the old registration. New
-standalone offers permit one [private handoff](../../control/home/README.md#native-windows-cli-controller-records)
+If the owning process is also gone, the next same-Branch CLI mount or
+an unavailable local CLI unmount of that Workspace can settle the old
+registration. New standalone offers permit one [private handoff](../../control/home/README.md#native-windows-cli-controller-records)
 after a **confirmed** conditional release. The receiving process verifies
 the grant and the original guard. It derives the host from the original
 Workspace id, checks it against the private path and binds the original

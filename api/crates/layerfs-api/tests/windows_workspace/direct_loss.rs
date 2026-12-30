@@ -166,11 +166,21 @@ fn remount_releases_only_the_dead_registration() {
 #[test]
 #[ignore = "private NTFS, active native NFS client and test-only PowerShell"]
 fn peer_release_unblocks_a_fresh_client_after_losing_the_owner() {
+    check_lost_client(false);
+}
+
+#[test]
+#[ignore = "private NTFS, active native NFS client and test-only PowerShell"]
+fn unavailable_unmount_hands_off_the_lost_client_before_a_new_mount() {
+    check_lost_client(true);
+}
+
+fn check_lost_client(unmount_first: bool) {
     let (root, base) = provision(&new_root());
     let old = View::mount(&root, true);
     old.write("pending", b"no publication");
     // The original observer cannot settle the held registration. Do
-    // not confirm client closure. Only the next mount has another chance.
+    // not confirm client closure. The next command must verify the loss.
     let held = fs::File::open(old.records.join("runtime.guard")).unwrap();
     let lost = stop(&old);
     wait_for_idle();
@@ -180,6 +190,15 @@ fn peer_release_unblocks_a_fresh_client_after_losing_the_owner() {
     assert!(!old.records.join("drain.dpapi").try_exists().unwrap());
     drop(held);
 
+    if unmount_first {
+        // The CLI helper bounds both process exit and output EOF. The
+        // observer must stay independent of the failed call's pipes.
+        let refusal = old.run("unmount", &[], Some("Unavailable"));
+        assert!(refusal.get("unmounted").is_none());
+        assert!(registrations(&root).is_empty());
+        assert!(old.records.join("release.dpapi").is_file());
+        assert!(kept(&old) == saved);
+    }
     let fresh = View::mount(&root, true);
     assert_eq!(fresh.head, base);
     assert_eq!(registrations(&root), [entry(&fresh)]);
@@ -217,6 +236,7 @@ fn unavailable_unmount_needs_sole_access() {
     dead.run("unmount", &[], Some("Unavailable"));
     assert_eq!(registrations(&root), [lost]);
     assert!(!dead.records.join("release.dpapi").try_exists().unwrap());
+    assert!(!dead.records.join("drain.dpapi").try_exists().unwrap());
     drop(busy);
     println!("CHECK an unavailable endpoint with a held guard was insufficient");
     let failure = dead.run("unmount", &[], Some("Unavailable"));

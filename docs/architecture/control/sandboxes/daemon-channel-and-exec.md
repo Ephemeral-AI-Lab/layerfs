@@ -144,7 +144,9 @@ The calling process authenticates the service before Bind and seals the
 [local receipts](../home/README.md#native-windows-cli-controller-records).
 The private process waits for exit. A later independent command reads
 the receipts without assuming ownership of the old process handle.
-After settling a lost registration a standalone mount can delegate a bounded
+After confirming release of a lost registration, the next standalone
+mount on that Branch or an unavailable unmount of that Workspace can
+delegate a bounded
 [unmount observer](../../engine/kernel-routes/nfs.md#after-loss-of-a-windows-unc-daemon)
 to the installed CLI. That observer can answer no file operations.
 
