@@ -307,7 +307,6 @@ impl PostgresHandles {
                     digest_floor,
                     trace_salt,
                     orphans: Default::default(),
-                    holder: None,
                     mark_budget: std::sync::atomic::AtomicU64::new(
                         crate::history::spill::BUDGET_BYTES,
                     ),

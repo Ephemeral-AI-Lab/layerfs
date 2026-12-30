@@ -123,8 +123,6 @@ use crate::rt;
 use layerfs_protocol::sdk::SdkValue;
 use rt::{branch_arg as branch, path_arg as path, t, Backend, Counts, Measured, Pin, Store};
 
-// layerfs-project#471: a write asks first whether its own label is live, one
-// statement more on both engines, in no round trip of its own.
 /// SQLite: `[0, 0, statements, transactions]` per role. Baseline,
 /// 3a904ac225 (production source identical to 056e920166), then lane W's
 /// items (module comment). #394: `.warm` pool-reader statements drop where
@@ -144,89 +142,89 @@ const SQLITE: &[Pin] = &[
     // probe write.new_file: 77 statements
     pin(
         "write.new_file.cold",
-        [0, 0, 68, 12],
+        [0, 0, 67, 12],
         [0, 0, 0, 0],
         [0, 0, 61, 4],
     ),
     pin(
         "write.new_file.warm",
-        [0, 0, 33, 7],
+        [0, 0, 32, 7],
         [0, 0, 0, 0],
         [0, 0, 10, 2],
     ),
     // probe write.overwrite: 54
     pin(
         "write.overwrite.cold",
-        [0, 0, 53, 7],
+        [0, 0, 52, 7],
         [0, 0, 0, 0],
         [0, 0, 74, 4],
     ),
     pin(
         "write.overwrite.warm",
-        [0, 0, 22, 3],
+        [0, 0, 21, 3],
         [0, 0, 0, 0],
         [0, 0, 8, 2],
     ),
     // probe edit.2000_lines: 52
     pin(
         "edit.2000_lines.cold",
-        [0, 0, 57, 6],
+        [0, 0, 56, 6],
         [0, 0, 0, 0],
         [0, 0, 69, 4],
     ),
     pin(
         "edit.2000_lines.warm",
-        [0, 0, 22, 3],
+        [0, 0, 21, 3],
         [0, 0, 0, 0],
         [0, 0, 8, 2],
     ),
     // probe mkdir: 69
-    pin("mkdir.cold", [0, 0, 71, 11], [0, 0, 0, 0], [0, 0, 64, 4]),
-    pin("mkdir.warm", [0, 0, 33, 7], [0, 0, 0, 0], [0, 0, 10, 2]),
+    pin("mkdir.cold", [0, 0, 70, 11], [0, 0, 0, 0], [0, 0, 64, 4]),
+    pin("mkdir.warm", [0, 0, 32, 7], [0, 0, 0, 0], [0, 0, 10, 2]),
     // probe cp.file: 64
-    pin("cp.file.cold", [0, 0, 67, 11], [0, 0, 0, 0], [0, 0, 87, 4]),
-    pin("cp.file.warm", [0, 0, 32, 7], [0, 0, 0, 0], [0, 0, 8, 2]),
+    pin("cp.file.cold", [0, 0, 66, 11], [0, 0, 0, 0], [0, 0, 87, 4]),
+    pin("cp.file.warm", [0, 0, 31, 7], [0, 0, 0, 0], [0, 0, 8, 2]),
     // probe mv.file: 60
-    pin("mv.file.cold", [0, 0, 69, 10], [0, 0, 0, 0], [0, 0, 80, 4]),
-    pin("mv.file.warm", [0, 0, 32, 7], [0, 0, 0, 0], [0, 0, 10, 2]),
+    pin("mv.file.cold", [0, 0, 68, 10], [0, 0, 0, 0], [0, 0, 80, 4]),
+    pin("mv.file.warm", [0, 0, 31, 7], [0, 0, 0, 0], [0, 0, 10, 2]),
     // probe rm.file: 58
-    pin("rm.file.cold", [0, 0, 73, 9], [0, 0, 0, 0], [0, 0, 86, 4]),
-    pin("rm.file.warm", [0, 0, 31, 6], [0, 0, 0, 0], [0, 0, 8, 2]),
+    pin("rm.file.cold", [0, 0, 72, 9], [0, 0, 0, 0], [0, 0, 86, 4]),
+    pin("rm.file.warm", [0, 0, 30, 6], [0, 0, 0, 0], [0, 0, 8, 2]),
     // probe apply.10_writes: 74
     pin(
         "apply.10_writes.cold",
-        [0, 0, 81, 12],
+        [0, 0, 80, 12],
         [0, 0, 0, 0],
         [0, 0, 71, 4],
     ),
     pin(
         "apply.10_writes.warm",
-        [0, 0, 35, 7],
+        [0, 0, 34, 7],
         [0, 0, 0, 0],
         [0, 0, 7, 2],
     ),
     // probe rm.dir_100_recursive: 179
     pin(
         "rm.dir_100_recursive.cold",
-        [0, 0, 62, 9],
+        [0, 0, 61, 9],
         [0, 0, 0, 0],
         [0, 0, 64, 4],
     ),
     pin(
         "rm.dir_100_recursive.warm",
-        [0, 0, 33, 6],
+        [0, 0, 32, 6],
         [0, 0, 0, 0],
         [0, 0, 14, 2],
     ),
     pin(
         "apply.10_dirs.cold",
-        [0, 0, 78, 12],
+        [0, 0, 77, 12],
         [0, 0, 0, 0],
         [0, 0, 92, 4],
     ),
     pin(
         "apply.10_dirs.warm",
-        [0, 0, 34, 7],
+        [0, 0, 33, 7],
         [0, 0, 0, 0],
         [0, 0, 19, 2],
     ),
@@ -260,13 +258,13 @@ const POSTGRESQL: &[Pin] = &[
     // probe write.new_file: 66 trips (its process's first create)
     pin(
         "write.new_file.cold",
-        [2, 51, 47, 8],
+        [2, 51, 46, 8],
         [0, 0, 0, 0],
         [1, 15, 15, 1],
     ),
     pin(
         "write.new_file.warm",
-        [0, 23, 23, 5],
+        [0, 23, 22, 5],
         [0, 0, 0, 0],
         [0, 4, 4, 0],
     ),
@@ -297,52 +295,52 @@ const POSTGRESQL: &[Pin] = &[
         [0, 2, 2, 0],
     ),
     // probe mkdir: 45
-    pin("mkdir.cold", [2, 55, 51, 8], [0, 0, 0, 0], [1, 16, 16, 1]),
-    pin("mkdir.warm", [0, 23, 23, 5], [0, 0, 0, 0], [0, 4, 4, 0]),
+    pin("mkdir.cold", [2, 55, 50, 8], [0, 0, 0, 0], [1, 16, 16, 1]),
+    pin("mkdir.warm", [0, 23, 22, 5], [0, 0, 0, 0], [0, 4, 4, 0]),
     // probe cp.file: 44
-    pin("cp.file.cold", [2, 52, 48, 8], [0, 0, 0, 0], [1, 27, 27, 1]),
-    pin("cp.file.warm", [0, 23, 23, 5], [0, 0, 0, 0], [0, 1, 1, 0]),
+    pin("cp.file.cold", [2, 52, 47, 8], [0, 0, 0, 0], [1, 27, 27, 1]),
+    pin("cp.file.warm", [0, 23, 22, 5], [0, 0, 0, 0], [0, 1, 1, 0]),
     // probe mv.file: 40
-    pin("mv.file.cold", [2, 51, 44, 7], [0, 0, 0, 0], [1, 17, 17, 1]),
-    pin("mv.file.warm", [0, 23, 23, 5], [0, 0, 0, 0], [0, 4, 4, 0]),
+    pin("mv.file.cold", [2, 51, 43, 7], [0, 0, 0, 0], [1, 17, 17, 1]),
+    pin("mv.file.warm", [0, 23, 22, 5], [0, 0, 0, 0], [0, 4, 4, 0]),
     // probe rm.file: 37
-    pin("rm.file.cold", [2, 48, 44, 6], [0, 0, 0, 0], [1, 17, 17, 1]),
-    pin("rm.file.warm", [0, 21, 23, 4], [0, 0, 0, 0], [0, 1, 1, 0]),
+    pin("rm.file.cold", [2, 48, 43, 6], [0, 0, 0, 0], [1, 17, 17, 1]),
+    pin("rm.file.warm", [0, 21, 22, 4], [0, 0, 0, 0], [0, 1, 1, 0]),
     // probe apply.10_writes: 46
     pin(
         "apply.10_writes.cold",
-        [2, 55, 51, 8],
+        [2, 55, 50, 8],
         [0, 0, 0, 0],
         [1, 17, 17, 1],
     ),
     pin(
         "apply.10_writes.warm",
-        [0, 23, 23, 5],
+        [0, 23, 22, 5],
         [0, 0, 0, 0],
         [0, 1, 1, 0],
     ),
     // probe rm.dir_100_recursive: 151
     pin(
         "rm.dir_100_recursive.cold",
-        [2, 51, 46, 6],
+        [2, 51, 45, 6],
         [0, 0, 0, 0],
         [1, 17, 17, 1],
     ),
     pin(
         "rm.dir_100_recursive.warm",
-        [0, 23, 25, 4],
+        [0, 23, 24, 4],
         [0, 0, 0, 0],
         [0, 8, 8, 0],
     ),
     pin(
         "apply.10_dirs.cold",
-        [2, 54, 49, 8],
+        [2, 54, 48, 8],
         [0, 0, 0, 0],
         [1, 25, 25, 1],
     ),
     pin(
         "apply.10_dirs.warm",
-        [0, 23, 23, 5],
+        [0, 23, 22, 5],
         [0, 0, 0, 0],
         [0, 6, 6, 0],
     ),

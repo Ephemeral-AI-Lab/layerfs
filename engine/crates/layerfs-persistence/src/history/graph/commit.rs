@@ -119,10 +119,13 @@ pub(crate) fn first_parent_contains(
 
 /// Publishes one candidate against the expected Branch head. The Branch, its
 /// LayerStack, base root and head Commit come from one statement; only a
-/// forced overwrite reads the Commit it expected separately.
+/// forced overwrite reads the Commit it expected separately. With `holder`,
+/// the Committing Workspace's mount label, that statement reads the label
+/// too and a refused one writes nothing.
 pub(crate) fn commit_branch(
     tx: &Transaction<'_>,
     request: &CommitRequest,
+    holder: Option<[u8; 16]>,
 ) -> HistoryResult<CommitOutcome> {
     // Spec 5: the project epoch is read no later than the resources the
     // write depends on. One statement reads the Branch, the rows it resolves
@@ -130,7 +133,7 @@ pub(crate) fn commit_branch(
     // epoch, then a re-read): a removal that committed before it is visible
     // (its row is filtered), and one that commits after it changes the epoch
     // `confirm` re-checks, so the Commit never lands on a retired Branch.
-    let (rows, epoch) = super::branch::snapshot_rows_with_epoch(tx, request.branch)?
+    let (rows, epoch) = super::branch::snapshot_rows_with_epoch(tx, request.branch, holder)?
         .ok_or(HistoryError::Missing(Missing::Branch))?;
     let fence = crate::gc::fence::observed(rows.branch.stack, epoch)?;
     let branch = rows.branch.clone();

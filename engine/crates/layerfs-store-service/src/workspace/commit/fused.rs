@@ -187,6 +187,21 @@ pub(super) fn commit_request(
 }
 
 impl BoundWorkspace {
+    /// The separate path's publication: held by this Workspace's mount label
+    /// ([`Self::gc_op`]) when it registered one, as the fused transaction is.
+    /// The statement that reads the Branch reads that label, and one no
+    /// longer live is the Commit's definite refusal.
+    pub(super) fn commit_history(
+        &self,
+        intent: &CommitRequest,
+    ) -> Result<CommitOutcome, CommitError> {
+        match self.gc_op {
+            Some(holder) => self.store.history.commit_branch_held(intent, holder),
+            None => self.store.history.commit_branch(intent),
+        }
+        .map_err(CommitError::History)
+    }
+
     /// Whether this Commit is made fused: the Store has a committer, the
     /// Commit is not forced (force reads the head before the lane),
     /// the head it must be made over, if any, is the bound one,
@@ -308,8 +323,7 @@ impl BoundWorkspace {
         let committer = self
             .store
             .committer()
-            .ok_or(CommitError::Context("fused Commit without a committer"))?
-            .held_by(self.gc_op);
+            .ok_or(CommitError::Context("fused Commit without a committer"))?;
         // Nothing changed against the bound root: not a fused Commit (the
         // separate path answers UpToDate).
         if candidate.0 == snapshot.effective_root {
@@ -347,7 +361,7 @@ impl BoundWorkspace {
             let reply = phase(timing, "publish.fused", || {
                 self.authorize_publication().map_err(Dispatch::Revoked)?;
                 committer
-                    .commit(publication, stack, &request, rows)
+                    .commit_with_holder(publication, stack, &request, rows, self.gc_op)
                     .map_err(Dispatch::Sent)
             });
             let reply = match reply {

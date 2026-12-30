@@ -163,10 +163,11 @@ pub(crate) fn initialize(
             timer,
             Arc::clone(&counters),
             |stack, holder| {
-                handles.history.held_by(holder).initialize_project(
+                handles.history.initialize_project_with_holder(
                     stack,
                     request.branch,
                     request.branch_name.clone(),
+                    holder,
                 )
             },
         )

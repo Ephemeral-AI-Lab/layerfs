@@ -28,7 +28,7 @@ const CHUNK_PACK: &str = "decode('4c465041434b0000\
     28000000080000000800000001000000','hex')";
 
 /// The tables every Store's size is in.
-const GROWING: [&str; 10] = [
+const GROWING: [&str; 9] = [
     "pack",
     "object_location",
     "inode_value_block",
@@ -38,7 +38,6 @@ const GROWING: [&str; 10] = [
     "commit_lineage",
     "layer",
     "layer_lineage",
-    "gc_intent",
 ];
 
 /// The identity of the `n`th project, Branch, Commit or Layer as SQL: the byte
