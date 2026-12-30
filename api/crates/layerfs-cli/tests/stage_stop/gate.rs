@@ -44,6 +44,8 @@ pub struct Parked {
     child: Child,
     listener: UnixListener,
     stream: UnixStream,
+    /// The call's other threads, each standing at a point of its own.
+    others: Vec<UnixStream>,
     socket: PathBuf,
     stdout: Option<JoinHandle<Vec<u8>>>,
     stderr: Option<JoinHandle<Vec<u8>>>,
@@ -142,7 +144,8 @@ pub fn park_named(home: &Path, words: &[&str], named: &[String]) -> Parked {
         .expect("the parked layerfs call");
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
-    let stream = match reached(&listener, &mut child, &named[0]) {
+    let mut others = Vec::new();
+    let stream = match reached(&listener, &mut child, &named[0], &mut others) {
         Ok(stream) => stream,
         Err(status) => {
             let (out, err) = (joined(stdout), joined(stderr));
@@ -153,6 +156,7 @@ pub fn park_named(home: &Path, words: &[&str], named: &[String]) -> Parked {
         child,
         listener,
         stream,
+        others,
         socket,
         stdout,
         stderr,
@@ -161,13 +165,33 @@ pub fn park_named(home: &Path, words: &[&str], named: &[String]) -> Parked {
 }
 
 /// Waits, at most [`WAIT`], until `child` stands at `named` on `listener`;
-/// its end first answers its status.
+/// its end first answers its status. A thread that reaches the point of
+/// another call before that is left standing there, in `others`.
 fn reached(
     listener: &UnixListener,
     child: &mut Child,
     named: &str,
+    others: &mut Vec<UnixStream>,
 ) -> Result<UnixStream, ExitStatus> {
     let until = Instant::now() + WAIT;
+    let call = |point: &str| point.split(':').next().map(str::to_owned);
+    loop {
+        let (stream, point) = arrived(listener, child, named, until)?;
+        if point == named {
+            return Ok(stream);
+        }
+        assert_ne!(call(&point), call(named), "{point}: parked before {named}");
+        others.push(stream);
+    }
+}
+
+/// The next thread of `child` that stands at a point, and that point.
+fn arrived(
+    listener: &UnixListener,
+    child: &mut Child,
+    named: &str,
+    until: Instant,
+) -> Result<(UnixStream, String), ExitStatus> {
     let stream = loop {
         match listener.accept() {
             Ok((stream, _)) => break stream,
@@ -189,8 +213,7 @@ fn reached(
     BufReader::new(&stream)
         .read_line(&mut line)
         .expect("the parked call's line");
-    assert_eq!(line.trim_end(), named, "the call parked at another point");
-    Ok(stream)
+    Ok((stream, line.trim_end().to_owned()))
 }
 
 impl Parked {
@@ -233,7 +256,7 @@ impl Parked {
         self.release(signal);
         let call = self.point.split(':').next().unwrap_or_default();
         let named = format!("{call}:{point}");
-        match reached(&self.listener, &mut self.child, &named) {
+        match reached(&self.listener, &mut self.child, &named, &mut self.others) {
             Ok(stream) => self.stream = stream,
             Err(status) => panic!("{}: ended before {named}: {status}", self.point),
         }
