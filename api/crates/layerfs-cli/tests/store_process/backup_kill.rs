@@ -23,6 +23,7 @@ use layerfs_protocol::sdk::SdkValue;
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
 use std::io::BufRead;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -539,48 +540,47 @@ fn backup_restore_new_and_overwrite_stopped_before_at_and_after_commit() {
     );
     assert!(!paths::store_file(&home, "fresh").exists());
 
-    // 2. New Store at commit (`install` link held on home.lock): SIGKILL
-    let home_lock = home.join("layerfs.lock");
-    let (mut child, rx, mut seen) =
-        spawn_backup_until_phase(&home, &["backup", "restore", "b", "s", "fresh"], "download");
-    let held = layerfs_home::lock::entity::take(&home_lock, WAIT, "new restore install").unwrap();
-    wait_rx_phase(&rx, "install", &mut seen);
-    assert!(
-        child.0.try_wait().unwrap().is_none(),
-        "new restore exited before install lock"
-    );
-    child.0.kill().unwrap();
-    assert_eq!(child.0.wait().unwrap().signal(), Some(9));
-    drop(held);
+    // Both installs announce the phase before taking the home lock.
+    // Hold it from download so the rename cannot beat the test.
+    let kill_before_install = |target: &str| {
+        let words = ["backup", "restore", "b", "s", target];
+        let (mut child, rx, mut seen) = spawn_backup_until_phase(&home, &words, "download");
+        let home_lock = home.join("layerfs.lock");
+        let _held = layerfs_home::lock::entity::take(&home_lock, WAIT, "restore install").unwrap();
+        wait_rx_phase(&rx, "install", &mut seen);
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "restore of {target} exited before install lock"
+        );
+        child.0.kill().unwrap();
+        assert_eq!(child.0.wait().unwrap().signal(), Some(9));
+    };
+    kill_before_install("fresh");
     assert!(!paths::store_file(&home, "fresh").exists());
 
-    // 3. New Store after commit (`record rebuild` held on store/fresh/lock): SIGKILL -> usable & settles
-    let fresh_dir = paths::store_dir(&home, "fresh");
-    layerfs_home::disk::private_dir(&fresh_dir).unwrap();
-    let fresh_lock = fresh_dir.join("lock");
-    let held =
-        layerfs_home::lock::entity::take(&fresh_lock, WAIT, "new restore post-commit").unwrap();
-    let (mut child, _rx, _seen) =
-        spawn_backup_until_phase(&home, &["backup", "restore", "b", "s", "fresh"], "install");
-    let deadline = Instant::now() + WAIT;
-    while !(paths::store_file(&home, "fresh").is_file()
-        && paths::store_record(&home, "fresh").is_file())
+    // A new restore publishes the record last. There is no subsequent
+    // record rebuild to block on the Store lock.
+    let words = ["backup", "restore", "b", "s", "fresh"];
+    #[cfg(all(target_os = "linux", feature = "store-fault"))]
+    crate::gate::park(&home, &words, "backup.restore", "AfterInstall").sigkill();
+    #[cfg(not(all(target_os = "linux", feature = "store-fault")))]
     {
-        if let Some(st) = child.0.try_wait().unwrap() {
-            panic!("new restore ended before post-commit lock wait: {st}");
-        }
-        assert!(Instant::now() < deadline, "fresh Store never linked");
-        std::thread::sleep(Duration::from_millis(20));
+        crate::invariants::not_run("post-install SIGKILL requires Linux and store-fault");
+        call(&home, &words);
     }
-    child.0.kill().unwrap();
-    assert_eq!(child.0.wait().unwrap().signal(), Some(9));
-    drop(held);
+    assert!(paths::store_file(&home, "fresh").is_file());
+    let record = layerfs_api::home::read_record(&paths::store_record(&home, "fresh"))
+        .unwrap()
+        .unwrap();
+    assert!(record.get("op").is_none(), "{record:?}");
+    let link = record.get("backups").unwrap().get("b").unwrap();
+    assert_eq!(link.get_text("file"), Some("s"));
     assert_settled_invariants(
         &home,
         "fresh",
         &SettledExpect {
             call: "backup.restore",
-            phase: Some("install"),
+            phase: None,
             committed: true,
             machine: Some(HOST_MACHINE),
             retired: None,
@@ -664,36 +664,12 @@ fn backup_restore_new_and_overwrite_stopped_before_at_and_after_commit() {
         },
     );
 
-    // 5. Overwrite restore at commit (`install` rename held by store/s/lock): SIGKILL
-    let s_lock = paths::store_dir(&home, "s").join("lock");
-    let (mut child, _rx, _seen) =
-        spawn_backup_until_phase(&home, &["backup", "restore", "b", "s", "s"], "install");
-    let held =
-        layerfs_home::lock::entity::take(&s_lock, WAIT, "overwrite restore install").unwrap();
-    let deadline = Instant::now() + WAIT;
-    loop {
-        if let Some(st) = child.0.try_wait().unwrap() {
-            panic!("overwrite restore ended before commit lock: {st}");
-        }
-        if let Ok(lock_file) = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&home_lock)
-        {
-            if !layerfs_home::lock::flock::try_lock(&lock_file, true).unwrap_or(true) {
-                break;
-            }
-            layerfs_home::lock::flock::unlock(&lock_file);
-        }
-        assert!(
-            Instant::now() < deadline,
-            "overwrite restore never reached install lock"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    child.0.kill().unwrap();
-    assert_eq!(child.0.wait().unwrap().signal(), Some(9));
-    drop(held);
+    // Equal contents cannot distinguish the original file from a replacement.
+    let file = paths::store_file(&home, "s");
+    let before = std::fs::metadata(&file).unwrap();
+    kill_before_install("s");
+    let after = std::fs::metadata(&file).unwrap();
+    assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
     assert_settled_invariants(
         &home,
         "s",
