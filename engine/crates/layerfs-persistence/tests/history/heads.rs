@@ -285,16 +285,12 @@ fn heads_follow_history_and_match_the_snapshot() {
     // reading again changes nothing
     assert_eq!(read_heads(&path).unwrap(), committed);
 
-    // the snapshot reports its bytes and has the same heads
-    let mut seen = Vec::new();
-    let snapshot = handles
-        .snapshot_observed(&temp.join("copy"), &mut |done, total| {
-            seen.push((done, total))
-        })
-        .unwrap();
-    let (done, total) = *seen.last().unwrap();
-    assert_eq!((done, total), (snapshot.bytes, snapshot.bytes));
-    assert!(seen.windows(2).all(|w| w[0].0 <= w[1].0));
+    // the snapshot has the same heads
+    let snapshot = handles.snapshot(&temp.join("copy")).unwrap();
+    assert_eq!(
+        snapshot.bytes,
+        std::fs::metadata(temp.join("copy")).unwrap().len()
+    );
     assert_eq!(read_heads(&temp.join("copy")).unwrap(), committed);
     // a Store nobody holds keeps no sidecar after a read (Linux's bundled
     // SQLite; macOS's system one may keep a persistent WAL)

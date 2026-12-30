@@ -25,12 +25,8 @@ impl From<PostgresSelection> for StoreSelection {
 /// Operations only a Store file has (snapshot, heads digest), as a capability.
 pub trait StoreFile {
     /// One consistent copy of this live Store to `destination`, a new file;
-    /// see [`StorageProvider::snapshot_observed`].
-    fn snapshot(
-        &self,
-        destination: &Path,
-        progress: &mut dyn FnMut(u64, u64),
-    ) -> Result<crate::SealedStore, PersistenceError>;
+    /// see [`StorageProvider::snapshot`].
+    fn snapshot(&self, destination: &Path) -> Result<crate::SealedStore, PersistenceError>;
     /// The heads digest of this Store's own file: its history heads and the
     /// paths its projects hide.
     fn heads_digest(&self) -> Result<[u8; 32], PersistenceError>;
@@ -42,12 +38,8 @@ pub trait StoreFile {
     fn checkpoint(&self) -> Result<bool, PersistenceError>;
 }
 impl StoreFile for StorageProvider {
-    fn snapshot(
-        &self,
-        destination: &Path,
-        progress: &mut dyn FnMut(u64, u64),
-    ) -> Result<crate::SealedStore, PersistenceError> {
-        self.snapshot_observed(destination, progress)
+    fn snapshot(&self, destination: &Path) -> Result<crate::SealedStore, PersistenceError> {
+        StorageProvider::snapshot(self, destination)
     }
     fn heads_digest(&self) -> Result<[u8; 32], PersistenceError> {
         crate::heads_digest(&self.session.path)

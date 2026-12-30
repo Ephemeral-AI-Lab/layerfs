@@ -357,7 +357,7 @@ pub fn run_observed_stoppable(
                             ),
                         )
                     })?
-                    .snapshot(&staged, &mut |_, _| {})
+                    .snapshot(&staged)
                     .map_err(|e| {
                         refused(
                             "Failed",
