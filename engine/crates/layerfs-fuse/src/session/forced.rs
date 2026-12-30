@@ -57,3 +57,34 @@ impl KernelSession {
         })
     }
 }
+
+pub(super) fn same_mount(bound: &mount::MountEntry, current: &mount::MountEntry) -> bool {
+    bound.id == current.id
+        && bound.device == current.device
+        && bound.filesystem == current.filesystem
+        && bound.source == current.source
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forced_detach_rejects_a_replacement_or_bind_mount() {
+        let bound = mount::MountEntry {
+            id: 30,
+            device: (0, 70),
+            filesystem: "fuse".into(),
+            source: "layerfs".into(),
+            options: String::new(),
+            super_options: String::new(),
+        };
+        let mut current = bound.clone();
+        assert!(same_mount(&bound, &current));
+        current.id += 1;
+        assert!(!same_mount(&bound, &current));
+        current.id = bound.id;
+        current.device.1 += 1;
+        assert!(!same_mount(&bound, &current));
+    }
+}
