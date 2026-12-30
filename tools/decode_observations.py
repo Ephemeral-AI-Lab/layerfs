@@ -55,6 +55,7 @@ OPERATIONS = {
     30: "RevokeForUnmount",
     31: "ReleaseUnattached",
     32: "ResumeRelease",
+    0xE0: "WindowsNfs",
 }
 STATEMENT_KINDS = [
     "startup",
@@ -593,8 +594,7 @@ def main():
     parser.add_argument("--trace", help="SDK trace file (LAYERFS_TRACE) to join by scope")
     args = parser.parse_args()
     traces = trace_scopes(args.trace) if args.trace else {}
-    source = open(args.logs, encoding="utf-8", errors="replace") if args.logs else sys.stdin
-    with source:
+    with open(args.logs, encoding="utf-8", errors="replace") if args.logs else sys.stdin as source:
         for group in decode(source, traces):
             print(json.dumps(group, separators=(",", ":")))
 
