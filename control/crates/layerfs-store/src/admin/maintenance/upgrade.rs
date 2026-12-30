@@ -26,14 +26,14 @@ use crate::admin::host_worker::handoff;
 use crate::admin::open::lease;
 use crate::admin::record::intent;
 use crate::admin::record::leftovers::{self, Caller, Kinds, When};
-use crate::admin::record::settle::Kind;
+use crate::admin::record::settle::{self, Kind};
 use crate::admin::record::store::{StoreRecord, StoreRef};
 use crate::admin::route::executor::{self, Executor, Worker};
 use crate::backend::sqlite::family;
 use crate::Related;
 use layerfs_home::disk::paths;
 use layerfs_home::record::intent::Op;
-use layerfs_home::record::settle::{Decision, Reach};
+use layerfs_home::record::settle::Reach;
 use layerfs_home::reply::events::{Events, PhaseUpdate, Stop};
 use layerfs_home::reply::outcome::{refused, stopped, Outcome};
 use layerfs_persistence::upgrade::{
@@ -390,9 +390,9 @@ impl Run<'_> {
 
 /// Legacy pre-dispatch phases settle stopped. A run marked for recovery
 /// may have committed, so its format decides. Current or newer
-/// settles as the run's success would (`After`: `op` and any earlier
+/// settles as the run's success would (`op` and any earlier
 /// `last_op` of an upgrade dropped, never `stopped`); `outdated` or
-/// `unsupported` is the old one (`Before`). A format that cannot be read
+/// `unsupported` is the old one. A format that cannot be read
 /// (a header that does not read, a worker status that names neither) may
 /// be either, so it cannot be told and keeps the `op` (S3, #373 review
 /// F3). The header of a Store here is read on every reach; one on a
@@ -403,10 +403,10 @@ pub(crate) fn recover(
     record: &StoreRecord,
     op: &Op,
     reach: Reach,
-) -> Result<Decision<StoreRecord>> {
+) -> Result<Option<StoreRecord>> {
     let store = record.name();
     let before = || {
-        Ok(Decision::Before(record.clone().settle_op_as(
+        Ok(Some(record.clone().settle_op_as(
             op,
             "stopped",
             layerfs_home::disk::now_ms(),
@@ -414,26 +414,20 @@ pub(crate) fn recover(
     };
     let by = |status: FormatStatus| match status {
         FormatStatus::Current | FormatStatus::Newer => {
-            Ok(Decision::After(record.clone().finish_op(op.name())))
+            Ok(Some(record.clone().finish_op(op.name())))
         }
         FormatStatus::Outdated | FormatStatus::Unsupported => before(),
     };
-    let cannot = |why: &str| {
-        Ok(Decision::CannotTell(crate::admin::record::settle::busy(
-            store, op, why,
-        )))
-    };
+    let cannot = |why: &str| settle::unresolved(reach, settle::busy(store, op, why));
     let store_ref = record.store_ref()?;
     match store_ref {
         StoreRef::Postgres { .. } if op.phase() != "convert" => before(),
-        StoreRef::Postgres { .. } if reach == Reach::Records => {
-            cannot("its format is read on its PostgreSQL server")
-        }
+        StoreRef::Postgres { .. } if reach == Reach::Records => Ok(None),
         StoreRef::Postgres { .. } => {
             let url = crate::admin::record::store::url(record)?;
             match postgresql_format(&url, &postgresql_schema(record)?) {
                 Ok(format) => by(format.status),
-                Err(error) => Ok(Decision::CannotTell(refusal(error, "convert", None))),
+                Err(error) => Err(refusal(error, "convert", None)),
             }
         }
         StoreRef::Sqlite { .. } if op.phase() != "commit" => before(),
@@ -448,9 +442,7 @@ pub(crate) fn recover(
                     .as_str(),
                 ),
             },
-            Ok(Executor::Worker(_)) if reach == Reach::Records => {
-                cannot("its format is read on its machine's worker")
-            }
+            Ok(Executor::Worker(_)) if reach == Reach::Records => Ok(None),
             Ok(Executor::Worker(mut worker)) => {
                 let request = SdkValue::map([
                     ("store", SdkValue::text(store)),
@@ -470,10 +462,10 @@ pub(crate) fn recover(
                             .as_str(),
                         ),
                     },
-                    Err(refusal) => Ok(Decision::CannotTell(refusal)),
+                    Err(refusal) => settle::unresolved(reach, refusal),
                 }
             }
-            Err(refusal) => Ok(Decision::CannotTell(refusal)),
+            Err(refusal) => settle::unresolved(reach, refusal),
         },
     }
 }
