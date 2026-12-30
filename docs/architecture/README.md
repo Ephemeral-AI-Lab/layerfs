@@ -13,7 +13,10 @@ maintained design reference for contributors. To *use* LayerFS, read the
 
 A layer may depend only on the layers below it. The boundary guard
 [`tools/check_product_boundary.py`](../../tools/check_product_boundary.py)
-enforces it.
+enforces it. The same rule covers Rust test modules loaded with `#[path]`.
+Each scan resolves crate roots once. It resolves each test file and its
+include targets before checking their layers, so a symlink cannot turn an
+upward include into a permitted one.
 
 ```text
 +----------------------------------------------------------------+

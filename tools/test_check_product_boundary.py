@@ -4,6 +4,7 @@ import tomllib
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from check_product_boundary import (
     AI_AUTHOR,
@@ -25,6 +26,7 @@ from check_product_boundary import (
     retired_name_violations,
     shared_part_violations,
     source_findings,
+    test_path_findings,
     test_path_violations,
     unsafe_violations,
     violations,
@@ -1420,6 +1422,28 @@ class LayerBoundaryTests(unittest.TestCase):
         self.assertFalse(
             dependency_violations('[package]\nname="layerfs-persistence"\n[dev-dependencies]\nrusqlite="1"')
         )
+
+    def test_path_scan_resolves_roots_once_and_keeps_each_upward_include(self):
+        with TemporaryDirectory() as directory:
+            base = Path(directory)
+            low, high = base / "content", base / "api"
+            packages = {low: "layerfs-content", high: "layerfs-api"}
+            first, second = low / "tests/a.rs", low / "tests/b.rs"
+            source = '#[path = "../../api/tests/helper.rs"] mod helper;'
+            sources = [(first, source), (second, "\n" + source + "\n" + source), (high / "tests/c.rs", "mod c;")]
+            roots = []
+            resolve = Path.resolve
+
+            def record(path):
+                if path in packages:
+                    roots.append(path)
+                return resolve(path)
+
+            with patch.object(Path, "resolve", record):
+                found = list(test_path_findings(packages, iter(sources)))
+            self.assertCountEqual(roots, [low, high])
+            self.assertEqual([(p, line) for p, line, _ in found], [(first, 1), (second, 2), (second, 3)])
+            self.assertTrue(all("layerfs-content" in reason and "layerfs-api" in reason for _, _, reason in found))
 
     def test_path_escape_rejects_all_upward_includes(self):
         with TemporaryDirectory() as directory:

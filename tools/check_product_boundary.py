@@ -392,23 +392,29 @@ def crate_directories(root):
     )
 
 
-def test_path_violations(path, source, packages):
-    """Resolve test includes before checking their owning crate's layer."""
-    packages = {root.resolve(): name for root, name in packages.items()}
-    path = path.resolve()
-    owner = next((root for root in packages if path.is_relative_to(root)), None)
-    if owner is None or packages[owner] not in LAYER:
-        return []
-    found = []
-    for match in re.finditer(r'#\s*\[\s*path\s*=\s*"([^"]+)"\s*\]', source):
-        target = (path.parent / match[1]).resolve()
-        destination = next((root for root in packages if target.is_relative_to(root)), None)
-        if destination is None:
+def test_path_findings(packages, sources):
+    """Resolve the crate roots once per scan, and each include against its own source."""
+    roots = {root.resolve(): name for root, name in packages.items()}
+    for path, source in sources:
+        includes = list(re.finditer(r'#\s*\[\s*path\s*=\s*"([^"]+)"\s*\]', source))
+        if not includes:
             continue
-        name, dependency = packages[owner], packages[destination]
-        for _, reason in layer_violations(name, dependency, "test #[path]"):
-            found.append((source.count("\n", 0, match.start()) + 1, reason))
-    return found
+        resolved = path.resolve()
+        owner = next((root for root in roots if resolved.is_relative_to(root)), None)
+        if owner is None or roots[owner] not in LAYER:
+            continue
+        for include in includes:
+            target = (resolved.parent / include[1]).resolve()
+            destination = next((root for root in roots if target.is_relative_to(root)), None)
+            if destination is None:
+                continue
+            for _, reason in layer_violations(roots[owner], roots[destination], "test #[path]"):
+                yield path, source.count("\n", 0, include.start()) + 1, reason
+
+
+def test_path_violations(path, source, packages):
+    """Check a single in-memory source against the same rules as a full scan."""
+    return [(line, reason) for _, line, reason in test_path_findings(packages, [(path, source)])]
 
 
 ENGINES_AND_CLUSTER2 = {
@@ -2048,11 +2054,10 @@ def main():
     for name, reason in fuser_source_violations(parsed, tomllib.loads((root / "Cargo.lock").read_text()), config):
         print(f"{name}:1: {reason}")
         failures += 1
-    for package in packages:
-        for path in sorted((package / "tests").rglob("*.rs")):
-            for line, reason in test_path_violations(path, path.read_text(), packages):
-                print(f"{path.relative_to(root)}:{line}: {reason}")
-                failures += 1
+    tests = ((path, path.read_text()) for package in packages for path in sorted((package / "tests").rglob("*.rs")))
+    for path, line, reason in test_path_findings(packages, tests):
+        print(f"{path.relative_to(root)}:{line}: {reason}")
+        failures += 1
     for relative, line, reason in retired_name_findings(root)[1]:
         print(f"{relative}:{line}: {reason}")
         failures += 1
