@@ -6,6 +6,7 @@ mod fence;
 mod mark;
 mod mark_edges;
 mod publication_contract;
+mod schema_tables;
 mod sessions;
 #[path = "../support/mod.rs"]
 mod support;
