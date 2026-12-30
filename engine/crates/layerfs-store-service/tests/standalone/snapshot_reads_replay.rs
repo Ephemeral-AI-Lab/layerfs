@@ -227,6 +227,7 @@ impl layerfs_content::AuthenticatedObjects for Counting<'_> {
 #[test]
 fn split() {
     if std::env::var("LFS354_MODE").as_deref() != Ok("split") {
+        eprintln!("NOT_RUN: set LFS354_MODE=split and its Store");
         return;
     }
     let Some(p) = probe() else { return };
@@ -338,6 +339,7 @@ fn split() {
 #[test]
 fn export() {
     if std::env::var("LFS354_MODE").as_deref() != Ok("export") {
+        eprintln!("NOT_RUN: set LFS354_MODE=export and its Store");
         return;
     }
     let Some(p) = probe() else { return };
@@ -426,6 +428,7 @@ fn part(name: &str) -> bool {
 #[test]
 fn dump() {
     if std::env::var("LFS354_MODE").as_deref() != Ok("dump") {
+        eprintln!("NOT_RUN: set LFS354_MODE=dump and its Store");
         return;
     }
     let Some(p) = probe() else { return };
@@ -636,6 +639,7 @@ fn dump() {
 #[test]
 fn paging() {
     if std::env::var("LFS354_MODE").as_deref() != Ok("paging") {
+        eprintln!("NOT_RUN: set LFS354_MODE=paging and its Store");
         return;
     }
     let Some(p) = probe() else { return };
@@ -682,6 +686,7 @@ fn paging() {
 #[test]
 fn time() {
     if std::env::var("LFS354_MODE").as_deref() != Ok("time") {
+        eprintln!("NOT_RUN: set LFS354_MODE=time and its Store");
         return;
     }
     let Some(p) = probe() else { return };
@@ -737,6 +742,7 @@ fn storage(p: &Probe) -> layerfs_storage::Diagnostics {
 #[test]
 fn chain() {
     if std::env::var("LFS354_MODE").as_deref() != Ok("chain") {
+        eprintln!("NOT_RUN: set LFS354_MODE=chain and its Store");
         return;
     }
     let Some(p) = probe() else { return };
@@ -861,6 +867,7 @@ fn chain() {
 #[test]
 fn reuse() {
     if std::env::var("LFS354_MODE").as_deref() != Ok("reuse") {
+        eprintln!("NOT_RUN: set LFS354_MODE=reuse and its Store");
         return;
     }
     let Some(p) = probe() else { return };
@@ -955,6 +962,7 @@ fn reuse() {
 #[test]
 fn calls() {
     if std::env::var("LFS354_MODE").as_deref() != Ok("calls") {
+        eprintln!("NOT_RUN: set LFS354_MODE=calls and its Store");
         return;
     }
     let Some(p) = probe() else { return };
@@ -1039,6 +1047,7 @@ fn calls() {
 #[test]
 fn fixed() {
     if std::env::var("LFS354_MODE").as_deref() != Ok("fixed") {
+        eprintln!("NOT_RUN: set LFS354_MODE=fixed and its Store");
         return;
     }
     let Some(p) = probe() else { return };

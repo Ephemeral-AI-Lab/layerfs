@@ -764,10 +764,11 @@ At most 256 records are kept (`RETAINED_CAP`). A new one at the cap first
 removes the oldest `undelivered` records, which only inform: a killed CLI
 whose Commit landed adds one. An `uncertain` record is never removed by the
 worker; when they alone fill the cap, a new record fails as above (logged
-and reported). Drain, stop, crash and replacement leave the records;
-`machine.worker.retained` reports them, names the folder and gives `rm
-<home>/machine/<host>/retained/*.json` as its fix, once their Branches
-were checked. There is no call that removes them.
+and reported). Drain, stop, crash and replacement leave the records in
+`machine/<host>/retained/`. The [doctor tree](../doctor/README.md) omits
+the host worker, so a clean home or machine report says nothing about
+these records. Check each uncertain file mutation by its Commit attempt
+as described above. There is no call to remove these records.
 
 A scoped apply (`file apply --scope`) runs in the caller's process, not
 through the worker: its Workspace route is not a host Store write.

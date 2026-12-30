@@ -664,7 +664,9 @@ fn force_beside_a_read_inside_its_store_read_detaches_and_hands_off_cleanup() {
     // the worker and close the Workspace's reader pool token cleanly.
     staged.gate.release();
     within("Store read returned after release", || {
-        staged.gate.observe().holding == 0
+        // no longer held is not yet returned
+        let calls = staged.gate.observe();
+        calls.holding == 0 && calls.returned == calls.entered
     });
     drop(done);
     staged.retired(name, &mut checks);

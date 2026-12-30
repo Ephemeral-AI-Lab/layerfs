@@ -1,8 +1,10 @@
 import json
+import re
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ci_tests
@@ -17,11 +19,20 @@ def gated(source, feature):
     if source.name != "main.rs":
         return False
     ignored = f'#[cfg_attr(not(feature = "{feature}"), ignore'
+
+    def module_gate(rule):
+        required = f'feature = "{feature}"'
+        if rule.startswith("all(") and rule.endswith(")"):
+            return required in (part.strip() for part in rule[4:-1].split(","))
+        return rule == required
+
     for name, file in ci_tests.modules(source):
         if f"mod {name};" not in lines:
             continue
-        module = file.read_text().splitlines()
-        if "#[test]" in module and (gate in module or any(line.startswith(ignored) for line in module)):
+        text = file.read_text()
+        tests = ci_tests.tests_of(text)
+        gated_module = any(module_gate(rule) for rule in ci_tests.CFG.findall(text))
+        if tests and (gated_module or any(ignored in marks for marks, _ in tests)):
             return True
     return False
 
@@ -44,6 +55,28 @@ class FeatureGates(unittest.TestCase):
             module.write_text(test)
             self.assertFalse(gated(main, "machine"))
 
+    def test_module_and_individual_gates_must_cover_a_test(self):
+        with tempfile.TemporaryDirectory() as folder:
+            main = Path(folder) / "main.rs"
+            module = main.with_name("host.rs")
+            main.write_text("mod host;\n")
+            test = "#[test]\nfn checks_host() {}\n"
+            for cfg in (
+                'all(unix, feature = "machine")',
+                'all(feature = "machine", windows)',
+                'all(target_os = "macos", feature = "machine")',
+            ):
+                module.write_text(f"#![cfg({cfg})]\n{test}")
+                self.assertTrue(gated(main, "machine"))
+                self.assertFalse(gated(main, "store-fault"))
+            module.write_text('#![cfg(not(feature = "machine"))]\n' + test)
+            self.assertFalse(gated(main, "machine"))
+            ignored = '#[cfg_attr(not(feature = "machine"), ignore)]\n'
+            module.write_text(ignored + test)
+            self.assertTrue(gated(main, "machine"))
+            module.write_text(ignored + "fn helper() {}\n" + test)
+            self.assertFalse(gated(main, "machine"))
+
 
 class SelectionAgainstTheTree(unittest.TestCase):
     @classmethod
@@ -52,6 +85,14 @@ class SelectionAgainstTheTree(unittest.TestCase):
 
     def test_every_listed_target_exists_and_mount_tests_run_apart(self):
         self.assertEqual(ci_tests.missing_listed(self.meta), [])
+        for name in ("its_old_name", "fixture"):  # `fixture` is there, and no test
+            old = ("layerfs-inspect", "reads", f"root_files::{name}")
+            for halves in ("ROOT_TARGETS", "BOTH_HALVES"):
+                with mock.patch.object(ci_tests, halves, [old]):
+                    self.assertEqual(ci_tests.missing_listed(self.meta), [old])
+        old = ("layerfs-cli", "host_worker", "its_old_name")
+        with mock.patch.object(ci_tests, "FAULT_TESTS", {old: "layerfs-api/worker-fault"}):
+            self.assertEqual(ci_tests.missing_listed(self.meta), [old])
         slow = ci_tests.slow_tests(self.meta)
         self.assertTrue(slow)
         mount = set(ci_tests.mount_targets(self.meta))
@@ -129,11 +170,71 @@ class SelectionAgainstTheTree(unittest.TestCase):
         self.assertIn(("layerfs-storage", "trial-fault", "--test trial_fault"), groups)
         self.assertEqual(len(groups), len({(package, feature) for package, feature, _ in groups}))
 
+    def test_the_fault_run_takes_every_test_that_names_a_fault_switch(self):
+        faults = ci_tests.fault_tests()
+        features = {package["name"]: package["features"] for package in self.meta["packages"]}
+        for feature in faults.values():
+            package, _, name = feature.partition("/")
+            self.assertIn(name, features[package])
+        for package, name, source in ci_tests.test_targets(self.meta):
+            for file, path in ci_tests.sources(source).items():
+                gated = re.compile(r'cfg\([^\]]*feature = "[a-z]+-fault"')
+                text, found = file.read_text(), []
+                # a module that only a build with the switch has counts when it holds tests
+                for module in [module for marks, module in ci_tests.MODULE.findall(text) if gated.search(marks)]:
+                    inside = [one for one, at in ci_tests.sources(source).items() if at.startswith(f"{path}{module}::")]
+                    if any(ci_tests.tests_of(ci_tests.text_of(one)) for one in inside):
+                        found.append(f"{path}{module}")
+                if gated.search(ci_tests.MODULE.sub("", text)):
+                    found.append(path)
+                for one in found:
+                    self.assertTrue(ci_tests.among((package, name, one), faults), f"no run takes {file} {one}")
+        self.assertTrue(ci_tests.Change(["engine/crates/layerfs-daemon/src/lib.rs"], self.meta).reaches_faults())
+        step = "engine/crates/layerfs-store-service/src/workspace/owner/reclaim/step.rs"
+        for path in ("tools/run_tests.py", "tools/test_container/Dockerfile", step):
+            self.assertTrue(ci_tests.Change([path], self.meta).reaches_faults(), path)
+        self.assertFalse(ci_tests.Change(["engine/crates/layerfs-vfs/src/lib.rs"], self.meta).reaches_faults())
+
+    @mock.patch("sys.platform", "linux")
+    def test_a_test_that_was_not_compiled_is_counted_with_what_it_needs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "main.rs"
+            root.write_text("mod mac;\nmod plain;\n")
+            (Path(folder) / "mac.rs").write_text(
+                '#![cfg(target_os = "macos")]\n#[test]\nfn a() {}\n#[test]\nfn b() {}\n'
+            )
+            (Path(folder) / "plain.rs").write_text(
+                '#[test]\nfn a() {}\n#[cfg(feature = "x-fault")]\n#[test]\npub(crate) fn c() {}\nfn helper() {}\n'
+                'const EXAMPLE: &str = "\n#[cfg(target_os = \\"linux\\")]\n#[test]\nfn d() {}";\n'
+                'const QUOTE: char = \'"\'; // it\'s\nconst RAW: &str = r#"\n#[test]\nfn e() {} "\n#[test]\nfn f() {}"#;\n'
+            )
+            meta = {"packages": [{"name": "p", "targets": [{"name": "b", "kind": ["test"], "src_path": str(root)}]}]}
+            macs, fault = [("p", "b", "mac::a"), ("p", "b", "mac::b")], [("p", "b", "plain::c")]
+            left = ci_tests.not_compiled(meta, {("p", "b"): ["plain::a"]})
+            self.assertEqual(left, {"a Mac": macs, "a fault switch": fault})
+            # a program that lists nothing: no `cfg` says why `plain::a` is not there
+            left = ci_tests.not_compiled(meta, {("p", "b"): []})
+            self.assertEqual(left, {"a Mac": macs, "a fault switch": fault, None: [("p", "b", "plain::a")]})
+            self.assertEqual(ci_tests.not_compiled(meta, {}), {})
+            # built with the switches, a switch is no reason
+            left = ci_tests.not_compiled(meta, {("p", "b"): ["plain::a"]}, fault=True)
+            self.assertEqual(left, {"a Mac": macs, None: fault})
+            # a condition on the `mod` line counts too, and what this system is excuses nothing
+            root = Path(folder) / "another.rs"
+            root.write_text('#[cfg(target_os = "macos")]\nmod late;\n')
+            (Path(folder) / "late.rs").write_text("#[test]\nfn a() {}\n")
+            meta["packages"][0]["targets"][0]["src_path"] = str(root)
+            late = [("p", "b", "late::a")]
+            self.assertEqual(ci_tests.not_compiled(meta, {("p", "b"): []}), {"a Mac": late})
+            with mock.patch("sys.platform", "darwin"):
+                self.assertEqual(ci_tests.not_compiled(meta, {("p", "b"): []}), {None: late})
+
     def test_mount_group_includes_moved_sdk_targets(self):
         mount = ci_tests.mount_targets(self.meta)
         self.assertIn(("layerfs-sandbox", "kernel_application"), mount)
         self.assertIn(("layerfs-sandbox", "observed_application"), mount)
         self.assertIn(("layerfs-inspect", "doctor_747"), mount)
+        self.assertIn(("layerfs-sandbox", "namespaces"), mount)
         self.assertIn(("layerfs-daemon", "unmount", "forced_smoke"), mount)
         self.assertIn(("layerfs-daemon", "unmount_stalled"), mount)
         self.assertIn(("layerfs-daemon", "daemon_fault_fuse"), mount)
