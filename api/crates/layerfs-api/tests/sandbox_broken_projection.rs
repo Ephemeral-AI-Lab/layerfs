@@ -1,7 +1,7 @@
 //! Acceptance checks for `sandbox.get` Workspace projection: a broken
 //! Workspace (signalled via `broken: true` and `brokenCause`, with no
 //! `mountStopped` field) is always projected as `state: "broken"`,
-//! `reason: "failed"`, and `fix: "layerfs workspace unmount <ws> --discard --force"`
+//! `reason: "failed"`, and `fix: "layerfs workspace unmount <ws>"`
 //! regardless of its activity (`idle`, `uncertain`, `closing`), never `fix: null`.
 #[path = "support/root.rs"]
 mod root;
@@ -214,7 +214,7 @@ fn sandbox_get_projects_broken_workspace_consistently_with_discard_force_fix() {
         );
         assert_eq!(
             rows[0].get_text("fix"),
-            Some("layerfs workspace unmount s1:w1 --discard --force"),
+            Some("layerfs workspace unmount s1:w1"),
             "{activity}: {rows:?}"
         );
         assert_eq!(

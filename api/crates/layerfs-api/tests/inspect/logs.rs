@@ -158,7 +158,7 @@ fn local_sandbox(root: &Path, log: &str) -> PathBuf {
         &paths::sandbox_record(root, "s1"),
         &map(&[
             ("name", t("s1")),
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("id", t("s1")),
             ("runtime", t("process")),
@@ -176,7 +176,7 @@ fn worker_sandbox(home: &Path) {
         &paths::sandbox_record(home, "s1"),
         &map(&[
             ("name", t("s1")),
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("machine", t("box")),
             ("id", t("s1")),
         ]),

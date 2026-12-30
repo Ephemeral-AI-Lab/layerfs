@@ -12,9 +12,7 @@ use crate::host;
 
 use layerfs_history::{BranchId, WorkspaceId};
 use layerfs_protocol::{
-    daemon::{
-        Answer, Call, DaemonPhase, HelloRequest, Reply, Request, StoreSession, UnmountControl,
-    },
+    daemon::{Answer, Call, DaemonPhase, HelloRequest, Reply, Request, StoreSession},
     duplex::{self, Connection},
     provision::daemon_setup::{DaemonLimits, DaemonSetup, IdleExit},
     DaemonStore, KernelRoute,
@@ -403,14 +401,26 @@ fn a_bind_cancels_the_quiet_period() {
         other => panic!("unexpected Mount reply: {other:?}"),
     };
     assert!(ended(&mut launched, Duration::from_millis(2500)).is_none());
-    let unmount = Request::Unmount(UnmountControl {
-        token,
-        discard: true,
-    });
-    match exchange(&mut connection, 3, unmount) {
-        Reply::Unmounted(_) => {}
+    // Pause the first connection after revocation. The recovering
+    // connection rotates its unconsumed ticket before the old one resumes.
+    assert_eq!(
+        exchange(&mut connection, 3, Request::RevokeForUnmount(token)),
+        Reply::Revoked(token, 1)
+    );
+    let mut resumed = control(launched.address.unwrap());
+    assert_eq!(
+        exchange(&mut resumed, 2, Request::RevokeForUnmount(token)),
+        Reply::Revoked(token, 2)
+    );
+    assert!(matches!(
+        exchange(&mut connection, 4, Request::DetachRevoked(token, 1)),
+        Reply::Refused(ref refusal) if refusal.code == layerfs_protocol::daemon::ControlCode::Invalid
+    ));
+    match exchange(&mut resumed, 3, Request::DetachRevoked(token, 2)) {
+        Reply::UnmountPending(closed, _) => assert_eq!(closed, token),
         other => panic!("unexpected Unmount reply: {other:?}"),
     }
+    drop(resumed);
     let released = Instant::now();
     drop(connection);
     let status = ended(&mut launched, Duration::from_secs(20)).expect("ended after unmount");
@@ -476,13 +486,13 @@ fn a_bound_workspace_leaves_the_watcher_asleep() {
         "the daemon used {used:.2} CPU s in 2 s while bound"
     );
     assert!(ended(&mut launched, Duration::from_millis(10)).is_none());
-    let unmount = Request::Unmount(UnmountControl {
-        token,
-        discard: true,
-    });
+    assert_eq!(
+        exchange(&mut connection, 3, Request::RevokeForUnmount(token)),
+        Reply::Revoked(token, 1)
+    );
     assert!(matches!(
-        exchange(&mut connection, 3, unmount),
-        Reply::Unmounted(_)
+        exchange(&mut connection, 4, Request::DetachRevoked(token, 1)),
+        Reply::UnmountPending(_, _)
     ));
     drop(connection);
     let status = ended(&mut launched, Duration::from_secs(20)).expect("ended after unmount");
@@ -532,7 +542,7 @@ fn a_drain_writes_back_in_a_child_of_the_daemon_s_program() {
     let mut command = command(&folder, &setup, &[], false);
     command
         .env("LAYERFS_NFS_MOUNT", "/usr/bin/true")
-        .env("LAYERFS_NFS_UNMOUNT", "/usr/bin/true")
+        .env("LAYERFS_NFS_FORCE", "/usr/bin/true")
         .env_remove("LAYERFS_NFS_FLUSH");
     let launched = started(command, folder, true);
     let mut connection = control(launched.address.unwrap());

@@ -31,7 +31,7 @@ index gets the numbers a mount shows for its files ([Git index](#git-index)).
    | Tree: build_directory, build_table, FilesystemRoot --> Save
    v
  discard working rows -> Save::finish -> binding hints
-   -> initialize_layerstack -> fork first Branch
+   -> initialize_project (genesis + first Branch in one transaction)
         |                                        |
         v                                        v
  live add (project.init)                  init / create_store
@@ -65,7 +65,7 @@ only the opened handles differ ([`store/init.rs`](../../../../engine/crates/laye
 | Observe | `symlink_metadata`, never followed; a symlink target is read once, re-stat'ed and kept as bytes. Dangling, external and cyclic links are stored as they are. | [`import/source.rs`](../../../../engine/crates/layerfs-project/src/import/source.rs) |
 | Wide directory | At 512 children the buffer is written unpositioned; the backing orders them and `place_wide` positions them a window at a time. A window binds and places its children in set statements, not two statements per child, on both backends ([PostgreSQL](../store/postgresql.md#acquisition), #818 I2a; [SQLite](../store/sqlite.md#acquisition), I2b). | [`import/scan.rs`](../../../../engine/crates/layerfs-project/src/import/scan.rs) |
 | Hard links | The backing answers each regular file's canonical position (first path with that device and inode). Later paths bind the same serial and are never constructed; `check_aliases` re-stats them. Equal bytes alone make no alias. | [`import/backing.rs`](../../../../engine/crates/layerfs-project/src/import/backing.rs), [`import/files.rs`](../../../../engine/crates/layerfs-project/src/import/files.rs) |
-| Copy counts | Into a sqlite Store on another machine, the caller sends the entries, regular files and bytes its walk counted; the worker counts the staging folder before the add and refuses `Failed` a copy that is short, removing it whole. Hard links are one path per link on both sides (the copy carries the paths, not the link). | [`project/send.rs`](../../../../control/crates/layerfs-store/src/project/send.rs), [`project/staged.rs`](../../../../control/crates/layerfs-store/src/project/staged.rs), [`project/init.rs`](../../../../control/crates/layerfs-store/src/project/init.rs) |
+| Copy counts | Into a sqlite Store on another machine, the caller sends the entries, regular files and bytes its walk counted; the worker counts the staging folder before the add and refuses `Failed` a copy that is short, removing it whole. Hard links are one path per link on both sides (the copy carries the paths, not the link). | [`init/send.rs`](../../../../control/crates/layerfs-store/src/data/project/init/send.rs), [`init/staged.rs`](../../../../control/crates/layerfs-store/src/data/project/init/staged.rs), [`init/run.rs`](../../../../control/crates/layerfs-store/src/data/project/init/run.rs), [`init/worker.rs`](../../../../control/crates/layerfs-store/src/data/project/init/worker.rs) |
 | Copy records | `D`, `W` and `L` write entries; `M` carries a directory's or link's mode and times; `E` is an `M` of a regular file with the hash of the source's stat data (`evidence`), which the copy keeps as the file's access time until Init reads it. An older caller's `M` of a file is read as metadata with no evidence: its copy keeps the copy's own access time, so Init digests that file, and the import is right (slower). A newer caller's `E` is not read by an older worker: a sealed worker of another build is refused at its hello by the bundle hash before anything is sent; a worker with no sealed bundle (a development build) is checked by protocol alone, and protocol 3 is unchanged, so its older code refuses the part `InvalidInput` malformed and the caller discards the copy. | [`project/init/tree.rs`](../../../../control/crates/layerfs-store/src/data/project/init/tree.rs), [`project/init/send.rs`](../../../../control/crates/layerfs-store/src/data/project/init/send.rs), [`project/init/staged.rs`](../../../../control/crates/layerfs-store/src/data/project/init/staged.rs), [`route/guest/hello.rs`](../../../../control/crates/layerfs-machine/src/route/guest/hello.rs) |
 
 | Kind | Stored mode | Allowed bits |
@@ -87,8 +87,8 @@ only the opened handles differ ([`store/init.rs`](../../../../engine/crates/laye
    Save #3: git indexes, directories, inode table, root
    discard working rows                            Publish
    Save #3 finish; record_new_bindings
-   initialize_layerstack(genesis_root)
- caller: fork first Branch; seal or close          Seal
+   publish genesis and first Branch together
+ caller: seal or close                             Seal
 ```
 
 | Step | Library call | Source |
@@ -98,7 +98,7 @@ only the opened handles differ ([`store/init.rs`](../../../../engine/crates/laye
 | Directories, table, root | Content `build_directory`, `empty_directory` (once), `build_table`, `FilesystemRoot::new` | [`import/namespace.rs`](../../../../engine/crates/layerfs-project/src/import/namespace.rs) |
 | Logical bytes | Each constructor sums its files' scanned lengths (`stamp.len`, which construction checked equal to the built length); `check_aliases` adds the identity's length for every later path. That is `logical_size` of the built root (length × namespace references, regular files only), with no read of the roots (#818 I1); tests keep `logical_size` as the oracle | [`import/files.rs`](../../../../engine/crates/layerfs-project/src/import/files.rs) |
 | Binding hints | Every binding of the new root, 4096 rows per write | [`import/hints.rs`](../../../../engine/crates/layerfs-project/src/import/hints.rs) |
-| Genesis and Branch | `initialize_layerstack`, then `fork` from the head Layer | [`import/run.rs`](../../../../engine/crates/layerfs-project/src/import/run.rs), [`store/init.rs`](../../../../engine/crates/layerfs-project/src/store/init.rs) |
+| Genesis and Branch | `initialize_project` creates both in one history write before Init releases its admission | [`import/run.rs`](../../../../engine/crates/layerfs-project/src/import/run.rs), [`store/init.rs`](../../../../engine/crates/layerfs-project/src/store/init.rs) |
 
 Three Saves keep each step reading only finished objects. Init adds no
 encoder: `layerfs-project` depends only on Content, Storage, History,
@@ -184,7 +184,8 @@ in [Bridge](../bridge/README.md).
 `add_project` opens a writable session on a Store already in use (SQLite
 file, or a PostgreSQL schema with the feature), refuses a taken name
 (`Exists`), runs the same Init through the Store's admission and writer lane,
-forks the first Branch and closes the session: no seal, no replace. On
+publishes the genesis and first Branch together and closes the session. A
+failed fork rolls back the new stack. No seal or replacement is needed. On
 PostgreSQL the release of the last operation empties the acquisition tables
 ([`store/live.rs`](../../../../engine/crates/layerfs-project/src/store/live.rs),
 [`store/live_open.rs`](../../../../engine/crates/layerfs-project/src/store/live_open.rs),

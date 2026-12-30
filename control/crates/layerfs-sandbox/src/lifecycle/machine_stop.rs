@@ -11,7 +11,7 @@
 //! and the built-in host environment (never removed). Only the readable
 //! records of the Sandboxes it closes go, with their run folders on the
 //! side that ran them.
-use crate::lifecycle::remove::{remove, RemoveRequest, Removed};
+use crate::lifecycle::remove::{removed_held, RemoveRequest, Removed};
 use crate::record::SandboxRecord;
 use crate::route::machine::{Call, Host};
 use layerfs_home::disk::paths;
@@ -20,6 +20,7 @@ use layerfs_home::reply::events::Events;
 use layerfs_home::reply::outcome::{failed, refused, Outcome};
 use layerfs_machine::{Closed, Reach};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_store::data::project::record::discovery::Guard;
 use std::path::Path;
 #[cfg(feature = "machine")]
 use {
@@ -71,26 +72,32 @@ pub(crate) fn close_on(
         if record.machine() != machine || crate::record::built_ins::is_host(&name) {
             continue;
         }
-        if let Some(op) = record.op().filter(|op| op.owner_alive()) {
-            // a live create or remove: the worker's answer may be its own
-            if reach != Reach::Lost {
-                closed.left.push(format!(
-                    "Sandbox {name}: a live process holds it ({}), so it was not closed",
-                    op.word()
-                ));
+        let outcome = (|| {
+            // Try only matching folders. Once held, check that another
+            // operation did not replace the generation we saw above.
+            let turn =
+                crate::record::discovery::guard_soon(&record.dir(home), std::time::Duration::ZERO)?
+                    .ok_or_else(|| refused("Busy", "another Sandbox operation is in progress"))?;
+            let Some(current) = SandboxRecord::read(home, &name)? else {
+                return Ok(None);
+            };
+            if current.machine() != machine || current.generation() != record.generation() {
+                return Err(refused("Busy", "the Sandbox changed during machine close"));
             }
-            continue;
-        }
-        if reach == Reach::Lost && !lost_on_worker(home, &record) {
-            continue;
-        }
-        let outcome = match reach {
-            Reach::Worker => through_worker(home, &name),
-            Reach::Ended | Reach::Lost => ended(home, &name),
-            Reach::Native => native(home, &name),
-        };
+            if reach == Reach::Lost && !lost_on_worker(home, &current) {
+                return Ok(None);
+            }
+            match reach {
+                Reach::Worker => through_worker(home, &name, &turn),
+                Reach::Ended | Reach::Lost => ended(home, &name),
+                Reach::Native => native(home, &name, &turn),
+            }
+            .map(Some)
+        })();
         match outcome {
-            Ok(left) => {
+            Ok(None) => continue,
+            Err(_) if reach == Reach::Lost => continue,
+            Ok(Some(left)) => {
                 closed.closed.push(name);
                 closed.left.extend(left);
             }
@@ -129,19 +136,29 @@ fn no_local(_host: Host, _call: Call) -> Outcome {
     ))
 }
 
+fn no_local_held(
+    host: Host,
+    call: Call,
+    _turn: &layerfs_store::data::project::record::discovery::Guard,
+) -> Outcome {
+    no_local(host, call)
+}
+
 /// Sandbox `name` closed through its machine's worker, forced, once: the
 /// forced `sandbox.remove`, which stops its runtime, ends its Workspaces'
 /// mount intents and removes its records on both sides.
-fn through_worker(home: &Path, name: &str) -> Result<Vec<String>> {
+fn through_worker(home: &Path, name: &str, turn: &Guard) -> Result<Vec<String>> {
     let request = RemoveRequest {
         name: name.to_owned(),
         force: true,
     };
     let mut quiet = |_| {};
     let mut events = Events::new(&mut quiet);
-    Ok(match remove(home, &mut events, &request, no_local)? {
-        Removed::Stopped { left, .. } | Removed::AlreadyGone { left } => left,
-    })
+    Ok(
+        match removed_held(home, &mut events, &request, no_local, no_local_held, turn)? {
+            Removed::Stopped { left, .. } | Removed::AlreadyGone { left } => left,
+        },
+    )
 }
 
 /// Sandbox `name`, whose runtime ended with its machine's worker: its home
@@ -159,21 +176,36 @@ pub(crate) fn ended(home: &Path, name: &str) -> Result<Vec<String>> {
     };
     let _ = crate::lifecycle::registry::forget(&record.dir(home));
     let dir = record.dir(home);
-    let left = crate::record::retire_reported(home, &record);
+    // The provider proved this machine incarnation dead. Finish the same
+    // binding-scoped Store cleanup from the caller's records before its home
+    // folder goes; an already-clean worker reply makes this a no-op.
+    let discarded = crate::lifecycle::mount_intents::discard_home(home, &record);
+    let mut left: Vec<String> = crate::record::retire_reported(home, &record)
+        .into_iter()
+        .collect();
+    left.extend(discarded.into_iter().filter_map(|item| match item {
+        SdkValue::Text(text) => Some(text),
+        _ => None,
+    }));
     if let Some(daemon) = record.daemon() {
         crate::record::sweep::close_run(home, &dir, daemon);
     }
     crate::lifecycle::create::remove_folder(&dir)?;
-    Ok(left.into_iter().collect())
+    Ok(left)
 }
 
 /// Sandbox `name` on a machine whose calls run in this process: its
 /// runtime stopped here, forced (`force_remove::close`), which removes its
-/// record; one that never started (or whose runtime the close stopped
-/// before it failed) goes by its record ([`ended`]).
-fn native(home: &Path, name: &str) -> Result<Vec<String>> {
+/// record. Only an absent runtime can fall back to records-only cleanup.
+/// A failed deletion must keep the evidence needed to retry.
+fn native(home: &Path, name: &str, turn: &Guard) -> Result<Vec<String>> {
     let host = crate::lifecycle::force_remove::local_host(home, name)?;
-    match crate::lifecycle::force_remove::close(&host, &[]) {
+    match crate::lifecycle::force_remove::close_held(
+        &host,
+        &[],
+        &paths::sandbox_dir(home, name),
+        turn,
+    ) {
         Ok(value) => Ok(match value.get("left") {
             Some(SdkValue::List(items)) => (items.iter())
                 .filter_map(|item| match item {
@@ -183,14 +215,7 @@ fn native(home: &Path, name: &str) -> Result<Vec<String>> {
                 .collect(),
             _ => Vec::new(),
         }),
-        Err(why)
-            if why.code == "NoSuchSandbox"
-                || why
-                    .detail
-                    .get_bool(crate::lifecycle::force_remove::RUNTIME_STOPPED) =>
-        {
-            ended(home, name)
-        }
+        Err(why) if why.code == "NoSuchSandbox" => ended(home, name),
         Err(why) => Err(why),
     }
 }

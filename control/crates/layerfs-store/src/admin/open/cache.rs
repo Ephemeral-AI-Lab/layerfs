@@ -30,19 +30,17 @@ use std::time::{Duration, Instant};
 pub const IDLE: Duration = Duration::from_secs(60);
 
 pub(super) struct Entry {
-    /// What it was opened with: what `direct::release` needs.
-    pub(super) args: OpenArgs,
+    pub(super) sqlite: bool,
     pub(super) last: Instant,
     /// Calls running on it now.
     pub(super) calls: usize,
-    /// Idle checkpoints running on it now (#86); it stays open meanwhile.
-    pub(super) settling: usize,
-    pub(super) checkpoint: Result<Option<bool>, SdkRefusal>,
+    /// None while an idle checkpoint pins the lease, otherwise its last result.
+    pub(super) checkpoint: Option<Result<Option<bool>, SdkRefusal>>,
     pub(super) lease: Option<Lease>,
 }
 
 pub(super) struct Cached {
-    pub(super) host: Option<PathBuf>,
+    pub(super) host: Option<super::host::Host>,
     pub(super) state: Slot<Entry, CloseReport>,
 }
 
@@ -77,6 +75,11 @@ impl Entry {
 
 thread_local! {
     pub(super) static ONE_SHOT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the caller exits after this call, as set by [`with_one_shot`].
+pub fn is_one_shot() -> bool {
+    ONE_SHOT.get()
 }
 
 /// Gives a single-call process's Store calls the one-shot route.
@@ -135,7 +138,7 @@ impl Drop for Running {
         // The current host route admits only reads. A foreign writer can
         // have WAL frames even though this service has no writer to settle.
         let logged = self.owner == Route::Direct && has_log(&self.path);
-        let args = {
+        {
             let mut open = cache();
             let Some(entry) = open.get_mut(&self.path).and_then(Cached::ready) else {
                 return;
@@ -143,20 +146,16 @@ impl Drop for Running {
             entry.calls -= 1;
             CHANGED.notify_all();
             entry.last = Instant::now();
-            match logged {
-                true => settle(entry),
-                false => None,
+            if !logged || !settle(entry) {
+                return;
             }
-        };
-        let Some(args) = args else {
-            return;
-        };
+        }
         // the call is answered first: its checkpoint runs on its own thread
         let path = self.path.clone();
         let spawned = std::thread::Builder::new()
             .name("layerfs-store-checkpoint".to_owned())
             .spawn(move || {
-                direct::transition(|| checkpoint(&args, false), |result| settled(&path, result));
+                direct::transition(|| checkpoint(&path, false), |result| settled(&path, result));
             });
         if let Err(error) = spawned {
             settled(&self.path, Err(failed(error)));
@@ -208,7 +207,7 @@ pub(super) fn enter(
 pub(super) fn reserve(
     open: &mut Cache,
     path: PathBuf,
-    host: Option<PathBuf>,
+    host: Option<super::host::Host>,
 ) -> Arc<Completion<()>> {
     let pending = Arc::new(Completion::new());
     open.insert(
@@ -235,8 +234,8 @@ pub(super) fn opened(
             // calls. The transition removes this opening slot on refusal.
             reaper()?;
             let lease = claim()?;
-            if let Err(refusal) = direct::acquire(args, owner) {
-                return Err(match release_lease(lease, owner, args) {
+            if let Err(refusal) = direct::acquire(path, args, owner) {
+                return Err(match release_lease(lease, owner, path) {
                     Ok(()) => refusal,
                     Err(release) => {
                         with_next(refusal, "lease_release", SdkValue::text(release.message))
@@ -244,11 +243,10 @@ pub(super) fn opened(
                 });
             }
             Ok(Entry {
-                args: args.clone(),
+                sqlite: args.postgresql.is_none(),
                 last: Instant::now(),
                 calls,
-                settling: 0,
-                checkpoint: Ok(None),
+                checkpoint: Some(Ok(None)),
                 lease,
             })
         },

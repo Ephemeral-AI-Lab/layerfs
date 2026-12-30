@@ -94,7 +94,7 @@ fn sandbox(root: &Path, name: &str, directory: &Path) {
     write_record(
         &paths::sandbox_record(root, name),
         &SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("name", t(name)),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("id", t(name)),
@@ -372,7 +372,7 @@ fn a_sandbox_with_no_run_folder_on_this_side_is_no_such_sandbox() {
     write_record(
         &paths::sandbox_record(&home, "s1"),
         &SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("name", t("s1")),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
         ]),

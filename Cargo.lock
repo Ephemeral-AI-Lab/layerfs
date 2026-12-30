@@ -703,6 +703,8 @@ dependencies = [
  "layerfs-telemetry",
  "layerfs-vfs",
  "nix",
+ "postgres",
+ "rusqlite",
  "sha2 0.11.0",
 ]
 
@@ -925,6 +927,7 @@ name = "layerfs-store-service"
 version = "2.0.1"
 dependencies = [
  "blake3",
+ "hashlink",
  "layerfs-content",
  "layerfs-history",
  "layerfs-os",

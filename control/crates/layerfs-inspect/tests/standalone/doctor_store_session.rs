@@ -215,7 +215,7 @@ fn home(directory: &Path, address: SocketAddr, instance: [u8; 32]) -> PathBuf {
     write_entity(
         &paths::sandbox_record(&home, "sb"),
         &SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("id", t("sb")),
             (

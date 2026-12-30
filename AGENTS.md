@@ -14,6 +14,12 @@ Before adding a helper, check [shared parts](docs/architecture/shared-parts.md) 
 
 ## Rules you must not break
 
+People and agents must use a LayerFS Branch for each task and a Sandbox
+Workspace for builds and tests. Never create or use Git worktrees, separate
+development clones or editable source copies. Edits there bypass LayerFS
+history and the evidence for the pull request. Use Git for upstream sync
+and delivery only. This also applies to documentation changes.
+
 | Rule | Where |
 | --- | --- |
 | Normal / WAL / synchronous=NORMAL is the only SQLite Store profile (Disposable removed 2026-11-23); Durable execution is `NOT_RUN` | [Persistence profile](#active-persistence-profile--owner-direction-2026-11-17) |
@@ -280,8 +286,7 @@ workers in [Workers and reach](docs/architecture/control/machines/workers-and-re
 **Keep task Branches as the record** (owner, 2026-12-06). When developing
 inside LayerFS, do not remove finished task, probe, measurement or build
 Branches and do not run `store compact`, unless the owner asks. Clean up
-what is not a record: unmount Workspaces (`--discard` for throwaway build
-output), and remove your own containers, volumes and other scratch
+what is not a record: commit intended changes before unmounting your Workspaces, and remove your own containers, volumes and other scratch
 resources. Keep every Branch, plumbing included (`sync-`, `-pub`, `push-`, `pr-`,
 `check-`, probes): Branches are the record for later audit and analysis, and
 keeping one costs no space (a removed one stays in the Store until

@@ -85,9 +85,13 @@ pub struct WorkspaceRecord {
 impl WorkspaceRecord {
     /// The record at `path`, if there is one.
     pub fn read(path: &Path) -> Result<Option<Self>> {
-        Ok(read_record(path)?.map(|value| Self {
-            fields: Fields::decode(&value),
-        }))
+        Ok(read_record(path)?.as_ref().map(Self::from_value))
+    }
+
+    pub(crate) fn from_value(value: &SdkValue) -> Self {
+        Self {
+            fields: Fields::decode(value),
+        }
     }
 
     /// The record of a Workspace just mounted: its id (64 hex digits), its

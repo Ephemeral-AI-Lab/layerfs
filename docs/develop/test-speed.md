@@ -15,7 +15,7 @@ apply, and the covering checks still run once at final identity.
 | --- | --- | --- | --- |
 | **quick** | the tests of the parts you changed, each under 0.5 s, and about 30 basic checks of the whole product | after each edit | yes |
 | **default** | every test but the load tests, mounts too | once, on the final version | yes |
-| **load** | tests that need heavy load or a fast machine: many callers at once, limits on time and memory | before a release, or when asked | no |
+| **load** | tests that need heavy load or a fast machine: many callers at once, limits on time and memory; and long measurements that check nothing | before a release, or when asked | no |
 
 One command builds and runs a tier, and says at the end what it did not run:
 
@@ -92,6 +92,16 @@ There is no CI: whoever merges runs the default tier first.
 If a loop selection misses something, the final run catches it at the cost of
 one more loop. That is cheaper than a full run after every fix.
 
+### When a test cannot install its listener
+
+If `unmount_stalled` or a thread admission test reports `EBUSY` while
+installing a seccomp filter, check where the test runs. Linux allows one
+notification listener per filter chain. A privileged container can inherit
+one from its host. `Seccomp_filters` in `/proc/self/status` counts filters,
+not listeners. Run the unchanged tests in an isolated Linux VM with a fresh
+kernel and the same mount prerequisites. A failed filter setup leaves the
+operation under test unverified.
+
 ### What holds a merge
 
 (owner, 2026-12-28: stop blocking merges.)
@@ -149,7 +159,7 @@ By change kind:
 | Test only | the changed tests |
 | Tooling (`tools/`, generators) | the owning `tools/test_*.py` and the generators' `--check` |
 | Spec or `calls.json` | spec rebuild with no diff, generators `--check`, contract and calls_table targets |
-| Docs only | links, anchors, status banner, claims; say why Rust checks do not apply |
+| Docs only | links, anchors, status banner, claims; run `python3 tools/sync_skill_formats.py --check` by hand when `skills/`, `.agents/skills/` or `.claude/skills/` changes; say why Rust checks do not apply |
 
 ## 3. Run a variant only when the diff reaches it
 
@@ -216,10 +226,10 @@ By change kind:
 
 - **One warm target for the whole round.** Inside LayerFS, mount the warm
   build of `main` and keep it mounted from the first round to the last
-  ([Rust example](../../skills/develop-in-layerfs/examples/rust-layerfs.md));
-  in a git checkout, keep its one `target/`. Never start a fresh target per
-  commit compared (main, parent, head): build them one after another in the
-  same target, which recompiles only what differs.
+  ([Rust example](../../skills/develop-in-layerfs/examples/rust-layerfs.md)).
+  Compare main, parent and head in sequence using the same target so only
+  changed inputs rebuild. Use LayerFS Branches for isolation. Never create
+  or use Git worktrees, which bypass the task Branch.
 - **On Docker Desktop, removing a volume frees guest space, not host space.**
   Its VM disk does not shrink, so releasing a warm target volume mid-round does
   not help host free space. Release one mid-round only for Docker guest headroom.

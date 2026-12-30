@@ -3,8 +3,8 @@
 //! row's full long map, which the call boundary shapes into the short or
 //! long form. They read nothing.
 use super::route::send::Mounted;
-use layerfs_home::reply::outcome::shell_word;
-use layerfs_home::reply::state::{Reason, State};
+use layerfs_home::reply::state::State;
+use layerfs_home::reply::values::{shown, SHOWN};
 use layerfs_protocol::sdk::SdkValue;
 
 fn take(value: &SdkValue, name: &str) -> SdkValue {
@@ -75,6 +75,7 @@ pub fn committed(answer: &SdkValue) -> SdkValue {
             "commit",
             or_else(take(answer, "head"), || take(answer, "baseLayer")),
         ),
+        ("warning", take(answer, "warning")),
         ("unchanged", SdkValue::Bool(unchanged)),
         ("merged", SdkValue::Bool(merged != SdkValue::Null)),
         ("overwritten", overwritten),
@@ -106,30 +107,33 @@ pub fn committed(answer: &SdkValue) -> SdkValue {
 pub fn unmounted(answer: &SdkValue) -> SdkValue {
     let forced = answer.get_text("kind") == Some("ForceUnmounted");
     let step = |name: &str| match answer.get_text(name) {
-        Some(word) if forced => SdkValue::Text(snake(word)),
+        Some(word) if forced || name == "cleanup" => SdkValue::Text(snake(word)),
         _ => SdkValue::Null,
+    };
+    let mut warning = "Uncommitted changes and command output are discarded.".to_owned();
+    if answer.get_text("commit") == Some("unknown") {
+        warning.push_str(" Commit outcome unknown. It may have landed.");
+    }
+    let cleanup = if let Some(error) = answer.get_text("cleanupError") {
+        warning.push_str(&format!(" Cleanup failed: {error}"));
+        SdkValue::text("failed")
+    } else if answer.get_bool("cleanupPending") {
+        warning.push_str(" Command and output cleanup is pending.");
+        SdkValue::text("held")
+    } else {
+        if answer.get_text("cleanup") == Some("Held") {
+            warning.push_str(" Resource cleanup is pending.");
+        }
+        step("cleanup")
     };
     SdkValue::map([
         ("ok", SdkValue::Bool(true)),
-        (
-            "outcome",
-            SdkValue::text(if forced {
-                "force_unmounted"
-            } else {
-                "unmounted"
-            }),
-        ),
+        ("outcome", SdkValue::text("unmounted")),
         ("abort", step("abort")),
         ("detach", step("detach")),
-        ("cleanup", step("cleanup")),
+        ("cleanup", cleanup),
         ("commit", take(answer, "commit")),
-        (
-            "warning",
-            SdkValue::opt_text(
-                (answer.get_text("commit") == Some("unknown"))
-                    .then_some("Commit outcome unknown. It may have landed."),
-            ),
-        ),
+        ("warning", SdkValue::Text(warning)),
     ])
 }
 
@@ -146,7 +150,7 @@ fn snake(word: &str) -> String {
 }
 
 /// A Workspace's state from its daemon's `activity` and `broken` flag:
-/// broken is `failed` with the discarding forced unmount; idle is ready;
+/// broken is `failed` with unmount; idle is ready;
 /// busy activities stay busy, `uncertain` unresolved, `local_failure` failed.
 pub fn state(
     activity: &str,
@@ -155,24 +159,10 @@ pub fn state(
     since_ms: Option<i64>,
     ws: &str,
 ) -> State {
-    let busy = |name: &str, first: &str| State::Busy {
-        name: name.to_owned(),
-        phase: phase.unwrap_or(first).to_owned(),
-        started_ms: since_ms,
-    };
-    let ws = shell_word(ws);
-    let fix = format!("layerfs workspace unmount {ws} --force");
-    match activity {
-        _ if broken => State::broken(
-            Reason::Failed,
-            Some(&format!("layerfs workspace unmount {ws} --discard --force")),
-        ),
-        "uncertain" => State::broken(Reason::Unresolved, Some(&fix)),
-        "local_failure" => State::broken(Reason::Failed, Some(&fix)),
-        "attaching" => busy("mount", "attach"),
-        "committing" => busy("commit", "publish"),
-        "closing" => busy("unmount", "close"),
-        _ => State::Ready,
+    use layerfs_sandbox::status::state::workspace_state;
+    match workspace_state(activity, broken, phase, since_ms, ws) {
+        State::Unknown { .. } => State::Ready,
+        other => other,
     }
 }
 
@@ -187,18 +177,19 @@ pub fn state(
 /// hit its bound or a Commit holds changes it cannot list.
 pub fn status(answer: &SdkValue, ws: &str) -> SdkValue {
     let entries = match answer.get("changes") {
-        Some(SdkValue::List(entries)) => entries.clone(),
-        _ => Vec::new(),
+        Some(SdkValue::List(entries)) => entries.as_slice(),
+        _ => &[],
     };
     let partial = answer.get_bool("partial");
-    let (changes, changes_count) = match layerfs_home::reply::values::shown(entries, 0, partial) {
+    let first = entries.iter().take(SHOWN).cloned().collect();
+    let (changes, changes_count) = match shown(first, entries.len(), partial) {
         // a partial list with nothing in it has no number to give
         (changes, SdkValue::Int(0)) => (changes, SdkValue::Null),
         shown => shown,
     };
     let activity = snake(answer.get_text("activity").unwrap_or("Idle"));
     let overlay = take(answer, "overlay");
-    let pending = overlay.get_bool("pendingMerge");
+    let pending = overlay.get_bool("pendingMerge") || answer.get_bool("pendingMerge");
     let mut fields: Vec<(String, SdkValue)> = vec![
         ("changes".to_owned(), changes),
         ("changes_count".to_owned(), changes_count),
@@ -228,6 +219,8 @@ pub fn status(answer: &SdkValue, ws: &str) -> SdkValue {
             or_else(take(answer, "base"), || take(answer, "baseLayer")),
         ),
         ("base_layer".to_owned(), take(answer, "baseLayer")),
+        ("warning".to_owned(), take(answer, "brokenCause")),
+        ("published".to_owned(), take(answer, "published")),
         // the Branch's head as `branch get` names it, when it was read
         // (`headMovedSinceMount` is null when it was not): its head Commit,
         // else the Layer it was forked at

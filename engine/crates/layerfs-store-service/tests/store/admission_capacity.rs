@@ -123,6 +123,7 @@ fn panicking_streams_do_not_exhaust_private_namespaces() {
         }
     }
     let options = || WriteOptions {
+        attempt: None,
         message: Some("write"),
         caller: None,
         expected: None,

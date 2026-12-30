@@ -40,4 +40,4 @@ pub use requests::{
 };
 pub use rm::rm;
 pub use stat::stat;
-pub use write::write;
+pub use write::{write, write_owned};

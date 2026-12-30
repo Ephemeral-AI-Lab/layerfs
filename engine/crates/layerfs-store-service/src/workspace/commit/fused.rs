@@ -59,19 +59,6 @@ pub(super) struct Reread {
     pub(super) changed: Vec<u64>,
 }
 
-/// Adds a merge Save's counts to the Commit's: its objects, records, packs
-/// and bytes.
-pub(super) fn add_saved(total: &mut WriteOutcome, saved: &WriteOutcome) {
-    total.inserted += saved.inserted;
-    total.reused += saved.reused;
-    total.full_records += saved.full_records;
-    total.prefix_records += saved.prefix_records;
-    total.packs += saved.packs;
-    total.canonical_bytes += saved.canonical_bytes;
-    total.stored_bytes += saved.stored_bytes;
-    total.metadata_bytes += saved.metadata_bytes;
-}
-
 /// Per-Branch contention window: after `HOT_BRANCH_THRESHOLD` fused races on
 /// the same Branch within `HOT_BRANCH_WINDOW`, concurrent Commits on that
 /// Branch skip the doomed optimistic CAS round-trip and go straight to
@@ -145,8 +132,8 @@ impl crate::store::Store {
 /// `target`, as the separate path's `commit_branch` and the fused
 /// transaction both receive it. Both carry the Commit's one `attempt`
 /// (#776 R1): a fused race wrote nothing, so the separate path publishes
-/// under the same attempt, and a lost reply on either is settled by looking
-/// that attempt up, never by publishing again.
+/// under the same attempt. A lookup can confirm publication after a lost
+/// reply. Absence never warrants another dispatch.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn commit_request(
     snapshot: &BranchSnapshot,
@@ -193,8 +180,7 @@ pub(super) fn commit_request(
             attempt: Some(attempt),
             ..CommitMeta::new(via)
         },
-        // The transaction reads the head in the lane: forced over whatever
-        // head it finds there, unless `expected`.
+        // The separate publication path also pins an implicit forced head.
         force: options.force,
         required_head: options.expected,
     }
@@ -202,8 +188,8 @@ pub(super) fn commit_request(
 
 impl BoundWorkspace {
     /// Whether this Commit is made fused: the Store has a committer, the
-    /// Commit is not forced (a forced Commit reads the head it displaces in
-    /// the lane), the head it must be made over, if any, is the bound one,
+    /// Commit is not forced (force reads the head before the lane),
+    /// the head it must be made over, if any, is the bound one,
     /// and no fold-back merge base is pending.
     pub(super) fn fused_eligible(
         &self,
@@ -273,18 +259,10 @@ impl BoundWorkspace {
             self.merge_candidate(&save, snapshot, &current, root, via)
         })?;
         retained.phase = CommitPhase::Finish;
-        let saved = phase(timing, "finish", || {
-            save.finish().map_err(CommitError::Storage)
-        })?;
-        self.store.note_save(&saved);
-        if let Some(total) = retained.saved.as_mut() {
-            add_saved(total, &saved);
-        }
+        self.finish_merge_save(save, retained, timing, "finish")?;
         let reader = storage.reader_after_save().map_err(CommitError::Storage)?;
-        let mut directories = layerfs_content::compare::ChangedDirectories::default();
-        let logical = phase(timing, "logical.count", || {
-            let counted = report.untimed;
-            self.logical_after(&reader, root.0, counted, logical, Some(&mut directories))
+        let (logical, directories) = phase(timing, "logical.count", || {
+            crate::store::changes::between(&reader, root, report.untimed, logical)
         })?;
         phase(timing, "bindings", || {
             super::hints::record_directory_bindings(&reader, &*self.store.history, &directories)
@@ -361,9 +339,26 @@ impl BoundWorkspace {
             retained.intent = Some(request.clone());
             let publication = tail.as_ref().and_then(|tail| tail.publication());
             let rows = hints.as_deref().unwrap_or(&[]);
+            enum Dispatch {
+                Revoked(CommitError),
+                Sent(Fused),
+            }
             let reply = phase(timing, "publish.fused", || {
-                committer.commit(publication, stack, &request, rows)
+                self.authorize_publication().map_err(Dispatch::Revoked)?;
+                committer
+                    .commit(publication, stack, &request, rows)
+                    .map_err(Dispatch::Sent)
             });
+            let reply = match reply {
+                Err(Dispatch::Revoked(revoked)) => {
+                    if let Some(tail) = tail {
+                        tail.refused();
+                    }
+                    return Err(revoked);
+                }
+                Err(Dispatch::Sent(error)) => Err(error),
+                Ok(outcome) => Ok(outcome),
+            };
             // Too large for one message: the tail and the hints go first,
             // each on its own as the separate path sends them, then the
             // Commit alone.
@@ -377,12 +372,8 @@ impl BoundWorkspace {
             Ok(outcome) => {
                 retained.published = Some(outcome.clone());
                 if let Some(tail) = tail {
-                    // The Commit is known published; what is left is local:
-                    // the Save's settlement, then the install. A failure
-                    // there keeps the custody of a known publication whose
-                    // install is still to come, which the next Commit's
-                    // resolution installs (`resolve.rs`), as after a failed
-                    // install.
+                    // A subsequent local failure cannot undo this publication.
+                    // Unsettled local custody breaks the binding.
                     retained.phase = CommitPhase::Install;
                     let saved = tail.acknowledged().map_err(CommitError::Storage)?;
                     self.settle_saved(saved, retained);
@@ -431,6 +422,12 @@ impl BoundWorkspace {
     ) -> Result<Option<WriteOutcome>, CommitError> {
         retained.phase = CommitPhase::Finish;
         retained.intent = None;
+        if let Err(revoked) = self.authorize_publication() {
+            if let Some(tail) = tail {
+                tail.refused();
+            }
+            return Err(revoked);
+        }
         let saved = match tail {
             Some(tail) => {
                 let saved = tail.publish().map_err(CommitError::Storage)?;
@@ -443,10 +440,5 @@ impl BoundWorkspace {
             super::hints::record_rows(&*self.store.history, &rows)?;
         }
         Ok(saved)
-    }
-
-    fn settle_saved(&self, saved: WriteOutcome, retained: &mut CommitFailure) {
-        self.store.note_save(&saved);
-        retained.saved = Some(saved);
     }
 }

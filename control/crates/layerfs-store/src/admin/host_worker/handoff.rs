@@ -4,7 +4,7 @@ use crate::admin::record::intent::{self, WORKER_CLOSE};
 use crate::admin::record::store::{self, StoreRecord, StoreRef};
 use crate::Related;
 use layerfs_home::disk::with_field;
-use layerfs_home::record::intent::{self as op, Op, Standing};
+use layerfs_home::record::intent::{self as op, Op};
 use layerfs_home::reply::outcome::refused;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
@@ -57,17 +57,27 @@ pub(crate) fn observe(home: &Path, record: &StoreRecord) -> Option<Worker> {
 }
 
 impl Worker {
-    /// Under the Store lock, identify the sole lease eligible for exemption.
+    /// The idle check matches this identity against each live lease under the Store lock.
+    pub(crate) fn candidate<'a>(
+        worker: Option<&'a Self>,
+        home: &Path,
+        record: &StoreRecord,
+    ) -> Result<Option<&'a Owner>> {
+        match worker {
+            Some(worker) if local(home, record)? => Ok(Some(&worker.owner)),
+            _ => Ok(None),
+        }
+    }
+
+    /// A close fence additionally requires proof the worker holds this Store.
     pub(crate) fn holder<'a>(
         worker: Option<&'a Self>,
         home: &Path,
         name: &str,
         record: &StoreRecord,
     ) -> Result<Option<&'a Owner>> {
-        match worker {
-            Some(worker) if local(home, record)? && worker.owner.holds(home, name)? => {
-                Ok(Some(&worker.owner))
-            }
+        match Self::candidate(worker, home, record)? {
+            Some(owner) if owner.holds(home, name)? => Ok(Some(owner)),
             _ => Ok(None),
         }
     }
@@ -101,81 +111,40 @@ impl Worker {
     }
 }
 
-/// A new explicit invocation can settle its earlier close without sending
-/// anything. Keep the recorded fence while that identity still holds the
-/// Store, even if the process has no accepting endpoint. A record this
-/// build does not read names no machine a worker could hold: the call
-/// itself refuses it, or `store remove` forgets it by its records.
-/// Whether the host worker named in a `WORKER_CLOSE` fence has already
-/// released its lease (or exited).
-pub(crate) fn worker_released(home: &Path, name: &str, held: &Op) -> Result<bool> {
-    match held.args().get(WORKER).and_then(Owner::decode) {
-        Some(owner) => owner.released(home, name),
-        None => Ok(true),
-    }
-}
-
-pub(crate) fn recover(home: &Path, name: &str, call: &str, to: Option<&str>) -> Result<()> {
-    recover_stoppable(home, name, call, to, None)
-}
-
-pub(crate) fn recover_stoppable(
-    home: &Path,
-    name: &str,
-    call: &str,
-    to: Option<&str>,
-    stop: Option<&AtomicBool>,
-) -> Result<()> {
-    let initial = StoreRecord::of(home, name)?;
-    if initial.store_ref().is_err() {
-        return Ok(());
-    }
-    initial.admit_machine(home)?;
-    if initial.op().is_none_or(|op| op.phase() != WORKER_CLOSE) {
-        return Ok(());
-    }
-    let _store = store::lock_stoppable(home, name, stop)?;
-    let record = StoreRecord::of(home, name)?;
-    record.admit_machine(home)?;
-    let Some(held) = record.op().filter(|op| op.phase() == WORKER_CLOSE) else {
-        return Ok(());
+/// Under the Store lock, retain a lost close while its exact worker still
+/// holds the Store. A malformed fence cannot establish release.
+pub(crate) fn close_released(home: &Path, name: &str, held: &Op) -> Result<Option<SdkRefusal>> {
+    let Some(owner) = held.args().get(WORKER).and_then(Owner::decode) else {
+        return Ok(Some(refused(
+            "InUse",
+            format!("Store {name} has a close fence with no worker identity"),
+        )));
     };
-    if held.standing() == Standing::Running {
-        return record.unheld();
+    if owner.released(home, name)? {
+        return Ok(None);
     }
-    if let Some(owner) = held.args().get(WORKER).and_then(Owner::decode) {
-        if !owner.released(home, name)? {
-            // Keep the fence without replaying `store.close` while the worker still holds the Store.
-            let error = refused("InUse", format!("Store {name} is still open"));
-            return Err(worker_in_use(error, &owner));
-        }
+    let error = refused("InUse", format!("Store {name} is still open"));
+    Ok(Some(worker_in_use(error, &owner)))
+}
+
+/// A different close may have started and lost its reply after cleanup.
+/// Never overwrite it or send its close again during this admission.
+pub(crate) fn check_fence(record: &StoreRecord) -> Result<()> {
+    if record.op().is_some_and(|op| op.phase() == WORKER_CLOSE) {
+        record.unheld()?;
+        return Err(refused("InUse", "a host worker close is still pending"));
     }
-    let _ = (call, to);
-    record
-        .settle_op_as(&held, "stopped", layerfs_home::disk::now_ms())
-        .write(home)
+    Ok(())
 }
 
 /// Send one close after the record has been fenced and the locks released.
 /// Return with the original operation restored only after proving release.
-pub(crate) fn finish(
-    home: &Path,
-    name: &str,
-    op: &Op,
-    worker: Option<&Worker>,
-    related: Option<Related>,
-    previous: Option<&Op>,
-) -> Result<()> {
-    finish_stoppable(home, name, op, worker, related, previous, None)
-}
-
 pub(crate) fn finish_stoppable(
     home: &Path,
     name: &str,
     op: &Op,
     worker: Option<&Worker>,
     related: Option<Related>,
-    previous: Option<&Op>,
     stop: Option<&AtomicBool>,
 ) -> Result<()> {
     let Some(worker) = worker else { return Ok(()) };
@@ -217,7 +186,7 @@ pub(crate) fn finish_stoppable(
     // beside the refusal, its fence ended in this process (S4)
     match settled {
         Err(refusal) => {
-            let restored = intent::replace(home, name, op.id(), previous).map_err(|cause| {
+            let restored = intent::clear(home, name, op).map_err(|cause| {
                 op.end_in_process();
                 intent::unended(name, op, &cause)
             });

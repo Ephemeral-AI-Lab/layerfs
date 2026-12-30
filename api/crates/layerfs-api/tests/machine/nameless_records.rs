@@ -540,8 +540,13 @@ fn a_nameless_machines_store_names_the_hosts_copy_it_deleted() {
         return;
     }
     let host = layerfs_home::names::HOST_MACHINE;
+    use layerfs_store::backend::sqlite::step_request::{StepFrame, StoreStep};
     let home = tempdir("host-copy");
     call(&home, "machine.list", &[]).unwrap();
+    call(&home, "store.create", &[("name", t("shop"))]).unwrap();
+    let original = layerfs_api::home::read_record(&paths::store_record(&home, "shop"))
+        .unwrap()
+        .unwrap();
     write_entity(
         &paths::machine_record(&home, "old"),
         &SdkValue::map([
@@ -568,7 +573,19 @@ fn a_nameless_machines_store_names_the_hosts_copy_it_deleted() {
     )
     .unwrap();
     let copy = paths::store_file(&home, "shop");
-    std::fs::write(&copy, b"an earlier move's copy").unwrap();
+    // A leftover record alone cannot authorize deleting the host file.
+    let before = std::fs::read(&copy).unwrap();
+    let denied = call(&home, "store.remove", &[("store", t("shop"))]).unwrap_err();
+    assert_eq!(denied.code, "Conflict", "{denied:?}");
+    assert_eq!(std::fs::read(&copy).unwrap(), before);
+    assert!(paths::store_record(&home, "shop").exists());
+    let frame = StepFrame {
+        store: "shop".to_owned(),
+        store_record: Some(original),
+        step: StoreStep::Snapshot,
+    }
+    .placement("op-gone");
+    layerfs_store::backend::sqlite::step_run::run(&home, &frame).unwrap();
     let stuck = paths::store_dir(&home, "shop").join("stuck");
     std::fs::create_dir(&stuck).unwrap();
     std::fs::write(stuck.join("kept"), b"kept").unwrap();

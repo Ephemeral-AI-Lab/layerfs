@@ -125,8 +125,7 @@ import: each step needs the one before.
 
 8. **First build, on `setup`.** Mount `setup` in the Sandbox, install
    dependencies and build once, cold; write down how long each took. Commit
-   the install when dependencies are committed; otherwise unmount with
-   `--discard`.
+   the install when dependencies are committed; otherwise unmount.
 9. **Publish `setup`.** Show the user `layerfs commit diff <project> setup
    --from main` and ask to publish it: `layerfs branch publish <project>
    setup --expected <main's head>` (read the head with `branch get <project>

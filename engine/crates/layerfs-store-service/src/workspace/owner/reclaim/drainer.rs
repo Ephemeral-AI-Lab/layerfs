@@ -3,7 +3,6 @@
 //! while none has work: it never polls.
 use super::{super::state::Shared, step};
 use std::{
-    collections::VecDeque,
     io,
     sync::{atomic::Ordering, Arc, Condvar, Mutex, MutexGuard, Weak},
     thread::JoinHandle,
@@ -11,8 +10,8 @@ use std::{
 
 #[derive(Default)]
 struct Queue {
-    /// Workspaces waiting for a turn, each at most once (`Shared::queued`).
-    ready: VecDeque<Weak<Shared>>,
+    /// Workspaces waiting for a turn, each at most once.
+    ready: hashlink::LinkedHashMap<i64, Weak<Shared>>,
     /// The namespace whose Workspace the thread holds now.
     running: Option<i64>,
     stopping: bool,
@@ -44,27 +43,35 @@ impl Reclaimer {
     /// Queues one Workspace for a turn. It never waits for maintenance. A
     /// closing or held Workspace is not queued.
     pub fn signal(&self, shared: &Arc<Shared>) {
+        if shared.held.load(Ordering::Acquire) != 0 || shared.stopping.load(Ordering::Acquire) {
+            return;
+        }
+        // A namespace is unique for the roster's lifetime. Duplicate wakes
+        // must not move a waiting workspace to the back of the queue.
         let mut queue = self.queue();
         if queue.stopping
-            || shared.retired.load(Ordering::Acquire)
-            || shared.held.load(Ordering::Acquire) != 0
-            || shared.queued.swap(true, Ordering::AcqRel)
+            || shared.stopping.load(Ordering::Acquire)
+            || queue.ready.contains_key(&shared.namespace)
         {
             return;
         }
-        queue.ready.push_back(Arc::downgrade(shared));
+        queue.ready.insert(shared.namespace, Arc::downgrade(shared));
         drop(queue);
         self.work.notify_one();
+    }
+    /// An active turn may still own disposals after releasing the job lock.
+    pub fn running(&self, namespace: i64) -> bool {
+        self.queue
+            .try_lock()
+            .map_or(true, |queue| queue.running == Some(namespace))
     }
     /// Takes a closing Workspace out for good: on return the thread holds no
     /// reference to it. Waits at most for the step in progress. The caller
     /// holds no Workspace lock.
     pub fn forget(&self, shared: &Shared) {
-        shared.retired.store(true, Ordering::Release);
+        shared.stopping.store(true, Ordering::Release);
         let mut queue = self.queue();
-        queue
-            .ready
-            .retain(|waiting| !std::ptr::eq(waiting.as_ptr(), shared));
+        queue.ready.remove(&shared.namespace);
         while queue.running == Some(shared.namespace) {
             queue = self.released.wait(queue).unwrap_or_else(|e| e.into_inner());
         }
@@ -90,7 +97,7 @@ impl Reclaimer {
                 return None;
             }
             match queue.ready.pop_front() {
-                Some(next) => {
+                Some((_, next)) => {
                     if let Some(shared) = next.upgrade() {
                         queue.running = Some(shared.namespace);
                         return Some(RunningGuard {
@@ -112,8 +119,6 @@ impl Reclaimer {
                     return false;
                 };
                 let shared = guard.shared.as_ref().expect("held by RunningGuard");
-                // Cleared before the turn: a later signal queues it again.
-                shared.queued.store(false, Ordering::Release);
                 #[cfg(feature = "daemon-fault")]
                 super::fault::hit(super::fault::FaultPoint::TurnLoop);
                 if step::turn(shared) {

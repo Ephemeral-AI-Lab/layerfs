@@ -539,6 +539,41 @@ fn filesystem_root_requires_the_expected_zero_count_directory_record() {
 }
 
 #[test]
+fn point_and_grouped_reads_refuse_the_same_malformed_reply_once() {
+    use layerfs_content::AuthenticatedObjects;
+
+    let mut store = Store::default();
+    let (key, page, _) = directory_child(&mut store, 10);
+    let id = page.id();
+    for returned in [0, 2] {
+        store.returned = Some(returned);
+        store.clear_demands();
+        let error = ContentError::BatchCardinality {
+            requested: 1,
+            returned,
+        };
+        assert_eq!(store.read_canonical(id).unwrap_err(), error);
+        assert_eq!(store.read_canonical_shared(id).unwrap_err(), error);
+        Timing::disabled("point", |scope| {
+            let owned = store.read_canonical_scoped(id, scope.child("owned"));
+            let shared = store.read_canonical_shared_scoped(id, scope.child("shared"));
+            assert_eq!(owned.unwrap_err(), error);
+            assert_eq!(shared.unwrap_err(), error);
+            Ok::<_, ContentError>(())
+        })
+        .0
+        .unwrap();
+        let mut work = DirectoryReadWork::default();
+        let names = std::slice::from_ref(&key);
+        let grouped = lookup_many(&store, DirectoryRoot(id), names, &mut work);
+        assert_eq!(grouped.unwrap_err(), error);
+        assert_eq!(work, DirectoryReadWork::default());
+        assert_eq!(store.scoped.get(), 2);
+        assert_eq!(*store.demands.borrow(), vec![vec![id]; 5]);
+    }
+}
+
+#[test]
 fn failures_and_cardinality_end_the_original_demand_without_retry() {
     let mut store = Store::default();
     let state = support::extent_value(&mut store, b"bytes");
@@ -668,6 +703,11 @@ fn inode_branches_check_fill_level_maximum_count_and_leaf_ranges() {
     assert_eq!(
         validate(&branch(1, 100, 51, 99, left.id(), overlap.id()), &store),
         Err(ContentError::NonCanonicalOrdering)
+    );
+    // An overlapping child with the wrong upper key fails its summary first.
+    assert_eq!(
+        validate(&branch(1, 100, 51, 100, left.id(), overlap.id()), &store),
+        Err(ContentError::InvalidRecord("inode child summary"))
     );
 }
 

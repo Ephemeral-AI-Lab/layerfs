@@ -23,7 +23,7 @@
 //! element sorted by normalized path bytes instead of being left visible.
 
 use crate::filesystem::change::mutation::Mutation;
-use crate::store::{BoundWorkspace, CommitError, PortError, Store};
+use crate::store::{BoundWorkspace, CommitError, PortError, Store, StorePorts};
 use layerfs_content::compare::same_value;
 use layerfs_content::filesystem::tree::entries::join;
 use layerfs_content::filesystem::tree::entries::{list_directory, EntryFacts, TreeTable};
@@ -38,7 +38,7 @@ use layerfs_history::error::{RemovedPath, RemovedState};
 use layerfs_history::{BranchSnapshot, HistoryError, LayerStackId, NodeId, PathRemovalRecord};
 use layerfs_protocol::sdk::SdkRefusal;
 use layerfs_storage::port::PersistenceError;
-use layerfs_storage::Save;
+use layerfs_storage::{Save, StorageError};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -51,6 +51,8 @@ pub enum RemovalError {
     Ports(Arc<PortError>),
     /// The tree update was refused.
     Content(ContentError),
+    /// A read or a write of the tree update's Save failed: what it kept.
+    Storage(StorageError),
     /// The tree update's records failed (`Store::merge_records`).
     Records(PersistenceError),
     /// The marker names an entry this tree cannot whiteout: a path that is
@@ -65,12 +67,23 @@ impl From<ContentError> for RemovalError {
     }
 }
 
+impl RemovalError {
+    /// The cause `save` kept, when that is what ended the tree update.
+    fn with_save(self, save: &Save<'_>) -> Self {
+        match self {
+            Self::Content(_) => save.take_failure().map_or(self, Self::Storage),
+            _ => self,
+        }
+    }
+}
+
 /// The refusal a materialization failure is to a public call.
 pub fn refusal(error: RemovalError) -> SdkRefusal {
     match error {
         RemovalError::History(error) => crate::lookup::history(error),
         RemovalError::Ports(error) => crate::lookup::failed(error),
         RemovalError::Content(error) => crate::lookup::content(error),
+        RemovalError::Storage(error) => crate::lookup::storage_failure(error),
         RemovalError::Records(error) => crate::lookup::merge_failure(error),
         RemovalError::Unmaterializable(paths) => {
             crate::lookup::history(HistoryError::Removed(Box::new(RemovedState::new(paths))))
@@ -92,6 +105,7 @@ pub fn commit_error(error: RemovalError) -> CommitError {
             error,
             provider: None,
         },
+        RemovalError::Storage(error) => CommitError::Storage(error),
         RemovalError::Records(error) => CommitError::Storage(error.into()),
         RemovalError::Unmaterializable(paths) => {
             CommitError::History(HistoryError::Removed(Box::new(RemovedState::new(paths))))
@@ -175,15 +189,35 @@ fn removals(read: Result<NodeRemovals, Arc<PortError>>) -> Result<NodeRemovals, 
     }
 }
 
-/// The governing maximum frontier of `path`: the maximum over the path and
-/// its `/`-boundary ancestors (§4.3).
-fn governing_frontier(markers: &[PathRemovalRecord], path: &[u8]) -> u64 {
-    markers
-        .iter()
-        .filter(|other| governs(&other.path, path))
-        .map(|other| other.frontier_serial)
-        .max()
-        .unwrap_or(0)
+/// Maximum governing ancestor. Sorted inputs are unique and the caller
+/// handles the exact match; a sibling like a! can sit between a and a/b.
+/// Scan small or unordered sets directly, also for long paths where searching
+/// every slash could cost more than checking the available records.
+fn governing<T>(
+    rows: &[T],
+    path: &[u8],
+    ordered: bool,
+    fields: impl Fn(&T) -> (&[u8], u64),
+) -> Option<u64> {
+    let slashes = path.iter().enumerate().filter(|(_, byte)| **byte == b'/');
+    if !ordered
+        || rows.len() <= 8
+        || slashes.clone().count() > rows.len() / rows.len().ilog2() as usize
+    {
+        return rows
+            .iter()
+            .map(fields)
+            .filter(|(key, _)| governs(key, path))
+            .map(|(_, frontier)| frontier)
+            .max();
+    }
+    let mut best = None;
+    for (end, _) in slashes {
+        if let Ok(at) = rows.binary_search_by(|row| fields(row).0.cmp(&path[..end])) {
+            best = best.max(Some(fields(&rows[at]).1));
+        }
+    }
+    best
 }
 
 /// The valid tree components of `path`, or `None` when it is not a path a
@@ -229,11 +263,15 @@ fn hidden_in(
     let tree = TreeTable::open(reader, root)?;
     let mut paths = Vec::new();
     let mut invalid = Vec::new();
+    let ordered = markers.len() > 8 && markers.windows(2).all(|w| w[0].path < w[1].path);
     for marker in &markers {
         if marker.path.is_empty() {
             continue;
         }
-        let frontier = governing_frontier(&markers, &marker.path);
+        let ancestor = governing(&markers, &marker.path, ordered, |m| {
+            (&m.path, m.frontier_serial)
+        });
+        let frontier = marker.frontier_serial.max(ancestor.unwrap_or_default());
         if frontier < serial {
             continue;
         }
@@ -244,48 +282,38 @@ fn hidden_in(
             ));
             continue;
         };
-        let names = match components(path) {
-            Some(names) => names,
-            None => {
-                invalid.push(RemovedPath::new(path.to_owned(), frontier));
-                continue;
-            }
+        let Some(names) = components(path) else {
+            invalid.push(RemovedPath::new(path, frontier));
+            continue;
         };
         if entry_names(reader, &tree, &names)?.is_none() {
             continue;
         }
-        paths.push(RemovedPath::new(path.to_owned(), frontier));
+        paths.push(RemovedPath::new(path, frontier));
     }
     if !invalid.is_empty() {
         invalid.sort_by(|left, right| left.path.as_bytes().cmp(right.path.as_bytes()));
         invalid.dedup_by(|left, right| left.path == right.path);
         return Err(RemovalError::Unmaterializable(invalid));
     }
-    paths.sort_by(|left, right| left.path.as_bytes().cmp(right.path.as_bytes()));
-    let mut selected: Vec<RemovedPath> = Vec::new();
-    for path in paths {
-        if selected
-            .iter()
-            .any(|ancestor| governs(ancestor.path.as_bytes(), path.path.as_bytes()))
-        {
-            continue;
-        }
-        selected.push(path);
+    if !ordered {
+        paths.sort_by(|left, right| left.path.as_bytes().cmp(right.path.as_bytes()));
+        paths.dedup_by(|a, b| a.path == b.path);
     }
-    Ok(selected)
-}
-
-/// The entry at a checked path of one immutable tree.
-fn entry(
-    reader: &dyn AuthenticatedObjects,
-    tree: &TreeTable,
-    path: &str,
-) -> Result<Option<EntryFacts>, ContentError> {
-    let names: Vec<PathName> = match components(path) {
-        Some(names) => names,
-        None => return Ok(None),
-    };
-    entry_names(reader, tree, &names)
+    // Compact in place. Only the already selected prefix can govern a path.
+    let mut kept = 0;
+    for at in 0..paths.len() {
+        let covered = governing(&paths[..kept], paths[at].path.as_bytes(), true, |row| {
+            (row.path.as_bytes(), row.frontier_serial)
+        });
+        if covered.is_none() {
+            paths.swap(kept, at);
+            kept += 1;
+        }
+    }
+    paths.truncate(kept);
+    paths.shrink_to_fit();
+    Ok(paths)
 }
 
 /// The entry at already checked components of one immutable tree.
@@ -310,24 +338,19 @@ fn entry_names(
 fn updates(
     reader: &dyn AuthenticatedObjects,
     tree: &TreeTable,
-    paths: &[RemovedPath],
+    paths: impl Iterator<Item = String>,
 ) -> Result<Vec<DirectoryUpdate>, ContentError> {
     let mut parents: BTreeMap<u64, Vec<(PathName, Option<u64>)>> = BTreeMap::new();
     for path in paths {
-        let names: Vec<String> = path
-            .path
-            .split('/')
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned)
-            .collect();
+        let mut names = path.split('/').filter(|name| !name.is_empty()).peekable();
         let mut serial = tree.root_serial();
-        for (index, name) in names.iter().enumerate() {
-            let name = PathName::new(name.as_str())
-                .map_err(|_| ContentError::InvalidRecord("removed path"))?;
+        while let Some(name) = names.next() {
+            let name =
+                PathName::new(name).map_err(|_| ContentError::InvalidRecord("removed path"))?;
             let Some(child) = tree.lookup(reader, serial, &name)? else {
                 break;
             };
-            if index + 1 == names.len() {
+            if names.peek().is_none() {
                 parents.entry(serial).or_default().push((name, None));
             } else {
                 serial = child;
@@ -356,9 +379,9 @@ fn derived(
     reader: &dyn AuthenticatedObjects,
     save: &Save<'_>,
     root: FilesystemRootId,
-    paths: &[RemovedPath],
+    paths: impl ExactSizeIterator<Item = String>,
 ) -> Result<FilesystemRootId, RemovalError> {
-    if paths.is_empty() {
+    if paths.len() == 0 {
         return Ok(root);
     }
     let tree = TreeTable::open(reader, root)?;
@@ -401,12 +424,29 @@ pub fn derive_root(
     node: NodeId,
     root: FilesystemRootId,
 ) -> Result<FilesystemRootId, RemovalError> {
-    let paths = hidden_paths(store, stack, reader, root, node)?;
-    if paths.is_empty() {
-        return Ok(root);
-    }
-    let derived_root = derived(store, reader, save, root, &paths)?;
-    Ok(derived_root)
+    hidden_paths(store, stack, reader, root, node)
+        .and_then(|paths| derived(store, reader, save, root, paths.into_iter().map(|p| p.path)))
+        .map_err(|error| error.with_save(save))
+}
+
+/// [`derive_root`] for a merge or a publication, before its head moves. A
+/// failed read through `ports` is refused with its own cause.
+pub(super) fn derive_side(
+    store: &Arc<Store>,
+    stack: LayerStackId,
+    ports: &StorePorts,
+    save: &Save<'_>,
+    node: NodeId,
+    root: FilesystemRootId,
+) -> Result<FilesystemRootId, SdkRefusal> {
+    derive_root(store, stack, ports, save, node, root).map_err(|error| {
+        match (error, ports.failure()) {
+            (RemovalError::Ports(cause), _) | (RemovalError::Content(_), Ok(Some(cause))) => {
+                crate::lookup::port_failure(&cause)
+            }
+            (error, _) => refusal(error),
+        }
+    })
 }
 
 /// A Commit's candidate root with every entry it inherited unchanged from
@@ -423,21 +463,20 @@ pub(crate) fn materialize_commit(
 ) -> Result<FilesystemRootId, RemovalError> {
     // The candidate's objects are this Save's, not yet published: the Save
     // serves them, falling back to the Store for inherited ones.
-    let paths = hidden_in(found, save, base)?;
-    if paths.is_empty() {
-        return Ok(candidate);
-    }
-    let base_tree = TreeTable::open(save, base)?;
-    let next = TreeTable::open(save, candidate)?;
-    let mut remove = Vec::new();
-    for path in &paths {
-        inherited(save, &base_tree, &next, &path.path, &mut remove)?;
-    }
-    let selected: Vec<RemovedPath> = remove
-        .into_iter()
-        .map(|path| RemovedPath::new(path, 0))
-        .collect();
-    derived(store, save, save, candidate, &selected)
+    hidden_in(found, save, base)
+        .and_then(|paths| {
+            if paths.is_empty() {
+                return Ok(candidate);
+            }
+            let base_tree = TreeTable::open(save, base)?;
+            let next = TreeTable::open(save, candidate)?;
+            let mut remove = Vec::new();
+            for path in paths {
+                inherited(save, &base_tree, &next, path.path, &mut remove)?;
+            }
+            derived(store, save, save, candidate, remove.into_iter())
+        })
+        .map_err(|error| error.with_save(save))
 }
 
 /// The names left to compare in one folder, each with the serial it binds.
@@ -456,13 +495,18 @@ fn inherited(
     reader: &dyn AuthenticatedObjects,
     base: &TreeTable,
     next: &TreeTable,
-    path: &str,
+    path: String,
     remove: &mut Vec<String>,
 ) -> Result<(), ContentError> {
+    // Validate the entire path before either lookup. Only names are shared:
+    // each snapshot resolves its own serials, base first even on a miss.
+    let Some(names) = components(&path) else {
+        return Ok(());
+    };
+    let entries = entry_names(reader, base, &names)?.zip(entry_names(reader, next, &names)?);
+    drop(names);
     let mut open: Vec<(String, u64, Names)> = Vec::new();
-    let mut at = (entry(reader, base, path)?)
-        .zip(entry(reader, next, path)?)
-        .map(|(base, next)| (path.to_owned(), base, next));
+    let mut at = entries.map(|(base, next)| (path, base, next));
     loop {
         if let Some((path, before, after)) = at.take() {
             if before.serial == after.serial && same_value(&before.value, &after.value) {

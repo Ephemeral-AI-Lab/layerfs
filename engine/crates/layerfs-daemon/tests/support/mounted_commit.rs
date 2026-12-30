@@ -58,6 +58,19 @@ pub const CLOCK: Stamp = (i64::MAX, 0);
 /// The Branch history page size the rig asks for; the control window is 32.
 pub const HISTORY: u16 = 32;
 
+/// The Store of `fixture` as the product opens it.
+fn opened(fixture: &installed::Fixture) -> Arc<Store> {
+    open_store(
+        fixture.config.clone(),
+        installed::BINDING,
+        installed::CURSOR,
+        4, // three mounted Workspaces plus an independent root verifier
+        2 * 1024 * 1024,
+        ReservationBlocks::default(),
+    )
+    .unwrap()
+}
+
 pub struct Rig {
     pub fixture: installed::Fixture,
     /// The one Store handle of the test: opened once, never sealed or reopened.
@@ -89,20 +102,25 @@ impl Rig {
         profile: layerfs_overlay::ProfileConfig,
         build: impl Fn(&Path) + 'static,
     ) -> Self {
-        Self::served(label, build, |store, directory, branch| {
+        Self::served(label, build, opened, |store, directory, branch| {
             Harness::with_profile(store, directory, branch, profile)
         })
     }
     /// The standard base tree under a harness whose teardown waits end after
     /// `drain_wait`.
     pub fn with_drain_wait(label: &str, drain_wait: Duration) -> Self {
-        Self::served(label, base_tree, |store, directory, branch| {
+        Self::served(label, base_tree, opened, |store, directory, branch| {
             Harness::with_drain_wait(store, directory, branch, drain_wait)
         })
+    }
+    /// The standard base tree over the Store that `open` opens.
+    pub fn over(label: &str, open: impl FnOnce(&installed::Fixture) -> Arc<Store>) -> Self {
+        Self::served(label, base_tree, open, Harness::new)
     }
     fn served(
         label: &str,
         build: impl Fn(&Path) + 'static,
+        open: impl FnOnce(&installed::Fixture) -> Arc<Store>,
         harness: impl FnOnce(Arc<Store>, &Path, BranchId) -> Harness,
     ) -> Self {
         let started = SystemTime::now()
@@ -117,15 +135,7 @@ impl Rig {
             base = Some(model.flat());
             names
         });
-        let store = open_store(
-            fixture.config.clone(),
-            installed::BINDING,
-            installed::CURSOR,
-            4, // three mounted Workspaces plus an independent root verifier
-            2 * 1024 * 1024,
-            ReservationBlocks::default(),
-        )
-        .unwrap();
+        let store = open(&fixture);
         let harness = harness(store.clone(), &fixture.directory, fixture.branch);
         Self {
             fixture,
@@ -210,7 +220,7 @@ impl Rig {
         let flat = model::canonical(operation.client(), root);
         assert!(operation.ports().failure().unwrap().is_none());
         drop(operation);
-        let closed = self.harness.try_unmount(token).unwrap();
+        let closed = self.harness.release(token).unwrap();
         assert_eq!(closed.reply, Reply::Unmounted(token));
         flat
     }

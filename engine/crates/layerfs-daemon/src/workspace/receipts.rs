@@ -45,9 +45,6 @@ pub enum Failure {
     History(HistoryError),
     Workspace(WorkspaceError),
     Kernel(Box<KernelFailure>),
-    /// A terminal operation stopped after effects. The registry entry keeps
-    /// the exact owners; this is the bounded summary sent to the caller.
-    Retained(Box<layerfs_protocol::daemon::TeardownCustody>),
     Poisoned,
     After {
         phase: &'static str,

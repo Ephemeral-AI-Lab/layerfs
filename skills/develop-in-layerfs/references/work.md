@@ -93,7 +93,7 @@ layerfs workspace mount --caller <caller> <project> <task> --sandbox <sandbox> -
 layerfs workspace exec --caller <caller> <sandbox>:<task> '<command> > $HOME/<task>.log 2>&1; rc=$?; tail -40 $HOME/<task>.log; exit $rc'
 rc=$?
 layerfs workspace commit --caller <caller> <sandbox>:<task> -m '<what it made>' || rc=$?    # only when a later step starts from it
-layerfs workspace unmount --caller <caller> <sandbox>:<task> --discard
+layerfs workspace unmount --caller <caller> <sandbox>:<task>
 exit $rc
 ```
 
@@ -104,7 +104,7 @@ exit $rc
   a Branch"). To build or test `main`, fork a check Branch from it
   (`branch fork <project> check-<n>`) and mount that.
 - **A mount is committed whole.** `.gitignore` keeps nothing out of a
-  `workspace commit`; end with `--discard` to drop build and test output.
+  `workspace commit`; unmount to drop build and test output.
 - **Logs:** `workspace exec` answers up to 1 MiB of output. Write a long
   log to `$HOME` in the Sandbox and read more of it with another
   `workspace exec` (`grep`, `sed -n`), while the Workspace is still mounted
@@ -152,11 +152,9 @@ exit $rc
   mounts after what they hold (`build-src`, `build-target`), never after a
   task or a session.
 - **`--writeback` on build output only.** It caches writes in the kernel and
-  speeds a write-heavy build; commit, status and unmount write the cache out
-  first. Use it on a build output mount with one writer. Leave it off for
+  speeds a write-heavy build; commit and status write the cache out first. Unmount discards dirty pages. Use it on a build output mount with one writer. Leave it off for
   source and for any mount that several processes or agents share.
-- **Commit output only when a later step starts from it.** Otherwise unmount
-  with `--discard`.
+- **Commit output only when a later step starts from it.** Otherwise unmount.
 - **Prune before the Commit.** Ask the build tool which artifacts the next
   build reuses, delete the rest, then commit.
 - **One main build Branch that tasks mount and discard.** Builds along one
@@ -202,7 +200,7 @@ the first after a merge.
    `commit diff <project> <source commit> --from <built>` lists. Past 1000
    paths, page with `--cursor`, or clean the output.
 3. Never `workspace commit` the source mount after touching it: the Commit
-   can record time-only changes. Unmount it `--discard`.
+   can record time-only changes. Unmount it.
 4. Output used for more than one build: comparing with the last build is not
    enough. It keeps parts that build did not compile again (a failed or
    narrowed build, another set of features), and they may be older. Give each
@@ -232,7 +230,7 @@ the first after a merge.
 
   ```bash
   layerfs branch fork --caller <caller> <project> check-<n> main
-  # mount check-<n>, run the one test, unmount --discard
+  # mount check-<n>, run the one test, unmount
   ```
 
   A failure that also happens on `main`, or comes from the environment (a
@@ -349,7 +347,7 @@ changed a path your mount changed too (often `/package.json` and the
 lockfile, after another agent's install). Nothing was committed. "Markers"
 means the mount now holds an unfinished merge: the new Commits are in its
 files, and each path in `conflicts` holds `<<<<<<<`/`>>>>>>>` blocks. Never
-build from it or edit the markers out (rule 8): unmount it `--discard`,
+build from it or edit the markers out (rule 8): unmount it,
 mount again (at the new head), redo the step, and commit.
 
 ## Resume a task

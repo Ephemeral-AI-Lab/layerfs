@@ -4,16 +4,14 @@
 //! One call takes the Store's writer lane before it registers its admission
 //! intent, runs the T7.2 mark in the same exclusive window, seals the file
 //! (checkpoint, checked close, sidecar check and `(size, mtime, change
-//! counter)` capture), and then either stops on the §3 `none` path or builds
-//! `<store>.compact`, verifies it through an `immutable=1` URI, and renames it
-//! into place at `G → G+1`. The run's phase and mark tuple are kept beside the
-//! Store in `<store>.compact-op`, the SQLite equivalent of the PostgreSQL
-//! `gc_op` row (§11); the next `store.compact` judges a leftover by the Store
-//! generation (§9) and removes the artifact set it names. A record whose owner
-//! is provably live is not a leftover: the next call refuses `Busy` instead of
-//! adopting the state of a run that released the writer lane but has not yet
-//! settled, and a settle removes the record only while it still names the
-//! operation being settled.
+//! counter)` capture), and then either stops on the §3 `none` path or builds a
+//! per-run `.lfs-rebuild-<scope>-<op>-<nonce>.db` beside it, verifies
+//! it through an `immutable=1` URI, and renames it into place at `G → G+1`.
+//! Publish a locked v1 marker at admission and replace it with a locked
+//! copy carrying the report after verification. A live worker holds the
+//! lock across settlement. Unwinding and process death both release it.
+//! Progress stays in callbacks. New markers project as coarse `mark`,
+//! while legacy phases and owner evidence still read as written.
 //!
 //! The T7.2 mark already resolves every logical reference and delta base, so
 //! the bytes of packs that hold no reached object are the refined dead bytes:
@@ -49,7 +47,7 @@ mod window;
 
 pub use build::{peak_temp_bytes, source_mmap, SRC_MMAP_BYTES};
 pub use lengths::PackLengths;
-pub use op::{compact_op_status, CompactOpStatus};
+pub use op::{checked_compact_op_status, compact_op_status, CompactOpStatus};
 pub use receipt::receipt;
 pub use repack::Rewritten;
 pub use space::{reserve, trim};

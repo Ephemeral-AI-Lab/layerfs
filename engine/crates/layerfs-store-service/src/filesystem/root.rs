@@ -10,8 +10,9 @@ use crate::lookup::{self as args, branch_node, invalid, refuse, short, Answer};
 use crate::store::{PortError, Store, StorePorts};
 use layerfs_content::compare::{as_text, MAXIMUM_TEXT_BYTES};
 use layerfs_content::filesystem::name::path::PathName;
+use layerfs_content::filesystem::tree::directory;
 use layerfs_content::filesystem::tree::entries::{EntryFacts, TreeTable};
-use layerfs_content::filesystem::{FilesystemRootId, SymlinkTarget};
+use layerfs_content::filesystem::{DirectoryRoot, FilesystemRootId, SymlinkTarget};
 use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_content::{AuthenticatedObjects, ContentError, ObjectId};
 use layerfs_history::{BranchRecord, LayerStackRecord, NodeId, PathRemovalRecord, ReadContext};
@@ -316,6 +317,51 @@ pub fn find(
     })
 }
 
+/// A guard's checked paths share one parent listing per immutable tree.
+/// A missing parent or a non-directory has no listing, even for later names.
+pub(super) fn find_siblings<'a>(
+    reader: &dyn AuthenticatedObjects,
+    trees: [&TreeTable; 2],
+    path: &'a str,
+    previous: &mut Option<(&'a str, [Option<DirectoryRoot>; 2])>,
+) -> Result<[Option<EntryFacts>; 2], SdkRefusal> {
+    let split = path
+        .rsplit_once('/')
+        .and_then(|(prefix, leaf)| Some((prefix, PathName::new(leaf).ok()?)));
+    let Some((prefix, name)) = split else {
+        return Ok([find(reader, trees[0], path)?, find(reader, trees[1], path)?]);
+    };
+    let mut listings = [None; 2];
+    let mut entries = [None; 2];
+    // Finish the head lookup before even opening the previous parent.
+    for (side, tree) in trees.into_iter().enumerate() {
+        listings[side] = match *previous {
+            Some((parent, roots)) if parent == prefix => roots[side],
+            _ => find(reader, tree, prefix)?
+                .filter(|entry| entry.value.kind == InodeKind::Directory)
+                .map(|entry| DirectoryRoot(entry.value.content_root)),
+        };
+        if let Some(root) = listings[side] {
+            entries[side] = child(reader, tree, root, &name)?;
+        }
+    }
+    *previous = Some((prefix, listings));
+    Ok(entries)
+}
+
+/// Resolve one binding of a directory already reached in this snapshot.
+pub(super) fn child(
+    reader: &dyn AuthenticatedObjects,
+    tree: &TreeTable,
+    root: DirectoryRoot,
+    name: &PathName,
+) -> Result<Option<EntryFacts>, SdkRefusal> {
+    match directory::lookup(reader, root, name).map_err(args::content)? {
+        Some(serial) => facts(reader, tree, serial),
+        None => Ok(None),
+    }
+}
+
 /// The shared path walk. `strict` refuses a symlink component before the last
 /// instead of reading past it as an absent path; any other non-directory
 /// component makes the rest of the walk absent, because it cannot contain the
@@ -352,6 +398,14 @@ fn find_with(
             }
         }
     }
+    facts(reader, tree, serial)
+}
+
+fn facts(
+    reader: &dyn AuthenticatedObjects,
+    tree: &TreeTable,
+    serial: u64,
+) -> Result<Option<EntryFacts>, SdkRefusal> {
     Ok(tree
         .value(reader, serial)
         .map_err(args::content)?

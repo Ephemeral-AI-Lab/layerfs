@@ -1,6 +1,6 @@
 //! A mount whose attach the daemon refused (#1342). The Workspace the call
 //! just bound was never mounted and holds no work. When the daemon's
-//! refusal is definite, the call sends one discarding `Unmount` for it and
+//! refusal is definite, the call sends one revoke and detach for it and
 //! answers `Failed` in the daemon's words: nothing stays bound that no
 //! Workspace handle names. When that unmount is refused too, or the attach's
 //! outcome is not known (`Unknown`, custody the daemon kept), nothing more
@@ -16,7 +16,7 @@ use layerfs_home::disk::{paths, write_record};
 use layerfs_home::secret::keys;
 use layerfs_protocol::daemon::{
     Answer, Call as ControlCall, ControlCode, ControlRefusal, DaemonBuild, DaemonPhase,
-    DaemonStatus, Reply, Request, TeardownCustody, TeardownStage, WorkspaceToken,
+    DaemonStatus, Reply, Request, WorkspaceToken,
 };
 use layerfs_protocol::duplex;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -43,12 +43,9 @@ const POINT: &str = "Workspace mount point /workspaces/w is still there";
 const ATTACH_REFUSED: &str = "stand-in refusal at attach:mount";
 const RELEASE_REFUSED: &str = "stand-in refusal at unmount:admission";
 
-/// How the stand-in answers the Attach: a refusal with `detail`, custody
-/// it kept, or dropping the connection before answering.
 #[derive(Clone, Copy)]
 enum Attach {
     Refused(ControlCode, &'static str, &'static str),
-    Retained,
     Drop,
     /// Never asked: the bind before it was refused with this detail.
     Unbound(&'static str),
@@ -56,7 +53,7 @@ enum Attach {
     Full,
 }
 
-/// How the stand-in answers the follow-up discarding `Unmount`.
+/// How the stand-in answers the follow-up revoke and detach.
 #[derive(Clone, Copy)]
 enum Release {
     Ok,
@@ -67,7 +64,7 @@ enum Release {
 }
 
 /// The requests the stand-in was sent, in order, Hello and Status left out:
-/// `MountNamed <id>`, `AttachWith`, `Unmount(discard=<bool>) <id>`.
+/// `MountNamed <id>`, `AttachWith`, `Release <id>`.
 type Sent = Arc<Mutex<Vec<String>>>;
 
 fn id(workspace: &WorkspaceId) -> String {
@@ -144,30 +141,19 @@ fn serve(stream: TcpStream, attach: Attach, release: Release, seen: &Sent) {
                     },
                 }
             }
-            Request::AttachWith { token, .. } => {
+            Request::AttachWith { .. } => {
                 seen.lock().unwrap().push("AttachWith".to_owned());
                 match attach {
                     Attach::Refused(code, phase, detail) => refused(code, phase, detail),
-                    Attach::Retained => Reply::Retained(Box::new(TeardownCustody {
-                        token,
-                        stage: TeardownStage::Detach,
-                        detached: false,
-                        work: None,
-                        detail: "stand-in custody".to_owned(),
-                        forced: None,
-                        force_admitted: false,
-                    })),
                     Attach::Drop | Attach::Unbound(_) | Attach::Full => break,
                 }
             }
-            Request::Unmount(control) => {
-                seen.lock().unwrap().push(format!(
-                    "Unmount(discard={}) {}",
-                    control.discard,
-                    id(&control.token.workspace)
-                ));
+            Request::ReleaseUnattached(token) => {
+                seen.lock()
+                    .unwrap()
+                    .push(format!("Release {}", id(&token.workspace)));
                 match release {
-                    Release::Ok => Reply::Unmounted(control.token),
+                    Release::Ok => Reply::Unmounted(token),
                     Release::Absent => {
                         refused(ControlCode::Missing, "admission", "Workspace absent")
                     }
@@ -238,7 +224,7 @@ fn records(home: &Path, sandbox: &str, endpoint: SocketAddr) {
     write_record(
         &directory.join("record.json"),
         &SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("name", text(sandbox)),
             ("id", text(sandbox)),
             ("environment", local.to_record()),
@@ -436,7 +422,7 @@ fn a_refused_attach_releases_the_workspace_the_mount_just_bound() {
             [
                 format!("MountNamed {id}"),
                 "AttachWith".to_owned(),
-                format!("Unmount(discard=true) {id}")
+                format!("Release {id}")
             ],
             "{tag}"
         );
@@ -487,7 +473,7 @@ fn a_refused_release_names_the_workspace_that_stays_bound() {
             [
                 format!("MountNamed {id}"),
                 "AttachWith".to_owned(),
-                format!("Unmount(discard=true) {id}")
+                format!("Release {id}")
             ],
             "{tag}"
         );
@@ -532,18 +518,15 @@ fn a_refused_release_names_the_workspace_that_stays_bound() {
     }
 }
 
-/// An attach whose outcome the daemon does not settle (`Unknown`), whose
-/// custody it kept (`Retained`), or whose reply was lost (`Drop`): no unmount
-/// is sent for a Workspace that may own a kernel mount, and the refusal says
-/// it stays bound and names it.
+/// If Attach returns Unknown or its reply is lost, the Workspace may own a
+/// kernel mount. Name the bound Workspace without sending an unmount.
 #[test]
-fn an_unknown_or_retained_attach_sends_no_unmount() {
+fn an_unknown_attach_sends_no_unmount() {
     for (tag, attach) in [
         (
             "unknown",
             Attach::Refused(ControlCode::Unknown, "attach:mount", ATTACH_REFUSED),
         ),
-        ("retained", Attach::Retained),
         ("drop", Attach::Drop),
     ] {
         let (home, sent, answer) = mount(tag, "s1", attach, Release::Ok);
@@ -623,4 +606,31 @@ fn a_mount_refused_for_capacity_was_placed() {
         assert!(sent.lock().unwrap().is_empty(), "nothing was bound");
         std::fs::remove_dir_all(home).unwrap();
     }
+}
+
+#[test]
+fn a_failed_attach_with_a_live_mount_keeps_the_exact_cleanup_record() {
+    let (home, sent, answer) = mount(
+        "still-mounted",
+        "s1",
+        Attach::Refused(
+            ControlCode::Unknown,
+            "unmount:still_mounted",
+            ATTACH_REFUSED,
+        ),
+        Release::Ok,
+    );
+    let (calls, id) = asked(&sent);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    let error = answer.unwrap_err();
+    let dir = paths::sandbox_dir(&home, "s1");
+    let rows = layerfs_sandbox::record::discovery::workspaces(&dir).unwrap();
+    assert_eq!(rows.len(), 1, "{error:?}");
+    assert_eq!(rows[0].1.id(), Some(id.as_str()));
+    assert_eq!(rows[0].1.path(), home.join("checkout").to_str());
+    let witness = layerfs_sandbox::record::unmount_guard::find_in(&dir, rows[0].1.path().unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(layerfs_sandbox::record::unmount_guard::admits(&witness));
+    std::fs::remove_dir_all(home).unwrap();
 }

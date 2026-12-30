@@ -9,11 +9,10 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 use layerfs_home::disk::{self, private_dir};
 use layerfs_protocol::sdk::SdkValue;
-use layerfs_sandbox::record::discovery::sandbox_dir;
+use layerfs_sandbox::record::discovery::{guard, sandbox_dir};
 use layerfs_sandbox::route::machine::{Call, Deploy, Host, Message};
 use layerfs_store::admin::open::args::PgSelection;
 use layerfs_store::admin::record::store::StoreRecord;
-use layerfs_store::data::project::record::discovery::guard;
 use layerfs_workspace::route::dispatch;
 use std::io::Write;
 use std::net::TcpListener;

@@ -55,7 +55,7 @@ impl CapturedLogical {
             .take_bindings()
             .map(|bindings| super::hints::CapturedBindings::new(bindings, self.scope));
         let mut records = IndexedEditRecords::new(owner, self.scope);
-        let counted = super::run::with_file_lengths(reader, |lengths| {
+        let counted = crate::store::changes::with_file_lengths(reader, |lengths| {
             self.changes.count(&mut records, known, lengths)
         });
         match (counted, records.into_custody().failure) {
@@ -102,14 +102,35 @@ impl BoundWorkspace {
         options: &CommitOptions,
         via: layerfs_history::CommitVia,
     ) -> Result<CommitSuccess, Box<CommitFailure>> {
-        layerfs_persistence::one_call(|| self.commit_captured_once(options, via))
+        self.commit_captured_identified(options, via, None)
+    }
+    /// Use the caller's lookup identity for this Workspace publication.
+    pub fn commit_captured_attempt(
+        &self,
+        options: &CommitOptions,
+        attempt: Option<layerfs_history::CommitAttempt>,
+    ) -> Result<CommitSuccess, Box<CommitFailure>> {
+        self.commit_captured_identified(options, layerfs_history::CommitVia::Workspace, attempt)
+    }
+    pub(crate) fn commit_captured_identified(
+        &self,
+        options: &CommitOptions,
+        via: layerfs_history::CommitVia,
+        attempt: Option<layerfs_history::CommitAttempt>,
+    ) -> Result<CommitSuccess, Box<CommitFailure>> {
+        layerfs_persistence::one_call(|| self.commit_captured_once(options, (via, attempt)))
     }
     fn commit_captured_once(
         &self,
         options: &CommitOptions,
-        via: layerfs_history::CommitVia,
+        via: (
+            layerfs_history::CommitVia,
+            Option<layerfs_history::CommitAttempt>,
+        ),
     ) -> Result<CommitSuccess, Box<CommitFailure>> {
         let mut admission = self.admit_commit()?;
+        admission.mounted = via.0 != layerfs_history::CommitVia::Files;
+        admission.attempt = via.1;
         let held = RefCell::new(None);
         // What construction staged for the shared cache. It is placed there
         // only by the publication callback; every other path drops it.
@@ -156,8 +177,8 @@ impl BoundWorkspace {
                 Ok(success)
             }
             Err(mut failure) => {
-                // Only a definite, locally resolved nonpublication ends the
-                // attempt's ownership. Anything else keeps every owner.
+                // A definite fold also settles a published writeback merge.
+                // Unknown publication never permits a fold.
                 if let (true, Some(held)) = (failure.locally_settled, &mut held) {
                     // The resolution is known done; its receipt is not kept
                     // past the releases.
@@ -165,8 +186,8 @@ impl BoundWorkspace {
                 }
                 admission.released =
                     failure.locally_settled && held.as_ref().is_none_or(|held| !held.retained());
-                if !admission.released {
-                    self.retain(&failure, held.as_ref());
+                if let Some(intent) = &failure.intent {
+                    admission.attempt = intent.meta.attempt;
                 }
                 failure.namespace = held;
                 Err(failure)

@@ -186,6 +186,20 @@ meets: `fs.list { path: "/absent", pageSize: 0 }` is `NoSuchPath`, not
 
 ### File changes
 
+The file family hands its argument vector to the Store route by value.
+Only a known write settles a torn project init. The route checks the
+Store block before refusing an unknown method. After the host routes
+decline, the caller keeps the lease through the worker reply or passes
+it to the local service. The record read under that lease moves into
+the frame or local open arguments.
+
+The guest worker takes the first `op` and `args` fields from the owned `store.call`
+frame. An ordinary single-change method borrows that map, including the
+write payload, and supplies its method kind only when `op` is absent.
+The first supplied `op` keeps precedence. The engine sees a list of one
+parsed result, so a project or Branch refusal can still precede a bad
+change. Streamed writes keep an owned header for the source to yield.
+
 ```text
 files::commit(service, project, branch, changes, message)
   bind     fresh WorkspaceId; private Workspace (never listed or mounted),
@@ -214,6 +228,11 @@ files::commit(service, project, branch, changes, message)
 | `chmod` | `path`, `mode` | Set permission bits. | same |
 | `rm`, `cp`, `mv` | `path` / `from`, `to` | Recursive remove; recursive copy keeping hard links; one rename. Overlap and an existing `to` are refused. | [`change/recursive.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/recursive.rs) |
 | `cp` | `from`, `to`, `at?`, `overwrite?` | `at` (a Branch, `main`, or a Commit id or prefix) reads `from` in that Commit's tree instead of the overlay; `overwrite` replaces an existing `to`: a file onto a file is refilled in place, as a write compares and rewrites its pieces, anything else is removed recursively first. | [`change/copy_at.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/copy_at.rs) |
+
+When copying a committed directory, the walker checks the binding before
+excluding a hidden entry. It keeps its own path for descent through visible
+folders. Copy reuses the returned path for the destination by replacing
+only the source prefix, keeping the slash before the first child.
 
 An ambiguous edit reports up to eight distinct start lines. Counting
 LF through each match end and subtracting the pattern's LF count gives
@@ -267,7 +286,9 @@ with its markers (`copy_at::Sources`). The source path is looked up there
 walked with the read calls' bounded `Walker` (one directory window per
 level; hidden entries skipped), and each entry made in the overlay: a
 folder or file with the source's mode, a symlink with its target, a file's
-bytes read through one `FileView` per file in `READ_WINDOW` pieces; a file
+bytes read through one `FileView` per file in `READ_WINDOW` pieces.
+New files and in-place refills borrow each whole-file piece directly from
+the view. Only chunked files need a separate source buffer. A file
 with several names (`namespace_ref_count` > 1) is linked through the same
 operation-record map. The bytes stay in the Store process; the overlay has
 no operation that binds a committed content root to a new inode, so they
@@ -342,7 +363,13 @@ tree and the Commit's tree, each through the project's markers at its own
 node's serial, and any that differs (kind, content or metadata; a folder
 walked serial by serial while its listings are one object) refuses the call
 `Conflict` with `reason` `changed` and the paths as `conflicts`. A path absent
-at both is the same. `create` asks the private overlay, before a write,
+at both is the same. The guard sorts the paths and compares each distinct
+path once, recursively if any change requires it. Consecutive siblings
+reuse their parent in each tree. Each comparison finishes before the next
+lookup begins. Even matching file bytes can require a read to compare
+inline metadata with a rooted attribute tree. Reading ahead could demand
+objects after a failure or report a later lookup error first.
+`create` asks the private overlay, before a write,
 whether its path exists, and refuses `Conflict` with `reason` `exists`.
 Nothing is committed on either refusal. A Commit that lands after the bind
 merges with the call's change at its Commit, where a path both changed
@@ -366,6 +393,20 @@ when such a refusal asks (#818 W1). When the bind kept none (no admission,
 or markers charging over `KEPT_REMOVAL_BYTES`), the call reads the markers
 and the node's serial and opens the tree first, as before, so a failed
 marker read still refuses every change (SPEC D16).
+
+Whiteout derivation checks marker order once. With many distinct sorted
+markers it looks up slash-boundary ancestors by binary search over earlier
+rows. Smaller, unordered or duplicate input keeps the linear frontier scan.
+For each inherited marker the Commit checks all its components before
+looking them up in the base and then the candidate. The two lookups share
+names only. Each uses its own tree to resolve serials.
+Diff and search share component-order cursor descent. An initial diff reuses
+the resolved entry and starts a walk memo only for visible scopes.
+Guarded writes resolve one marker frontier per path and compare it to both
+snapshots' serials. They still look up hidden entries in order, so invalid
+objects keep the same refusal precedence. Consecutive siblings reuse the
+parent's listing root or its absence separately in each snapshot, even when
+the first child is absent.
 
 ### Branch history
 
@@ -483,6 +524,7 @@ not in `methods::call`, and in this repository only tests call it.
 | Merge on a Store without merge scratch | `BackendUnavailable` | [`store/open.rs`](../../../../engine/crates/layerfs-store-service/src/store/open.rs) |
 | Unknown method, bad argument | `UnknownMethod`, `InvalidInput` at the argument's first use | [`families/dispatch.rs`](../../../../engine/crates/layerfs-store-service/src/families/dispatch.rs), [`families/args.rs`](../../../../engine/crates/layerfs-store-service/src/families/args.rs) |
 | History errors | `HeadMoved`/`StackMoved` → `HeadMoved`; `Missing` → `NoSuchBranch`/`NoSuchCommit`/`NotFound`; `Busy`, `Capacity`; `UnknownOutcome` → `Unknown`; else `Failed` | [`src/lookup.rs`](../../../../engine/crates/layerfs-store-service/src/lookup.rs) |
+| The Store refuses a merge or a publication before its head moves | `Busy`, `Capacity`, else `Failed`, with the Store's own message. `Unknown` only when the reply to the registration of the call's `gc_intent` row was lost | [`src/lookup.rs`](../../../../engine/crates/layerfs-store-service/src/lookup.rs), [`history/publication.rs`](../../../../engine/crates/layerfs-store-service/src/history/publication.rs), [`history/merge_units.rs`](../../../../engine/crates/layerfs-store-service/src/history/merge_units.rs) |
 | Workspace errors in a change | `NoSuchPath`, `Exists`, `IsDirectory`, `NotDirectory`, `NotEmpty`, `InvalidInput`; no-space `Capacity`; a busy Store `Busy`; anything else `Failed`. The Workspace is closed; only an uncertain Commit answers `Unknown` | [`change/mutation.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/mutation.rs) |
 
 ## Demonstration

@@ -1,5 +1,5 @@
 //! The Status record keeps its bytes within one control protocol version
-//! (`LFSA\x03`, since `broken` was added, #469 steps 3–4). A CLI and a
+//! (`LFSA\x04`, caller-identified Commit requests, #470). A CLI and a
 //! Sandbox daemon of different builds meet whenever a home switches runtime
 //! while Sandboxes run: a field added in the middle of this record made
 //! every Status exchange with an older daemon unreadable (RF re-check N-A).
@@ -81,15 +81,15 @@ fn the_status_record_keeps_its_bytes_within_the_protocol_version() {
 /// Observed with a local observation, with an engine refusal, and Located.
 const FROZEN: [(&str, usize); 3] = [
     (
-        "4eb5c8ae1756826994f665937e4cbeb38a95d53b67889d0e6975ca68c84c77c9",
+        "a15068b54f15543f80b1d666971154812c50cbb095610842cb336c8e8b83ce81",
         420,
     ),
     (
-        "a62c50cd8f0127dc803c4cc9d4ceb2b870528a60b78ec0329851c86d73befe76",
+        "680beb01a3162f49afbca431ded4af71767f1905b508900a309474e2fe7a820f",
         361,
     ),
     (
-        "007e77a968e42774c39ce49ceb271be62ab158b507ba68520b0176047a53b7af",
+        "af9bffc4b9ee8b915c73fd2ae4d2128f5860ae32fd6b47a574596ec2906373f4",
         421,
     ),
 ];

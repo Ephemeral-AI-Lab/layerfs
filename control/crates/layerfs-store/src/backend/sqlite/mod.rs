@@ -4,6 +4,7 @@
 //! between the machine whose calls run in this process and another machine
 //! (`move_phases`, `move_leftover`, `step_request`, `step_run`). Never
 //! imports `postgresql/`.
+mod copy;
 pub mod create;
 pub mod diagnostic;
 #[doc(hidden)]

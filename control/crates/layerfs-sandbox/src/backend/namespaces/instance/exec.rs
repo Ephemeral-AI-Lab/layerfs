@@ -98,10 +98,11 @@ impl Sandbox {
 
     /// Forgets the commands of Workspace `workspace`, which is gone: their
     /// group ([`cgroup::remove_workspace`]).
-    pub fn forget_workspace(&self, workspace: &str) {
-        if stop::component(workspace) {
-            cgroup::remove_workspace(&self.cgroup, workspace);
+    pub fn forget_workspace(&self, workspace: &str) -> std::io::Result<()> {
+        if !stop::component(workspace) {
+            return Err(std::io::Error::other("invalid Workspace id"));
         }
+        cgroup::remove_workspace(&self.cgroup, workspace)
     }
 
     /// The group of the command `slot` names, made new. The slot is told

@@ -73,6 +73,8 @@ pub struct InitFrame {
     pub name: Option<String>,
     /// The folder copy's id.
     pub staged: String,
+    /// Proposed Stack, absent for callers that leave generation to the worker.
+    pub stack: Option<LayerStackId>,
     /// Init's time limit in milliseconds.
     pub timeout_ms: Option<i64>,
     /// The Store's record.
@@ -161,6 +163,13 @@ fn op_id(text: &str) -> Result<[u8; 16]> {
     })
 }
 
+fn optional_stack(frame: &SdkValue) -> Result<Option<LayerStackId>> {
+    frame
+        .get("stack_id")
+        .map(|_| stack_id(required(frame.get_text("stack_id"), "stack_id")?))
+        .transpose()
+}
+
 impl InitFrame {
     /// The `project.init` frame: `{ store, name, staged, timeoutMs,
     /// store_record }`, each sent when set.
@@ -168,6 +177,9 @@ impl InitFrame {
         let mut fields = vec![("store", SdkValue::text(self.store.as_str()))];
         fields.extend(self.name.as_deref().map(|n| ("name", SdkValue::text(n))));
         fields.push(("staged", SdkValue::text(&self.staged)));
+        if let Some(stack) = self.stack {
+            fields.push(("stack_id", SdkValue::text(hex(stack.as_slice()))));
+        }
         fields.extend(self.timeout_ms.map(|ms| ("timeoutMs", SdkValue::Int(ms))));
         fields.extend(self.store_record.clone().map(|r| ("store_record", r)));
         fields.extend(self.counts.map(CopyCounts::fields).unwrap_or_default());
@@ -181,6 +193,7 @@ impl InitFrame {
         Ok(Self {
             store,
             staged: staged_id(frame)?,
+            stack: optional_stack(frame)?,
             name: frame.get_text("name").map(str::to_owned),
             timeout_ms: frame.get_int("timeoutMs"),
             store_record: frame.get("store_record").cloned(),
@@ -322,6 +335,8 @@ pub struct DeleteFrame {
     /// True when the caller retries a sidecar written before its admission
     /// (no marker confirmed yet): the worker keeps its own entry.
     pub pending_retry: Option<bool>,
+    /// The caller can retain a marked receipt if worker cleanup fails.
+    pub can_defer_cleanup: bool,
     /// The Store record.
     pub store_record: Option<SdkValue>,
 }
@@ -373,6 +388,8 @@ pub struct DeleteReply {
     /// pending sidecar then finishes its entry. `None` from an older worker
     /// is treated as a freshly written marker.
     pub retired: Option<bool>,
+    /// The marker is durable but the worker entry still needs cleanup.
+    pub cleanup_pending: bool,
 }
 
 impl DeleteFrame {
@@ -394,6 +411,9 @@ impl DeleteFrame {
             self.pending_retry
                 .map(|retry| ("pending_retry", SdkValue::Bool(retry))),
         );
+        if self.can_defer_cleanup {
+            fields.push(("can_defer_cleanup", SdkValue::Bool(true)));
+        }
         fields.extend(self.store_record.clone().map(|r| ("store_record", r)));
         map_of(fields)
     }
@@ -410,6 +430,7 @@ impl DeleteFrame {
             stack,
             deleted_ms: frame.get_int("deleted_ms"),
             op_id: frame.get_text("op_id").map(op_id).transpose()?,
+            can_defer_cleanup: frame.get_bool("can_defer_cleanup"),
             pending_retry: frame.get("pending_retry").and_then(|value| match value {
                 SdkValue::Bool(retry) => Some(*retry),
                 _ => None,
@@ -491,6 +512,9 @@ impl DeleteReply {
             self.retired
                 .map(|retired| ("retired", SdkValue::Bool(retired))),
         );
+        if self.cleanup_pending {
+            fields.push(("cleanup_pending", SdkValue::Bool(true)));
+        }
         map_of(fields)
     }
 
@@ -510,14 +534,20 @@ impl DeleteReply {
         let deleted_ms = frame
             .get_int("deleted_ms")
             .ok_or_else(|| refused("InvalidInput", "reply has no `deleted_ms`"))?;
+        let flag = |key: &str| match frame.get(key) {
+            None => Ok(None),
+            Some(SdkValue::Bool(value)) => Ok(Some(*value)),
+            _ => Err(refused(
+                "InvalidInput",
+                format!("invalid delete reply {key}"),
+            )),
+        };
         Ok(Self {
             project,
             stack,
             deleted_ms,
-            retired: frame.get("retired").and_then(|value| match value {
-                SdkValue::Bool(retired) => Some(*retired),
-                _ => None,
-            }),
+            cleanup_pending: flag("cleanup_pending")?.unwrap_or(false),
+            retired: flag("retired")?,
         })
     }
 }
@@ -725,6 +755,10 @@ pub struct SettleFrame {
     pub store_record: Option<SdkValue>,
     /// Optional staging copy id (`incoming/init-<id>`) to discard if no longer held.
     pub staged: Option<String>,
+    /// The home entry's Stack, when known. Never repair another incarnation.
+    pub expected: Option<LayerStackId>,
+    /// Same-folder Init only reads the snapshot.
+    pub inspect: bool,
 }
 
 impl SettleFrame {
@@ -736,6 +770,12 @@ impl SettleFrame {
         ];
         if let Some(record) = &self.store_record {
             fields.push(("store_record".to_owned(), record.clone()));
+        }
+        if let Some(stack) = self.expected {
+            fields.push(("stack_id".to_owned(), SdkValue::text(hex(stack.as_slice()))));
+        }
+        if self.inspect {
+            fields.push(("inspect".to_owned(), SdkValue::Bool(true)));
         }
         if let Some(staged) = &self.staged {
             fields.push(("staged".to_owned(), SdkValue::text(staged)));
@@ -757,6 +797,8 @@ impl SettleFrame {
             name,
             store_record,
             staged,
+            expected: optional_stack(frame)?,
+            inspect: frame.get_bool("inspect"),
         })
     }
 }

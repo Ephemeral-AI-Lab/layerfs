@@ -23,6 +23,67 @@ fn new_home(tag: &str) -> PathBuf {
 }
 
 #[test]
+fn concurrent_missing_answers_respect_the_cap_and_preserve_unknowns() {
+    use layerfs_home::reply::outcome::refused;
+    use layerfs_store::admin::host_worker::retained::{keep, retained, retained_dir, RETAINED_CAP};
+    let home = new_home("retained-cap");
+    let dir = retained_dir(&home);
+    disk::private_dir(&dir).unwrap();
+    for n in 1..RETAINED_CAP {
+        std::fs::write(dir.join(format!("{n}.json")), r#"{"kind":"uncertain"}"#).unwrap();
+    }
+    let gate = std::sync::Barrier::new(2);
+    let save = |id: &str| {
+        gate.wait();
+        keep(&home, id, &SdkValue::Null, Err(&refused("Unknown", "lost")))
+    };
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| save("left"));
+        let second = save("right");
+        assert_ne!(first.join().unwrap().is_ok(), second.is_ok());
+    });
+    assert_eq!(retained(&home, 0).unwrap().0, RETAINED_CAP);
+    assert!(!dir.join(".left.part").exists());
+    assert!(!dir.join(".right.part").exists());
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn one_request_id_never_claims_a_different_write_outcome() {
+    use layerfs_home::reply::outcome::refused;
+    use layerfs_store::admin::host_worker::retained::{keep, retained, retained_dir};
+    let home = new_home("retained");
+    let request = SdkValue::Null;
+    let unknown = refused("Unknown", "lost reply");
+    let commit = SdkValue::map([("kind", SdkValue::text("Committed"))]);
+    let mixed = SdkValue::map([
+        ("kind", SdkValue::text("Committed")),
+        ("code", SdkValue::text("Unknown")),
+    ]);
+    assert_eq!(
+        keep(&home, "mixed", &request, Ok(&mixed)).unwrap_err().code,
+        "InvalidInput"
+    );
+    keep(&home, "first", &request, Err(&unknown)).unwrap();
+    assert_eq!(
+        keep(&home, "first", &request, Ok(&commit))
+            .unwrap_err()
+            .code,
+        "Conflict"
+    );
+    let part = retained_dir(&home).join(".second.part");
+    std::fs::write(&part, b"in flight").unwrap();
+    assert!(keep(&home, "second", &request, Err(&unknown)).is_err());
+    assert_eq!(std::fs::read(part).unwrap(), b"in flight");
+    keep(&home, "third", &request, Ok(&commit)).unwrap();
+    let (count, records) = retained(&home, 3).unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(records[0].get_text("kind"), Some("uncertain"));
+    assert_eq!(records[1].get_text("kind"), Some("undelivered"));
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn store_record_preserves_unknown_top_level_fields_and_decodes_all_leftover_kinds() {
     let home = new_home("preserve");
     let raw = SdkValue::map([
@@ -103,7 +164,7 @@ fn visible_leftovers_surfaces_recorded_stale_pull_and_legacy_entries_without_dup
                 ("to", SdkValue::text(host)),
             ]),
         ),
-        ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+        ("owner", SdkValue::map([("pid", SdkValue::Int(99_999_999))])),
         ("started", SdkValue::Int(1)),
         ("updated", SdkValue::Int(1)),
         ("uncertain", SdkValue::Bool(false)),
@@ -211,7 +272,7 @@ mod q78_settle_attempt_and_last_op {
             ("name", SdkValue::text(name)),
             ("phase", SdkValue::text(phase)),
             ("args", layerfs_home::reply::values::map_of(args)),
-            ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+            ("owner", SdkValue::map([("pid", SdkValue::Int(99_999_999))])),
             ("started", SdkValue::Int(1)),
             ("updated", SdkValue::Int(1)),
             ("uncertain", SdkValue::Bool(uncertain)),
@@ -246,6 +307,110 @@ mod q78_settle_attempt_and_last_op {
             ("op", op),
         ]);
         write_entity(&paths::store_record(home, "shop"), &raw).unwrap();
+    }
+
+    #[test]
+    fn malformed_operation_cannot_be_replaced_by_maintenance() {
+        let op = backup_op(intent::BACKUP, "snapshot", true, None);
+        for malformed in [
+            SdkValue::text("invalid"),
+            disk::with_field(op.clone(), "id", SdkValue::Null),
+            disk::with_field(op.clone(), "owner", SdkValue::text("invalid")),
+            disk::with_field(
+                op.clone(),
+                "owner",
+                SdkValue::map([("pid", SdkValue::Null)]),
+            ),
+            disk::with_field(
+                op.clone(),
+                "owner",
+                SdkValue::map([("pid", SdkValue::Int(0))]),
+            ),
+            disk::with_field(
+                op.clone(),
+                "owner",
+                SdkValue::map([("pid", SdkValue::Int(i64::from(i32::MAX) + 1))]),
+            ),
+            disk::with_field(op, "uncertain", SdkValue::Int(1)),
+        ] {
+            let home = new_home("malformed-op");
+            write_store_with_op(&home, malformed);
+            let before = StoreRecord::of(&home, "shop").unwrap();
+            let read = settle_dead(&home, "shop").unwrap().unwrap();
+            assert_eq!(read.to_record(), before.to_record());
+            let args = SdkValue::Null;
+            let mark = intent::mark(&home, "shop", intent::COMPACT, "mark", args.clone());
+            assert!(mark.unwrap().is_none());
+            let begin = intent::begin(&home, "shop", intent::REMOVE, "check", args);
+            assert_eq!(begin.unwrap_err().code, "InvalidInput");
+            let after = StoreRecord::of(&home, "shop").unwrap();
+            assert_eq!(after.to_record(), before.to_record());
+            std::fs::remove_dir_all(home).unwrap();
+        }
+    }
+
+    #[test]
+    fn future_operation_keeps_its_evidence_until_a_reader_understands_it() {
+        let home = new_home("future-op");
+        write_store_with_op(&home, backup_op("store.future", "publish", true, None));
+        let before = StoreRecord::of(&home, "shop").unwrap();
+        let read = settle_dead(&home, "shop").unwrap().unwrap();
+        let after = StoreRecord::of(&home, "shop").unwrap();
+        assert_eq!(read.to_record(), before.to_record());
+        assert_eq!(after.to_record(), before.to_record());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn fixed_backup_slots_do_not_need_a_cleanup_record() {
+        for machine in [layerfs_home::names::HOST_MACHINE, "docker"] {
+            let home = new_home("snapshot-slots");
+            let op = backup_op(intent::BACKUP, "snapshot", false, None);
+            write_store_with_op(&home, op);
+            StoreRecord::of(&home, "shop")
+                .unwrap()
+                .with("machine", SdkValue::text(machine))
+                .write(&home)
+                .unwrap();
+            let settled = settle_dead(&home, "shop").unwrap().unwrap();
+            assert!(settled.leftovers().is_empty());
+            assert_eq!(attempt_error(&settled), "stopped in phase snapshot");
+            std::fs::remove_dir_all(home).unwrap();
+        }
+    }
+
+    #[test]
+    fn snapshot_cleanup_follows_the_original_worker_after_a_move() {
+        let home = new_home("snapshot-worker");
+        let op = backup_op(intent::BACKUP, "snapshot", false, None);
+        let args = disk::with_field(
+            op.get("args").unwrap().clone(),
+            "staged_on",
+            SdkValue::text("docker"),
+        );
+        write_store_with_op(&home, disk::with_field(op, "args", args));
+        let settled = settle_dead(&home, "shop").unwrap().unwrap();
+        let left = layerfs_store::admin::record::settle::leftovers(&settled);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].on, "docker");
+        assert_eq!(attempt_error(&settled), "stopped in phase snapshot");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn legacy_install_without_staged_identity_never_infers_a_rename_from_heads() {
+        let home = new_home("unproven-rename");
+        write_store_with_op(&home, backup_op(intent::RESTORE, "install", true, None));
+        let settled = settle_dead(&home, "shop").unwrap().unwrap();
+        assert_eq!(
+            attempt_error(&settled),
+            "its outcome is not known: its process ended in phase install"
+        );
+        assert_eq!(
+            std::fs::read(paths::store_file(&home, "shop")).unwrap(),
+            b"store"
+        );
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     fn attempt_error(record: &StoreRecord) -> String {
@@ -466,7 +631,7 @@ mod settle_core {
             ("name", SdkValue::text(name)),
             ("phase", SdkValue::text(phase)),
             ("args", args),
-            ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+            ("owner", SdkValue::map([("pid", SdkValue::Int(99_999_999))])),
             ("started", SdkValue::Int(1)),
             ("updated", SdkValue::Int(1)),
             ("uncertain", SdkValue::Bool(false)),
@@ -484,6 +649,177 @@ mod settle_core {
         }
         let fields = fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
         write_entity(&paths::store_record(home, "shop"), &SdkValue::Map(fields)).unwrap();
+    }
+
+    #[test]
+    fn a_missing_move_endpoint_proves_neither_outcome() {
+        for args in [
+            SdkValue::Null,
+            SdkValue::map([("from", SdkValue::text(HOST_MACHINE))]),
+            SdkValue::map([("to", SdkValue::text("box"))]),
+        ] {
+            let home = new_home("incomplete-move");
+            store(
+                &home,
+                HOST_MACHINE,
+                Some(dead(intent::MOVE, "install", args)),
+            );
+            let before = StoreRecord::of(&home, "shop").unwrap();
+            let after = settle_dead(&home, "shop").unwrap().unwrap();
+            assert_eq!(after.to_record(), before.to_record());
+            assert_eq!(
+                StoreRecord::of(&home, "shop").unwrap().to_record(),
+                before.to_record()
+            );
+            std::fs::remove_dir_all(home).unwrap();
+        }
+    }
+
+    #[test]
+    fn only_a_matching_move_migrates_the_legacy_partial_hint() {
+        for (hint, remaining) in [("box", None), ("tower", Some("tower"))] {
+            let home = new_home("legacy-partial");
+            let route = SdkValue::map([
+                ("from", SdkValue::text(HOST_MACHINE)),
+                ("to", SdkValue::text("box")),
+            ]);
+            store(&home, HOST_MACHINE, Some(dead(intent::MOVE, "send", route)));
+            let original = StoreRecord::of(&home, "shop")
+                .unwrap()
+                .with("incoming_on", SdkValue::text(hint))
+                .with("future", SdkValue::Int(7));
+            original.write(&home).unwrap();
+            let _ = layerfs_store::admin::record::settle::visible(&original);
+            let current = StoreRecord::of(&home, "shop").unwrap();
+            assert_eq!(current.to_record(), original.to_record());
+            settle_dead(&home, "shop").unwrap();
+            let saved = StoreRecord::of(&home, "shop").unwrap();
+            assert_eq!(saved.to_record().get_text("incoming_on"), remaining);
+            assert_eq!(saved.to_record().get_int("future"), Some(7));
+            let left = leftovers(&saved);
+            assert_eq!(left.len(), 1);
+            assert_eq!(left[0].kind, Kind::Partial);
+            assert_eq!(left[0].on, "box");
+            assert_eq!(left[0].by, "op-dead");
+            let _ = std::fs::remove_dir_all(home);
+        }
+    }
+
+    #[test]
+    fn an_old_retirement_flag_cannot_recreate_a_completed_copy() {
+        let home = new_home("mixed-retire");
+        let route = SdkValue::map([
+            ("from", SdkValue::text("box")),
+            ("to", SdkValue::text(HOST_MACHINE)),
+            ("by", SdkValue::text("original")),
+            ("retired", SdkValue::Bool(false)),
+        ]);
+        store(
+            &home,
+            HOST_MACHINE,
+            Some(dead(intent::MOVE, "retire", route.clone())),
+        );
+        let record = StoreRecord::of(&home, "shop")
+            .unwrap()
+            .with("last_transfer", route);
+        record.write(&home).unwrap();
+        assert!(layerfs_store::admin::record::settle::visible(&record).is_empty());
+        let saved = settle_dead(&home, "shop").unwrap().unwrap();
+        assert!(saved.op().is_none());
+        assert!(leftovers(&saved).is_empty());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_legacy_retirement_hint_cannot_become_a_cleanup_operation_id() {
+        let home = new_home("legacy-retire");
+        let route = SdkValue::map([
+            ("from", SdkValue::text("box")),
+            ("to", SdkValue::text(HOST_MACHINE)),
+            ("retired", SdkValue::Bool(false)),
+        ]);
+        store(
+            &home,
+            HOST_MACHINE,
+            Some(dead(intent::MOVE, "retire", route.clone())),
+        );
+        let record = StoreRecord::of(&home, "shop")
+            .unwrap()
+            .with("last_transfer", route.clone());
+        record.write(&home).unwrap();
+        let saved = settle_dead(&home, "shop").unwrap().unwrap();
+        assert!(saved.op().is_none());
+        assert_eq!(saved.field("last_transfer"), Some(&route));
+        assert!(leftovers(&saved).is_empty());
+        for view in [record, saved] {
+            let visible = layerfs_store::admin::record::settle::visible(&view);
+            assert_eq!(visible.len(), 1);
+            assert_eq!(visible[0].on, "box");
+            assert!(visible[0].by.is_none());
+        }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn killed_retire_preserves_the_original_copy_id_once() {
+        let home = new_home("retire-twice");
+        let route = SdkValue::map([
+            ("from", SdkValue::text("box")),
+            ("to", SdkValue::text(HOST_MACHINE)),
+            ("retired", SdkValue::Bool(false)),
+        ]);
+        store(
+            &home,
+            HOST_MACHINE,
+            Some(dead(intent::MOVE, "retire", route.clone())),
+        );
+        let copy = SdkValue::map([
+            ("kind", SdkValue::text("store_copy")),
+            ("on", SdkValue::text("box")),
+            ("by", SdkValue::text("original")),
+            ("at", SdkValue::Int(42)),
+        ]);
+        let record = StoreRecord::of(&home, "shop")
+            .unwrap()
+            .with("last_transfer", route)
+            .with("leftovers", SdkValue::List(vec![copy]));
+        record.write(&home).unwrap();
+        let visible = layerfs_store::admin::record::settle::visible(&record);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].by.as_deref(), Some("original"));
+        let saved = settle_dead(&home, "shop").unwrap().unwrap();
+        assert!(saved.op().is_none());
+        let copies = leftovers(&saved);
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].by, "original");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_dead_remove_cannot_promote_a_partial_or_mint_a_copy_identity() {
+        let home = new_home("legacy-remove");
+        let args = SdkValue::map([("leftover", SdkValue::text("box"))]);
+        store(
+            &home,
+            HOST_MACHINE,
+            Some(dead(intent::REMOVE, "remove", args)),
+        );
+        let partial = SdkValue::map([
+            ("on", SdkValue::text("box")),
+            ("kind", SdkValue::text("partial")),
+            ("by", SdkValue::text("original")),
+        ]);
+        StoreRecord::of(&home, "shop")
+            .unwrap()
+            .with("leftovers", SdkValue::List(vec![partial]))
+            .write(&home)
+            .unwrap();
+        let saved = settle_dead(&home, "shop").unwrap().unwrap();
+        let copies = leftovers(&saved);
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].kind, Kind::Partial);
+        assert_eq!(copies[0].by, "original");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// A3: a remove that died after deleting some copies keeps the others
@@ -514,6 +850,7 @@ mod settle_core {
         assert_eq!(copies, ["box", "tower"], "{:?}", settled.to_record());
         let on_disk = StoreRecord::of(&home, "shop").unwrap();
         assert_eq!(leftovers(&on_disk).len(), 2, "{:?}", on_disk.to_record());
+        assert!(leftovers(&on_disk).iter().all(|item| item.by.is_empty()));
         assert_eq!(
             on_disk
                 .field(LAST_OP)
@@ -549,6 +886,22 @@ mod settle_core {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    #[test]
+    fn a_displaced_move_cannot_advance_to_install() {
+        let home = new_home("lost-move");
+        store(&home, HOST_MACHINE, None);
+        let mut op = intent::begin(&home, "shop", intent::MOVE, "send", SdkValue::Null).unwrap();
+        intent::clear(&home, "shop", &op).unwrap();
+        let next = intent::begin(&home, "shop", intent::BACKUP, "check", SdkValue::Null).unwrap();
+        let refusal = intent::advance(&home, "shop", &mut op, "install").unwrap_err();
+        assert_eq!(refusal.code, "Conflict");
+        assert_eq!(op.phase(), "send");
+        intent::clear(&home, "shop", &op).unwrap();
+        let record = StoreRecord::of(&home, "shop").unwrap();
+        assert_eq!(record.op().unwrap().id(), next.id());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// D3: a worker relays a progress event per byte batch; the record is
     /// written once per phase, however many events report it.
     #[test]
@@ -574,6 +927,31 @@ mod settle_core {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    #[test]
+    fn a_stale_init_cannot_stage_or_abandon_a_same_process_replacement() {
+        let home = new_home("stale-send");
+        store(&home, HOST_MACHINE, None);
+        let claim =
+            || project_intent::claim_with(&home, "shop", "p", "check", SdkValue::Null).unwrap();
+        let old = claim();
+        let other = project_intent::claim(&home, "shop", "p", "check").unwrap_err();
+        assert_eq!(other.code, "NameTaken");
+        let expected = project_intent::install(&home, "shop", "p", &old, None).unwrap();
+        project_intent::abandon(&home, "shop", "p", &old).unwrap();
+        let replacement = claim();
+        project_intent::abandon(&home, "shop", "p", &old).unwrap();
+        let publish = project_intent::publish(&home, "shop", "p", &expected, expected.clone());
+        assert_eq!(publish.unwrap_err().code, "Unknown");
+        assert!(project_intent::install(&home, "shop", "p", &old, None).is_err());
+        let send = project_intent::stage(&home, "shop", "p", &old, SdkValue::Null);
+        let failure =
+            project_intent::settle_init(&home, "shop", "p", &old, send, false).unwrap_err();
+        assert_eq!(failure.code, "Conflict");
+        let entry = ProjectRecord::read(&home, "shop", "p").unwrap().unwrap();
+        assert_eq!(entry.op(), Some(replacement));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// A4: a worker Init that lost its answer at `send` must record its
     /// copy `init_staged` before its entry goes. When that record cannot be
     /// written, the entry stays (its `op` uncertain, for the next call) and
@@ -589,17 +967,17 @@ mod settle_core {
         let home = new_home("a4");
         store(&home, HOST_MACHINE, None);
         let args = SdkValue::map([("folder", SdkValue::text("/src"))]);
-        project_intent::claim_with(&home, "shop", "p", "check", args).unwrap();
+        let claim = project_intent::claim_with(&home, "shop", "p", "check", args).unwrap();
         let args = SdkValue::map([
             ("folder", SdkValue::text("/src")),
             ("machine", SdkValue::text("box")),
             ("copy", SdkValue::text("c1")),
         ]);
-        project_intent::phase_with(&home, "shop", "p", "send", args).unwrap();
+        project_intent::stage(&home, "shop", "p", &claim, args).unwrap();
         let dir = paths::store_dir(&home, "shop");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
         let lost: Result<(), SdkRefusal> = Err(refused("Unknown", "the answer was lost"));
-        let settled = project_intent::settle_init(&home, "shop", "p", lost, false);
+        let settled = project_intent::settle_init(&home, "shop", "p", &claim, lost, false);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let refusal = settled.expect_err("the Init's refusal");
         assert_eq!(refusal.code, "Unknown", "{refusal:?}");
@@ -629,14 +1007,15 @@ mod settle_core {
         let home = new_home("stopped-init");
         store(&home, HOST_MACHINE, None);
         let args = SdkValue::map([("folder", SdkValue::text("/src"))]);
-        project_intent::claim_with(&home, "shop", "p", "check", args).unwrap();
-        project_intent::phase(&home, "shop", "p", "install").unwrap();
+        let claim = project_intent::claim_with(&home, "shop", "p", "check", args).unwrap();
+        project_intent::install(&home, "shop", "p", &claim, None).unwrap();
         let stop = intent::beside(
             refused("Stopped", "stopped in install"),
             intent::Beside::Settle,
             &refused("Failed", "the entry could not be removed"),
         );
-        let settled = project_intent::settle_init::<()>(&home, "shop", "p", Err(stop), false);
+        let settled =
+            project_intent::settle_init::<()>(&home, "shop", "p", &claim, Err(stop), false);
         let refusal = settled.expect_err("the Init's refusal");
         assert_eq!(refusal.code, "Stopped", "{refusal:?}");
         assert!(refusal.detail.get("settle").is_some(), "{refusal:?}");
@@ -744,8 +1123,8 @@ mod settle_core {
         let home = new_home("unmarked-init");
         store(&home, HOST_MACHINE, None);
         let args = SdkValue::map([("folder", SdkValue::text("/src"))]);
-        project_intent::claim_with(&home, "shop", "p", "check", args).unwrap();
-        project_intent::phase(&home, "shop", "p", "install").unwrap();
+        let claim = project_intent::claim_with(&home, "shop", "p", "check", args).unwrap();
+        project_intent::install(&home, "shop", "p", &claim, None).unwrap();
         let stop = intent::beside(
             refused("Stopped", "stopped in install"),
             intent::Beside::Settle,
@@ -753,7 +1132,8 @@ mod settle_core {
         );
         let record = paths::project_record(&home, "shop", "p");
         std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let settled = project_intent::settle_init::<()>(&home, "shop", "p", Err(stop), false);
+        let settled =
+            project_intent::settle_init::<()>(&home, "shop", "p", &claim, Err(stop), false);
         std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
         let refusal = settled.expect_err("the Init's refusal");
         assert_eq!(refusal.code, "Stopped", "{refusal:?}");
@@ -978,6 +1358,28 @@ mod clean_entry {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    #[test]
+    fn a_missing_partial_does_not_retire_an_installed_source() {
+        let home = new_home("partial-with-source");
+        store(&home, "box", "partial", HOST_MACHINE);
+        let last = SdkValue::map([
+            ("from", SdkValue::text(HOST_MACHINE)),
+            ("to", SdkValue::text("box")),
+            ("retired", SdkValue::Bool(false)),
+        ]);
+        let record = StoreRecord::of(&home, "shop").unwrap();
+        let record = record.with("last_transfer", last.clone());
+        record.write(&home).unwrap();
+        let file = paths::store_file(&home, "shop");
+        std::fs::write(&file, b"installed").unwrap();
+        clean(&home);
+        let saved = StoreRecord::of(&home, "shop").unwrap();
+        assert!(entries(&saved).is_empty(), "{:?}", saved.to_record());
+        assert_eq!(saved.to_record().get("last_transfer"), Some(&last));
+        assert_eq!(std::fs::read(file).unwrap(), b"installed");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// The partial copy a move to `HOST_MACHINE` left, for a Store on `box`.
     fn partial(home: &Path) -> PathBuf {
         store(home, "box", "partial", HOST_MACHINE);
@@ -1083,7 +1485,7 @@ mod b5_restore_settle_live_project {
             ("name", SdkValue::text(intent::RESTORE)),
             ("phase", SdkValue::text("install")),
             ("args", args),
-            ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+            ("owner", SdkValue::map([("pid", SdkValue::Int(99_999_999))])),
             ("started", SdkValue::Int(1)),
             ("updated", SdkValue::Int(1)),
             ("uncertain", SdkValue::Bool(true)),

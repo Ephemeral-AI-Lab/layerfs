@@ -140,13 +140,13 @@ pub(super) fn run_cancellable(
         "store.reach" => layerfs_store::admin::with_users::reach_in_worker(&args),
         // one Store call, on the Store file under this worker's root (2.0)
         "store.call" => {
-            let call = layerfs_store::admin::route::call::CallFrame::decode(&args)?;
+            let call = layerfs_store::admin::route::call::CallFrame::decode_owned(args)?;
             let store = call.store.as_str();
             layerfs_home::names::StoreName::parse(store)?;
             let file = layerfs_home::disk::paths::store_file(root, store);
             // the worker holds the Store's lease under its root while it
             // keeps the Store open
-            let lease = layerfs_store::admin::open::lease::hold_locked(root, store)?;
+            let lease = layerfs_store::admin::open::lease::hold_worker(root, store)?;
             let open = layerfs_store::admin::open::args::OpenArgs {
                 home: Some(root.to_path_buf()),
                 store_path: Some(file.display().to_string()),
@@ -183,15 +183,12 @@ pub(super) fn run_cancellable(
                 .get_text("incarnation")
                 .ok_or_else(|| refused("InvalidInput", "a Store reconcile names its incarnation"))?
                 .to_owned();
-            let file = layerfs_home::disk::paths::store_file(root, &store);
-            let open = layerfs_store::admin::open::args::OpenArgs {
-                home: Some(root.to_path_buf()),
-                store: Some(store),
-                project: None,
-                store_path: Some(file.display().to_string()),
-                store_record: args.get("store_record").cloned(),
-                postgresql: None,
-            };
+            let _lease = layerfs_store::admin::open::lease::hold_worker(root, &store)?;
+            let open = layerfs_store::admin::open::args::OpenArgs::in_root(
+                root,
+                &store,
+                args.get("store_record").cloned(),
+            );
             let place = layerfs_store_service::history::gc_admission::decode_place_view(
                 args.get("place_view"),
             );
@@ -222,15 +219,12 @@ pub(super) fn run_cancellable(
             layerfs_home::names::StoreName::parse(&store)?;
             let request =
                 layerfs_store::admin::maintenance::repair_mount_holders::Repair::read(&args)?;
-            let file = layerfs_home::disk::paths::store_file(root, &store);
-            let open = layerfs_store::admin::open::args::OpenArgs {
-                home: Some(root.to_path_buf()),
-                store: Some(store),
-                project: None,
-                store_path: Some(file.display().to_string()),
-                store_record: args.get("store_record").cloned(),
-                postgresql: None,
-            };
+            let _lease = layerfs_store::admin::open::lease::hold_worker(root, &store)?;
+            let open = layerfs_store::admin::open::args::OpenArgs::in_root(
+                root,
+                &store,
+                args.get("store_record").cloned(),
+            );
             let place = layerfs_store_service::history::gc_admission::decode_place_view(
                 args.get("place_view"),
             );
@@ -241,7 +235,8 @@ pub(super) fn run_cancellable(
         // one step of a Store move, remove or create, or a live read's, on
         // this machine
         "store.file" => {
-            let frame = layerfs_store::backend::sqlite::step_request::StepFrame::decode(&args)?;
+            let frame =
+                layerfs_store::backend::sqlite::step_request::StepFrame::decode_owned(args)?;
             // a hashing step (snapshot, verify) reports its bytes as events
             // the caller passes on (#536 §10b); once one cannot be written
             // the step still ends, and nothing more is written (#177)
@@ -269,7 +264,11 @@ pub(super) fn run_cancellable(
         // `{ store, store_record, op }`; its phases go out as events, and
         // `store.cancel { op }`, on another connection, stops it before
         // its commit
-        layerfs_store::upgrade::WORKER_OP => layerfs_store::upgrade::in_worker(root, &args, events),
+        // Old callers get the same fence. New callers never fall back
+        // when a worker does not recognize the fenced operation.
+        layerfs_store::upgrade::WORKER_OP | "store.upgrade" => {
+            layerfs_store::upgrade::in_worker(root, &args, events)
+        }
         layerfs_store::upgrade::CANCEL_OP => layerfs_store::upgrade::cancel_in_worker(&args),
         // a sqlite Store's format, from its header (`--with format`)
         layerfs_store::upgrade::FORMAT_OP => layerfs_store::upgrade::format_in_worker(root, &args),

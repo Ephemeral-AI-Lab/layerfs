@@ -205,6 +205,85 @@ fn moved(path: &str) -> String {
 }
 
 #[test]
+fn guard_finishes_metadata_before_the_next_lookup() {
+    use layerfs_store_service::filesystem::{change::guard, root, tree::visibility::Visibility};
+    use layerfs_store_service::lookup;
+
+    let fixture = Fixture::open(installed::Fixture::cloned(
+        "guard-forms",
+        Path::new(FIXTURE),
+        ENTRIES,
+    ));
+    fixture.fork("l");
+    fixture.chmods("l", &[("/f/other.txt", 0o600)], 77);
+    let (since, metadata) = {
+        let store = &fixture.service.store;
+        let stack = lookup::project(store, "installed").unwrap();
+        let (reader, snap) = root::open(store, &stack, "l").unwrap();
+        let entry = root::existing(reader.as_ref(), &snap, "/f/same.txt").unwrap();
+        let since = guard::Since {
+            node: snap.node,
+            root: snap.root,
+        };
+        (since, entry.value.metadata_root.root().unwrap())
+    };
+    // Only the representation changes. The comparison must read the old mode.
+    fixture.chmods("l", &[("/f/same.txt", 0o600)], 78);
+    fixture.chmods("l", &[("/f/same.txt", 0o644)], 79);
+    let host = fixture.close();
+
+    // Give each probe a cold reader, including after damaging the test copy.
+    let probe = |paths: &[&str]| {
+        let f = Fixture::open(installed::Fixture::cloned(
+            "guard-probe",
+            &host.config.path,
+            ENTRIES,
+        ));
+        let store = &f.service.store;
+        let stack = lookup::project(store, "installed").unwrap();
+        let (reader, head) = root::open(store, &stack, "l").unwrap();
+        let sides = guard::Sides {
+            reader: &reader,
+            head: &head.tree,
+            visibility: &Visibility::for_snap(store, &head).unwrap(),
+            head_root: head.root,
+        };
+        let paths = paths.iter().map(|p| ((*p).into(), false)).collect();
+        let before = f.work();
+        let result = guard::unchanged(store, &sides, &since, "l", head.node, paths);
+        let work = f.since(before);
+        drop(reader);
+        f.cleanup();
+        (
+            result.err().map(|e| (e.code, e.message)),
+            work.object_ids,
+            work.object_batches,
+        )
+    };
+
+    let pair = ["/h/one", "/f/same.txt"];
+    let healthy = probe(&pair);
+    assert_eq!(healthy.0, None);
+    assert!(healthy.1 > probe(&["/f/same.txt"]).1, "/h adds a read");
+    let db = rusqlite::Connection::open(&host.config.path).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    let removed = db.execute(
+        "DELETE FROM object_location WHERE object_id=?1",
+        [metadata.as_bytes().as_slice()],
+    );
+    assert_eq!(removed.unwrap(), 1);
+    drop(db);
+
+    // The guard sorts its input. Fetching /h early would add object demand
+    // even if the caller still saw the same failure comparing /f/same.txt.
+    let first = probe(&["/f/same.txt"]);
+    assert!(first.0.is_some());
+    assert_eq!(probe(&pair), first);
+    assert_eq!(probe(&["/h/one"]).0, None);
+    host.cleanup();
+}
+
+#[test]
 fn inline_changes_merge_against_a_root_form_tree() {
     let fixture = Fixture::open(installed::Fixture::cloned(
         "merge-mixed-forms",

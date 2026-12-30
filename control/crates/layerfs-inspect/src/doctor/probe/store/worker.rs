@@ -92,6 +92,10 @@ pub fn in_worker_cancellable(
             .try_into()
             .map_err(|_| refused("InvalidInput", "cursor width"))?,
     };
+    let _guard = paths::store_file(root, name)
+        .is_file()
+        .then(|| layerfs_store::admin::open::lease::probe(root, name))
+        .transpose()?;
     if cut == Some(verify::CUT) {
         return verify::in_worker_cancellable(root, &args, &identity, cancelled, events);
     }

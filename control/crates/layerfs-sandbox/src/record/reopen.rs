@@ -68,16 +68,27 @@ pub fn retired(id: &str, container: Option<&str>) -> SdkRefusal {
 }
 
 /// The refusal of every call but `sandbox.remove` on Sandbox `id`, whose
-/// record an earlier build wrote (records layout 3: one project, one
-/// daemon): it is never migrated or reopened. `sandbox remove` forgets its
+/// record an earlier build wrote (layout 3 or 4): it is never migrated or
+/// reopened. `sandbox remove` forgets its
 /// records (its daemon, if it still runs, is not signalled) and `sandbox
 /// create` makes it again.
 pub fn layout_3(id: &str) -> SdkRefusal {
+    if super::built_ins::is_host(id) {
+        return with_fix(
+            refused(
+                "Unsupported",
+                "The host environment belongs to an earlier build. After its Workspaces are \
+                 unmounted, `layerfs sandbox remove host` forgets its records without stopping \
+                 its processes. The next `layerfs workspace mount --host` recreates it.",
+            ),
+            crate::status::state::remove_fix(id),
+        );
+    }
     let refusal = refused(
         "Unsupported",
         format!(
-            "Sandbox {id} was created by an earlier build (one project, one daemon), which this \
-             build does not run: `layerfs sandbox remove {id}` removes its records, then \
+            "Sandbox {id} was created by an earlier build whose records layout this build does \
+             not run: `layerfs sandbox remove {id}` removes its records, then \
              `layerfs sandbox create {id}` makes it again as an environment its mounts start \
              daemons in"
         ),
@@ -387,13 +398,6 @@ fn namespaces(
 }
 
 impl Recorded {
-    /// Stop an exact recorded runtime without endpoint admission or daemon RPC.
-    pub fn stop_now(self) -> Result<()> {
-        match self.for_stop()? {
-            Some(mut owner) => owner.stop(0).map_err(crate::route::daemon::refusal::wire),
-            None => Ok(()),
-        }
-    }
     /// The exact recorded runtime, reopened for a stop that has not started:
     /// nothing is signalled here, so a refusal leaves the runtime as it was.
     /// `None`: the runtime is already stopped.
@@ -528,7 +532,7 @@ impl RecordedDaemon {
     /// The daemon reopened for a stop that has not started: nothing is
     /// signalled here, and a recorded pid that now names another process
     /// is refused. `None` when it is already gone.
-    pub fn for_stop(self) -> Result<Option<crate::Daemon>> {
+    pub fn for_stop(&self) -> Result<Option<crate::Daemon>> {
         let (directory, id, record) = (self.directory.clone(), self.id, self.record.clone());
         match crate::Daemon::reopen_for_stop(directory, id, &record, self.process) {
             Ok(daemon) => Ok(Some(daemon)),
@@ -545,7 +549,7 @@ impl RecordedDaemon {
     /// process could not be read (a permission refusal, a boot id that
     /// cannot be read, a record with no boot), or the reopen refused, so it
     /// may still run and nothing may be deleted under it.
-    pub fn for_close(self) -> Result<Option<crate::Daemon>> {
+    pub fn for_close(&self) -> Result<Option<crate::Daemon>> {
         let process = LocalProcess {
             pid: self.record.pid,
             start: self.record.start_time,

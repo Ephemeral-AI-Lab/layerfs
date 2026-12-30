@@ -18,7 +18,7 @@ fn token() -> WorkspaceToken {
 }
 
 #[test]
-fn control_magic_is_v2_request_and_v3_answer_and_rejects_old_versions() {
+fn control_magic_is_v3_request_and_v4_answer_and_rejects_old_versions() {
     let hello = Call {
         id: 11,
         request: Request::Hello(HelloRequest {
@@ -27,14 +27,14 @@ fn control_magic_is_v2_request_and_v3_answer_and_rejects_old_versions() {
         }),
     };
     let encoded_call = hello.encode().unwrap();
-    assert_eq!(&encoded_call[..5], b"LFSC\x02");
+    assert_eq!(&encoded_call[..5], b"LFSC\x03");
     assert_eq!(Call::decode(&encoded_call).unwrap(), hello);
 
     let mut old_call = encoded_call.clone();
-    old_call[..5].copy_from_slice(b"LFSC\x01");
+    old_call[..5].copy_from_slice(b"LFSC\x02");
     assert!(
         Call::decode(&old_call).is_err(),
-        "previous request magic LFSC\\x01 must be rejected"
+        "previous request magic LFSC\\x02 must be rejected"
     );
 
     let ended = Answer {
@@ -42,21 +42,21 @@ fn control_magic_is_v2_request_and_v3_answer_and_rejects_old_versions() {
         reply: Reply::SessionEnded,
     };
     let encoded_answer = ended.encode().unwrap();
-    assert_eq!(&encoded_answer[..5], b"LFSA\x03");
+    assert_eq!(&encoded_answer[..5], b"LFSA\x04");
     assert_eq!(Answer::decode(&encoded_answer).unwrap(), ended);
 
     let mut old_answer = encoded_answer.clone();
-    old_answer[..5].copy_from_slice(b"LFSA\x02");
+    old_answer[..5].copy_from_slice(b"LFSA\x03");
     assert!(
         Answer::decode(&old_answer).is_err(),
-        "previous answer magic LFSA\\x02 must be rejected"
+        "previous answer magic LFSA\\x03 must be rejected"
     );
 }
 
 #[test]
 fn removed_cleanup_wire_tags_13_and_16_are_rejected() {
     let tok = token();
-    for magic in [b"LFSC\x02", b"LFSC\x01"] {
+    for magic in [b"LFSC\x03", b"LFSC\x02"] {
         let mut call = prefix(magic, 1, 13);
         call.extend_from_slice(&tok.workspace.to_bytes());
         call.extend_from_slice(&tok.namespace.to_be_bytes());
@@ -66,7 +66,7 @@ fn removed_cleanup_wire_tags_13_and_16_are_rejected() {
         );
     }
 
-    for magic in [b"LFSA\x03", b"LFSA\x02"] {
+    for magic in [b"LFSA\x04", b"LFSA\x03"] {
         for state in 1u8..=4 {
             let mut answer = prefix(magic, 1, 16);
             answer.extend_from_slice(&tok.workspace.to_bytes());
@@ -77,5 +77,59 @@ fn removed_cleanup_wire_tags_13_and_16_are_rejected() {
                 "wire reply tag 16 (state {state}) must be rejected for {magic:?}"
             );
         }
+    }
+}
+
+#[test]
+fn destructive_unmount_requires_the_new_operation() {
+    let call = Call {
+        id: 1,
+        request: Request::RevokeForUnmount(token()),
+    };
+    let mut encoded = call.encode().unwrap();
+    assert_eq!(Call::decode(&encoded).unwrap(), call);
+    assert_eq!(encoded[13], 30);
+    for tag in [4, 11, 27] {
+        encoded[13] = tag;
+        assert!(Call::decode(&encoded).is_err());
+    }
+}
+
+#[test]
+fn revocation_and_pending_cleanup_have_distinct_receipts() {
+    let call = Call {
+        id: 1,
+        request: Request::RevokeForUnmount(token()),
+    };
+    let mut bytes = call.encode().unwrap();
+    assert_eq!(bytes[13], 30);
+    let mut obsolete = bytes.clone();
+    obsolete[13] = 28;
+    assert!(Call::decode(&obsolete).is_err());
+    let release = Call {
+        id: 3,
+        request: Request::ReleaseUnattached(token()),
+    };
+    assert_eq!(Call::decode(&release.encode().unwrap()).unwrap(), release);
+    assert_eq!(Call::decode(&bytes).unwrap(), call);
+    bytes.pop();
+    assert!(Call::decode(&bytes).is_err());
+    let detach = Call {
+        id: 2,
+        request: Request::DetachRevoked(token(), u64::MAX),
+    };
+    let mut encoded = detach.encode().unwrap();
+    assert_eq!(Call::decode(&encoded).unwrap(), detach);
+    encoded.pop();
+    assert!(Call::decode(&encoded).is_err());
+    for reply in [
+        Reply::Revoked(token(), u64::MAX),
+        Reply::UnmountPending(token(), layerfs_protocol::daemon::CommitKnowledge::Unknown),
+    ] {
+        let answer = Answer { id: 1, reply };
+        let mut bytes = answer.encode().unwrap();
+        assert_eq!(Answer::decode(&bytes).unwrap(), answer);
+        bytes.pop();
+        assert!(Answer::decode(&bytes).is_err());
     }
 }

@@ -1,18 +1,17 @@
-//! `sandbox.create`: the name claimed under the home lock with the create's
-//! `op` intent (#536 §7.1), the Sandbox's environment started on its
-//! machine (records layout 4: bound to no project, no daemon yet), and its
-//! result recorded with the intent dropped in one write. Its progress is
+//! `sandbox.create`: an incomplete prior claim is destroyed under the folder
+//! guard, the name is claimed under the home lock, and the Sandbox's
+//! environment starts on its machine (records layout 5: bound to no project,
+//! no daemon yet). Its result is recorded in one write. Its progress is
 //! the image copy's phases when it names an image, then `start`.
 use super::super::record::{self, SandboxRecord};
-use crate::route::machine::send::{on_machine, Asked};
+use crate::route::machine::send::{on_machine_guarded, Asked, Local, LocalHeld};
 use crate::route::machine::{Call, Message, Started};
 use layerfs_home::disk;
 use layerfs_home::disk::paths;
-use layerfs_home::record::intent::Op;
 use layerfs_home::reply::events::Events;
 use layerfs_home::reply::outcome::shell_word;
 use layerfs_home::reply::outcome::{public_code, refused, with_fix, FIX};
-use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_protocol::sdk::SdkRefusal;
 use std::path::Path;
 
 /// `sandbox.create(name, { machine, image, workspaces })`.
@@ -34,8 +33,6 @@ pub struct CreateRequest {
 pub struct Created {
     /// Its record.
     pub record: SandboxRecord,
-    /// True when taking over an already-committed create with identical args.
-    pub unchanged: bool,
 }
 
 /// `--workspaces K`, checked before any effect: 1 to
@@ -80,18 +77,17 @@ pub fn create(
         home,
         events,
         request,
-        crate::route::machine::dispatch::unclosing,
+        crate::route::machine::dispatch::unclosing_held,
     )
 }
 
-/// [`create`], whose start runs through `local` on a machine whose calls
-/// run in this process (`crate::route::machine::dispatch::unclosing` in [`create`]; a test may
-/// stand in for the Sandbox's own side there).
+/// [`create`] with a native start runner that reuses the caller's turn.
+/// Tests can stand in for the Sandbox's own side here.
 pub fn create_on(
     home: &Path,
     events: &mut Events<'_>,
     request: &CreateRequest,
-    local: crate::route::machine::send::Local,
+    local_held: LocalHeld,
 ) -> Result<Created, SdkRefusal> {
     let name = request.name.as_str();
     layerfs_home::names::SandboxName::parse(name)?;
@@ -108,7 +104,13 @@ pub fn create_on(
              `layerfs workspace mount <project> <branch> --host` mounts in with no create",
         ));
     }
-    started_on(home, events, request, local)
+    started_on(
+        home,
+        events,
+        request,
+        crate::route::machine::dispatch::unclosing,
+        local_held,
+    )
 }
 
 /// The built-in host environment's record and environment, made once on
@@ -119,15 +121,11 @@ pub fn create_on(
 /// `Busy` past its 60 s): the one that finds no record creates it, and the
 /// others, which found it missing or still being created, wait for that
 /// create and find it made. Nothing is tried twice; a create that failed
-/// or is uncertain is the mount's `free` to refuse.
-pub fn ensure_host(
-    home: &Path,
-    events: &mut Events<'_>,
-    local: crate::route::machine::send::Local,
-) -> Result<(), SdkRefusal> {
+/// or is uncertain is destroyed and started again by `started_on`.
+pub fn ensure_host(home: &Path, events: &mut Events<'_>, local: Local) -> Result<(), SdkRefusal> {
     let name = layerfs_home::names::HOST_ENVIRONMENT;
     let made = record::SandboxRecord::read(home, name)?;
-    if made.is_some_and(|record| record.free().is_ok()) {
+    if made.as_ref().is_some_and(|record| record.id().is_some()) {
         return Ok(());
     }
     let turn = paths::machine_dir(home, layerfs_home::names::HOST_MACHINE);
@@ -140,7 +138,13 @@ pub fn ensure_host(
         name: name.to_owned(),
         ..CreateRequest::default()
     };
-    match started_on(home, events, &request, local) {
+    match started_on(
+        home,
+        events,
+        &request,
+        local,
+        crate::route::machine::dispatch::unclosing_held,
+    ) {
         Err(refusal) if refusal.code == "Exists" => Ok(()),
         started => started.map(drop),
     }
@@ -151,7 +155,8 @@ fn started_on(
     home: &Path,
     events: &mut Events<'_>,
     request: &CreateRequest,
-    local: crate::route::machine::send::Local,
+    local: Local,
+    local_held: LocalHeld,
 ) -> Result<Created, SdkRefusal> {
     let home = home.to_path_buf();
     let name = request.name.as_str();
@@ -173,7 +178,56 @@ fn started_on(
     #[cfg(feature = "machine")]
     layerfs_machine::settle_dead(&home, machine)?;
     let dir = paths::sandbox_dir(&home, name);
-    let (record, op, prior) = prepare_claim(&home, &dir, machine, request, local)?;
+    let turn = record::discovery::guard(&dir)?;
+    // Keep the old machine and generation until its side confirms closure.
+    // The sibling lock, never the home or entity lock, spans the worker call.
+    let (record, existing) = {
+        let _lock = layerfs_home::lock::home::take(&home)?;
+        admit_target(&home, machine)?;
+        (
+            SandboxRecord::creating(&home, name, machine, request.workspaces)?,
+            SandboxRecord::read(&home, name)?,
+        )
+    };
+    if let Some(old) = existing {
+        if old.id().is_some() || old.outdated() || old.retired() {
+            return Err(with_fix(
+                refused("Exists", format!("a Sandbox named {name} exists")),
+                crate::status::state::remove_fix(name),
+            ));
+        }
+        if super::remove::may_run(&home, &old)? {
+            let close = Call::CloseClaim(old.generation().unwrap_or_default().to_owned());
+            match on_machine_guarded(&home, events, &old, close, local, Some(local_held), &turn) {
+                Ok(answer) if answer.get_text("kind") == Some("Closed") => {}
+                Err(why) if why.code != "NoSuchSandbox" => return Err(why),
+                _ => {
+                    return Err(with_fix(
+                        refused(
+                            "Busy",
+                            format!("Sandbox {name}'s previous runtime was not confirmed stopped"),
+                        ),
+                        crate::status::state::remove_fix(name),
+                    ))
+                }
+            }
+        }
+    }
+    if dir
+        .try_exists()
+        .map_err(layerfs_home::reply::outcome::failed)?
+    {
+        remove_folder(&dir)?;
+    }
+    {
+        let _lock = layerfs_home::lock::home::take(&home)?;
+        admit_target(&home, machine)?;
+        disk::private_dir(&dir)?;
+        if let Err(why) = record::lock(&home, name).and_then(|_guard| record.write(&home)) {
+            remove_folder(&dir)?;
+            return Err(why);
+        }
+    }
     // a worker keeps its own record of the Sandbox: it is sent the machine
     // and generation minted here, which the mounts it places then carry
     let place = (record.generation()).map(|g| (machine.to_owned(), g.to_owned()));
@@ -188,181 +242,75 @@ fn started_on(
         project: None,
         scope: None,
     };
-    let started =
-        on_machine(&home, events, &record, asked, local).map(|value| Started::read(&value));
-    let _lock = layerfs_home::lock::home::take(&home)?;
-    let sandbox = record::lock(&home, name)?;
-    // read again: on `native` the Sandbox's own side added to the record
-    let record = SandboxRecord::read(&home, name)?.unwrap_or(record);
-    match started {
-        Ok(started) => finish_started(&home, events, request, machine, record, prior, started),
-        Err(refusal) if refusal.code == "Stopped" => {
-            let phase = refusal.detail.get_text("phase").unwrap_or("start");
-            record
-                .with_last_op(&op.at(phase), "stopped", disk::now_ms())
-                .write(&home)?;
-            Err(refusal)
+    let started = on_machine_guarded(
+        &home,
+        events,
+        &record,
+        asked,
+        local,
+        Some(local_held),
+        &turn,
+    )
+    .map(|value| Started::read(&value));
+    let started = match started {
+        Ok(started) => started,
+        Err(why) if why.code == "Stopped" || why.code == "Unknown" => return Err(why),
+        Err(why) if why.code == "Exists" => {
+            return Err(if why.detail.get(FIX).is_some() {
+                why
+            } else {
+                with_fix(why, crate::status::state::remove_fix(name))
+            });
         }
-        // its outcome is not known: the intent stays, unowned and uncertain,
-        // so it settles on rerun or another write
-        Err(refusal) if refusal.code == "Unknown" => {
-            let op = op.as_uncertain().unowned();
-            record.with_op(&op).write(&home)?;
-            op.log_uncertain(&home, "sandbox", name, &refusal.message);
-            Err(refusal)
+        Err(why) => {
+            remove_folder(&dir)?;
+            return Err(doctor_fix(why, machine));
         }
-        Err(refusal) => {
-            if let Some(prior) = prior {
-                if refusal.code == "Exists" {
-                    match &prior.op {
-                        Some(prior_op) => record.with_last_op(prior_op, "stopped", disk::now_ms()),
-                        None => record.without_op(),
-                    }
-                    .write(&home)?;
-                    drop(sandbox);
-                    return Err(if refusal.detail.get(FIX).is_none() {
-                        with_fix(refusal, crate::status::state::remove_fix(name))
-                    } else {
-                        refusal
-                    });
-                }
-                match &prior.op {
-                    Some(prior_op) => record.with_op(prior_op),
-                    None => record.without_op(),
-                }
-                .write(&home)?;
-                drop(sandbox);
-                return Err(doctor_fix(refusal, machine));
-            }
-            remove_folder(&record.dir(&home))?;
-            drop(sandbox);
-            if refusal.code == "Exists" && refusal.detail.get(FIX).is_none() {
-                return Err(with_fix(refusal, crate::status::state::remove_fix(name)));
-            }
-            Err(doctor_fix(refusal, machine))
+    };
+
+    // A native start adds its environment to the same file. Read it back
+    // under the home and entity locks, then release both before rollback.
+    let finished: Result<Created, SdkRefusal> = (|| {
+        let _lock = layerfs_home::lock::home::take(&home)?;
+        let _sandbox = record::lock(&home, name)?;
+        let current = SandboxRecord::read(&home, name)?.ok_or_else(|| {
+            refused(
+                "NoSuchSandbox",
+                format!("Sandbox {name}'s caller record was deleted after it started"),
+            )
+        })?;
+        let current = current.started(&started);
+        current.write(&home)?;
+        record::drop_retired(&home, &current);
+        Ok(Created { record: current })
+    })();
+    match finished {
+        Ok(created) => {
+            events.phase("start", Some(1), Some(1), Vec::new());
+            Ok(created)
         }
-    }
-}
-
-struct PriorCreate {
-    op: Option<Op>,
-    machine: String,
-    image: Option<String>,
-    has_args: bool,
-    workspaces: Option<u32>,
-}
-
-fn create_args(machine: &str, request: &CreateRequest) -> SdkValue {
-    SdkValue::map([
-        ("machine", SdkValue::text(machine)),
-        ("image", SdkValue::opt_text(request.image.clone())),
-        (
-            "workspaces",
-            request
-                .workspaces
-                .map_or(SdkValue::Null, |k| SdkValue::Int(i64::from(k))),
-        ),
-    ])
-}
-
-enum Existing {
-    None,
-    Clean(Option<SdkValue>),
-    Prior(SandboxRecord, Option<Op>),
-}
-
-fn settled_last_op(record: &SandboxRecord) -> Option<SdkValue> {
-    record
-        .op()
-        .map(|op| op.last_op("stopped", disk::now_ms()))
-        .or_else(|| record.last_op().cloned())
-}
-
-fn prepare_claim(
-    home: &Path,
-    dir: &Path,
-    machine: &str,
-    request: &CreateRequest,
-    local: crate::route::machine::send::Local,
-) -> Result<(SandboxRecord, Op, Option<PriorCreate>), SdkRefusal> {
-    let name = request.name.as_str();
-    let mut _lock = Some(layerfs_home::lock::home::take(home)?);
-    admit_target(home, machine)?;
-    let (existing, prev_last) = match inspect_existing(home, dir, name)? {
-        Existing::Prior(existing, _) if existing.machine() != machine => {
-            let prev = settled_last_op(&existing);
-            drop(_lock.take());
-            if probe_committed(home, &existing, local)? {
-                return Err(with_fix(
-                    refused(
-                        "Exists",
-                        format!(
-                            "Sandbox {name} already exists on machine {}",
-                            existing.machine()
-                        ),
-                    ),
-                    crate::status::state::remove_fix(name),
+        Err(mut why) => {
+            let close = Call::Close {
+                force: true,
+                held: None,
+            };
+            if let Err(failure) = on_machine_guarded(
+                &home,
+                events,
+                &record,
+                close,
+                local,
+                Some(local_held),
+                &turn,
+            ) {
+                why.message.push_str(&format!(
+                    "; closing the runtime it started also failed: {}",
+                    failure.message
                 ));
             }
-            _lock = Some(layerfs_home::lock::home::take(home)?);
-            admit_target(home, machine)?;
-            match inspect_existing(home, dir, name)? {
-                Existing::Prior(again, op) if again.machine() == machine => {
-                    (Some((again, op)), None)
-                }
-                Existing::Prior(again, _) => {
-                    if again.machine() != existing.machine() {
-                        return Err(refused("Exists", format!("a Sandbox named {name} exists")));
-                    }
-                    let again_last = settled_last_op(&again).or(prev);
-                    remove_folder(dir)?;
-                    (None, again_last)
-                }
-                Existing::Clean(last) => (None, last.or(prev)),
-                Existing::None => (None, prev),
-            }
+            Err(why)
         }
-        Existing::Prior(existing, op) => (Some((existing, op)), None),
-        Existing::Clean(last) => (None, last),
-        Existing::None => (None, None),
-    };
-    if let Some((existing, prior_op)) = existing {
-        let prior = PriorCreate {
-            has_args: prior_op
-                .as_ref()
-                .is_some_and(|op| matches!(op.args(), SdkValue::Map(_))),
-            image: prior_op
-                .as_ref()
-                .and_then(|op| op.args().get_text("image").map(str::to_owned)),
-            machine: existing.machine().to_owned(),
-            workspaces: existing.workspaces(),
-            op: prior_op,
-        };
-        let op = Op::begin("sandbox.create", "start", create_args(machine, request))?;
-        let record = existing.with_op(&op);
-        let _sandbox = record::lock(home, name)?;
-        record.write(home)?;
-        return Ok((record, op, Some(prior)));
     }
-    let op = Op::begin("sandbox.create", "claim", create_args(machine, request))?;
-    let record = SandboxRecord::creating(home, name, machine, request.workspaces, &op)?;
-    let record = match prev_last {
-        Some(last) => record.with_last_op_value(last),
-        None => record,
-    };
-    disk::private_dir(dir)?;
-    let claimed = record::lock(home, name).and_then(|_sandbox| record.write(home));
-    if let Err(refusal) = claimed {
-        remove_folder(dir)?;
-        return Err(refusal);
-    }
-    let op = op.at("start");
-    let record = record.with_op(&op);
-    {
-        let _sandbox = record::lock(home, name)?;
-        record.write(home)?;
-    }
-    Ok((record, op, None))
 }
 
 fn admit_target(home: &Path, machine: &str) -> Result<(), SdkRefusal> {
@@ -374,137 +322,6 @@ fn admit_target(home: &Path, machine: &str) -> Result<(), SdkRefusal> {
     #[cfg(feature = "machine")]
     layerfs_machine::machine_of(home, machine)?;
     Ok(())
-}
-
-fn inspect_existing(home: &Path, dir: &Path, name: &str) -> Result<Existing, SdkRefusal> {
-    let existing = SandboxRecord::read(home, name)?;
-    match (dir.exists(), existing) {
-        (true, None) => {
-            remove_folder(dir)?;
-            Ok(Existing::None)
-        }
-        (_, Some(existing)) => {
-            if existing.id().is_some() || existing.outdated() || existing.retired() {
-                return Err(refused("Exists", format!("a Sandbox named {name} exists")));
-            }
-            if existing.op().is_some_and(|op| op.owner_alive()) {
-                existing.free()?;
-            }
-            let dead_op = existing.op();
-            let may_have_started = dead_op
-                .as_ref()
-                .is_some_and(|op| op.name() == "sandbox.create" && op.phase() != "claim")
-                || (dead_op.is_none()
-                    && existing.last_op().is_some_and(|last| {
-                        last.get_text("name") == Some("sandbox.create")
-                            && last.get_text("phase") != Some("claim")
-                    }));
-            if !may_have_started {
-                let prev_last = settled_last_op(&existing);
-                remove_folder(dir)?;
-                Ok(Existing::Clean(prev_last))
-            } else {
-                Ok(Existing::Prior(existing, dead_op))
-            }
-        }
-        (false, None) => Ok(Existing::None),
-    }
-}
-
-fn probe_committed(
-    home: &Path,
-    existing: &SandboxRecord,
-    local: crate::route::machine::send::Local,
-) -> Result<bool, SdkRefusal> {
-    if layerfs_machine::runs_here(home, existing.machine()).unwrap_or(false) {
-        return Ok(crate::record::discovery::started(&existing.dir(home))?.is_some());
-    }
-    let mut sink = |_| {};
-    let mut probe_events = Events::new(&mut sink);
-    let asked = Asked {
-        call: Call::ListWorkspaces { path: None },
-        message: Message::Absent,
-        image: None,
-        start: None,
-        project: None,
-        scope: None,
-    };
-    match on_machine(home, &mut probe_events, existing, asked, local) {
-        Ok(_) => Ok(true),
-        Err(refusal) if refusal.code == "NoSuchSandbox" => Ok(false),
-        Err(refusal) => Err(refusal),
-    }
-}
-
-fn finish_started(
-    home: &Path,
-    events: &mut Events<'_>,
-    request: &CreateRequest,
-    machine: &str,
-    record: SandboxRecord,
-    prior: Option<PriorCreate>,
-    started: Started,
-) -> Result<Created, SdkRefusal> {
-    let name = request.name.as_str();
-    let (record, unchanged) = match prior {
-        Some(prior) if started.existing => {
-            let record = match &prior.op {
-                Some(prior_op) => {
-                    record
-                        .started(&started)
-                        .with_last_op(prior_op, "stopped", disk::now_ms())
-                }
-                None => record.started(&started).without_op(),
-            };
-            record.write(home)?;
-            record::drop_retired(home, &record);
-            if let Some(diff) = diff_prior(&prior, machine, request, &started) {
-                return Err(with_fix(
-                    refused(
-                        "Exists",
-                        format!("Sandbox {name} already exists with different settings ({diff})"),
-                    ),
-                    crate::status::state::remove_fix(name),
-                ));
-            }
-            (record, true)
-        }
-        _ => {
-            let record = record.with_workspaces(request.workspaces).started(&started);
-            let record = match prior.and_then(|prior| prior.op) {
-                Some(prior_op) => record.with_last_op(&prior_op, "stopped", disk::now_ms()),
-                None => record,
-            };
-            record.write(home)?;
-            record::drop_retired(home, &record);
-            (record, false)
-        }
-    };
-    events.phase("start", Some(1), Some(1), Vec::new());
-    Ok(Created { record, unchanged })
-}
-
-fn diff_prior(
-    prior: &PriorCreate,
-    machine: &str,
-    request: &CreateRequest,
-    started: &Started,
-) -> Option<&'static str> {
-    if prior.machine != machine {
-        return Some("machine");
-    }
-    if prior.workspaces != request.workspaces {
-        return Some("workspaces");
-    }
-    let image_matches = if prior.has_args {
-        prior.image == request.image
-            || (prior.image.is_some()
-                && request.image.is_some()
-                && request.image.as_deref() == started.image.as_deref())
-    } else {
-        request.image.is_none() || request.image.as_deref() == started.image.as_deref()
-    };
-    (!image_matches).then_some("image")
 }
 
 fn doctor_fix(refusal: SdkRefusal, machine: &str) -> SdkRefusal {
@@ -522,7 +339,7 @@ fn doctor_fix(refusal: SdkRefusal, machine: &str) -> SdkRefusal {
 }
 
 /// Whether a daemon of the Store of `target` may run on `machine`, the
-/// machine of the Sandbox a mount names (records layout 4: checked by the
+/// machine of the Sandbox a mount names (records layout 5: checked by the
 /// mount that would start it, before any effect). Where a Sandbox of this
 /// Store's kind may run is the support table's answer, word for word (#535
 /// §7.3); a PostgreSQL Store's daemon runs only on a machine attached to it

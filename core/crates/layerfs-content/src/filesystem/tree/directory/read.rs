@@ -16,7 +16,7 @@ use crate::filesystem::objects::MAXIMUM_READ_DEMANDS;
 use crate::filesystem::tree::pages::decoded::{self, Decoded, Role};
 use crate::filesystem::tree::pages::finish::DirectoryRoot;
 use crate::filesystem::tree::pages::format::{
-    CompactDirectory, Format, Wire, DIRECTORY_LEAF_SERIAL_BYTES, NAME_LENGTH_BYTES,
+    CompactDirectory, Format, Wire, WireEntry, DIRECTORY_LEAF_SERIAL_BYTES, NAME_LENGTH_BYTES,
 };
 use crate::object::{AuthenticatedObjects, ObjectId};
 
@@ -60,40 +60,82 @@ pub fn lookup_counted(
     name: &PathName,
     work: &mut DirectoryReadWork,
 ) -> ContentResult<Option<u64>> {
-    let mut id = root.0;
-    let mut expected = None;
-    let mut minimum: Option<PathName> = None;
+    let mut cursor = Binding::new(root.0);
     loop {
-        let decoded = load(reader, id, expected.as_ref(), minimum.as_ref(), work)?;
-        let wire = decoded.directory_wire()?;
-        match wire.level {
-            0 => {
-                let found = wire.entries.binary_search_by(|entry| entry.key.cmp(name));
-                return Ok(found
-                    .ok()
-                    .map(|at| wire.entries[at].value.expect("directory leaf value")));
-            }
-            level => {
-                let index = wire.entries.partition_point(|entry| entry.key < *name);
-                let Some(entry) = wire.entries.get(index) else {
-                    return Ok(None);
-                };
-                minimum = index
-                    .checked_sub(1)
-                    .map(|previous| wire.entries[previous].key.clone())
-                    .or(minimum);
-                id = entry
-                    .child
-                    .ok_or(ContentError::InvalidRecord("directory child"))?;
-                expected = Some((
-                    level
-                        .checked_sub(1)
-                        .ok_or(ContentError::MappingDepthExceeded)?,
-                    entry.key.clone(),
-                ));
-            }
+        work.pages_read = work.pages_read.saturating_add(1);
+        work.read_waves = work.read_waves.saturating_add(1);
+        let decoded = decoded::page(reader, cursor.id, Role::Directory)?;
+        match cursor.step(&decoded, name)? {
+            BindingStep::Leaf(answer) => return Ok(answer),
+            BindingStep::PastEnd => return Ok(None),
+            BindingStep::Child => {}
         }
     }
+}
+
+/// One root-to-name descent. Point and history reads use the same fences
+/// even when several historical roots share a decoded child.
+pub(crate) struct Binding {
+    pub(crate) id: ObjectId,
+    expected: Option<(u8, PathName)>,
+    minimum: Option<PathName>,
+}
+
+pub(crate) enum BindingStep {
+    Leaf(Option<u64>),
+    PastEnd,
+    Child,
+}
+
+impl Binding {
+    pub(crate) fn new(id: ObjectId) -> Self {
+        Self {
+            id,
+            expected: None,
+            minimum: None,
+        }
+    }
+
+    pub(crate) fn step(
+        &mut self,
+        decoded: &Decoded,
+        name: &PathName,
+    ) -> ContentResult<BindingStep> {
+        let wire = checked_binding(decoded, self.expected.as_ref(), self.minimum.as_ref())?;
+        if wire.level == 0 {
+            return Ok(BindingStep::Leaf(leaf_value(wire, name)));
+        }
+        let at = wire.entries.partition_point(|entry| entry.key < *name);
+        if at == wire.entries.len() {
+            return Ok(BindingStep::PastEnd);
+        }
+        *self = self.child(wire, at)?;
+        Ok(BindingStep::Child)
+    }
+
+    /// Only the leftmost child inherits our lower fence. A grouped descent
+    /// visits each selected child once, so it can move that fence too.
+    fn child(&mut self, wire: &Wire<PathName, u64>, at: usize) -> ContentResult<Self> {
+        let entry = &wire.entries[at];
+        Ok(Self {
+            id: entry
+                .child
+                .ok_or(ContentError::InvalidRecord("directory child"))?,
+            expected: Some((wire.level - 1, entry.key.clone())),
+            minimum: if at == 0 {
+                self.minimum.take()
+            } else {
+                Some(wire.entries[at - 1].key.clone())
+            },
+        })
+    }
+}
+
+fn leaf_value(wire: &Wire<PathName, u64>, name: &PathName) -> Option<u64> {
+    wire.entries
+        .binary_search_by(|entry| entry.key.cmp(name))
+        .ok()
+        .map(|at| wire.entries[at].value.expect("directory leaf value"))
 }
 
 /// Resolves many names, sharing each level's demand wave across the batch.
@@ -109,11 +151,34 @@ pub fn lookup_many(
     names: &[PathName],
     work: &mut DirectoryReadWork,
 ) -> ContentResult<Vec<Option<u64>>> {
-    if names.is_empty() {
+    lookup_by(reader, root, names.len(), |i| &names[i], work)
+}
+
+impl ListingPage {
+    /// Resolve the listed names in another directory, in listing order.
+    pub fn lookup_in(
+        &self,
+        reader: &dyn AuthenticatedObjects,
+        root: DirectoryRoot,
+        work: &mut DirectoryReadWork,
+    ) -> ContentResult<Vec<Option<u64>>> {
+        let entries = &self.entries;
+        lookup_by(reader, root, entries.len(), |i| &entries[i].0, work)
+    }
+}
+
+fn lookup_by<'n>(
+    reader: &dyn AuthenticatedObjects,
+    root: DirectoryRoot,
+    count: usize,
+    name: impl Fn(usize) -> &'n PathName,
+    work: &mut DirectoryReadWork,
+) -> ContentResult<Vec<Option<u64>>> {
+    if count == 0 {
         return Ok(Vec::new());
     }
-    let roots = vec![(root, (0..names.len()).collect())];
-    descend(reader, roots, names.len(), |index| &names[index], work)
+    let roots = vec![(Binding::new(root.0), (0..count).collect())];
+    descend(reader, roots, count, name, work)
 }
 
 /// Resolves names of several directories: answer `i` is `demands[i].1` in the
@@ -126,59 +191,66 @@ pub fn lookup_directories(
     demands: &[(DirectoryRoot, PathName)],
     work: &mut DirectoryReadWork,
 ) -> ContentResult<Vec<Option<u64>>> {
+    lookup_names(reader, demands, work)
+}
+
+/// A demand may borrow the name its caller already holds for the wave.
+pub(crate) fn lookup_names<N: std::borrow::Borrow<PathName>>(
+    reader: &dyn AuthenticatedObjects,
+    demands: &[(DirectoryRoot, N)],
+    work: &mut DirectoryReadWork,
+) -> ContentResult<Vec<Option<u64>>> {
+    lookup_indexed(
+        reader,
+        demands.iter().map(|(root, _)| Some(*root)),
+        |index| demands[index].1.borrow(),
+        work,
+    )
+}
+
+/// Group the original name indices by root. A missing or non-directory
+/// parent leaves its answer empty without issuing a directory demand.
+pub(crate) fn lookup_indexed<'n>(
+    reader: &dyn AuthenticatedObjects,
+    parents: impl ExactSizeIterator<Item = Option<DirectoryRoot>>,
+    name: impl Fn(usize) -> &'n PathName,
+    work: &mut DirectoryReadWork,
+) -> ContentResult<Vec<Option<u64>>> {
+    let count = parents.len();
     let mut roots: BTreeMap<ObjectId, Vec<usize>> = BTreeMap::new();
-    for (index, (root, _)) in demands.iter().enumerate() {
-        roots.entry(root.0).or_default().push(index);
+    for (index, root) in parents.enumerate() {
+        if let Some(root) = root {
+            roots.entry(root.0).or_default().push(index);
+        }
     }
     let roots = roots
         .into_iter()
-        .map(|(root, indices)| (DirectoryRoot(root), indices))
+        .map(|(root, indices)| (Binding::new(root), indices))
         .collect();
-    descend(
-        reader,
-        roots,
-        demands.len(),
-        |index| &demands[index].1,
-        work,
-    )
+    descend(reader, roots, count, name, work)
 }
 
 /// Resolves `count` names, `name(i)` each, under the roots that name their
 /// indices, one grouped demand wave per level.
 fn descend<'n>(
     reader: &dyn AuthenticatedObjects,
-    roots: Vec<(DirectoryRoot, Vec<usize>)>,
+    mut level: Vec<(Binding, Vec<usize>)>,
     count: usize,
     name: impl Fn(usize) -> &'n PathName,
     work: &mut DirectoryReadWork,
 ) -> ContentResult<Vec<Option<u64>>> {
     let mut answers = vec![None; count];
-    struct Demand {
-        id: ObjectId,
-        expected: Option<(u8, PathName)>,
-        minimum: Option<PathName>,
-        indices: Vec<usize>,
-    }
-    let mut level: Vec<Demand> = roots
-        .into_iter()
-        .map(|(root, indices)| Demand {
-            id: root.0,
-            expected: None,
-            minimum: None,
-            indices,
-        })
-        .collect();
     let mut depth = 0_u8;
     while !level.is_empty() {
         if depth > crate::filesystem::limits::MAXIMUM_TREE_LEVEL {
             return Err(ContentError::MappingDepthExceeded);
         }
         let mut next = Vec::new();
-        for demands in level.chunks(MAXIMUM_READ_DEMANDS) {
+        for demands in level.chunks_mut(MAXIMUM_READ_DEMANDS) {
             // Two directories may share a page below their roots.
             let mut places = BTreeMap::new();
             let mut ids = Vec::with_capacity(demands.len());
-            for demand in demands {
+            for (demand, _) in demands.iter() {
                 places.entry(demand.id).or_insert_with(|| {
                     ids.push(demand.id);
                     ids.len() - 1
@@ -186,7 +258,7 @@ fn descend<'n>(
             }
             let pages = decoded::pages(reader, &ids, Role::Directory)?;
             work.read_waves = work.read_waves.saturating_add(1);
-            for demand in demands {
+            for (demand, indices) in demands {
                 let decoded =
                     pages
                         .get(places[&demand.id])
@@ -198,21 +270,13 @@ fn descend<'n>(
                 let wire =
                     checked_binding(decoded, demand.expected.as_ref(), demand.minimum.as_ref())?;
                 if wire.level == 0 {
-                    for &index in &demand.indices {
-                        if let Ok(position) = wire
-                            .entries
-                            .binary_search_by(|entry| entry.key.cmp(name(index)))
-                        {
-                            answers[index] = wire.entries[position]
-                                .value
-                                .expect("directory leaf value")
-                                .into();
-                        }
+                    for &index in indices.iter() {
+                        answers[index] = leaf_value(wire, name(index));
                     }
                     continue;
                 }
                 let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-                for &index in &demand.indices {
+                for &index in indices.iter() {
                     let position = wire
                         .entries
                         .partition_point(|entry| entry.key < *name(index));
@@ -221,19 +285,7 @@ fn descend<'n>(
                     }
                 }
                 for (position, group) in groups {
-                    let entry = &wire.entries[position];
-                    let minimum = position
-                        .checked_sub(1)
-                        .map(|previous| wire.entries[previous].key.clone())
-                        .or_else(|| demand.minimum.clone());
-                    next.push(Demand {
-                        id: entry
-                            .child
-                            .ok_or(ContentError::InvalidRecord("directory child"))?,
-                        expected: Some((wire.level - 1, entry.key.clone())),
-                        minimum,
-                        indices: group,
-                    });
+                    next.push((demand.child(wire, position)?, group));
                 }
             }
         }
@@ -341,7 +393,7 @@ fn list_with(
     if ahead {
         visit_after_bytes_ahead(reader, root, after, work, &mut take)?;
     } else {
-        visit_after(reader, root, after, work, &mut take)?;
+        visit_after(reader, root, after, work, |k, v, _| take(k, v))?;
     }
     Ok(page)
 }
@@ -353,22 +405,23 @@ pub fn visit_after_bytes(
     root: DirectoryRoot,
     after: Option<&[u8]>,
     work: &mut DirectoryReadWork,
-    each: impl FnMut(&PathName, u64) -> ContentResult<bool>,
+    mut each: impl FnMut(&PathName, u64) -> ContentResult<bool>,
 ) -> ContentResult<()> {
     if after.is_some_and(|key| key.len() > 255) {
         return Err(ContentError::PathLimitExceeded);
     }
-    visit_after(reader, root, after, work, each)
+    visit_after(reader, root, after, work, |k, v, _| each(k, v))
 }
 
 /// Visits names in byte order after a cursor its caller checked. The traversal keeps its
 /// directory-page stack until the last name or the callback's first false.
+/// The final callback argument marks the first visited row in each leaf.
 pub(crate) fn visit_after(
     reader: &dyn AuthenticatedObjects,
     root: DirectoryRoot,
     after: Option<&[u8]>,
     work: &mut DirectoryReadWork,
-    mut each: impl FnMut(&PathName, u64) -> ContentResult<bool>,
+    mut each: impl FnMut(&PathName, u64, bool) -> ContentResult<bool>,
 ) -> ContentResult<()> {
     // The branch pages above the next page, each at the row that names it.
     let mut above: Vec<(Arc<Decoded>, usize)> = Vec::new();
@@ -388,8 +441,9 @@ pub(crate) fn visit_after(
                 .partition_point(|entry| entry.key.as_bytes() <= cursor)
         });
         if wire.level == 0 {
-            for entry in &wire.entries[from..] {
-                if !each(&entry.key, entry.value.expect("directory leaf value"))? {
+            for (i, entry) in wire.entries[from..].iter().enumerate() {
+                let serial = entry.value.expect("directory leaf value");
+                if !each(&entry.key, serial, i == 0)? {
                     return Ok(());
                 }
             }
@@ -420,6 +474,53 @@ pub(crate) fn visit_after(
 /// canonical bytes.
 const LEAVES_AHEAD: usize = 32;
 
+/// A queued page and the level and largest name its parent recorded.
+type Pending = (ObjectId, Option<(u8, PathName)>);
+
+fn is_leaf(page: &Pending) -> bool {
+    matches!(page, (_, Some((0, _))))
+}
+
+/// Both read-ahead policies consume pages in stack order. A grouped demand
+/// contains only leaves, checked before use, so it cannot queue more children.
+fn next_entries<'a>(
+    waiting: &mut Vec<Pending>,
+    decoded: &'a Decoded,
+    after: Option<&[u8]>,
+) -> ContentResult<&'a [WireEntry<PathName, u64>]> {
+    let (_, expected) = waiting.pop().expect("one queued page per decode");
+    let wire = checked_binding(decoded, expected.as_ref(), None)?;
+    let from = after.map_or(0, |cursor| {
+        wire.entries
+            .partition_point(|entry| entry.key.as_bytes() <= cursor)
+    });
+    let entries = &wire.entries[from..];
+    if wire.level == 0 {
+        return Ok(entries);
+    }
+    for entry in entries.iter().rev() {
+        let child = entry
+            .child
+            .ok_or(ContentError::InvalidRecord("directory child"))?;
+        waiting.push((child, Some((wire.level - 1, entry.key.clone()))));
+    }
+    Ok(&[])
+}
+
+fn visit_next(
+    waiting: &mut Vec<Pending>,
+    decoded: &Decoded,
+    after: Option<&[u8]>,
+    each: &mut impl FnMut(&PathName, u64) -> ContentResult<bool>,
+) -> ContentResult<bool> {
+    for entry in next_entries(waiting, decoded, after)? {
+        if !each(&entry.key, entry.value.expect("directory leaf value"))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Visits bindings strictly after a byte cursor in name order, serving an
 /// already-cached leaf alone and warming up to [`LEAVES_AHEAD`] neighbouring
 /// leaves in one per-object demand without retrying failed leaves.
@@ -430,24 +531,21 @@ fn visit_after_bytes_ahead(
     work: &mut DirectoryReadWork,
     mut each: impl FnMut(&PathName, u64) -> ContentResult<bool>,
 ) -> ContentResult<()> {
-    type Page = (ObjectId, Option<(u8, PathName)>);
-    let leaf = |page: &Page| matches!(page, (_, Some((0, _))));
     let can_ahead = reader.decoded_pages().is_some() && reader.batches_read_ahead();
-    let mut waiting: Vec<Page> = vec![(root.0, None)];
+    let mut waiting = vec![(root.0, None)];
     let mut failed: Vec<(ObjectId, crate::object::DeferredError)> = Vec::new();
-    while let Some((id, expected)) = waiting.pop() {
-        let decoded = if matches!(expected, Some((0, _))) {
+    while let Some((next, rest)) = waiting.split_last() {
+        let id = next.0;
+        let decoded = if is_leaf(next) {
             if let Some(pos) = failed.iter().position(|(failed_id, _)| *failed_id == id) {
                 return Err((failed.swap_remove(pos).1)());
             }
             if let Some(cached) = decoded::cached_page(reader, id, Role::Directory)? {
-                work.read_waves = work.read_waves.saturating_add(1);
-                work.pages_read = work.pages_read.saturating_add(1);
                 cached
             } else if can_ahead {
                 let mut ahead_ids = Vec::new();
-                for page in waiting.iter().rev() {
-                    if ahead_ids.len() + 1 >= LEAVES_AHEAD || !leaf(page) {
+                for page in rest.iter().rev() {
+                    if ahead_ids.len() + 1 >= LEAVES_AHEAD || !is_leaf(page) {
                         break;
                     }
                     if !failed.iter().any(|(failed_id, _)| *failed_id == page.0) {
@@ -457,120 +555,59 @@ fn visit_after_bytes_ahead(
                 let (page, batch_failed) =
                     decoded::page_ahead(reader, id, &ahead_ids, Role::Directory)?;
                 failed.extend(batch_failed);
-                work.read_waves = work.read_waves.saturating_add(1);
-                work.pages_read = work.pages_read.saturating_add(1);
                 page
             } else {
-                let page = decoded::page(reader, id, Role::Directory)?;
-                work.read_waves = work.read_waves.saturating_add(1);
-                work.pages_read = work.pages_read.saturating_add(1);
-                page
+                decoded::page(reader, id, Role::Directory)?
             }
         } else {
-            let page = decoded::page(reader, id, Role::Directory)?;
-            work.read_waves = work.read_waves.saturating_add(1);
-            work.pages_read = work.pages_read.saturating_add(1);
-            page
+            decoded::page(reader, id, Role::Directory)?
         };
-        let wire = checked_binding(&decoded, expected.as_ref(), None)?;
-        let from = after.map_or(0, |cursor| {
-            wire.entries
-                .partition_point(|entry| entry.key.as_bytes() <= cursor)
-        });
-        if wire.level == 0 {
-            for entry in &wire.entries[from..] {
-                if !each(&entry.key, entry.value.expect("directory leaf value"))? {
-                    return Ok(());
-                }
-            }
-            continue;
-        }
-        for entry in wire.entries[from..].iter().rev() {
-            let child = entry
-                .child
-                .ok_or(ContentError::InvalidRecord("directory child"))?;
-            waiting.push((child, Some((wire.level - 1, entry.key.clone()))));
+        work.read_waves = work.read_waves.saturating_add(1);
+        work.pages_read = work.pages_read.saturating_add(1);
+        if !visit_next(&mut waiting, &decoded, after, &mut each)? {
+            break;
         }
     }
     Ok(())
 }
 
 /// Visits the bindings after `after` in name order until the first false, for
-/// a caller that mostly needs them all: neighbouring leaf pages are read
-/// [`LEAVES_AHEAD`] at a time. No more pages wait than the branches above one
-/// leaf name.
+/// a caller that mostly needs them all. Read up to [`LEAVES_AHEAD`] neighbouring
+/// leaves per demand. The stack retains their summaries until each is visited.
 pub(crate) fn visit_ahead(
     reader: &dyn AuthenticatedObjects,
     root: DirectoryRoot,
     after: Option<&PathName>,
-    each: impl FnMut(&PathName, u64) -> ContentResult<bool>,
-) -> ContentResult<()> {
-    visit_ahead_bytes(
-        reader,
-        root,
-        after.map(PathName::as_bytes),
-        &mut DirectoryReadWork::default(),
-        each,
-    )
-}
-
-/// Visits every binding after a cursor, batching [`LEAVES_AHEAD`] leaves per
-/// demand for callers that consume all leaves (such as [`visit_serials`]).
-fn visit_ahead_bytes(
-    reader: &dyn AuthenticatedObjects,
-    root: DirectoryRoot,
-    after: Option<&[u8]>,
-    work: &mut DirectoryReadWork,
     mut each: impl FnMut(&PathName, u64) -> ContentResult<bool>,
 ) -> ContentResult<()> {
-    type Page = (ObjectId, Option<(u8, PathName)>);
-    let leaf = |page: &Page| matches!(page, (_, Some((0, _))));
-    // The next page is the last one, each with what its parent recorded.
-    let mut waiting: Vec<Page> = vec![(root.0, None)];
-    while let Some(next) = waiting.pop() {
-        let (group, pages) = if leaf(&next) {
+    let after = after.map(PathName::as_bytes);
+    let mut waiting = vec![(root.0, None)];
+    while let Some((next, rest)) = waiting.split_last() {
+        let decoded = if is_leaf(next) {
             if let Some(cached) = decoded::cached_page(reader, next.0, Role::Directory)? {
-                work.read_waves = work.read_waves.saturating_add(1);
-                work.pages_read = work.pages_read.saturating_add(1);
-                (vec![next], vec![cached])
+                cached
             } else {
-                let mut group = vec![next];
-                while group.len() < LEAVES_AHEAD && waiting.last().is_some_and(leaf) {
-                    group.extend(waiting.pop());
+                let mut ids = vec![next.0];
+                for page in rest.iter().rev() {
+                    if ids.len() == LEAVES_AHEAD || !is_leaf(page) {
+                        break;
+                    }
+                    ids.push(page.0);
                 }
-                let ids: Vec<ObjectId> = group.iter().map(|(id, _)| *id).collect();
                 let pages = decoded::pages(reader, &ids, Role::Directory)?;
-                work.read_waves = work.read_waves.saturating_add(1);
-                work.pages_read = work.pages_read.saturating_add(group.len() as u64);
-                (group, pages)
-            }
-        } else {
-            let page = decoded::page(reader, next.0, Role::Directory)?;
-            work.read_waves = work.read_waves.saturating_add(1);
-            work.pages_read = work.pages_read.saturating_add(1);
-            (vec![next], vec![page])
-        };
-        for ((_, expected), decoded) in group.iter().zip(pages) {
-            let wire = checked_binding(&decoded, expected.as_ref(), None)?;
-            // A row at or before `after` is passed, and so is the page it names.
-            let from = after.map_or(0, |cursor| {
-                wire.entries
-                    .partition_point(|entry| entry.key.as_bytes() <= cursor)
-            });
-            if wire.level == 0 {
-                for entry in &wire.entries[from..] {
-                    if !each(&entry.key, entry.value.expect("directory leaf value"))? {
+                drop(ids);
+                for page in pages {
+                    if !visit_next(&mut waiting, &page, after, &mut each)? {
                         return Ok(());
                     }
                 }
                 continue;
             }
-            for entry in wire.entries[from..].iter().rev() {
-                let child = entry
-                    .child
-                    .ok_or(ContentError::InvalidRecord("directory child"))?;
-                waiting.push((child, Some((wire.level - 1, entry.key.clone()))));
-            }
+        } else {
+            decoded::page(reader, next.0, Role::Directory)?
+        };
+        if !visit_next(&mut waiting, &decoded, after, &mut each)? {
+            break;
         }
     }
     Ok(())
@@ -630,20 +667,6 @@ fn checked_binding<'d>(
         return Err(ContentError::NonCanonicalOrdering);
     }
     Ok(wire)
-}
-
-fn load(
-    reader: &dyn AuthenticatedObjects,
-    id: ObjectId,
-    expected: Option<&(u8, PathName)>,
-    minimum: Option<&PathName>,
-    work: &mut DirectoryReadWork,
-) -> ContentResult<Arc<Decoded>> {
-    work.pages_read = work.pages_read.saturating_add(1);
-    work.read_waves = work.read_waves.saturating_add(1);
-    let decoded = decoded::page(reader, id, Role::Directory)?;
-    checked_binding(&decoded, expected, minimum)?;
-    Ok(decoded)
 }
 
 /// [`root_shape`] of each of `roots`, in order, read as one grouped demand

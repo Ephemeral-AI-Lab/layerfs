@@ -133,6 +133,11 @@ The user decides. Propose these with their cost, and record the answers
 
 ## Rules
 
+People and agents isolate each task on a LayerFS Branch. Run checks in a
+Sandbox Workspace. Never create or use Git worktrees, separate development
+clones or editable source copies, even for documentation. Edits outside
+the Branch bypass its history. Use Git only for upstream sync and delivery.
+
 1. **Commit what must be kept.** Mounts and Sandboxes are disposable: their
    uncommitted work ends with them, and a machine restart closes every mount
    in the Sandbox. Commit often; unmount at the end of every step (a task's
@@ -245,7 +250,7 @@ EOF
 layerfs workspace mount --caller <caller> <project> <task> --sandbox <sandbox> --name <task> || exit
 layerfs workspace exec --caller <caller> <sandbox>:<task> '<build and test> > $HOME/<task>.log 2>&1; rc=$?; tail -40 $HOME/<task>.log; exit $rc'
 rc=$?
-layerfs workspace unmount --caller <caller> <sandbox>:<task> --discard
+layerfs workspace unmount --caller <caller> <sandbox>:<task>
 exit $rc
 ```
 

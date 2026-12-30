@@ -1,0 +1,228 @@
+{
+  "snapshots": [
+    "32ccb90bb8e6f0a544ac0c7756f0a220a707bf7328d2ed93c86efc413a546d12cb",
+    "32dca580ab56cf4bf8fc73352890ad97f3f718842549ad5839cee9cbff0815ad45",
+    "32c0d2e0c96cc2d1e5cf1b73e0172f13987921c75978d78a0cb51071207f0c0d2b",
+    "32c2d3ba1507d193bb24b5b45ecdbe4b93a5d11e6e1c070815a02159d07cabd41f"
+  ],
+  "results": [
+    {
+      "mode": "caller",
+      "size": 1024,
+      "A": {
+        "executable": "copy-32ccb90bb8e6f0",
+        "sha256": "652b5ff70da2b193bc9329d0047baf5f71d975919dc755a7b221a58ad3c11aff",
+        "repetitions": 9,
+        "sites": {
+          "layerfs-api/src/dispatch/guard/arguments.rs:29": 1,
+          "layerfs-api/src/families/file/write.rs:73": 1,
+          "layerfs-machine/src/route/guest/frame.rs:65": 1,
+          "layerfs-store/src/admin/route/methods.rs:235": 1,
+          "layerfs-store/src/data/file/write.rs:156": 1
+        }
+      },
+      "B": {
+        "executable": "copy-32dca580ab56cf",
+        "sha256": "c93eb696ef6b7b6ec186a401696df931321cdcd707b4375c042a5b811c31b0b2",
+        "repetitions": 3,
+        "sites": {
+          "layerfs-api/src/dispatch/guard/arguments.rs:29": 1,
+          "layerfs-api/src/families/file/write.rs:73": 1,
+          "layerfs-machine/src/route/guest/frame.rs:65": 1,
+          "layerfs-store/src/admin/route/methods.rs:235": 1
+        }
+      }
+    },
+    {
+      "mode": "caller",
+      "size": 1048576,
+      "A": {
+        "executable": "copy-32ccb90bb8e6f0",
+        "sha256": "652b5ff70da2b193bc9329d0047baf5f71d975919dc755a7b221a58ad3c11aff",
+        "repetitions": 9,
+        "sites": {
+          "layerfs-api/src/dispatch/guard/arguments.rs:29": 1,
+          "layerfs-api/src/families/file/write.rs:73": 1,
+          "layerfs-machine/src/route/guest/frame.rs:65": 1,
+          "layerfs-store/src/admin/route/methods.rs:235": 1,
+          "layerfs-store/src/data/file/write.rs:156": 1
+        }
+      },
+      "B": {
+        "executable": "copy-32dca580ab56cf",
+        "sha256": "c93eb696ef6b7b6ec186a401696df931321cdcd707b4375c042a5b811c31b0b2",
+        "repetitions": 3,
+        "sites": {
+          "layerfs-api/src/dispatch/guard/arguments.rs:29": 1,
+          "layerfs-api/src/families/file/write.rs:73": 1,
+          "layerfs-machine/src/route/guest/frame.rs:65": 1,
+          "layerfs-store/src/admin/route/methods.rs:235": 1
+        }
+      }
+    },
+    {
+      "mode": "caller",
+      "size": 104857600,
+      "A": {
+        "executable": "copy-32ccb90bb8e6f0",
+        "sha256": "652b5ff70da2b193bc9329d0047baf5f71d975919dc755a7b221a58ad3c11aff",
+        "repetitions": 9,
+        "sites": {
+          "layerfs-api/src/dispatch/guard/arguments.rs:29": 1,
+          "layerfs-api/src/families/file/write.rs:73": 1,
+          "layerfs-machine/src/route/guest/frame.rs:65": 1,
+          "layerfs-store/src/admin/route/methods.rs:235": 1,
+          "layerfs-store/src/data/file/write.rs:156": 1
+        }
+      },
+      "B": {
+        "executable": "copy-32dca580ab56cf",
+        "sha256": "c93eb696ef6b7b6ec186a401696df931321cdcd707b4375c042a5b811c31b0b2",
+        "repetitions": 3,
+        "sites": {
+          "layerfs-api/src/dispatch/guard/arguments.rs:29": 1,
+          "layerfs-api/src/families/file/write.rs:73": 1,
+          "layerfs-machine/src/route/guest/frame.rs:65": 1,
+          "layerfs-store/src/admin/route/methods.rs:235": 1
+        }
+      }
+    },
+    {
+      "mode": "guest",
+      "size": 1024,
+      "A": {
+        "executable": "guest-32ccb90bb8e6f0",
+        "sha256": "e805c1df6a3b4a2bc6d37c2a33c9343b72865958b0bd60f8b9bfbfaf12cd8de6",
+        "repetitions": 9,
+        "sites": {
+          "layerfs-machine/src/route/guest/client.rs:355": 1,
+          "layerfs-machine/src/route/guest/client.rs:367": 1,
+          "layerfs-machine/src/route/guest/diagnostic.rs:221": 1,
+          "layerfs-machine/src/route/guest/diagnostic.rs:225": 1,
+          "layerfs-machine/src/route/guest/diagnostic.rs:253": 1,
+          "layerfs-machine/src/route/guest/frame.rs:65": 5
+        }
+      },
+      "B": {
+        "executable": "guest-32dca580ab56cf",
+        "sha256": "8b973da1610125dea303dce282a053bb012b2630147a7cb4c03331157aefc2da",
+        "repetitions": 3,
+        "sites": {
+          "layerfs-machine/src/route/guest/frame.rs:65": 5
+        }
+      }
+    },
+    {
+      "mode": "step",
+      "size": 1024,
+      "A": {
+        "executable": "step-32ccb90bb8e6f0",
+        "sha256": "07a73ae3d297d95d3d082c61cc829bf655b917cb5460e17a29a7057f86c1e856",
+        "repetitions": 9,
+        "sites": {
+          "layerfs-store/src/backend/sqlite/step_request.rs:147": 1,
+          "layerfs-store/src/backend/sqlite/step_request.rs:202": 1
+        }
+      },
+      "B": {
+        "executable": "step-32dca580ab56cf",
+        "sha256": "7fc02e518e8b05d50e6ece505f16dd10fa962a17269d9d9224f92cf419902392",
+        "repetitions": 3,
+        "sites": {}
+      }
+    },
+    {
+      "mode": "step",
+      "size": 1048576,
+      "A": {
+        "executable": "step-32ccb90bb8e6f0",
+        "sha256": "07a73ae3d297d95d3d082c61cc829bf655b917cb5460e17a29a7057f86c1e856",
+        "repetitions": 9,
+        "sites": {
+          "layerfs-store/src/backend/sqlite/step_request.rs:147": 1,
+          "layerfs-store/src/backend/sqlite/step_request.rs:202": 1
+        }
+      },
+      "B": {
+        "executable": "step-32dca580ab56cf",
+        "sha256": "7fc02e518e8b05d50e6ece505f16dd10fa962a17269d9d9224f92cf419902392",
+        "repetitions": 3,
+        "sites": {}
+      }
+    },
+    {
+      "mode": "worker",
+      "size": 1024,
+      "A": {
+        "executable": "copy-32c0d2e0c96cc2",
+        "sha256": "558098edaa80ac63fc0152485899072f6b47db31de77c4bb0cfa86a5132f1215",
+        "repetitions": 9,
+        "sites": {
+          "layerfs-content/src/file/construction/bytes.rs:105": 1,
+          "layerfs-overlay/src/backing/metrics.rs:189": 1,
+          "layerfs-overlay/src/backing/metrics.rs:191": 2,
+          "layerfs-overlay/src/generation/captured/small.rs:159": 1,
+          "layerfs-storage/src/encoding/codec.rs:303": 3,
+          "layerfs-storage/src/encoding/delta/record.rs:155": 1,
+          "layerfs-storage/src/pack/assemble.rs:137": 1,
+          "layerfs-store-service/src/families/args.rs:307": 1,
+          "layerfs-store/src/admin/route/call.rs:130": 1,
+          "layerfs-vfs/src/operations/outcomes.rs:19": 1
+        }
+      },
+      "B": {
+        "executable": "copy-32c2d3ba1507d1",
+        "sha256": "31181ecd9bbc118e5484669b84052699249e2d34b2bfbb13e54b408431aa45ef",
+        "repetitions": 3,
+        "sites": {
+          "layerfs-content/src/file/construction/bytes.rs:105": 1,
+          "layerfs-overlay/src/backing/metrics.rs:189": 1,
+          "layerfs-overlay/src/backing/metrics.rs:191": 2,
+          "layerfs-overlay/src/generation/captured/small.rs:159": 1,
+          "layerfs-storage/src/encoding/codec.rs:303": 3,
+          "layerfs-storage/src/encoding/delta/record.rs:155": 1,
+          "layerfs-storage/src/pack/assemble.rs:137": 1,
+          "layerfs-vfs/src/operations/outcomes.rs:19": 1
+        }
+      }
+    },
+    {
+      "mode": "worker",
+      "size": 1048576,
+      "A": {
+        "executable": "copy-32c0d2e0c96cc2",
+        "sha256": "558098edaa80ac63fc0152485899072f6b47db31de77c4bb0cfa86a5132f1215",
+        "repetitions": 9,
+        "sites": {
+          "layerfs-store-service/src/families/args.rs:307": 1,
+          "layerfs-store/src/admin/route/call.rs:130": 1
+        }
+      },
+      "B": {
+        "executable": "copy-32c2d3ba1507d1",
+        "sha256": "31181ecd9bbc118e5484669b84052699249e2d34b2bfbb13e54b408431aa45ef",
+        "repetitions": 3,
+        "sites": {}
+      }
+    },
+    {
+      "mode": "worker",
+      "size": 104857600,
+      "A": {
+        "executable": "copy-32c0d2e0c96cc2",
+        "sha256": "558098edaa80ac63fc0152485899072f6b47db31de77c4bb0cfa86a5132f1215",
+        "repetitions": 9,
+        "sites": {
+          "layerfs-store-service/src/families/args.rs:307": 1,
+          "layerfs-store/src/admin/route/call.rs:130": 1
+        }
+      },
+      "B": {
+        "executable": "copy-32c2d3ba1507d1",
+        "sha256": "31181ecd9bbc118e5484669b84052699249e2d34b2bfbb13e54b408431aa45ef",
+        "repetitions": 3,
+        "sites": {}
+      }
+    }
+  ]
+}

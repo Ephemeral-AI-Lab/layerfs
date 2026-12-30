@@ -178,7 +178,7 @@ fn records(home: &Path, endpoint: SocketAddr) {
     write_record(
         &directory.join("record.json"),
         &SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("name", text("s1")),
             ("id", text("s1")),
             ("environment", local.to_record()),
@@ -311,13 +311,11 @@ fn a_mount_asks_its_daemon_on_the_connection_held_to_it() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A daemon record this build cannot read names nothing to dial: the look on
-/// the held connection reads it as gone (so placement reclaims and replaces
-/// it, not refuses), and a mount's folder turn counts it as no recorded
-/// daemon. Its keys, which name the incarnation and endpoint, stay readable.
+/// A daemon record this build cannot read is not process evidence. Even with
+/// a held connection, a look refuses it and never reclaims the daemon. Its
+/// keys, which name the incarnation and endpoint, stay readable.
 #[test]
-fn a_held_look_reads_an_unreadable_daemon_record_as_gone() {
-    use layerfs_sandbox::route::daemon::channel::pool::Heard;
+fn a_held_look_does_not_read_an_unreadable_daemon_record_as_gone() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = listener.local_addr().unwrap();
     std::thread::spawn(move || {
@@ -339,15 +337,9 @@ fn a_held_look_reads_an_unreadable_daemon_record_as_gone() {
     )
     .unwrap();
     assert!(!discovery::daemon_recorded(&directory, "shop"));
-    let (heard, state) = layerfs_sandbox::route::place::look(&directory, "shop").unwrap();
-    assert!(
-        state.is_none(),
-        "no state of a daemon with an unreadable record"
-    );
-    match heard {
-        Some(Heard::Gone(why)) => assert!(why.contains("not one this build reads"), "{why}"),
-        other => panic!("expected gone, got {other:?}"),
-    }
+    layerfs_sandbox::route::place::look(&directory, "shop")
+        .err()
+        .expect("an unreadable record is not proof of a gone process");
     release(&directory);
     std::fs::remove_dir_all(home).unwrap();
 }

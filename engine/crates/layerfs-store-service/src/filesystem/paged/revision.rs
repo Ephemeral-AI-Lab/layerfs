@@ -332,8 +332,10 @@ pub fn list(
         ));
     }
     // a page cut short by its bytes does not hold `page.limit` rows: its
-    // boundary is no numbered page's
-    if !early {
+    // boundary is no numbered page's. One that resumed from a continuation
+    // is not a numbered page either: its `page.skip` is the page number's,
+    // not the rows a caller has seen.
+    if !early && resumed.is_none() {
         revision_boundaries::keep(store, &key, page.skip + count as u64, boundary);
     }
     Ok(answer)

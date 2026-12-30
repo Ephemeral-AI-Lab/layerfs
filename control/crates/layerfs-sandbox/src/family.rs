@@ -1,6 +1,6 @@
 //! The `sandbox` and `workspace` families (#533 step 12): Sandboxes named
 //! across the home (unique under `layerfs.lock`), recorded in
-//! `sandbox/<name>/record.json` (records layout 4), each an environment on
+//! `sandbox/<name>/record.json` (records layout 5), each an environment on
 //! its machine, bound to no project, running one daemon per Store its
 //! Workspaces came from (`daemons`). A Workspace is `<sandbox>:<name>`. A Sandbox on `native` runs in this process's host
 //! Sandbox code: host processes over loopback NFS on macOS, namespaces on
@@ -17,7 +17,7 @@
 //! `state.rs`, the route of a host operation in `route.rs`, and the
 //! `workspace` calls in `workspace/calls.rs`.
 pub use super::lifecycle::create::{create, create_on, CreateRequest, Created};
-pub use super::lifecycle::remove::{remove, settle_dead, settle_dead_any, RemoveRequest, Removed};
+pub use super::lifecycle::remove::{remove, RemoveRequest, Removed};
 pub use super::record::incomplete_create_refusal;
 use super::record::SandboxRecord;
 pub use super::status::get::{get, DaemonShown, Down, GetRequest, Got, ListedWorkspace};

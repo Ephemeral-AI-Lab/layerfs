@@ -182,7 +182,7 @@ compaction holds one already and never retains the URL.
 | Lost reply inside a transaction, or a SQLSTATE without a definite rule (class 58, class XX, ...) | `Unknown`; session quarantined and its connection closed (below) | [`transaction.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/transaction.rs), [`rows.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/rows.rs) |
 | A statement refused with a reply in class 21, 22, 23, 42, P0 (PL/pgSQL, such as the `pack_immutable` trigger's `P0001`) or 54 outside the capacity codes | `Integrity`, definite; the transaction is rolled back | [`rows.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/rows.rs) |
 | `COMMIT` refused (deferred constraint) | the error; counted as a rollback | same |
-| A body that ignored a statement's refusal and returned success (#768) | The transaction ends with `SELECT 1; COMMIT`: in an aborted transaction the `SELECT` answers `25P02` and the `COMMIT` never runs, so the session sends `ROLLBACK` and answers the first refusal it saw in that transaction (else `Integrity`), definite and counted as a rollback. That holds when the body sent nothing after the refused statement: a statement it sends after it answers `25P02`, which has no definite rule, so the transaction is `Unknown` and the session quarantined. A bare `COMMIT` there would be answered with the tag `ROLLBACK` and no error, which reads as success. A failed `ROLLBACK` quarantines: `Unknown` |
+| A body that ignored a statement's refusal and returned success (#768) | The transaction ends with `SELECT 1; COMMIT`: in an aborted transaction the `SELECT` answers `25P02` and the `COMMIT` never runs, so the session sends `ROLLBACK` and answers the first refusal it saw in that transaction (else `Integrity`), definite and counted as a rollback. That holds when the body sent nothing after the refused statement: a statement it sends after it answers `25P02`, which has no definite rule, so the transaction is `Unknown` and the session quarantined. A bare `COMMIT` there would be answered with the tag `ROLLBACK` and no error, which reads as success. A failed `ROLLBACK` quarantines: `Unknown` | [`transaction.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/transaction.rs) |
 | The guard `SELECT` itself refused with another definite error (a `statement_timeout`, a cancel) | The server skipped the `COMMIT` and left the transaction aborted: the session sends `ROLLBACK` and answers that error, definite. After a refused `COMMIT` (a deferred constraint) the same `ROLLBACK` finds no transaction and only warns. A failed `ROLLBACK` quarantines. Not covered by a test: neither error can be made to hit the instant `SELECT 1` deterministically | [`transaction.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/transaction.rs) |
 | `round_trips` | each exchange that waits for the server; the handshake is not one | same |
 | `prepares`, `connects` | statement-cache misses and COPY statements; new connections (session and lane, a reopen included) | same |
@@ -473,10 +473,9 @@ looks `live`), then `release --op OP`. The cleanup above does not cover an
 unmount's release, that of a file call whose bind was refused after it
 registered, or a lost reply in `project.init` or `project.delete`.
 
-A mounted
-Workspace's Commit is resolved by its next Commit (`resolve_retained`, [Fused Commit](#fused-commit)): the
-`pass_lane` that resolution runs first ends any lost backend still recorded,
-then the attempt lookup installs it or folds it back. Nothing is resent.
+A mounted Workspace whose publication is unknown breaks without replay.
+The attempt index remains available to the caller. Backend settlement is
+independent of mount admission and must still protect a late publisher.
 `SqlWork.reopens` counts reopens that served and `last_reopen_ms` records
 the last one; neither is in the observation wire format.
 
@@ -485,8 +484,7 @@ connection's backend whose start the role could not read, or one a session
 lock showed on another backend (a transaction-pooling proxy), cannot be
 ended by pid and start, so it stays recorded for the session's life. Every
 later `pass_lane` on that writer then answers `Unknown` without sending, so
-each later resolution of a retained Commit of that service stays
-undetermined, and step 4 never runs (orphaned rows stay until the daemon
+step 4 never runs (orphaned rows stay until the daemon
 exits and the owner is settled). Concluding "not committed" without proving
 the backend gone could install a Commit twice, so the record is kept. A
 role that can read its own backends' starts (the default) never meets it.
@@ -502,9 +500,9 @@ role that can read its own backends' starts (the default) never meets it.
 | `Snapshot` | `REPEATABLE READ` + `synchronous_commit` + `jit` off | no | the garbage-collection mark: reads history, locators and packs from one snapshot and writes only `kept_node` |
 | `Immutable` | none; autocommit statements (and `typed_flight` read-only flights) | no | locates, pack reads, inode values, combined `node_roots` |
 | `Statement` | none; exactly one autocommit statement (`typed_flight` refused) | no | Init's acquisition reads (owner joined), the signature ring, `branch_snapshot`, a Branch by id or name, a Branch page (`branches_from`), a Commit or Layer by id, a LayerStack by id or name, a project's `project.remove_file` markers (alone or with a node's serial), a read call's context (`read_context_*`), `digest_roots` (up to `FILE_DIGEST_WINDOW` = 1,024 contents) |
-| `Admit` | as `Publish`: `READ COMMITTED` + `synchronous_commit` + `lock_timeout` | never | a mount's GC registration ([GC admission](#gc-admission)) |
+| `Admit` | as `Publish`: `READ COMMITTED` + `synchronous_commit` + `lock_timeout` | never | a mount's GC registration ([GC admission](#gc-admission)), binding hints and file digests ([Commit round trips](#commit-round-trips)) |
 | `Bare` | none; exactly one autocommit statement that may write, sent as written | no | the GC session keys and the owner's release; each carries its own generation check ([GC admission](#gc-admission)) |
-| Alone | as `Publish`, or as `Write` with the lane row for the inode reservation; one statement, sent in one pipelined message with the generation fence, a per-attempt token and the `COMMIT` | as its `BEGIN` | a Save's block allocation, the return of ordinals it did not use when it publishes nothing else, the inode reservation ([below](#a-transaction-of-one-statement)) |
+| Alone | as `Publish`, or as `Write` with the lane row for the inode reservation; one statement, sent in one pipelined message with the generation fence, a per-attempt token and the `COMMIT` | as its `BEGIN` | a Save's block allocation, the return of ordinals it did not use when it publishes nothing else, an overflow binding batch, the inode reservation ([below](#a-transaction-of-one-statement)) |
 | Fused | as `Publish`, sent in one pipelined message with the generation fence and a per-attempt token | Store advisory key shared + per-Branch advisory key (`pg_advisory_xact_lock_shared` / `pg_advisory_xact_lock`) after lock-free Packs/Hints and before Rows; never `store_lane FOR UPDATE` (#389) | a Workspace Commit over its bound head ([Fused Commit](#fused-commit)) |
 
 Source: [`transaction.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/transaction.rs),
@@ -865,6 +863,27 @@ held, the thread's writes run on the session connection as nested
 transactions. Dropping `LaneHold` rolls the lane transaction back (it wrote
 nothing) and releases the turn
 ([`lane.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/lane.rs)).
+Once the row is held, `hold_lane_unmoved` looks at the writer's connection
+with no round trip
+([`Driver::alive`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/driver.rs)):
+a writer the server closed while the lane connection waited for the row (a
+terminated backend, a dropped route) can serve no nested write, and a nested
+write never reopens, so the session is quarantined, the hold is released and
+`Unknown` is answered with nothing sent. A Commit then fails in phase
+`Finish`, where nothing was published, and its next Commit reopens the writer
+([Writer reopen](#writer-reopen)); on its first nested write it would fail in
+`Publish` and leave the outcome unknown
+([`lane_kill.rs`](../../../../engine/crates/layerfs-store-service/tests/commit_race/lane_kill.rs)).
+
+After the lane connection acquires its locks, the same request checks
+whether the writer backend still exists. It compares the PID and, when
+available, the recorded backend start time. This catches a server-side
+disconnect even when a proxy has yet to close the local socket. A writer
+lost after that check can still leave an unknown publication outcome.
+
+Nested writes set the configured lock timeout in their BEGIN batch. An
+independent digest writer can hold a conflicting row while another caller
+holds the lane. A timeout returns Busy without retrying.
 
 ### Lane barrier
 
@@ -1505,9 +1524,9 @@ is lent for a file's bytes need not be the one that located the file.
 | [`mount_pipeline.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql_session/mount_pipeline.rs) | the random equivalence and edge cases above; a mount racing a compaction or a project removal on another session is never both admitted; two sessions mounting one Branch are both admitted; a backend terminated while the insert waits on a table lock is an unknown outcome with no row and no key, and the session refuses further calls; an insert reaching the lock timeout gives its keys back and the fallback reports `Busy`; a release whose delete the server refuses keeps its row and keys, and the next release frees both in one round trip; a release whose generation moves after its delete gives its keys back; a `BEGIN` batch that meets the lock timeout answers `Busy` within about the lock timeout, with no row and no key; a `BEGIN` batch cancelled while it waits (`57014`) falls back once and the mount is admitted when the lock goes |
 | [`reader_idle.rs`](../../../../engine/crates/layerfs-store-service/tests/postgresql/reader_idle.rs) | the pool reader's idle check at checkout: under the threshold no check query is sent; past it, a reset path and a silently dead backend both get the demand a fresh reader, the second within the 5 s bound; a reader silent past the threshold is checked at its next checkout |
 | [`fault_drop.rs`](../../../../engine/crates/layerfs-store-service/tests/mount/fault_drop.rs), [`fault_kill.rs`](../../../../engine/crates/layerfs-store-service/tests/mount/fault_kill.rs) | a dropped connection, and a terminated backend, at every step (five turns) of a repeated mount and of an unmount (`support/mount_sweep.rs`): an answered mount holds its row and three keys (unless the backend ended after every reply); an answered unmount left neither; a failed call whose service still works left nothing (a mount) or kept both (an unmount); an unknown one closed the writer's connection, so no key, at most its row, and the next call reopened the writer (at most once): a mount's row is released by the reopen, an unmount's row is kept, and the old backend has ended; a backend terminated after every reply of a mount loses its keys, which the reopen takes again; a fresh service mounts; no backend is left in a transaction |
-| [`reopen.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/reopen.rs) | [Writer reopen](#writer-reopen): a terminated writer backend and a dropped writer connection reopen at the next Commit, which lands (`reopens` 1, the old backend gone); an uncertain fused Commit that the server committed is installed once (`resolve_retained` `Committed`, then `UpToDate`) and one cut before its `COMMIT` folds back and lands once; a mount kept across the reopen keeps its row and its keys move to the new backend (removal and compaction still `MountsActive`, the unmount releases both); a key another session holds exclusively refuses the reopen (a definite refusal, no reopen counted, the row kept), the writer stays quarantined and a later call reopens once the key is free; a mount whose reply was lost after its `COMMIT` leaves no row after the reopen; a reopen against a server that refuses connections fails once and the next call reopens; two Commits queued when the writer died reopen it once |
-| [`races.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/races.rs), [`orphan_release.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/orphan_release.rs), [`writer_reopen_sweep.rs`](../../../../engine/crates/layerfs-store-service/tests/standalone/writer_reopen_sweep.rs), [`resolve_sweep.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/resolve_sweep.rs), [`control_reader.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/control_reader.rs) | The independent tester's: queued and racing calls reopen once and keep every key level; an unmount whose reopen is refused leaves no keys held and its row is released by the next reopen; an orphan whose delete was never executed (its prepare's reply lost) is still released by a later reopen; a drop or kill at every message of a reopen and its Commit (over five turns) keeps every live mount's row and all four keys on at most one backend, never resends, and leaves no orphaned row at the end; every step of an uncertain Commit's resolution (over five turns); after a server restart, and after one lost control-reader reply, a retained Commit still resolves, installed once |
-| [`custody.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/custody.rs), [`lost_backend.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/lost_backend.rs), [`one_call.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/one_call.rs), [`reader_resolve.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/reader_resolve.rs) | The second independent round: a registration's second turn and a refused admission's unlock never run on a reopened connection; a lost release or mount reply leaves no owner-less keys and no orphaned row; an orphan is not released while its old backend is stopped, not proven gone (needs `LAYERFS_TEST_POSTGRES_CONTAINER`, NOT_RUN without it); the shapes of the one-call reopen budget; a server restart during a retained Commit's resolution never folds it back or publishes it twice, and one after the lookup leaves the custody retained so a later resolution installs it |
+| [`reopen.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/reopen.rs) | Writer sessions reopen independently of the mount that lost its reply. Its Commit stays terminal. An independent writer preserves the history chain. |
+| [`races.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/races.rs), [`orphan_release.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/orphan_release.rs), [`writer_reopen_sweep.rs`](../../../../engine/crates/layerfs-store-service/tests/standalone/writer_reopen_sweep.rs), [`control_reader.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/control_reader.rs) | Racing calls preserve mount keys. Faults across writer reopen keep live holders and never replay on a broken mount. A server restart leaves that mount terminal. |
+| [`custody.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/custody.rs), [`lost_backend.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/lost_backend.rs), [`one_call.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/one_call.rs) | Lost backend evidence and mount admission survive a second fault. Tests requiring server control need an isolated PostgreSQL container. |
 | [`release.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/release.rs) | A release whose flight prepares its statements and loses the prepare's reply quarantines the writer with nothing sent; its row is an orphan the next reopen deletes (keys gone, compaction admitted) |
 
 ### Commit round trips
@@ -1683,6 +1702,20 @@ measured with `log_statement=all` on the private test server, and pinned):
   54 before) and an UpToDate Commit at 2 (its head read, now that
   statement's first use on the session; 1 before).
 
+File digests and binding hints written outside the Commit's one transaction
+(`record_file_digests`, `record_bindings`, an overflow batch's flight) take
+no lane row: each is an `Admit` transaction, or a nested write when the
+calling thread holds the lane. None needs the lane: a hint block takes its
+number from `binding_hint_seq`, and a digest row is replaced by
+`ON CONFLICT DO UPDATE`. Writers meet on rows instead, so all of them take
+those rows in one order: a digest call is ordered by `(digest, length)` over
+all of its rows before it is cut into statements, its statement orders its
+rows the same way, and a compaction's digest delete batches lock their rows
+in that order too. A moved generation still refuses each of them
+`StaleStore`. Hint writers that run at once commit in no order of their
+`binding_hint_seq` numbers, as the fused Commit's have since #389: a hint
+is a lead, and its reader checks it against the tree it asks about.
+
 Checked and not done:
 
 - *Reservation off the lane.* Allocation serializes on the `store_policy`
@@ -1691,9 +1724,6 @@ Checked and not done:
   Store's `synchronous_commit`. As one simple-query batch (`BEGIN`, settings,
   a fenced `UPDATE … RETURNING`, `COMMIT`) it would save 2 round trips; left
   for a separate change.
-- *Binding hints off the lane.* A hint block's `seq` is `max(seq) + 1` in its
-  group under `PRIMARY KEY (grp, seq)`: two Commits naming new entries under
-  the same directory would collide without the lane. It stays a lane write.
 - *Merging the barrier lock and unlock.* They are already in one batch: no
   round trip to save.
 - *The serial with the Commit insert, the parent line with the lineage
@@ -1828,10 +1858,10 @@ non-captured Save. A publication then costs one round trip instead of
 10k: 8 publications, 36 round trips fewer).
 
 After the tail acknowledges, each eligible overflow binding batch can send
-its existing sorted block append in one fenced write flight. The continuation
-waits for each batch's outcome before advancing and sends final history
-publication separately. The ordinary binding encoder and sequence allocation
-serve both paths.
+its existing sorted block append in one fenced write flight that takes no
+lane row. The continuation waits for each batch's outcome before advancing
+and sends final history publication separately. The ordinary binding encoder
+and sequence allocation serve both paths.
 
 [Captured Save flight](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/objects/publish_flight.rs)
 

@@ -69,40 +69,54 @@ fn guest(environment: &Path, path: &Path) -> Result<PathBuf, RuntimeError> {
 /// KILL refuses the start, and the folder stays.
 fn reclaim_unrecorded(env: &Sandbox, paths: &LocalPaths) -> Result<(), RuntimeError> {
     let config = guest(env.directory(), &paths.config)?;
-    let procs = fs::read_to_string(super::cgroup::leaf(&env.cgroup).join("cgroup.procs"))?;
-    let named = |pid: &str| {
-        let line = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-        let args: Vec<&[u8]> = line.split(|b| *b == 0).collect();
-        let config = config.as_os_str().as_encoded_bytes();
-        args.windows(2)
-            .any(|pair| pair[0] == b"--config" && pair[1] == config)
-    };
-    for pid in procs.lines().map(str::trim).filter(|pid| named(pid)) {
-        let observed = pid.parse().ok().map(LocalProcess::observe);
-        let Some(Ok(process)) = observed else {
-            continue;
+    let leaf = super::cgroup::leaf(&env.cgroup);
+    let procs = fs::read_to_string(leaf.join("cgroup.procs"))?;
+    let config = config.as_os_str().as_encoded_bytes();
+    let mut found = Vec::new();
+    for pid in procs.split_whitespace() {
+        let pid = pid
+            .parse()
+            .map_err(|_| RuntimeError::Protocol("invalid cgroup process id"))?;
+        let process = match LocalProcess::observe(pid) {
+            Ok(process) => process,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
         };
-        for (signal, wait) in [
-            (Signal::SIGTERM, Duration::from_secs(5)),
-            (Signal::SIGKILL, KILL_WAIT),
-        ] {
-            if !process.alive() {
-                break;
-            }
-            process.signal(signal)?;
-            let deadline = Instant::now() + wait;
-            layerfs_os::process::wait_while(deadline, PAUSE, || process.alive());
+        let line = match fs::read(format!("/proc/{pid}/cmdline")) {
+            Ok(line) => line,
+            Err(_) if process.gone() => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let args: Vec<&[u8]> = line.split(|b| *b == 0).collect();
+        if !args
+            .windows(2)
+            .any(|pair| pair[0] == b"--config" && pair[1] == config)
+            || process.gone()
+        {
+            continue;
         }
-        if process.alive() {
+        // Guest config paths repeat across Sandboxes. A pid may have been
+        // reused since cgroup.procs was read. Ambiguity preserves the folder.
+        if !super::super::linux::host_checks::in_cgroup(pid, &leaf) || !process.alive() {
             return Err(RuntimeError::Protocol(
-                "an unrecorded daemon of this Store still runs after KILL; its folder stays",
+                "cannot confirm orphan daemon ownership",
             ));
         }
+        found.push(process);
     }
-    match fs::remove_dir_all(&paths.directory) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
-        _ => Ok(()),
-    }
+    crate::lifecycle::destroy::orphan(found, |process| {
+        let daemon = Daemon {
+            id: env.identity(),
+            paths: paths.clone(),
+            labels: Vec::new(),
+            process,
+            port: 0,
+            stop_attempted: false,
+            stopped: false,
+            delete_attempted: false,
+        };
+        Ok(crate::Daemon::Namespaces(Box::new(daemon)))
+    })
 }
 
 impl Daemon {
@@ -298,9 +312,8 @@ impl Daemon {
         })
     }
 
-    /// Its recorded endpoint. Whether it is gone is not judged here
-    /// (one-root §3.4a): one look at its endpoint decides
-    /// (`Dial::hello_once`).
+    /// Its recorded endpoint, used for operations only. Exact-process
+    /// evidence, never this address, decides whether it is gone.
     pub fn endpoint(&self) -> Result<SocketAddr, Box<WireFailure>> {
         if self.process.is_none() {
             return Err(self.invalid("running endpoint admission"));

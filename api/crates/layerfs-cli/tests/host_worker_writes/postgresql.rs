@@ -27,6 +27,36 @@ fn forked(db: &Db) -> Fixture {
     home
 }
 
+#[test]
+fn a_postgresql_file_attempt_resolves_after_the_head_moves() {
+    let Some(server) = server() else { return };
+    let db = Db::new(&server, "attempt");
+    let home = forked(&db);
+    let path = &home.paths.home;
+    let write = ["file", "write", "pg/p", "work", "/attempt"];
+    writes::ok(path, &write, b"warm");
+    if !home.ping().get_bool("faults") {
+        eprintln!("NOT_RUN: worker-fault required");
+        writes::drain(&home);
+        return;
+    }
+    let switch = path
+        .join("machine")
+        .join(HOST_MACHINE)
+        .join("fault-write-unknown");
+    std::fs::write(&switch, b"").unwrap();
+    let lost = writes::refused(path, &write, b"first", "Unknown");
+    std::fs::remove_file(switch).unwrap();
+    let id = lost.get("detail").unwrap().get_text("request_id").unwrap();
+    let later = writes::ok(path, &write, b"second");
+    let found = writes::ok(path, &["commit", "get", "pg/p", "--attempt", id], b"");
+    assert_eq!(
+        found.get_text("commit"),
+        Some(later.get_text("parent").unwrap())
+    );
+    writes::drain(&home);
+}
+
 /// The Commits of Branch `work` of `pg/p`.
 fn commits(home: &Path) -> usize {
     let listed = ok(home, &["commit", "list", "pg/p", "work", "--limit", "200"]);

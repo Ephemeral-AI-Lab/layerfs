@@ -321,10 +321,8 @@ fn a_commit_answers_before_its_reclamation_and_the_idle_thread_drains_it_once() 
 }
 
 /// The release of the captured reader is what frees a Commit's retired rows,
-/// and it often changes memory only. The thread, handed the Workspace by the
-/// install before it, still leaves them for later. The order is fixed: the
-/// thread is held elsewhere until the release is done, then takes its turn
-/// here before the one `other` asks for last.
+/// and it often changes memory only. Queue turns explicitly before and
+/// across release so the order does not depend on scheduler timing.
 #[test]
 fn releasing_the_captured_reader_leaves_the_rows_it_frees_for_later() {
     std::env::set_var("TMPDIR", env!("CARGO_TARGET_TMPDIR"));
@@ -352,6 +350,19 @@ fn releasing_the_captured_reader_leaves_the_rows_it_frees_for_later() {
             db.install(capture, capture.base_root)
         })
         .unwrap();
+    // Even an explicit request queued before the release cannot bypass
+    // the reader hold or the release's instruction to defer reclamation.
+    let held = own(&fixture, &workspace);
+    workspace.reclaim().unwrap();
+    pin.release();
+    churn(&other, 9712, "reader-held.bin");
+    drained(&other);
+    assert_eq!(
+        own(&fixture, &workspace).maintenance_jobs,
+        held.maintenance_jobs
+    );
+    let pin = Pin::hold(&fixture, &other);
+    workspace.reclaim().unwrap();
     client.release_captured_reader(route, reader).unwrap();
     let released = own(&fixture, &workspace).maintenance_rows;
     pin.release();
@@ -395,6 +406,20 @@ fn the_next_job_hands_over_what_a_commit_left_queued_and_close_deletes_the_rest(
     // as a whole, with no step run for it.
     let (queued, _) = committed(&fixture, 73);
     let left = maintenance(&fixture);
+    let route = queued.route();
+    let client = fixture.owner.client();
+    let hold = client.hold_maintenance(route).unwrap();
+    let owner = client.acquire_operation(route, 911).unwrap();
+    let source = client.acquire_base_source(route, 912).unwrap();
+    queued.revoke_publication();
+    drop(hold);
+    assert!(client.acquire_operation(route, 913).is_err());
+    assert!(client.acquire_base_source(route, 914).is_err());
+    let mutation = client.call(route, ServiceClass::Mutation, None, |_| Ok(()));
+    assert!(matches!(mutation, Err(OwnerError::Unattempted { .. })));
+    client.release_base_source(route, source).unwrap();
+    client.release_operation(route, owner).unwrap();
+    queued.reclaim().unwrap();
     queued.close().unwrap();
     assert_eq!(maintenance(&fixture), left);
     assert!(fixture
@@ -752,7 +777,7 @@ fn commit_elsewhere(
 }
 
 /// The answer of [`commit_elsewhere`], within a bound. A Commit still waiting
-/// is released by closing the Workspace, so its thread ends either way.
+/// is released by revoking the Workspace, so its thread ends either way.
 fn answer(
     workspace: &BoundWorkspace,
     answered: &mpsc::Receiver<Result<(), Box<CommitFailure>>>,
@@ -760,7 +785,7 @@ fn answer(
     match answered.recv_timeout(Duration::from_secs(20)) {
         Ok(committed) => committed.expect_err("the Commit cannot capture"),
         Err(_) => {
-            workspace.close().unwrap();
+            workspace.revoke_publication();
             let released = answered.recv_timeout(Duration::from_secs(20));
             panic!("the Commit waits for a fold no step will run; after close: {released:?}");
         }
@@ -1070,4 +1095,155 @@ fn a_commit_never_tries_a_step_of_a_closed_engine_again() {
         drop(workspace);
         fixture.cleanup();
     }
+}
+
+// Keep the worker behind another Workspace until the constructor has the
+// capture. Draining that Workspace again proves the worker got a turn.
+fn queued_sweep_during_commit(revoke: bool) {
+    std::env::set_var("TMPDIR", env!("CARGO_TARGET_TMPDIR"));
+    let label = if revoke {
+        "revoke-sweep"
+    } else {
+        "capture-sweep"
+    };
+    let fixture = fixture(label);
+    let workspace = bound(&fixture, 74);
+    let other = bound(&fixture, 75);
+    let pin = Pin::hold(&fixture, &other);
+    churn(&workspace, 9800, "swept.bin");
+    let queued = workspace
+        .operation()
+        .unwrap()
+        .overlay()
+        .resources()
+        .unwrap();
+    assert!(queued.counts.maintenance_targets > 0, "no sweep queued");
+    let steps = || {
+        let work = own(&fixture, &workspace);
+        (work.maintenance_jobs, work.maintenance_rows)
+    };
+    let before = steps();
+    let failure = workspace
+        .commit(|_, _, _| {
+            if revoke {
+                workspace.revoke_publication();
+            }
+            workspace.reclaim().unwrap();
+            pin.release();
+            churn(&other, 9801, "during.bin");
+            drained(&other);
+            assert_eq!(steps(), before, "maintenance ran during capture");
+            Err(CommitError::Context("stop after capture"))
+        })
+        .expect_err("the constructor refused the Commit");
+    assert!(matches!(
+        failure.error,
+        CommitError::Context("stop after capture")
+    ));
+    assert_eq!(failure.locally_settled, !revoke, "{failure:?}");
+    workspace.reclaim().unwrap();
+    let failure_cause = || fixture.owner.client().maintenance_failure();
+    if revoke {
+        assert!(matches!(failure_cause(), Err(OwnerError::Retained(_))));
+        churn(&other, 9802, "after.bin");
+        drained(&other);
+        assert_eq!(steps(), before, "revocation must keep the queue stopped");
+    } else {
+        until("the released queue drains", || {
+            steps().1 - before.1 >= SMALL as u64 * ROWS
+        });
+        drained(&workspace);
+        assert!(failure_cause().unwrap().is_none());
+    }
+    other.close().unwrap();
+    let namespace = workspace.route().namespace();
+    let rows = maintenance(&fixture).1;
+    workspace.close().unwrap();
+    drop(workspace);
+    fixture.owner.client().retire_namespace(namespace).unwrap();
+    assert_eq!(maintenance(&fixture).1, rows);
+    assert!(!fixture
+        .host
+        .directory
+        .join(format!("{namespace}.sqlite"))
+        .exists());
+    fixture.cleanup();
+}
+
+#[test]
+fn capture_holds_queued_sweeps_until_failed_commit_settles() {
+    queued_sweep_during_commit(false);
+}
+
+#[test]
+fn revocation_during_commit_keeps_queued_sweeps_stopped() {
+    queued_sweep_during_commit(true);
+}
+
+#[test]
+fn terminal_revocation_ends_a_capture_without_running_the_failed_fold() {
+    let fixture = quota_fixture("revoke-fold");
+    let Folding {
+        workspace, hold, ..
+    } = folding_in_a_full_overlay(&fixture, 95);
+    let before = maintenance(&fixture);
+    let route = workspace.route();
+    let waiting = commit_elsewhere(&workspace);
+    assert!(waiting.recv_timeout(Duration::from_millis(300)).is_err());
+    workspace.revoke_publication();
+    let refused = answer(&workspace, &waiting);
+    assert!(refused.capture.is_none(), "{refused:?}");
+    drop((refused, hold));
+    workspace.close().unwrap();
+    drop(workspace);
+    let namespace = route.namespace();
+    fixture.owner.client().retire_namespace(namespace).unwrap();
+    assert_eq!(maintenance(&fixture), before);
+    assert!(!fixture
+        .host
+        .directory
+        .join(format!("{namespace}.sqlite"))
+        .exists());
+    fixture.cleanup();
+}
+
+#[test]
+fn retiring_a_held_connection_leaves_other_routes_available() {
+    std::env::set_var("TMPDIR", env!("CARGO_TARGET_TMPDIR"));
+    let fixture = fixture("retire-held");
+    let old = bound(&fixture, 96);
+    let other = bound(&fixture, 97);
+    let route = old.route();
+    let pin = Pin::hold(&fixture, &old);
+    old.revoke_publication();
+    assert!(old.cleanup_may_block());
+    pin.release();
+    old.close().unwrap();
+    let (entered, inside) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let client = fixture.owner.client();
+    let job = std::thread::spawn(move || {
+        client
+            .call(route, ServiceClass::General, None, move |_| {
+                entered.send(()).unwrap();
+                released.recv_timeout(Duration::from_secs(20)).unwrap();
+                Ok(())
+            })
+            .unwrap();
+    });
+    inside.recv_timeout(Duration::from_secs(10)).unwrap();
+    let client = fixture.owner.client();
+    let retire = std::thread::spawn(move || client.retire_namespace(route.namespace()));
+    let roster = fixture.owner.client();
+    until("old route left the roster", || {
+        roster.workspace_client(route).is_err()
+    });
+    assert!(!retire.is_finished());
+    roster.state(other.route()).unwrap();
+    release.send(()).unwrap();
+    job.join().unwrap();
+    retire.join().unwrap().unwrap();
+    drop(old);
+    other.close().unwrap();
+    fixture.cleanup();
 }

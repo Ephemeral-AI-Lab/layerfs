@@ -87,7 +87,7 @@ fn certain_push(phase: &str) -> SdkValue {
                 ("to", t("box")),
             ]),
         ),
-        ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+        ("owner", SdkValue::map([("pid", SdkValue::Int(99_999_999))])),
         ("started", SdkValue::Int(1)),
         ("updated", SdkValue::Int(1)),
         ("uncertain", SdkValue::Bool(false)),
@@ -110,7 +110,7 @@ fn shop_with_partial(home: &Path, root: &Path, fields: Vec<(&str, SdkValue)>) ->
     record.write(home).unwrap();
     let remote = paths::store_dir(root, "shop");
     private_dir(&remote).unwrap();
-    std::fs::write(remote.join("store.sqlite.incoming"), b"partial-bytes").unwrap();
+    stage(root, "op-00000000000000bb", b"partial-bytes");
     remote
 }
 
@@ -137,32 +137,39 @@ fn store_remove_deletes_a_dead_pushes_partial_copy() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// A certain failure dropped the intent that named `box`: the record keeps
-/// the machine, so `store.remove` finds that copy too.
+/// A legacy incoming_on is not evidence that the file now there belongs to us.
 #[test]
-fn store_remove_deletes_a_certain_failures_partial_copy() {
+fn store_remove_refuses_a_legacy_partial_without_identity() {
     let (home, root) = home_with_box("certain-record");
     let remote = shop_with_partial(&home, &root, vec![("incoming_on", t("box"))]);
-
     let name = StoreName::parse("shop").unwrap();
-    let removed = remove::remove(&home, &name, related()).unwrap();
-
-    assert_eq!(removed.get_text("outcome"), Some("removed"), "{removed:?}");
-    assert_eq!(removed.get_text("store"), Some("shop"), "{removed:?}");
-    assert!(
-        !paths::store_dir(&home, "shop").exists(),
-        "the Store is left"
+    assert_eq!(
+        remove::remove(&home, &name, related()).unwrap_err().code,
+        "Conflict"
     );
-    assert!(!remote.exists(), "the target keeps a partial copy");
+    assert!(paths::store_record(&home, "shop").is_file());
+    assert_eq!(
+        std::fs::read(remote.join("store.sqlite.incoming")).unwrap(),
+        b"partial-bytes"
+    );
     std::fs::remove_dir_all(home).unwrap();
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn stage(root: &Path, id: &str, bytes: &[u8]) {
+    let step = StoreStep::Write {
+        offset: 0,
+        bytes: bytes.to_vec(),
+    };
+    layerfs_store::backend::sqlite::step_run::run(root, &StepFrame::on("shop", step).placement(id))
+        .unwrap();
 }
 
 /// A worker on a new port that runs `store.file` steps on `root` and, as the
 /// first piece lands, puts a Store file where `install` would rename into:
 /// `install` then refuses `Exists` for certain, with `send` and `verify` behind
 /// it.
-fn steals_the_target(root: &Path) -> String {
+fn steals_the_target(root: &Path, legacy: bool) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let root = root.to_path_buf();
@@ -189,6 +196,14 @@ fn steals_the_target(root: &Path) -> String {
             };
             let answer = match layerfs_store::backend::sqlite::step_run::run(&root, &frame) {
                 Ok(value) => {
+                    let value = if legacy && matches!(frame.step, StoreStep::Stat) {
+                        SdkValue::map([
+                            ("exists", SdkValue::Bool(false)),
+                            ("free", SdkValue::Int(i64::MAX)),
+                        ])
+                    } else {
+                        value
+                    };
                     // another writer takes the target's name between the check
                     // and the install
                     if !stolen && matches!(frame.step, StoreStep::Write { .. }) {
@@ -213,7 +228,7 @@ fn steals_the_target(root: &Path) -> String {
 }
 
 /// A certain failure at `install` keeps the target's partial copy as well as
-/// the intent did: the record names the machine, `store.remove` deletes that
+/// the intent did. The record names the machine, removal preserves the foreign
 /// copy, and the Store stays on `native`.
 #[test]
 fn a_certain_install_failure_keeps_the_target_in_the_record() {
@@ -221,7 +236,7 @@ fn a_certain_install_failure_keeps_the_target_in_the_record() {
     layerfs_home::disk::open(&home).unwrap();
     let root = new_dir("install-root");
     private_dir(&root).unwrap();
-    let address = steals_the_target(&root);
+    let address = steals_the_target(&root, false);
     box_machine(&home, &address);
     let name = StoreName::parse("shop").unwrap();
     create::create(&home, &name, None).unwrap();
@@ -257,10 +272,16 @@ fn a_certain_install_failure_keeps_the_target_in_the_record() {
     );
     assert_eq!(leftovers[0].on, "box");
 
-    let removed = remove::remove(&home, &name, related()).unwrap();
-    assert_eq!(removed.get_text("outcome"), Some("removed"), "{removed:?}");
-    assert_eq!(removed.get_text("store"), Some("shop"), "{removed:?}");
-    assert!(!remote.exists(), "the target keeps a partial copy");
+    assert_eq!(
+        remove::remove(&home, &name, related()).unwrap_err().code,
+        "Conflict"
+    );
+    assert_eq!(
+        std::fs::read(remote.join("store.sqlite")).unwrap(),
+        b"taken"
+    );
+    assert!(remote.join("store.sqlite.incoming").is_file());
+    assert!(paths::store_file(&home, "shop").is_file());
     std::fs::remove_dir_all(home).unwrap();
     let _ = std::fs::remove_dir_all(root);
 }
@@ -401,7 +422,7 @@ fn pull_recovery_clears_move_leftovers_and_preserves_unknown_record_fields() {
 
     let incoming = paths::store_file(&home, "shop").with_file_name("store.sqlite.incoming");
     private_dir(incoming.parent().unwrap()).unwrap();
-    std::fs::write(&incoming, b"half-sent-pull").unwrap();
+    stage(&home, "op-pull-dead", b"half-sent-pull");
 
     let host = layerfs_home::names::HOST_MACHINE;
     let dead_pull = SdkValue::map([
@@ -409,7 +430,7 @@ fn pull_recovery_clears_move_leftovers_and_preserves_unknown_record_fields() {
         ("name", t("store.move")),
         ("phase", t("send")),
         ("args", SdkValue::map([("from", t("box")), ("to", t(host))])),
-        ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+        ("owner", SdkValue::map([("pid", SdkValue::Int(99_999_999))])),
         ("started", SdkValue::Int(1)),
         ("updated", SdkValue::Int(1)),
         ("uncertain", SdkValue::Bool(false)),
@@ -497,4 +518,24 @@ fn pull_recovery_clears_move_leftovers_and_preserves_unknown_record_fields() {
 
     std::fs::remove_dir_all(home).unwrap();
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_missing_stat_capability_refuses_the_move_before_staging() {
+    let home = new_dir("legacy");
+    layerfs_home::disk::open(&home).unwrap();
+    let root = new_dir("legacy-root");
+    private_dir(&root).unwrap();
+    box_machine(&home, &steals_the_target(&root, true));
+    let name = StoreName::parse("shop").unwrap();
+    create::create(&home, &name, None).unwrap();
+    let mut sink = |_: SdkValue| {};
+    let mut events = Events::new(&mut sink);
+    let refused = move_phases::move_to(&home, &mut events, "shop", "box", related()).unwrap_err();
+    assert_eq!(refused.code, "Unsupported");
+    assert_eq!(refused.detail.get_text("phase"), Some("check"));
+    assert!(!paths::store_dir(&root, "shop").exists());
+    assert!(paths::store_file(&home, "shop").exists());
+    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
 }

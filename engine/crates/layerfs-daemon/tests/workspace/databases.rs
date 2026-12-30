@@ -37,12 +37,7 @@ fn terminal_unmount_deletes_only_its_file_after_retained_requests_release() {
     fixture::write(&f.service, b_token, 88);
     let closed = f
         .service
-        .execute_control(&Request::Unmount(
-            layerfs_protocol::daemon::UnmountControl {
-                token: a_token,
-                discard: true,
-            },
-        ))
+        .execute_control(&Request::ReleaseUnattached(a_token))
         .unwrap();
     assert_eq!(closed.reply, Reply::Unmounted(a_token));
     drop(closed);
@@ -51,9 +46,35 @@ fn terminal_unmount_deletes_only_its_file_after_retained_requests_release() {
         .observe_cleanup(None, a_token.namespace, a_token.workspace.to_bytes())
         .unwrap();
     assert_eq!(queued, CleanupState::Queued);
+    assert!(matches!(
+        f.service.execute_control(&Request::Status(a_token)),
+        Err(layerfs_daemon::workspace::Failure::Rejected(
+            layerfs_protocol::daemon::ControlCode::Busy,
+            _
+        ))
+    ));
+    // An unrelated Workspace ID cannot observe this generation's held file.
+    let unrelated = layerfs_protocol::daemon::WorkspaceToken {
+        workspace: b_token.workspace,
+        namespace: a_token.namespace,
+    };
+    assert!(matches!(
+        f.service.execute_control(&Request::Status(unrelated)),
+        Err(layerfs_daemon::workspace::Failure::Rejected(
+            layerfs_protocol::daemon::ControlCode::Invalid,
+            _
+        ))
+    ));
 
     drop((a, held_a));
     assert!(!a_file.exists(), "last request releases the closed file");
+    assert!(matches!(
+        f.service.execute_control(&Request::Status(a_token)),
+        Err(layerfs_daemon::workspace::Failure::Rejected(
+            layerfs_protocol::daemon::ControlCode::Missing,
+            _
+        ))
+    ));
     assert!(b_file.exists());
     assert!(f.service.execute_control(&Request::Status(b_token)).is_ok());
     let c = mount(113);
@@ -62,23 +83,13 @@ fn terminal_unmount_deletes_only_its_file_after_retained_requests_release() {
     assert_eq!(std::fs::read(&template).unwrap(), pristine);
     drop(
         f.service
-            .execute_control(&Request::Unmount(
-                layerfs_protocol::daemon::UnmountControl {
-                    token: b_token,
-                    discard: true,
-                },
-            ))
+            .execute_control(&Request::ReleaseUnattached(b_token))
             .unwrap(),
     );
     drop(b);
     drop(
         f.service
-            .execute_control(&Request::Unmount(
-                layerfs_protocol::daemon::UnmountControl {
-                    token: c_token,
-                    discard: true,
-                },
-            ))
+            .execute_control(&Request::ReleaseUnattached(c_token))
             .unwrap(),
     );
     drop(c);
@@ -103,12 +114,7 @@ fn a_replaced_terminal_path_is_retained_and_never_deleted_on_a_guess() {
     let path = f.host.directory.join("1.sqlite");
     drop(
         f.service
-            .execute_control(&Request::Unmount(
-                layerfs_protocol::daemon::UnmountControl {
-                    token: selected,
-                    discard: true,
-                },
-            ))
+            .execute_control(&Request::ReleaseUnattached(selected))
             .unwrap(),
     );
     let original = std::fs::read(&path).unwrap();
@@ -118,12 +124,15 @@ fn a_replaced_terminal_path_is_retained_and_never_deleted_on_a_guess() {
     drop((bound, held));
     assert_eq!(std::fs::read(&path).unwrap(), b"replacement custody");
     assert_eq!(std::fs::read(&retained).unwrap(), original);
-    // The deletion refused is logged and the slot freed: no failure keeps
-    // one of the daemon's Workspaces for good (#469).
-    let cleanup = (f.owner.client())
-        .observe_cleanup(None, selected.namespace, selected.workspace.to_bytes())
-        .unwrap();
-    assert_eq!(cleanup, CleanupState::Gone);
+    // The original file and slot are retained. Other slots remain usable.
+    let cleanup =
+        f.owner
+            .client()
+            .observe_cleanup(None, selected.namespace, selected.workspace.to_bytes());
+    assert!(matches!(
+        cleanup,
+        Err(layerfs_store_service::OwnerError::Retained(_))
+    ));
     let other = f
         .service
         .execute_control(&Request::Mount {
@@ -136,12 +145,7 @@ fn a_replaced_terminal_path_is_retained_and_never_deleted_on_a_guess() {
     fixture::write(&f.service, other_token, 89);
     drop(
         f.service
-            .execute_control(&Request::Unmount(
-                layerfs_protocol::daemon::UnmountControl {
-                    token: other_token,
-                    discard: true,
-                },
-            ))
+            .execute_control(&Request::ReleaseUnattached(other_token))
             .unwrap(),
     );
     drop(other);

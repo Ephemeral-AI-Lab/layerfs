@@ -144,10 +144,10 @@ fn with_every_write_place_held_reads_answer_and_a_killed_writer_frees_its_place(
     );
     // a further writer waits in the write endpoint's listen queue and gets
     // only the hello bound's refusal naming the load, nothing sent. The
-    // bound is three times the ready wait, shortened here to 2 s
+    // bound is three times the ready wait, shortened here to 1 s
     let began = Instant::now();
     let mut refused = cli_write_command(path, "/refused")
-        .env("LAYERFS_TEST_HOST_READY_MS", "2000")
+        .env("LAYERFS_TEST_HOST_READY_MS", "1000")
         .spawn()
         .unwrap();
     let end = began + Duration::from_secs(15);
@@ -161,11 +161,11 @@ fn with_every_write_place_held_reads_answer_and_a_killed_writer_frees_its_place(
     assert!(!refused.status.success(), "{refused:?}");
     assert!(
         text.contains("Unavailable")
-            && text.contains("no write place was free within 6 s")
+            && text.contains("no write place was free within 3 s")
             && !text.contains("Unknown"),
         "{text}"
     );
-    assert!(waited >= Duration::from_secs(6), "{waited:?}");
+    assert!(waited >= Duration::from_secs(3), "{waited:?}");
     // a writer queued now gets its hello only once the killed writer's
     // place is freed
     let queued = UnixStream::connect(&home.paths.writes).unwrap();

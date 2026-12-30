@@ -12,6 +12,8 @@ mod refusals;
 mod root;
 mod sandbox_reach;
 mod settle;
+#[path = "../../../../../control/crates/layerfs-machine/tests/support/shortened.rs"]
+mod shortened;
 #[path = "../support/silent_server.rs"]
 mod silent_server;
 mod url_parse;

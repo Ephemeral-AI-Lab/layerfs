@@ -125,6 +125,16 @@ fn a_folder_made_unprivate_during_the_download_is_refused_before_the_install() {
 
     // the folder made private again: this install is the one that goes in
     set_mode(&directory, 0o700);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = directory.join(format!("store.sqlite{suffix}"));
+        std::fs::write(&sidecar, b"foreign").unwrap();
+        let result = install(&home, store, "bucket", None, &record, &staged, related());
+        assert_eq!(result.unwrap_err().code, "InUse");
+        assert!(!paths::store_file(&home, store).exists());
+        assert!(!paths::store_record(&home, store).exists());
+        assert_eq!(std::fs::read(&sidecar).unwrap(), b"foreign");
+        std::fs::remove_file(&sidecar).unwrap();
+    }
     install(&home, store, "bucket", None, &record, &staged, related()).unwrap();
     assert_eq!(mode(&directory), 0o700);
     assert_eq!(
@@ -208,4 +218,93 @@ fn an_absent_folder_is_made_private_by_the_install() {
     );
     assert!(paths::store_record(&home, store).is_file());
     let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_symlink_cannot_publish_another_file_as_the_download() {
+    let home = scratch("swapped");
+    let staged = staged(&home);
+    let other = home.join("other");
+    std::fs::rename(&staged, &other).unwrap();
+    std::os::unix::fs::symlink(&other, &staged).unwrap();
+    let record = StoreRecord::restored(
+        "shop",
+        layerfs_home::names::HOST_MACHINE,
+        b"binding",
+        &[7; 32],
+    );
+    let _lock = layerfs_home::lock::home::take(&home).unwrap();
+    let error = install(&home, "shop", "b", None, &record, &staged, related()).unwrap_err();
+    assert_eq!(error.code, "Conflict");
+    assert!(!paths::store_file(&home, "shop").exists());
+    assert!(!paths::store_record(&home, "shop").exists());
+    assert!(other.exists());
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn a_retry_cannot_replace_a_store_whose_link_changed() {
+    use layerfs_store::backup::copy::link::StoreLink;
+
+    let home = scratch("changed");
+    let store = "shop";
+    let staged = staged(&home);
+    let original = StoreRecord::restored(
+        store,
+        layerfs_home::names::HOST_MACHINE,
+        b"binding",
+        &[7; 32],
+    );
+    let _lock = layerfs_home::lock::home::take(&home).unwrap();
+    disk::private_dir(&paths::store_dir(&home, store)).unwrap();
+    let destination = paths::store_file(&home, store);
+    std::fs::write(&destination, b"changed").unwrap();
+    let link = StoreLink::new("s", "restore", 42, &[8; 32], Some(&[2; 32]));
+    original
+        .clone()
+        .with_link("bucket", &link)
+        .write(&home)
+        .unwrap();
+    for (existing, code) in [(None, "Exists"), (Some(&original), "Conflict")] {
+        let refusal = install(
+            &home,
+            store,
+            "bucket",
+            existing,
+            &original,
+            &staged,
+            related(),
+        )
+        .unwrap_err();
+        assert_eq!(refusal.code, code);
+        assert_eq!(std::fs::read(&destination).unwrap(), b"changed");
+        assert!(staged.exists());
+    }
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn upload_requires_a_live_backup_before_recording_sending() {
+    use layerfs_home::record::intent::Op;
+    use layerfs_protocol::sdk::SdkValue;
+    use layerfs_store::backup::jobs::ended::sending;
+
+    let home = scratch("custody");
+    let store = "shop";
+    disk::private_dir(&paths::store_dir(&home, store)).unwrap();
+    let record = StoreRecord::restored(
+        store,
+        layerfs_home::names::HOST_MACHINE,
+        b"binding",
+        &[7; 32],
+    );
+    record.write(&home).unwrap();
+    let op = Op::begin("backup.create", "upload", SdkValue::map([])).unwrap();
+    let denied = sending(&home, store, &op, ("bucket", "s"), 42, &[8; 32]).unwrap_err();
+    assert_eq!(denied.code, "Conflict");
+    assert!(StoreRecord::of(&home, store)
+        .unwrap()
+        .link("bucket")
+        .is_none());
+    std::fs::remove_dir_all(home).unwrap();
 }

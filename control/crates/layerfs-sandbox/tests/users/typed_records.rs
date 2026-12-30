@@ -63,7 +63,7 @@ fn a_bucket_shows_its_record() {
 fn a_sandbox_shows_its_record() {
     use layerfs_home::reply::state::State;
     use layerfs_sandbox::record::SandboxRecord;
-    let text = r#"{"layout":4,"name":"t1","machine":"macos-host","created":3,"id":"t1","platform":"macos","runtime":"process","image":null,"backend":"process","route":"nfs","daemons":[{"store":"shop","workspaces":16,"state":"started"}]}"#;
+    let text = r#"{"layout":5,"name":"t1","machine":"macos-host","created":3,"id":"t1","platform":"macos","runtime":"process","image":null,"backend":"process","route":"nfs","daemons":[{"store":"shop","workspaces":16,"state":"started"}]}"#;
     let record = SandboxRecord::from_record("t1", value(text));
     let read = |record: &SandboxRecord| {
         (
@@ -363,70 +363,25 @@ fn a_store_state_from_its_records_is_busy_blocked_broken_or_ready() {
     std::fs::remove_dir_all(&home).unwrap();
 }
 
-/// A record with an id or none and a `name` intent owned by `pid`.
-fn sandbox_with(id: bool, op: Option<(&str, i64, bool)>) -> layerfs_sandbox::record::SandboxRecord {
-    let mut text = String::from(r#"{"name":"b""#);
-    if id {
-        text.push_str(r#","id":"b""#);
-    }
-    if let Some((name, pid, uncertain)) = op {
-        text.push_str(&format!(
-            r#","op":{{"id":"op-00000000000000cc","name":"{name}","phase":"stop","args":null,"owner":{{"pid":{pid}}},"started":4,"updated":5,"uncertain":{uncertain}}}"#
-        ));
-    }
-    text.push('}');
-    layerfs_sandbox::record::SandboxRecord::from_record("b", value(&text))
+fn sandbox_with(id: bool) -> layerfs_sandbox::record::SandboxRecord {
+    let text = match id {
+        true => r#"{"name":"b","id":"b"}"#,
+        false => r#"{"name":"b"}"#,
+    };
+    layerfs_sandbox::record::SandboxRecord::from_record("b", value(text))
 }
 
 #[test]
-fn a_sandbox_state_is_derived_from_its_record_and_intent() {
+fn a_sandbox_state_is_derived_from_its_record() {
     use layerfs_home::reply::state::{Reason, State};
-    let me = i64::from(std::process::id());
     let ready = State::Ready;
     let broken = |reason| State::broken(reason, Some("layerfs sandbox remove b"));
-    assert_eq!(sandbox_with(true, None).status(&ready), State::Ready);
-    // its machine is not ready: blocked by it
-    let blocked = sandbox_with(true, None).status(&State::Stopped);
+    assert_eq!(sandbox_with(true).status(&ready), State::Ready);
+    let blocked = sandbox_with(true).status(&State::Stopped);
     assert_eq!(blocked.word(), "blocked", "{blocked:?}");
-    // the daemon answered that it does not run: a live read recorded `lost`
-    let lost = sandbox_with(true, None).observed_as(Some(("lost", "it does not run")));
-    assert_eq!(lost.status(&ready), broken(Reason::Lost));
-    assert_eq!(lost.reason_word(), Some("lost"));
-    // no id: its create never recorded one
-    assert_eq!(
-        sandbox_with(false, None).status(&ready),
-        broken(Reason::Missing)
-    );
-    // a live owner's op is busy, by its call word
-    let busy = |id: bool, op: &str| match sandbox_with(id, Some((op, me, false))).status(&ready) {
-        State::Busy { name, phase, .. } => (name, phase),
-        other => panic!("{other:?}"),
-    };
-    assert_eq!(
-        busy(false, "sandbox.create"),
-        ("create".into(), "stop".into())
-    );
-    assert_eq!(
-        busy(true, "sandbox.remove"),
-        ("remove".into(), "stop".into())
-    );
-    // a gone owner (id 0): dead create/remove ops do not read unresolved
-    assert_eq!(
-        sandbox_with(true, Some(("sandbox.remove", 0, true))).status(&ready),
-        State::Ready
-    );
-    assert_eq!(
-        sandbox_with(true, Some(("sandbox.remove", 0, false))).status(&ready),
-        State::Ready
-    );
-    assert_eq!(
-        sandbox_with(false, Some(("sandbox.create", 0, true))).status(&ready),
-        broken(Reason::Missing)
-    );
-    // a home record a `native` start wrote its `runtime_id` into before
-    // its create answered (a create that died between the two): still no
-    // runtime, as every operation's `free()` says; only a worker's own
-    // record of a Sandbox it started counts a `runtime_id` without an `id`
+    assert_eq!(sandbox_with(false).status(&ready), broken(Reason::Missing));
+    // A home record a native start wrote before its create answered has no
+    // runtime; a worker's own started record counts its runtime id.
     let pending = layerfs_sandbox::record::SandboxRecord::from_record(
         "b",
         value(r#"{"name":"b","runtime_id":"c0ffee"}"#),
@@ -434,39 +389,11 @@ fn a_sandbox_state_is_derived_from_its_record_and_intent() {
     assert_eq!(pending.status(&ready), broken(Reason::Missing));
     assert!(!pending.has_runtime() && pending.has_runtime_in_worker());
     assert_eq!(pending.status_in_worker(), State::Ready);
-    // one whose runtime ended (`id: null`) has none on either side
     let ended = layerfs_sandbox::record::SandboxRecord::from_record(
         "b",
         value(r#"{"name":"b","runtime_id":"c0ffee","id":null}"#),
     );
     assert_eq!(ended.status_in_worker(), broken(Reason::Missing));
-    let lost_remove = sandbox_with(true, Some(("sandbox.remove", 0, true)));
-    lost_remove.free().unwrap();
-    let op = lost_remove.op().unwrap();
-    let settled = lost_remove.with_last_op(&op, "stopped", 42);
-    assert!(settled.op().is_none());
-    let last = settled.last_op().unwrap();
-    assert_eq!(last.get_text("name"), Some("sandbox.remove"));
-    assert_eq!(last.get_text("outcome"), Some("stopped"));
-    let lost_create = sandbox_with(false, Some(("sandbox.create", 0, true)));
-    let err = lost_create.free().unwrap_err();
-    assert_eq!(err.code, "Unavailable");
-    assert!(
-        err.detail
-            .get_text("fix")
-            .unwrap_or("")
-            .contains("layerfs sandbox create b"),
-        "{err:?}"
-    );
-    // the op shows as `{name, phase, started_at}`, never its owner
-    let record = sandbox_with(true, Some(("sandbox.remove", 0, true)));
-    let shown = record.op().unwrap().shown();
-    let text = print(&shown);
-    assert!(text.contains(r#""name":"remove""#), "{text}");
-    assert!(
-        text.contains(r#""phase":"stop""#) && !text.contains("owner"),
-        "{text}"
-    );
 }
 
 #[test]

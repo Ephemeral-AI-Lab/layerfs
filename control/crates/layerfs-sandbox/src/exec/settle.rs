@@ -1,19 +1,19 @@
 //! Cancel (compute-plane 2.0 §5.1, §5.4): one command's cancel on the
 //! side that keeps the command's record ([`cancel`]; the `workspace.cancel`
-//! call is the workspace crate's `exec/cancel.rs`), and what `sandbox.remove`
-//! and `workspace.unmount` do with the records of theirs ([`settle`]): refuse
-//! `Busy` while one is live, or with `force` cancel each first. A record
-//! whose owner is gone is stale: it is ended through its stop handle if its
+//! call is the workspace crate's `exec/cancel.rs`). Workspace unmount cancels
+//! its commands. Sandbox removal ([`settle`]) refuses `Busy` while any are
+//! live unless forced. A record whose owner is gone is stale and is ended
+//! through its stop handle if the
 //! command still runs here ([`stale`]), then removed and logged. Cancel is
 //! explicit only: one attempt, no timeout, retry or replay.
 use crate::record::exec::{self, ExecRecord};
 use crate::record::lock_in;
 use crate::{Cancelled, Stop};
 use layerfs_home::disk::{log_line, now_ms, write_entity};
-use layerfs_home::reply::outcome::{failed, refused, shell_word, with_fix};
+use layerfs_home::reply::outcome::{failed, refused};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
@@ -201,100 +201,101 @@ fn logged(dir: &Path, found: &ExecRecord, outcome: Outcome, kept: bool) {
     }
 }
 
-/// What a `sandbox.remove` (`workspace` `None`) or a `workspace.unmount` of
-/// Workspace `workspace` does with the command records in Sandbox
-/// `sandbox`'s folder `dir`: stale ones are ended and removed ([`stale`]);
-/// live ones refuse it `Busy`, or with `force` are each
-/// cancelled first, with the default grace.
-pub fn settle(dir: &Path, sandbox: &str, workspace: Option<&str>, force: bool) -> Result<()> {
+/// Sandbox removal alone can refuse live commands instead of cancelling them.
+pub fn settle(dir: &Path, sandbox: &str, force: bool) -> Result<()> {
+    if force {
+        return cancel_all(dir, sandbox, None);
+    }
     let mut live = Vec::new();
-    for (file, found) in exec::listed(dir, workspace)? {
-        if found.detached {
-            if !found.active() {
-                let _sandbox = lock_in(dir, sandbox)?;
-                if exec::read(&file)?.as_ref() == Some(&found) {
-                    if let Some(handle) = &found.stop {
-                        crate::runtime::stop::release(handle);
-                    }
-                    exec::remove(&file)?;
-                }
-                continue;
-            }
-            live.push((file, found));
+    for (file, found) in exec::listed(dir, None)? {
+        if found.active() {
+            live.push(SdkValue::text(&found.id));
             continue;
         }
-        if found.owned() {
-            live.push((file, found));
-            continue;
-        }
+        // The owner may have detached or the id been reused since listing.
         let _sandbox = lock_in(dir, sandbox)?;
-        match exec::read(&file)? {
-            Some(now) if now.detached => {
-                if now.active() {
-                    live.push((file, now));
-                } else {
-                    if let Some(handle) = &now.stop {
-                        crate::runtime::stop::release(handle);
-                    }
-                    exec::remove(&file)?;
-                }
+        if let Some(now) = exec::read(&file)? {
+            if now.active() {
+                live.push(SdkValue::text(&now.id));
+            } else {
+                reap_inactive(dir, &file, &now)?;
             }
-            Some(now) if !now.owned() => {
-                stale(dir, &file, &now)?;
-            }
-            Some(now) => live.push((file, now)),
-            None => {}
         }
     }
-    let path = live.first().map(|(_, r)| r);
-    // The Workspace as its caller writes it, `<sandbox>:<name>` (#1147); a
-    // Workspace with no name only by its kernel path, which no call takes
-    // as a handle, so it gets no cancel command to run.
-    let named = match (workspace, path) {
-        (Some(_), Some(record)) => record
-            .name
-            .as_deref()
-            .map(|name| format!("{sandbox}:{name}")),
-        _ => None,
-    };
-    let whose = match (workspace, path, &named) {
-        (_, _, Some(handle)) => format!("Workspace {handle}"),
-        (Some(_), Some(record), None) => format!("Workspace {sandbox}:{}", record.path),
-        _ => format!("Sandbox {sandbox}"),
-    };
     if live.is_empty() {
         return Ok(());
     }
-    let ids = || SdkValue::List(live.iter().map(|(_, r)| SdkValue::text(&r.id)).collect());
-    if !force {
-        let cancel = match (&named, workspace) {
-            (Some(handle), _) => format!("`layerfs workspace cancel {}`", shell_word(handle)),
-            (None, Some(_)) => "`layerfs workspace cancel`".to_owned(),
-            (None, None) => "`layerfs workspace cancel` in each Workspace".to_owned(),
-        };
-        let refusal = SdkRefusal {
-            code: "Busy".to_owned(),
-            message: format!(
-                "{whose} still runs {} command(s): cancel them with {cancel}, or pass \
-                 `--force` to cancel them first",
-                live.len()
-            ),
-            detail: SdkValue::map([
-                ("execs", ids()),
-                ("next", SdkValue::map([("running", ids())])),
-            ]),
-        };
-        return Err(match &named {
-            Some(handle) => with_fix(
-                refusal,
-                format!("layerfs workspace cancel {}", shell_word(handle)),
-            ),
-            None => refusal,
-        });
+    Err(SdkRefusal {
+        code: "Busy".to_owned(),
+        message: format!(
+            "Sandbox {sandbox} still runs {} command(s): cancel them with `layerfs workspace cancel` \
+             in each Workspace, or pass `--force` to cancel them first",
+            live.len()
+        ),
+        detail: SdkValue::map([
+            ("execs", SdkValue::List(live.clone())),
+            ("next", SdkValue::map([("running", SdkValue::List(live))])),
+        ]),
+    })
+}
+
+/// The caller checked inactivity under the Sandbox lock. Only a stale
+/// foreground owner can leave a command that still needs stopping.
+pub(crate) fn reap_inactive(dir: &Path, file: &Path, record: &ExecRecord) -> Result<()> {
+    if record.detached {
+        if let Some(handle) = &record.stop {
+            crate::runtime::stop::release(handle);
+        }
+        exec::remove(file)
+    } else {
+        stale(dir, file, record).map(|_| ())
     }
-    let grace = Duration::from_millis(GRACE_MS as u64);
-    for (file, _) in &live {
-        cancel(dir, sandbox, file, grace)?;
+}
+
+/// Cancel one Workspace's commands or all commands on forced Sandbox removal.
+pub fn cancel_all(dir: &Path, sandbox: &str, workspace: Option<&str>) -> Result<()> {
+    settle_until(
+        dir,
+        sandbox,
+        workspace,
+        Instant::now() + Duration::from_millis(GRACE_MS as u64),
+    )
+}
+
+/// Close registration before gathering stop handles. A still-pending
+/// spawn sees the mark when it reports its handle. The caller owns the
+/// generation's unmount lease until cleanup or the published refusal.
+pub fn settle_until(
+    dir: &Path,
+    sandbox: &str,
+    workspace: Option<&str>,
+    deadline: Instant,
+) -> Result<()> {
+    let mut stops = Vec::new();
+    let mut mark_error = None;
+    {
+        let _sandbox = crate::record::lock_within(
+            dir,
+            sandbox,
+            deadline.saturating_duration_since(Instant::now()),
+        )?;
+        for (path, mut record) in exec::listed(dir, workspace)? {
+            if record.owned() && record.cancel.is_none() {
+                record.cancel = Some(now_ms());
+                if let Err(error) = write_entity(&path, &record.encode()) {
+                    // A full disk must not prevent signalling known handles.
+                    // Retain custody for pending spawns and failed marks.
+                    mark_error.get_or_insert(error);
+                }
+            }
+            if let Some(handle) = record.stop {
+                stops.push(handle);
+            }
+        }
     }
-    Ok(())
+    crate::runtime::stop::end_all(&stops, deadline).map_err(failed)?;
+    match mark_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }

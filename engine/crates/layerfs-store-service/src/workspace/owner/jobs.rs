@@ -95,6 +95,8 @@ impl fmt::Debug for OriginalInput {
 }
 #[derive(Clone, Copy)]
 pub enum Readiness {
+    /// A live kernel operation, distinct from teardown and release jobs.
+    Serving,
     Capture,
     Install(layerfs_overlay::Capture),
 }
@@ -399,19 +401,53 @@ impl OwnerClient {
         let mut state = shared.state.lock().map_err(|_| OwnerError::Stopped)?;
         let wait = elapsed(requested);
         let start = Instant::now();
-        state.stopping = true;
-        let result = match state.db.take().map(|db| db.close_database()) {
-            Some(Err(cause)) => Err(OwnerError::Retained(
-                shared.break_with(&mut state, OwnerError::Overlay(cause)),
-            )),
-            Some(Ok(())) | None => Ok(()),
-        };
-        if let Some(backing) = &state.backing {
-            backing.closed();
+        if state.db.is_none() {
+            return state.close_database().map_err(OwnerError::Retained);
         }
+        let result = state.close_database().map_err(|cause| {
+            shared.broken.get_or_init(|| cause.clone());
+            OwnerError::Retained(cause)
+        });
         state.work.job(ServiceClass::General, wait, elapsed(start));
         shared.leave(state);
         result
+    }
+    /// Terminal suppression never waits for a job or an in-progress step.
+    /// A capture waiting for that step must be allowed to give up instead.
+    pub(crate) fn retire_maintenance(&self) {
+        if let Ok(shared) = self.connection() {
+            shared.stopping.store(true, Ordering::SeqCst);
+            shared.changed.notify_all();
+        }
+    }
+    pub(super) fn serving<T, F>(&self, route: Route, action: F) -> Result<T, OwnerError>
+    where
+        F: FnOnce(&Overlay) -> layerfs_overlay::OverlayResult<T> + Send + 'static,
+    {
+        self.call(
+            route,
+            ServiceClass::General,
+            Some(Readiness::Serving),
+            action,
+        )
+    }
+    pub(crate) fn retired(&self) -> bool {
+        self.connection()
+            .map_or(true, |shared| shared.stopping.load(Ordering::SeqCst))
+    }
+    pub(crate) fn cleanup_may_block(&self) -> bool {
+        let Ok(shared) = self.connection() else {
+            return true;
+        };
+        if shared.waiting.load(Ordering::Acquire) != 0 {
+            return true;
+        }
+        // Release the connection lock before looking at the drainer.
+        let busy = shared
+            .state
+            .try_lock()
+            .map_or(true, |state| state.asleep != 0 || state.mutation_holds != 0);
+        busy || shared.reclaimer.running(shared.namespace)
     }
     pub fn bound_route(&self) -> Result<Route, OwnerError> {
         self.connection()?
@@ -446,7 +482,7 @@ impl OwnerClient {
         if let Some(cause) = shared.broken.get() {
             return Err(OwnerError::Retained(cause.clone()));
         }
-        let Some(db) = state.db.as_deref().filter(|_| !state.stopping) else {
+        let Some(db) = state.db.as_deref() else {
             return Err(OwnerError::Stopped);
         };
         let result = db
@@ -456,7 +492,7 @@ impl OwnerClient {
             .map_err(OwnerError::Overlay);
         let needs_maintenance = db.maintenance_pending();
         let disposals = db.take_open_disposals();
-        shared.deferred.store(false, Ordering::Release);
+        shared.runnable.store(needs_maintenance, Ordering::Release);
         state.work.reply_attempts = state.work.reply_attempts.saturating_add(1);
         state.work.reply_hold_ns = state.work.reply_hold_ns.saturating_add(elapsed(start));
         let backing = match &result {
@@ -465,7 +501,6 @@ impl OwnerClient {
         };
         shared.leave(state);
         drop(disposals);
-        shared.hand_back(needs_maintenance);
         result.map_err(|cause| {
             OwnerError::Attempted(Box::new(WorkspaceCallFailure {
                 cause: Box::new(cause),
@@ -500,6 +535,31 @@ impl OwnerClient {
             None => Ok(state.no_space_maintenance.clone()),
         }
     }
+    /// A mount whose Commit cannot settle has no safe read-only view of
+    /// dirty kernel pages. Stop this connection alone and wake its waiters.
+    pub(crate) fn break_commit(
+        &self,
+        route: Route,
+        attempt: Option<layerfs_history::CommitAttempt>,
+    ) {
+        let Ok(shared) = self.connection() else {
+            return;
+        };
+        if shared.route.get() != Some(&route) {
+            return;
+        }
+        let _back = HandBack(shared);
+        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let id = attempt
+            .map(|id| format!(" {}", layerfs_protocol::sdk::hex(id.as_slice())))
+            .unwrap_or_default();
+        let message = format!(
+            "Commit{id} did not settle locally. Unpublished edits may be lost. Check history before discarding this Workspace."
+        );
+        shared.break_with(&mut state, OwnerError::Io(io::Error::other(message)));
+        shared.leave(state);
+    }
+
     /// Why this Workspace of `route` is broken, if it is: the innermost cause
     /// of its first unrecoverable failure. Takes no Workspace lock.
     pub fn broken(&self, route: Route) -> Option<String> {
@@ -577,15 +637,19 @@ impl<'a> Admitted<'a> {
         loop {
             let refused = (shared.broken.get())
                 .map(|cause| OwnerError::Retained(cause.clone()))
-                .or_else(|| (state.stopping || state.db.is_none()).then_some(OwnerError::Stopped));
+                .or_else(|| state.db.is_none().then_some(OwnerError::Stopped));
             if let Some(cause) = refused {
                 // Refused before any effect: nothing ran, so no job is counted.
                 state.front(ready, &mut fronted, false);
                 shared.leave(state);
                 return Err(cause);
             }
+            if class != ServiceClass::General && shared.stopping.load(Ordering::SeqCst) {
+                shared.leave(state);
+                return Err(OwnerError::Stopped);
+            }
             if state.behind_frontier(class) {
-                shared.hand_back(false);
+                shared.hand_back();
                 let waiting = Instant::now();
                 state = shared.sleep(state);
                 wait = wait.saturating_add(elapsed(waiting));
@@ -608,8 +672,15 @@ impl<'a> Admitted<'a> {
                     db.install_ready(capture)
                         .map(|ready| if ready { Ok(()) } else { Err(true) })
                 }
-                None => Ok(Ok(())),
+                Some(Readiness::Serving) | None => Ok(Ok(())),
             };
+            // This is the admission point for the exact local install. Check
+            // after readiness, including the fast path that never slept.
+            if ready.is_some() && shared.stopping.load(Ordering::SeqCst) {
+                state.front(ready, &mut fronted, false);
+                shared.leave(state);
+                return Err(OwnerError::Stopped);
+            }
             if matches!(observed_ready, Ok(Ok(()))) {
                 state.front(ready, &mut fronted, false);
                 return Ok(Self {
@@ -703,13 +774,12 @@ impl<'a> Admitted<'a> {
             needs_maintenance,
             disposals,
         } = ended;
-        // A deferred job keeps what it readied off the reclaim thread too, so
-        // a Commit's own reclamation follows its answer; the next job that
-        // hands over ends that. Stored under the lock, before the thread can
-        // take its next step.
+        // Decide under the job lock, before any queued turn can run.
         let hand = queue == Queue::Hand;
         if queue != Queue::Leave {
-            shared.deferred.store(!hand, Ordering::Release);
+            shared
+                .runnable
+                .store(hand && needs_maintenance, Ordering::Release);
         }
         // A mutation is charged against the queue it leaves behind, and helps
         // with it only once the reclaim thread has fallen far behind.
@@ -718,7 +788,6 @@ impl<'a> Admitted<'a> {
             && step::charge(shared, &mut self.state, written);
         shared.leave(self.state);
         drop(disposals);
-        shared.hand_back(needs_maintenance && hand);
         if behind {
             step::assist(shared);
         }

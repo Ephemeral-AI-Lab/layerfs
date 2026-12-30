@@ -17,7 +17,6 @@ pub(crate) mod reclaim;
 pub(crate) use backing::close;
 pub(crate) use backing::connection as db;
 pub(crate) use contract::error;
-pub(crate) use contract::types::ReferenceKind;
 pub(crate) use namespace::compound;
 pub(crate) use namespace::inode;
 pub(crate) use payload::cells::codec as cells;

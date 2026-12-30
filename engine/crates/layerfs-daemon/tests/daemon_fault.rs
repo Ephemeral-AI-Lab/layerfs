@@ -2,6 +2,9 @@
 //! reclaim (#214), compiled only when the `daemon-fault` feature is enabled:
 //! `cargo test -p layerfs-daemon --features daemon-fault --test daemon_fault`
 #![cfg(feature = "daemon-fault")]
+#[path = "../../layerfs-nfs/tests/support/client.rs"]
+#[allow(dead_code)]
+mod client;
 #[path = "../../layerfs-store-service/tests/support/installed_store.rs"]
 #[allow(dead_code)]
 mod installed;
@@ -17,8 +20,8 @@ use layerfs_daemon::workspace::{
 use layerfs_daemon::OwnerError;
 use layerfs_history::{BranchId, CommitOutcome, HistoryName, LayerStackId, WorkspaceId};
 use layerfs_protocol::daemon::{
-    Activity, CommitControl, ControlCode, DetachDisposition, Reply, Request, TeardownStage,
-    UnmountControl, WorkspaceToken,
+    Activity, CommitControl, ControlCode, DetachDisposition, ForcedCleanup, Reply, Request,
+    WorkspaceToken,
 };
 use layerfs_vfs::{Operation, Outcome, Position, Time};
 use std::path::PathBuf;
@@ -85,7 +88,7 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-fn mount_and_write(fixture: &Fixture, id: u8, writes: usize) -> WorkspaceToken {
+fn bind(fixture: &Fixture, id: u8) -> WorkspaceToken {
     let bound = fixture
         .service
         .execute_control(&Request::Mount {
@@ -99,6 +102,11 @@ fn mount_and_write(fixture: &Fixture, id: u8, writes: usize) -> WorkspaceToken {
     let Reply::Bound { token, .. } = bound.reply else {
         panic!("unexpected mount reply: {:?}", bound.reply);
     };
+    token
+}
+
+fn mount_and_write(fixture: &Fixture, id: u8, writes: usize) -> WorkspaceToken {
+    let token = bind(fixture, id);
     let operation = fixture.service.operation(token).unwrap();
     let route = operation.workspace().route();
     let source = operation
@@ -161,6 +169,25 @@ fn commit(fixture: &Fixture, token: WorkspaceToken) {
     );
 }
 
+fn destroy_after_fault(
+    fixture: &Fixture,
+    token: WorkspaceToken,
+) -> layerfs_protocol::daemon::CommitKnowledge {
+    let call = |request| fixture.service.execute_control(&request).unwrap().reply;
+    let Reply::Revoked(generation, ticket) = call(Request::RevokeForUnmount(token)) else {
+        panic!("expected revocation");
+    };
+    assert_eq!(generation, token);
+    let Reply::UnmountPending(closed, commit) = call(Request::DetachRevoked(token, ticket)) else {
+        panic!("expected deferred close");
+    };
+    assert_eq!(closed, token);
+    until("terminal close after unwind", || {
+        fixture.service.workspaces() == Some(0)
+    });
+    commit
+}
+
 fn status_activity(fixture: &Fixture, token: WorkspaceToken) -> Activity {
     let status = fixture
         .service
@@ -206,20 +233,12 @@ fn commit_panic_clears_committing_and_allows_force_unmount() {
         "registry entry must not remain Committing after Commit panic"
     );
 
-    // An unattached entry with Uncertain custody refuses ForceUnmount as Unknown
-    // (never Busy "Workspace control operation active", #538 item 4).
-    let forced = fixture
-        .service
-        .execute_control(&Request::ForceUnmount {
-            token,
-            relinquish_unknown: true,
-        })
-        .expect_err("unattached Uncertain entry refuses ForceUnmount with Unknown, not Busy");
-    assert!(
-        matches!(&forced, Failure::Kernel(k) if k.code == ControlCode::Unknown),
-        "expected Unknown refusal, got: {forced:?}"
+    // Destruction releases the overlay without guessing the Commit outcome.
+    assert_eq!(
+        destroy_after_fault(&fixture, token),
+        layerfs_protocol::daemon::CommitKnowledge::Unknown
     );
-    assert!(overlay.exists());
+    assert!(!overlay.exists());
     fixture.cleanup();
 }
 
@@ -302,44 +321,9 @@ fn post_publish_commit_panic_clears_committing_and_allows_force_unmount() {
         "expected Custody(Unknown) carrying published Commit evidence, got: {retry_commit:?}"
     );
 
-    let forced = fixture
-        .service
-        .execute_control(&Request::ForceUnmount {
-            token,
-            relinquish_unknown: false,
-        })
-        .expect_err("unattached LocalFailure entry refuses ForceUnmount with Unknown, not Busy");
-    assert!(
-        matches!(&forced, Failure::Kernel(k) if k.code == ControlCode::Unknown),
-        "expected Unknown refusal, got: {forced:?}"
-    );
-    // A subsequent overlay failure permits discard, but cannot erase the
-    // publication that the original forced request had to leave in place.
-    let op = fixture.service.operation(token).unwrap();
-    op.overlay()
-        .call(
-            op.workspace().route(),
-            layerfs_daemon::ServiceClass::General,
-            None,
-            |_| -> Result<(), layerfs_overlay::OverlayError> { panic!("broken after publish") },
-        )
-        .unwrap_err();
-    drop(op);
-    let discarded = fixture
-        .service
-        .execute_control(&Request::Unmount(UnmountControl {
-            token,
-            discard: true,
-        }))
-        .unwrap();
     assert_eq!(
-        discarded.reply,
-        Reply::UnmountedWithCommit(
-            token,
-            layerfs_protocol::daemon::CommitKnowledge::Published(Box::new(
-                state.published.unwrap()
-            ))
-        )
+        destroy_after_fault(&fixture, token),
+        layerfs_protocol::daemon::CommitKnowledge::Published(Box::new(state.published.unwrap()))
     );
     assert!(!overlay.exists());
     fixture.cleanup();
@@ -357,10 +341,7 @@ fn teardown_panic_clears_closing_and_allows_force_unmount() {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             fixture
                 .service
-                .execute_control(&Request::Unmount(UnmountControl {
-                    token,
-                    discard: true,
-                }))
+                .execute_control(&Request::ReleaseUnattached(token))
         }))
     };
     assert!(outcome.is_err(), "expected injected panic in TeardownClose");
@@ -370,18 +351,12 @@ fn teardown_panic_clears_closing_and_allows_force_unmount() {
         "registry entry must not remain Closing after Unmount panic"
     );
 
-    let forced = fixture
-        .service
-        .execute_control(&Request::ForceUnmount {
-            token,
-            relinquish_unknown: true,
-        })
-        .expect_err("unattached Uncertain entry refuses ForceUnmount with Unknown, not Busy");
-    assert!(
-        matches!(&forced, Failure::Kernel(k) if k.code == ControlCode::Unknown),
-        "expected Unknown refusal, got: {forced:?}"
+    let done = fixture.service.unmount(token).unwrap();
+    assert_eq!(
+        done.reply,
+        Reply::UnmountedWithCommit(token, layerfs_protocol::daemon::CommitKnowledge::Unknown)
     );
-    let _ = overlay;
+    assert!(!overlay.exists());
     fixture.cleanup();
 }
 
@@ -407,26 +382,10 @@ fn reclaim_step_panic_clears_poison_and_running_deletes_overlay_and_continues() 
         });
     }
 
-    // A panic broke Workspace A, so ordinary unmount is refused; `--discard`
-    // closes `db` cleanly though `shared.state` is not poisoned and
-    // `queue.running` is clear, and deletes A's overlay file.
-    let refused_a = fixture
-        .service
-        .execute_control(&Request::Unmount(UnmountControl {
-            token: token_a,
-            discard: false,
-        }))
-        .expect_err("a broken Workspace refuses an ordinary unmount");
-    assert!(
-        matches!(&refused_a, Failure::Kernel(k) if k.code == ControlCode::Failed && k.phase == "workspace:broken"),
-        "{refused_a:?}"
-    );
+    // Releasing the broken binding deletes its overlay.
     let unmounted_a = fixture
         .service
-        .execute_control(&Request::Unmount(UnmountControl {
-            token: token_a,
-            discard: true,
-        }))
+        .execute_control(&Request::ReleaseUnattached(token_a))
         .expect("discarding unmount after reclaim step panic must succeed");
     assert_eq!(unmounted_a.reply, Reply::Unmounted(token_a));
     drop(unmounted_a);
@@ -446,23 +405,9 @@ fn reclaim_step_panic_clears_poison_and_running_deletes_overlay_and_continues() 
             broken_word(&fixture, token_b).is_some_and(|why| why.contains("reclaim turn panicked"))
         });
     }
-    let refused_b = fixture
-        .service
-        .execute_control(&Request::Unmount(UnmountControl {
-            token: token_b,
-            discard: false,
-        }))
-        .expect_err("a broken Workspace refuses an ordinary unmount");
-    assert!(
-        matches!(&refused_b, Failure::Kernel(k) if k.code == ControlCode::Failed && k.phase == "workspace:broken"),
-        "{refused_b:?}"
-    );
     let unmounted_b = fixture
         .service
-        .execute_control(&Request::Unmount(UnmountControl {
-            token: token_b,
-            discard: true,
-        }))
+        .execute_control(&Request::ReleaseUnattached(token_b))
         .expect("Workspace B unmount succeeds after TurnLoop panic");
     assert_eq!(unmounted_b.reply, Reply::Unmounted(token_b));
     drop(unmounted_b);
@@ -478,10 +423,7 @@ fn reclaim_step_panic_clears_poison_and_running_deletes_overlay_and_continues() 
     });
     let unmounted_c = fixture
         .service
-        .execute_control(&Request::Unmount(UnmountControl {
-            token: token_c,
-            discard: false,
-        }))
+        .execute_control(&Request::ReleaseUnattached(token_c))
         .expect("Workspace C unmount succeeds");
     assert_eq!(unmounted_c.reply, Reply::Unmounted(token_c));
     drop(unmounted_c);
@@ -550,10 +492,7 @@ fn a_fold_stopped_by_a_panic_is_not_tried_again_by_a_commit() {
     drop(operation);
     let unmounted = fixture
         .service
-        .execute_control(&Request::Unmount(UnmountControl {
-            token,
-            discard: true,
-        }))
+        .execute_control(&Request::ReleaseUnattached(token))
         .expect("a stopped Workspace is unmounted with its changes discarded");
     assert_eq!(unmounted.reply, Reply::Unmounted(token));
     assert!(!overlay.exists());
@@ -599,7 +538,7 @@ fn make_room_panic_preserves_state_lock_and_allows_unmount() {
     let released = operation.overlay().release_base_source(route, source);
     drop(operation);
     assert!(
-        matches!(&outcome, Err(_)) && format!("{outcome:?}").contains("reclaim step panicked"),
+        outcome.is_err() && format!("{outcome:?}").contains("reclaim step panicked"),
         "mutation must be refused after make_room panic broke the Workspace: {outcome:?}"
     );
     assert!(
@@ -615,23 +554,9 @@ fn make_room_panic_preserves_state_lock_and_allows_unmount() {
         ),
         "make_room panic must record the broken cause cleanly"
     );
-    let refused = fixture
-        .service
-        .execute_control(&Request::Unmount(UnmountControl {
-            token,
-            discard: false,
-        }))
-        .expect_err("a broken Workspace refuses an ordinary unmount");
-    assert!(
-        matches!(&refused, Failure::Kernel(k) if k.code == ControlCode::Failed && k.phase == "workspace:broken"),
-        "{refused:?}"
-    );
     let unmounted = fixture
         .service
-        .execute_control(&Request::Unmount(UnmountControl {
-            token,
-            discard: true,
-        }))
+        .execute_control(&Request::ReleaseUnattached(token))
         .expect("unmount after make_room panic succeeds cleanly");
     assert_eq!(unmounted.reply, Reply::Unmounted(token));
     drop(unmounted);
@@ -640,7 +565,7 @@ fn make_room_panic_preserves_state_lock_and_allows_unmount() {
 }
 
 #[test]
-fn nfs_teardown_panic_retains_export_and_allows_force_unmount() {
+fn nfs_definite_refusal_allows_only_a_fresh_ticket_to_retry_detach() {
     let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     std::env::set_var("TMPDIR", env!("CARGO_TARGET_TMPDIR"));
     let sdk = support::Fixture::new("daemon-fault-nfs", |source| {
@@ -660,8 +585,14 @@ fn nfs_teardown_panic_retains_export_and_allows_force_unmount() {
     };
     let mounter = Mounter {
         mount: helper("mount"),
-        unmount: helper("unmount"),
-        force: helper("force"),
+        force: Helper(vec![
+                "sh".into(),
+                "-c".into(),
+                format!(
+                    "echo force >> {0}; if test ! -f {0}.once; then touch {0}.once; echo busy >&2; exit 1; fi",
+                    log.display()
+                ),
+        ]),
         flush: Some(helper("flush")),
     };
     let export = Arc::new(ExportServing::start(ExportServingConfig::new(
@@ -688,65 +619,208 @@ fn nfs_teardown_panic_retains_export_and_allows_force_unmount() {
     let attached = service.execute_control(&Request::Attach(token)).unwrap();
     assert!(matches!(attached.reply, Reply::Ready(_)));
 
-    // Panic in TeardownClose before detach_helper runs: ExportGuard must retain the
-    // serving Exported inside ExportKept at TeardownStage::Detach (`detached == false`).
-    let outcome = {
-        let _guard = arm(FaultPoint::TeardownClose);
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            service.execute_control(&Request::Unmount(UnmountControl {
-                token,
-                discard: true,
-            }))
-        }))
-    };
-    assert!(outcome.is_err(), "expected injected panic in TeardownClose");
-
-    let status = service.execute_control(&Request::Status(token)).unwrap();
-    let Reply::Status(state) = status.reply else {
-        panic!("unexpected status reply: {:?}", status.reply);
+    let call = |request| service.execute_control(&request).map(|done| done.reply);
+    assert_eq!(
+        call(Request::RevokeForUnmount(token)).unwrap(),
+        Reply::Revoked(token, 1)
+    );
+    let refused = call(Request::DetachRevoked(token, 1)).unwrap_err().wire();
+    assert_eq!(refused.phase, "unmount:still_mounted", "{refused:?}");
+    assert_eq!(refused.code, ControlCode::Failed, "{refused:?}");
+    let Reply::Status(state) = call(Request::Status(token)).unwrap() else {
+        panic!("missing kept export");
     };
     assert_eq!(state.activity, Activity::Uncertain);
-    let kernel = state.kernel.expect("retained NFS export status");
-    assert!(
-        !kernel.detached,
-        "unmount panic before detach must keep detached=false"
+    assert_eq!(
+        state.broken.as_deref(),
+        Some(layerfs_protocol::daemon::DETACH_RETRYABLE)
     );
-    assert!(
-        service.retained_export(token).unwrap().is_some(),
-        "export must stay retained instead of silently dropping"
+    assert_eq!(
+        call(Request::RevokeForUnmount(token)).unwrap(),
+        Reply::Revoked(token, 2)
     );
-
-    let repeated = service
-        .execute_control(&Request::Unmount(UnmountControl {
-            token,
-            discard: true,
-        }))
-        .expect_err("second Unmount reports retained Detach custody");
-    assert!(
-        matches!(
-            &repeated,
-            Failure::Retained(custody) if custody.stage == TeardownStage::Detach && !custody.detached
-        ),
-        "expected Detach retained custody with detached=false, got: {repeated:?}"
-    );
-
-    let forced = service
-        .execute_control(&Request::ForceUnmount {
-            token,
-            relinquish_unknown: true,
-        })
-        .expect("ForceUnmount must run force helper and tear down retained export");
-    let Reply::ForceUnmounted(done) = forced.reply else {
-        panic!("unexpected force reply: {:?}", forced.reply);
+    assert!(call(Request::DetachRevoked(token, 1)).is_err());
+    let Reply::ForceUnmounted(pending) = call(Request::DetachRevoked(token, 2)).unwrap() else {
+        panic!("expected a pending detach receipt");
     };
-    assert_eq!(done.outcome.facts.detach, DetachDisposition::Detached);
-    drop(done);
-    assert!(!overlay.exists(), "ForceUnmount must delete overlay file");
-    let logged = std::fs::read_to_string(&log).unwrap();
-    assert!(
-        logged.contains("force "),
-        "expected force helper call in {logged}"
+    assert_eq!(pending.token, token);
+    assert_eq!(pending.outcome.facts.detach, DetachDisposition::Detached);
+    assert_eq!(pending.outcome.cleanup, ForcedCleanup::Held);
+    assert_eq!(pending.outcome.work.loops_joined, 0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while overlay.try_exists().unwrap() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .filter(|line| *line == "force")
+            .count(),
+        2
     );
     drop(service);
     sdk.cleanup();
+}
+
+/// A panic in one NFS call fences that Workspace's export alone: the call
+/// and every later one answer `NFS3ERR_IO`, the Workspace is broken (its
+/// Commit refused), and a sibling Workspace of the same daemon keeps serving
+/// and commits. Both then unmount through the one terminal path.
+#[test]
+fn nfs_call_panic_breaks_only_its_workspace() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("TMPDIR", env!("CARGO_TARGET_TMPDIR"));
+    let sdk = support::Fixture::new("daemon-fault-nfs-sibling", |source| {
+        std::fs::write(source.join("seed.txt"), b"seed\n").unwrap();
+        1
+    });
+    sdk.fork(LANE);
+    let mounts = sdk.host.directory.join("nfs-mounts");
+    let log = sdk.host.directory.join("nfs-paths.log");
+    std::fs::create_dir_all(&mounts).unwrap();
+    let mounter = Mounter {
+        mount: Helper(vec![
+            "sh".into(),
+            "-c".into(),
+            format!("echo {{port}} {{export}} >> {}", log.display()),
+        ]),
+        force: Helper(vec!["true".into()]),
+        flush: Some(Helper(vec!["true".into()])),
+    };
+    let export = Arc::new(ExportServing::start(ExportServingConfig::new(
+        mounts, 501, 20, mounter,
+    )));
+    let service = Service::with_export(sdk.service.store.clone(), &sdk.owner, export);
+    let branch = BranchId::named(
+        LayerStackId::from_authority([23; 16]),
+        &HistoryName::new(LANE).unwrap(),
+    );
+    let call = |request| service.execute_control(&request).map(|done| done.reply);
+    let serve = |id: u8| {
+        let Reply::Bound { token, .. } = call(Request::Mount {
+            workspace: WorkspaceId::from_authority([id; 32]).unwrap(),
+            branch,
+        })
+        .unwrap() else {
+            panic!("bind failed");
+        };
+        let Reply::Ready(ready) = call(Request::Attach(token)).unwrap() else {
+            panic!("attach failed");
+        };
+        let port = ready.receipt.mount_id;
+        let logged = std::fs::read_to_string(&log).unwrap();
+        let path = (logged.lines())
+            .find_map(|line| line.strip_prefix(&format!("{port} ")))
+            .expect("the mount helper's line")
+            .to_owned();
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], u16::try_from(port).unwrap()));
+        let mut nfs = client::Client::connect(address, 501, 20);
+        let root = nfs.mnt(&path);
+        (token, nfs, root)
+    };
+    let (broken, mut first, first_root) = serve(11);
+    let (sibling, mut second, second_root) = serve(12);
+    first.lookup(&first_root, b"seed.txt").unwrap();
+
+    let fault = arm(FaultPoint::ExportRequest);
+    assert_eq!(first.lookup(&first_root, b"seed.txt").map(|_| ()), Err(5));
+    drop(fault);
+    assert_eq!(first.getattr(&first_root).map(|_| ()), Err(5));
+    let Reply::Status(state) = call(Request::Status(broken)).unwrap() else {
+        panic!("missing status");
+    };
+    let cause = state
+        .broken
+        .expect("the fenced export breaks its Workspace");
+    assert!(cause.contains("daemon-fault: ExportRequest"), "{cause}");
+    match call(Request::Commit(CommitControl {
+        caller: None,
+        token: broken,
+        force: false,
+        message: None,
+        expected: None,
+    })) {
+        Err(Failure::Kernel(refusal)) => assert_eq!(refusal.phase, "workspace:broken"),
+        other => panic!("expected workspace:broken, got {other:?}"),
+    }
+
+    // The sibling serves, changes and commits.
+    let (seed, _) = second.lookup(&second_root, b"seed.txt").unwrap();
+    assert_eq!(second.read_all(&seed, 4096), b"seed\n");
+    second.touch(&second_root, b"sibling.txt", 0o644).unwrap();
+    let Reply::Status(state) = call(Request::Status(sibling)).unwrap() else {
+        panic!("missing status");
+    };
+    assert!(state.broken.is_none(), "{:?}", state.broken);
+    let committed = call(Request::Commit(CommitControl {
+        caller: None,
+        token: sibling,
+        force: false,
+        message: None,
+        expected: None,
+    }))
+    .unwrap();
+    assert!(matches!(committed, Reply::Committed(_)), "{committed:?}");
+
+    drop((first, second));
+    for token in [broken, sibling] {
+        let Reply::ForceUnmounted(done) = service.unmount(token).unwrap().reply else {
+            panic!("expected a detached receipt");
+        };
+        assert_eq!(done.outcome.facts.detach, DetachDisposition::Detached);
+    }
+    until("both Workspaces closed", || service.workspaces() == Some(0));
+    drop(service);
+    sdk.cleanup();
+}
+
+#[test]
+fn interrupted_attach_never_becomes_a_clean_unattached_binding() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut fixture = Fixture::new("daemon-fault-attach-unknown");
+    let config = ExportServingConfig::new(
+        fixture.sdk.host.directory.join("mounts"),
+        501,
+        20,
+        Mounter {
+            mount: Helper(vec!["false".into()]),
+            force: Helper(vec!["false".into()]),
+            flush: None,
+        },
+    );
+    fixture.service = Service::with_export(
+        fixture.sdk.service.store.clone(),
+        &fixture.sdk.owner,
+        Arc::new(ExportServing::start(config)),
+    );
+    let token = bind(&fixture, 13);
+    let call = |request| {
+        fixture
+            .service
+            .execute_control(&request)
+            .map(|done| done.reply)
+    };
+    let fault = arm(FaultPoint::AttachMount);
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(Request::Attach(
+            token
+        ))))
+        .is_err()
+    );
+    drop(fault);
+    let Reply::Status(status) = call(Request::Status(token)).unwrap() else {
+        panic!("missing status")
+    };
+    assert_eq!(status.activity, Activity::Uncertain);
+    let mount = status.kernel.unwrap();
+    assert_eq!(mount.phase, layerfs_protocol::daemon::MountPhase::Attaching);
+    assert!(!mount.detached && mount.ready.is_none());
+    assert!(call(Request::Attach(token)).is_err());
+    assert!(call(Request::ReleaseUnattached(token)).is_err());
+    let refusal = call(Request::RevokeForUnmount(token)).unwrap_err().wire();
+    assert_eq!(refusal.code, ControlCode::Unknown);
+    assert_eq!(refusal.phase, "force:admission");
+    fixture.cleanup();
 }

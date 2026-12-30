@@ -26,7 +26,7 @@ pub(super) struct Remote {
     pub(super) worker: Worker,
     pub(super) store: String,
     pub(super) project: String,
-    pub(super) store_record: SdkValue,
+    pub(super) store_record: StoreRecord,
     /// The bounded places the caller's home can speak for, read once for the
     /// remove. The worker installs it around each admission; a worker whose
     /// home is not the caller's stays conservative live.
@@ -56,32 +56,37 @@ impl Effects for Remote {
             // the row is stored: naming it makes a later `Busy`/`Unresolved`
             // report the project rather than the hex LayerStack id
             project: Some(project.to_owned()),
-            store_record: Some(self.store_record.clone()),
+            store_record: Some(self.store_record.to_record().clone()),
         };
-        let answer = match self.worker.call(
-            "project.delete.admit",
-            with_place(frame.encode(), self.place.as_ref()),
-            &mut |_| {},
-        ) {
-            Ok(answer) => answer,
-            Err(refusal) => {
-                // The request went out, so the worker may have registered the
-                // row before its answer was lost: settle the identity before
-                // reporting the unknown outcome.
-                if refusal.code == "Unknown" {
-                    let _ = self.release(Admission::new(stack, op));
-                }
-                return Err(crate::data::unknown::named_unknown(
-                    refusal,
-                    "project",
-                    &self.project,
-                    Some(&op),
-                ));
-            }
+        // delete_pinned owns the release even for a lost or malformed
+        // admission reply. Sending it here too would repeat that request.
+        let answer = self
+            .worker
+            .call(
+                "project.delete.admit",
+                with_place(frame.encode(), self.place.as_ref()),
+                &mut |_| {},
+            )
+            .map_err(|refusal| {
+                crate::data::unknown::named_unknown(refusal, "project", &self.project, Some(&op))
+            })?;
+        admit_reply(&answer, stack)?;
+        // Older workers admit by id alone. Check their own listing before
+        // asking for a marker, including on a retry with a stale receipt.
+        let matches = match answer.get("project") {
+            Some(_) => answer.get_text("project") == Some(project),
+            None => crate::data::project::status::live::on_worker(
+                &mut self.worker,
+                &self.store,
+                &self.store_record,
+                false,
+                None,
+            )?
+            .iter()
+            .all(|item| item.stack != stack || item.name == project),
         };
-        if let Err(refusal) = admit_reply(&answer, stack) {
-            let _ = self.release(Admission::new(stack, op));
-            return Err(refusal);
+        if !matches {
+            return Err(refused("Unresolved", "project name and Stack disagree"));
         }
         Ok(Admission::new(stack, op))
     }
@@ -90,10 +95,20 @@ impl Effects for Remote {
         let frame = DeleteReleaseFrame {
             store: StoreName::parse(&self.store)?,
             op: admission.op,
-            store_record: Some(self.store_record.clone()),
+            store_record: Some(self.store_record.to_record().clone()),
         };
         self.worker
             .call("project.delete.release", frame.encode(), &mut |_| {})
+            .and_then(|reply| {
+                let op = reply.get_text("op_id").and_then(unhex);
+                if reply.get_text("kind") == Some("Released")
+                    && op.as_deref() == Some(admission.op.as_slice())
+                {
+                    Ok(())
+                } else {
+                    Err(refused("Unknown", "worker did not confirm this release"))
+                }
+            })
             .map_err(|refusal| {
                 crate::data::unknown::named_unknown(
                     refusal,
@@ -101,8 +116,7 @@ impl Effects for Remote {
                     &self.project,
                     Some(&admission.op),
                 )
-            })?;
-        Ok(())
+            })
     }
 
     fn mark(
@@ -110,23 +124,39 @@ impl Effects for Remote {
         admission: Admission,
         deleted_ms: i64,
         pending_retry: bool,
-    ) -> Result<Deletion> {
+    ) -> Result<(Deletion, bool)> {
         let frame = DeleteFrame {
+            can_defer_cleanup: true,
             store: StoreName::parse(&self.store)?,
             project: Some(self.project.clone()),
             stack: admission.stack,
             deleted_ms: Some(deleted_ms),
             op_id: Some(admission.op),
             pending_retry: Some(pending_retry),
-            store_record: Some(self.store_record.clone()),
+            store_record: Some(self.store_record.to_record().clone()),
         };
-        let answer = self
+        let reply = self
             .worker
             .call(
                 "project.delete",
                 with_place(frame.encode(), self.place.as_ref()),
                 &mut |_| {},
             )
+            .and_then(|answer| {
+                // The worker may already have committed. An invalid reply
+                // cannot retire the pending receipt or its admission id.
+                match DeleteReply::decode(&answer) {
+                    Ok(reply)
+                        if reply.stack == admission.stack && reply.project == self.project =>
+                    {
+                        Ok(reply)
+                    }
+                    _ => Err(refused(
+                        "Unknown",
+                        "worker did not confirm this project deletion",
+                    )),
+                }
+            })
             .map_err(|refusal| {
                 crate::data::unknown::named_unknown(
                     refusal,
@@ -135,14 +165,7 @@ impl Effects for Remote {
                     Some(&admission.op),
                 )
             })?;
-        let reply = DeleteReply::decode(&answer)?;
-        if reply.stack != admission.stack {
-            return Err(refused(
-                "Failed",
-                "the worker answered for another LayerStack",
-            ));
-        }
-        Ok(if reply.retired == Some(true) {
+        let deletion = if reply.retired == Some(true) {
             Deletion::Retired {
                 deleted_ms: reply.deleted_ms,
             }
@@ -150,7 +173,8 @@ impl Effects for Remote {
             Deletion::Marked {
                 deleted_ms: reply.deleted_ms,
             }
-        })
+        };
+        Ok((deletion, reply.cleanup_pending))
     }
 
     fn settle(&mut self, stack: LayerStackId) -> Result<()> {
@@ -167,10 +191,10 @@ impl Effects for Remote {
                 crate::data::unknown::named_unknown(refusal, "project", &self.project, None)
             })?;
         let reply = DeleteEntryReply::decode(&answer)?;
-        if reply.stack != stack {
+        if reply.stack != stack || reply.project != self.project {
             return Err(refused(
                 "Failed",
-                "the worker answered for another LayerStack",
+                "the worker answered for another project or LayerStack",
             ));
         }
         Ok(())
@@ -226,8 +250,8 @@ pub(super) fn listed_stack(open: &OpenArgs, name: &str) -> Result<Option<LayerSt
 }
 
 /// The Stack id the Store on another machine lists for project `name`, for
-/// a record that names none (an Init through the worker whose outcome is
-/// not known): the Store's own list, read once in its worker. `None` when
+/// an unknown Stack or an interrupted Init whose proposed Stack may not
+/// have been installed. Read the Store's own list once in its worker. `None` when
 /// the Store does not hold it; a lost answer is `Unknown`, naming the
 /// project, and nothing is removed.
 pub(super) fn listed_on_worker(

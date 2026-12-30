@@ -88,7 +88,8 @@ python3 rust_build.py setup <build-store>/<name> --source <store>/<name> --image
   with its features, for example `test --locked --workspace --all-features --tests --no-run`: code behind a feature that is not named is
   never compiled. `--check` is its lint command, here without the word `cargo`: `--all-targets` fails where benchmarks need nightly Rust.
   Without `--check` there is no lint step.
-- `--limit <seconds>` stops a test program that runs longer (600).
+- `setup --limit <seconds>` sets the timeout per test program. New setups and saved settings without a limit default to 120 seconds.
+  Existing positive limits stay in effect. For projects that need the old timeout, pass `--limit 600` at setup.
 - **Change the settings:** the same command with all settings and `--replace`. End a running builder first, start it again after. It builds
   anew; tasks already begun go on, and their builds are not saved. When it says that another build was saved meanwhile, nothing was
   recorded: run it again.

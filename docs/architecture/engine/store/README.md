@@ -55,7 +55,7 @@ except the statements PostgreSQL replaces
 | Handles | `storage` (pack publication, reads, allocation), `history` (`HistoryProvider`) and `acquisition` (Init's working tables) share one session: one connection and one admission queue. | [`sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs) |
 | File-only operations | `Handles::file` gives `StoreFile` for SQLite (`snapshot`, `heads_digest`, idle `checkpoint`); `None` for PostgreSQL. | [`selection.rs`](../../../../engine/crates/layerfs-persistence/src/config/selection.rs) |
 | Close | `Handles::close` closes admission; queued and later calls fail `Closed`. | [`admission.rs`](../../../../engine/crates/layerfs-persistence/src/backend/admission.rs) |
-| History catalog | `HistoryProvider` implements the core `HistoryCatalog`; each call is one transaction (`run(false, ..)` to read, `run(true, ..)` to write) on either engine. | [`catalog.rs`](../../../../engine/crates/layerfs-persistence/src/history/catalog.rs), [`transaction.rs`](../../../../engine/crates/layerfs-persistence/src/history/statement/transaction.rs) |
+| History catalog | `HistoryProvider` implements the core `HistoryCatalog`; each call is one transaction (`run(false, ..)` to read, `run(true, ..)` to write; the two lookup aids with no lane row on PostgreSQL) on either engine. | [`catalog.rs`](../../../../engine/crates/layerfs-persistence/src/history/catalog.rs), [`transaction.rs`](../../../../engine/crates/layerfs-persistence/src/history/statement/transaction.rs) |
 | Allocation | `reserve` advances `next_pack_id` and `next_ordinal` in one write; a publication may hand back an unused ordinal tail only while the cursor still ends there. | [`metadata/allocation.rs`](../../../../engine/crates/layerfs-persistence/src/storage/metadata/allocation.rs) |
 | Locations and signatures | `locate` accepts only rows asked for, once each; `object_location` is insert-only, so the first publication of an object wins and later ones report it `lost`. The signature ring is an upsert by slot that keeps the newer stamp. | [`locations.rs`](../../../../engine/crates/layerfs-persistence/src/storage/metadata/locations.rs), [`signatures.rs`](../../../../engine/crates/layerfs-persistence/src/storage/metadata/signatures.rs) |
 | Value and hint blocks | Inode values and binding hints live in append-only blocks of at most 4,000 bytes and 255 entries, each ending in a CRC32C checked on every decode. Encoding is field packing only, so each entry expands to its exact canonical bytes. A group of 64 serials has one hint block of every write that named one of them, in any project, so `bindings_of_many` reads at most 8,192 blocks in one statement and the rest in further ones, and it copies only the names of the serials asked for. `recent_bindings`, for the list of a Workspace's changes, reads the newest blocks first and in parts of one statement each: the first takes 8 KiB and 64 blocks of a group, each further one eight times as much, and none more than 2 MiB of all groups together (and one block of each). It keeps the names of the serials asked for, and a block that does not decode counts as missing. The caller checks each part against its tree before it asks for the next, only for the groups with a serial still open, and for three parts at most. | [`blocks/`](../../../../engine/crates/layerfs-persistence/src/storage/blocks), [`metadata/values.rs`](../../../../engine/crates/layerfs-persistence/src/storage/metadata/values.rs) |
@@ -80,12 +80,12 @@ except the statements PostgreSQL replaces
 | Catalog call | One write transaction does | Refusals and outcomes | Source |
 | --- | --- | --- | --- |
 | `initialize_layerstack` | Insert the stack and its genesis Layer | name or identity taken: `Integrity` | [`layerstack.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/layerstack.rs) |
-| `fork` | Insert one Branch row at a Layer, or at a Commit on the source Branch's first-parent chain; nothing is copied | Commit not in history: `NotInHistory` | [`branch.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/branch.rs) |
+| `fork` | Insert one Branch row at a Layer, or at a Commit in the source Branch's history (head, same-run, absorption and first-parent checks in the write transaction; unpublished non-first-parent DAG verification runs in a read transaction without holding the writer lane and revalidates the head and epoch); nothing is copied | Commit not in history: `NotInHistory`; concurrent head or epoch change during ancestry verification: `Conflict` | [`branch.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/branch.rs), [`catalog.rs`](../../../../engine/crates/layerfs-persistence/src/history/catalog.rs) |
 | `commit_branch` | Check the expected head and base (and `required_head`), insert or verify the Commit, record its lineage, advance the Branch from the head it read | moved head: `HeadMoved` unless `force` with the same base; another `required_head`, or an advance that matches no row: `HeadMoved`; same root: `UpToDate` | [`commit.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/commit.rs) |
 | `add_layer`, `add_layer_with_root` | Publish a Branch Commit as a Layer on the stack head and record the Layers it overwrote. The prepared root can differ from the source Commit in file mtimes. | `HeadMoved`, `StackMoved`, `BaseMismatch`; outcomes `UpToDate`, `NoChanges` | [`layerstack.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/layerstack.rs) |
 | `merge_branch` | Check both sides still sit at the merged nodes, then insert a new Branch: a fast-forward to a Layer or Commit, or a merge Commit with `second_parent` | moved side: `StackMoved` / `HeadMoved` | [`merge.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/merge.rs) |
 | `reserve_inodes` | Consume a half-open inode range for a scope; serials are never recycled. On PostgreSQL one pipelined message (#818 W4) | another catalog's scope: `Integrity`; past `i64::MAX`: `Capacity` | [`allocation.rs`](../../../../engine/crates/layerfs-persistence/src/history/counters/allocation.rs), [`reserve.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/history/reserve.rs) |
-| `record_bindings`, `record_file_digests` | Append binding hint blocks; insert digests of chunked files only | — | [`hints.rs`](../../../../engine/crates/layerfs-persistence/src/history/index/hints.rs), [`digests.rs`](../../../../engine/crates/layerfs-persistence/src/history/index/digests.rs) |
+| `record_bindings`, `record_file_digests` | Append binding hint blocks; insert digests of chunked files only. Both are lookup aids: on PostgreSQL each takes no lane row, so no publication waits for it | — | [`hints.rs`](../../../../engine/crates/layerfs-persistence/src/history/index/hints.rs), [`digests.rs`](../../../../engine/crates/layerfs-persistence/src/history/index/digests.rs) |
 
 A Commit id derives from its root, parent, base Layer, second parent and
 metadata; an identical row is verified, not inserted again. A forced Commit
@@ -124,6 +124,26 @@ one statement. Work that grows with the Commit runs before the lane
 ([`run.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/run.rs)).
 `fork`, `merge_branch` and `add_layer` check their expected heads inside their
 own write transaction, which the one writer already orders.
+
+### Counting a saved tree and its new names
+
+After the Save is finished, the new tree's logical size and new names are taken
+from what changed since a root whose size is known. The usual Commit has both
+from its own construction and compares no trees. Two finished trees are compared
+by a Branch merge, and by a Commit whose construction does not have exactly those
+two roots: it merged with a head that moved, or hidden paths were taken out of
+its tree.
+
+The comparison is one walk
+([`changes::between`](../../../../engine/crates/layerfs-store-service/src/store/changes.rs)):
+it counts the logical bytes, with file lengths from the Store catalogue, and
+notes the directories whose listing changed. The binding hints are then read
+from those directories (`record_directory_bindings`), and only a change of more
+directories than Content retains is walked a second time. A Branch merge compares
+the left side's stored root, which the known size and the recorded names belong
+to, with the merged, stamped root, also when `units` took the other side's copy
+of a folder or a hidden path left that side first. Equal roots add nothing and
+read nothing.
 
 ### Merge records
 

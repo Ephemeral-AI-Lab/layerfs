@@ -46,14 +46,9 @@ impl fmt::Display for ChannelError {
             Self::Invalid(what) => write!(f, "invalid duplex channel: {what}"),
             Self::RecordLimit => f.write_str("duplex record processing window exceeded"),
             Self::NonceExhausted => f.write_str("duplex Noise nonce exhausted"),
-            Self::Admission(notice) => write!(
-                f,
-                "daemon admission refused ({}): retained {}, pool vacant {}, reserved vacant {}",
-                notice.reason.as_str(),
-                notice.retained,
-                notice.pool_vacant,
-                notice.reserved_vacant
-            ),
+            Self::Admission(notice) => {
+                write!(f, "daemon admission refused ({})", notice.reason.as_str())
+            }
             Self::Quarantined => f.write_str("duplex channel quarantined"),
             Self::CloseFailed { original, close } => {
                 write!(f, "{original}; shutdown also failed: {close}")

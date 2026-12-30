@@ -8,7 +8,7 @@ use crate::model;
 use crate::mounted;
 use crate::mutating;
 use crate::rig;
-use layerfs_protocol::daemon::{Activity, Reply};
+use layerfs_protocol::daemon::Activity;
 use model::{assert_same, Flat, Seen, DIRECTORY, FILE, SYMLINK};
 use mounted::{until, COMMAND};
 use mutating::{counter, direct, Mapping};
@@ -986,12 +986,6 @@ touch -d '2004-04-04 04:04:04.4 UTC' src/main.rs",
     );
     rig.committed(fresh.token, "E10 first");
     rig.up_to_date(fresh.token, "E10 again");
-    let done = rig.harness.try_unmount_kept(fresh.token).unwrap();
-    assert_eq!(
-        done.reply,
-        Reply::Unmounted(fresh.token),
-        "an Unmount without discard after an mtime-only Commit"
-    );
-    assert!(mounted::mount_entry(&fresh.directory).is_none());
+    rig.unmount(&fresh);
     rig.finish();
 }

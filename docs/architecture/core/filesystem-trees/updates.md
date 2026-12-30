@@ -36,6 +36,10 @@ and logical size, within [Filesystem trees](README.md).
 | `build_filesystem_streamed[_timed]`, `update_filesystem_streamed[_timed]` | none / required | `PreparedDirectoryStreams` |
 | `build_filesystem_streamed_backed[_timed]`, `update_filesystem_streamed_backed[_timed]` | none / required | streams plus a caller `IndexedEditBacking` for serial state |
 
+The driver borrows either source through one private input view. Each
+directory pass owns the source cursor directly. Streamed inputs keep their
+batch methods and validate point lookups against the header and change rows.
+
 A build with a base, or an update without one, is `InvalidRecord`. The
 bracketed phases are the scopes recorded through `FilesystemPhases`
 ([`objects.rs`](../../../../core/crates/layerfs-content/src/filesystem/objects.rs))
@@ -83,6 +87,8 @@ under-declared source is refused
 ([`input/check.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/input/check.rs)).
 A receive path can hold rows in a charged file spool of fixed 32-byte slots
 ([`input/spool.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/input/spool.rs)).
+Each spool cursor tracks its own slot index. One binary search returns both the
+slot and its position in the run, including the rank of a fresh serial.
 On the resident route more than `ordering_bytes / 16` rows is
 `ObjectLimitExceeded`.
 
@@ -126,16 +132,17 @@ references belong to [Objects](../objects/README.md).
 ```text
  logical_size(root) = sum over inode rows of
                       file length x namespace_ref_count  (regular files)
- logical_size_after_with(before, after, known, lengths)
+ logical_size_and_directories(before, after, known, lengths, directories)
    = known + sum over changed inode rows of
      (+ after length x count) (- before length x count)
      lengths asked in windows of LENGTH_WINDOW = 1024 roots
+   and notes in directories each directory whose listing changed
 ```
 
 | Function | Reads | Used by |
 | --- | --- | --- |
 | `logical_size` | every inode leaf, one window at a time, and each file's state | tests, as the oracle for Project Init's logical bytes, which Init sums from its scan instead ([`import/files.rs`](../../../../engine/crates/layerfs-project/src/import/files.rs), #818 I1) |
-| `logical_size_after_with` | only inode pages that differ between the two tables | Commit and Branch history ([`commit/run.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/run.rs), [`history/branch.rs`](../../../../engine/crates/layerfs-store-service/src/history/branch.rs)) |
+| `logical_size_and_directories` | only inode pages that differ between the two tables | a Branch merge, and a Commit that merged or whose tree was rewritten, through [`store/changes.rs`](../../../../engine/crates/layerfs-store-service/src/store/changes.rs); the usual Commit counts from its construction (`LogicalChanges`) |
 
 A hard-linked file counts once per binding; directories and symlinks count
 zero. These are logical bytes, independent of encoding and storage.

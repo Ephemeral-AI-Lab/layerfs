@@ -26,7 +26,7 @@ fn t(text: &str) -> SdkValue {
 fn sandbox(home: &Path) {
     let record = SdkValue::map([
         ("name", t("sb")),
-        ("layout", SdkValue::Int(4)),
+        ("layout", SdkValue::Int(5)),
         ("machine", t("box")),
         ("id", t("runtime-1")),
         (
@@ -164,6 +164,12 @@ fn the_worker_lists_a_sandbox_s_workspaces_and_a_busy_one_leaves_them_not_listed
 
 #[test]
 fn workspace_list_reports_the_actual_worker_failure() {
+    let shipped = layerfs_store::admin::route::executor::READ.answer;
+    assert_eq!(shipped, Duration::from_secs(8));
+    let name = "workspaces::workspace_list_reports_the_actual_worker_failure";
+    if !crate::shortened::shortened(name, &[("LAYERFS_TEST_WORKER_READ_MS", 2_000)]) {
+        return;
+    }
     use layerfs_machine::route::{read_frame, write_frame, Hello};
     use layerfs_workspace::list::{list, ListRequest, OP};
     use std::io::Read;

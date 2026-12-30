@@ -8,7 +8,7 @@ use crate::admin::record::intent;
 use crate::backup::copy::link::StoreLink;
 use layerfs_home::disk::{self, paths, read_record, with_field, write_entity};
 use layerfs_home::lock::entity::{self, EntityLock};
-use layerfs_home::record::intent::{self as op, Op, Standing};
+use layerfs_home::record::intent::{self as op, Op};
 use layerfs_home::reply::outcome::shell_word;
 use layerfs_home::reply::outcome::{failed, refused, with_fix, with_next};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -154,23 +154,6 @@ pub fn lock_stoppable(
     stop: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<EntityLock> {
     take_lock(home, name, entity::WAIT, stop)
-}
-
-/// [`lock`] for a record write that follows a run which goes on whatever
-/// the record says (N9): a free lock is taken at once, even with `stop`
-/// raised, so it is always written (S2, B5); a held one is waited for as
-/// [`lock_stoppable`] waits, `Stopped` at once when `stop` is raised.
-pub fn lock_following(
-    home: &Path,
-    name: &str,
-    stop: &std::sync::atomic::AtomicBool,
-) -> Result<EntityLock> {
-    match take_lock(home, name, std::time::Duration::ZERO, None) {
-        Err(error) if error.code == "Unavailable" => {
-            take_lock(home, name, entity::WAIT, Some(stop))
-        }
-        taken => taken,
-    }
 }
 
 /// The machine Store `name` lives on when its record exists and names a sqlite Store.
@@ -345,6 +328,10 @@ impl StoreRecord {
         &self.fields
     }
 
+    pub(crate) fn into_record(self) -> SdkValue {
+        self.fields
+    }
+
     /// The record with field `field` set to `value` (added when absent).
     pub fn with(self, field: &str, value: SdkValue) -> Self {
         Self {
@@ -446,6 +433,39 @@ impl StoreRecord {
         Op::of(&self.fields)
     }
 
+    /// Do not treat an undecodable operation as an empty slot.
+    pub(crate) fn has_intent(&self) -> bool {
+        !matches!(self.field(op::FIELD), None | Some(SdkValue::Null))
+    }
+
+    pub(crate) fn maintenance_op(&self) -> Result<Option<Op>> {
+        if !self.has_intent() {
+            return Ok(None);
+        }
+        let held = self.op().filter(|op| {
+            let owner = match op.to_record().get("owner") {
+                None | Some(SdkValue::Null) => true,
+                Some(value) => value
+                    .get_int("pid")
+                    .is_some_and(|pid| (1..=i64::from(i32::MAX)).contains(&pid)),
+            };
+            owner
+                && !op.id().is_empty()
+                && !op.name().is_empty()
+                && !op.phase().is_empty()
+                && matches!(
+                    op.to_record().get("uncertain"),
+                    None | Some(SdkValue::Bool(_))
+                )
+        });
+        held.map(Some).ok_or_else(|| {
+            refused(
+                "InvalidInput",
+                format!("Store {} has a malformed op", self.name),
+            )
+        })
+    }
+
     /// Returns a copy with settled `op` recorded as `last_op { name, phase, at, outcome }`
     /// and the active `op` field removed.
     pub(crate) fn settle_op_as(self, op: &Op, outcome: &str, at_ms: i64) -> Self {
@@ -472,16 +492,39 @@ impl StoreRecord {
     /// `op` on the Store (`Busy`). Dead Store `op`s do not block calls.
     pub fn unblocked(&self) -> Result<()> {
         match self.op() {
-            Some(op) if intent::blocks(&op) => self.refuse(&op),
+            Some(op) if intent::exclusive(op.name()) || op.phase() == intent::WORKER_CLOSE => {
+                self.refuse(&op)
+            }
             _ => Ok(()),
         }
+    }
+
+    /// Recheck after settlement under the Store lock. An operation that
+    /// arrived meanwhile may need recovery, even if its process just died.
+    /// Only settlement can consume its evidence.
+    pub(crate) fn require_settled(&self) -> Result<()> {
+        let Some(held) = self.maintenance_op()? else {
+            return Ok(());
+        };
+        self.refuse(&held)?;
+        if held.phase() == intent::WORKER_CLOSE {
+            return Err(refused(
+                "InUse",
+                format!("Store {} has a pending host worker close fence", self.name),
+            ));
+        }
+        Err(crate::admin::record::settle::busy(
+            self.name(),
+            &held,
+            "its process ended and it is not settled yet",
+        ))
     }
 
     /// Refuses a new operation while a live process's `op` holds the Store
     /// (`Busy`), whatever the operation. Dead Store `op`s do not refuse.
     pub fn unheld(&self) -> Result<()> {
         match self.op() {
-            Some(op) if op.standing() == Standing::Running => self.refuse(&op),
+            Some(op) => self.refuse(&op),
             _ => Ok(()),
         }
     }
@@ -489,10 +532,7 @@ impl StoreRecord {
     /// The refusal a running `op` makes of a new operation (`Busy`), with
     /// `next.op` set for the caller.
     fn refuse(&self, op: &Op) -> Result<()> {
-        if op.standing() != Standing::Running {
-            return Ok(());
-        }
-        op.blocks("store", &self.name, "store get", "store remove")
+        op.blocks_while_running("store", &self.name)
             .map_err(|refusal| with_next(refusal, op::FIELD, intent::shown(op)))
     }
 
@@ -538,6 +578,10 @@ impl StoreRecord {
             Some(SdkValue::Map(links)) => links,
             _ => &[],
         }
+    }
+
+    pub(crate) fn has_links(&self) -> bool {
+        !self.raw_links().is_empty()
     }
 
     /// The Store's link to each bucket, `(bucket, link)` in record order.
@@ -669,7 +713,9 @@ pub(crate) fn forget_unread(
             format!("Store {name}'s record changed meanwhile; nothing was removed"),
         ));
     }
+    now.require_settled()?;
     (related.store_idle)(home, name)?;
+    let _users = crate::admin::open::lease::exclude_locked(home, name)?;
     std::fs::remove_file(paths::store_record(home, name)).map_err(failed)?;
     let projects = paths::store_dir(home, name).join("project");
     match std::fs::remove_dir_all(projects) {

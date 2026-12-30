@@ -47,7 +47,7 @@ pub const OPS: [(Op, &str); 10] = [
     (Op::Exec, "workspace.exec"),
     (Op::ExecCancel, "workspace.cancel"),
     (Op::Commit, "workspace.commit"),
-    (Op::Unmount, "workspace.unmount"),
+    (Op::Unmount, "workspace.destroy"),
     (Op::Status, "backend.daemon.workspace.status"),
 ];
 
@@ -153,6 +153,9 @@ pub enum Call {
         force: bool,
         held: Option<Vec<String>>,
     },
+    /// A non-forced sandbox.close for an interrupted create. Never forget
+    /// a runtime or close a replacement with a different generation.
+    CloseClaim(String),
     /// `sandbox.list_workspaces`, with the Workspace `path` it may name.
     ListWorkspaces { path: Option<String> },
     /// `backend.daemon.connection_failures`: its daemon's control-capacity
@@ -212,18 +215,17 @@ pub enum Call {
         path: Option<String>,
         force: Option<bool>,
         expected: Option<String>,
+        /// Lookup identity assigned before dispatch.
+        attempt: Option<layerfs_history::CommitAttempt>,
         /// Who makes the Commit (#1104).
         caller: Option<String>,
         /// Whether the call asked for its long form: the Commit is traced
         /// and its answer has `timings` (layerfs-project#343).
         detail: bool,
     },
-    /// `workspace.unmount(path, { discard, force })`.
-    Unmount {
-        path: Option<String>,
-        discard: Option<bool>,
-        force: Option<bool>,
-    },
+    /// Destructive unmount has its own operation name. Legacy requests
+    /// without explicit consent to destroy must fail at the wire boundary.
+    Unmount { path: Option<String> },
     /// A Workspace's status, its changes listed at or below folder `under`
     /// when it names one (call surface 2.0); given `after` (the `next` of
     /// an earlier status) or `limit`, one page of those changes.
@@ -240,7 +242,7 @@ impl Call {
     pub fn op(&self) -> Op {
         match self {
             Self::Create { .. } => Op::SandboxCreate,
-            Self::Close { .. } => Op::SandboxClose,
+            Self::Close { .. } | Self::CloseClaim(_) => Op::SandboxClose,
             Self::ListWorkspaces { .. } => Op::ListWorkspaces,
             Self::Capacity => Op::Capacity,
             Self::Mount { .. } => Op::Mount,
@@ -416,7 +418,4 @@ pub struct Started {
     pub network: Option<String>,
     /// Its daemon's endpoint in the machine and control keys (a worker's).
     pub control: Option<SdkValue>,
-    /// True when `serve::create` returned an already-committed runtime matching
-    /// the caller's `place` during takeover (no second runtime was started).
-    pub existing: bool,
 }

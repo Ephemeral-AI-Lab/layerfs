@@ -331,9 +331,8 @@ impl Overlay {
             &[&serial, &layer.gen, &first, &boundary, &layer.epoch],
             48,
         )?;
-        let cleaned = (layer.gen, layer.referenced);
-        let steps = (dominated > 1).then_some(layer.height);
-        self.schedule_shrink(serial, cleaned, boundary, steps)?;
+        let floor = layer.height;
+        self.schedule_shrink(serial, layer.gen, boundary, floor)?;
         Ok(())
     }
 }

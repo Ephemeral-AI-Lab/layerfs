@@ -12,8 +12,7 @@
 #![cfg(unix)]
 use layerfs_api::home::{self, paths, write_record};
 use layerfs_protocol::daemon::{
-    AdmissionModel, Answer, Call, DaemonPhase, DaemonStatus, Reply, Request, RetainedModel,
-    OPERATION,
+    Answer, Call, CapacityModel, DaemonPhase, DaemonStatus, Reply, Request, OPERATION,
 };
 use layerfs_protocol::duplex;
 use layerfs_protocol::duplex::admission::{self, AdmissionNotice, AdmissionReason};
@@ -287,7 +286,7 @@ fn sandbox_daemons(home: &Path, daemons: &[(&str, SocketAddr)], id: Option<&str>
         })
     };
     let mut fields = vec![
-        ("layout", SdkValue::Int(4)),
+        ("layout", SdkValue::Int(5)),
         ("name", t("s1")),
         ("machine", t(layerfs_home::names::HOST_MACHINE)),
         ("runtime", t("process")),
@@ -336,38 +335,13 @@ fn sandbox_daemons(home: &Path, daemons: &[(&str, SocketAddr)], id: Option<&str>
     }
 }
 
-/// A model with no vacant pool slot and one retained failure.
+/// A capacity model at 32 open of 32 limit.
 fn busy() -> SdkValue {
-    let model = layerfs_protocol::daemon::CapacityModel {
-        admission: AdmissionModel {
-            pool_vacant: 0,
-            pool_running: 8,
-            reserved_vacant: 1,
-            reserved_running: 0,
-        },
-        retained: RetainedModel {
-            limit: 64,
-            ttl_ms: 3_600_000,
-            count: 1,
-            dropped: 0,
-            recorded: 1,
-            failures: vec![layerfs_protocol::daemon::RetainedFailureModel {
-                slot: 0,
-                class: "pool".into(),
-                generation: 6,
-                owner: "daemon instance, pid 4, thread layerfs-control-0".into(),
-                received_bytes: None,
-                request: Some("unmount".into()),
-                reply_sent: false,
-                cause: "control: the kernel control did not answer".into(),
-                fence_error: None,
-                diagnostic_error: None,
-                age_ms: 12,
-                expires_in_ms: 3_599_988,
-            }],
-        },
-    };
-    model.to_sdk()
+    CapacityModel {
+        open: 32,
+        limit: 32,
+    }
+    .to_sdk()
 }
 
 #[test]
@@ -380,27 +354,13 @@ fn a_running_sandbox_s_get_shows_its_daemon_capacity() {
     let got = get(&home).unwrap();
     assert_eq!(got.get_text("state"), Some("ready"), "{got:?}");
     let capacity = capacity(&got).unwrap_or_else(|| panic!("{got:?}"));
-    let admission = capacity.get("admission").unwrap();
-    assert_eq!(admission.get_int("pool_vacant"), Some(0), "{capacity:?}");
-    assert_eq!(admission.get_int("pool_running"), Some(8), "{capacity:?}");
-    assert_eq!(
-        admission.get_int("reserved_vacant"),
-        Some(1),
-        "{capacity:?}"
-    );
-    let retained = capacity.get("retained").unwrap();
-    assert_eq!(retained.get_int("count"), Some(1), "{capacity:?}");
-    assert_eq!(retained.get_int("limit"), Some(64), "{capacity:?}");
-    let Some(SdkValue::List(failures)) = retained.get("failures") else {
-        panic!("{capacity:?}")
+    let SdkValue::Map(fields) = capacity else {
+        panic!("expected map: {capacity:?}");
     };
-    assert_eq!(failures.len(), 1, "{capacity:?}");
-    assert_eq!(
-        failures[0].get_text("cause"),
-        Some("control: the kernel control did not answer")
-    );
-    assert_eq!(failures[0].get_int("generation"), Some(6));
-    assert_eq!(failures[0].get_text("request"), Some("unmount"));
+    let keys: Vec<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(keys, vec!["open", "limit"], "{capacity:?}");
+    assert_eq!(capacity.get_int("open"), Some(32), "{capacity:?}");
+    assert_eq!(capacity.get_int("limit"), Some(32), "{capacity:?}");
     // a daemon that answered carries no down counts (#649)
     assert!(got.get("down").is_none(), "{got:?}");
     // the Workspace list and the capacity read share the one pooled
@@ -513,13 +473,7 @@ fn a_full_daemon_pool_shows_the_partial_down_counts() {
     without_capacity(&got, "broken");
     assert_eq!(got.get_text("reason"), Some("not_answering"), "{got:?}");
     let said = got.get_text("message").unwrap_or_else(|| panic!("{got:?}"));
-    assert!(
-        said.contains(
-            "(Capacity on daemon_control_slot: 0 pool and 1 reserved slots vacant, \
-             3 failures retained)"
-        ),
-        "{said}"
-    );
+    assert!(said.contains("(Capacity on daemon_control_slot)"), "{said}");
 }
 
 #[test]
