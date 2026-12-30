@@ -454,22 +454,13 @@ pub(crate) fn end_refusal_at(
 /// Clears `last_op` on Store `store` when it names `call` and no operation
 /// holds the record.
 pub(crate) fn clear_last_op(home: &Path, store: &str, call: &str) -> Result<()> {
-    let initial = StoreRecord::of(home, store)?;
-    if initial
-        .field(store::LAST_OP)
-        .and_then(|v| v.get_text("name"))
-        != Some(call)
-    {
+    if !StoreRecord::of(home, store)?.last_op_is(call) {
         return Ok(());
     }
     let _store = store::lock(home, store)?;
     let record = StoreRecord::of(home, store)?;
-    if record.has_intent() {
-        return Ok(());
-    }
-    let cleared = record.clone().clear_last_op_for(call);
-    if cleared.to_record() != record.to_record() {
-        cleared.write(home)?;
+    if !record.has_intent() && record.last_op_is(call) {
+        record.without(store::LAST_OP).write(home)?;
     }
     Ok(())
 }
