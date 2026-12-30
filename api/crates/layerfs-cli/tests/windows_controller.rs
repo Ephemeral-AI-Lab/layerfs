@@ -4,7 +4,23 @@
 
 use layerfs_api::find;
 use layerfs_cli::parse::parse;
-use std::io::Cursor;
+use std::fs;
+use std::io::{Cursor, Write};
+use std::path::PathBuf;
+
+// The test binary can run on another host without a source checkout.
+fn message_file(tag: &str) -> PathBuf {
+    let dir = std::env::var_os("LAYERFS_TEST_TMPDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let pid = std::process::id();
+    let path = dir.join(format!("layerfs-controller-{tag}-{pid}.txt"));
+    fs::File::create_new(&path)
+        .unwrap()
+        .write_all(include_bytes!("../Cargo.toml"))
+        .unwrap();
+    path
+}
 
 fn words(flags: &[&str]) -> Vec<String> {
     std::iter::once(format!("host:{}", "17".repeat(32)))
@@ -50,7 +66,7 @@ fn refuse_option_files_and_inline_credentials_without_reading() {
 #[test]
 fn message_file_remains_available_alongside_controller_stdin() {
     let call = find("workspace.commit").unwrap();
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let fixture = message_file("read");
     let mut input = Cursor::new(b"credential");
     let parsed = parse(
         call,
@@ -64,15 +80,16 @@ fn message_file_remains_available_alongside_controller_stdin() {
     .unwrap_or_else(|e| panic!("unexpected usage: {}", e.0));
     assert_eq!(
         parsed.args.get_text("message"),
-        Some(std::fs::read_to_string(fixture).unwrap().as_str())
+        Some(fs::read_to_string(&fixture).unwrap().as_str())
     );
     assert_eq!(parsed.args.get_text("controller"), Some("credential"));
+    fs::remove_file(fixture).unwrap();
 }
 
 #[test]
 fn commit_accepts_only_one_message_before_reading_the_controller() {
     let call = find("workspace.commit").unwrap();
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let fixture = message_file("duplicate");
     let file = fixture.to_str().unwrap();
     for flags in [
         &["--message", "one", "--message-from", file][..],
@@ -90,4 +107,5 @@ fn commit_accepts_only_one_message_before_reading_the_controller() {
         assert!(failure.0.contains("--message is given more than once"));
         assert_eq!(input.position(), 0);
     }
+    fs::remove_file(fixture).unwrap();
 }

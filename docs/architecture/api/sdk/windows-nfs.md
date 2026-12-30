@@ -583,7 +583,9 @@ the default MSVC target graph. Build the tests with `--no-run` before
 running a selection. Use `--list` to check which cases the host can
 actually run. A Unix-only test target may contain no cases on Windows.
 If the CLI tests are moved to another host, set `LAYERFS_TEST_CLI` to the
-verified absolute path of the matching executable.
+verified absolute path of the matching executable. The Windows controller
+argument tests create their message files in `LAYERFS_TEST_TMPDIR` or the
+system temporary directory. They do not require a checkout on the test host.
 
 The [request tests](../../../../engine/crates/layerfs-daemon/tests/store/port_call.rs)
 and [registry test](../../../../engine/crates/layerfs-daemon/tests/workspace/doctor_registry.rs)
