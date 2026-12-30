@@ -402,37 +402,32 @@ impl Recorded {
     /// nothing is signalled here, so a refusal leaves the runtime as it was.
     /// `None`: the runtime is already stopped.
     pub fn for_stop(self) -> Result<Option<Box<Sandbox>>> {
-        Ok(Some(match self {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Self::Local {
-                directory,
-                id,
-                labels,
-            } => match process::Sandbox::reopen_environment(directory, id, labels) {
-                Ok(owner) => Box::new(Sandbox::Process(owner)),
-                Err(error) if error.container_stopped() => return Ok(None),
-                Err(error) => return Err(crate::route::daemon::refusal::wire(error)),
-            },
-            #[cfg(target_os = "linux")]
-            Self::Namespaces(runtime, id, record) => match runtime.reopen(id, &record) {
-                Ok(owner) => Box::new(owner),
-                Err(error) if error.container_stopped() => return Ok(None),
-                Err(error) => return Err(crate::route::daemon::refusal::wire(error)),
-            },
-        }))
+        self.stop_handle()
+    }
+    /// [`Self::for_stop`] without consuming the validated record, so one
+    /// validation can authorize both the stop and the later stopped Delete.
+    pub(crate) fn stop_handle(&self) -> Result<Option<Box<Sandbox>>> {
+        match self.open() {
+            Ok(owner) => Ok(Some(owner)),
+            Err(error) if error.container_stopped() => Ok(None),
+            Err(error) => Err(crate::route::daemon::refusal::wire(error)),
+        }
     }
     /// The runtime, observed running once (it starts nothing).
     pub fn reopen(self) -> std::result::Result<Box<Sandbox>, Box<WireFailure>> {
+        self.open()
+    }
+    fn open(&self) -> std::result::Result<Box<Sandbox>, Box<WireFailure>> {
         match self {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Local {
                 directory,
                 id,
                 labels,
-            } => process::Sandbox::reopen_environment(directory, id, labels)
+            } => process::Sandbox::reopen_environment(directory.clone(), *id, labels.clone())
                 .map(|s| Box::new(Sandbox::Process(s))),
             #[cfg(target_os = "linux")]
-            Self::Namespaces(runtime, id, record) => runtime.reopen(id, &record).map(Box::new),
+            Self::Namespaces(runtime, id, record) => runtime.reopen(*id, record).map(Box::new),
         }
     }
     /// The runtime found stopped, for its one Delete: a process
@@ -441,13 +436,7 @@ impl Recorded {
     pub fn stopped(self) -> Option<Box<Sandbox>> {
         match self {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Self::Local {
-                directory,
-                id,
-                labels,
-            } => process::Sandbox::reopen_environment(directory, id, labels)
-                .ok()
-                .map(|env| Box::new(Sandbox::Process(env))),
+            Self::Local { .. } => self.reopen().ok(),
             #[cfg(target_os = "linux")]
             Self::Namespaces(runtime, id, record) => Some(Box::new(
                 runtime
@@ -530,33 +519,35 @@ impl RecordedDaemon {
         crate::Daemon::stopped(self.directory, self.id, &self.record, self.process)
     }
     /// The daemon reopened for a stop that has not started: nothing is
-    /// signalled here, and a recorded pid that now names another process
-    /// is refused. `None` when it is already gone.
+    /// signalled here. `None` when its exact recorded process is proven
+    /// gone, including when its pid now names another process.
     pub fn for_stop(&self) -> Result<Option<crate::Daemon>> {
-        let (directory, id, record) = (self.directory.clone(), self.id, self.record.clone());
-        match crate::Daemon::reopen_for_stop(directory, id, &record, self.process) {
+        self.for_close()
+    }
+    /// Both removal paths use the same process check. An unreadable
+    /// identity authorizes neither a signal nor deletion.
+    pub fn for_close(&self) -> Result<Option<crate::Daemon>> {
+        if !self.running()? {
+            return Ok(None);
+        }
+        let directory = self.directory.clone();
+        match crate::Daemon::reopen_for_stop(directory, self.id, &self.record, self.process) {
             Ok(daemon) => Ok(Some(daemon)),
-            Err(error) if error.container_stopped() => Ok(None),
+            Err(error) if error.container_stopped() || error.identity_changed() => Ok(None),
             Err(error) => Err(crate::route::daemon::refusal::wire(error)),
         }
     }
-    /// [`Self::for_stop`] for the close of a daemon found gone, busy or of
-    /// another build (`lifecycle::serve::reclaim_daemon`, review F2). Its
-    /// recorded process is looked at first: proven gone (its boot ended, no
-    /// process has its id, or the pid now names another process or an
-    /// ended one) is `None`, and nothing is signalled; that exact process
-    /// running is reopened for its stop. `Err` when it is neither: its
-    /// process could not be read (a permission refusal, a boot id that
-    /// cannot be read, a record with no boot), or the reopen refused, so it
-    /// may still run and nothing may be deleted under it.
-    pub fn for_close(&self) -> Result<Option<crate::Daemon>> {
+
+    /// Require a definite process observation before any teardown. The stop
+    /// path observes the process again because it may have exited since.
+    pub(crate) fn running(&self) -> Result<bool> {
         let process = LocalProcess {
             pid: self.record.pid,
             start: self.record.start_time,
             boot: self.record.boot,
         };
         if process.boot.is_some() && process.gone() {
-            return Ok(None);
+            return Ok(false);
         }
         if process.boot.is_none() || !process.alive() {
             return Err(refused(
@@ -564,11 +555,6 @@ impl RecordedDaemon {
                 "its recorded process could not be read: it is neither running nor proven gone",
             ));
         }
-        let (directory, id, record) = (self.directory.clone(), self.id, self.record.clone());
-        match crate::Daemon::reopen_for_stop(directory, id, &record, self.process) {
-            Ok(daemon) => Ok(Some(daemon)),
-            Err(error) if error.container_stopped() || error.identity_changed() => Ok(None),
-            Err(error) => Err(crate::route::daemon::refusal::wire(error)),
-        }
+        Ok(true)
     }
 }

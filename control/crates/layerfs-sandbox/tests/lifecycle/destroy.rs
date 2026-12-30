@@ -270,6 +270,34 @@ fn whole_sandbox_destroy_ends_dead_daemons_records_in_two_stores() {
 }
 
 #[test]
+fn an_unknown_second_daemon_blocks_destroy_before_the_first_effect() {
+    let f = fixture("unknown-second");
+    // Stores are visited in name order. The dead docs daemon precedes shop.
+    let run = &f.runs[0];
+    let name = run.parent().unwrap().parent().unwrap().file_name().unwrap();
+    let mut unknown = LocalProcess::observe(std::process::id()).unwrap();
+    unknown.start = 0;
+    let directory = layerfs_sandbox::record::discovery::daemon_dir(&f.folder, "shop");
+    write_record(
+        &directory.join("record.json"),
+        &local(name.to_str().unwrap(), run, Some(unknown))
+            .of_store("shop", 4)
+            .to_record(),
+    )
+    .unwrap();
+    let Err(refusal) = try_destroy_with(&f.home, Runtime::Stop(0)) else {
+        panic!("destroy accepted an unknown daemon");
+    };
+    assert_eq!(refusal.code, "Unavailable");
+    assert!(refusal.detail.get("runtime_stopped").is_none());
+    assert!(!f.folder.join("destroying.json").exists());
+    assert!(f.runs.iter().all(|path| path.exists()));
+    for store in STORES {
+        assert_eq!(intents(&f.home, store).len(), 1);
+    }
+}
+
+#[test]
 fn mismatched_daemon_record_preserves_both_stores() {
     let f = fixture("mixed-store");
     let record = |store| {
