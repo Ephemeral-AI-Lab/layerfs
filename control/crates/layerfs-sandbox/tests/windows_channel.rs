@@ -31,6 +31,7 @@ fn offer(letter: Option<u8>, read_only: bool) -> WindowsNfsReply {
     WindowsNfsReply {
         token: token(),
         mount: 6,
+        cleaned: false,
         unmount_replies: None,
         endpoint: Some(WindowsNfsEndpoint {
             unc: false,
@@ -64,8 +65,15 @@ fn closed(mount: u64) -> WindowsNfsReply {
     WindowsNfsReply {
         token: token(),
         mount,
+        cleaned: false,
         unmount_replies: None,
         endpoint: None,
+    }
+}
+fn cleaned(mount: u64) -> WindowsNfsReply {
+    WindowsNfsReply {
+        cleaned: true,
+        ..closed(mount)
     }
 }
 fn discovery() -> Step {
@@ -213,6 +221,7 @@ fn each_stage_matches_only_its_own_reply() {
         (Step::ForRename(6), writable_child()),
         (Step::ClosedUnc(6), closed(6)),
         (Step::UnmountUnc(6), closed(6)),
+        (Step::UnmountUnc(6), cleaned(6)),
         (Step::ObserveUnc(6), observed(6, 0)),
         (Step::ForRename(6), unc(false)),
         (Step::ObserveUnc(6), observed(6, 3)),
@@ -346,6 +355,10 @@ fn a_mismatched_reply_quarantines_the_connection_without_replay() {
         (Step::Unc { read_only: true }, unc(false)),
         (Step::ClosedUnc(6), closed(7)),
         (Step::UnmountUnc(6), closed(7)),
+        (Step::UnmountUnc(6), cleaned(7)),
+        (Step::ClosedUnc(6), cleaned(6)),
+        (Step::ObserveUnc(6), cleaned(6)),
+        (Step::Finish(6), cleaned(6)),
         (Step::UnmountUnc(6), observed(6, 1)),
         (Step::UnmountUnc(6), unc(true)),
         (Step::ClosedUnc(6), observed(6, 1)),
@@ -1001,5 +1014,28 @@ fn a_writable_child_cannot_decode_as_a_single_component_offer() {
             broken[at + 4] = b'L';
             assert!(Answer::decode(&broken).is_err());
         }
+    }
+}
+
+#[test]
+fn cleanup_requires_a_distinct_terminal_receipt() {
+    for (reply, tag) in [(closed(6), 3), (cleaned(6), 13)] {
+        let answer = Answer {
+            id: 7,
+            reply: Reply::WindowsNfs(reply),
+        };
+        let bytes = answer.encode().unwrap();
+        assert_eq!(bytes.last(), Some(&tag));
+        assert_eq!(Answer::decode(&bytes).unwrap(), answer);
+        assert!(Answer::decode(&bytes[..bytes.len() - 1]).is_err());
+    }
+    for mut reply in [writable_child(), unc(true), observed(6, 1)] {
+        reply.cleaned = true;
+        assert!(reply.unc_root().is_err());
+        let answer = Answer {
+            id: 8,
+            reply: Reply::WindowsNfs(reply),
+        };
+        assert!(answer.encode().is_err());
     }
 }

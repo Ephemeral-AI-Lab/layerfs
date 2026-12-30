@@ -6,6 +6,10 @@ pub(super) fn matches(offer: &WindowsNfsControl, result: &WindowsNfsReply) -> bo
     if offer.token != result.token || result.mount == 0 {
         return false;
     }
+    if result.cleaned {
+        return matches!(offer.step, WindowsNfsStep::UnmountUnc(mount)
+            if mount == result.mount && result.endpoint.is_none() && result.unmount_replies.is_none());
+    }
     if result.unmount_replies.is_some() {
         return matches!(offer.step,WindowsNfsStep::ObserveUnc(mount)if mount==result.mount && result.endpoint.is_none());
     }

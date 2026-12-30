@@ -162,8 +162,17 @@ test observes the exact generation through retirement, verifies the
 unsupported file deletion and checks that `Locate` no longer finds the
 binding. It also verifies the original Branch from another Workspace.
 
-A confirmed logical close reports `cleanup=NOT_CLEANED`. Keep the
-overlay file. A lost answer leaves the outcome unknown. Restart in a fresh
+After a successful `UnmountUnc`, the daemon checks the owner's exact
+namespace and incarnation once. Only `Gone` can set `cleaned` in the
+[Windows reply](../../../../engine/crates/layerfs-protocol/src/daemon/windows_nfs.rs).
+The [client](../../../../control/crates/layerfs-sandbox/src/route/daemon/channel/windows.rs)
+accepts its dedicated tag 13 only on the matching terminal request.
+Tag 3 remains an acknowledgement with no proof of file deletion. An
+offer, a client close and an observation cannot certify reclamation.
+
+The Windows owner currently retains the overlay, so the CLI reports
+`cleanup=NOT_CLEANED`. Keep that file. A lost answer leaves the
+outcome unknown. Restart in a fresh
 directory and bind the stored Branch to inspect known committed bytes.
 The old overlay remains in caller custody. The [process test](../../../../engine/crates/layerfs-service/tests/windows_service/process.rs)
 also interrupts a daemon during a later uncommitted edit.

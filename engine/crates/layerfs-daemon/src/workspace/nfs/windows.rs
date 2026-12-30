@@ -472,9 +472,18 @@ impl Service {
             WindowsNfsStep::UnmountUnc(mount) => {
                 let workspace = self.claim_unattached(token, false, Some(mount))?;
                 self.finish_unattached(token, workspace)?;
+                // Only this successfully closed binding established the token.
+                // Further pins, missing evidence or owner errors cannot prove
+                // deletion. They never turn a known unmount into a retry.
+                let cleaned = matches!(
+                    self.owner
+                        .observe_cleanup(None, token.namespace, token.workspace.to_bytes()),
+                    Ok(layerfs_overlay::CleanupState::Gone)
+                );
                 WindowsNfsReply {
                     token,
                     mount,
+                    cleaned,
                     unmount_replies: None,
                     endpoint: None,
                 }
@@ -513,6 +522,7 @@ impl Service {
                             unc: true,
                             read_only: false,
                         }),
+                        cleaned: false,
                         unmount_replies: None,
                     }
                 } else {
@@ -520,6 +530,7 @@ impl Service {
                         token,
                         mount,
                         endpoint: None,
+                        cleaned: false,
                         unmount_replies: Some(active.server.unmount_replies()),
                     }
                 }
@@ -573,6 +584,7 @@ impl Service {
                 WindowsNfsReply {
                     token,
                     mount,
+                    cleaned: false,
                     unmount_replies: None,
                     endpoint: None,
                 }
@@ -624,6 +636,7 @@ impl Service {
                 WindowsNfsReply {
                     token,
                     mount: mount.owner_id(),
+                    cleaned: false,
                     unmount_replies: None,
                     endpoint: Some(endpoint),
                 }

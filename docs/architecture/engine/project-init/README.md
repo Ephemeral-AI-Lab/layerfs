@@ -234,8 +234,10 @@ anything. Register the same Init intent, reserve one serial, emit the
 canonical empty directory, inode table and filesystem root to one Save,
 then use the common binding, genesis and main Branch steps. Stop, deadline,
 lost publication and post-genesis failure remain distinct. An unsupported
-source does not create an empty project in its place. Direct sealed-tree
-import and Windows PostgreSQL import remain unsupported. The private
+source does not create an empty project in its place. The [native Store test](../../../../engine/crates/layerfs-project/tests/windows_project.rs)
+also checks a lost Init label with another holder still live. Publication
+must refuse before installing the project or consuming the peer's label.
+Direct sealed-tree import and Windows PostgreSQL import remain unsupported. The private
 Windows NFS fixtures can also seed a test project directly. They do not
 qualify public provisioning.
 

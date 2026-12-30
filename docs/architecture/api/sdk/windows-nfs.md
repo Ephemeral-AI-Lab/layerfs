@@ -312,7 +312,10 @@ The controller must capture the first answer with `--detail` privately.
    permanently destroys that closed Workspace, including uncommitted edits.
    Commit first to keep changes. A successful release reports
    `unmounted=true` and `cleanup=NOT_CLEANED`. Keep the backing file.
-   There is no authorized handle-identity deletion in this build.
+   This build leaves overlays in place. Only an explicit
+   [terminal receipt](../../engine/daemon/control-calls.md#letterless-unc)
+   for the exact Workspace and mount could report `cleanup=CLEANED`.
+   Closing a client or losing the service never supplies that proof.
 8. To read back after a daemon restart, use fresh startup authority, a new
    Workspace ID and the same Store and Branch. Mount read-only, compare
    the exact Commit and bytes, then verify client closure, drain and unmount.

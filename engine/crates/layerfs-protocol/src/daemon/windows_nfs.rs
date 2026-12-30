@@ -146,6 +146,9 @@ pub struct WindowsNfsReply {
     pub mount: u64,
     /// Present only in an ObserveUnc reply, separate from completion.
     pub unmount_replies: Option<u64>,
+    /// Only a terminal unmount can confirm that this generation's file is gone.
+    /// False conveys no deletion authority, including on older replies.
+    pub cleaned: bool,
     /// Returned on admission and to recheck a writable UNC mount for rename.
     pub endpoint: Option<WindowsNfsEndpoint>,
 }
@@ -303,7 +306,7 @@ impl WindowsNfsReply {
         let endpoint = self
             .endpoint
             .as_ref()
-            .filter(|v| v.unc && self.unmount_replies.is_none())
+            .filter(|v| v.unc && self.unmount_replies.is_none() && !self.cleaned)
             .ok_or(ControlError("Windows UNC offer"))?;
         endpoint.check()?;
         Ok(format!(
@@ -316,6 +319,12 @@ impl WindowsNfsReply {
     pub(super) fn put(&self, out: &mut Writer) -> Result<(), ControlError> {
         put_token(out, self.token)?;
         out.put(&mount(self.mount)?.to_be_bytes())?;
+        if self.cleaned {
+            if self.endpoint.is_some() || self.unmount_replies.is_some() {
+                return Err(ControlError("unexpected Windows cleanup evidence"));
+            }
+            return out.byte(13);
+        }
         if let Some(count) = self.unmount_replies {
             if self.endpoint.is_some() {
                 return Err(ControlError("unexpected Windows UNC endpoint"));
@@ -348,7 +357,8 @@ impl WindowsNfsReply {
         let token = token(input)?;
         let mount = mount(u64::from_be_bytes(input.array()?))?;
         let mut unmount_replies = None;
-        let endpoint = match input.byte()? {
+        let tag = input.byte()?;
+        let endpoint = match tag {
             10 => {
                 unmount_replies = Some(u64::from_be_bytes(input.array()?));
                 None
@@ -374,7 +384,7 @@ impl WindowsNfsReply {
                 endpoint.check()?;
                 Some(endpoint)
             }
-            3 => None,
+            3 | 13 => None,
             _ => return Err(ControlError("Windows NFS reply stage")),
         };
         Ok(Self {
@@ -382,6 +392,7 @@ impl WindowsNfsReply {
             mount,
             endpoint,
             unmount_replies,
+            cleaned: tag == 13,
         })
     }
 }

@@ -144,6 +144,7 @@ fn empty_project_and_refusals() {
         read.read_portable(&LogicalPath::root()).unwrap().mode,
         0o755
     );
+    lost_import_does_not_publish(config(), &catalog, result.initialized.root);
     // A Store without import tables is not silently upgraded.
     let legacy = root.join("without-tables");
     fs::create_dir(&legacy).unwrap();
@@ -176,4 +177,67 @@ fn empty_project_and_refusals() {
     println!(
         "CHECK installed empty NTFS project main, reopened root and verified duplicate refusal"
     );
+}
+
+// A different active label must never authorize this writer. Exercise the
+// SQLite transaction directly, with a real root from the native import.
+fn lost_import_does_not_publish(
+    config: PersistenceConfig,
+    catalog: &HistoryCatalogConfig,
+    root: layerfs_content::ObjectId,
+) {
+    use layerfs_content::filesystem::{profile_id, scope_for_seed};
+    use layerfs_history::{
+        records::{GcIntent, GcIntentKind, GcScopeKind},
+        HistoryError, StackInitialization,
+    };
+    let opened =
+        SqliteHandles::open_writable(config, &catalog.binding_key, catalog.cursor_key).unwrap();
+    let history = &opened.history;
+    let stack = LayerStackId::from_authority([81; 16]);
+    let branch = BranchId::from_authority([82; 16]);
+    let name = HistoryName::new("unpublished").unwrap();
+    let request = StackInitialization {
+        stack,
+        name: name.clone(),
+        scope: scope_for_seed([53; 32]).object(),
+        profile: profile_id(),
+        genesis_root: root,
+        logical: 0,
+    };
+    let intent = |op| {
+        GcIntent::shared(
+            op,
+            GcIntentKind::Init,
+            GcScopeKind::Project,
+            stack.as_slice(),
+        )
+        .named(Some(name.as_str()), None)
+        .with_phase(Some("init"))
+        .owned(Some("windows-import"), Some("boot-test"))
+    };
+    let lost = [83; 16];
+    let peer = [84; 16];
+    history.gc_register(&intent(lost)).unwrap();
+    history.gc_release(&lost).unwrap();
+    history.gc_register(&intent(peer)).unwrap();
+    let result = history.initialize_project_with_holder(
+        &request,
+        branch,
+        HistoryName::new("main").unwrap(),
+        Some(lost),
+    );
+    assert!(
+        matches!(result, Err(HistoryError::Conflict("holder label is gone"))),
+        "{result:?}"
+    );
+    assert!(history.layer_stack(stack).unwrap().is_none());
+    assert!(history.layer_stack_name_taken(&name).unwrap().is_none());
+    let labels = history
+        .gc_intents(GcScopeKind::Project, stack.as_slice())
+        .unwrap();
+    assert_eq!(labels.len(), 1);
+    assert_eq!(labels[0].op_id, peer);
+    history.gc_release(&peer).unwrap();
+    println!("CHECK lost Init label refused, no project published, distinct holder unchanged");
 }

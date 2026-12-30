@@ -257,7 +257,8 @@ pub fn unmount(source: &str, ws: &str, confirm_unc_closed: bool) -> Outcome {
         } else {
             WindowsNfsStep::UnmountUnc(id)
         };
-        api.windows_nfs(token, step)
+        let ended = api
+            .windows_nfs(token, step)
             .map_err(|error| match &error.cause {
                 OperationCause::Remote(why)
                     if why.code == ControlCode::Busy && why.phase == "windows:dirty" =>
@@ -284,7 +285,14 @@ pub fn unmount(source: &str, ws: &str, confirm_unc_closed: bool) -> Outcome {
         Ok(SdkValue::map([
             ("outcome", SdkValue::text("unmounted")),
             ("unmounted", SdkValue::Bool(true)),
-            ("cleanup", SdkValue::text("NOT_CLEANED")),
+            (
+                "cleanup",
+                SdkValue::text(if ended.cleaned {
+                    "CLEANED"
+                } else {
+                    "NOT_CLEANED"
+                }),
+            ),
         ]))
     })
 }

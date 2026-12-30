@@ -15,6 +15,7 @@ fn offer(letter: Option<u8>) -> WindowsNfsReply {
             namespace: 4,
         },
         mount: 7,
+        cleaned: false,
         unmount_replies: None,
         endpoint: Some(WindowsNfsEndpoint {
             unc: false,

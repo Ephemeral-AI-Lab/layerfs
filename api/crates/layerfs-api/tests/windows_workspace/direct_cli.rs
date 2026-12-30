@@ -128,7 +128,7 @@ fn wait_for_idle() {
         );
         std::thread::sleep(Duration::from_millis(40));
     }
-    println!("CHECK standalone CLI released the service image and kept NOT_CLEANED overlay");
+    println!("CHECK standalone CLI released the service image");
 }
 
 fn refused_records(temp: &Path, view: &View<'_>) {
@@ -364,4 +364,45 @@ fn parallel_mounts_and_discarded_commit_output() {
     );
     assert_eq!(recovered.get_text("commit"), Some(head));
     println!("CHECK peer survived terminal discard, same attempt after both services exited");
+}
+
+#[test]
+#[ignore = "fresh private NTFS source, installed CLI and service, Client for NFS"]
+fn a_blocked_reclamation_does_not_undo_close_or_get_replayed() {
+    assert!(service_available());
+    let temp = new_root();
+    let (root, base) = provision(&temp);
+    let view = View::mount(&root, true);
+    assert_eq!(view.head, base);
+    view.write("unpublished.txt", b"owned by this Workspace");
+    view.drain("unpublished.txt");
+    let file = view
+        .records
+        .join("runtime")
+        .join(format!("{}.sqlite", view.namespace));
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(3)
+        .open(&file)
+        .unwrap();
+    let ended = view.run("unmount", &[], None);
+    assert_eq!(ended.get_text("outcome"), Some("unmounted"));
+    assert!(ended.get_bool("unmounted"));
+    assert_eq!(ended.get_text("cleanup"), Some("NOT_CLEANED"));
+    wait_for_idle();
+    let bytes = fs::read(&file).unwrap();
+    assert!(bytes.starts_with(b"SQLite format 3\0"));
+    assert_eq!(held.metadata().unwrap().len(), bytes.len() as u64);
+    drop(held);
+    // A new service cannot assume it owns a previous process's file.
+    let fresh = View::mount(&root, true);
+    assert_eq!(fresh.head, base);
+    assert!(!fresh.share.join("unpublished.txt").try_exists().unwrap());
+    assert!(fs::read(&file).unwrap() == bytes);
+    fresh.write("witness.txt", b"second Workspace");
+    fresh.drain("witness.txt");
+    fresh.unmount();
+    wait_for_idle();
+    assert!(fs::read(file).unwrap() == bytes);
+    println!("CHECK confirmed Close retained a blocked overlay without replay");
 }

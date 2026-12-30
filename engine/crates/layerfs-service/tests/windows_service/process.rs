@@ -247,6 +247,7 @@ fn private_control_validates_frames_and_redacts_the_export() {
         reply: Reply::WindowsNfs(WindowsNfsReply {
             token,
             mount: 2,
+            cleaned: false,
             unmount_replies: None,
             endpoint: Some(WindowsNfsEndpoint {
                 unc: false,
