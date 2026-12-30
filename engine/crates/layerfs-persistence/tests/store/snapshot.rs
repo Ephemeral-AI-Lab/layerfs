@@ -73,15 +73,7 @@ fn live_store_snapshot_opens_with_exactly_the_saved_state() {
     let before: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
     let kept = save(&storage, &before);
 
-    let mut reported = Vec::new();
-    let snapshot = handles
-        .snapshot_observed(&temp.join("copy"), &mut |done, total| {
-            reported.push((done, total))
-        })
-        .unwrap();
-    // the last report is the copy's own size, as both done and total
-    assert_eq!(reported.last(), Some(&(snapshot.bytes, snapshot.bytes)));
-    assert!(reported.iter().all(|(done, total)| done <= total));
+    let snapshot = handles.snapshot(&temp.join("copy")).unwrap();
     assert_eq!(snapshot.path, temp.join("copy"));
     assert_eq!(snapshot.profile, SqlitePersistenceProfile::Normal);
     assert_eq!(

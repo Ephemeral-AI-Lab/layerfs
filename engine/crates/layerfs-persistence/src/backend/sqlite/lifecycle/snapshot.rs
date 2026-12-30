@@ -10,8 +10,8 @@
 //! vacuum keeps, and `sqlite_sequence` is copied (rowid audit on #510).
 //! Page size, `auto_vacuum`, `user_version` and `application_id` carry over;
 //! the output is a rollback-journal file, so the copy is then switched to
-//! WAL, the mode every Store open requires. While the copy runs, the calling
-//! thread reports its growing size. A busy source is reported, never retried.
+//! WAL, the mode every Store open requires. The copy runs on the calling
+//! thread; a busy source is reported, never retried.
 use super::super::session::connection::{Session, SqlWork};
 use super::super::session::query;
 use super::super::session::rows;
@@ -20,11 +20,7 @@ use layerfs_storage::port::PersistenceError;
 use rusqlite::{Connection, OpenFlags};
 use std::cell::RefCell;
 use std::path::Path;
-use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
-
-/// How often the copy's size is reported while `VACUUM INTO` runs.
-const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 
 fn integer(c: &Connection, sql: &str, work: &RefCell<SqlWork>) -> Result<i64, PersistenceError> {
     Ok(query::run(c, sql, vec![], work)?
@@ -40,18 +36,14 @@ fn refused(error: impl std::fmt::Display) -> PersistenceError {
 }
 
 impl Session {
-    /// Copies this Store to `destination`, which must not exist. The file is
-    /// left closed with no sidecar, in WAL mode with the source's schema
-    /// version, ready for the sealed-Store install. On failure an incomplete
-    /// destination file may remain; it is the caller's to remove.
-    /// `progress(done, total)` is called with the bytes written so far and
-    /// an upper bound of the copy's size (the source's pages), then once
-    /// with the copy's final size as both.
-    pub(crate) fn snapshot(
-        &self,
-        destination: &Path,
-        progress: &mut dyn FnMut(u64, u64),
-    ) -> Result<SealedStore, PersistenceError> {
+    /// Copies this Store to `destination`, which must not exist, on the calling
+    /// thread. The file is left closed with no sidecar, in WAL mode with the
+    /// source's schema version, ready for the sealed-Store install. On failure
+    /// an incomplete destination file may remain; it is the caller's to remove.
+    /// A panic inside `VACUUM INTO` unwinds on the calling thread (there is no
+    /// helper thread, so neither thread-spawn `Capacity` nor join-panic
+    /// `Uncertain` applies).
+    pub(crate) fn snapshot(&self, destination: &Path) -> Result<SealedStore, PersistenceError> {
         // VACUUM INTO itself refuses an existing output file; this names it first
         if std::fs::symlink_metadata(destination).is_ok() {
             return Err(refused("the snapshot destination exists"));
@@ -76,35 +68,7 @@ impl Session {
             vec![],
             &work,
         )?;
-        let page_size = u64::try_from(integer(&source, "PRAGMA page_size", &work)?)
-            .map_err(|_| PersistenceError::Malformed)?;
-        let pages = u64::try_from(integer(&source, "PRAGMA page_count", &work)?)
-            .map_err(|_| PersistenceError::Malformed)?;
-        let bound = pages * page_size;
-        let (done, finished) = mpsc::channel::<()>();
-        let copied = std::thread::scope(|scope| -> Result<_, std::io::Error> {
-            // admitted before the copy starts: a thread the OS refuses copies
-            // nothing, and its connection closes with the closure
-            let copy = std::thread::Builder::new()
-                .name("layerfs-snapshot-copy".into())
-                .spawn_scoped(scope, move || {
-                    let result = source.execute("VACUUM INTO ?1", [&target]);
-                    let _ = done.send(());
-                    (source, result)
-                })?;
-            while let Err(RecvTimeoutError::Timeout) = finished.recv_timeout(PROGRESS_EVERY) {
-                let written = std::fs::metadata(destination).map_or(0, |m| m.len());
-                progress(written.min(bound), bound);
-            }
-            Ok(copy.join())
-        });
-        // A copy whose thread the OS refused wrote nothing; one that panicked
-        // may have written an unknown part
-        let (source, vacuumed) = match copied {
-            Ok(copied) => copied.map_err(|_| PersistenceError::Uncertain)?,
-            Err(_) => return Err(BackendError::Capacity.into()),
-        };
-        if let Err(error) = vacuumed {
+        if let Err(error) = source.execute("VACUUM INTO ?1", [&target]) {
             let message = error.to_string();
             return Err(match rows::error(error) {
                 BackendError::Busy => PersistenceError::Busy,
@@ -159,7 +123,6 @@ impl Session {
             }
         }
         let bytes = std::fs::metadata(destination).map_err(refused)?.len();
-        progress(bytes, bytes);
         Ok(SealedStore {
             path: destination.to_path_buf(),
             profile: self.profile.persistence,
