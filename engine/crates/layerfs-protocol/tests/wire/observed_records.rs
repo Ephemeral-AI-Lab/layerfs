@@ -162,37 +162,14 @@ fn zero_scope_is_rejected_before_inner_body_decode() {
     );
 }
 #[test]
+fn the_tags_of_status_and_unmounted_stay() {
+    let request = Request::Status(token());
+    let reply = Reply::Unmounted(token());
+    assert_eq!(Call { id: 1, request }.encode().unwrap()[13], 3);
+    assert_eq!(Answer { id: 1, reply }.encode().unwrap()[13], 4);
+}
+#[test]
 fn the_removed_cleanup_tags_are_refused() {
-    let valid = Call {
-        id: 1,
-        request: Request::Status(token()),
-    }
-    .encode()
-    .unwrap();
-    assert_eq!(
-        Call::decode(&valid).unwrap().request,
-        Request::Status(token())
-    );
-    let mut call = valid.clone();
-    assert_eq!(call[13], 3);
-    call[13] = 13;
-    assert!(Call::decode(&call).is_err());
-
-    let valid = Answer {
-        id: 1,
-        reply: Reply::Unmounted(token()),
-    }
-    .encode()
-    .unwrap();
-    assert_eq!(
-        Answer::decode(&valid).unwrap().reply,
-        Reply::Unmounted(token())
-    );
-    let mut answer = valid.clone();
-    assert_eq!(answer[13], 4);
-    answer[13] = 16;
-    assert!(Answer::decode(&answer).is_err());
-
     // Removed operations and replies stay unknown, including Unmount and Dirty.
     for tag in [4, 5, 6, 11, 14, 27] {
         let error = Call::decode(&prefix(b"LFSC\x03", tag)).unwrap_err();

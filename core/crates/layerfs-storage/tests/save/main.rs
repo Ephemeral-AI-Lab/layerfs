@@ -42,6 +42,7 @@ mod support;
 #[allow(dead_code)]
 #[path = "../support/take.rs"]
 mod take;
+mod trial_fault;
 mod trials_ahead;
 mod trials_and_waiting_records;
 mod unsettled_bases;

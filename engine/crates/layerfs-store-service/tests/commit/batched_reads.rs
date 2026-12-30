@@ -80,6 +80,8 @@ struct Measured {
     root: String,
 }
 
+// layerfs-project#471: a write asks first whether its own label is live, one
+// statement more.
 // Base (e11d8c8d0f), PostgreSQL writer round trips [construct, finish,
 // logical.count, bindings, total]: edits [803, 3, 263, 393, 1463], adds
 // [1421, 261, 200, 201, 2085], one [10, 4, 3, 0, 18]; SQLite statements:
@@ -102,7 +104,7 @@ struct Measured {
 const SQLITE: &[Pin] = &[
     Pin {
         scenario: "edits",
-        work: [[0, 91], [0, 2], [0, 0], [0, 0], [0, 111], [0, 1]],
+        work: [[0, 91], [0, 2], [0, 0], [0, 0], [0, 112], [0, 1]],
         wave: [0, 0],
         saved: [519, 0, 2, 38382],
         root: "9bc9a227567d0c246b1338f7e47ce57828917068926b918e1eae31253e07f533",
@@ -113,14 +115,14 @@ const SQLITE: &[Pin] = &[
         // logical count and the hints come from the construction, as on
         // PostgreSQL, and read nothing: 21 statements less. #469: 60 -> 61,
         // total 94 -> 95 without pre-Commit subdirs scans.
-        work: [[0, 61], [0, 10], [0, 0], [0, 0], [0, 95], [0, 0]],
+        work: [[0, 61], [0, 10], [0, 0], [0, 0], [0, 96], [0, 0]],
         wave: [0, 0],
         saved: [782, 0, 4, 51408],
         root: "35a3e3818cb191f289b83e80492d02d6b3d602688db0e0c106d2b7dfe439eeb4",
     },
     Pin {
         scenario: "one",
-        work: [[0, 26], [0, 5], [0, 0], [0, 0], [0, 45], [0, 0]],
+        work: [[0, 26], [0, 5], [0, 0], [0, 0], [0, 46], [0, 0]],
         wave: [0, 0],
         saved: [5, 0, 2, 573],
         root: "70ed856c5cc7ac85d11a4710a8abe1f6e2b81f9ad25c7c2158e2fa79c11204a8",

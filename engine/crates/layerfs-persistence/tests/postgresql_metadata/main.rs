@@ -4,7 +4,7 @@ mod chain_property;
 #[path = "../support/pg/chains.rs"]
 mod chains;
 #[allow(dead_code)]
-#[path = "../support/pg/fault_proxy.rs"]
+#[path = "../../../layerfs-store-service/tests/support/fault/proxy.rs"]
 mod fault_proxy;
 mod group_directory;
 mod joined_metadata;

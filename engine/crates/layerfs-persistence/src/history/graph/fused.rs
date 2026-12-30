@@ -52,6 +52,8 @@ impl From<HistoryError> for Fused {
 /// Makes a Workspace Commit in one write transaction on the writer session.
 pub struct Committer {
     engine: Engine,
+    /// The Committing Workspace's own label, read as a held catalog's is.
+    holder: Option<[u8; 16]>,
 }
 
 impl HistoryProvider {
@@ -62,11 +64,19 @@ impl HistoryProvider {
                 Engine::Sqlite(session) => Engine::Sqlite(session.clone()),
                 Engine::Postgres(session) => Engine::Postgres(session.clone()),
             },
+            holder: self.holder,
         }
     }
 }
 
 impl Committer {
+    /// This committer for a Workspace that registered the label `holder`.
+    #[must_use]
+    pub fn held_by(&self, holder: Option<[u8; 16]>) -> Self {
+        let engine = self.engine.clone();
+        Self { engine, holder }
+    }
+
     /// Publishes `tail` (a Save's held last publication, if any), records
     /// `hints` and makes the Commit `request` describes over its unmoved
     /// expected head, in one transaction. `stack` is the Branch's
@@ -129,10 +139,15 @@ impl Committer {
                     time_ms,
                 )?;
                 crate::backend::postgresql::history::fused::commit(
-                    session, tail, request, record, &blocks,
+                    session,
+                    tail,
+                    request,
+                    record,
+                    &blocks,
+                    self.holder,
                 )
             }
-            Engine::Sqlite(session) => sqlite(session, tail, request, hints),
+            Engine::Sqlite(session) => sqlite(session, tail, request, hints, self.holder),
         }
     }
 }
@@ -153,6 +168,7 @@ fn sqlite(
     tail: Option<&Publication>,
     request: &CommitRequest,
     hints: &[BindingHint],
+    holder: Option<[u8; 16]>,
 ) -> Result<CommitOutcome, Fused> {
     if let Some(batch) = tail {
         // SQLite's publication bound: the port's default (4 MiB).
@@ -176,7 +192,7 @@ fn sqlite(
                 return Ok((None, Completion::Rollback));
             }
         }
-        let history = Transaction::new(tx);
+        let history = Transaction::held(tx, holder);
         hints::record(&history, hints)?;
         match commit::commit_branch(&history, request) {
             Ok(outcome @ CommitOutcome::Committed { .. }) => {

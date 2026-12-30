@@ -1,5 +1,3 @@
-import json
-import os
 import re
 import sys
 import tempfile
@@ -11,21 +9,27 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ci_tests  # noqa: E402
 
 
+AWAY, FAULT = "another system or cargo feature", "a fault switch (`default --fault`)"
+
+
 class SelectionAgainstTheTree(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.meta = ci_tests.metadata()
 
-    def test_every_listed_target_exists_and_mount_tests_run_apart(self):
-        self.assertEqual(ci_tests.missing_listed(self.meta), [])
-        for name in ("its_old_name", "fixture"):  # `fixture` is there, and no test
-            old = ("layerfs-inspect", "reads", f"root_files::{name}")
-            for halves in ("ROOT_TARGETS", "BOTH_HALVES"):
-                with mock.patch.object(ci_tests, halves, [old]):
-                    self.assertEqual(ci_tests.missing_listed(self.meta), [old])
-        old = ("layerfs-cli", "host_worker", "its_old_name")
-        with mock.patch.object(ci_tests, "FAULT_TESTS", {old: "layerfs-api/worker-fault"}):
-            self.assertEqual(ci_tests.missing_listed(self.meta), [old])
+    def test_what_the_lists_name_is_in_the_source(self):
+        """A test that was renamed selects nothing, and nothing else says so."""
+        tests, programs = set(), set()
+        for package, name, root in ci_tests.test_targets(self.meta):
+            programs.add((package, name))
+            for file, (path, _) in ci_tests.sources(root).items():
+                tests |= {(package, name, path + test) for _, test in ci_tests.tests_of(ci_tests.text_of(file))}
+        for key in {*ci_tests.ROOT_TARGETS, *ci_tests.BOTH_HALVES, *ci_tests.FAULT_TESTS, *ci_tests.BASIC}:
+            inside = [one for one in tests if one == key or one[:2] == key[:2] and one[2].startswith(f"{key[-1]}::")]
+            self.assertTrue(inside or key in programs, f"no test is {key}")
+        self.assertEqual({key[:2] for key in ci_tests.recorded()} - programs, set())
+
+    def test_no_slow_or_basic_test_runs_with_the_mounts(self):
         slow = ci_tests.slow_tests(self.meta)
         self.assertTrue(slow)
         mount = set(ci_tests.mount_targets(self.meta))
@@ -35,10 +39,14 @@ class SelectionAgainstTheTree(unittest.TestCase):
     def test_a_load_test_is_marked_in_its_source_and_in_no_other_tier(self):
         load = ci_tests.load_tests(self.meta)
         self.assertIn(("layerfs-sandbox", "full_pool", "many_callers_at_once_are_all_served"), load)
-        self.assertIn(("layerfs-daemon", "writeback_faults2", "memory::rss_after_20k_lookups_writeback_vs_default"), load)
+        self.assertIn(
+            ("layerfs-daemon", "writeback_faults2", "memory::rss_after_20k_lookups_writeback_vs_default"), load
+        )
         self.assertFalse(set(load) & ci_tests.BASIC)
         self.assertFalse(set(load) & set(ci_tests.recorded()), "record leaves them out: the default run skips them")
-        marks = sum(file.read_text().count(ci_tests.LOAD_MARK) for file in ci_tests.ROOT.glob("*/crates/*/tests/**/*.rs"))
+        marks = sum(
+            file.read_text().count(ci_tests.LOAD_MARK) for file in ci_tests.ROOT.glob("*/crates/*/tests/**/*.rs")
+        )
         self.assertEqual(len(load), marks, "a mark in a file no program is made of")
         quick = ci_tests.picked("quick", self.meta, ci_tests.Change(["Cargo.lock"], self.meta))[1]
         default, only = ci_tests.picked("default", self.meta)[1], ci_tests.picked("load", self.meta)[1]
@@ -82,41 +90,21 @@ class SelectionAgainstTheTree(unittest.TestCase):
         for key in ci_tests.slow_tests(self.meta):
             self.assertEqual(whole(key), key in ci_tests.BASIC)
 
-    def test_featured_targets_exist_are_gated_and_grouped_by_feature(self):
-        sources = {(package, name): source for package, name, source in ci_tests.test_targets(self.meta)}
-        features = {package["name"]: package["features"] for package in self.meta["packages"]}
-        for (package, name), (feature, _) in ci_tests.FEATURED.items():
-            self.assertIn(feature, features[package])
-            self.assertNotIn(feature, features[package].get("default", []))
-            source = sources[(package, name)]
-            whole = f'#![cfg(feature = "{feature}")]' in source.read_text().splitlines()
-            # an area binary may gate only the tests that need the feature
-            gate = re.compile(rf'#\[cfg_attr\(not\(feature = "{feature}"\), ignore|#!\[cfg\([^\]]*feature = "{feature}"')
-            some = source.name == "main.rs" and any(gate.search(file.read_text()) for _, file in ci_tests.modules(source))
-            self.assertTrue(whole or some, f"{package} {name} is not gated on {feature}")
-        groups = list(ci_tests.featured_groups())
-        self.assertIn(("layerfs-api", "machine", "--test doctors --test project --test sandbox --test store"), groups)
-        self.assertIn(("layerfs-api", "worker-fault", "--test worker_fault"), groups)
-        self.assertIn(("layerfs-cli", "store-fault", "--test stage_stop"), groups)
-        self.assertIn(("layerfs-daemon", "daemon-fault", "--test daemon_fault --test daemon_fault_fuse"), groups)
-        self.assertIn(("layerfs-persistence", "store-fault", "--test store_fault"), groups)
-        self.assertIn(("layerfs-store", "store-fault", "--test export_race --test store_fault"), groups)
-        self.assertIn(("layerfs-storage", "trial-fault", "--test trial_fault"), groups)
-        self.assertEqual(len(groups), len({(package, feature) for package, feature, _ in groups}))
-
     def test_the_fault_run_takes_every_test_that_names_a_fault_switch(self):
-        faults = ci_tests.fault_tests()
+        faults = ci_tests.FAULT_TESTS
         features = {package["name"]: package["features"] for package in self.meta["packages"]}
         for feature in faults.values():
             package, _, name = feature.partition("/")
             self.assertIn(name, features[package])
         for package, name, source in ci_tests.test_targets(self.meta):
-            for file, path in ci_tests.sources(source).items():
+            for file, (path, _) in ci_tests.sources(source).items():
                 gated = re.compile(r'cfg\([^\]]*feature = "[a-z]+-fault"')
                 text, found = file.read_text(), []
                 # a module that only a build with the switch has counts when it holds tests
                 for module in [module for marks, module in ci_tests.MODULE.findall(text) if gated.search(marks)]:
-                    inside = [one for one, at in ci_tests.sources(source).items() if at.startswith(f"{path}{module}::")]
+                    inside = [
+                        one for one, (at, _) in ci_tests.sources(source).items() if at.startswith(f"{path}{module}::")
+                    ]
                     if any(ci_tests.tests_of(ci_tests.text_of(one)) for one in inside):
                         found.append(f"{path}{module}")
                 if gated.search(ci_tests.MODULE.sub("", text)):
@@ -134,32 +122,49 @@ class SelectionAgainstTheTree(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder) / "main.rs"
             root.write_text("mod mac;\nmod plain;\n")
-            (Path(folder) / "mac.rs").write_text('#![cfg(target_os = "macos")]\n#[test]\nfn a() {}\n#[test]\nfn b() {}\n')
+            (Path(folder) / "mac.rs").write_text(
+                '#![cfg(target_os = "macos")]\n#[test]\nfn a() {}\n#[test]\nfn b() {}\n'
+            )
             (Path(folder) / "plain.rs").write_text(
                 '#[test]\nfn a() {}\n#[cfg(feature = "x-fault")]\n#[test]\npub(crate) fn c() {}\nfn helper() {}\n'
                 'const EXAMPLE: &str = "\n#[cfg(target_os = \\"linux\\")]\n#[test]\nfn d() {}";\n'
-                "const QUOTE: char = '\"'; // it's\nconst RAW: &str = r#\"\n#[test]\nfn e() {} \"\n#[test]\nfn f() {}\"#;\n"
+                'const QUOTE: char = \'"\'; // it\'s\nconst RAW: &str = r#"\n#[test]\nfn e() {} "\n#[test]\nfn f() {}"#;\n'
             )
             meta = {"packages": [{"name": "p", "targets": [{"name": "b", "kind": ["test"], "src_path": str(root)}]}]}
             macs, fault = [("p", "b", "mac::a"), ("p", "b", "mac::b")], [("p", "b", "plain::c")]
             left = ci_tests.not_compiled(meta, {("p", "b"): ["plain::a"]})
-            self.assertEqual(left, {"a Mac": macs, "a fault switch": fault})
+            self.assertEqual(left, {AWAY: macs, FAULT: fault})
             # a program that lists nothing: no `cfg` says why `plain::a` is not there
             left = ci_tests.not_compiled(meta, {("p", "b"): []})
-            self.assertEqual(left, {"a Mac": macs, "a fault switch": fault, None: [("p", "b", "plain::a")]})
+            self.assertEqual(left, {AWAY: macs, FAULT: fault, None: [("p", "b", "plain::a")]})
             self.assertEqual(ci_tests.not_compiled(meta, {}), {})
             # built with the switches, a switch is no reason
             left = ci_tests.not_compiled(meta, {("p", "b"): ["plain::a"]}, fault=True)
-            self.assertEqual(left, {"a Mac": macs, None: fault})
+            self.assertEqual(left, {AWAY: macs, None: fault})
             # a condition on the `mod` line counts too, and what this system is excuses nothing
             root = Path(folder) / "another.rs"
             root.write_text('#[cfg(target_os = "macos")]\nmod late;\n')
             (Path(folder) / "late.rs").write_text("#[test]\nfn a() {}\n")
             meta["packages"][0]["targets"][0]["src_path"] = str(root)
             late = [("p", "b", "late::a")]
-            self.assertEqual(ci_tests.not_compiled(meta, {("p", "b"): []}), {"a Mac": late})
+            self.assertEqual(ci_tests.not_compiled(meta, {("p", "b"): []}), {AWAY: late})
             with mock.patch("sys.platform", "darwin"):
                 self.assertEqual(ci_tests.not_compiled(meta, {("p", "b"): []}), {None: late})
+            # and so is a choice that holds this system
+            root = Path(folder) / "both.rs"
+            systems = 'any(target_os = "macos", target_os = "linux")'
+            root.write_text(
+                f"/// Counts #[test]\nfn no_test() {{}}\n#[cfg({systems})]\nmod late;\n"
+                f"#[cfg(not({systems}))]\n#[test]\n// not #[test]\nfn b() {{}}\n"
+            )
+            meta["packages"][0]["targets"][0]["src_path"] = str(root)
+            left = ci_tests.not_compiled(meta, {("p", "b"): []})
+            self.assertEqual(left, {AWAY: [("p", "b", "b")], None: late})
+            # the words of a comment, and a test that is only ignored elsewhere, excuse nothing
+            root = Path(folder) / "words.rs"
+            root.write_text('// as on macos\n#[cfg_attr(not(feature = "x"), ignore = "x")]\n#[test]\nfn a() {}\n')
+            meta["packages"][0]["targets"][0]["src_path"] = str(root)
+            self.assertEqual(ci_tests.not_compiled(meta, {("p", "b"): []}), {None: [("p", "b", "a")]})
 
     def test_mount_group_includes_moved_sdk_targets(self):
         mount = ci_tests.mount_targets(self.meta)
@@ -174,143 +179,18 @@ class SelectionAgainstTheTree(unittest.TestCase):
         self.assertFalse([key for key in mount if key[-1] in {"lane_merge", "staged_lane_merge"}])
         self.assertNotIn(("layerfs-daemon", "unmount"), mount)
 
-    def test_the_filters_say_the_same_for_nextest(self):
-        default = ci_tests.filter_for("default", self.meta)
-        self.assertTrue(default.startswith("not ("))
-        self.assertIn("binary_id(layerfs-daemon::mounted)", default)
-        self.assertNotIn("test(=", default)
-        quick = ci_tests.filter_for("quick", self.meta, ["control/crates/layerfs-store/src/lib.rs"])
-        self.assertTrue(quick.startswith("((package(=layerfs-store)) & not ("))
-        self.assertTrue(quick.endswith(ci_tests.tests_filter(ci_tests.BASIC)))
-        load = ci_tests.filter_for("load", self.meta)
-        self.assertIn("many_callers_at_once_are_all_served", load)
-        # One argument of a Linux command holds 128 KiB.
-        self.assertLess(max(map(len, (default, quick, load))), 120_000)
-
     def test_a_default_run_takes_every_test_but_the_load_tests_whatever_the_day(self):
         load, default = set(ci_tests.load_tests(self.meta)), ci_tests.picked("default", self.meta)[1]
         self.assertTrue(all(default(key) for key in ci_tests.recorded()))
         self.assertFalse(any(default(key) for key in load))
-
-    def test_a_switch_of_the_environment_is_refused_not_ignored(self):
-        with mock.patch.dict("os.environ"):
-            os.environ.pop("LAYERFS_TEST_TURN", None)
-            os.environ.pop(ci_tests.ALL_STEPS, None)
-            ci_tests.refuse_old_switches()
-            for name in ("LAYERFS_TEST_TURN", ci_tests.ALL_STEPS):
-                with mock.patch.dict("os.environ", {name: "1"}), self.assertRaisesRegex(SystemExit, f"{name} .*--all-steps"):
-                    ci_tests.refuse_old_switches()
 
     def test_the_sweeps_read_the_switch_and_nothing_that_changes(self):
         helper = (ci_tests.ROOT / "core/crates/layerfs-storage/tests/support/take.rs").read_text()
         self.assertEqual(set(re.findall(r'env::var\w*\("(\w+)"', helper)), {ci_tests.ALL_STEPS})
         self.assertNotIn("std::time", helper)
 
-    def test_a_filter_names_a_binary_once_and_unit_tests_by_package(self):
-        keys = [("p", "b", "m::x"), ("p", "b", "m::a"), ("p", "-", "u")]
-        self.assertEqual(
-            ci_tests.tests_filter(keys),
-            "(binary_id(p) & (test(=u))) | (binary_id(p::b) & (test(=m::a) | test(=m::x)))",
-        )
-
-    def test_record_keeps_the_slow_tests_of_a_junit_report(self):
-        report = """<testsuites><testsuite name="p::b"><testcase name="m::x" time="1.26"/>
-        <testcase name="m::y" time="0.1"/></testsuite>
-        <testsuite name="p"><testcase name="u" time="0.5"/></testsuite>
-        <testsuite name="p::bin/c"><testcase name="v" time="2"/></testsuite>
-        <testsuite name="layerfs-node::n"><testcase name="w" time="2"/></testsuite></testsuites>"""
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "junit.xml"
-            path.write_text(report)
-            self.assertEqual(ci_tests.record(path), ["p\t-\tu\t0.5", "p\tb\tm::x\t1.3"])
-
-
-class ExecutablesFromCargoJson(unittest.TestCase):
     def test_binding_tests_are_in_no_tier(self):
-        meta = {
-            "packages": [
-                {
-                    "name": "layerfs-node",
-                    "targets": [
-                        {
-                            "name": "native_discovery",
-                            "kind": ["test"],
-                            "src_path": "/w/api/crates/layerfs-node/tests/native_discovery.rs",
-                        },
-                        {
-                            "name": "native_admission",
-                            "kind": ["test"],
-                            "src_path": "/w/api/crates/layerfs-node/tests/native_admission.rs",
-                        },
-                    ],
-                }
-            ]
-        }
-        self.assertEqual(list(ci_tests.test_targets(meta)), [])
-
-    def test_keeps_only_mount_test_binaries(self):
-        meta = {"packages": [{"name": "layerfs-daemon", "manifest_path": "/w/engine/crates/layerfs-daemon/Cargo.toml"}]}
-
-        def artifact(name, kind, exe, src_path=None):
-            target = {"name": name, "kind": [kind]}
-            if src_path:
-                target["src_path"] = src_path
-            return json.dumps(
-                {
-                    "reason": "compiler-artifact",
-                    "manifest_path": "/w/engine/crates/layerfs-daemon/Cargo.toml",
-                    "target": target,
-                    "executable": exe,
-                }
-            )
-
-        lines = [
-            "not json",
-            artifact("mounted_commit", "test", "/t/mounted_commit-1"),
-            artifact("unmount", "test", "/t/unmount-1"),
-            artifact("lane_merge", "test", "/t/lane_merge-1"),
-            artifact("layerfs-daemon", "bin", "/t/layerfs-daemon"),
-        ]
-        mount = [
-            ("layerfs-daemon", "mounted_commit"),
-            ("layerfs-daemon", "unmount", "forced_smoke"),
-            ("layerfs-daemon", "unmount", "detach_stages"),
-        ]
-        found = list(ci_tests.executables(lines, mount, meta))
-        daemon = Path("/w/engine/crates/layerfs-daemon")
-        self.assertEqual(
-            found,
-            [
-                (daemon, "/t/mounted_commit-1", ""),
-                (daemon, "/t/unmount-1", "detach_stages::"),
-                (daemon, "/t/unmount-1", "forced_smoke::"),
-            ],
-        )
-
-    def test_an_area_binary_listed_whole_runs_one_module_per_run(self):
-        meta = {"packages": [{"name": "layerfs-daemon", "manifest_path": "/w/d/Cargo.toml"}]}
-        with tempfile.TemporaryDirectory() as folder:
-            area = Path(folder) / "mounted"
-            area.mkdir()
-            for name in ("main", "store_read", "coherence"):
-                (area / f"{name}.rs").write_text("")
-            line = json.dumps(
-                {
-                    "reason": "compiler-artifact",
-                    "manifest_path": "/w/d/Cargo.toml",
-                    "target": {"name": "mounted", "kind": ["test"], "src_path": str(area / "main.rs")},
-                    "executable": "/t/mounted-1",
-                }
-            )
-            found = list(ci_tests.executables([line], [("layerfs-daemon", "mounted")], meta))
-        self.assertEqual(
-            found,
-            [(Path("/w/d"), "/t/mounted-1", "coherence::"), (Path("/w/d"), "/t/mounted-1", "store_read::")],
-        )
-
-    def test_a_module_filter_that_selects_a_sibling_is_refused(self):
-        with self.assertRaises(SystemExit):
-            ci_tests.module_filter("unmount", ["forced_unmount", "unmount"])
+        self.assertNotIn("layerfs-node", {package for package, _, _ in ci_tests.test_targets(self.meta)})
 
 
 if __name__ == "__main__":

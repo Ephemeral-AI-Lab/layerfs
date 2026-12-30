@@ -3,8 +3,7 @@
 
   test_container.py default              before a merge: without mounts, with mounts, and
                                          the fault switches when the change reaches them
-  test_container.py default --all-steps  the same with every step of the long tests; no
-                                         merge asks for it
+  test_container.py default --all-steps  the same with every step of the long tests
   test_container.py quick                after an edit
   test_container.py default --mount      only the tests that mount
   test_container.py load --jobs 2
@@ -20,19 +19,6 @@ of its parts.
   --name NAME   a second run beside another one: its own containers, and its own build in
                 the volume layerfs-test_NAME-work
   --keep        leave the containers, to look into a failure; the next run replaces them
-
-What it sets up, and what goes wrong without it:
-
-  a first process that reaps         a test that waits until a process is gone fails
-  builds and temporary files on      SQLite refuses the container's own file system
-    a volume
-  an ordinary user, and root only    LayerFS refuses to serve a mount as root, and root can
-    for the tests that mount         write where a test expects a refusal
-  as many build jobs as there is     Docker kills a compiler
-    free memory for
-  loop devices                       the full-disk tests skip themselves
-  one database for each worker,      tests take each other's locks, or meet what a stopped
-    made anew for each run           run left
 """
 
 import argparse
@@ -55,7 +41,8 @@ LABEL = "layerfs.test-container"
 USER = "1000:1000"
 POSTGRES = "postgres:17@sha256:ff87138949ad9a46f32ff23bd6852b52ce024a13dffe9b4087be98292cdd3b4f"  # 17.11
 # as tools/run_tests.py asks for it
-SETTINGS = ("max_connections=300", "fsync=off", "max_wal_size=128MB", "min_wal_size=32MB", "shared_preload_libraries=pg_stat_statements")
+SETTINGS = ["max_connections=300", "fsync=off", "max_wal_size=128MB", "min_wal_size=32MB"]
+SETTINGS += ["shared_preload_libraries=pg_stat_statements"]
 # without a password only for the container of the tests, whose address it is given
 LOGINS = "local all all trust\nhost all postgres {0}/32 trust\nhost all all all scram-sha-256\nhost replication all {0}/32 trust\n"
 EXTENSIONS = ("amcheck", "pgstattuple", "pg_stat_statements")
@@ -71,7 +58,9 @@ def said(*words, **more):
 
 def tree(root):
     """The files of the tree: as git knows them, or without git all but build output."""
-    done = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "-co", "--exclude-standard"], capture_output=True, text=True)
+    done = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "-z", "-co", "--exclude-standard"], capture_output=True, text=True
+    )
     if done.returncode == 0 and done.stdout:
         found = {root / name for name in done.stdout.split("\0") if name}
     else:
@@ -99,7 +88,10 @@ def take(source, root):
     new, changed = {}, 0
     with tarfile.open(fileobj=source, mode="r|") as sent:
         for item in sent:
-            new[root / item.name] = (item.mode & 0o777, item.linkname if item.issym() else sent.extractfile(item).read())
+            new[root / item.name] = (
+                item.mode & 0o777,
+                item.linkname if item.issym() else sent.extractfile(item).read(),
+            )
     # first what goes, also a file where a folder comes and the reverse
     for at, folders, names in os.walk(root, topdown=False):
         for path in (Path(at, name) for name in names + folders):
@@ -145,7 +137,7 @@ def volume(name):
     if subprocess.run(["docker", "volume", "inspect", work], capture_output=True).returncode:
         docker("volume", "create", "--label", f"{LABEL}={name}", work, stdout=subprocess.DEVNULL)
     elif said("volume", "inspect", work, "--format", f'{{{{index .Labels "{LABEL}"}}}}') != name:
-        raise SystemExit(f"the volume {work} is not one that this command made: remove it yourself, or use another `--name`")
+        raise SystemExit(f"the volume {work} is not one that this command made: remove it, or use another `--name`")
     return work
 
 
@@ -176,7 +168,8 @@ def database(name):
 
 def sql(name, base, lines):
     words = ["exec", "-i", f"{name}-pg", "psql", "-qX", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", base]
-    docker(*words, input="\n".join(["set client_min_messages = warning;", *lines]), text=True, stdout=subprocess.DEVNULL)
+    text = "\n".join(["set client_min_messages = warning;", *lines])
+    docker(*words, input=text, text=True, stdout=subprocess.DEVNULL)
 
 
 def start(name):
@@ -184,7 +177,8 @@ def start(name):
     built = image()
     remove(name)
     work = volume(name)
-    # `--init`: a first process that reaps what tests leave. No network of its own: the
+    # `--init`: a first process that reaps what tests leave, for some wait until it is gone.
+    # A volume: SQLite refuses the container's own file system. No network of its own: the
     # resolver there is on the loopback, which a Sandbox refuses.
     docker(
         *("run", "-d", "--init", "--privileged", "--cgroupns", "private", "--name", name, "--label", f"{LABEL}={name}"),
@@ -192,7 +186,7 @@ def start(name):
         stdout=subprocess.DEVNULL,
     )
     # what root built for the tests that mount goes back to the ordinary user here, so
-    # also after a run that was stopped
+    # also after a run that was stopped. The full-disk tests need the loop devices.
     ready = (
         "mkdir -p /work/src /work/cargo /work/target/tmp /work/home /work/tmp; rm -rf /work/tmp/*; "
         f"find /work -xdev -uid 0 -exec chown -h {USER} {{}} +; chmod 1777 /work/tmp /work/target/tmp; "
@@ -211,7 +205,8 @@ def fill(name):
     docker("exec", name, "chmod", "644", "/opt/test_container.py")
     code = "import sys; sys.path.insert(0, '/opt'); from test_container import *; "
     code += "print(take(sys.stdin.buffer, Path('/work/src')), 'files are new or changed')"
-    with subprocess.Popen(["docker", "exec", "-i", "-u", USER, name, "python3", "-B", "-c", code], stdin=subprocess.PIPE) as into:
+    words = ["docker", "exec", "-i", "-u", USER, name, "python3", "-B", "-c", code]
+    with subprocess.Popen(words, stdin=subprocess.PIPE) as into:
         send(ROOT, into.stdin)
     if into.returncode:
         raise SystemExit("the tree did not reach the container")
@@ -223,16 +218,18 @@ def build_jobs(meminfo):
     return max(1, min(os.cpu_count() or 1, free // 2_000_000))
 
 
-def half(name, url, tier, jobs, mount, changed, fault=False, all_steps=False):
-    """One run of the runner: as an ordinary user, or as root for the tests that mount."""
-    sql(name, "postgres", [f"drop database if exists lfs_test_{n} with (force);\ncreate database lfs_test_{n};" for n in range(64)])
-    words = ["exec", "-i", "-u", "0:0" if mount else USER, "-e", f"LAYERFS_TEST_POSTGRES_URL={url}", "-e", "LAYERFS_TEST_EXPECT_AMCHECK=1"]
-    # one test closes the firewall for a moment: this one is the container's own
-    words += ["-e", "LAYERFS_TEST_NETWORK_ALONE=1"] if mount else []
-    words += ["-e", f"CARGO_BUILD_JOBS={os.environ.get('CARGO_BUILD_JOBS') or build_jobs(said('exec', name, 'cat', '/proc/meminfo'))}"]
-    words += [name, "python3", "-B", "tools/run_tests.py", tier]
-    words += [*(["--jobs", str(jobs)] if jobs else []), *(["--mount"] if mount else []), *(["--fault"] if fault else [])]
-    words += ["--all-steps"] if all_steps else []
+def part(name, url, tier, switches, changed):
+    """One run of the runner: as root for the tests that mount, and else not, for root can write
+    where a test expects a refusal. The databases are new: a stopped run leaves things in them."""
+    fresh = "drop database if exists lfs_test_{0} with (force);\ncreate database lfs_test_{0};"
+    sql(name, "postgres", [fresh.format(n) for n in range(64)])
+    jobs = os.environ.get("CARGO_BUILD_JOBS") or build_jobs(said("exec", name, "cat", "/proc/meminfo"))
+    env = [f"LAYERFS_TEST_POSTGRES_URL={url}", "LAYERFS_TEST_EXPECT_AMCHECK=1", f"CARGO_BUILD_JOBS={jobs}"]
+    if "--mount" in switches:  # one test closes the firewall for a moment: this one is the container's own
+        env.append("LAYERFS_TEST_NETWORK_ALONE=1")
+    words = ["exec", "-i", "-u", "0:0" if "--mount" in switches else USER]
+    words += [word for one in env for word in ("-e", one)]
+    words += [name, "python3", "-B", "tools/run_tests.py", tier, *switches]
     words += [] if changed is None else ["--changed", "-"]
     return subprocess.run(["docker", *words], input=changed or "", text=True).returncode
 
@@ -257,10 +254,6 @@ def worst(codes):
     return 1 if set(codes) - {0, 2} else max(codes, default=1)
 
 
-def title(mount, fault):
-    return ("the fault switches, " if fault else "") + ("the tests that mount" if mount else "without mounts")
-
-
 def main(given=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("tier", choices=["quick", "default", "load"])
@@ -277,11 +270,8 @@ def main(given=None):
         parser.error("--jobs is 1 to 64: there are 64 databases")
     name = f"layerfs-test_{args.name}" if args.name else "layerfs-test"
 
-    import ci_tests  # here: the container has this file alone
+    import run_tests  # here: the container has this file alone
 
-    import run_tests
-
-    ci_tests.refuse_old_switches()
     changed = None
     try:  # git is here, not in the container
         if args.tier != "load":
@@ -293,19 +283,23 @@ def main(given=None):
 
     lock = locked(name)
     # each ends in `finally`, not only Ctrl-C; one that is ignored (nohup) stays so
-    stops = [stop for stop in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP) if signal.getsignal(stop) != signal.SIG_IGN]
+    stops = [
+        stop for stop in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP) if signal.getsignal(stop) != signal.SIG_IGN
+    ]
     for stop in stops:
         signal.signal(stop, lambda number, _: sys.exit(128 + number))
+    given = [f"--jobs={args.jobs}"] * bool(args.jobs) + ["--all-steps"] * args.all_steps
     codes = {}
     try:
         url = start(name)
         fill(name)
-        for fault in [False, True] if args.tier == "default" else [False]:
-            for mount in [True] if args.mount else [False, True]:
-                print(f"\n== {args.tier}, {title(mount, fault)}", flush=True)
+        for fault in [[], ["--fault"]] if args.tier == "default" else [[]]:
+            for mount in [["--mount"]] if args.mount else [[], ["--mount"]]:
+                title = " ".join([args.tier, *fault, *(mount or ["without --mount"])])
+                print(f"\n== {title}", flush=True)
                 # a default run takes every test, whatever changed
                 named = changed if fault or args.tier == "quick" else None
-                codes[mount, fault] = half(name, url, args.tier, args.jobs, mount, named, fault, args.all_steps)
+                codes[title] = part(name, url, args.tier, [*given, *fault, *mount], named)
     finally:
         for stop in stops:
             signal.signal(stop, signal.SIG_IGN)
@@ -315,10 +309,10 @@ def main(given=None):
             remove(name)
         os.close(lock)
     print()
-    ran = f"{args.tier} --all-steps" if args.all_steps else args.tier
-    for (mount, fault), code in codes.items():
-        print(f"{ran}, {title(mount, fault)}: {run_tests.VERDICT[worst([code])]}")
-    print(f"{ran}{' --mount' if args.mount else ''}: {run_tests.VERDICT[worst(codes.values())]}")
+    for title, code in codes.items():
+        print(f"{title}: {run_tests.VERDICT[worst([code])]}")
+    ran = args.tier + " --all-steps" * args.all_steps + " --mount" * args.mount
+    print(f"{ran}: {run_tests.VERDICT[worst(codes.values())]}")
     return worst(codes.values())
 
 

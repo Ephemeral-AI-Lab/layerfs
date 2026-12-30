@@ -248,11 +248,14 @@ impl Session {
         answer
     }
 
-    fn pipeline_turn<T>(
+    /// One turn of one flight. `bounded`: statements not yet prepared are
+    /// prepared under `lock_timeout`, in a read transaction of the same round
+    /// trip, as parsing one waits for a lock on a table it names.
+    pub(crate) fn pipeline_turn<T>(
         &self,
         requests: &[Request<'_>],
         nested: bool,
-        scoped: bool,
+        bounded: bool,
         release: Option<&str>,
         judge: impl FnOnce(Vec<Result<Reply, Refusal>>, bool) -> (T, bool),
     ) -> Result<T, BackendError> {
@@ -266,7 +269,7 @@ impl Session {
         let mut guard = self.state.lock().map_err(|_| BackendError::Unknown)?;
         let state: &mut State = &mut guard;
         self.ready(state, turn.nested)?;
-        let begin = scoped.then(|| self.settings.read_begin());
+        let begin = bounded.then(|| self.settings.bounded_read_begin());
         self.flight(state, requests, begin.as_deref(), release, judge)
     }
 
@@ -700,6 +703,7 @@ impl Session {
     /// or the message does not fit the parallel byte budget.
     pub(crate) fn pipeline_on_upload<T>(
         &self,
+        bounded: bool,
         requests: &[Request<'_>],
         release: &str,
         judge: impl FnOnce(Vec<Result<Reply, Refusal>>, bool) -> (T, bool),
@@ -713,7 +717,7 @@ impl Session {
             .map(|s| s.quarantined || s.client.is_closed())
             .unwrap_or(false)
         {
-            return self.pipeline_judged(requests, release, judge);
+            return self.pipeline_turn(requests, false, bounded, Some(release), judge);
         }
         let bytes = requests
             .iter()
@@ -724,17 +728,17 @@ impl Session {
             .sum();
         // Past the parallel byte budget the message waits for the writer.
         let Some(claim) = super::publication::ParallelBytes::claim(bytes) else {
-            return self.pipeline_judged(requests, release, judge);
+            return self.pipeline_turn(requests, false, bounded, Some(release), judge);
         };
         let lease = match self.publication_lease() {
             Ok(Some(lease)) => lease,
             Ok(None) | Err(_) => {
                 drop(claim);
-                return self.pipeline_judged(requests, release, judge);
+                return self.pipeline_turn(requests, false, bounded, Some(release), judge);
             }
         };
         let peer = lease.session();
-        let res = peer.pipeline_judged(requests, release, judge);
+        let res = peer.pipeline_turn(requests, false, bounded, Some(release), judge);
         if let Ok(mut peer_state) = peer.state.lock() {
             if !peer_state.lost.is_empty() {
                 if let Ok(mut main) = self.state.lock() {

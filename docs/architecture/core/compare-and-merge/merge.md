@@ -285,6 +285,29 @@ existing inode formats. With `/.lww` rules, the restamp of files ours
 changed reads the base→ours, ours→result and base→theirs inode differences
 in one serial order and looks no serial up. [Timestamp construction](../../../../core/crates/layerfs-content/src/merge/branch_time.rs)
 
+What the pass asks the Store for follows windows, not single files and
+folders:
+
+- **Changed files**, 256 at a time. Two whole-file objects differ exactly
+  when their roots do, so one demand for the recorded lengths decides them
+  and their contents are not read; the small states of chunked files are read
+  in one more. Two chunked files of the same length still read their extents
+  one file at a time.
+- **Changed folders**, up to 128 at a time: their old and new listings, then
+  what the names bound to other inodes hold, 256 names at a time. A file that
+  replaces another at a name does not show in the inode of either, so these
+  names are compared too. A folder of more than one page is read alone.
+  At most 1,024 folders and 4,096 names, plus one round, are kept read ahead;
+  at that limit a round reads only folders needed before all that is kept, and
+  gives up as much of what is needed last. Folders with the same two listings
+  are read together.
+- **Not together:** metadata in a tree of its own, as extended attributes need,
+  is read file by file where a time is taken or set.
+
+Only the reads are ahead: the folders are decided one by one, the last
+deferred first, because an inode met under two folders keeps the later
+decision. [Replaced names](../../../../core/crates/layerfs-content/src/merge/replaced.rs)
+
 The stamp is the caller's wall clock, advanced past any later time a
 changed file already holds, never a time derived from the sides: output
 built after both heads were saved (a target kept in another Branch or
@@ -332,10 +355,9 @@ the live view and the Commit hold the same ones.
 | Merged by a `file` call: content the head already holds | the head's time, so a later `--unchanged-since` does not see it as changed |
 | Folders | as merged |
 
-Two whole-file objects differ exactly when their roots do, so the Store's
-recorded lengths, asked for once per 512 changed files, leave only chunked
-files to compare by payload. In the lane no payload is read:
-a file is taken as changed when its root is. Only with `/.lww` rules are the
+Contents and replaced names are read together as for a
+[Branch merge](#branch-merge-timestamps), the changed files 512 at a time.
+In the lane no payload is read: a file is taken as changed when its root is. Only with `/.lww` rules are the
 changed files named: from recorded bindings, one catalogue lookup per 512 files
 and one per folder level not named before, each name then checked in its
 folder's listing. A file whose names are not all recorded, such as one

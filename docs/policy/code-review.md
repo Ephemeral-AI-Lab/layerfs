@@ -61,7 +61,7 @@ The owner approves a PR, at any tier, in the following cases.
 - falls in the `risk:format`, `risk:store`, `risk:delete` or `risk:security` set;
 - changes an owner-only path: every `AGENTS.md`, `docs/policy/**` (the
   measurement workflow, benchmark rules, release and documentation policies
-  among them), `.config/nextest.toml`, or a guard
+  among them), or a guard
   tool (`tools/{check_product_boundary,production_loc,ci_tests,run_tests}.py`);
 - adds a dependency;
 - changes the concurrency model: which threads, readers, writers or locks

@@ -64,7 +64,9 @@ impl Session {
     ///
     /// Texts that name tables without the schema are prepared inside one
     /// read transaction sent in the same flight, whose `SET LOCAL
-    /// search_path` resolves them as the transactions that run them do.
+    /// search_path` resolves them as the transactions that run them do. When a
+    /// lock on a table they name refuses them for `lock_timeout`, this is `Ok`:
+    /// each is prepared at its first use, whose call answers for the lock.
     pub(crate) fn prepare(&self, texts: &[String]) -> Result<(), BackendError> {
         let wait = if self.writable {
             Wait::Writer
@@ -75,9 +77,10 @@ impl Session {
         let mut state = self.state.lock().map_err(|_| BackendError::Unknown)?;
         self.ready(&mut state, turn.nested)?;
         let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
-        let begin = self.settings.read_begin();
+        let begin = self.settings.bounded_read_begin();
         match state.statements_in(&texts, Some(&begin)) {
             Ok(_) => Ok(()),
+            Err(e) if e.backend() == BackendError::Busy => Ok(()),
             Err(e) => {
                 let error = e.backend();
                 if error == BackendError::Unknown {

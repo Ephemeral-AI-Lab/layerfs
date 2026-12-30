@@ -1079,10 +1079,11 @@ each).
 
 Why the mount's register and release need no lane:
 
-- Publications never read `gc_intent`. The lane barrier (finding #10) guards
-  only the publication head check and the `object_location` existence
-  probe, so a write that touches only `gc_intent` neither needs it nor can
-  break it.
+- A publication reads of `gc_intent` only the label of the call that makes
+  it, by its key ([one label check](#one-label-check-layerfs-project471)).
+  The lane barrier (finding #10) guards only the publication head check and
+  the `object_location` existence probe, so a write that touches only
+  `gc_intent` does not need it.
 - Exclusion is the advisory keys. Every registration a mount must see takes
   a key that conflicts with the mount's before it scans: a compaction the
   exclusive Store key, `branch.remove` the exclusive Branch key,
@@ -1974,6 +1975,7 @@ first refusal decides:
 | 1 | `22012` (generation moved) | `StaleStore` |
 | 3 | `55P03`, `40P01` (lock wait) | `Busy` |
 | 4 | `22012` (Branch moved, absent or retired; root differs) | race |
+| 4 | `22P02` (the Workspace's own label is not live) | `Conflict("holder label is gone")` |
 | 4 | `22003` (no `project_epoch` row) | `Conflict("project epoch")` |
 | 5 | `22012` (an object already stored: a lost identity) | race |
 | 5 | `22003` (a value block or signature refused) | `Integrity` |
@@ -2380,4 +2382,30 @@ write transaction when upgraded; 1, 1, 0 when current.
 - **What stays on the writer.** A Commit's head read (`branch_snapshot`) runs on the writer, never the peer: it does not queue behind a mount, and a quarantined writer reopens (ending its lost backends) before it reads. `prepare_mount_writes` prepares it on the writer first, so a daemon's `store.prepare` is `[1, 2, 1, 2]` (the writer's prepare flight, then the peer's connect and its backend read with the mount prepares) and every Commit pin is unchanged.
 - **The peer is a session of its own.** The writer's reopen reopens only the writer. A quarantined peer reopens in its own next turn (a mount, an unmount or a mount snapshot), within its own one-call budget: that is when its mount keys are taken again and its orphans deleted. Until then the mount rows keep refusing removals and compaction. A peer that cannot reopen (a key it cannot take again, a refused connection) fails only mount calls; the writer's Commits go on. The peer's connection is opened with no lock held, so a slow connect never stalls the writer's calls that look for the peer.
 - **Bounded `lock_timeout` on owner release.** `history/release.rs` wraps `gc_intent_release_owner` in a single-flight pipelined `READ COMMITTED` transaction with `SET LOCAL synchronous_commit`, `SET LOCAL lock_timeout`, and `layerfs.attempt`, followed by `COMMIT` and `mount/unlock.sql` (still 1 round trip). An operator lock on `gc_intent` or `history_meta` returns `HistoryError::Busy` (`55P03`) within `lock_timeout_ms` without quarantining the session; `set_config('layerfs.released', ..., false)` rolls back on abort so session advisory keys remain held. Reopen orphan cleanup (`session/reopen.rs::release_orphans`) uses the same bounded transaction. On a new connection the delete is first prepared under `lock_timeout` too, since parsing it locks `gc_intent`. A `Busy` keeps that orphan and the ones after it for a later reopen, and the reopen goes on rather than failing, so an operator lock never holds the session quarantined. The reopen's re-prepare (`prepare_again`) is bounded the same way; a statement it could not prepare is prepared at its first use.
-- **Publication contract.** Publication paths (`Storage::publish`, `commit_branch`, fused Commit) never read `gc_intent`; verified at runtime by holding `ACCESS EXCLUSIVE` on `gc_intent` during fused and non-fused publications and checking `pg_stat_user_tables` scan deltas.
+- **Publication contract.** `Storage::publish`, and a separate history write without a label, never read `gc_intent`: verified at runtime by holding `ACCESS EXCLUSIVE` on it and checking `pg_stat_user_tables` scan deltas. A fused Commit names the table even without a label, so that lock refuses it `Busy` within `lock_timeout`, also on a session that has not prepared it yet. A compaction takes it only for its short swap, with every other table a fused Commit names; an operator's `VACUUM FULL` may hold it for long. Preparing ahead (`Session::prepare`) gives up after the same limit and leaves each statement to its first use. A held write reads one row of it, its own label's, by its key, and waits for no ordinary lock on the table or the row: verified beside a session that has updated every row and not committed.
+
+## One label check (layerfs-project#471)
+
+A call that registers a `gc_intent` row (its label) and then publishes does so
+through a held catalog, `HistoryCatalog::held(op_id)`: a Workspace Commit, the
+file calls, a merge, a publication, an Init and an import. Before it writes
+anything to the history, each publishing write of that catalog asks
+`gc/intent/live.sql`, on both engines. No row (the label is released, uncertain or `done`) refuses
+`Conflict("holder label is gone")`, and the transaction leaves nothing.
+
+- **No round trip.** The question goes in one message with the statements the
+  write asks first (`Transaction::ahead`). A fused Commit asks it inside
+  `fused/head.sql`, whose parameter `$7` is the label, `NULL` for none.
+- **No lock.** It is a plain read. A label that ends between this read and
+  `COMMIT` does not refuse the write. A removal or a compaction cannot use that
+  gap: each registers under the lane's exclusive key, which waits for the
+  publication that holds it shared.
+- **What the caller sees.** `Conflict` from a file call, a merge or a
+  publication, which can be made again. A Workspace Commit answers `Failed`,
+  and so does each later one of that mount that has something to publish: copy
+  the uncommitted files out, then mount the Branch again
+  ([errors](../../api/calls/errors-and-events.md)).
+- **Not held.** `branch.remove` and `project.delete` check and mark in the one
+  transaction that admits them, so they have no label to lose in between.
+  `branch.fork`, and publishing a Commit that is published already, register
+  no label.

@@ -17,10 +17,10 @@
 //! * `DEPENDENCY_PACK_CACHE_BYTES` (2 MiB): metadata packs the Save reads
 //!   back while it rebuilds leaves spread over the whole tree.
 //!
-//! On both backends the seed is 8,000 files; a PostgreSQL Init of 20,000
-//! took 35 s per Store on the test server. The 20,000-file shape runs on
-//! SQLite only (its review case, 400 spread rewrites, also runs on both
-//! backends in `commit_fused_held.rs`).
+//! The seed is 20,000 files on SQLite and 8,000 on PostgreSQL, where an
+//! Init of 20,000 took 35 s per Store on the test server. The review case of
+//! the larger seed, 400 spread rewrites, runs on PostgreSQL in
+//! `commit_fused/held.rs`.
 //!
 //! The PostgreSQL tests need `LAYERFS_TEST_POSTGRES_URL` and report
 //! NOT_RUN without it.
@@ -56,19 +56,6 @@ fn rewrite_cells(seeded: usize) -> Vec<Cell> {
         // the finish publishes a batch before the held tail.
         .splits(&[Kind::Sqlite, Kind::Postgres]),
     ]
-}
-
-#[test]
-fn spread_rewrites_sqlite() {
-    let cells = rewrite_cells(8_000);
-    run(
-        Kind::Sqlite,
-        "seed1",
-        &seed_files(8_000),
-        &cells,
-        Stores::Shared,
-        Take::Whole,
-    );
 }
 
 #[test]
