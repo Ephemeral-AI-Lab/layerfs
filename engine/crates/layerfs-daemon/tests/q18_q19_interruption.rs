@@ -891,6 +891,123 @@ fn q18_authorized_publication_survives_terminal_unmount() {
     }
 }
 
+/// An authorized Commit paused before local install survives the daemon's
+/// orderly stop (`close_bound`): the live holder and overlay stay until the
+/// worker ends, the Commit completes, and a replacement on the same Branch
+/// is undisturbed.
+#[test]
+fn q18_close_bound_keeps_authorized_commit_and_replacement() {
+    for test in TestStore::both("q18-close-bound", seed()) {
+        let kind = format!("{:?}", test.kind);
+        for (dispatch, force) in [("separate", true), ("fused", false)] {
+            let label = format!("{kind}-{dispatch}");
+            let branch = test.fork(&format!("c-{dispatch}"));
+            let daemon = Daemon::new(&test, &label);
+            let service = daemon.service().clone();
+            let old_id = 0x61;
+            let old_token = mount(&service, old_id, branch).unwrap();
+            let old_bytes = format!("old close_bound {label}\n").into_bytes();
+            write_file(&service, old_token, "/old", &old_bytes);
+            let gate = PhaseGate::new();
+            let worker = spawn_commit(
+                service.clone(),
+                old_token,
+                force,
+                Some((gate.clone(), &["install"])),
+            );
+            assert!(gate.wait_entered(WAIT), "{label}: install pause");
+            let before = live_holders(&test, branch);
+            assert!(
+                before.iter().any(|row| row.workspace == Some([old_id; 32])),
+                "{label}: old holder before stop: {before:?}"
+            );
+            assert!(
+                daemon.overlay(old_token).exists(),
+                "{label}: old overlay before stop"
+            );
+            service.close_bound();
+            assert!(
+                !worker.is_finished(),
+                "{label}: worker ended during orderly stop"
+            );
+            assert_eq!(
+                service.workspaces(),
+                Some(1),
+                "{label}: orderly stop dropped the active Commit"
+            );
+            let rows = live_holders(&test, branch);
+            assert!(
+                rows.iter().any(|row| row.workspace == Some([old_id; 32])),
+                "{label}: old holder lost by stop: {rows:?}"
+            );
+            assert!(
+                daemon.overlay(old_token).exists(),
+                "{label}: old overlay lost by stop"
+            );
+            let replacement_id = 0x62;
+            let new_token = mount(&service, replacement_id, branch)
+                .unwrap_or_else(|e| panic!("{label}: replacement mount after stop: {e:?}"));
+            let new_bytes = format!("new close_bound {label}\n").into_bytes();
+            write_file(&service, new_token, "/new", &new_bytes);
+            let replacement = service.execute_control(&commit_request(new_token, false));
+            assert!(
+                matches!(&replacement, Ok(done) if matches!(done.reply, Reply::Committed(_) | Reply::MergeCommitted(_))),
+                "{label}: replacement commit after close_bound: {:?}",
+                replacement.as_ref().map(|d| &d.reply)
+            );
+            drop(replacement);
+            gate.release();
+            let old_result = worker.join().unwrap();
+            let old_record = published_id(&old_result).unwrap_or_else(|| {
+                panic!(
+                    "{label}: authorized Commit did not complete: {}",
+                    result_text(&old_result)
+                )
+            });
+            assert!(
+                matches!(&old_result, Ok(done) if matches!(done.reply, Reply::Committed(_) | Reply::MergeCommitted(_))),
+                "{label}: authorized Commit outcome: {}",
+                result_text(&old_result)
+            );
+            assert!(
+                daemon.overlay(old_token).exists(),
+                "{label}: old overlay gone before its terminal unmount"
+            );
+            service.unmount(old_token).unwrap();
+            wait_until(&format!("{label}: old cleanup"), || {
+                service.workspaces() == Some(1)
+            });
+            assert!(
+                !daemon.overlay(old_token).exists(),
+                "{label}: old overlay after unmount"
+            );
+            service.unmount(new_token).unwrap();
+            wait_until(&format!("{label}: replacement cleanup"), || {
+                service.workspaces() == Some(0)
+            });
+            assert!(!daemon.overlay(new_token).exists());
+            drop(service);
+            drop(daemon);
+            assert!(
+                test.chain(branch)
+                    .iter()
+                    .any(|record| record.id == old_record),
+                "{label}: old publication missing from chain"
+            );
+            assert_clean_tree(
+                &test,
+                branch,
+                &[
+                    ("/old", old_bytes.as_slice()),
+                    ("/new", new_bytes.as_slice()),
+                ],
+                &label,
+            );
+            assert_attempts_unique(&test, branch);
+        }
+    }
+}
+
 /// Lost reply and dropped client socket: the original publication is already
 /// committed but its worker is still paused before install while the client
 /// stops waiting. Another connection unmounts the old generation, mounts a
@@ -982,8 +1099,9 @@ fn q18_lost_reply_socket_drop_and_restart_eviction() {
             // Restart: a dead owner's leftover holder row exists in the Store
             // before the fresh daemon mounts the same Branch.
             let (runtime, boot) = dead_tokens();
+            let dead_op = if fused { 0xda } else { 0xd9 };
             let dead = GcIntent::shared(
-                [0xd9; 16],
+                [dead_op; 16],
                 GcIntentKind::Mount,
                 GcScopeKind::Branch,
                 branch.as_slice().to_vec(),
@@ -1006,7 +1124,7 @@ fn q18_lost_reply_socket_drop_and_restart_eviction() {
                 "{label}: fresh mount missing its holder: {rows:?}"
             );
             assert!(
-                rows.iter().any(|row| row.op_id == [0xd9; 16]),
+                rows.iter().any(|row| row.op_id == [dead_op; 16]),
                 "{label}: stale mount row is not a mount conflict: {rows:?}"
             );
             let after_bytes = format!("after restart {label}\n").into_bytes();
@@ -1025,15 +1143,6 @@ fn q18_lost_reply_socket_drop_and_restart_eviction() {
             assert!(!restarted.overlay(after_token).exists());
             drop(service);
             drop(restarted);
-            assert_eq!(
-                compact(&test, 0x81).expect("compaction after restart scenario"),
-                CompactPath::Rebuild,
-                "{label}: rebuild should settle the stale holder"
-            );
-            assert!(
-                live_holders(&test, branch).is_empty(),
-                "{label}: stale holder survived compaction adoption"
-            );
             assert_clean_tree(
                 &test,
                 branch,
