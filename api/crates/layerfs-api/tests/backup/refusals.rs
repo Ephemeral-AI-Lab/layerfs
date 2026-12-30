@@ -137,13 +137,8 @@ fn restore_over_a_store_with_a_running_sandbox_is_in_use() {
     let attempt = record.get("backups").unwrap().get("dead").unwrap();
     let attempt = attempt.get("attempt").expect("an attempt");
     assert_eq!(attempt.get_text("call"), Some("restore"));
-    // the failed download left no staging folder behind
-    let hidden: Vec<_> = std::fs::read_dir(home.join("store"))
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().starts_with('.'))
-        .collect();
-    assert!(hidden.is_empty(), "{hidden:?}");
+    // The failed download must leave only the original Store's users lock.
+    super::assert_store_locks(&home, &[".shop.users.lock"]);
 
     for dir in [home, folder] {
         let _ = std::fs::remove_dir_all(dir);

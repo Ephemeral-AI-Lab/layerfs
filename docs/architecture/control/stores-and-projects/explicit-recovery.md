@@ -25,6 +25,33 @@ dead intents must first be reconciled. Removal and local compaction no
 longer save and restore a preceding intent on failure. An ordinary lease
 still checks live ownership only.
 
+## Which evidence must survive an interruption
+
+The [Store lifecycle inventory](https://github.com/Ephemeral-AI-Lab/layerfs-project/issues/473)
+counts situations a caller must distinguish. It includes compatibility
+cases. Several situations can share one implementation.
+
+| Original rows | Evidence and the decision it supports |
+| --- | --- |
+| 1–4 | A live owner excludes incompatible work. A lost answer, a dead owner and a local end that failed to publish each require evidence before another maintenance call can proceed. |
+| 5 | The worker-close fence reserves the handoff while the exact worker gives up its cache. A free lock alone does not reserve the next turn. |
+| 6 | Store status exposes `last_op`. Backup uses its link and attempt for transfer decisions. Completing a different operation must preserve the history. |
+| 7–8, 13 | A whole copy and a partial transfer require different deletion proofs. Legacy `incoming_on` and unretired transfer hints identify a location only. |
+| 12 | A remote Init staging copy can outlive its owner. Cleanup needs its project, machine and copy identity. |
+| 14–15 | A live lease from an older process still protects its Store. A stale lease can be removed only after checking the process identity. |
+| 16–17 | An unknown result and a committed answer that failed delivery have different eviction rules. |
+| 18–19 | Restore checks the installed inode. Backup records the digest of the object being sent. Neither fact proves the other. |
+| 20–22 | A live project claim excludes conflicting work. A dead Init and a missing index field share a catalog lookup, but only the former carries an operation identity. |
+| 24–25 | Before a delete is marked, retry must verify the original Stack. After marking, retry only finishes the matching entries. |
+| 27–30 | Backup, worker Init, export and restore each have a resource lock. They protect different files, including destinations outside the home. |
+| 31 | The engine owns compaction recovery and its accounting, including PostgreSQL `gc_op`. |
+
+These are 26 cases. New operations no longer write the three separate
+backup, restore and compaction leftover records (9–11), publish a Stack
+without its initial main branch (23), or need a final delete marker (26).
+Readers still recognize older records. Do not drop the compatibility
+readers while an older home or worker can still supply them.
+
 ## Backup and restore
 
 A backup advertises the candidate digest before upload. Its commit point

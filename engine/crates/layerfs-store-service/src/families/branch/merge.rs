@@ -1,6 +1,6 @@
 //! `branch.merge`.
-use crate::families::args::{invalid, project, text, Answer};
-use crate::{history::branch, StoreService};
+use crate::families::args::{invalid, text, Answer};
+use crate::{history::branch, lookup, StoreService};
 use layerfs_content::merge::MergeUnit;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 
@@ -9,7 +9,7 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 /// `branch` moved to it. A descendant advance that brings in file contents
 /// gets a merge Commit. A conflict changes nothing.
 pub fn merge(service: &StoreService, args: &SdkValue) -> Answer {
-    let stack = project(service, args)?;
+    let stack = lookup::project_to_move(&service.store, text(args, "project")?)?;
     let units = units(args)?;
     let request = branch::Merge {
         left: text(args, "branch")?,

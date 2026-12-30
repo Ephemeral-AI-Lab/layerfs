@@ -33,6 +33,8 @@ blake3 = { version = "=1.8.5", default-features = false }
 # loopback test provisions its own Store without importing a host tree.
 [target.'cfg(unix)'.dev-dependencies]
 layerfs-project = { path = "../layerfs-project" }
+postgres = "=0.19.14"
+rusqlite = { version = "=0.40.2", features = ["cache", "limits", "blob"] }
 
 [[test]]
 name = "mounted_commit_concurrency"
