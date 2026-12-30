@@ -13,7 +13,7 @@ works.
 **Contents:** [Which review](#which-review) · [The flow](#the-flow) · [Rules](#rules) · [Done when](#done-when) · [Every page](#every-page)
 
 At first look, decline feature requests and pull requests that extend
-[features planned for removal](https://github.com/Ephemeral-AI-Lab/layerfs-project/issues/528).
+[features planned for removal](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/README.md#planned-removals).
 Explain which feature is retiring and point to its replacement.
 [Check the scope](decide.md#first-look) before rejecting a change.
 

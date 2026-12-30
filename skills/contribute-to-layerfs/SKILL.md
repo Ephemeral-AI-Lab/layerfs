@@ -11,10 +11,10 @@ and carries evidence of it that LayerFS wrote, not the author.
 **Contents:** [Where to go](#where-to-go) · [The workflow](#the-workflow) · [Pick the type](#pick-the-type) · [Before you start](#before-you-start) · [Words](#words) · [The tag](#the-tag) · [Rules](#rules) · [A contribution in steps](#a-contribution-in-steps) · [Done when](#done-when) · [Every page](#every-page)
 
 Before proposing work, check the
-[features planned for removal](https://github.com/Ephemeral-AI-Lab/layerfs-project/issues/528).
+[features planned for removal](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/README.md#planned-removals).
 Do not open issues or pull requests to extend them. Direct migration
-feedback to #528. Work on replacements, migration and removal follows
-the usual process.
+questions to [LayerFS Discussions](https://github.com/Ephemeral-AI-Lab/layerfs/discussions).
+Work on replacements, migration and removal follows the usual process.
 
 ## Where to go
 
