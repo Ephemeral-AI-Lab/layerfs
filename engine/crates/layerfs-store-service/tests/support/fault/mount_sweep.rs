@@ -33,7 +33,7 @@
 //!
 //! At the end no backend of the Store is left idle in a transaction.
 use super::adversary::{self, wait_until, Service, TestStore};
-use super::fault_proxy::{assert_reached, steps, this_turn, Fault, FaultProxy, Window};
+use super::fault_proxy::{assert_reached, steps, Fault, FaultProxy, Take, Window};
 use std::time::Duration;
 
 /// The lane wait of the faulted sessions.
@@ -392,7 +392,7 @@ pub fn sweep(tag: &str, fault: Fault, flight: Flight) {
     assert!(k > 0, "the call sends something");
     assert_eq!(connections.len(), 1, "only the writer answers: {kinds}");
     let mut states = std::collections::BTreeMap::<&str, Vec<u64>>::new();
-    for n in this_turn(tag, steps(&clean.window.log, fault)) {
+    for n in Take::Whole.of(tag, steps(&clean.window.log, fault)) {
         let name = format!("n{n}");
         let faulted = run(&store, &proxy, &name, flight, Some((n, fault)));
         assert!(faulted.window.fired.is_some(), "{name}: the fault fired");

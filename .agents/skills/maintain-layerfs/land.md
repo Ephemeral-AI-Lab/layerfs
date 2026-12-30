@@ -155,11 +155,14 @@ author's: ask for it in the [reply](decide.md#reply).
 
 Merge when the review record names the current head, `evidence.py check`
 answers `PASS`, no finding that
-[holds the change](classify.md#a-finding) is open, every S1 to S3 problem already on `main` has its issue (a security finding
-was [sent privately](classify.md#a-security-finding) instead), the price is accepted, and a mount proof the tier asks for has run
+[holds the change](classify.md#a-finding) is open, the price is accepted, and a mount proof the tier asks for has run
 ([maintainer review](maintainer-review.md)). If `main` moved since the checks,
 merge it in (steps 2 and 3 above, on a new `pr-<pr>-2`), build, and rerun the
-tests it reaches: a clean git merge can still not compile. A conflict there
+tests it reaches: a clean git merge can still not compile. Only documents moved?
+Then rerun nothing. A test that [fails by chance](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/develop/test-speed.md#what-holds-a-merge)
+does not hold the merge. An S1 to S3 problem already on `main` gets its own issue
+the same day (a security finding is [sent privately](classify.md#a-security-finding)),
+and the merge does not wait for it. A conflict there
 makes a new head, so it needs steps 4 to 10 and a new review record.
 
 Squash, with a message the author wrote or you wrote for them: what
@@ -182,10 +185,12 @@ request's author.
 1. **Sync `main`** from upstream
    ([how](../develop-in-layerfs/references/deliver.md#sync-main-from-upstream)).
    The Store's `main` then holds the merge and names its upstream commit.
-2. **Run the slow tests.** Nothing starts them by itself: whoever moves
-   `main` runs the slow, mount and PostgreSQL sets once for the new `main`
-   ([test speed](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/develop/test-speed.md)).
-   A failure there is fixed before the next merge.
+2. **Run the default tests if `main` moved** between their last run and the
+   merge: the two changes were never tested together
+   ([three tiers](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/develop/test-speed.md#1-three-tiers)).
+   A failure there that comes back is fixed before the next merge; one
+   [by chance](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/develop/test-speed.md#what-holds-a-merge) holds nothing. Load tests run
+   before a release.
 3. **Close the work.** Follow the root `AGENTS.md` for a merged pull
    request that closes an issue: check the parent issue, and close it only
    when its own work is done.

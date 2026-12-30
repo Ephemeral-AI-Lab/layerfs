@@ -10,6 +10,12 @@ and carries evidence of it that LayerFS wrote, not the author.
 
 **Contents:** [Where to go](#where-to-go) · [The workflow](#the-workflow) · [Pick the type](#pick-the-type) · [Before you start](#before-you-start) · [Words](#words) · [The tag](#the-tag) · [Rules](#rules) · [A contribution in steps](#a-contribution-in-steps) · [Done when](#done-when) · [Every page](#every-page)
 
+Before proposing work, check the
+[features planned for removal](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/README.md#planned-removals).
+Do not open issues or pull requests to extend them. Direct migration
+questions to [LayerFS Discussions](https://github.com/Ephemeral-AI-Lab/layerfs/discussions).
+Work on replacements, migration and removal follows the usual process.
+
 ## Where to go
 
 | You are | Read |
@@ -72,8 +78,8 @@ Read only the pages your task names.
    v                                                                 |
  What does the change touch?                                         |
    |                                                                 |
-   +-- merge, Commit, publish, ---> random-input tests, and all      |
-   |   storage, upgrade, removal    five turns of the default tests  |
+   +-- merge, Commit, publish, ---> random-input tests               |
+   |   storage, upgrade, removal                                     |
    +-- what users see or call ---> public change block, and the      |
    |                                command table before and after   |
    +-- perf, or a path where -----> mini benchmark                   |
@@ -159,7 +165,7 @@ is only the short word in the title.
 | When | Bring |
 | --- | --- |
 | always | tests inside the [test time](guides/tests.md) |
-| it touches merge, Commit, publish, storage, upgrade or removal | random-input tests, and all five turns of the default tests, once ([test speed](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/develop/test-speed.md)) |
+| it touches merge, Commit, publish, storage, upgrade or removal | random-input tests |
 | it changes what users see or call: a command, option, answer or error code | what its class of [public change](guides/public-changes.md) asks |
 | it touches a speed-sensitive path, or adds work for each file, line or request | a [mini benchmark](guides/mini-bench.md#when-to-run-one) |
 

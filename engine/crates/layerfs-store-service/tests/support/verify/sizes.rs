@@ -47,8 +47,9 @@
 //! then the test fails listing them all. A panic inside a cell is caught
 //! and reported the same way.
 #[allow(dead_code)]
-#[path = "../../../../../../core/crates/layerfs-storage/tests/support/turn.rs"]
-mod turn;
+#[path = "../../../../../../core/crates/layerfs-storage/tests/support/take.rs"]
+mod take;
+pub use take::Take;
 
 use super::adversary::{
     apply, commit, commit_forced, seed_tree, verdict, Kind, Node, Op, TestStore, Tree, Verdict,
@@ -831,10 +832,18 @@ fn panic_text(panic: Box<dyn std::any::Any + Send>) -> String {
         .unwrap_or_else(|| "a panic".into())
 }
 
-/// Runs the group's cells on `kind` and fails listing every failing cell.
+/// Runs the group's cells that `take` takes on `kind`, and fails listing every
+/// failing cell.
 /// `LAYERFS_SIZES_CELL`, when set, runs only the cells whose name contains
 /// it (for diagnosis; each keeps its own index and content).
-pub fn run(kind: Kind, label: &str, seed: &[(String, Vec<u8>)], cells: &[Cell], stores: Stores) {
+pub fn run(
+    kind: Kind,
+    label: &str,
+    seed: &[(String, Vec<u8>)],
+    cells: &[Cell],
+    stores: Stores,
+    take: Take,
+) {
     let only = std::env::var("LAYERFS_SIZES_CELL").ok();
     let seed: Vec<(&str, &[u8])> = seed
         .iter()
@@ -875,11 +884,11 @@ pub fn run(kind: Kind, label: &str, seed: &[(String, Vec<u8>)], cells: &[Cell], 
             begun.elapsed().as_secs_f64()
         );
         let mut tainted = false;
-        // A cell asked for by name is due in every run.
+        // A cell asked for by name is taken whether it is listed or not.
         let cells = cells.iter().enumerate().collect::<Vec<_>>();
         let cells = match only {
             Some(_) => cells,
-            None => turn::this_turn(label, cells),
+            None => take.of(label, cells),
         };
         for (index, cell) in cells {
             if only

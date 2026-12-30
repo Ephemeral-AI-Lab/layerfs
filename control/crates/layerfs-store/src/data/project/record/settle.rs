@@ -18,6 +18,7 @@ use crate::data::project::record::{
     project::ProjectRecord,
     restored::{complete, main_in_diagnostic},
 };
+use crate::Result;
 use layerfs_history::{
     BranchId, BranchSnapshot, ForkRequest, ForkSource, HistoryError, HistoryName, LayerStackId,
     NamedSnapshot,
@@ -25,13 +26,12 @@ use layerfs_history::{
 use layerfs_home::disk::{self, paths};
 use layerfs_home::lock::home as home_lock;
 use layerfs_home::record::intent::{Op, FIELD};
-use layerfs_home::reply::outcome::{failed, refused, Outcome};
-use layerfs_protocol::sdk::{hex, SdkRefusal, SdkValue};
+use layerfs_home::reply::outcome::{busy, conflict, failed, invalid_input, refused, Outcome};
+use layerfs_home::reply::values::take_field;
+use layerfs_protocol::sdk::{hex, SdkValue};
 use layerfs_store_service::lookup;
 use layerfs_store_service::store::Store;
 use std::path::Path;
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// Outcome of forward-settling one project entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,20 +77,17 @@ fn needs_settle(store: &StoreRecord, rec: &ProjectRecord) -> Result<bool> {
             return Ok(false);
         }
         if op.owner_alive() {
-            return Err(refused(
-                "Busy",
-                format!(
-                    "project {}/{} is running {}",
-                    store.name(),
-                    rec.name(),
-                    op.word()
-                ),
-            ));
+            return Err(busy(format!(
+                "project {}/{} is running {}",
+                store.name(),
+                rec.name(),
+                op.word()
+            )));
         }
         // A corrupt reservation is not an unpinned legacy Init. Falling
         // back to the name could fork main on a replacement Stack.
         if rec.field("stack").is_some() && rec.stack_id().is_none() {
-            return Err(refused("Conflict", "unreadable Init Stack identity"));
+            return Err(conflict("unreadable Init Stack identity"));
         }
         return Ok(true);
     }
@@ -154,7 +151,7 @@ fn main_snapshot(
         NamedSnapshot::Found(snap) => {
             if expected.is_some_and(|id| id != snap.branch.stack) {
                 if installing {
-                    return Err(refused("Conflict", "Init Stack was replaced"));
+                    return Err(conflict("Init Stack was replaced"));
                 }
                 return Ok(None);
             }
@@ -162,7 +159,7 @@ fn main_snapshot(
         }
         NamedSnapshot::NoStack => return Ok(None),
         NamedSnapshot::NoBranch if installing => {
-            return Err(refused("Conflict", "Init Stack has no main"));
+            return Err(conflict("Init Stack has no main"));
         }
         NamedSnapshot::NoBranch if expected.is_some() => return Ok(None),
         NamedSnapshot::NoBranch => {}
@@ -185,19 +182,8 @@ fn main_snapshot(
     };
     match snapshot()? {
         NamedSnapshot::Found(snap) if snap.branch.stack == stack.id => Ok(Some((*snap, forked))),
-        _ => Err(refused("Conflict", "project changed during Init repair")),
+        _ => Err(conflict("project changed during Init repair")),
     }
-}
-
-fn sdk_int(value: &SdkValue) -> Option<i64> {
-    match value {
-        SdkValue::Int(i) => Some(*i),
-        _ => None,
-    }
-}
-
-fn sdk_bool(value: Option<&SdkValue>) -> bool {
-    matches!(value, Some(SdkValue::Bool(true)))
 }
 
 fn commit_and_root(snap: &BranchSnapshot) -> (SdkValue, SdkValue) {
@@ -244,7 +230,7 @@ fn store_truth(
         let file = paths::store_file(home, store);
         let (main, restored) = main_in_diagnostic(&file, identity, name)?
             .filter(|(main, _)| main.stack == snap.branch.stack)
-            .ok_or_else(|| refused("Conflict", "project changed during Init repair"))?;
+            .ok_or_else(|| conflict("project changed during Init repair"))?;
         let (manifest, installed) = main.manifests(store, name, &restored)?;
         truth.manifest = Some(manifest);
         truth.installed = Some(installed);
@@ -270,8 +256,8 @@ fn worker_truth(
         expected,
         inspect,
     };
-    let reply = worker.call("project.settle", frame.encode(), &mut |_| {})?;
-    let staged_discarded = sdk_bool(reply.get("staged_discarded"));
+    let mut reply = worker.call("project.settle", frame.encode(), &mut |_| {})?;
+    let staged_discarded = reply.get_bool("staged_discarded");
     match reply.get_text("state") {
         Some("held") => Ok(Truth::Held),
         Some("absent")
@@ -290,28 +276,21 @@ fn worker_truth(
                 reply.get_text("stack") != Some(hex(stack.as_slice()).as_str())
             }) =>
         {
-            Err(refused("Conflict", "worker returned a different Stack"))
+            Err(conflict("worker returned a different Stack"))
         }
         Some("ready") => Ok(Truth::Ready(ProjectTruth {
-            stack: reply.get("stack").cloned().unwrap_or_default(),
-            commit: reply.get("commit").cloned().unwrap_or_default(),
-            root: reply.get("root").cloned().unwrap_or_default(),
-            created: reply.get("created").and_then(sdk_int),
-            mutated: sdk_bool(reply.get("mutated")),
-            manifest: reply
-                .get("manifest")
-                .filter(|v| !matches!(v, SdkValue::Null))
-                .cloned(),
-            installed: reply
-                .get("installed")
-                .filter(|v| !matches!(v, SdkValue::Null))
-                .cloned(),
+            stack: take_field(&mut reply, "stack").unwrap_or_default(),
+            commit: take_field(&mut reply, "commit").unwrap_or_default(),
+            root: take_field(&mut reply, "root").unwrap_or_default(),
+            created: reply.get_int("created"),
+            mutated: reply.get_bool("mutated"),
+            manifest: take_field(&mut reply, "manifest").filter(|v| !matches!(v, SdkValue::Null)),
+            installed: take_field(&mut reply, "installed").filter(|v| !matches!(v, SdkValue::Null)),
             staged_discarded,
         })),
-        other => Err(refused(
-            "Failed",
-            format!("unexpected `project.settle` reply state {other:?}"),
-        )),
+        other => Err(failed(format_args!(
+            "unexpected `project.settle` reply state {other:?}"
+        ))),
     }
 }
 
@@ -382,7 +361,7 @@ pub(crate) fn ensure_ready_for_init(
     let (_lease, current) = lease::claim(home, store)?;
     if current.binding() != record.binding() || current.sqlite_machine() != record.sqlite_machine()
     {
-        return Err(refused("Conflict", "Store changed during Init lookup"));
+        return Err(conflict("Store changed during Init lookup"));
     }
     match resolve_truth(home, store, name, &current, existing, true)? {
         Truth::NotInstalled | Truth::Absent { .. } | Truth::Held => Ok(None),
@@ -410,7 +389,7 @@ pub fn settle_project(home: &Path, store: &str, name: &str) -> Result<SettleOutc
     // earlier read can predate a move or a replacement of this Store.
     let (_lease, current) = lease::claim(home, store)?;
     if current.binding() != store_record.binding() {
-        return Err(refused("Conflict", "Store changed during Init recovery"));
+        return Err(conflict("Store changed during Init recovery"));
     }
     let op = existing.op();
     let staged = op.as_ref().and_then(|op| {
@@ -427,7 +406,7 @@ pub fn settle_project(home: &Path, store: &str, name: &str) -> Result<SettleOutc
             }
         }
         Some(op) if !existing.recoverable_install(op) => {
-            return Err(refused("Conflict", "inconsistent Init phase or Stack"));
+            return Err(conflict("inconsistent Init phase or Stack"));
         }
         _ => resolve_truth(home, store, name, &current, &existing, false)?,
     };
@@ -446,10 +425,7 @@ pub fn settle_project(home: &Path, store: &str, name: &str) -> Result<SettleOutc
         Truth::NotInstalled => (None, None),
         Truth::Absent { .. } if op.is_none() => return Ok(SettleOutcome::Unchanged),
         Truth::Absent { .. } if existing.stack_id().is_some() => {
-            return Err(refused(
-                "Conflict",
-                "recorded Init Stack is no longer ready",
-            ));
+            return Err(conflict("recorded Init Stack is no longer ready"));
         }
         Truth::Absent { staged_discarded } => (None, staged.filter(|_| !staged_discarded)),
         Truth::Ready(truth) => {
@@ -471,12 +447,9 @@ pub fn settle_project(home: &Path, store: &str, name: &str) -> Result<SettleOutc
                 return Ok(SettleOutcome::Unchanged);
             }
         }
-        return Err(refused(
-            "Conflict",
-            format!(
-                "project {store}/{name} changed while it was being completed; nothing was written"
-            ),
-        ));
+        return Err(conflict(format!(
+            "project {store}/{name} changed while it was being completed; nothing was written"
+        )));
     }
     // Retain the only address of an unreachable staging copy before
     // replacing the record that holds it.
@@ -534,10 +507,10 @@ pub fn settle_in_worker(root: &Path, args: &SdkValue) -> Outcome {
     let open = OpenArgs::in_root(root, store, frame.store_record.clone());
     let raw = frame
         .store_record
-        .ok_or_else(|| refused("InvalidInput", "project.settle requires `store_record`"))?;
+        .ok_or_else(|| invalid_input("project.settle requires `store_record`"))?;
     let record = StoreRecord::from_record(store, raw);
     if frame.inspect && frame.expected.is_none() {
-        return Err(refused("InvalidInput", "inspection requires a Stack"));
+        return Err(invalid_input("inspection requires a Stack"));
     }
     let rebuild = (!frame.inspect).then_some((root, &record));
     let reservation = frame
@@ -575,13 +548,13 @@ pub fn settle_in_worker(root: &Path, args: &SdkValue) -> Outcome {
             lookup::project(&service.store, &frame.name)
         })?;
         if truth.stack != SdkValue::text(hex(live.id.as_slice())) {
-            return Err(refused("Conflict", "worker Stack changed during repair"));
+            return Err(conflict("worker Stack changed during repair"));
         }
         let _lock = home_lock::take(root)?;
         let existing = ProjectRecord::read(root, store, &frame.name)?;
         if let Some(stack) = existing.as_ref().and_then(ProjectRecord::stack_id) {
             if truth.stack != SdkValue::text(hex(stack.as_slice())) {
-                return Err(refused("Conflict", "worker project changed during repair"));
+                return Err(conflict("worker project changed during repair"));
             }
         }
         let found = ProjectRecord::found(store, &frame.name, truth.stack.clone());
@@ -623,11 +596,11 @@ fn discard_staged(root: &Path, frame: &SettleFrame) -> (bool, bool) {
     };
     match staged::run(root, &discard) {
         Ok(reply) => {
-            let removed = sdk_bool(reply.get("discarded"));
+            let removed = reply.get_bool("discarded");
             if removed {
                 disk::log_swept(root, "init_copy", &staged::folder(root, copy), &Ok(None));
             }
-            let held = sdk_bool(reply.get("held")) && !removed;
+            let held = reply.get_bool("held") && !removed;
             (!held, held)
         }
         Err(_) => (false, false),

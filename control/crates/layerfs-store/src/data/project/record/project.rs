@@ -4,16 +4,15 @@
 //! `sandbox/files.rs` reads and writes with the rest kept.
 use crate::admin::record::store::{StoreRecord, StoreRef};
 use crate::admin::route::executor::{self, Executor};
+use crate::Result;
 use layerfs_history::LayerStackId;
 use layerfs_home::disk::{now_ms, paths, read_record, with_field, write_entity};
 use layerfs_home::record::intent::Op;
-use layerfs_home::reply::outcome::refused;
+use layerfs_home::reply::outcome::failed;
 use layerfs_protocol::provision::manifest::StoreManifest;
 use layerfs_protocol::sdk::unhex;
-use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_protocol::sdk::SdkValue;
 use std::path::Path;
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// A missing field and an undecodable field have distinct diagnostics.
 /// Neither tells the reader whether the Store still holds a project.
@@ -22,10 +21,9 @@ pub(super) fn manifest_field(value: &SdkValue, field: &str) -> Result<Option<Sto
         return Ok(None);
     };
     StoreManifest::decode(bytes).map(Some).map_err(|error| {
-        refused(
-            "Failed",
-            format!("the project record's `{field}` does not decode: {error}"),
-        )
+        failed(format_args!(
+            "the project record's `{field}` does not decode: {error}"
+        ))
     })
 }
 
@@ -67,8 +65,7 @@ impl ProjectRecord {
 
     /// The record with `created` set to now.
     pub fn created_now(self) -> Self {
-        let fields = with_field(self.fields, "created", SdkValue::Int(now_ms()));
-        Self { fields, ..self }
+        self.with("created", SdkValue::Int(now_ms()))
     }
 
     /// Writes the record under `home`.
@@ -109,10 +106,9 @@ impl ProjectRecord {
 
     fn require_manifest(&self, field: &str) -> Result<()> {
         if manifest_field(&self.fields, field)?.is_none() {
-            return Err(refused(
-                "Failed",
-                format!("the project record's `{field}` is missing"),
-            ));
+            return Err(failed(format_args!(
+                "the project record's `{field}` is missing"
+            )));
         }
         Ok(())
     }
@@ -241,17 +237,11 @@ impl ProjectRecord {
     }
 
     /// This record without `field`.
-    pub fn without(self, field: &str) -> Self {
-        let fields = match self.fields {
-            SdkValue::Map(fields) => SdkValue::Map(
-                fields
-                    .into_iter()
-                    .filter(|(name, _)| name != field)
-                    .collect(),
-            ),
-            other => other,
-        };
-        Self { fields, ..self }
+    pub fn without(mut self, field: &str) -> Self {
+        if let SdkValue::Map(fields) = &mut self.fields {
+            fields.retain(|(name, _)| name != field);
+        }
+        self
     }
 
     /// What every project answer says of the project, from its Store's

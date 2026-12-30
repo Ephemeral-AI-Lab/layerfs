@@ -58,13 +58,13 @@ pub struct MountEntry {
 pub enum Mounting {
     /// The daemon (root in a Sandbox) opens `/dev/fuse` and calls mount(2)
     /// with `allow_other`; commands run as another identity. Detach is
-    /// `umount2`.
+    /// `umount2(MNT_DETACH)`.
     #[default]
     Direct,
     /// The daemon is an ordinary user and its commands share its identity:
     /// setuid `fusermount3` mounts without `allow_other` (unless the mount
     /// asks for it, #1207) and hands the device back; detach is
-    /// `fusermount3 -u`.
+    /// `fusermount3 -uz`.
     User,
 }
 
@@ -113,14 +113,6 @@ pub(crate) fn attach_user(
         layerfs_overlay::READ_WINDOW
     );
     crate::fusermount::mount(target, &options)
-}
-/// Exactly one plain attempt. EBUSY is the kernel's reversible answer; no
-/// MNT_DETACH, MNT_FORCE or second call follows any outcome.
-pub(crate) fn detach(mounting: Mounting, target: &Path) -> Result<(), Errno> {
-    match mounting {
-        Mounting::Direct => umount2(target, MntFlags::empty()),
-        Mounting::User => crate::fusermount::unmount(target),
-    }
 }
 /// Exactly one lazy detach attempt for forced teardown: `umount2(MNT_DETACH)`
 /// for direct mounts and bounded `fusermount3 -uz` for user mounts. Single

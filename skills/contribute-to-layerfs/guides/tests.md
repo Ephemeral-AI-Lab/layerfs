@@ -9,7 +9,7 @@ the new behaviour, not a percentage of lines, and keep it fast.
 | --- | --- |
 | one quick test | 0.5 s |
 | all quick tests a pull request adds | 2 s together |
-| all slow tests it adds | 30 s together, for one turn |
+| all slow tests it adds | 30 s together, in a default run |
 | any test command | 2 minutes |
 
 The first and the last are the repository's own rules

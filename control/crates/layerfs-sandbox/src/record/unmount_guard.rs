@@ -40,15 +40,12 @@
 use crate::lifecycle::registry::SandboxState;
 use crate::record::{discovery, WorkspaceRecord};
 use layerfs_home::disk::with_field;
+use layerfs_home::lock::entity::{self, EntityLock as Lease};
 use layerfs_home::reply::outcome::{failed, refused, Outcome};
 use layerfs_protocol::daemon::WorkspaceToken;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store::data::project::record::discovery::save;
-use std::{
-    fs::{File, OpenOptions},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::PathBuf,
-};
+use std::path::{Path, PathBuf};
 
 /// The record version this build writes and the newest one it forces.
 const VERSION: i64 = 1;
@@ -57,67 +54,15 @@ use layerfs_os::clock::now_ms as millis;
 fn record(state: &SandboxState, token: WorkspaceToken) -> PathBuf {
     discovery::workspace_file(state, token).with_extension("unmount")
 }
-struct Lease(File);
-impl Drop for Lease {
-    fn drop(&mut self) {
-        layerfs_home::lock::flock::unlock(&self.0);
+fn lease(file: &Path, exclusive: bool) -> Result<Option<Lease>, SdkRefusal> {
+    let lock = file.with_extension("unmount-lock");
+    let held = entity::try_current_for(&lock, exclusive, file)?;
+    if held.is_some() {
+        layerfs_store::data::project::record::discovery::private(&lock, false)?;
     }
+    Ok(held)
 }
-fn lease(path: &std::path::Path, exclusive: bool) -> Result<Option<Lease>, SdkRefusal> {
-    open_lease(path, exclusive, false)
-}
-fn open_lease(
-    path: &std::path::Path,
-    exclusive: bool,
-    create: bool,
-) -> Result<Option<Lease>, SdkRefusal> {
-    let file = match OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(create)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(e) if !create && e.kind() == std::io::ErrorKind::NotFound => {
-            // Prune removes the receipt before its lock. Recheck after open
-            // failed: only an existing legacy receipt can need a new lock.
-            return if path
-                .with_extension("unmount")
-                .try_exists()
-                .map_err(failed)?
-            {
-                open_lease(path, exclusive, true)
-            } else {
-                Ok(None)
-            };
-        }
-        Err(e) => return Err(failed(e)),
-    };
-    if !layerfs_home::lock::flock::try_lock(&file, exclusive).map_err(failed)? {
-        return Ok(None);
-    }
-    let lease = Lease(file);
-    // A retiring owner unlinks the receipt and then its lease while still
-    // holding it. A waiter that opened the old inode must not acquire that
-    // detached inode beside a newer attempt's lease at the same path.
-    let current = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(failed(error)),
-    };
-    let opened = lease.0.metadata().map_err(failed)?;
-    if opened.dev() != current.dev() || opened.ino() != current.ino() {
-        return Ok(None);
-    }
-    // Check privacy only after locking and matching this path to the opened inode.
-    // A lease retired before try_lock then answers Ok(None) rather than an I/O Failed
-    // from symlink_metadata inside private().
-    layerfs_store::data::project::record::discovery::private(path, false)?;
-    Ok(Some(lease))
-}
-/// Explicit unlock matters when a concurrent fork inherited the descriptor.
+
 pub struct Attempt {
     _lease: Lease,
     instance: Option<[u8; 32]>,
@@ -134,19 +79,15 @@ pub struct Attempt {
 /// teardown's `answer.cleanup` must be `Gone` (no local row remains); `Held`,
 /// `Queued` and `Unobserved` all leave cleanup unfinished or unproven.
 fn finished(value: &SdkValue) -> bool {
-    if value.get_text("state") != Some("Unmounted")
-        || value.get("controlCleanup") != Some(&SdkValue::Bool(false))
-    {
-        return false;
-    }
-    let Some(answer) = value.get("answer") else {
-        return false;
-    };
-    answer.get_text("commit") != Some("unknown")
-        && matches!(answer.get_text("cleanup"), None | Some("Gone"))
+    value.get_text("state") == Some("Unmounted")
+        && value.get("controlCleanup") == Some(&SdkValue::Bool(false))
+        && value.get("answer").is_some_and(|answer| {
+            answer.get_text("commit") != Some("unknown")
+                && matches!(answer.get_text("cleanup"), None | Some("Gone"))
+        })
 }
 
-/// Remove the receipt before its lease. `open_lease` recreates a missing
+/// Remove the receipt before its lease. `try_current_for` recreates a missing
 /// lease only while a receipt exists, and its inode check fences waiters that
 /// opened the old lease before this unlink.
 fn remove_files(file: &std::path::Path) -> Result<(), SdkRefusal> {
@@ -164,12 +105,19 @@ fn remove_files(file: &std::path::Path) -> Result<(), SdkRefusal> {
 /// evidence, and a failed receipt read returns its error without deleting.
 pub fn forget_finished(state: &SandboxState, token: WorkspaceToken) -> Result<(), SdkRefusal> {
     let file = record(state, token);
-    if let Some(value) = observed(&file)? {
-        if finished(&value) {
-            return remove_files(&file);
-        }
+    if observed(&file)?.as_ref().is_some_and(finished) {
+        return remove_files(&file);
     }
     Ok(())
+}
+
+/// A vanished receipt proves departure only if the exact live record
+/// vanished too. An aborted owner can leave live JSON with no answer.
+pub fn missing_receipt(state: &SandboxState, token: Option<WorkspaceToken>) -> SdkRefusal {
+    match token.map(|t| discovery::workspace_file(state, t).try_exists()) {
+        Some(Ok(false)) => refused("NotMounted", "Workspace already unmounted"),
+        _ => refused("Unknown", "unmount ended without a terminal receipt"),
+    }
 }
 
 pub fn repeat(value: &SdkValue) -> Outcome {
@@ -261,7 +209,7 @@ fn idle_record(path: &std::path::Path) -> Result<Option<SdkValue>, SdkRefusal> {
     if value.get_text("state") != Some("Unmounting") {
         return Ok(Some(value));
     }
-    let available = lease(&path.with_extension("unmount-lock"), false)?;
+    let available = lease(path, false)?;
     // Publication may have completed between our read and lease acquisition.
     let latest = observed(path)?;
     match latest {
@@ -417,7 +365,7 @@ pub fn recover_terminal(
     turn: Option<layerfs_store::data::project::record::discovery::Guard>,
 ) -> Result<(), SdkRefusal> {
     let file = record(state, token);
-    let Some(_lease) = lease(&file.with_extension("unmount-lock"), true)? else {
+    let Some(_lease) = lease(&file, true)? else {
         return Ok(());
     };
     let Some(value) = observed(&file)? else {
@@ -558,7 +506,7 @@ pub(crate) fn held(directory: &std::path::Path, path: &str) -> Result<bool, SdkR
 /// Whether the record at `record` (a `workspace/<id>.unmount`) holds no
 /// lease: a free one has no attempt in progress.
 pub(crate) fn lease_free(record: &std::path::Path) -> Result<bool, SdkRefusal> {
-    Ok(lease(&record.with_extension("unmount-lock"), false)?.is_some())
+    Ok(lease(record, false)?.is_some())
 }
 pub fn forceable(value: &SdkValue) -> bool {
     // Only a record the daemon itself answered `Retained` at `Detach` may be
@@ -630,8 +578,10 @@ fn begin_inner(
     forced: bool,
     instance: Option<[u8; 32]>,
 ) -> Result<Attempt, SdkRefusal> {
-    let file = open_lease(&path_record.with_extension("unmount-lock"), true, true)?
+    let lock = path_record.with_extension("unmount-lock");
+    let file = entity::try_current(&lock, true)?
         .ok_or_else(|| refused("Busy", "Workspace is Unmounting"))?;
+    layerfs_store::data::project::record::discovery::private(&lock, false)?;
     let attempt = Attempt {
         _lease: file,
         instance,

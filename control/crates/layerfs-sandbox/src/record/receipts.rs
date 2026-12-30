@@ -74,7 +74,7 @@ pub fn repeat_completed(
     }
     let token = discovery::token_of(binding)?;
     let file = super::record(&state, token);
-    let Some(_lease) = lease(&file.with_extension("unmount-lock"), true)? else {
+    let Some(_lease) = lease(&file, true)? else {
         return Ok(answer);
     };
     let wait = Duration::from_secs(2);
@@ -134,21 +134,7 @@ pub fn join(state: &SandboxState, token: WorkspaceToken, deadline: Instant) -> O
             Ok(Some(value)) => return super::repeat(&value),
             Err(error) if error.code == "Busy" => {}
             Err(error) => return Err(error),
-            Ok(None) => {
-                // A receipt removed after its cleanup finished names a
-                // departed Workspace; only an owner cancelled before its
-                // cleanup finishes leaves live JSON behind with no answer.
-                if !discovery::workspace_file(state, token)
-                    .try_exists()
-                    .unwrap_or(true)
-                {
-                    return Err(refused("NotMounted", "Workspace already unmounted"));
-                }
-                return Err(refused(
-                    "Unknown",
-                    "unmount ended without a terminal receipt",
-                ));
-            }
+            Ok(None) => return Err(super::missing_receipt(state, Some(token))),
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -171,10 +157,9 @@ pub fn prune(state: &SandboxState) -> Result<()> {
         let Some(id) = file.file_stem().and_then(|name| name.to_str()) else {
             continue;
         };
-        let lock = file.with_extension("unmount-lock");
         // A repeat can own the lease during Status. Still charge this Store's
         // receipt, but never probe or unlink it without exclusive ownership.
-        let owner = lease(&lock, true)?;
+        let owner = lease(&file, true)?;
         let Some(value) = observed(&file)? else {
             continue;
         };
@@ -250,7 +235,7 @@ pub(crate) fn retired_by(directory: &Path, store: &str) -> Result<Vec<Retired>> 
         {
             continue;
         }
-        let guard = lease(&file.with_extension("unmount-lock"), true)?
+        let guard = lease(&file, true)?
             .ok_or_else(|| refused("Busy", "Workspace cleanup still running"))?;
         if observed(&file)?.as_ref() != Some(&value) {
             return Err(refused("Busy", "Workspace receipt changed during cleanup"));

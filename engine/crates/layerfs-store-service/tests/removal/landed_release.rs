@@ -68,6 +68,7 @@ impl HistoryCatalog for Locked {
         fork(request: &ForkRequest) -> HistoryResult<BranchSnapshot>;
         merge_base(left: NodeId, right: NodeId) -> HistoryResult<Option<NodeId>>;
         is_ancestor(ancestor: NodeId, descendant: NodeId) -> HistoryResult<bool>;
+        held(holder: [u8; 16]) -> HistoryResult<Box<dyn HistoryCatalog>>;
         commit_branch(request: &CommitRequest) -> HistoryResult<CommitOutcome>;
         add_layer(request: &AddLayerRequest) -> HistoryResult<AddLayerOutcome>;
         add_layer_with_root(request: &AddLayerRequest, root: layerfs_content::ObjectId) -> HistoryResult<AddLayerOutcome>;

@@ -742,7 +742,7 @@ fn a_chunk_over_a_base_that_loses(lands: Lands, full: Full) {
 }
 
 /// Holds the worker that has the trial of the chunk `apart` from the lost
-/// chain (`tests/trial_fault.rs`).
+/// chain (`trial_fault.rs`).
 pub(crate) trait Hold: std::fmt::Debug + Send + Sync {
     /// Before the Save, with the id of that chunk.
     fn arm(&self, storage: &Storage, chunk: ObjectId);

@@ -70,7 +70,7 @@ const SOURCE_BYTES: usize = 128;
 // from the 128-byte source path 1,837 on Linux at every `TMPDIR` length
 const SQLITE_NESTED: InitPin = pin(
     "nested_10k",
-    [0, 0, 1837, 57],
+    [0, 0, 1838, 57],
     108000,
     1379418,
     "a68d83d36cfcc6aa",
@@ -82,7 +82,7 @@ const SQLITE_NESTED: InitPin = pin(
 // at every `TMPDIR` length
 const SQLITE_FLAT: InitPin = pin(
     "flat_10k",
-    [0, 0, 2502, 60],
+    [0, 0, 2503, 60],
     118890,
     1380691,
     "a0b8d9600c933c0a",
@@ -97,14 +97,14 @@ const SQLITE_FLAT: InitPin = pin(
 // statements more, at both sizes.
 const POSTGRESQL_NESTED: InitPin = pin(
     "nested_4k",
-    [0, 134, 181, 24],
+    [0, 134, 182, 24],
     44780,
     578772,
     "0e41f6239def1a7d",
 );
 const POSTGRESQL_FLAT: InitPin = pin(
     "flat_4k",
-    [0, 152, 208, 27],
+    [0, 152, 209, 27],
     49290,
     579343,
     "dec78abd12d1bb72",

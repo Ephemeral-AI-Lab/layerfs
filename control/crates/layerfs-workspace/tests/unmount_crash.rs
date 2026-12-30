@@ -1366,6 +1366,7 @@ fn a_finished_unmount_is_neither_saved_nor_replayed() {
         "its lock file is not left behind either"
     );
     let calls_after_first = sent.lock().unwrap().clone();
+    mode.lock().unwrap().recovery = true;
 
     assert_eq!(by_id().unwrap_err().code, "NotMounted");
     assert_eq!(unmount(&home).unwrap_err().code, "NotMounted");
@@ -1528,6 +1529,31 @@ fn a_delayed_repeat_after_remount_never_touches_the_replacement() {
         calls,
         "a late repeat of the old id sends nothing to the daemon"
     );
+    cleanup(&home);
+}
+
+#[test]
+fn owner_finishing_during_status_is_not_mounted_without_a_second_detach() {
+    use layerfs_sandbox::record::unmount_guard;
+    let (home, sent, mode, file) = mounted("finish-during-status");
+    let state = layerfs_sandbox::lifecycle::registry::sandbox(&host(&home)).unwrap();
+    let owner = unmount_guard::begin(&state, token(), MOUNT).unwrap();
+    let answer = SdkValue::map([("kind", SdkValue::text("Unmounted"))]);
+    unmount_guard::finish(&owner, MOUNT, &Ok(answer), false).unwrap();
+    *mode.lock().unwrap() = Mode {
+        recovery: true,
+        missing: true,
+        on_status: Some(Arc::new(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            unmount_guard::cleanup(&state, token(), deadline).unwrap();
+            unmount_guard::forget_finished(&state, token()).unwrap();
+        })),
+        ..Default::default()
+    };
+    assert_eq!(unmount(&home).unwrap_err().code, "NotMounted");
+    assert_eq!(*sent.lock().unwrap(), ["status"]);
+    assert!(!file.exists() && !json_path(&home).exists());
+    drop(owner);
     cleanup(&home);
 }
 

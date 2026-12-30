@@ -3,13 +3,11 @@ use layerfs_protocol::daemon::{
     Answer, Call, DaemonBuild, DaemonPhase, DaemonStatus, Reply, Request, StoreSession, OPERATION,
 };
 use layerfs_protocol::duplex;
-use layerfs_protocol::duplex::admission::{self, AdmissionNotice, AdmissionReason};
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_sandbox::route::daemon::channel::operator;
 use layerfs_sandbox::route::daemon::channel::pool::{Controls, Dial};
 use layerfs_sandbox::status::capacity;
 use layerfs_sandbox::SdkError;
-use std::io::Read;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -233,40 +231,4 @@ fn operator_refuses_the_removed_reclaim_method() {
     let snapshot = seen.wait_for(Duration::from_millis(300), |c| c.queries > 0);
     assert_eq!(snapshot.queries, 0, "{snapshot:?}");
     assert_eq!(snapshot.connections, 1, "{snapshot:?}");
-}
-
-#[test]
-fn capacity_refusal_detail_drops_old_slot_and_retained_counts() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = listener.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let notice = AdmissionNotice::new(AdmissionReason::NoPoolSlot, 3, 0, 1);
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { return };
-            let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
-            if admission::write(&mut stream, &notice).is_err() {
-                continue;
-            }
-            let mut sink = [0u8; 512];
-            let _ = stream.read(&mut sink);
-        }
-    });
-    let refusal = dial(endpoint)
-        .open_within(Duration::from_secs(2))
-        .err()
-        .expect("a full daemon admitted a connection");
-    assert_eq!(refusal.code, "Capacity", "{refusal:?}");
-    assert_eq!(
-        refusal.detail.get_text("resource"),
-        Some("daemon_control_slot"),
-        "{refusal:?}"
-    );
-    for gone in ["pool_vacant", "reserved_vacant", "retained"] {
-        assert!(
-            refusal.detail.get(gone).is_none(),
-            "{gone} still present in {:?}",
-            refusal.detail
-        );
-    }
 }

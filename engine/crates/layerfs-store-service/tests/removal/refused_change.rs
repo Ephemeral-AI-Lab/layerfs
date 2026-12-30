@@ -241,6 +241,7 @@ impl HistoryCatalog for Counted {
         merge_branch(request: &BranchMergeRequest) -> HistoryResult<BranchSnapshot>;
         merge_into_branch(request: &BranchMergeRequest) -> HistoryResult<BranchSnapshot>;
         gc_register(intent: &GcIntent) -> HistoryResult<()>;
+        held(holder: [u8; 16]) -> HistoryResult<Box<dyn HistoryCatalog>>;
         gc_release(op_id: &[u8; 16]) -> HistoryResult<()>;
         gc_release_lost(op_id: &[u8; 16]) -> HistoryResult<()>;
         gc_mark_uncertain(op_id: &[u8; 16]) -> HistoryResult<bool>;

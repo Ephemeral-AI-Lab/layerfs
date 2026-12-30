@@ -177,7 +177,7 @@ impl Application {
                 .spawn(move || {
                     let mut guard = guard;
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        application.connection(stream, ticket)
+                        application.connection(stream, ticket, &mut guard)
                     }))
                     .unwrap_or_else(|payload| Err(panic_failure(ticket, payload)));
                     guard.finish(result);
@@ -189,7 +189,12 @@ impl Application {
         }
     }
 
-    fn connection(&self, stream: TcpStream, ticket: SlotTicket) -> Result<(), ConnectionFailure> {
+    fn connection(
+        &self,
+        stream: TcpStream,
+        ticket: SlotTicket,
+        guard: &mut SlotGuard,
+    ) -> Result<(), ConnectionFailure> {
         let slot = ticket.index;
         let class = if slot == usize::from(self.setup.limits.connections) {
             SlotClass::Reserved
@@ -390,6 +395,9 @@ impl Application {
                     }
                     drop(served);
                     if done {
+                        // The peer takes the close for a free slot: an
+                        // unmount revokes, then dials again to detach.
+                        guard.finish(Ok(()));
                         return Ok(());
                     }
                 }

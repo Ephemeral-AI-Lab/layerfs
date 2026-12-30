@@ -18,8 +18,9 @@ use super::close::{in_use, reaper, release_lease, CloseReport};
 use crate::admin::open::args::OpenArgs;
 use crate::admin::open::lease::Lease;
 use crate::admin::open::service::{self as direct, Completion, Route, Slot};
+use crate::Result;
 use layerfs_home::reply::outcome::{failed, with_next, Outcome};
-use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_protocol::sdk::SdkValue;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -35,7 +36,7 @@ pub(super) struct Entry {
     /// Calls running on it now.
     pub(super) calls: usize,
     /// None while an idle checkpoint pins the lease, otherwise its last result.
-    pub(super) checkpoint: Option<Result<Option<bool>, SdkRefusal>>,
+    pub(super) checkpoint: Option<Result<Option<bool>>>,
     pub(super) lease: Option<Lease>,
 }
 
@@ -107,20 +108,30 @@ pub fn run(op: &str, open: &OpenArgs, args: SdkValue, lease: Option<Lease>) -> O
         path: enter(open, lease, 1)?,
         owner: Route::Direct,
     };
-    call(op, open, args, running)
+    call(op, open, args, running, None)
 }
 
-pub(super) fn call(op: &str, open: &OpenArgs, args: SdkValue, running: Running) -> Outcome {
+pub(super) fn call(
+    op: &str,
+    open: &OpenArgs,
+    args: SdkValue,
+    running: Running,
+    source: Option<&mut dyn layerfs_store_service::methods::Source>,
+) -> Outcome {
     layerfs_home::log::trace::step("store_open");
     // An admitting call reads the bounded places this home can speak for,
     // once; no other call reads the home (`place_view::admits`). The engine
     // never opens a home record; a worker call installs its own view before
     // this, and that view is kept.
-    let outcome = match crate::admin::route::place_view::admits(op) {
-        true => crate::admin::route::place_view::scoped(open, || {
-            direct::call_owned(op, open, args, running.owner)
-        }),
-        false => direct::call_owned(op, open, args, running.owner),
+    let outcome = match source {
+        Some(source) => direct::service(open, running.owner)
+            .and_then(|service| direct::dispatch_streamed(&service, op, args, source)),
+        None if crate::admin::route::place_view::admits(op) => {
+            crate::admin::route::place_view::scoped(open, || {
+                direct::call_owned(op, open, args, running.owner)
+            })
+        }
+        None => direct::call_owned(op, open, args, running.owner),
     };
     layerfs_home::log::trace::step("call");
     drop(running);
@@ -166,38 +177,30 @@ impl Drop for Running {
 /// Opens the Store `args` name (`storePath`) in this process if it is not
 /// open yet, `lease` held while it stays open: Store methods and the host
 /// Sandbox code that reads a Branch through it both find it. Its path.
-pub fn hold(args: &OpenArgs, lease: Option<Lease>) -> Result<PathBuf, SdkRefusal> {
+pub fn hold(args: &OpenArgs, lease: Option<Lease>) -> Result<PathBuf> {
     enter(args, lease, 0)
 }
 
 /// [`hold`], counting `calls` more calls running on it.
-pub(super) fn enter(
-    args: &OpenArgs,
-    lease: Option<Lease>,
-    calls: usize,
-) -> Result<PathBuf, SdkRefusal> {
+pub(super) fn enter(args: &OpenArgs, lease: Option<Lease>, calls: usize) -> Result<PathBuf> {
     let path = args.store_path()?;
     let pending = loop {
         let mut open = cache();
-        if open.get(&path).is_some_and(|cached| cached.host.is_some()) {
+        let Some(cached) = open.get_mut(&path) else {
+            break reserve(&mut open, path.clone(), None);
+        };
+        if cached.host.is_some() {
             return Err(in_use(&path, "host"));
         }
-        match open.get_mut(&path).map(|cached| &mut cached.state) {
-            Some(Slot::Ready(entry)) => {
+        match &mut cached.state {
+            Slot::Ready(entry) => {
                 entry.admit(calls);
                 return Ok(path);
             }
-            Some(Slot::Opening(pending)) => {
-                let pending = pending.clone();
-                drop(open);
-                pending.wait()?;
+            Slot::Opening(pending) => pending.clone().wait_after(open)?,
+            Slot::Closing(pending) => {
+                pending.clone().wait_after(open)?;
             }
-            Some(Slot::Closing(pending)) => {
-                let pending = pending.clone();
-                drop(open);
-                pending.wait()?;
-            }
-            None => break reserve(&mut open, path.clone(), None),
         }
     };
     opened(&path, args, calls, Route::Direct, pending, || Ok(lease))?;
@@ -226,8 +229,8 @@ pub(super) fn opened(
     calls: usize,
     owner: Route,
     pending: Arc<Completion<()>>,
-    claim: impl FnOnce() -> Result<Option<Lease>, SdkRefusal>,
-) -> Result<(), SdkRefusal> {
+    claim: impl FnOnce() -> Result<Option<Lease>>,
+) -> Result<()> {
     direct::transition(
         || {
             // Establish idle cleanup before taking ownership or charging

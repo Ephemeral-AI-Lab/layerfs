@@ -173,7 +173,7 @@ fn unmount_inner(
         (value, _) => value?,
     };
     if current != first {
-        let latest = current.ok_or_else(|| refused("Unknown", "unmount changed"))?;
+        let latest = current.ok_or_else(|| unmount_guard::missing_receipt(&state, target))?;
         return unmount_guard::repeat(&unmount_guard::project_witness(latest));
     }
     if let (Some(value), None) = (&projected, target) {

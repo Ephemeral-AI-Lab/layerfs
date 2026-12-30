@@ -493,6 +493,10 @@ impl HistoryCatalog for HistoryProvider {
         }
     }
 
+    fn held(&self, holder: [u8; 16]) -> HistoryResult<Box<dyn HistoryCatalog>> {
+        Ok(Box::new(self.held_by(Some(holder))))
+    }
+
     fn commit_branch(&self, request: &CommitRequest) -> HistoryResult<CommitOutcome> {
         self.write(|tx| commit::commit_branch(tx, request))
     }

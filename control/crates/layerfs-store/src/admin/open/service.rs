@@ -21,9 +21,15 @@
 //! same folder removes it. Each call runs once: a refused or failed call
 //! returns its own error, nothing is sent again.
 use crate::admin::open::args::{OpenArgs, ROUTING};
+use crate::admin::record::identity::{identity, Identity, Kind};
+use crate::admin::status::state::{outdated_fix, OLD_STORE};
+use crate::backend::postgresql::open as postgres;
 use layerfs_home::lock::mutex::lock;
-use layerfs_home::reply::outcome::{failed, refused, with_fix, Outcome};
+use layerfs_home::reply::outcome::{
+    busy, failed, in_use, invalid_input, refused, unsupported, with_fix, Outcome,
+};
 use layerfs_protocol::sdk::{SdkCall, SdkRefusal, SdkValue};
+use layerfs_store_service::methods;
 use layerfs_store_service::{OpenRefusal, StoreService};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -42,10 +48,7 @@ impl Route {
         if self == opened.owner {
             Ok(())
         } else {
-            Err(refused(
-                "InUse",
-                "the Store service belongs to another route",
-            ))
+            Err(in_use("the Store service belongs to another route"))
         }
     }
 }
@@ -83,20 +86,21 @@ impl<T: Clone> Completion<T> {
         }
     }
 
-    pub(crate) fn finish(&self, result: Result<T, SdkRefusal>) -> Result<T, SdkRefusal> {
-        *self
-            .result
+    fn result(&self) -> std::sync::MutexGuard<'_, Option<Result<T, SdkRefusal>>> {
+        self.result
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(result.clone());
+            .unwrap_or_else(|error| error.into_inner())
+    }
+    pub(crate) fn finish(&self, result: Result<T, SdkRefusal>) -> Result<T, SdkRefusal> {
+        *self.result() = Some(result.clone());
         self.done.notify_all();
         result
     }
 
-    pub(crate) fn wait(&self) -> Result<T, SdkRefusal> {
-        let result = self
-            .result
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+    // Take a reference to this exact transition before releasing its locks.
+    pub(super) fn wait_after(self: Arc<Self>, locks: impl Sized) -> Result<T, SdkRefusal> {
+        drop(locks);
+        let result = self.result();
         let result = self
             .done
             .wait_while(result, |result| result.is_none())
@@ -114,7 +118,7 @@ pub(crate) fn transition<T, R>(
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
         Ok(result) => publish(result),
         Err(panic) => {
-            publish(Err(refused("Failed", "Store cache transition panicked")));
+            publish(Err(failed("Store cache transition panicked")));
             std::panic::resume_unwind(panic)
         }
     }
@@ -122,44 +126,41 @@ pub(crate) fn transition<T, R>(
 
 /// Opens the Store at `store` for this process, or refuses.
 fn open(store: &Path, args: &OpenArgs, owner: Route) -> Result<Opened, SdkRefusal> {
-    let identity = crate::admin::record::identity::identity(args)?;
-    let private = overlay_directory(args)?;
-    let template = private.directory.join("overlay.sqlite");
-    let opened = match identity.kind {
-        crate::admin::record::identity::Kind::Sqlite => {
-            StoreService::open_direct(store, &identity.binding, identity.cursor_key, &template)
+    let (service, private) = open_private(args, |identity, template| match identity.kind {
+        Kind::Sqlite => {
+            StoreService::open_direct(store, &identity.binding, identity.cursor_key, template)
                 .map_err(|refusal| match refusal {
-                    OpenRefusal::Unsupported(reason) => refused("Unsupported", reason.0),
+                    OpenRefusal::Unsupported(reason) => unsupported(reason.0),
                     OpenRefusal::Missing(reason) => refused("NoStore", reason),
-                    OpenRefusal::Busy(reason) => refused("Busy", reason),
-                    OpenRefusal::Outdated(status) => {
-                        refused(crate::admin::status::state::OLD_STORE, status)
-                    }
+                    OpenRefusal::Busy(reason) => busy(reason),
+                    OpenRefusal::Outdated(status) => refused(OLD_STORE, status),
                     OpenRefusal::Failed(reason) => refused("Failed", reason),
                 })
         }
-        crate::admin::record::identity::Kind::Postgresql { .. } => {
-            crate::backend::postgresql::open::open_postgres(
-                args.postgresql.as_ref(),
-                &identity,
-                &template,
-            )
+        Kind::Postgresql { .. } => {
+            postgres::open_postgres(args.postgresql.as_ref(), identity, template)
         }
-    };
-    // an older-format Store names the call that clears it, if any (`state::outdated_fix`)
-    let opened = opened.map_err(|refusal| with_upgrade_fix(args, &identity, refusal));
-    match opened {
-        Ok(service) => Ok(Opened {
-            owner,
-            service: Arc::new(service),
-            clients: 0,
-            private,
-        }),
-        Err(refusal) => {
+    })?;
+    Ok(Opened {
+        owner,
+        service: Arc::new(service),
+        clients: 1,
+        private,
+    })
+}
+
+fn open_private(
+    args: &OpenArgs,
+    open: impl FnOnce(&Identity, &Path) -> Result<StoreService, SdkRefusal>,
+) -> Result<(StoreService, Private), SdkRefusal> {
+    let identity = identity(args)?;
+    let private = overlay_directory(args)?;
+    let service = open(&identity, &private.directory.join("overlay.sqlite"))
+        .map_err(|refusal| with_upgrade_fix(args, &identity, refusal))
+        .inspect_err(|_| {
             let _ = std::fs::remove_dir_all(&private.directory);
-            Err(refusal)
-        }
-    }
+        })?;
+    Ok((service, private))
 }
 
 /// A new private overlay directory under a random name (#436), readable
@@ -206,10 +207,10 @@ fn private_parent(args: &OpenArgs) -> (PathBuf, bool) {
     if layerfs_persistence::local_filesystem(&temporary).is_ok() {
         return (temporary, false);
     }
-    let home = match &args.home {
-        Some(home) => Some(home.clone()),
-        None => layerfs_home::disk::root::home(None).ok(),
-    };
+    let home = args
+        .home
+        .clone()
+        .or_else(|| layerfs_home::disk::root::home(None).ok());
     match home {
         Some(home) if matches!(detect(&home), Ok(Layout::Current(_) | Layout::WorkerRoot)) => {
             (layerfs_home::disk::paths::temporary_dir(&home), true)
@@ -376,24 +377,14 @@ fn private_folder(folder: &Path) -> std::io::Result<()> {
     builder.create(folder)
 }
 
-fn with_upgrade_fix(
-    args: &OpenArgs,
-    identity: &crate::admin::record::identity::Identity,
-    refusal: SdkRefusal,
-) -> SdkRefusal {
-    match (&args.store, refusal.code.as_str()) {
-        (Some(store), crate::admin::status::state::OLD_STORE) => {
-            let postgresql = matches!(
-                identity.kind,
-                crate::admin::record::identity::Kind::Postgresql { .. }
-            );
-            match crate::admin::status::state::outdated_fix(store, postgresql, &refusal.message) {
-                Some(fix) => with_fix(refusal, fix),
-                None => refusal,
-            }
+fn with_upgrade_fix(args: &OpenArgs, identity: &Identity, refusal: SdkRefusal) -> SdkRefusal {
+    if let (Some(store), OLD_STORE) = (&args.store, refusal.code.as_str()) {
+        let postgresql = matches!(identity.kind, Kind::Postgresql { .. });
+        if let Some(fix) = outdated_fix(store, postgresql, &refusal.message) {
+            return with_fix(refusal, fix);
         }
-        _ => refusal,
     }
+    refusal
 }
 
 /// Direct calls that use only published data, with no writer or Workspace.
@@ -435,8 +426,8 @@ pub(crate) fn open_postgres_read(
     args: &OpenArgs,
     next: Option<(&str, &SdkValue)>,
 ) -> Result<StoreService, SdkRefusal> {
-    let identity = crate::admin::record::identity::identity(args)?;
-    crate::backend::postgresql::open::open_read_only(args.postgresql.as_ref(), &identity, next)
+    let identity = identity(args)?;
+    postgres::open_read_only(args.postgresql.as_ref(), &identity, next)
         .map_err(|refusal| with_upgrade_fix(args, &identity, refusal))
 }
 
@@ -444,22 +435,9 @@ pub(crate) fn open_postgres_read(
 /// between CLI writes (#819 P-B, [`crate::backend::postgresql::pool`]), with its own
 /// private overlay directory, which the caller removes after closing it.
 pub(crate) fn open_postgres_write(args: &OpenArgs) -> Result<(StoreService, Private), SdkRefusal> {
-    let identity = crate::admin::record::identity::identity(args)?;
-    let private = overlay_directory(args)?;
-    let template = private.directory.join("overlay.sqlite");
-    let opened = crate::backend::postgresql::open::open_postgres_held(
-        args.postgresql.as_ref(),
-        &identity,
-        &template,
-    )
-    .map_err(|refusal| with_upgrade_fix(args, &identity, refusal));
-    match opened {
-        Ok(service) => Ok((service, private)),
-        Err(refusal) => {
-            let _ = std::fs::remove_dir_all(&private.directory);
-            Err(refusal)
-        }
-    }
+    open_private(args, |identity, template| {
+        postgres::open_postgres_held(args.postgresql.as_ref(), identity, template)
+    })
 }
 
 /// One more client of the Store a call names, opening it first.
@@ -473,9 +451,7 @@ pub(super) fn acquire(store: &Path, args: &OpenArgs, owner: Route) -> Result<(),
                 return Ok(());
             }
             Some(Slot::Opening(pending) | Slot::Closing(pending)) => {
-                let pending = pending.clone();
-                drop(stores);
-                pending.wait()?;
+                pending.clone().wait_after(stores)?;
             }
             None => {
                 let pending = Arc::new(Completion::new());
@@ -489,8 +465,7 @@ pub(super) fn acquire(store: &Path, args: &OpenArgs, owner: Route) -> Result<(),
         |result| {
             let mut stores = lock(&STORES)?;
             pending.finish(match result {
-                Ok(mut opened) => {
-                    opened.clients = 1;
+                Ok(opened) => {
                     *stores.get_mut(store).expect("open reserved") = Slot::Ready(opened);
                     Ok(())
                 }
@@ -513,7 +488,7 @@ pub(super) fn release(store: &Path, owner: Route) -> Result<(), SdkRefusal> {
     let opened = {
         let mut stores = lock(&STORES)?;
         let Some(Slot::Ready(opened)) = stores.get_mut(store) else {
-            return Err(refused("InvalidInput", "this process holds no such Store"));
+            return Err(invalid_input("this process holds no such Store"));
         };
         owner.check(opened)?;
         opened.clients -= 1;
@@ -546,10 +521,7 @@ fn close_service(opened: Opened) -> Result<(), SdkRefusal> {
             service.store.release_producer();
             Ok(())
         }
-        Err(_) => Err(refused(
-            "InUse",
-            "a host call still holds the Store service",
-        )),
+        Err(_) => Err(in_use("a host call still holds the Store service")),
     };
     let removed = std::fs::remove_dir_all(&opened.private.directory).map_err(failed);
     closed.and(removed)
@@ -563,10 +535,7 @@ pub(crate) fn service(args: &OpenArgs, owner: Route) -> Result<Arc<StoreService>
 pub(super) fn service_at(store: &Path, owner: Route) -> Result<Arc<StoreService>, SdkRefusal> {
     let stores = lock(&STORES)?;
     let Some(Slot::Ready(opened)) = stores.get(store) else {
-        return Err(refused(
-            "InvalidInput",
-            "the client has not opened its Store",
-        ));
+        return Err(invalid_input("the client has not opened its Store"));
     };
     owner.check(opened)?;
     Ok(opened.service.clone())
@@ -603,18 +572,6 @@ pub(crate) fn call_owned(method: &str, open: &OpenArgs, args: SdkValue, owner: R
     dispatch(&service, method, args)
 }
 
-/// [`call_owned`] with the write's content or changes pulled from `source`.
-pub(crate) fn call_streamed(
-    method: &str,
-    open: &OpenArgs,
-    args: SdkValue,
-    owner: Route,
-    source: &mut dyn layerfs_store_service::methods::Source,
-) -> Outcome {
-    let service = service(open, owner)?;
-    dispatch_streamed(&service, method, args, source)
-}
-
 /// Runs write `method` once on `service`, its content or changes pulled
 /// from `source` (a host worker's held PostgreSQL write session).
 pub(crate) fn dispatch_streamed(
@@ -623,29 +580,19 @@ pub(crate) fn dispatch_streamed(
     args: SdkValue,
     source: &mut dyn layerfs_store_service::methods::Source,
 ) -> Outcome {
-    let call = SdkCall {
-        method: method.to_owned(),
-        args: routed_out(args),
-    };
-    layerfs_store_service::methods::call_streamed(service, &call, source)
+    methods::call_streamed(service, &routed_call(method, args), source)
 }
 
-fn routed_out(args: SdkValue) -> SdkValue {
-    match args {
-        SdkValue::Map(fields) => SdkValue::Map(
-            fields
-                .into_iter()
-                .filter(|(name, _)| !ROUTING.contains(&name.as_str()))
-                .collect(),
-        ),
-        other => other,
+fn routed_call(method: &str, mut args: SdkValue) -> SdkCall {
+    if let SdkValue::Map(fields) = &mut args {
+        fields.retain(|(name, _)| !ROUTING.contains(&name.as_str()));
+    }
+    SdkCall {
+        method: method.to_owned(),
+        args,
     }
 }
 
 pub(crate) fn dispatch(service: &StoreService, method: &str, args: SdkValue) -> Outcome {
-    let call = SdkCall {
-        method: method.to_owned(),
-        args: routed_out(args),
-    };
-    layerfs_store_service::methods::call(service, &call)
+    methods::call(service, &routed_call(method, args))
 }

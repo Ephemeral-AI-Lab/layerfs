@@ -6,7 +6,6 @@ mod invalidate;
 mod state;
 mod writeout;
 
-pub use drain::Detach;
 pub(crate) use invalidate::Deferred;
 pub use invalidate::Invalidator;
 pub use state::{

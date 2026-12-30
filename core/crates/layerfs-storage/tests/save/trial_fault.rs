@@ -1,31 +1,12 @@
-//! A worker held, slow or panicking inside a chunk's trial (#433),
-//! compiled only when the `trial-fault` feature is enabled:
-//! `cargo test -p layerfs-storage --features trial-fault --test trial_fault`
-//!
-//! A trial calls nothing a test controls, so only this feature's gate holds a
-//! worker in one. The scenario and its fixtures are the `save` binary's; with
-//! them come the tests of those modules, which run here once more.
+//! A worker held, slow or panicking inside a chunk's trial (#433), in a build with
+//! the `trial-fault` feature: a trial calls nothing a test controls, so only this
+//! feature's gate holds a worker in one. The scenario and its fixtures are those of
+//! `overlapped_waves` and `trials_ahead`.
 #![cfg(feature = "trial-fault")]
-#[path = "support/chain_provider.rs"]
-mod chains;
-#[path = "support/memory_metadata.rs"]
-mod metadata;
-// The normal tests of this file use the rest.
-#[allow(dead_code)]
-#[path = "save/overlapped_waves.rs"]
-mod overlapped_waves;
-#[path = "support/mod.rs"]
-mod support;
-#[path = "save/trials_ahead.rs"]
-mod trials_ahead;
-// `overlapped_waves` stores through it; its tests run here once more too.
-#[allow(dead_code)]
-#[path = "save/unsettled_bases.rs"]
-mod unsettled_bases;
-
+use crate::overlapped_waves::{a_chunk_over_a_losing_base, Full, Hold, Hook, Lands};
+use crate::trials_ahead::{chunk, chunk_bytes, Store};
 use layerfs_content::{FinalizedObject, ObjectId};
 use layerfs_storage::{Storage, StorageError};
-use overlapped_waves::{a_chunk_over_a_losing_base, Full, Hold, Hook, Lands};
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -34,7 +15,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use trials_ahead::{chunk, chunk_bytes, Store};
 
 /// When the worker that has `n`'s trial ends it, which the landing dropped.
 #[derive(Clone, Copy, Debug, PartialEq)]
