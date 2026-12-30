@@ -5,6 +5,14 @@ and carries evidence of it that LayerFS wrote from its own call log. This
 page is the route; the rules it points to are the authority
 ([layerfs-project#382](https://github.com/Ephemeral-AI-Lab/layerfs-project/issues/382)).
 
+## Features planned for removal
+
+We no longer accept requests or pull requests to extend features
+[scheduled for removal in #528](https://github.com/Ephemeral-AI-Lab/layerfs-project/issues/528).
+These include machine management, Lima, Apple container and built-in SQLite
+backups to S3 and R2. Please report migration blockers in #528. We welcome
+work on migration, replacements and the removal itself.
+
 ## Where to start
 
 | You have | Go to |
