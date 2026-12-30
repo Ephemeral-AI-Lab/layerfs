@@ -1,4 +1,4 @@
-//! Progress declarations include machine provisioning and retain function-value refusal.
+//! Check progress declarations and function-value refusal on each platform.
 use layerfs_api::Kind;
 use layerfs_protocol::sdk::SdkValue;
 
@@ -16,6 +16,9 @@ fn declaring(option: &str) -> Vec<String> {
 
 #[test]
 fn progress_functions_are_declared_by_their_calls() {
+    #[cfg(windows)]
+    assert!(declaring("on_progress").is_empty());
+    #[cfg(unix)]
     // six of them doctors: each finished thing is one event
     assert_eq!(
         declaring("on_progress"),
@@ -60,9 +63,13 @@ fn progress_functions_are_declared_by_their_calls() {
                 .count()
         })
         .sum();
+    #[cfg(unix)]
     assert_eq!(functions, 24);
+    #[cfg(windows)]
+    assert_eq!(functions, 0);
 }
 
+#[cfg(unix)]
 #[test]
 fn function_options_are_refused_as_values_before_any_effect() {
     let create = layerfs_api::find("machine.create").expect("machine.create is in the table");
@@ -91,6 +98,30 @@ fn function_options_are_refused_as_values_before_any_effect() {
     assert!(events.is_empty(), "refused before any effect: {events:?}");
     assert!(!home.join("machine").exists(), "nothing was created");
     let _ = std::fs::remove_dir_all(&home);
+}
+
+#[cfg(windows)]
+#[test]
+fn native_progress_value_is_refused_before_effects() {
+    let root = std::env::temp_dir().join(format!("layerfs-native-progress-{}", std::process::id()));
+    assert!(!root.try_exists().unwrap());
+    let args = SdkValue::map([
+        (
+            "workspace",
+            SdkValue::text(format!("host:{}", "11".repeat(32))),
+        ),
+        ("on_progress", SdkValue::text("f")),
+    ]);
+    let refused = layerfs_api::call(Some(&root), "workspace.status", args, &mut |_| {
+        panic!("event before refusal")
+    })
+    .unwrap_err();
+    assert_eq!(refused.code, "InvalidInput");
+    assert_eq!(
+        refused.message,
+        "workspace.status: unknown argument `on_progress`"
+    );
+    assert!(!root.try_exists().unwrap());
 }
 
 #[test]
@@ -139,6 +170,14 @@ fn progress_calls_declare_phases_in_form_with_commit_and_bytes_flags() {
             );
         }
     }
+    #[cfg(windows)]
+    assert!(layerfs_api::calls().iter().all(|entry| !entry.progress()));
+    #[cfg(unix)]
+    check_operation_phases(&calls);
+}
+
+#[cfg(unix)]
+fn check_operation_phases(calls: &[SdkValue]) {
     let find = |name: &str| {
         let (family, call) = name.split_once('.').unwrap();
         let row = calls

@@ -28,8 +28,33 @@ fn snapshot(root: &Path) -> BTreeMap<String, Vec<u8>> {
     walk(root, root, &mut out);
     // the home's call log records every call, refused ones too: a line in
     // it is not a change to the home's state
-    out.remove("trace/calls.jsonl");
+    out.remove(&Path::new("trace").join("calls.jsonl").display().to_string());
     out
+}
+
+// Windows has no machine dispatcher. The retained machine and worker
+// records must not expand its call table or grant local Store access.
+#[cfg(windows)]
+fn check_native_refusal(name: &str, platform: &str, code: &str, message: &str) {
+    let expected = match name {
+        "workspace.mount" => (
+            "InvalidInput",
+            "workspace.mount: unknown argument `sandbox`",
+        ),
+        "workspace.commit" => (
+            "InvalidInput",
+            "use the host:<id> returned by the Windows mount",
+        ),
+        // Both calls consult the selected Store's machine before opening it.
+        "project.init" | "branch.fork" => ("Unsupported", removed_reason(platform).unwrap()),
+        _ => {
+            assert!(layerfs_api::find(name).is_none(), "{name}");
+            assert_eq!(code, "InvalidInput", "{name}");
+            assert_eq!(message, format!("no call named `{name}`"));
+            return;
+        }
+    };
+    assert_eq!((code, message), expected, "{name}");
 }
 
 #[test]
@@ -62,6 +87,7 @@ fn every_new_work_route_refuses_before_writes_or_worker_and_daemon_connections()
         };
         for case in cases {
             let name = case.get_text("call").unwrap();
+            #[cfg(unix)]
             let reason = removed_reason(platform).unwrap();
             let refusal = call(
                 Some(crate::root::root_of(&home)),
@@ -70,6 +96,9 @@ fn every_new_work_route_refuses_before_writes_or_worker_and_daemon_connections()
                 &mut |_| panic!("event before refusal"),
             )
             .unwrap_err();
+            #[cfg(windows)]
+            check_native_refusal(name, platform, &refusal.code, &refusal.message);
+            #[cfg(unix)]
             assert_eq!(
                 (refusal.code.as_str(), refusal.message.as_str()),
                 ("Unsupported", reason),
@@ -93,6 +122,12 @@ fn every_new_work_route_refuses_before_writes_or_worker_and_daemon_connections()
             &mut |_| {},
         )
         .unwrap_err();
+        #[cfg(windows)]
+        {
+            assert!(removed_reason(platform).is_some());
+            check_native_refusal("workspace.exec", platform, &refusal.code, &refusal.message);
+        }
+        #[cfg(unix)]
         assert_eq!(refusal.message, removed_reason(platform).unwrap());
         std::fs::remove_dir_all(home).unwrap();
     }
@@ -114,6 +149,12 @@ fn disabled_selection_does_not_create_a_home() {
             &mut |_| {},
         )
         .unwrap_err();
+        #[cfg(windows)]
+        {
+            assert!(removed_reason(platform).is_some());
+            check_native_refusal("machine.create", platform, &refusal.code, &refusal.message);
+        }
+        #[cfg(unix)]
         assert_eq!(refusal.message, removed_reason(platform).unwrap());
         assert!(!home.exists());
     }

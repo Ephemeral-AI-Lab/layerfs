@@ -16,6 +16,8 @@
 //!   and the progress event are the specification's.
 //! - Unix checks all three pilot calls against their rows. Native Windows
 //!   checks the shared Home state and refuses sections and log calls.
+//!   Its smaller native table has its own signatures. Rows and answer
+//!   examples of the full specification remain checked on both platforms.
 //!
 //! Every package has landed: [`PENDING_MUST_BE_EMPTY`] holds the pending
 //! file empty.
@@ -182,6 +184,10 @@ fn every_call_is_migrated_or_pending_and_the_table_names_no_other() {
     let pending = read(PENDING);
     let named: Vec<&str> = rows(&spec).into_iter().map(name).collect();
     assert_eq!(named.len(), 92);
+    // The shared specification includes Unix-only routes. Keep its
+    // cardinality check, and require the complete separate native table.
+    #[cfg(windows)]
+    let named: Vec<_> = crate::table::native::ROWS.iter().map(|r| r.0).collect();
     let waiting = texts(at(&pending, "calls"));
     for call in &named {
         let migrated = layerfs_api::find(call).is_some_and(|entry| entry.form.is_some());
@@ -545,9 +551,42 @@ fn a_migrated_entry_declares_what_its_row_says() {
         let Some(entry) = layerfs_api::find(name(row)).filter(|entry| entry.form.is_some()) else {
             continue;
         };
+        // Compare identical entries in full and shared answer shapes
+        // even when Windows accepts different arguments. Native-only
+        // signatures, routes and private fields are checked in native_table.
+        #[cfg(windows)]
+        match name(row) {
+            "branch.fork" | "commit.get" => {}
+            call @ ("project.init" | "home.init" | "home.get" | "store.create") => {
+                check_form(
+                    &pending,
+                    call,
+                    "result",
+                    entry.form.unwrap(),
+                    at(row, "short"),
+                    at(row, "long"),
+                );
+                migrated.push(entry.name());
+                continue;
+            }
+            _ => continue,
+        }
         check_entry(&pending, entry, row);
         migrated.push(entry.name());
     }
+    #[cfg(windows)]
+    assert_eq!(
+        migrated,
+        [
+            "project.init",
+            "branch.fork",
+            "commit.get",
+            "home.init",
+            "home.get",
+            "store.create"
+        ]
+    );
+    #[cfg(unix)]
     assert!(
         ["home.get", "home.log", "home.clear_log"]
             .iter()
@@ -1323,12 +1362,19 @@ fn the_table_s_json_carries_each_migrated_entry_s_forms() {
     }
     // every call of calls.json that is not pending
     let pending = texts(at(&read(PENDING), "calls")).len();
+    #[cfg(unix)]
     assert_eq!(migrated, rows(&read(SPEC)).len() - pending);
+    #[cfg(windows)]
+    {
+        assert_eq!(pending, 0);
+        assert_eq!(migrated, crate::table::native::ROWS.len());
+    }
 }
 
 /// `store.upgrade` (#804, family N): its row in calls.json declares
 /// `PROGRESS` and the answer the table entry gives, and `--with format` is
 /// a section of `store get` (its own map) and of each `store list` item.
+#[cfg(unix)]
 #[test]
 fn store_upgrade_and_the_format_section_are_the_specification_s() {
     let spec = read(SPEC);

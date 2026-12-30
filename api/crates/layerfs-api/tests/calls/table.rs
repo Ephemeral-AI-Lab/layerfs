@@ -1,6 +1,9 @@
-//! The call table and its dispatcher (#533 step 2): 85 calls in ten
-//! families (the call surface 2.0), arguments checked before any effect, one test per family that
-//! a valid call reaches its family function and a wrong one is refused.
+//! The call table and its dispatcher. Both platforms exercise argument
+//! validation before effects. The Unix family and doctor cases require
+//! the full table. Native Windows has its own direct calls and refusals.
+#[cfg(windows)]
+#[path = "native_table.rs"]
+pub(super) mod native;
 use layerfs_api::{families, json, keys, size, Call, Kind};
 use layerfs_protocol::sdk::SdkValue;
 use std::path::Path;
@@ -55,6 +58,7 @@ fn code(name: &str, args: SdkValue) -> String {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn dispatch_rules_match_the_original_call_sets() {
     const HOST_ROUTE: [&str; 26] = [
@@ -167,11 +171,18 @@ fn each_family_holds_its_own_calls_and_names_are_unique() {
 #[test]
 fn unknown_calls_and_arguments_are_refused_before_any_effect() {
     assert!(code("fs.read", SdkValue::Null).starts_with("InvalidInput: no call named `fs.read`"));
+    #[cfg(unix)]
     assert!(code(
         "project.get",
         map(&[("project", t("shop/api")), ("bogus", t("x"))])
     )
     .starts_with("InvalidInput: project.get: unknown argument `bogus`"));
+    #[cfg(windows)]
+    assert!(code(
+        "commit.get",
+        map(&[("project", t("shop/api")), ("bogus", t("x"))])
+    )
+    .starts_with("InvalidInput: commit.get: unknown argument `bogus`"));
     // a function option never crosses into the library
     assert!(code(
         "store.move",
@@ -184,6 +195,7 @@ fn unknown_calls_and_arguments_are_refused_before_any_effect() {
     .starts_with("InvalidInput"));
 }
 
+#[cfg(unix)]
 #[test]
 fn project_family() {
     for call in ["project.get", "project.delete"] {
@@ -242,6 +254,7 @@ fn branch_family() {
     assert!(!reached.starts_with("InvalidInput"), "{reached}");
 }
 
+#[cfg(unix)]
 #[test]
 fn branch_publish_declares_its_at_expected_and_force_options() {
     // The shell and Node front ends build their arguments from this
@@ -269,6 +282,7 @@ fn branch_publish_declares_its_at_expected_and_force_options() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn branch_publish_expectations_are_plumbed() {
     for (name, value, why) in [
@@ -317,6 +331,7 @@ fn branch_publish_expectations_are_plumbed() {
     assert!(!reached.starts_with("InvalidInput"), "{reached}");
 }
 
+#[cfg(unix)]
 #[test]
 fn commit_family() {
     assert!(code(
@@ -335,6 +350,7 @@ fn commit_family() {
     assert!(!reached.starts_with("InvalidInput"), "{reached}");
 }
 
+#[cfg(unix)]
 #[test]
 fn file_family() {
     assert!(code(
@@ -419,6 +435,7 @@ fn file_family() {
     assert!(!reached.starts_with("InvalidInput"), "{reached}");
 }
 
+#[cfg(unix)]
 #[test]
 fn sandbox_family() {
     assert!(code("sandbox.create", map(&[])).contains("`name` is required"));
@@ -462,6 +479,7 @@ fn sandbox_family() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn workspace_status_and_changes_check_their_path() {
     // #1646: a folder from the root, `/` at its ends trimmed as the daemon
@@ -517,6 +535,7 @@ fn workspace_status_and_changes_check_their_path() {
     assert!(other.contains("the cursor carries the filters"), "{other}");
 }
 
+#[cfg(unix)]
 #[test]
 fn workspace_family() {
     assert!(
@@ -588,6 +607,7 @@ fn workspace_family() {
     assert!(exec.options.iter().any(|o| o.name == "env" && o.repeat));
 }
 
+#[cfg(unix)]
 #[test]
 fn machine_family() {
     assert!(code(
@@ -603,6 +623,7 @@ fn machine_family() {
     assert!(!reached.starts_with("InvalidInput"), "{reached}");
 }
 
+#[cfg(unix)]
 #[test]
 fn store_family() {
     assert!(code("store.move", map(&[("store", t("shop"))])).contains("`machine` is required"));
@@ -627,6 +648,7 @@ fn store_family() {
     assert!(!reached.starts_with("InvalidInput"), "{reached}");
 }
 
+#[cfg(unix)]
 #[test]
 fn backup_family() {
     assert!(code("backup.create", map(&[("store", t("shop"))])).contains("`bucket` is required"));
@@ -739,10 +761,16 @@ fn sizes_and_keys() {
         .into_iter()
         .flat_map(|c| c.args.iter().chain(c.options))
         .all(|a| a.name == a.name.to_lowercase()));
+    #[cfg(unix)]
     assert!(layerfs_api::calls()
         .into_iter()
         .flat_map(|c| c.options)
         .any(|a| a.kind == Kind::Function));
+    #[cfg(windows)]
+    assert!(layerfs_api::calls()
+        .into_iter()
+        .flat_map(|c| c.options)
+        .all(|a| a.kind != Kind::Function));
 }
 
 #[test]
@@ -761,6 +789,7 @@ fn an_explicit_home_must_be_absolute() {
 #[path = "../support/windows_table.rs"]
 mod windows_table;
 
+#[cfg(unix)]
 #[test]
 fn the_source_is_one_file_per_call_under_its_family() {
     // src/ holds lib.rs, the call machinery (dispatch/, layerfs-project#107),
@@ -856,6 +885,7 @@ fn native_machine_images_reports_host_userland_without_a_bundle() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_migrated_entry_declares_its_forms_and_the_others_declare_none() {
     use layerfs_api::{Paging, Profile};
@@ -1018,6 +1048,7 @@ fn a_migrated_entry_declares_its_forms_and_the_others_declare_none() {
     assert_eq!(sections, ["platforms", "tree"]);
 }
 
+#[cfg(unix)]
 #[test]
 fn the_global_options_are_taken_out_before_the_check_on_every_call() {
     // `detail` is accepted by a call that is not migrated and changes nothing
@@ -1082,7 +1113,7 @@ fn every_argument_the_old_name_list_redacted_is_flagged_on_its_entry() {
 
 /// The guest worker's build (no `machine` feature) refuses each machine call
 /// that runs on the host, naming it.
-#[cfg(not(feature = "machine"))]
+#[cfg(all(unix, not(feature = "machine")))]
 #[test]
 fn a_guest_build_refuses_a_machine_call_naming_it() {
     for (name, args) in [
@@ -1100,6 +1131,7 @@ fn a_guest_build_refuses_a_machine_call_naming_it() {
 /// `--full` left `project doctor` and `backup doctor` with no alias: the
 /// library refuses it as an unknown argument before anything is read; the
 /// other doctors and the trees take it.
+#[cfg(unix)]
 #[test]
 fn the_full_that_left_two_doctors_is_refused_with_no_alias() {
     for (name, word, value) in [
@@ -1134,6 +1166,7 @@ fn the_full_that_left_two_doctors_is_refused_with_no_alias() {
 /// A remedy's shell words come from the call table as `layerfs help`
 /// prints the call: positionals in order, then each option; a step the
 /// shell cannot say has none.
+#[cfg(unix)]
 #[test]
 fn a_remedy_step_s_argv_is_the_call_table_s() {
     use layerfs_inspect::doctor::remedy::{Safety, Step};
@@ -1330,6 +1363,7 @@ fn an_empty_commit_id_is_refused_before_any_route() {
             }
         }
     }
+    #[cfg(unix)]
     for named in [
         "file.write.unchanged_since",
         "file.edit.expected",
@@ -1348,4 +1382,9 @@ fn an_empty_commit_id_is_refused_before_any_route() {
     ] {
         assert!(marked.iter().any(|m| m == named), "{named} is not marked");
     }
+    #[cfg(windows)]
+    assert_eq!(
+        marked,
+        ["branch.fork.from", "branch.fork.at", "commit.get.commit"]
+    );
 }
