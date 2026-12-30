@@ -71,6 +71,14 @@ class InstallTests(unittest.TestCase):
         path.write_text("#!/bin/sh\nset -eu\n" + program + "\n")
         path.chmod(0o755)
 
+    def linux_version(self, version):
+        # The runner's kernel can be WSL even in a Linux container.
+        (self.root / "version").write_text(version + "\n")
+        self.stub(
+            "grep",
+            'if [ "${3-}" = /proc/version ]; then set -- "$1" "$2" "$MOCK/version"; fi\nexec /usr/bin/grep "$@"',
+        )
+
     def release(self, tag, system="linux", arch="x86_64", broken=False, missing=None):
         folder = self.root / tag
         folder.mkdir(exist_ok=True)
@@ -202,12 +210,15 @@ class InstallTests(unittest.TestCase):
         self.assertTrue(self.cli.resolve(strict=True).is_file())
 
     def test_pagination_and_shasum_without_gnu_coreutils(self):
+        self.linux_version("Linux version 6.6")
         (self.root / "page-1").rename(self.root / "page-2")
         (self.root / "page-1").write_text(json.dumps([{"tag_name": "v1", "prerelease": False}] * 10, indent=2))
-        tools = ["awk", "cat", "cp", "grep", "gzip", "ln", "mkdir", "mktemp", "mv", "readlink", "rm", "shasum", "tar"]
+        tools = ["awk", "cat", "cp", "gzip", "ln", "mkdir", "mktemp", "mv", "readlink", "rm", "shasum", "tar"]
         for program in tools:
             (self.tools / program).symlink_to(shutil.which(program))
         self.env["PATH"] = str(self.tools)
+        self.assertIsNone(shutil.which("sha256sum", path=self.env["PATH"]))
+        self.assertIsNone(shutil.which("realpath", path=self.env["PATH"]))
         self.assertIn(TAG, self.install())
         self.assertIn("page=2", (self.root / "requests").read_text())
 
@@ -290,7 +301,7 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(subprocess.check_output([self.cli, "--version"], text=True, timeout=5).strip(), TAG)
 
     def test_wsl_rejects_mounted_drive_before_download(self):
-        self.stub("grep", 'echo "Linux version 6.6 Microsoft-standard-WSL2" | /usr/bin/grep "$1" "$2"')
+        self.linux_version("Linux version 6.6 Microsoft-standard-WSL2")
         if sys.platform == "darwin":
             self.stub("realpath", 'echo "$3"')
         self.install("--prefix", "/mnt/c/example", error="WSL2")

@@ -5,7 +5,44 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import ci_tests  # noqa: E402
+import ci_tests
+
+
+def gated(source, feature):
+    """A feature can own a binary, a declared test module, or individual tests."""
+    gate = f'#![cfg(feature = "{feature}")]'
+    lines = source.read_text().splitlines()
+    if gate in lines:
+        return True
+    if source.name != "main.rs":
+        return False
+    ignored = f'#[cfg_attr(not(feature = "{feature}"), ignore'
+    for name, file in ci_tests.modules(source):
+        if f"mod {name};" not in lines:
+            continue
+        module = file.read_text().splitlines()
+        if "#[test]" in module and (gate in module or any(line.startswith(ignored) for line in module)):
+            return True
+    return False
+
+
+class FeatureGates(unittest.TestCase):
+    def test_only_declared_test_modules_count(self):
+        with tempfile.TemporaryDirectory() as folder:
+            main = Path(folder) / "main.rs"
+            module = main.with_name("host.rs")
+            main.write_text("mod portable;\n")
+            gate = '#![cfg(feature = "machine")]\n'
+            test = "#[test]\nfn checks_host() {}\n"
+            module.write_text(gate + test)
+            self.assertFalse(gated(main, "machine"))
+            main.write_text("mod host;\n")
+            self.assertTrue(gated(main, "machine"))
+            self.assertFalse(gated(main, "store-fault"))
+            module.write_text(gate + "fn helper() {}\n")
+            self.assertFalse(gated(main, "machine"))
+            module.write_text(test)
+            self.assertFalse(gated(main, "machine"))
 
 
 class SelectionAgainstTheTree(unittest.TestCase):
@@ -24,10 +61,14 @@ class SelectionAgainstTheTree(unittest.TestCase):
     def test_a_load_test_is_marked_in_its_source_and_in_no_other_tier(self):
         load = ci_tests.load_tests(self.meta)
         self.assertIn(("layerfs-sandbox", "full_pool", "many_callers_at_once_are_all_served"), load)
-        self.assertIn(("layerfs-daemon", "writeback_faults2", "memory::rss_after_20k_lookups_writeback_vs_default"), load)
+        self.assertIn(
+            ("layerfs-daemon", "writeback_faults2", "memory::rss_after_20k_lookups_writeback_vs_default"), load
+        )
         self.assertFalse(set(load) & ci_tests.BASIC)
         self.assertFalse(set(load) & set(ci_tests.recorded()), "record leaves them out: the default run skips them")
-        marks = sum(file.read_text().count(ci_tests.LOAD_MARK) for file in ci_tests.ROOT.glob("*/crates/*/tests/**/*.rs"))
+        marks = sum(
+            file.read_text().count(ci_tests.LOAD_MARK) for file in ci_tests.ROOT.glob("*/crates/*/tests/**/*.rs")
+        )
         self.assertEqual(len(load), marks, "a mark in a file no program is made of")
         quick = ci_tests.picked("quick", self.meta, ci_tests.Change(["Cargo.lock"], self.meta))[1]
         default, only = ci_tests.picked("default", self.meta)[1], ci_tests.picked("load", self.meta)[1]
@@ -77,12 +118,7 @@ class SelectionAgainstTheTree(unittest.TestCase):
         for (package, name), (feature, _) in ci_tests.FEATURED.items():
             self.assertIn(feature, features[package])
             self.assertNotIn(feature, features[package].get("default", []))
-            source = sources[(package, name)]
-            whole = f'#![cfg(feature = "{feature}")]' in source.read_text().splitlines()
-            # an area binary may gate only the tests that need the feature
-            ignored = f'#[cfg_attr(not(feature = "{feature}"), ignore'
-            some = source.name == "main.rs" and any(ignored in file.read_text() for _, file in ci_tests.modules(source))
-            self.assertTrue(whole or some, f"{package} {name} is not gated on {feature}")
+            self.assertTrue(gated(sources[(package, name)], feature), f"{package} {name} is not gated on {feature}")
         groups = list(ci_tests.featured_groups())
         self.assertIn(("layerfs-api", "machine", "--test doctors --test project --test sandbox --test store"), groups)
         self.assertIn(("layerfs-api", "worker-fault", "--test worker_fault"), groups)
