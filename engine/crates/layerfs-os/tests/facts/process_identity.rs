@@ -7,6 +7,11 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 use layerfs_os::process::{self, LocalProcess};
 use nix::sys::signal::Signal;
+#[cfg(target_os = "linux")]
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 #[test]
 fn this_process_is_named_by_id_start_and_boot() {
@@ -86,6 +91,41 @@ fn a_process_is_gone_only_on_proof() {
         ..me
     }
     .gone());
+}
+
+/// Whether `process` was `alive` or `gone` each time until `removed`, and is
+/// gone then.
+#[cfg(target_os = "linux")]
+fn told_until(process: LocalProcess, removed: &AtomicBool) -> bool {
+    loop {
+        let last = removed.load(Ordering::SeqCst);
+        if !process.alive() && !process.gone() {
+            return false;
+        }
+        if last {
+            return process.gone();
+        }
+    }
+}
+
+/// Linux takes a process away in steps, and what `/proc` says of it changes
+/// with each: whoever asks meanwhile hears `alive` or `gone`, never neither.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_process_that_ended_is_gone_while_the_kernel_removes_it() {
+    for round in 0..300 {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let process = LocalProcess::observe(child.id()).unwrap();
+        let removed = Arc::new(AtomicBool::new(false));
+        let over = removed.clone();
+        let asks = std::thread::spawn(move || told_until(process, &over));
+        child.wait().unwrap();
+        removed.store(true, Ordering::SeqCst);
+        assert!(
+            asks.join().unwrap(),
+            "process {round}: neither alive nor gone"
+        );
+    }
 }
 
 /// macOS names one boot by `kern.bootsessionuuid`, fixed for the boot, or,
