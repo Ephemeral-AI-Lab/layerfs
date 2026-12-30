@@ -420,6 +420,7 @@ and replace a file with `--unchanged-since` the Commit it was read at
 | --- | --- | --- |
 | `Conflict` | `--create` and the path exists at the head: `<path> already exists at the head of Branch <branch>; nothing was committed`, `reason` `exists` | `commit` (the head), `conflicts` |
 | `Conflict` | `--unchanged-since C` and the path changed since `C`: `1 path changed on Branch <branch> since <C>: <path>; nothing was committed`, `reason` `changed` | `commit` (the head), `conflicts` |
+| `Conflict` | the call's own admission label is no longer live in the Store (`conflict: holder label is gone`): nothing was committed and the Branch is as it was. The call's next run publishes | nothing to fix: the call again |
 
 Run on macOS (`macos-host`) with a debug build (content on stdin):
 

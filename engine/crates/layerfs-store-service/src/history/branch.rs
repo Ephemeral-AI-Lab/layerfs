@@ -260,7 +260,7 @@ pub fn merge(store: &Arc<Store>, stack: &LayerStackRecord, request: &Merge<'_>) 
         Some(name),
     )?;
     let moving = Cell::new(false);
-    let merged = merge_inner(store, stack, request, &moving);
+    let merged = merge_inner(store, stack, request, &admission, &moving);
     // Only the write that moves the head can have an unknown outcome.
     let value = merged.map_err(|error| match moving.get() {
         true => error,
@@ -275,6 +275,7 @@ fn merge_inner(
     store: &Arc<Store>,
     stack: &LayerStackRecord,
     merge: &Merge<'_>,
+    admission: &super::gc_admission::SharedIntent<'_>,
     moving: &Cell<bool>,
 ) -> Answer {
     let (left, right, message, units) = (merge.left, merge.right, merge.message, merge.units);
@@ -333,10 +334,7 @@ fn merge_inner(
     };
     let write = |request: &BranchMergeRequest| {
         moving.set(true);
-        match existing {
-            true => catalog.merge_into_branch(request),
-            false => catalog.merge_branch(request),
-        }
+        admission.merge(catalog, request, existing)
     };
     let reuse = |node, base, unchanged| -> Answer {
         let (head, root) = if unchanged {
@@ -702,8 +700,9 @@ pub fn publish(
         expected_branch_base: branch.base_layer,
     };
     let outcome = if published {
-        // Revalidate the stored publication without preparing another root.
-        catalog.add_layer(&request)
+        // The stored publication is revalidated as it is, without preparing
+        // another root: no new Layer, so no label.
+        catalog.revalidate_layer(&request)
     } else {
         let admission = super::gc_admission::SharedIntent::begin_publication(
             catalog,
@@ -712,7 +711,7 @@ pub fn publish(
         )?;
         let root = publication_root(store, stack, commit)
             .map_err(|error| args::before("publication", error))?;
-        let result = catalog.add_layer_with_root(&request, root.0);
+        let result = admission.add_layer(catalog, &request, root.0);
         if result.is_ok() {
             admission.release()?;
         }

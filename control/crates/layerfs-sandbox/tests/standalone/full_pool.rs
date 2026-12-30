@@ -32,6 +32,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -322,6 +323,14 @@ fn a_daemon_that_dies_ends_the_wait() {
     daemon.stop();
 }
 
+/// Ends the busy threads of a scope however it is left: a panic too.
+struct Ends<'a>(&'a AtomicBool);
+impl Drop for Ends<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
 #[test]
 fn recovery_reaches_revocation_while_pool_and_daemon_are_full() {
     use layerfs_sandbox::lifecycle::serve::DAEMON_CONNECTIONS;
@@ -346,9 +355,35 @@ fn recovery_reaches_revocation_while_pool_and_daemon_are_full() {
     let model = operator::call(&mut probe, OPERATION, SdkValue::Null).unwrap();
     assert_eq!(model.get_int("open"), Some(32));
     assert_eq!(model.get_int("limit"), Some(32));
+    // Only the daemon's close says that the slot is free again.
+    assert!(probe.call(Request::EndSession).is_err());
     drop((probe, fence));
 
     let token = daemon.token;
+    // An unmount asks for the slot twice, the second time at once. On busy
+    // CPUs a daemon that closes first is seen with its slot still taken.
+    let dialing = AtomicBool::new(true);
+    let refused = thread::scope(|scope| {
+        let _ends = Ends(&dialing);
+        for _ in 0..thread::available_parallelism().unwrap().get() {
+            scope.spawn(|| {
+                while dialing.load(Ordering::Relaxed) {
+                    std::hint::spin_loop();
+                }
+            });
+        }
+        let dial = || (controls.dial()).recovery(WAIT, |c| workspace(c).status(token));
+        (0..100)
+            .filter(|_| match dial() {
+                Ok(status) => status.is_err(),
+                Err(refusal) => {
+                    not_attempted(&refusal);
+                    true
+                }
+            })
+            .count()
+    });
+    assert_eq!(refused, 0, "of 100 dials, each right after a close");
     let ticket = controls
         .dial()
         .recovery(WAIT, |control| workspace(control).revoke_for_unmount(token))

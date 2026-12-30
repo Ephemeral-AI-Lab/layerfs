@@ -8,11 +8,9 @@ use crate::admin::route::executor::{self, Executor, Worker};
 use crate::data::project::frame::{ListedProject, ListingFrame, ListingReply};
 use crate::data::project::record::project::ProjectRecord;
 use crate::data::project::status::listing;
+use crate::Result;
 use layerfs_home::names::StoreName;
-use layerfs_protocol::sdk::SdkRefusal;
 use std::path::Path;
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// The live projects Store `store` lists, after the retired and hidden ones
 /// are filtered out (spec §4.2), each with main's head and, when `stats`,

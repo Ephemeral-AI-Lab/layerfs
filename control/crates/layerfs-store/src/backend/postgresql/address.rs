@@ -8,14 +8,12 @@
 //! the Store's login put in and read back by the client ([`with_login`]):
 //! tokio-postgres 0.7, [`layerfs_persistence::PostgresConfig`], the reading
 //! every Store session dials with.
-use layerfs_home::reply::outcome::refused;
+use crate::Result;
+use layerfs_home::reply::outcome::invalid_input;
 use layerfs_persistence::{
     PostgresConfig as Config, PostgresHost as Host, PostgresLoadBalanceHosts as LoadBalanceHosts,
 };
-use layerfs_protocol::sdk::SdkRefusal;
 use std::net::IpAddr;
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// What is shown of a URL that may hold a login ([`holds_login`]): none of
 /// its text.
@@ -124,12 +122,7 @@ fn tls(what: &str) -> String {
 pub fn scheme(url: &str) -> Result<(&str, &str)> {
     url.split_once("://")
         .filter(|(scheme, _)| matches!(*scheme, "postgresql" | "postgres"))
-        .ok_or_else(|| {
-            refused(
-                "InvalidInput",
-                "a PostgreSQL URL starts postgresql:// or postgres://",
-            )
-        })
+        .ok_or_else(|| invalid_input("a PostgreSQL URL starts postgresql:// or postgres://"))
 }
 
 /// The client's reading of `url`, `None` when it refuses it. Only a
@@ -304,7 +297,7 @@ pub fn refuse_login(url: &str) -> Result<()> {
         true => format!("{message}{HASH}"),
         false => message,
     };
-    Err(refused("InvalidInput", message))
+    Err(invalid_input(message))
 }
 
 /// Refuses a URL that names more than one server (`host`, `hostaddr` or `port`
@@ -321,9 +314,7 @@ pub fn refuse_multihost(url: &str) -> Result<()> {
         || read.get_ports().len() > 1
         || read.get_load_balance_hosts() != LoadBalanceHosts::Disable;
     if multi {
-        return Err(refused(
-            "InvalidInput",
-            "a PostgreSQL Store URL cannot list more than one host, hostaddr or port, or set load_balance_hosts: give a single server address (put HA failover behind one VIP or session-mode proxy)",
+        return Err(invalid_input("a PostgreSQL Store URL cannot list more than one host, hostaddr or port, or set load_balance_hosts: give a single server address (put HA failover behind one VIP or session-mode proxy)",
         ));
     }
     Ok(())
@@ -346,9 +337,7 @@ pub fn shown(url: &str) -> String {
 /// ([`holds_login`]) is `InvalidInput`, naming none.
 pub fn target(url: &str) -> Result<(String, String, String)> {
     let read = reading(url).filter(|_| !holds_login(url)).ok_or_else(|| {
-        refused(
-            "InvalidInput",
-            "the URL has no form that can be shown (it may hold a login, or its client does not read it)",
+        invalid_input("the URL has no form that can be shown (it may hold a login, or its client does not read it)",
         )
     })?;
     Ok(fields(&read))
@@ -424,9 +413,7 @@ pub fn with_login(url: &str, user: &str, password: &str) -> Result<String> {
         }
         _ => Err({
             layerfs_home::secret::wipe::text(dialled);
-            refused(
-            "InvalidInput",
-            "the saved login cannot be put into the URL so that its client reads it and the address as given; nothing was dialled",
+            invalid_input("the saved login cannot be put into the URL so that its client reads it and the address as given; nothing was dialled",
             )
         }),
     }

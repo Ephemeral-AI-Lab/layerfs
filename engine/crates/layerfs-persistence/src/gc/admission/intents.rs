@@ -392,19 +392,21 @@ impl OwnerView {
 /// uncertain: their operation cannot still be running, so their intent is
 /// deleted and does not hold the scope. A place the view finds uncertain is
 /// kept and reported `Unresolved`; an uncertain row stays until its owner
-/// settles it.
+/// settles it. `schema` names a PostgreSQL Store: there the delete takes the
+/// lane keys a publication holds, and a publication in flight is `Busy`.
 pub(super) fn settle_dead(
     tx: &Transaction<'_>,
     found: Vec<GcIntent>,
-    shared_store: bool,
+    schema: Option<&str>,
     owners: &OwnerView,
     place: &mut PlaceView,
 ) -> HistoryResult<Vec<GcIntent>> {
+    let shared_store = schema.is_some();
     let mut live = Vec::with_capacity(found.len());
     for mut intent in found {
         if place.settleable(&intent, shared_store, owners)? {
-            if shared_store {
-                super::sweep::release_adopted_postgresql(tx, &intent)?;
+            if let Some(schema) = schema {
+                super::sweep::release_adopted_postgresql(tx, &intent, schema)?;
             } else {
                 release_in(tx, &intent.op_id)?;
             }
@@ -563,10 +565,10 @@ pub(super) fn validate_scope(tx: &Transaction<'_>, intent: &GcIntent) -> History
 pub(crate) fn register_in(
     tx: &Transaction<'_>,
     intent: &GcIntent,
-    postgres: bool,
+    schema: Option<&str>,
     admit_ran: &mut bool,
 ) -> HistoryResult<()> {
-    if !postgres && super::mount::try_sqlite_mount_insert(tx, intent)? {
+    if schema.is_none() && super::mount::try_sqlite_mount_insert(tx, intent)? {
         return Ok(());
     }
     validate_scope(tx, intent)?;
@@ -575,13 +577,7 @@ pub(crate) fn register_in(
     // The admitted call carries the current records it read, so admission
     // compares a conflicting intent's recorded place with those values.
     let mut place = PlaceView::for_intent(intent);
-    let found = settle_dead(
-        tx,
-        conflicts_for(tx, intent)?,
-        postgres,
-        &owners,
-        &mut place,
-    )?;
+    let found = settle_dead(tx, conflicts_for(tx, intent)?, schema, &owners, &mut place)?;
     if !found.is_empty() {
         return Err(classify(&found));
     }

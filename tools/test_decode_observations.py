@@ -54,7 +54,7 @@ class DecoderTests(unittest.TestCase):
         self.assertEqual(len(pairs), match_body.count("Request::"))
         active = {int(code): name for name, code in pairs}
         self.assertEqual(len(active), len(pairs), "active requests must use distinct codes")
-        retired = {5: "Fork", 6: "History", 11: "ForceUnmount", 13: "Cleanup", 14: "Branches"}
+        retired = {4: "Unmount", 5: "Fork", 6: "History", 11: "ForceUnmount", 13: "Cleanup", 14: "Branches", 27: "ForceUnmount"}
         self.assertTrue(active.keys().isdisjoint(retired))
         self.assertEqual(active[18], "MountNamedPlaced")
         active[18] = "MountNamedPlaced (or legacy AttachNamed)"

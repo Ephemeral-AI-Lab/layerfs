@@ -788,10 +788,7 @@ impl BoundWorkspace {
                     Some(outcome) => Ok(outcome),
                     None => phase(timing, "publish", || {
                         self.authorize_publication()?;
-                        self.store
-                            .history
-                            .commit_branch(intent)
-                            .map_err(CommitError::History)
+                        self.commit_history(intent)
                     }),
                 };
                 drop(lane);

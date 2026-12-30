@@ -306,17 +306,25 @@ fn a_lost_init_names_its_copy_and_its_delete_removes_it() {
     assert_eq!(deleted.get_text("outcome"), Some("deleted"), "{deleted:?}");
     assert!(!staged.exists(), "the settled Init's copy is removed");
     let swept = std::fs::read_to_string(paths::log_dir(&placed.home).join("sweep.jsonl")).unwrap();
-    assert!(
-        swept.contains("\"init_copy\"") && swept.contains(&format!("init-{copy}")),
-        "{swept}"
-    );
+    assert!(swept.contains(&format!("init-{copy}")), "{swept}");
+    assert_eq!(swept.matches("\"init_copy\"").count(), 1, "{swept}");
     assert_eq!(std::fs::read_to_string(&log).unwrap(), text);
     placed.remove();
 }
 
 #[test]
 fn a_send_unknown_records_init_staged_and_compact_cleans_it() {
-    let (placed, faults) = with("sendunknown", Faults::default());
+    compact_after_an_unknown_send("sendunknown", true);
+}
+
+#[test]
+fn a_copy_that_never_arrived_is_not_logged_as_removed() {
+    compact_after_an_unknown_send("sendnothing", false);
+}
+
+/// `arrived`: a part of the copy did reach the machine.
+fn compact_after_an_unknown_send(tag: &str, arrived: bool) {
+    let (placed, faults) = with(tag, Faults::default());
     let folder = worker_store::folder(&placed.scratch, 4096);
     // Drop reply during staging (`project.stage`) so `init` hits `Unknown` in phase `"send"`.
     faults.on("project.stage", OpFault::Panic);
@@ -343,6 +351,12 @@ fn a_send_unknown_records_init_staged_and_compact_cleans_it() {
     assert_eq!(staged.copy.as_deref(), Some(id));
     assert!(!paths::project_dir(&placed.root, "shop", "web").exists());
 
+    let copy = placed.root.join("incoming").join(format!("init-{id}"));
+    if arrived {
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::write(copy.join("README.md"), "on the caller\n").unwrap();
+    }
+
     // `OpFault::Panic` was consumed by the failed `project.stage`; `store.compact` cleans it up.
     let mut sink = |_| {};
     layerfs_api::call(
@@ -358,6 +372,12 @@ fn a_send_unknown_records_init_staged_and_compact_cleans_it() {
         layerfs_store::admin::record::settle::leftovers(&sr_after).is_empty(),
         "store.compact should clear init_staged leftovers"
     );
+    assert!(!copy.exists(), "store.compact removes the copy");
+    let swept = std::fs::read_to_string(paths::log_dir(&placed.home).join("sweep.jsonl"));
+    let swept = swept.unwrap_or_default();
+    assert_eq!(swept.contains(&format!("init-{id}")), arrived, "{swept}");
+    let lines = swept.matches("\"init_copy\"").count();
+    assert_eq!(lines, usize::from(arrived), "{swept}");
     placed.remove();
 }
 

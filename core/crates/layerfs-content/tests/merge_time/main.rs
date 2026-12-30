@@ -3,9 +3,14 @@
 //! result keeps; it co-walks three inode differences in serial order instead
 //! of looking each file up. An oracle rebuilt from the public `compare`
 //! functions, with pass 2 done by those lookups, must give every merge the
-//! same times; the read counts pin that the stamp looks no file up.
+//! same times; the read counts pin that the stamp looks no file up, and that
+//! its requests follow windows of folders and files ([`folders`]).
 
 mod cost;
+#[path = "../support/edits.rs"]
+#[allow(dead_code)]
+mod edits;
+mod folders;
 mod model;
 mod oracle;
 mod workspace;
@@ -26,6 +31,7 @@ fn generated_merges_stamp_what_the_lookups_stamped() {
     let (mut seen, mut compared, mut refused) = (Seen::default(), 0, 0);
     for seed in 0..CASES {
         let store = Store::default();
+        store.lengths.set(seed % 2 == 1);
         let mut rng = Rng(seed);
         let mut next = ROOT;
         let base = base_model(&mut rng, &mut next);

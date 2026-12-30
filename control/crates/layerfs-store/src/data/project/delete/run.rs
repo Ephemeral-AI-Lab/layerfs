@@ -55,11 +55,12 @@
 //! failed call leaves no admission row behind.
 use crate::admin::open::args::OpenArgs;
 use crate::admin::open::{lease, service};
-use crate::admin::record::store::{StoreRecord, StoreRef};
+use crate::admin::record::store::StoreRecord;
 use crate::admin::route::executor::{self, Executor};
 use crate::data::project::record::intent::{Pin, DELETE};
 use crate::data::project::record::project::ProjectRecord;
-use layerfs_history::{GcScopeKind, HistoryError, LayerStackId};
+use crate::Result;
+use layerfs_history::{GcScopeKind, HistoryCatalog, HistoryError, LayerStackId};
 use layerfs_home::disk::{now_ms, paths};
 use layerfs_home::names::ProjectRef;
 use layerfs_home::reply::outcome::{failed, refused, Outcome};
@@ -76,8 +77,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use super::remote::listed_unknown;
 use super::remote::{listed_on_worker, listed_stack, Remote};
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// The state the durable intent records (`pending`, `marked`, `done`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -284,12 +283,54 @@ pub struct Admission {
     pub op: [u8; 16],
     /// The project scope it holds.
     pub stack: LayerStackId,
+    /// The catalog committed the admission row.
+    pub registered: bool,
 }
 
 impl Admission {
-    /// One admission of `stack` under operation `op`.
+    /// One admission of `stack` under operation `op`, on a catalog without
+    /// admission: nothing was registered for it.
     pub const fn new(stack: LayerStackId, op: [u8; 16]) -> Self {
-        Self { op, stack }
+        Self {
+            op,
+            stack,
+            registered: false,
+        }
+    }
+
+    /// An admission whose row the catalog committed: the marker is held by it.
+    pub const fn registered(stack: LayerStackId, op: [u8; 16]) -> Self {
+        Self {
+            op,
+            stack,
+            registered: true,
+        }
+    }
+
+    // A provider without admission still admits in the marker. A real
+    // provider's own Unsupported must refuse (#776 C1).
+    pub(super) fn register(
+        self,
+        history: &dyn HistoryCatalog,
+        project: Option<&str>,
+    ) -> Result<Self> {
+        let intent = store_admission::project_removal_at(self.stack, self.op, project);
+        match history.gc_register(&intent) {
+            Ok(()) => Ok(Self::registered(self.stack, self.op)),
+            Err(error) if error.no_admission() => Ok(self),
+            Err(error) => {
+                let entity = project
+                    .map(std::borrow::Cow::Borrowed)
+                    .unwrap_or_else(|| std::borrow::Cow::Owned(hex(self.stack.as_slice())));
+                Err(lookup::history_in(
+                    error,
+                    GcScopeKind::Project,
+                    &entity,
+                    None,
+                    Some(&self.op),
+                ))
+            }
+        }
     }
 }
 
@@ -434,6 +475,7 @@ pub fn delete_pinned(
     pin: Option<&Pin>,
     effects: &mut impl Effects,
 ) -> Outcome {
+    let missing = || refused("NoSuchProject", format!("no project {store}/{project}"));
     let retry = match pin {
         Some(Pin::Retry(saved)) => Some(saved),
         _ => None,
@@ -473,10 +515,7 @@ pub fn delete_pinned(
                     "stale receipt during interrupted Init",
                 ));
             }
-            return Err(refused(
-                "NoSuchProject",
-                format!("no project {store}/{project}"),
-            ));
+            return Err(missing());
         }
     }
 
@@ -504,8 +543,7 @@ pub fn delete_pinned(
         }
         Some(saved) => saved,
         None => {
-            let stack = stack
-                .ok_or_else(|| refused("NoSuchProject", format!("no project {store}/{project}")))?;
+            let stack = stack.ok_or_else(missing)?;
             let now = now_ms();
             Intent {
                 store: store.to_owned(),
@@ -570,10 +608,7 @@ pub fn delete_pinned(
             return Err(refused("Unresolved", "project delete receipt changed"));
         }
         Intent::unlink(home, store, project)?;
-        return Err(refused(
-            "NoSuchProject",
-            format!("no project {store}/{project}"),
-        ));
+        return Err(missing());
     }
     let deleted_ms = deletion.deleted_ms(current.deleted_ms);
     finish_entry(
@@ -606,32 +641,17 @@ struct Local {
 
 impl Effects for Local {
     fn admit(&mut self, stack: LayerStackId, op: [u8; 16], project: &str) -> Result<Admission> {
-        let intent = store_admission::project_removal_at(stack, op, Some(project));
         // the removal's admission compares placed mount intents with the
         // caller's place view, as `Remote` sends it
         let open = &self.open;
         crate::admin::route::place_view::scoped(open, || {
             service::with_service(open, |service| {
-                match service.store.history().gc_register(&intent) {
-                    Ok(()) => Ok(Admission::new(stack, op)),
-                    // A provider without admission cannot exclude a removal; the
-                    // marker's own admission still runs, as it did before T6.
-                    // A real provider's own `Unsupported` refuses (#776 C1).
-                    Err(error) if error.no_admission() => Ok(Admission::new(stack, op)),
-                    Err(error) => Err(lookup::history_in(
-                        error,
-                        GcScopeKind::Project,
-                        project,
-                        None,
-                        Some(&op),
-                    )),
-                }
+                Admission::new(stack, op).register(service.store.history(), Some(project))
             })
         })
     }
 
     fn release(&mut self, admission: Admission) -> Result<()> {
-        let project = self.project.clone();
         service::with_service(
             &self.open,
             |service| match store_admission::release_or_mark(service.store.history(), &admission.op)
@@ -640,7 +660,7 @@ impl Effects for Local {
                 Err(error) => Err(lookup::history_in(
                     error,
                     GcScopeKind::Project,
-                    &project,
+                    &self.project,
                     None,
                     Some(&admission.op),
                 )),
@@ -662,8 +682,14 @@ impl Effects for Local {
         let open = &self.open;
         crate::admin::route::place_view::scoped(open, || {
             service::with_service(open, |service| {
-                delete_stack_with(&service.store, admission.stack, deleted_ms, &intent)
-                    .map(|deletion| (deletion, false))
+                delete_stack_with(
+                    &service.store,
+                    admission.stack,
+                    deleted_ms,
+                    &intent,
+                    admission.registered,
+                )
+                .map(|deletion| (deletion, false))
             })
         })
     }
@@ -723,21 +749,12 @@ pub fn delete(
             if let Some(init) = prior.filter(|_| stack.is_none()) {
                 let args = init.args();
                 if let Some(copy) = args.get_text("copy") {
-                    let machine = match record.store_ref()? {
-                        StoreRef::Sqlite { machine, .. }
-                            if args.get_text("machine") == Some(machine.as_str()) =>
-                        {
-                            machine
-                        }
-                        _ => return Err(refused("Unresolved", "worker changed during Init")),
-                    };
-                    crate::admin::record::settle::discard_init_staged_copy(
-                        home,
-                        store,
-                        name,
-                        machine.as_str(),
-                        copy,
-                    )?;
+                    use crate::admin::record::settle::discard_init_staged_copy;
+                    let machine = record
+                        .sqlite_machine()
+                        .filter(|m| args.get_text("machine") == Some(*m))
+                        .ok_or_else(|| refused("Unresolved", "worker changed during Init"))?;
+                    discard_init_staged_copy(home, store, name, machine, copy)?;
                     stack = listed_on_worker(home, name, &record)?;
                 }
             }

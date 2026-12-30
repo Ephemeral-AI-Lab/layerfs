@@ -190,6 +190,54 @@ fn sandbox_records_without_a_sandbox() {
     std::fs::remove_dir_all(&home).unwrap();
 }
 
+/// A mount must decide from the Sandbox runtime, even if an older caller left
+/// a dead create intent (#373/24). Neither refusal may settle that intent.
+#[cfg(feature = "machine")]
+#[test]
+fn mount_leaves_a_legacy_sandbox_intent_alone() {
+    use layerfs_home::record::intent::Op;
+
+    let home = tempdir("legacy-mount");
+    home::open(&home).unwrap();
+    call(&home, "store.create", &[("name", t("shop"))]).unwrap();
+    write_record(
+        &paths::project_record(&home, "shop", "app"),
+        &SdkValue::map([("name", t("app"))]),
+    )
+    .unwrap();
+    let path = paths::sandbox_record(&home, "box");
+    let op = Op::begin("sandbox.create", "start", SdkValue::Null)
+        .unwrap()
+        .unowned()
+        .as_uncertain();
+    for (id, expected) in [(SdkValue::Null, "Unavailable"), (t("box"), "Unsupported")] {
+        let record = SdkValue::map([
+            ("layout", SdkValue::Int(5)),
+            ("name", t("box")),
+            ("machine", t(layerfs_home::names::HOST_MACHINE)),
+            ("id", id),
+            ("route", t("nfs")),
+            ("op", op.to_record().clone()),
+        ]);
+        write_record(&path, &record).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let (code, message) = call(
+            &home,
+            "workspace.mount",
+            &[
+                ("sandbox", t("box")),
+                ("project", t("shop/app")),
+                ("branch", t("dev")),
+                ("writeback", SdkValue::Bool(true)),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(code, expected, "{message}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
 #[test]
 fn a_worker_replaces_a_removed_project_s_record() {
     let root = tempdir("root");

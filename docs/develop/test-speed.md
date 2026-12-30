@@ -22,20 +22,42 @@ One command builds and runs a tier, and says at the end what it did not run:
 ```bash
 python3 tools/run_tests.py quick            # --show: only say what it would take
 python3 tools/run_tests.py default
-sudo python3 tools/run_tests.py default --mount   # the tests that mount FUSE: Linux, a container of its own
+sudo python3 tools/run_tests.py default --mount   # the tests that mount or need root: Linux, a container of its own,
+                                                  # for they make Sandboxes in its network
 python3 tools/run_tests.py load             # and with --mount, as default
 ```
 
 **With Docker, on Linux or a Mac, let one command set all of it up.** It starts the container and the
-PostgreSQL that the tests need, runs both halves, and removes them. Do not build a
+PostgreSQL that the tests need, runs every part, and removes them. Do not build a
 container by hand: a wrong one fails dozens of tests that have nothing wrong
 (68 on 2026-12-28).
 
 ```bash
-python3 tools/test_container.py default     # both halves; or quick, or load
+python3 tools/test_container.py default     # every part; or quick, or load
 ```
 
 The first run compiles everything; the next one only what changed.
+
+**How a run ends.** The last lines say one of three things:
+
+| Verdict | Exit code | It means |
+| --- | --- | --- |
+| **PASS** | 0 | every required test ran and passed |
+| **FAIL** | 1 | a test failed, crashed or passed 120 s, or the build failed |
+| **INCOMPLETE** | 2 | none failed, but a required test did not run: the run names each one and why |
+
+A test that skips itself was required, unless no test container has what it needs, such
+as a bucket or a Mac. `OUTSIDE` in `tools/run_tests.py` lists those needs, so a new kind of
+skip makes a run INCOMPLETE until somebody decides. So does a test program that the build left
+out, and a test in the source that its program does not have, unless a `cfg` says why: those
+for a Mac or behind a cargo feature are counted. A test with `#[ignore]` is off by default and
+only counted. INCOMPLETE is no pass: run what is missing where it can run, or say in the pull
+request why it did not. (A wrong option ends with 2 as well, and nothing ran.)
+
+**The fault switches.** About 270 tests need a switch in the product that no shipped build has
+(the cargo features `*-fault`): a panic, a lost answer or a held step at one exact
+place. `default --fault` builds them apart, in the folder `fault` of the target, and runs only
+them and the modules they are in. `tools/test_container.py default` does it when the change reaches a part that has a switch or such a test, or what runs the tests.
 
 **How quick knows what you changed.** It asks git which files differ from where
 the tree left `origin/main`; inside LayerFS that is the last sync from upstream.
@@ -82,7 +104,7 @@ every turn of the slow ones a fourth, and only some turns the fifth. Of two more
 (2026-12-28), quick caught a Commit whose lost answer was read as success, and
 missed names listed in the wrong order during a Commit: only the tests that mount
 found that one. **So a default run is both commands, without and with `--mount`,** or
-`tools/test_container.py default`, which runs both.
+`tools/test_container.py default`, which runs both, and the fault switches.
 There is no CI: whoever merges runs the default tier first.
 
 - **After each fix,** run quick. §2 and §3 say what else a fix can affect.

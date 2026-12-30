@@ -489,7 +489,8 @@ fn killed_after_marker_reuses_pending_admission_and_finishes_once() {
         let row = project_removal_at(saved.stack, saved.op.unwrap(), Some("app"));
         with_service(&open, |service| {
             service.store.history().gc_register(&row).unwrap();
-            let result = delete_stack_with(&service.store, saved.stack, saved.deleted_ms, &row)?;
+            let result =
+                delete_stack_with(&service.store, saved.stack, saved.deleted_ms, &row, true)?;
             assert!(matches!(result, Deletion::Marked { .. }));
             raise(Signal::SIGKILL).unwrap();
             Ok(())

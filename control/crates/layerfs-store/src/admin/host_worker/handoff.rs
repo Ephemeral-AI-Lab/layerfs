@@ -3,14 +3,13 @@ use crate::admin::open::lease::Owner;
 use crate::admin::record::intent::{self, WORKER_CLOSE};
 use crate::admin::record::store::{self, StoreRecord, StoreRef};
 use crate::Related;
+use crate::Result;
 use layerfs_home::disk::with_field;
 use layerfs_home::record::intent::{self as op, Op};
-use layerfs_home::reply::outcome::refused;
+use layerfs_home::reply::outcome::{conflict, in_use, invalid_input};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
 
 const WORKER: &str = "close_worker";
 /// The authenticated native worker management operation.
@@ -115,15 +114,14 @@ impl Worker {
 /// holds the Store. A malformed fence cannot establish release.
 pub(crate) fn close_released(home: &Path, name: &str, held: &Op) -> Result<Option<SdkRefusal>> {
     let Some(owner) = held.args().get(WORKER).and_then(Owner::decode) else {
-        return Ok(Some(refused(
-            "InUse",
-            format!("Store {name} has a close fence with no worker identity"),
-        )));
+        return Ok(Some(in_use(format!(
+            "Store {name} has a close fence with no worker identity"
+        ))));
     };
     if owner.released(home, name)? {
         return Ok(None);
     }
-    let error = refused("InUse", format!("Store {name} is still open"));
+    let error = in_use(format!("Store {name} is still open"));
     Ok(Some(worker_in_use(error, &owner)))
 }
 
@@ -132,7 +130,7 @@ pub(crate) fn close_released(home: &Path, name: &str, held: &Op) -> Result<Optio
 pub(crate) fn check_fence(record: &StoreRecord) -> Result<()> {
     if record.op().is_some_and(|op| op.phase() == WORKER_CLOSE) {
         record.unheld()?;
-        return Err(refused("InUse", "a host worker close is still pending"));
+        return Err(in_use("a host worker close is still pending"));
     }
     Ok(())
 }
@@ -167,13 +165,13 @@ pub(crate) fn finish_stoppable(
         let record = StoreRecord::of(home, name)?;
         let held = ensures_fence(&record, op.id())?;
         if !held.mine() {
-            return Err(refused("Conflict", "the Store's maintenance owner changed"));
+            return Err(conflict("the Store's maintenance owner changed"));
         }
         if !local(home, &record)? {
-            return Err(refused("Conflict", format!("Store {name} moved meanwhile")));
+            return Err(conflict(format!("Store {name} moved meanwhile")));
         }
         if !worker.owner.released(home, name)? {
-            let error = refused("InUse", format!("Store {name} is still open"));
+            let error = in_use(format!("Store {name} is still open"));
             return Err(worker_in_use(error, &worker.owner));
         }
         if let Some(related) = related {
@@ -206,7 +204,7 @@ fn ensures_fence(record: &StoreRecord, id: &str) -> Result<Op> {
     record
         .op()
         .filter(|op| op.id() == id && op.phase() == WORKER_CLOSE && op.owner_alive())
-        .ok_or_else(|| refused("Conflict", "the Store's worker-close intent changed"))
+        .ok_or_else(|| conflict("the Store's worker-close intent changed"))
 }
 
 /// Validates a close against the real home and record, inside the same
@@ -221,12 +219,7 @@ pub fn close_at(
     let id = args
         .get_text("op")
         .filter(|id| !id.is_empty())
-        .ok_or_else(|| {
-            refused(
-                "InvalidInput",
-                "store.close requires its maintenance intent",
-            )
-        })?;
+        .ok_or_else(|| invalid_input("store.close requires its maintenance intent"))?;
     crate::admin::open::host::close_host(home, name, |record| {
         let held = ensures_fence(record, id)?;
         let worker = held.args().get(WORKER).unwrap_or(&SdkValue::Null);
@@ -238,10 +231,7 @@ pub fn close_at(
             || worker.get_text("generation") != Some(generation)
             || !Owner::decode(worker).is_some_and(|owner| owner.mine())
         {
-            return Err(refused(
-                "Conflict",
-                "the Store is not fenced for this host worker",
-            ));
+            return Err(conflict("the Store is not fenced for this host worker"));
         }
         Ok(())
     })

@@ -8,19 +8,18 @@ use crate::data::project::frame::{
     DeleteReply,
 };
 use crate::data::project::record::{discovery, project::ProjectRecord};
-use layerfs_history::{GcScopeKind, HistoryCatalog, HistoryError, LayerStackId};
+use crate::Result;
+use layerfs_history::{HistoryCatalog, HistoryError, LayerStackId};
 use layerfs_home::disk::{now_ms, paths};
-use layerfs_home::reply::outcome::{failed, refused, Outcome};
+use layerfs_home::reply::outcome::{failed, invalid_input, refused, Outcome};
 use layerfs_protocol::sdk::hex;
-use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_protocol::sdk::SdkValue;
 use layerfs_store_service::history::gc_admission as store_admission;
 use layerfs_store_service::history::project_delete::{delete_stack_with, Deletion};
 use layerfs_store_service::lookup;
 use std::path::Path;
 
-use super::run::remove_tree;
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
+use super::run::{remove_tree, Admission};
 
 /// The project name a worker `project.delete*` op records: the caller's, or
 /// the Stack record's when the caller sent none, so a later `Busy` or
@@ -69,46 +68,27 @@ fn released(op: [u8; 16]) -> SdkValue {
 /// no name, so a later `Busy`/`Unresolved` reports `{kind: "project", name}`
 /// rather than the hex LayerStack id.
 pub fn admit_project(root: &Path, frame: &DeleteAdmitFrame) -> Outcome {
-    let store_record = frame.store_record.clone().ok_or_else(|| {
-        refused(
-            "InvalidInput",
-            "project.delete.admit needs the Store's record",
-        )
-    })?;
+    let store_record = frame
+        .store_record
+        .clone()
+        .ok_or_else(|| invalid_input("project.delete.admit needs the Store's record"))?;
     let _lease = crate::admin::open::lease::hold_worker(root, frame.store.as_str())?;
     let open = OpenArgs::in_root(root, frame.store.as_str(), Some(store_record));
     service::with_service(&open, |service| {
         let project = worker_project(service.store.history(), frame.stack, frame.project.clone())?;
-        let intent = store_admission::project_removal_at(frame.stack, frame.op, project.as_deref());
-        match service.store.history().gc_register(&intent) {
-            Ok(()) => Ok(admitted(frame.stack, project)),
-            // A provider without admission cannot exclude a removal; the
-            // marker still admits, as it did before T6. A real provider's
-            // own `Unsupported` refuses (#776 C1).
-            Err(error) if error.no_admission() => Ok(admitted(frame.stack, project)),
-            Err(error) => {
-                let entity = project.unwrap_or_else(|| hex(frame.stack.as_slice()));
-                Err(lookup::history_in(
-                    error,
-                    GcScopeKind::Project,
-                    &entity,
-                    None,
-                    Some(&frame.op),
-                ))
-            }
-        }
+        Admission::new(frame.stack, frame.op)
+            .register(service.store.history(), project.as_deref())?;
+        Ok(admitted(frame.stack, project))
     })
 }
 
 /// The worker's `project.delete.release`: deletes the caller's admission row
 /// after the marker, on every exit path.
 pub fn release_project(root: &Path, frame: &DeleteReleaseFrame) -> Outcome {
-    let store_record = frame.store_record.clone().ok_or_else(|| {
-        refused(
-            "InvalidInput",
-            "project.delete.release needs the Store's record",
-        )
-    })?;
+    let store_record = frame
+        .store_record
+        .clone()
+        .ok_or_else(|| invalid_input("project.delete.release needs the Store's record"))?;
     let _lease = crate::admin::open::lease::hold_worker(root, frame.store.as_str())?;
     let open = OpenArgs::in_root(root, frame.store.as_str(), Some(store_record));
     service::with_service(&open, |service| {
@@ -129,7 +109,7 @@ pub fn delete_project(root: &Path, frame: &DeleteFrame) -> Outcome {
     let store_record = frame
         .store_record
         .clone()
-        .ok_or_else(|| refused("InvalidInput", "project.delete needs the Store's record"))?;
+        .ok_or_else(|| invalid_input("project.delete needs the Store's record"))?;
     let _lease = crate::admin::open::lease::hold_worker(root, store)?;
     let open = OpenArgs {
         project: frame.project.clone(),
@@ -144,7 +124,13 @@ pub fn delete_project(root: &Path, frame: &DeleteFrame) -> Outcome {
             None => worker_project(service.store.history(), frame.stack, None)?,
         };
         let intent = store_admission::project_removal_at(frame.stack, op, project.as_deref());
-        delete_stack_with(&service.store, frame.stack, requested, &intent)
+        delete_stack_with(
+            &service.store,
+            frame.stack,
+            requested,
+            &intent,
+            frame.op_id.is_some(),
+        )
     })?;
     let deleted_ms = deletion.deleted_ms(requested);
     let retired = matches!(deletion, Deletion::Retired { .. });

@@ -18,21 +18,20 @@ use crate::admin::route::resolve::{self, Target};
 use crate::data::project::frame::ExportFrame;
 use crate::data::project::record::discovery::home_of;
 use crate::data::project::record::project::ProjectRecord;
+use crate::Result;
 use layerfs_history::HistoryName;
 use layerfs_home::names::ProjectRef;
 use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::{refused, stopped, Outcome};
+use layerfs_home::reply::outcome::{failed, invalid_input, refused, stopped, unsupported, Outcome};
 use layerfs_home::reply::values::map_of;
 use layerfs_protocol::sdk::unhex;
-use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_protocol::sdk::SdkValue;
 use layerfs_store_service::history::MAIN;
 use std::path::Path;
 
 use super::destination::{check_destination, sweep_dead_staging, StagingOwner};
 use super::walk::{pin_snapshot, stream_snapshot, Counts};
 use super::writer::LocalWriter;
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// One `project.export(project, destination, { branch, at, on_progress })`.
 pub struct ProjectExport {
@@ -155,17 +154,12 @@ fn validate_branch_arg(branch: &str) -> Result<()> {
         return Ok(());
     }
     if branch.len() == 66 && unhex(branch).is_some() {
-        return Err(refused(
-            "InvalidInput",
-            format!("`{branch}` is a Commit or Layer identity; `branch` must name a Branch"),
-        ));
+        return Err(invalid_input(format!(
+            "`{branch}` is a Commit or Layer identity; `branch` must name a Branch"
+        )));
     }
-    HistoryName::new(branch).map_err(|_| {
-        refused(
-            "InvalidInput",
-            format!("`{branch}` is not a valid Branch name"),
-        )
-    })?;
+    HistoryName::new(branch)
+        .map_err(|_| invalid_input(format!("`{branch}` is not a valid Branch name")))?;
     Ok(())
 }
 
@@ -272,16 +266,10 @@ fn export_on_worker(
         return Err(stopped(Some("export"), false, None));
     }
     if pin.build.is_some() && !value.get_bool("build_times") {
-        return Err(refused(
-            "Unsupported",
-            "worker did not apply export build timestamps",
-        ));
+        return Err(unsupported("worker did not apply export build timestamps"));
     }
     if pin.path.is_some() && value.get_text("path") != pin.path {
-        return Err(refused(
-            "Unsupported",
-            "worker did not apply the export path",
-        ));
+        return Err(unsupported("worker did not apply the export path"));
     }
     let expected = worker_counts(&value)?;
     let w = match writer {
@@ -366,10 +354,9 @@ fn worker_counts(value: &SdkValue) -> Result<Counts> {
             .get_int(field)
             .and_then(|v| u64::try_from(v).ok())
             .ok_or_else(|| {
-                refused(
-                    "Failed",
-                    format!("worker project.export reply is missing valid `{field}` count"),
-                )
+                failed(format_args!(
+                    "worker project.export reply is missing valid `{field}` count"
+                ))
             })
     };
     Ok(Counts {

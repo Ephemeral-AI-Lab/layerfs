@@ -17,6 +17,7 @@ mod own_reads;
 mod race_script;
 mod random_races;
 mod range_rows;
+mod removal_round_trips;
 mod reserve_message;
 mod save_flight_fault;
 mod stale_lists;

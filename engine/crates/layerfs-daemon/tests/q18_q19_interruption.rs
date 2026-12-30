@@ -222,6 +222,9 @@ impl<H: RealHistory + Send + Sync + 'static> HistoryCatalog for GatedCatalog<H> 
         is_ancestor(ancestor: NodeId, descendant: NodeId) -> HistoryResult<bool>;
         add_layer(request: &AddLayerRequest) -> HistoryResult<AddLayerOutcome>;
         merge_branch(request: &BranchMergeRequest) -> HistoryResult<BranchSnapshot>;
+        add_layer_held(request: &AddLayerRequest, root: layerfs_content::ObjectId, holder: [u8; 16]) -> HistoryResult<AddLayerOutcome>;
+        revalidate_layer(request: &AddLayerRequest) -> HistoryResult<AddLayerOutcome>;
+        merge_held(request: &BranchMergeRequest, existing: bool, holder: [u8; 16]) -> HistoryResult<BranchSnapshot>;
         reserve_inodes(request: &ReserveRequest) -> HistoryResult<Reservation>;
         publish_lane() -> HistoryResult<PublishLane>;
         publish_lane_unmoved(branch: BranchId, head: Option<CommitId>, base: LayerId) -> HistoryResult<(PublishLane, bool)>;
@@ -248,10 +251,27 @@ impl<H: RealHistory + Send + Sync + 'static> HistoryCatalog for GatedCatalog<H> 
         path_removals(stack: LayerStackId) -> HistoryResult<Vec<PathRemovalRecord>>;
     }
     fn commit_branch(&self, request: &CommitRequest) -> HistoryResult<CommitOutcome> {
+        self.gated(|| self.inner.real().commit_branch(request))
+    }
+    fn commit_branch_held(
+        &self,
+        request: &CommitRequest,
+        holder: [u8; 16],
+    ) -> HistoryResult<CommitOutcome> {
+        self.gated(|| self.inner.real().commit_branch_held(request, holder))
+    }
+}
+
+impl<H: RealHistory + Send + Sync + 'static> GatedCatalog<H> {
+    /// Blocks an armed Commit before it runs, or loses its reply after it.
+    fn gated(
+        &self,
+        commit: impl FnOnce() -> HistoryResult<CommitOutcome>,
+    ) -> HistoryResult<CommitOutcome> {
         if self.armed.swap(false, std::sync::atomic::Ordering::AcqRel) {
             self.gate.block();
         }
-        let outcome = self.inner.real().commit_branch(request)?;
+        let outcome = commit()?;
         if let Some(lost) = &self.lost_ack {
             if lost.swap(false, std::sync::atomic::Ordering::AcqRel) {
                 return Err(HistoryError::UnknownOutcome);
@@ -1202,10 +1222,11 @@ fn q18_lost_publication_reply_stays_unknown_and_cleans_bounded() {
         wait_until(&format!("{kind}: lost-reply cleanup"), || {
             service.workspaces() == Some(0)
         });
-        assert!(
-            !daemon.overlay(old_token).exists(),
-            "{kind}: overlay after lost reply"
-        );
+        // The Workspace leaves the registry before its last holder lets go of
+        // the file, which deletes it.
+        wait_until(&format!("{kind}: overlay after lost reply"), || {
+            !daemon.overlay(old_token).exists()
+        });
         assert!(
             live_holders(&test, branch).is_empty(),
             "{kind}: holder after lost reply"

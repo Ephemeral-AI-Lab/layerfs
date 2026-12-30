@@ -6,12 +6,11 @@
 //! ([`ROUTING`]).
 use crate::admin::record::store::{StoreRecord, StoreRef};
 use crate::backend::postgresql::open::{schema_of, setting_of, url_of};
+use crate::Result;
 use layerfs_home::disk::paths;
-use layerfs_home::reply::outcome::refused;
-use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_home::reply::outcome::invalid_input;
+use layerfs_protocol::sdk::SdkValue;
 use std::path::{Path, PathBuf};
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// The args-map keys that route a call and never reach the engine.
 pub const ROUTING: [&str; 9] = [
@@ -116,8 +115,7 @@ impl OpenArgs {
     pub fn store_path(&self) -> Result<PathBuf> {
         match self.store_path.as_deref() {
             Some(path) if !path.is_empty() => Ok(PathBuf::from(path)),
-            _ => Err(refused(
-                "InvalidInput",
+            _ => Err(invalid_input(
                 "a Store call needs storePath, the Store volume's Store file",
             )),
         }
