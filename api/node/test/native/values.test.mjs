@@ -91,6 +91,15 @@ test("a one-key map { base64: text } is read as bytes; two keys or other values 
   assert.deepEqual(decode('{"a":{"base64":1}}'), { a: { base64: 1 } });
 });
 
+test("a lone final base64 character leaves the map intact, even with padding", () => {
+  for (const base64 of ["Z", "Z=", "Z===", "Zm9vY", "Zm9vY==="]) {
+    assert.deepEqual(decode(encode({ base64 })), { base64 });
+  }
+  for (const [base64, plain] of [["Zg", "f"], ["Zg==", "f"], ["Zm8", "fo"], ["Zm8=", "fo"]]) {
+    assert.deepEqual(decode(encode({ base64 })), Buffer.from(plain));
+  }
+});
+
 test("decoding: safe integers are numbers, whole numbers beyond them are exact bigints", () => {
   const got = decode(`{"max":${I64_MAX},"min":${I64_MIN},"p":9007199254740993,"q":9007199254740992,"s":9007199254740991,"neg":-9007199254740993,"ns":-9007199254740991,"z":0,"two60":${2n ** 60n + 1n},"list":[9007199254740993,1],"deep":{"x":{"y":${I64_MAX}}},"f":1.5,"e":1e3,"fz":9007199254740993.0}`);
   assert.equal(got.max, I64_MAX);
@@ -170,6 +179,20 @@ test("through the library: empty, binary, Unicode and one-key-map content", asyn
   assert.equal(await text("/uni.bin"), "héllo 世界 😀\n", "bytes that are UTF-8 read back as text");
   assert.equal(await text("/map"), "ABC");
   assert.equal(await text("/buf"), "ABC");
+  await assert.rejects(
+    lfs.file.apply("shop/api", "agent", [
+      { op: "write", path: "/buf", content: "changed" },
+      { op: "write", path: "/map", content: { base64: "Zm9vY" } },
+    ], { detail: true }),
+    (error) => {
+      assert.ok(error instanceof LayerFSError);
+      assert.equal(error.code, "InvalidInput");
+      assert.equal(error.detail?.index, 1);
+      return true;
+    },
+  );
+  assert.equal(await text("/buf"), "ABC");
+  assert.equal(await text("/map"), "ABC");
   // a map with another key besides is a map, which is not content
   await assert.rejects(lfs.file.apply("shop/api", "agent", [{ op: "write", path: "/map2", content: { base64: "QUJD", x: 1 } }]), (error) => error instanceof LayerFSError && error.code === "InvalidInput");
   rmSync(home, { recursive: true, force: true });

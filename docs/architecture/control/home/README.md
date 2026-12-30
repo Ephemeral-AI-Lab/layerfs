@@ -223,7 +223,7 @@ it is not a worker's root: it is `DataWithoutMarker`, adopted with
 | Names this process | pid, kernel start time and boot id, so a reused pid does not keep an `op` or lease alive | [`process.rs`](../../../../control/crates/layerfs-home/src/record/process.rs) |
 | Writes traces and the call log | `LAYERFS_TRACE` lines and `trace/calls.jsonl` | [`trace.rs`](../../../../control/crates/layerfs-home/src/log/trace.rs), [`calls.rs`](../../../../control/crates/layerfs-home/src/log/calls.rs) |
 | Reads a log by cursor | one window of a log file and the one file it rotates to: its last lines, or the lines after or before a cursor that names the file's identity; shared by `home.log` (identity and cursor text) and the inspect route | [`tail.rs`](../../../../control/crates/layerfs-home/src/log/tail.rs), [Inspection](../sandboxes/inspect.md#the-cursor) |
-| Prints JSON | whole numbers only; non-UTF-8 bytes as `{"base64": ..}`; worker frames carry byte values as attachments | [`value.rs`](../../../../control/crates/layerfs-home/src/json/value.rs) |
+| Reads and prints JSON | whole numbers only. Non-UTF-8 bytes print as `{"base64": ..}`. Both readers ignore trailing `=` and keep the object as a map if the last group has just one character. Worker frames carry byte values as attachments | [`value.rs`](../../../../control/crates/layerfs-home/src/json/value.rs) |
 
 ### Entities
 

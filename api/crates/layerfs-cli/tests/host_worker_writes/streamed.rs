@@ -569,6 +569,33 @@ fn a_deferred_apply_input_is_read_as_the_cli_reads_it_itself() {
         refusal.get("detail").and_then(|d| d.get_int("index")),
         Some(0)
     );
+    // An incomplete final group must not truncate /hello or publish earlier changes.
+    let head = || {
+        ok(path, &["branch", "get", "shop/api", "work"], b"")
+            .get_text("commit")
+            .unwrap()
+            .to_owned()
+    };
+    let original = head();
+    let routed_before = routed(path);
+    let out = run(br#"[{"op":"write","path":"/sentinel","content":"new"},
+             {"op":"write","path":"/hello","content":{"base64":"Z"}}]"#);
+    assert_eq!(out.status.code(), Some(125));
+    let refusal = json::parse(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(refusal.get_text("error"), Some("InvalidInput"));
+    assert_eq!(
+        refusal.get("detail").and_then(|d| d.get_int("index")),
+        Some(1)
+    );
+    assert_eq!(routed(path), routed_before + 1);
+    assert_eq!(head(), original);
+    assert_eq!(read(path, "work", "/hello"), "hello\n");
+    refused(
+        path,
+        &["file", "stat", "shop/api", "work", "/sentinel"],
+        b"",
+        "NotFound",
+    );
     assert_eq!(commits(path, "shop/api", "work"), before);
     // a JSON string is a unified diff, as it is for the packages
     let out = run(br#""--- /dev/null\n+++ b/deferred-patch.txt\n@@ -0,0 +1 @@\n+p\n""#);
@@ -578,7 +605,5 @@ fn a_deferred_apply_input_is_read_as_the_cli_reads_it_itself() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(commits(path, "shop/api", "work"), before + 1);
-    // the refused lists went through the host worker route
-    assert!(routed(path) > 0);
     drain(&home);
 }

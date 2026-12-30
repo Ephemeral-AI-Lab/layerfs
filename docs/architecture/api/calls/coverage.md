@@ -195,7 +195,7 @@ end is not counted as agreeing.
 | `file.apply` with `[]` | commits nothing and answers `{ unchanged: true }` |
 | a refused removal inside `file.apply` | `NotFound` with `detail.index`, the change it stopped at |
 | engine argument refusals | say the value must be a safe integer (a `line` past 2^53-1); result keys are snake_case throughout |
-| a one-key `{ "base64": <text> }` map | is bytes when the text is base64; inside `changes` a non-base64 one is refused |
+| a one-key `{ "base64": <text> }` map inside `file.apply` changes | The JSON reader accepts base64 with or without padding. A final group of one character leaves the map intact, so the write fails at its change index and nothing is committed. The separate [MCP `Content` argument](../front-ends/mcp.md) requires padding when the last group is short. |
 
 ## Build and run
 
