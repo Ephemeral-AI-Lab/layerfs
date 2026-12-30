@@ -12,6 +12,7 @@ mod fault_proxy;
 mod kept_markers;
 mod lost_merges;
 mod lost_slots;
+mod merge_stamp;
 mod named_refusals;
 mod planned_files;
 mod planned_paths;

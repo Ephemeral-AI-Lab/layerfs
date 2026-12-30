@@ -419,6 +419,8 @@ layerfs-persistence	postgresql_gc	compact_fixtures::the_live_heads_digest_vector
 layerfs-persistence	postgresql_gc	compact_fixtures::the_rebuild_report_and_markers_hold_on_postgresql	3.1
 layerfs-persistence	postgresql_gc	compact_fixtures::two_digest_rows_of_one_dead_root_are_both_collected	0.8
 layerfs-persistence	postgresql_gc	fence::a_release_behind_a_concurrent_writer_is_stamped_after_its_row	0.9
+layerfs-persistence	postgresql_gc	holder::postgresql_asks_about_the_label_in_no_round_trip_of_its_own	2.0
+layerfs-persistence	postgresql_gc	holder::postgresql_writers_refuse_once_their_label_is_gone	3.0
 layerfs-persistence	postgresql_gc	mark::a_mark_looks_up_the_delta_bases_of_a_pack_together	1.1
 layerfs-persistence	postgresql_gc	mark::a_mark_reads_metadata_packs_longer_than_32_kib_ahead	0.8
 layerfs-persistence	postgresql_gc	mark::a_mark_sends_the_same_statements_for_twice_the_layers	1.0
@@ -786,6 +788,9 @@ layerfs-store-service	commit_model	two_daemons_one_branch::two_daemons_commit_on
 layerfs-store-service	commit_race	gc_races::commits_race_branch_removals_and_their_epoch_bumps	2.3
 layerfs-store-service	commit_race	gc_races::commits_race_compaction	2.4
 layerfs-store-service	commit_race	gc_races::commits_race_path_removals	2.1
+layerfs-store-service	commit_race	holder::a_label_that_goes_in_the_middle_of_a_save_loses_nothing	4.0
+layerfs-store-service	commit_race	holder::a_workspace_whose_label_is_gone_commits_nothing_and_a_sibling_does	3.0
+layerfs-store-service	commit_race	holder::the_calls_that_publish_refuse_once_their_label_is_gone	1.0
 layerfs-store-service	commit_race	lane_kill::a_branch_removal_while_the_commit_is_paused_inside_the_lane	9.2
 layerfs-store-service	commit_race	lane_kill::the_lane_backend_killed_while_the_commit_works_inside_the_lane	6.7
 layerfs-store-service	commit_race	lane_kill::the_lane_connection_killed_while_it_waits_for_the_lane	1.5

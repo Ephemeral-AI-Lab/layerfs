@@ -162,8 +162,8 @@ pub(crate) fn initialize(
             crate::init::ImportControl::default(),
             timer,
             Arc::clone(&counters),
-            |stack| {
-                handles.history.initialize_project(
+            |stack, holder| {
+                handles.history.held_by(holder).initialize_project(
                     stack,
                     request.branch,
                     request.branch_name.clone(),

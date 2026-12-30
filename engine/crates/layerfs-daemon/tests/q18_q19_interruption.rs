@@ -199,6 +199,8 @@ struct GatedCatalog<H: RealHistory + Send + Sync + 'static> {
     gate: PhaseGate,
     armed: Arc<std::sync::atomic::AtomicBool>,
     lost_ack: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// The label a Commit through this handle reads ([`HistoryCatalog::held`]).
+    holder: Option<[u8; 16]>,
 }
 macro_rules! forward_real {
     ($($name:ident($($arg:ident: $ty:ty),*) -> $out:ty;)*) => {$(
@@ -249,11 +251,22 @@ impl<H: RealHistory + Send + Sync + 'static> HistoryCatalog for GatedCatalog<H> 
         node_history_serial(node: NodeId) -> HistoryResult<Option<u64>>;
         path_removals(stack: LayerStackId) -> HistoryResult<Vec<PathRemovalRecord>>;
     }
+    fn held(&self, holder: [u8; 16]) -> HistoryResult<Box<dyn HistoryCatalog>> {
+        Ok(Box::new(Self {
+            inner: self.inner.clone(),
+            gate: self.gate.clone(),
+            armed: self.armed.clone(),
+            lost_ack: self.lost_ack.clone(),
+            holder: Some(holder),
+        }))
+    }
     fn commit_branch(&self, request: &CommitRequest) -> HistoryResult<CommitOutcome> {
         if self.armed.swap(false, std::sync::atomic::Ordering::AcqRel) {
             self.gate.block();
         }
-        let outcome = self.inner.real().commit_branch(request)?;
+        let real = self.inner.real();
+        let held = self.holder.map(|op| real.held(op)).transpose()?;
+        let outcome = held.as_deref().unwrap_or(real).commit_branch(request)?;
         if let Some(lost) = &self.lost_ack {
             if lost.swap(false, std::sync::atomic::Ordering::AcqRel) {
                 return Err(HistoryError::UnknownOutcome);
@@ -276,6 +289,7 @@ fn open_gated_store(test: &TestStore, lost_ack: bool) -> (Arc<Store>, PhaseGate)
                 gate: hold.clone(),
                 armed: Arc::new(std::sync::atomic::AtomicBool::new(!lost_ack)),
                 lost_ack: lost_ack.then(|| Arc::new(std::sync::atomic::AtomicBool::new(true))),
+                holder: None,
             };
             let writer = handles.storage.clone();
             let config_read = config.clone();
@@ -314,6 +328,7 @@ fn open_gated_store(test: &TestStore, lost_ack: bool) -> (Arc<Store>, PhaseGate)
                 gate: hold.clone(),
                 armed: Arc::new(std::sync::atomic::AtomicBool::new(!lost_ack)),
                 lost_ack: lost_ack.then(|| Arc::new(std::sync::atomic::AtomicBool::new(true))),
+                holder: None,
             };
             let writer = handles.storage.clone();
             let selection_read = selection.clone();
