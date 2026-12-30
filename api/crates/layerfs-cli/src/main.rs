@@ -31,6 +31,12 @@ fn main() -> std::process::ExitCode {
     }
     #[cfg(windows)]
     match words.as_slice() {
+        [mode, id] if mode == layerfs_api::WindowsNfsSession::CLI_DRAIN => {
+            return match layerfs_api::WindowsNfsSession::drain_cli_peer(id) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(_) => std::process::ExitCode::FAILURE,
+            };
+        }
         [mode, id] if mode == layerfs_api::WindowsNfsSession::CLI_OWNER => {
             return match layerfs_api::WindowsNfsSession::own_cli_service(id) {
                 Ok(()) => std::process::ExitCode::SUCCESS,

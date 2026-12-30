@@ -60,6 +60,7 @@ fn start(home: &Path, project: &str, branch: &str, writable: bool) -> Outcome {
         .map_err(uncertain)?;
     let binding = SdkValue::map([
         ("registration", registration.evidence()),
+        ("late_umnt", SdkValue::Bool(super::owner::standalone())),
         ("path", result.get("path").cloned().ok_or_else(unavailable)?),
         (
             "nfs_port",
@@ -85,7 +86,9 @@ fn start(home: &Path, project: &str, branch: &str, writable: bool) -> Outcome {
             "Windows could not verify the offered UNC directory. Retain the Workspace and inspect its status",
         )));
     }
-    registration.settle_peers(home, project);
+    registration.settle_peers(home, project, |peer, released| {
+        super::owner::drain_peer(root, peer, released);
+    });
     // Releasing the startup guard permits idle exit only after the last
     // binding is gone. It does not disconnect the Windows NFS client.
     drop(session);

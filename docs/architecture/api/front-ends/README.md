@@ -13,6 +13,10 @@ console, timers, Store session or client work while waiting. The owner
 starts its sibling service and observes the original process handle.
 [Loss handling](../sdk/windows-nfs.md#if-the-foreground-daemon-dies) can
 release an abandoned registration even if no more commands run.
+If that owner is lost too, only a proven release by a later local mount
+can hand off a [late unmount](../../engine/kernel-routes/nfs.md#after-loss-of-a-windows-unc-daemon).
+A short-lived process receives one sealed grant on a private pipe.
+The hidden process roles add no public call or command-line credentials.
 The alternative `--controller-stdin` and the live local Commit option
 `--flush-files-stdin` each consume the only private stdin. Inline and
 file forms are refused. Keep the detailed UNC mount answer private.

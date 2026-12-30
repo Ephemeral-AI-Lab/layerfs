@@ -60,6 +60,16 @@ for a conditional write. Its existence precludes another automatic
 attempt, even if the original call lost its answer. It does not establish
 success. Check the Store for the result.
 
+Only standalone bindings that seal `late_umnt` can participate in a
+later handoff. A [successful release](../../engine/store/sqlite.md#lost-windows-mount-registrations)
+can yield a new, purpose-specific DPAPI message for the complete original
+binding. It travels once through an anonymous pipe. The observer reopens
+the original guard exclusively, compares the protected message with the
+sealed binding and checks the operation against `release.dpapi`. Before
+trying the old socket it creates `drain.dpapi` with exclusive creation.
+This records one attempt. None of the disk records is a valid message.
+Keep all records, including on timeout or an incomplete handoff.
+
 The scope distinguishes Home id, Workspace id and record type. A caller
 needs both verified records and a matching authenticated service.
 Unreadable or missing data stops the call. The owner never adopts a

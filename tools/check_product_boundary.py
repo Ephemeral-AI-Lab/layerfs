@@ -645,7 +645,7 @@ def component_violations(path, source):
             name == "layerfs-workspace"
             and dependency == "layerfs-nfs"
             and path.match("control/crates/layerfs-workspace/src/route/windows/owner.rs")
-            and re.compile(r"\s*LostUnc\s*::\s*after_exit\s*\(").match(source, match.end())
+            and re.compile(r"\s*LostUnc\s*::\s*(?:after_exit|on_retired_socket)\s*\(").match(source, match.end())
         ):
             continue
         if dependency != name and dependency not in ALLOWED_DEPENDENCIES[name]:

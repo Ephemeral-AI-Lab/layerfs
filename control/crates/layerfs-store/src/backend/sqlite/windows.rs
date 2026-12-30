@@ -13,7 +13,7 @@ pub use loss::MountCustody;
 #[path = "windows_registration.rs"]
 mod registration;
 pub use project::{init, installed, installed_with_custody};
-pub use registration::{release_cli_loss, CliRegistration};
+pub use registration::{consume_cli_drain, release_cli_loss, CliRegistration, ReleasedCliMount};
 
 use crate::admin::record::store::{StoreKind, StoreRecord, PROFILE};
 use layerfs_history::HistoryCatalogConfig;

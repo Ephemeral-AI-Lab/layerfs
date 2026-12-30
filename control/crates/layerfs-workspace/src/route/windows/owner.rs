@@ -21,10 +21,51 @@ impl WindowsNfsSession {
     #[doc(hidden)]
     pub const CLI_OWNER: &'static str = "--windows-nfs-owner-stdin";
 
-    /// The one-command binary supports the private owner entry point.
+    /// A receiving process gets only an encrypted, single-use handoff.
+    #[doc(hidden)]
+    pub const CLI_DRAIN: &'static str = "--windows-nfs-drain-stdin";
+
+    /// The one-command binary supports the private process roles.
     #[doc(hidden)]
     pub fn enable_cli_owner() {
         STANDALONE.store(true, Ordering::Relaxed);
+    }
+
+    /// Answer late Windows unmounts after both original processes were
+    /// lost. This process has no service, Workspace, or mount authority.
+    #[doc(hidden)]
+    pub fn drain_cli_peer(id: &str) -> Result<()> {
+        if io::stdin().is_terminal() || io::stdout().is_terminal() {
+            return Err(bad_path());
+        }
+        let home = disk::root::home(None)?;
+        let mut grant = Vec::new();
+        io::stdin()
+            .take(65537)
+            .read_to_end(&mut grant)
+            .map_err(|_| bad_path())?;
+        if grant.is_empty() || grant.len() > 65536 {
+            return Err(bad_path());
+        }
+        let (offer, token) = layerfs_store::backend::sqlite::consume_cli_drain(&home, id, grant)?;
+        let host = layerfs_protocol::daemon::WindowsNfsEndpoint::unc_host(token);
+        let root = offer.get().get_text("path").ok_or_else(bad_path)?;
+        let port = offer
+            .get()
+            .get_int("nfs_port")
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|p| *p >= 1024)
+            .ok_or_else(bad_path)?;
+        if !root.starts_with(&format!(r"\\{host}\")) {
+            return Err(bad_path());
+        }
+        // Bind exactly once on the old Workspace's address. Never take
+        // over a listener, answer discovery or grant an NFS mount.
+        let socket = std::net::TcpListener::bind((host, port))
+            .map_err(|_| unavailable("retired UNC address unavailable"))?;
+        layerfs_nfs::LostUnc::on_retired_socket(socket, Path::new(root))
+            .and_then(|observer| observer.wait())
+            .map_err(|_| unavailable("retired UNC client drain unconfirmed"))
     }
 
     /// Run one private owner. Its stdin is the existing setup pipe. No
@@ -58,13 +99,13 @@ impl WindowsNfsSession {
             .wait()
             .map_err(|_| unavailable("Windows service exit is unknown"))?;
         if !status.success() {
-            if let Some(offer) = release_cli_loss(&home, id, Some(pid))? {
+            if let Some(receipt) = release_cli_loss(&home, id, Some(pid))? {
                 // The redirector can serialize a new UNC drain behind
-                // UMNT for the lost export. Only this exact Child can
-                // authorize the old address. Never serve discovery or file requests.
-                let root = offer.get().get_text("path").ok_or_else(bad_path)?;
-                let port = offer
-                    .get()
+                // UMNT for the lost export. With the original Child in
+                // hand there is no handoff or separate observer process.
+                let root = receipt.offer().get_text("path").ok_or_else(bad_path)?;
+                let port = receipt
+                    .offer()
                     .get_int("nfs_port")
                     .and_then(|n| u16::try_from(n).ok())
                     .ok_or_else(bad_path)?;
@@ -84,8 +125,48 @@ impl WindowsNfsSession {
     }
 }
 
+pub(super) fn standalone() -> bool {
+    STANDALONE.load(Ordering::Relaxed)
+}
+
+// Only the standalone mount command has isolated its own inherited
+// streams. Its client does not wait for the old redirector's UMNT.
+pub(super) fn drain_peer(
+    root: &Path,
+    id: &str,
+    released: layerfs_store::backend::sqlite::ReleasedCliMount,
+) {
+    if !standalone() {
+        return;
+    }
+    let Some(grant) = released.into_drain_grant() else {
+        return;
+    };
+    let Ok(program) = std::env::current_exe() else {
+        return;
+    };
+    let Some(parent) = program.parent() else {
+        return;
+    };
+    if let Ok(mut child) = Command::new(&program)
+        .arg(WindowsNfsSession::CLI_DRAIN)
+        .arg(id)
+        .env("LAYERFS_ROOT", root)
+        .creation_flags(0x0800_0000)
+        .current_dir(parent)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        if let Some(mut input) = child.stdin.take() {
+            let _ = input.write_all(&grant);
+        }
+    }
+}
+
 pub(super) fn launcher(exe: &Path, root: &Path, id: Option<&str>) -> Result<(Command, bool)> {
-    if let Some(id) = id.filter(|_| STANDALONE.load(Ordering::Relaxed)) {
+    if let Some(id) = id.filter(|_| standalone()) {
         let program = std::env::current_exe().map_err(|_| bad_path())?;
         let mut command = Command::new(program);
         command

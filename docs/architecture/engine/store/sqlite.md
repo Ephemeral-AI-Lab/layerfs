@@ -98,6 +98,11 @@ returned operation confirms release. Keep custody on a mismatch or
 unknown answer. Release neither changes history nor settles a Commit,
 closes a client, recovers an overlay or deletes any of the retained files.
 
+Only the command receiving that exact successful result can authorize
+the [CLI handoff](../../control/home/README.md#native-windows-cli-controller-records).
+The observer never reopens the Store and never issues another release.
+A missing row, an old claim or an interrupted write gives no handoff.
+
 ### Native test setup
 
 For a dedicated Windows test account, first build `windows_store` and

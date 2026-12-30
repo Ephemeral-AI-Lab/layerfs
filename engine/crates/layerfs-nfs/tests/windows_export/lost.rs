@@ -14,6 +14,29 @@ const HOST: &str = "127.0.219.92";
 const ROOT: &str = r"\\127.0.219.92\65be8dc6e9654ba7918ef60d0c95e035";
 const EXPORT: &[u8] = b"/65be8dc6e9654ba7918ef60d0c95e035";
 
+#[test]
+fn a_retired_socket_must_already_belong_to_this_offer() {
+    let wrong = TcpListener::bind(("127.0.219.93", 0)).unwrap();
+    assert!(matches!(
+        LostUnc::on_retired_socket(wrong, Path::new(ROOT)),
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput
+    ));
+    let socket = TcpListener::bind((HOST, 0)).unwrap();
+    let addr = socket.local_addr().unwrap();
+    let observer = LostUnc::on_retired_socket(socket, Path::new(ROOT)).unwrap();
+    let mut client = Client::connect(addr, 10, 10);
+    let mut path = Writer::new();
+    path.opaque(EXPORT);
+    assert_eq!(client.call(NFS, 14, &[]).0, 1);
+    assert_eq!(client.call(MOUNT, 1, path.as_bytes()).0, 3);
+    assert_eq!(client.call(MOUNT, 4, &[]).0, 3);
+    assert_eq!(client.call(MOUNT, 3, path.as_bytes()), (0, Vec::new()));
+    assert_eq!(client.call(MOUNT, 4, &[]), (0, Vec::new()));
+    drop(client);
+    observer.wait().unwrap();
+    TcpListener::bind(addr).unwrap();
+}
+
 fn exit(success: bool) -> Child {
     let mut child = Command::new(std::env::current_exe().unwrap())
         .arg(if success {

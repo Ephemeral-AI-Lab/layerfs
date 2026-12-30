@@ -430,6 +430,19 @@ If the owner dies too, the next standalone mount of the same project and
 Branch checks earlier registrations. A standalone unmount that cannot
 reach its service also checks its own registration. The unmount still
 fails. A reported release applies only to the Store registration.
+
+For a new standalone offer, the same-Branch mount that releases a lost
+peer can pass a one-use [protected grant](../../control/home/README.md#native-windows-cli-controller-records)
+to a short-lived copy of the installed CLI. It can answer the old
+unmount sequence for up to 23 seconds without delaying the new mount.
+It cannot grant new access, close the new client or change any files
+in the old Workspace. The attempt marker is no evidence of a reply.
+If the observer cannot start or the port is occupied, Windows can still
+delay a later unmount. A separate unavailable unmount can settle the
+registration but cannot start this observer. If it ran first, the next
+mount has no registration from which to recover the old address.
+Keep custody until the new client's own closure is verified.
+
 `workspace status` and `commit get` stay read-only. A missing file,
 different file identity, old credential, uncertain operation or a
 still-held guard cannot authorize release. A recorded attempt with a
@@ -460,7 +473,7 @@ all paths private and stable. Use `finish` for normal idle shutdown.
    It neither kills the child nor proves a loss. Without the controller,
    original instance and child there is no automatic adoption.
 
-For each affected offer verify an abnormal exit with
+For each affected Rust SDK offer verify an abnormal exit with
 [`layerfs_nfs::LostUnc::after_exit`](../../../../engine/crates/layerfs-nfs/src/discovery/lost.rs)
 with `&mut child`, the original UNC root as a `&Path` and the original NFS
 port. This is a Windows library operation in the parent. A later command cannot
@@ -619,7 +632,10 @@ use `direct_cli::loss::<case>`. Keep the test image name from Cargo and
 the matching service in the isolated kit for the PowerShell actor.
 The active-client case checks the Store before another CLI invocation,
 reopens the Branch, writes through the new UNC export and observes that
-export's own late UMNT. Other cases hold or replace the guard, leave a
+export's own late UMNT. The handoff test holds the old guard through
+the original owner's exit without first draining the client. Only the
+next mount can settle the old registration. It must still observe a new
+UMNT and complete a separate unmount. Other cases replace the guard, leave a
 live peer on the Branch, settle two lost registrations or change the
 catalog between the read and the conditional write. The compatibility
 case loads a legacy two-field binding and leaves an unanswered release

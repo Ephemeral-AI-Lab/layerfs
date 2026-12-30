@@ -48,7 +48,8 @@ fn stop(view: &View<'_>) -> GcIntent {
         binding.get().get_int("nfs_port"),
         Some(1024..=65535)
     ));
-    for field in ["registration", "path", "nfs_port"] {
+    assert!(binding.get().get_bool("late_umnt"));
+    for field in ["registration", "path", "nfs_port", "late_umnt"] {
         assert!(client.get(field).is_none());
     }
     assert!(client.get_text("instance") == Some(instance));
@@ -160,6 +161,41 @@ fn remount_releases_only_the_dead_registration() {
     assert!(registrations(&root).is_empty());
     assert!(kept(&dead) == retained);
     println!("CHECK fresh and surviving mounts closed independently, zero registrations left");
+}
+
+#[test]
+#[ignore = "private NTFS, active native NFS client and test-only PowerShell"]
+fn peer_release_unblocks_a_fresh_client_after_losing_the_owner() {
+    let (root, base) = provision(&new_root());
+    let old = View::mount(&root, true);
+    old.write("pending", b"no publication");
+    // The original observer cannot settle the held registration. Do
+    // not confirm client closure. Only the next mount has another chance.
+    let held = fs::File::open(old.records.join("runtime.guard")).unwrap();
+    let lost = stop(&old);
+    wait_for_idle();
+    assert_eq!(entry(&old), lost);
+    let saved = kept(&old);
+    assert!(!old.records.join("release.dpapi").try_exists().unwrap());
+    assert!(!old.records.join("drain.dpapi").try_exists().unwrap());
+    drop(held);
+
+    let fresh = View::mount(&root, true);
+    assert_eq!(fresh.head, base);
+    assert_eq!(registrations(&root), [entry(&fresh)]);
+    assert!(old.records.join("release.dpapi").is_file());
+    assert!(!fresh.share.join("pending").try_exists().unwrap());
+    fresh.write("new", b"another client");
+    fresh.drain("new");
+    assert!(old.records.join("drain.dpapi").is_file());
+    assert!(!fresh.records.join("drain.dpapi").try_exists().unwrap());
+    fresh.unmount();
+    wait_for_idle();
+    assert!(registrations(&root).is_empty());
+    assert!(kept(&old) == saved);
+    println!(
+        "CHECK fresh client drained independently after a one-shot handoff, lost bytes retained"
+    );
 }
 
 fn closed(root: &std::path::Path) -> View<'_> {
@@ -390,6 +426,9 @@ fn legacy_offer_and_unanswered_claim_stay_protected() {
     place.claim_release(&hex(&b.op_id)).unwrap();
     let claim = claimed.records.join("release.dpapi");
     let existing = fs::read(&claim).unwrap();
+    // Even a valid binding and the original operation cannot recreate
+    // the one live claim that could authorize a later observer.
+    assert!(place.claim_release(&hex(&b.op_id)).is_err());
     let before = [kept(&legacy), kept(&claimed)];
     legacy.run("unmount", &[], Some("Unavailable"));
     claimed.run("unmount", &[], Some("Unavailable"));
@@ -401,6 +440,8 @@ fn legacy_offer_and_unanswered_claim_stay_protected() {
     assert!(!legacy.records.join("release.dpapi").try_exists().unwrap());
     assert!(fs::read(&original).unwrap() == bytes);
     assert!(fs::read(&claim).unwrap() == existing);
+    assert!(!legacy.records.join("drain.dpapi").try_exists().unwrap());
+    assert!(!claimed.records.join("drain.dpapi").try_exists().unwrap());
     assert!([kept(&legacy), kept(&claimed)] == before);
     println!("CHECK old binding stayed readable and an unanswered claim was not replayed");
     fresh.write("independent", b"fresh writes");

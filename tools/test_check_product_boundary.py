@@ -591,6 +591,10 @@ class ProductBoundaryTests(unittest.TestCase):
         observe = "layerfs_nfs::LostUnc::after_exit(child, path, port)"
         self.assertFalse(violations(owner, observe))
         self.assertTrue(violations(owner.with_name("session.rs"), observe))
+        retired = "layerfs_nfs::LostUnc::on_retired_socket(socket, path)"
+        self.assertFalse(violations(owner, retired))
+        self.assertTrue(violations(owner.with_name("session.rs"), retired))
+        self.assertTrue(violations(owner, "layerfs_nfs::LostUnc::start(socket, path)"))
         self.assertTrue(violations(owner, "layerfs_nfs::Server::start()"))
         self.assertTrue(violations(owner, "use layerfs_nfs::LostUnc as Observer;"))
 

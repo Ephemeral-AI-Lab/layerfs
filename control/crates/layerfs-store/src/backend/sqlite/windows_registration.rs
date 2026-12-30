@@ -5,7 +5,10 @@ use super::{installed_with_custody, invalid, private, MountCustody, Result};
 use layerfs_history::{GcIntent, GcIntentKind};
 use layerfs_home::{
     names::ProjectRef,
-    secret::{windows::ControllerRecords, wipe},
+    secret::{
+        windows::{ControllerRecords, ReleaseClaim},
+        wipe,
+    },
 };
 use layerfs_os::windows_store::{identity, FileId, Record};
 use layerfs_protocol::sdk::{hex, unhex, SdkValue};
@@ -96,7 +99,12 @@ impl CliRegistration<'_> {
 
     /// Consider distinct local owners once. A failed maintenance operation
     /// cannot turn this different, successful mount into a failed request.
-    pub fn settle_peers(mut self, home: &Path, project: &str) {
+    pub fn settle_peers(
+        mut self,
+        home: &Path,
+        project: &str,
+        mut released: impl FnMut(&str, ReleasedCliMount),
+    ) {
         // Group the existing rows in place. Avoid a second branch scan
         // for every lost peer and refuse ambiguous Workspace identities.
         self.peers.sort_unstable_by_key(|row| row.workspace);
@@ -114,7 +122,9 @@ impl CliRegistration<'_> {
             }
             // Keep all evidence on failure. An exclusive release claim
             // prevents another automatic write after an uncertain reply.
-            let _ = candidate.settle(self.custody, group);
+            if let Ok(receipt) = candidate.settle(self.custody, group) {
+                released(&hex(&key), receipt);
+            }
         }
     }
 }
@@ -180,24 +190,52 @@ impl Candidate {
         }))
     }
 
-    fn settle(self, mounts: &MountCustody, rows: &[GcIntent]) -> Result<wipe::Guard> {
+    fn settle(self, mounts: &MountCustody, rows: &[GcIntent]) -> Result<ReleasedCliMount> {
         let row = mounts.matching(rows, &self.branch, self.workspace, &self.owner)?;
         if self.binding.get().get("registration")
             != Some(&mounts.evidence(self.physical, row, self.pid)?)
         {
             return Err(invalid());
         }
-        self.place.claim_release(&hex(&row.op_id))?;
+        let claim = self.place.claim_release(&hex(&row.op_id))?;
         MountCustody::release(&mounts.catalog(true)?, row.clone())?;
-        Ok(self.binding)
+        // Drop the exact guard only after the transaction. Any separate
+        // observer must recheck it before binding the old socket.
+        Ok(ReleasedCliMount {
+            claim,
+            binding: self.binding,
+        })
+    }
+}
+
+/// Proof of a successful conditional write. This receipt is never
+/// constructed from a persisted release claim or from an absent row.
+pub struct ReleasedCliMount {
+    claim: ReleaseClaim,
+    binding: wipe::Guard,
+}
+
+impl ReleasedCliMount {
+    /// The original owner still holds the service process handle.
+    pub fn offer(&self) -> &SdkValue {
+        self.binding.get()
+    }
+
+    /// One handoff for a lost owner. Legacy and non-standalone offers
+    /// cannot authorize a later observer.
+    pub fn into_drain_grant(self) -> Option<Vec<u8>> {
+        self.claim.seal_drain(self.binding.get()).ok()
     }
 }
 
 /// Check a standalone binding after its endpoint became unavailable.
-/// Return the sealed offer only for an exact release. Only a caller still
-/// holding the original Child can observe the associated late unmount.
+/// Return a receipt only for an exact release.
 /// Never infer a successful unmount, a clean exit or a client disconnect.
-pub fn release_cli_loss(home: &Path, id: &str, child: Option<u32>) -> Result<Option<wipe::Guard>> {
+pub fn release_cli_loss(
+    home: &Path,
+    id: &str,
+    child: Option<u32>,
+) -> Result<Option<ReleasedCliMount>> {
     let Some(candidate) = Candidate::open(home, id)? else {
         return Ok(None);
     };
@@ -214,4 +252,29 @@ pub fn release_cli_loss(home: &Path, id: &str, child: Option<u32>) -> Result<Opt
         return Ok(None);
     }
     candidate.settle(&mounts, &rows).map(Some)
+}
+
+/// The original process pair disappeared. An authenticated handoff from
+/// a successful peer settlement can name only the exact retired offer.
+/// This path makes no Store call, releases no row and restores no client.
+pub fn consume_cli_drain(
+    home: &Path,
+    id: &str,
+    grant: Vec<u8>,
+) -> Result<(wipe::Guard, layerfs_protocol::daemon::WorkspaceToken)> {
+    let candidate = Candidate::open(home, id)?.ok_or_else(invalid)?;
+    let token = layerfs_protocol::daemon::WorkspaceToken {
+        workspace: layerfs_history::WorkspaceId::from_authority(candidate.workspace)
+            .map_err(|_| invalid())?,
+        namespace: candidate
+            .binding
+            .get()
+            .get_int("namespace")
+            .filter(|n| *n > 0)
+            .ok_or_else(invalid)?,
+    };
+    candidate
+        .place
+        .claim_drain(candidate.binding.get(), grant)?;
+    Ok((candidate.binding, token))
 }

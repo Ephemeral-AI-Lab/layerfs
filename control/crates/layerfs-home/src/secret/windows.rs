@@ -68,7 +68,7 @@ impl ControllerRecords {
     /// prevents adopting an old controller directory.
     pub fn check_launch(&self) -> Result<()> {
         let _runtime = Directory::check(&self.runtime()).map_err(private)?;
-        if [CLIENT, BINDING, RELEASE].iter().any(|name| {
+        if [CLIENT, BINDING, RELEASE, DRAIN].iter().any(|name| {
             !matches!(fs::symlink_metadata(self.path.join(name)),Err(e) if e.kind()==io::ErrorKind::NotFound)
         }) {
             return Err(unavailable());
@@ -107,8 +107,29 @@ impl ControllerRecords {
 
     /// Make a single conditional release attempt durable. A late error,
     /// concurrent caller or unknown transaction outcome cannot replay it.
-    pub fn claim_release(&self, operation: &str) -> Result<()> {
-        self.save(RELEASE, &SdkValue::text(operation))
+    pub fn claim_release(&self, operation: &str) -> Result<ReleaseClaim> {
+        self.save(RELEASE, &SdkValue::text(operation))?;
+        Ok(ReleaseClaim {
+            scope: format!("{}released-unc-v1", self.scope),
+        })
+    }
+
+    /// Recheck the entire offer and the pre-write claim under this
+    /// installation, Workspace and purpose before consuming the grant.
+    pub fn claim_drain(&self, binding: &SdkValue, grant: Vec<u8>) -> Result<()> {
+        let scope = format!("{}released-unc-v1", self.scope);
+        let proof = wipe::Guard::new(decode(grant, &scope)?, true);
+        let operation = binding
+            .get("registration")
+            .and_then(|v| v.get_text("operation"))
+            .ok_or_else(unavailable)?;
+        if proof.get() != binding
+            || binding.get("late_umnt") != Some(&SdkValue::Bool(true))
+            || self.read(RELEASE)? != SdkValue::text(operation)
+        {
+            return Err(unavailable());
+        }
+        self.save(DRAIN, &SdkValue::text(operation))
     }
 
     fn at(home: &Path, id: &str, create: bool) -> Result<Self> {
@@ -178,16 +199,39 @@ impl ControllerRecords {
             return Err(unavailable());
         }
         let scope = format!("{}{name}", self.scope);
-        let data = windows_credential::open(fs::read(&path).map_err(private)?, scope.as_bytes())
-            .map_err(|_| unavailable())?;
-        let value = std::str::from_utf8(&data)
-            .ok()
-            .and_then(|text| json::parse(text).ok());
-        wipe::bytes(data);
-        value.ok_or_else(unavailable)
+        decode(fs::read(&path).map_err(private)?, &scope)
     }
 }
 
+/// The one writer that created the release record. Reopening a directory
+/// or reading a prior claim cannot recreate this value.
+pub struct ReleaseClaim {
+    scope: String,
+}
+
+impl ReleaseClaim {
+    /// Consume this claim only after the matching transaction succeeded.
+    /// The complete protected offer travels on a private pipe, never on disk
+    /// as a reusable authorization to answer late client requests.
+    pub fn seal_drain(self, binding: &SdkValue) -> Result<Vec<u8>> {
+        if !binding.get_bool("late_umnt") {
+            return Err(unavailable());
+        }
+        windows_credential::seal(json::print(binding).into_bytes(), self.scope.as_bytes())
+            .map_err(|_| unavailable())
+    }
+}
+
+fn decode(bytes: Vec<u8>, scope: &str) -> Result<SdkValue> {
+    let data = windows_credential::open(bytes, scope.as_bytes()).map_err(|_| unavailable())?;
+    let value = std::str::from_utf8(&data)
+        .ok()
+        .and_then(|text| json::parse(text).ok());
+    wipe::bytes(data);
+    value.ok_or_else(unavailable)
+}
+
+const DRAIN: &str = "drain.dpapi";
 const RELEASE: &str = "release.dpapi";
 const CLIENT: &str = "client.dpapi";
 const BINDING: &str = "binding.dpapi";

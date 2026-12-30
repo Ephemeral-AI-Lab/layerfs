@@ -39,6 +39,23 @@ impl LostUnc {
             _ => return Err(io::Error::other("no abnormal daemon exit")),
         }
         let listener = TcpListener::bind(addr)?;
+        Self::start(listener, path)
+    }
+
+    /// Observe a socket already owned by the standalone Windows controller.
+    /// The caller verifies the one-shot settlement grant and reserves the
+    /// original socket. This entry point cannot bind any address.
+    #[doc(hidden)]
+    pub fn on_retired_socket(listener: TcpListener, root: &Path) -> io::Result<Self> {
+        let addr = listener.local_addr()?;
+        let (expected, path) = endpoint(root, addr.port())?;
+        if addr != std::net::SocketAddr::V4(expected) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Self::start(listener, path)
+    }
+
+    fn start(listener: TcpListener, path: String) -> io::Result<Self> {
         listener.set_nonblocking(true)?;
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
