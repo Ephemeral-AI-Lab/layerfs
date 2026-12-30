@@ -106,9 +106,13 @@ claim that S8 or S10 is qualified.
 - **FUSE owns lifetimes:** exact request, open, lookup, capture and Commit
   lifetimes and complete filesystem and daemon-work drain. Zero registered
   commands or shell exit never proves released descriptors, mappings, kernel
-  references or daemon jobs. Forced teardown kills no caller-owned process.
-  Normal unmount uses a reversible kernel busy probe while service stays
-  usable; force refuses active namespace control producers before any effect.
+  references or daemon jobs.
+- **Unmount has one path, and it is destructive:** the daemon revokes the
+  generation, ends the kernel mount without draining dirty pages, and closes
+  once the last worker exits. A failed detach stays revoked. The daemon kills
+  no caller-owned process; once a detach was tried, Control ends the
+  Workspace's `workspace.exec` commands
+  ([Unmount](../docs/architecture/engine/daemon/control-calls.md#unmount)).
 - **Commit** consumes the published frontier through the shared Content,
   Storage and Persistence pipeline whatever the launch route. stdout/stderr are
   not filesystem state unless written to a file in the Workspace. The old
