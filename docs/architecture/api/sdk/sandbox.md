@@ -357,6 +357,7 @@ It was `sandbox.close`, removed with no alias.
 | `Busy` | without `--force`, a command runs in one of its Workspaces (`running`, the exec ids) |
 | `InUse` | without `--force`, a Workspace is mounted (`workspaces`, the handles) |
 | `Failed` | the stop or delete failed; a failed stop is not followed by a delete |
+| `Unavailable` | a recorded daemon's process is neither running nor proven gone (its identity or boot could not be read); nothing is signalled and its records and files are kept — retry once the process can be observed |
 | `Unknown` | the machine's answer was lost; or with `--force` a command's cancel was not confirmed (`running`) |
 
 Run on macOS (`macos-host`) with a debug build:

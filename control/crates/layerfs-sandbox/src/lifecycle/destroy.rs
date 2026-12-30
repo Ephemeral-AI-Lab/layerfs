@@ -6,12 +6,13 @@
 //! folder go last. Every retry re-reads the persisted Workspace records, so a
 //! crash after any completed Store prefix cannot lose the remaining bindings.
 use crate::lifecycle::mount_intents::{recorded_bound, Bound};
+use crate::record::reopen::{Recorded, RecordedDaemon};
 use crate::record::DaemonRecord;
 use crate::route::machine::Host;
 use layerfs_home::reply::outcome::{failed, refused};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_protocol::StoreKind;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// How runtime death is established before Store rows may be discarded.
@@ -35,7 +36,8 @@ pub struct Destroyed {
 
 struct Validated {
     environment: DaemonRecord,
-    daemons: Vec<crate::record::reopen::RecordedDaemon>,
+    environment_handle: Recorded,
+    daemons: Vec<(String, DaemonRecord, RecordedDaemon)>,
     bound: BTreeMap<String, Vec<Bound>>,
     /// The environment record is already deleted: the marker a validated
     /// attempt wrote before its first effect is the resume authority.
@@ -197,11 +199,12 @@ fn validate(host: &Host, id: &str, directory: &Path) -> Result<Validated, SdkRef
         }
     };
     // Validate the environment before reading any effect-bearing owner.
-    crate::record::reopen::recorded(host, id, &environment)?;
+    let environment_handle = crate::record::reopen::recorded(host, id, &environment)?;
     let mut daemons = Vec::new();
     for store in crate::record::discovery::daemon_stores(directory)? {
         let record = daemon_record(directory, &store)?;
-        daemons.push(crate::record::reopen::recorded_daemon(host, id, &record)?);
+        let handle = crate::record::reopen::recorded_daemon(host, id, &record)?;
+        daemons.push((store, record, handle));
     }
     let mut bound = BTreeMap::<String, Vec<Bound>>::new();
     let workspace = directory.join("workspace");
@@ -233,6 +236,7 @@ fn validate(host: &Host, id: &str, directory: &Path) -> Result<Validated, SdkRef
     }
     Ok(Validated {
         environment,
+        environment_handle,
         daemons,
         bound,
         resume,
@@ -271,9 +275,7 @@ pub fn destroy(
     let result = (|| {
         let grace = match runtime {
             Runtime::Stop(grace) => {
-                if let Some(mut owner) =
-                    crate::record::reopen::recorded(host, id, &validated.environment)?.for_stop()?
-                {
+                if let Some(mut owner) = validated.environment_handle.stop_handle()? {
                     owner
                         .stop(grace)
                         .map_err(crate::route::daemon::refusal::wire)?;
@@ -287,10 +289,10 @@ pub fn destroy(
             }
         };
         stage("destroy:AfterKill");
-        for recorded in validated.daemons {
+        for (_, _, recorded) in &validated.daemons {
             let (daemon, stop) = match recorded.for_stop()? {
                 Some(live) => (live, Some(grace)),
-                None => (recorded.stopped(), None),
+                None => (recorded.stopped_handle(), None),
             };
             retire_daemon(daemon, stop, |_| Ok(()))?;
         }
@@ -299,9 +301,7 @@ pub fn destroy(
         let delete_environment =
             !validated.resume && !matches!(runtime, Runtime::Gone { stopped: false });
         if delete_environment {
-            if let Some(mut owner) =
-                crate::record::reopen::recorded(host, id, &validated.environment)?.stopped()
-            {
+            if let Some(mut owner) = validated.environment_handle.stopped_handle() {
                 owner
                     .delete()
                     .map_err(crate::route::daemon::refusal::wire)?;
@@ -327,7 +327,17 @@ pub fn destroy(
 
         let mut left = Vec::new();
         let mut ending = Vec::new();
-        for (store, bound) in validated.bound {
+        // The daemon Stores validated above, plus any Workspace-only Store,
+        // are the one set this call cleans up; records deleted by the daemon
+        // loop are never listed again to make a different decision.
+        let stores = validated
+            .daemons
+            .iter()
+            .map(|(store, _, _)| store.clone())
+            .chain(validated.bound.keys().cloned())
+            .collect::<BTreeSet<_>>();
+        for store in stores {
+            let bound = validated.bound.remove(&store).unwrap_or_default();
             if bound.is_empty() {
                 continue;
             }
