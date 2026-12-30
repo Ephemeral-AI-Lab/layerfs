@@ -14,6 +14,7 @@ Name the module for the job it does. Check the dependency rules before moving it
 | Bound a control connection | `layerfs_protocol::duplex::fence::Fence` |
 | Check an absolute project path | `layerfs_store_service::filesystem::path::path` |
 | Sort spill records | `layerfs_persistence` in `storage/spill/sort.rs` |
+| Write name hints in batches | `layerfs_history::catalog::write_bindings` |
 | Store temporary rows | `layerfs_content` in `records.rs` |
 | Read an entry by path | `layerfs_content::filesystem::tree::entries::TreeTable` |
 | Wait for a child or process | `layerfs_os::process::wait` or `wait_while` |

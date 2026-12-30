@@ -1,6 +1,5 @@
 //! One synchronous Content/Save/history producer and exact paired local install.
 use crate::telemetry::phase;
-use layerfs_content::compare::ChangedDirectories;
 use layerfs_content::filesystem::FilesystemRootId;
 use layerfs_history::{
     error::MovedState, BranchSnapshot, CommitAttempt, CommitOutcome, CommitVia, HistoryError,
@@ -376,8 +375,7 @@ impl BoundWorkspace {
                     let saved = phase(timing, "finish", || {
                         save.finish().map_err(CommitError::Storage)
                     })?;
-                    self.store.note_save(&saved);
-                    retained.saved = Some(saved);
+                    self.settle_saved(saved, &mut retained);
                     None
                 };
                 // Count only after finish has proved the root's references
@@ -398,13 +396,11 @@ impl BoundWorkspace {
                                 changes.count(&self.owner, &reader, known)?;
                             return Ok::<_, CommitError>((logical, directories, bindings));
                         }
-                        let mut directories = ChangedDirectories::default();
-                        let logical = self.logical_after(
+                        let (logical, directories) = crate::store::changes::between(
                             &reader,
-                            current.effective_root,
+                            FilesystemRootId(current.effective_root),
                             counted,
                             known,
-                            Some(&mut directories),
                         )?;
                         Ok((logical, directories, None))
                     })?;
@@ -460,8 +456,7 @@ impl BoundWorkspace {
                             tail.publish_captured_overflow()
                                 .map_err(CommitError::Storage)
                         })?;
-                        self.store.note_save(&saved);
-                        retained.saved = Some(saved);
+                        self.settle_saved(saved, &mut retained);
                         let reader = storage.reader_after_save().map_err(CommitError::Storage)?;
                         phase(timing, "bindings", || {
                             overflow.record(
@@ -625,23 +620,10 @@ impl BoundWorkspace {
                                 via,
                             )
                         })?;
-                        let step_saved = phase(timing, "finish.lane", || {
-                            step_save.finish().map_err(CommitError::Storage)
-                        })?;
-                        self.store.note_save(&step_saved);
-                        if let Some(saved) = retained.saved.as_mut() {
-                            super::fused::add_saved(saved, &step_saved);
-                        }
+                        self.finish_merge_save(step_save, &mut retained, timing, "finish.lane")?;
                         let reader = storage.reader_after_save().map_err(CommitError::Storage)?;
-                        let mut directories = ChangedDirectories::default();
-                        let logical = phase(timing, "logical.lane", || {
-                            self.logical_after(
-                                &reader,
-                                root.0,
-                                step.untimed,
-                                logical,
-                                Some(&mut directories),
-                            )
+                        let (logical, directories) = phase(timing, "logical.lane", || {
+                            crate::store::changes::between(&reader, root, step.untimed, logical)
                         })?;
                         phase(timing, "bindings.lane", || {
                             super::hints::record_directory_bindings(
@@ -942,56 +924,5 @@ impl BoundWorkspace {
             target.profile,
             candidate,
         )
-    }
-
-    /// Logical size of `after`, from `before`'s known size and the change
-    /// between them. File lengths come from the Store catalogue a window at
-    /// a time (`Reader::file_lengths`), never from reading file payloads; a
-    /// Storage refusal keeps its original error. The same walk notes in
-    /// `directories` the directories whose listing changed, for the binding
-    /// hints (`hints::record_directory_bindings`).
-    pub(super) fn logical_after(
-        &self,
-        reader: &layerfs_storage::Reader<'_>,
-        before: layerfs_content::ObjectId,
-        after: FilesystemRootId,
-        known: u64,
-        directories: Option<&mut ChangedDirectories>,
-    ) -> Result<u64, CommitError> {
-        with_file_lengths(reader, |lengths| {
-            layerfs_content::filesystem::construction::statistics::logical_size_and_directories(
-                reader,
-                FilesystemRootId(before),
-                after,
-                known,
-                lengths,
-                directories,
-            )
-        })
-    }
-}
-
-/// Gives both logical-count routes authoritative catalogue lengths while
-/// retaining the original Storage failure across Content's callback boundary.
-pub(super) fn with_file_lengths<T>(
-    reader: &layerfs_storage::Reader<'_>,
-    count: impl FnOnce(
-        &mut dyn FnMut(&[layerfs_content::ObjectId]) -> layerfs_content::ContentResult<Vec<u64>>,
-    ) -> layerfs_content::ContentResult<T>,
-) -> Result<T, CommitError> {
-    let mut refused = None;
-    let counted = count(&mut |roots| {
-        reader.file_lengths(roots).map_err(|error| {
-            refused = Some(error);
-            layerfs_content::ContentError::OutputRejected
-        })
-    });
-    match (counted, refused) {
-        (Ok(size), _) => Ok(size),
-        (Err(_), Some(error)) => Err(CommitError::Storage(error)),
-        (Err(error), None) => Err(CommitError::Content {
-            error,
-            provider: None,
-        }),
     }
 }
