@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Run a tier of the tests in a container that has all they need.
 
-  test_container.py default              before a merge: both halves, without and with mounts
+  test_container.py default              before a merge: without mounts, with mounts, and
+                                         the fault switches when the change reaches them
   test_container.py quick                after an edit
   test_container.py default --mount      only the tests that mount
   test_container.py load --jobs 2
@@ -10,6 +11,9 @@ It needs Docker and Python, on Linux or a Mac. It starts two containers, one for
 and a PostgreSQL, runs tools/run_tests.py in the first, and removes both at the end. The
 build stays in a Docker volume, so the next run compiles only what changed;
 `docker volume rm layerfs-test-work` frees it.
+
+It ends as tools/run_tests.py does: PASS (exit 0), FAIL (1) or INCOMPLETE (2), the worst
+of its parts.
 
   --name NAME   a second run beside another one: its own containers, and its own build in
                 the volume layerfs-test_NAME-work
@@ -50,7 +54,8 @@ USER = "1000:1000"
 POSTGRES = "postgres:17@sha256:ff87138949ad9a46f32ff23bd6852b52ce024a13dffe9b4087be98292cdd3b4f"  # 17.11
 # as tools/run_tests.py asks for it
 SETTINGS = ("max_connections=300", "fsync=off", "max_wal_size=128MB", "min_wal_size=32MB", "shared_preload_libraries=pg_stat_statements")
-LOGINS = "local all all trust\nhost all postgres all trust\nhost all all all scram-sha-256\nhost replication all all trust\n"
+# without a password only for the container of the tests, whose address it is given
+LOGINS = "local all all trust\nhost all postgres {0}/32 trust\nhost all all all scram-sha-256\nhost replication all {0}/32 trust\n"
 EXTENSIONS = ("amcheck", "pgstattuple", "pg_stat_statements")
 
 
@@ -125,13 +130,11 @@ def image():
 
 
 def remove(name):
-    """Removes the containers and the network of the run `name`, by their label."""
+    """Removes the containers of the run `name`, by their label."""
     mine = f"label={LABEL}={name}"
     apart = {"start_new_session": True}  # a second Ctrl-C does not reach these
     if found := said("ps", "-aq", "--filter", mine, **apart).split():
         docker("rm", "-f", "-v", *found, stdout=subprocess.DEVNULL, **apart)
-    if found := said("network", "ls", "-q", "--filter", mine, **apart).split():
-        docker("network", "rm", *found, stdout=subprocess.DEVNULL, **apart)
 
 
 def volume(name):
@@ -144,12 +147,16 @@ def volume(name):
     return work
 
 
+def address(container):
+    return said("inspect", container, "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}")
+
+
 def database(name):
     """Starts the PostgreSQL and answers its address."""
     pg = f"{name}-pg"
     words = [word for one in SETTINGS for word in ("-c", one)]
     docker(
-        *("run", "-d", "--name", pg, "--label", f"{LABEL}={name}", "--network", name),
+        *("run", "-d", "--name", pg, "--label", f"{LABEL}={name}"),
         *("-e", "POSTGRES_HOST_AUTH_METHOD=trust", POSTGRES, *words),
         stdout=subprocess.DEVNULL,
     )
@@ -159,10 +166,10 @@ def database(name):
         if time.monotonic() > until:
             raise SystemExit(f"PostgreSQL did not start: docker logs {pg}")
         time.sleep(0.2)
-    docker("exec", "-i", pg, "sh", "-c", "cat > $PGDATA/pg_hba.conf", input=LOGINS, text=True)
+    docker("exec", "-i", pg, "sh", "-c", "cat > $PGDATA/pg_hba.conf", input=LOGINS.format(address(name)), text=True)
     lines = [f"create extension if not exists {one};" for one in EXTENSIONS] + ["select pg_reload_conf();"]
     sql(name, "template1", lines)
-    return said("inspect", pg, "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}")
+    return address(pg)
 
 
 def sql(name, base, lines):
@@ -175,10 +182,10 @@ def start(name):
     built = image()
     remove(name)
     work = volume(name)
-    docker("network", "create", "--label", f"{LABEL}={name}", name, stdout=subprocess.DEVNULL)
-    # `--init`: a first process that reaps what tests leave
+    # `--init`: a first process that reaps what tests leave. No network of its own: the
+    # resolver there is on the loopback, which a Sandbox refuses.
     docker(
-        *("run", "-d", "--init", "--privileged", "--name", name, "--label", f"{LABEL}={name}", "--network", name),
+        *("run", "-d", "--init", "--privileged", "--cgroupns", "private", "--name", name, "--label", f"{LABEL}={name}"),
         *("-v", f"{work}:/work", built, "sleep", "infinity"),
         stdout=subprocess.DEVNULL,
     )
@@ -187,7 +194,10 @@ def start(name):
     ready = (
         "mkdir -p /work/src /work/cargo /work/target/tmp /work/home /work/tmp; rm -rf /work/tmp/*; "
         f"find /work -xdev -uid 0 -exec chown -h {USER} {{}} +; chmod 1777 /work/tmp /work/target/tmp; "
-        "for i in $(seq 0 63); do [ -e /dev/loop$i ] || mknod /dev/loop$i b 7 $i; done"
+        "for i in $(seq 0 63); do [ -e /dev/loop$i ] || mknod /dev/loop$i b 7 $i; done; "
+        # a group with processes in it hands no controller down: they move to one below it
+        "cd /sys/fs/cgroup && mkdir -p init && for p in $(cat cgroup.procs); do echo $p > init/cgroup.procs; done 2>/dev/null; "
+        "for c in $(cat cgroup.controllers); do echo +$c > cgroup.subtree_control; done"
     )
     docker("exec", name, "sh", "-c", ready)
     return f"host={database(name)} port=5432 user=postgres dbname=DBNAME sslmode=disable"
@@ -211,14 +221,17 @@ def build_jobs(meminfo):
     return max(1, min(os.cpu_count() or 1, free // 2_000_000))
 
 
-def half(name, url, tier, jobs, mount, changed):
+def half(name, url, tier, jobs, mount, changed, fault=False):
     """One run of the runner: as an ordinary user, or as root for the tests that mount."""
     sql(name, "postgres", [f"drop database if exists lfs_test_{n} with (force);\ncreate database lfs_test_{n};" for n in range(64)])
     words = ["exec", "-i", "-u", "0:0" if mount else USER, "-e", f"LAYERFS_TEST_POSTGRES_URL={url}", "-e", "LAYERFS_TEST_EXPECT_AMCHECK=1"]
+    # one test closes the firewall for a moment: this one is the container's own
+    words += ["-e", "LAYERFS_TEST_NETWORK_ALONE=1"] if mount else []
     words += ["-e", f"LAYERFS_TEST_TURN={os.environ['LAYERFS_TEST_TURN']}"]
     words += ["-e", f"CARGO_BUILD_JOBS={os.environ.get('CARGO_BUILD_JOBS') or build_jobs(said('exec', name, 'cat', '/proc/meminfo'))}"]
     words += [name, "python3", "-B", "tools/run_tests.py", tier]
-    words += [*(["--jobs", str(jobs)] if jobs else []), *(["--mount"] if mount else []), *([] if changed is None else ["--changed", "-"])]
+    words += [*(["--jobs", str(jobs)] if jobs else []), *(["--mount"] if mount else []), *(["--fault"] if fault else [])]
+    words += [] if changed is None else ["--changed", "-"]
     return subprocess.run(["docker", *words], input=changed or "", text=True).returncode
 
 
@@ -235,6 +248,15 @@ def locked(name):
     except OSError:
         raise SystemExit(f"a run with the name {name} is going on; `--name` starts another beside it") from None
     return lock
+
+
+def worst(codes):
+    """FAIL (1) before INCOMPLETE (2) before PASS; docker's own refusals are a FAIL."""
+    return 1 if set(codes) - {0, 2} else max(codes, default=1)
+
+
+def title(mount, fault):
+    return ("the fault switches, " if fault else "") + ("the tests that mount" if mount else "without mounts")
 
 
 def main(given=None):
@@ -254,11 +276,16 @@ def main(given=None):
 
     import ci_tests  # here: the container has this file alone
 
-    changed = None
-    if args.tier == "quick":  # git is here, not in the container
-        import run_tests
+    import run_tests
 
-        changed = "\n".join(run_tests.changed_files(args.changed)[0])
+    changed = None
+    try:  # git is here, not in the container
+        if args.tier != "load":
+            changed = "\n".join(run_tests.changed_files(args.changed, committed=args.tier == "default")[0])
+    except SystemExit:
+        if args.tier == "quick":
+            raise
+        print("git cannot say what changed here: the fault switches run too")
     # one turn for the whole run, also when the day ends in it
     turn = ci_tests.turn()
     os.environ["LAYERFS_TEST_TURN"] = "all" if turn is None else str(turn + 1)
@@ -272,9 +299,12 @@ def main(given=None):
     try:
         url = start(name)
         fill(name)
-        for mount in [True] if args.mount else [False, True]:
-            print(f"\n== {args.tier}, {'the tests that mount' if mount else 'without mounts'}", flush=True)
-            codes[mount] = half(name, url, args.tier, args.jobs, mount, changed)
+        for fault in [False, True] if args.tier == "default" else [False]:
+            for mount in [True] if args.mount else [False, True]:
+                print(f"\n== {args.tier}, {title(mount, fault)}", flush=True)
+                # a default run takes every test, whatever changed
+                named = changed if fault or args.tier == "quick" else None
+                codes[mount, fault] = half(name, url, args.tier, args.jobs, mount, named, fault)
     finally:
         for stop in stops:
             signal.signal(stop, signal.SIG_IGN)
@@ -283,10 +313,12 @@ def main(given=None):
         else:
             remove(name)
         os.close(lock)
-    for mount, code in codes.items():
-        print(f"{args.tier}, {'the tests that mount' if mount else 'without mounts'}: {'passed' if code == 0 else 'FAILED'}")
+    print()
+    for (mount, fault), code in codes.items():
+        print(f"{args.tier}, {title(mount, fault)}: {run_tests.VERDICT[worst([code])]}")
     print(f"the same long tests again: LAYERFS_TEST_TURN={os.environ['LAYERFS_TEST_TURN']}")
-    return int(any(codes.values()))
+    print(f"{args.tier}{' --mount' if args.mount else ''}: {run_tests.VERDICT[worst(codes.values())]}")
+    return worst(codes.values())
 
 
 if __name__ == "__main__":

@@ -113,7 +113,7 @@ class Commands(unittest.TestCase):
         def run(words, **more):
             lines.append(" ".join(words))
             self.apart.append(more.get("start_new_session", False))
-            answers = {"/proc/meminfo": "MemAvailable: 9 kB\n", "volume": self.label, "ps": "c1 c2", "ls": "n1"}
+            answers = {"/proc/meminfo": "MemAvailable: 9 kB\n", "volume": self.label, "ps": "c1 c2"}
             said = next((answers[word] for word in words if word in answers), "172.0.0.9\n")
             return mock.Mock(returncode=code if "tools/run_tests.py" in words else 0, stdout=said)
 
@@ -125,19 +125,19 @@ class Commands(unittest.TestCase):
         lines, url = self.given(lambda: container.start("one"))
         started = next(line for line in lines if " --privileged " in line)
         self.assertIn(" --init ", started)
+        self.assertIn(" --cgroupns private ", started)
         self.assertIn(" -v one-work:/work ", started)
         self.assertTrue(any("-uid 0 -exec chown" in line for line in lines), "what a stopped run left as root")
         self.assertEqual(url, "host=172.0.0.9 port=5432 user=postgres dbname=DBNAME sslmode=disable")
         for line in lines:
-            if line.startswith(("docker run", "docker network create")):
+            if line.startswith("docker run"):
+                self.assertNotIn("--network", line)
                 self.assertIn(" --label layerfs.test-container=one ", line)
 
     def test_it_removes_only_what_carries_its_label(self):
         lines, _ = self.given(lambda: container.remove("one"))
         mine = "--filter label=layerfs.test-container=one"
-        self.assertEqual(
-            lines, [f"docker ps -aq {mine}", "docker rm -f -v c1 c2", f"docker network ls -q {mine}", "docker network rm n1"]
-        )
+        self.assertEqual(lines, [f"docker ps -aq {mine}", "docker rm -f -v c1 c2"])
         self.assertTrue(all(self.apart), "a second Ctrl-C stops the removal")
 
     def test_a_volume_of_another_is_refused(self):
@@ -155,14 +155,17 @@ class Commands(unittest.TestCase):
             lines, answer = self.given(lambda mount=mount: container.half("one", "host=x", "quick", 2, mount, "a.rs"), code)
             ran = next(line for line in lines if "tools/run_tests.py" in line)
             self.assertIn(f"-u {user} ", ran)
+            self.assertEqual("LAYERFS_TEST_NETWORK_ALONE=1" in ran, mount)
             self.assertIn("LAYERFS_TEST_TURN=3 ", ran)
             self.assertTrue(ran.endswith("quick --jobs 2" + (" --mount" if mount else "") + " --changed -"), ran)
             self.assertIn(" psql ", lines[0])
             self.assertEqual(answer, code)
+        lines, _ = self.given(lambda: container.half("one", "host=x", "default", None, False, "a.rs", True))
+        self.assertTrue(lines[-1].endswith("default --fault --changed -"), lines[-1])
 
 
 class Main(unittest.TestCase):
-    def ran(self, *given, codes=(0, 0), fails=None):
+    def ran(self, *given, codes=(0, 0, 0, 0), fails=None, changed=(["a.rs"], "git")):
         """What `main` calls, in order, and its answer."""
         calls, left = [], list(codes)
 
@@ -181,7 +184,8 @@ class Main(unittest.TestCase):
             self.addCleanup(signal.signal, stop, signal.getsignal(stop))
         fakes = {"start": "url", "fill": None, "half": None, "remove": None, "locked": os.open(folder.name, os.O_RDONLY)}
         with mock.patch.multiple(container, **{name: call(name, answer) for name, answer in fakes.items()}):
-            with mock.patch("builtins.print") as said, mock.patch.dict(os.environ, LAYERFS_TEST_TURN="3"):
+            git = mock.patch("run_tests.changed_files", side_effect=[changed])
+            with mock.patch("builtins.print") as said, mock.patch.dict(os.environ, LAYERFS_TEST_TURN="3"), git:
                 try:
                     answer = container.main([*given])
                 except SystemExit as stopped:
@@ -190,33 +194,51 @@ class Main(unittest.TestCase):
         return calls, answer
 
     def test_both_halves_run_and_everything_is_removed(self):
-        halves = [("half", "layerfs-test", "url", "default", 2, mount, None) for mount in (False, True)]
+        halves = [
+            ("half", "layerfs-test", "url", "default", 2, mount, "a.rs" if fault else None, fault)
+            for fault in (False, True)
+            for mount in (False, True)
+        ]
         calls, answer = self.ran("default", "--jobs", "2")
         name = "layerfs-test"
         self.assertEqual(calls, [("locked", name), ("start", name), ("fill", name), *halves, ("remove", name)])
         self.assertEqual(answer, 0)
         self.assertIn("LAYERFS_TEST_TURN=3", self.said)
 
-    def test_one_failed_half_fails_the_run(self):
-        for codes in ((1, 0), (0, 1)):
+    def test_what_changed_is_unknown_so_the_fault_switches_run(self):
+        calls, _ = self.ran("default", changed=SystemExit("no git"))
+        self.assertEqual([call[6:] for call in calls if call[0] == "half"], [(None, False)] * 2 + [(None, True)] * 2)
+
+    def test_the_worst_part_is_the_verdict(self):
+        for codes, worst, says in (((1, 0, 2, 0), 1, "FAIL"), ((0, 2, 0, 0), 2, "INCOMPLETE"), ((0, 137, 0, 0), 1, "FAIL")):
             calls, answer = self.ran("default", codes=codes)
-            self.assertEqual(answer, 1)
-            self.assertIn("FAILED", self.said)
+            self.assertEqual(answer, worst)
+            self.assertIn(f"\ndefault: {says}", self.said)
             self.assertEqual(calls[-1], ("remove", "layerfs-test"))
 
     def test_a_run_that_ends_early_removes_too_and_passes_nothing(self):
         for step in ("start", "fill", "half"):
             calls, answer = self.ran("default", fails=step)
             self.assertEqual((calls[-1][0], answer), ("remove", step))
-            self.assertNotIn("passed", self.said)
+            self.assertNotIn("PASS", self.said)
 
     def test_a_name_is_always_one_of_its_own(self):
         calls, _ = self.ran("default", "--mount", "--name", "lab")
         self.assertEqual({call[1] for call in calls}, {"layerfs-test_lab"})
-        self.assertEqual(sum(call[0] == "half" for call in calls), 1)
+        self.assertEqual([call[5:] for call in calls if call[0] == "half"], [(True, None, False), (True, "a.rs", True)])
+        self.assertIn("\ndefault --mount: PASS", self.said)
         for wrong in (["--name", "a_b"], ["--name", "a b"], ["--show"], ["--record", "x"], ["--jobs", "65"]):
             with mock.patch("sys.stderr"):
                 self.assertEqual(self.ran("default", *wrong), ([], 2))
+
+    def test_only_the_container_of_the_tests_needs_no_password(self):
+        fakes = {"docker": mock.Mock(), "sql": mock.Mock(), "address": lambda name: f"<{name}>"}
+        done = mock.patch.object(container.subprocess, "run", return_value=mock.Mock(returncode=0))
+        with done, mock.patch.multiple(container, **fakes):
+            self.assertEqual(container.database("t"), "<t-pg>")
+        logins = next(call[1]["input"] for call in fakes["docker"].call_args_list if "input" in call[1])
+        open_to = {line.split()[3] for line in logins.splitlines() if line.startswith("host") and line.endswith("trust")}
+        self.assertEqual(open_to, {"<t>/32"})
 
     def test_a_name_runs_once_at_a_time(self):
         name = f"layerfs-test_unit-{os.getpid()}"

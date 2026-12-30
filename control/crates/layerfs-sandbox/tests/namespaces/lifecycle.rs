@@ -1554,18 +1554,19 @@ fn each_sandbox_s_commands_have_a_network_of_their_own() {
             host,
             "the daemon's side left the machine's network"
         );
-        // a command sees only its own loopback and guest end
+        // a command sees only its own loopback and guest end, and what this
+        // kernel puts in every new network (`tunl0` and others on Docker Desktop)
         let (code, out, _) = run(sandbox, &["/bin/cat", "/proc/net/dev"], &[]);
         assert_eq!(code, 0);
-        let names: Vec<&str> = (out.lines().skip(2))
-            .filter_map(|line| line.split(':').next())
-            .map(str::trim)
-            .collect();
-        assert_eq!(
-            names.iter().copied().collect::<BTreeSet<_>>(),
-            BTreeSet::from(["eth0", "lo"]),
-            "{out}"
-        );
+        let new = std::process::Command::new("unshare")
+            .args(["-n", "cat", "/proc/net/dev"])
+            .output()
+            .unwrap();
+        assert!(new.status.success(), "{new:?}");
+        let new = String::from_utf8(new.stdout).unwrap();
+        let mut expected = devices(&new);
+        assert!(expected.contains("lo") && expected.insert("eth0"), "{new}");
+        assert_eq!(devices(&out), expected, "{out}");
         let (code, out, _) = run(sandbox, &["/bin/ls", "-l", "/proc/self/ns/net"], &[]);
         assert_eq!(code, 0);
         assert!(out.trim_end().ends_with(&netns(&init)), "{out}");
@@ -2237,6 +2238,14 @@ fn a_commands_view_that_cannot_be_made_ends_the_sandbox_before_its_daemon() {
         "processes outlived the stage: {left}"
     );
     assert!(link_gone(link), "{link} outlived its Sandbox");
+}
+
+/// The names of the devices in the text of `/proc/net/dev`.
+fn devices(text: &str) -> BTreeSet<&str> {
+    (text.lines().skip(2))
+        .filter_map(|line| line.split(':').next())
+        .map(str::trim)
+        .collect()
 }
 
 /// Whether a command that only relies on `host_checks::require_user_namespaces_blocked`

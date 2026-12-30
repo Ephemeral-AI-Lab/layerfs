@@ -233,6 +233,7 @@ esac"#,
 #[test]
 fn a_vm_launcher_rotates_at_start_and_appends_the_worker_s_output() {
     if HostOs::current() != HostOs::Macos {
+        eprintln!("NOT_RUN: a Lima machine needs a macOS host");
         return;
     }
     let scratch = Scratch::new("lima-worker-log");
