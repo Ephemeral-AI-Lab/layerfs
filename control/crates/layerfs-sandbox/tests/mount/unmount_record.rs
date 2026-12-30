@@ -139,6 +139,7 @@ fn a_first_attempt_that_does_not_run_leaves_no_record() {
     let attempt = begin_at(file.clone(), "/w", false).unwrap();
     finish(&attempt, "/w", &Err(refused("Busy")), false).unwrap();
     assert!(!file.exists());
+    assert!(!file.with_extension("unmount-lock").exists());
     drop(attempt);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -333,6 +334,7 @@ fn a_refusal_before_any_effect_keeps_no_record() {
         let attempt = begin_at(file.clone(), "/w", false).unwrap();
         finish(&attempt, "/w", &Err(refusal.clone()), false).unwrap();
         assert!(!file.exists(), "{phase}");
+        assert!(!file.with_extension("unmount-lock").exists(), "{phase}");
         drop(attempt);
         let prior = completed();
         discovery::save(&file, prior.clone()).unwrap();
