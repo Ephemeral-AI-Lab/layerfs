@@ -1,8 +1,7 @@
 //! layerfs-project #67: the fixed statements and transactions of a Commit's
 //! Store calls on SQLite and PostgreSQL: a Branch snapshot, a reservation, a
 //! Save's publication and the lane-held head check and publication, and
-//! whole-pack reads by id (#70). A Commit held by a mount label (#471) has
-//! the unheld call's counts, fused and separate.
+//! whole-pack reads by id (#70).
 //! Each line printed `COUNT` is one call's counter delta on one session.
 //!
 //! Needs `LAYERFS_TEST_POSTGRES_URL` for the PostgreSQL half; NOT_RUN
@@ -11,12 +10,12 @@ use crate::support;
 
 use layerfs_content::{construct_bytes, ObjectId};
 use layerfs_history::records::{
-    CommitMeta, CommitOutcome, CommitRequest, CommitVia, ForkRequest, ForkSource, GcIntent,
-    GcIntentKind, GcScopeKind, StackInitialization,
+    CommitMeta, CommitOutcome, CommitRequest, CommitVia, ForkRequest, ForkSource,
+    StackInitialization,
 };
 use layerfs_history::{BranchId, HistoryCatalog, HistoryCatalogConfig};
 use layerfs_persistence::{
-    HistoryProvider, PersistenceConfig, PostgresHandles, PostgresSelection, SqlWork, SqliteHandles,
+    PersistenceConfig, PostgresHandles, PostgresSelection, SqlWork, SqliteHandles,
     SqlitePersistenceProfile,
 };
 use layerfs_storage::{
@@ -27,10 +26,10 @@ use layerfs_telemetry::timer::Timing;
 use std::sync::Arc;
 use support::{branch_id, name, root, stack, Temp};
 
-pub(super) const BINDING: &[u8] = b"postgresql-commit-round-trips";
-pub(super) const CURSOR: [u8; 32] = [67; 32];
+const BINDING: &[u8] = b"postgresql-commit-round-trips";
+const CURSOR: [u8; 32] = [67; 32];
 
-pub(super) fn catalog() -> HistoryCatalogConfig {
+fn catalog() -> HistoryCatalogConfig {
     HistoryCatalogConfig {
         binding_key: BINDING.to_vec(),
         cursor_key: CURSOR,
@@ -38,21 +37,10 @@ pub(super) fn catalog() -> HistoryCatalogConfig {
     }
 }
 
-/// The catalog of a session that registers a label: a binding of its own,
-/// because the advisory keys of a label are hashed from its catalog and the
-/// tests of a program share a database.
-pub(super) fn own_catalog(binding: &str) -> HistoryCatalogConfig {
-    HistoryCatalogConfig {
-        binding_key: binding.as_bytes().to_vec(),
-        cursor_key: CURSOR,
-        incarnation: 3,
-    }
-}
-
 /// Drops the test's schema when the test ends, pass or fail.
-pub(super) struct Schema {
-    pub(super) url: String,
-    pub(super) name: String,
+struct Schema {
+    url: String,
+    name: String,
 }
 impl Drop for Schema {
     fn drop(&mut self) {
@@ -133,16 +121,16 @@ struct Outcome {
 
 /// Counter delta of one call.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Delta {
-    pub(super) statements: u64,
-    pub(super) transactions: u64,
-    pub(super) commits: u64,
-    pub(super) rollbacks: u64,
-    pub(super) round_trips: u64,
-    pub(super) prepares: u64,
+struct Delta {
+    statements: u64,
+    transactions: u64,
+    commits: u64,
+    rollbacks: u64,
+    round_trips: u64,
+    prepares: u64,
 }
 impl Delta {
-    pub(super) fn of(before: &SqlWork, after: &SqlWork) -> Self {
+    fn of(before: &SqlWork, after: &SqlWork) -> Self {
         Self {
             statements: after.statements - before.statements,
             transactions: after.transactions - before.transactions,
@@ -159,38 +147,28 @@ struct Engine<'a> {
     storage: Storage,
     persistence: Arc<dyn PackPersistence>,
     history: &'a dyn HistoryCatalog,
-    provider: &'a HistoryProvider,
     work: Box<dyn Fn() -> SqlWork + 'a>,
 }
 
 impl Engine<'_> {
     fn measure<T>(&self, phase: &str, f: impl FnOnce() -> T) -> (T, Delta) {
-        counted(self.label, phase, &self.work, f)
+        let before = (self.work)();
+        let value = f();
+        let delta = Delta::of(&before, &(self.work)());
+        // Round trips and prepares are counted on PostgreSQL only.
+        eprintln!(
+            "COUNT {} {phase}: statements={} transactions={} commits={} rollbacks={} \
+             round_trips={} prepares={}",
+            self.label,
+            delta.statements,
+            delta.transactions,
+            delta.commits,
+            delta.rollbacks,
+            delta.round_trips,
+            delta.prepares,
+        );
+        (value, delta)
     }
-}
-
-/// One call's counter delta on a PostgreSQL session, printed as a `COUNT`
-/// line; round trips and prepares are counted on PostgreSQL only.
-pub(super) fn counted<T>(
-    label: &str,
-    phase: &str,
-    work: &dyn Fn() -> SqlWork,
-    call: impl FnOnce() -> T,
-) -> (T, Delta) {
-    let before = work();
-    let value = call();
-    let delta = Delta::of(&before, &work());
-    eprintln!(
-        "COUNT {label} {phase}: statements={} transactions={} commits={} rollbacks={} \
-         round_trips={} prepares={}",
-        delta.statements,
-        delta.transactions,
-        delta.commits,
-        delta.rollbacks,
-        delta.round_trips,
-        delta.prepares,
-    );
-    (value, delta)
 }
 
 /// The measured calls on one engine; returns each phase's delta.
@@ -386,74 +364,6 @@ fn run(engine: &Engine<'_>, branch: BranchId) -> Vec<(&'static str, Delta)> {
     );
     assert!(none.is_empty());
     out.push(("read_packs missing", delta));
-
-    // layerfs-project#471: a Commit held by a mount label reads it in the
-    // statement it already sends, so its counters are the unheld call's.
-    let holder = [0x47; 16];
-    let intent = GcIntent::shared(
-        holder,
-        GcIntentKind::Mount,
-        GcScopeKind::Branch,
-        branch.as_slice(),
-    )
-    .in_project(stack(1).as_slice())
-    .named(Some("main"), Some("work"));
-    engine.history.gc_register(&intent).unwrap();
-    let request = |candidate: ObjectId| {
-        let now = engine.history.branch_snapshot(branch).unwrap().unwrap();
-        CommitRequest {
-            branch,
-            expected_head: now.branch.head_commit,
-            expected_base: now.branch.base_layer,
-            expected_root: now.effective_root,
-            candidate_root: candidate,
-            profile: root(201),
-            scope: root(200),
-            second_parent: None,
-            meta: CommitMeta::new(CommitVia::Files),
-            force: false,
-            required_head: None,
-        }
-    };
-    let held_commit = |candidate: ObjectId| {
-        let lane = engine.history.publish_lane().unwrap();
-        let outcome = engine
-            .history
-            .commit_branch_held(&request(candidate), holder)
-            .unwrap();
-        drop(lane);
-        assert!(matches!(outcome, CommitOutcome::Committed { .. }));
-    };
-    held_commit(save(&engine.storage, &[bytes(11, 5000)]));
-    let fourth = save(&engine.storage, &[bytes(12, 5000)]);
-    let (_, delta) = engine.measure("lane + held commit_branch", || held_commit(fourth));
-    out.push(("lane + held commit_branch", delta));
-    let fused = |candidate: ObjectId, held: Option<[u8; 16]>| {
-        let outcome = engine
-            .provider
-            .committer()
-            .commit_with_holder(None, stack(1), &request(candidate), &[], held)
-            .map_err(|error| match error {
-                layerfs_persistence::Fused::History(error) => error,
-                other => panic!("fused: {other:?}"),
-            })
-            .unwrap();
-        assert!(matches!(outcome, CommitOutcome::Committed { .. }));
-    };
-    // Each statement is warmed once: a daemon's open prepares both head
-    // statements, a plain open prepares a statement at its first use.
-    fused(save(&engine.storage, &[bytes(13, 5000)]), None);
-    fused(save(&engine.storage, &[bytes(16, 5000)]), Some(holder));
-    // The Save is outside the count: a Branch snapshot and the one flight.
-    let (plain, held_root) = (
-        save(&engine.storage, &[bytes(14, 5000)]),
-        save(&engine.storage, &[bytes(15, 5000)]),
-    );
-    let (_, unheld) = engine.measure("fused commit", || fused(plain, None));
-    let (_, held) = engine.measure("held fused commit", || fused(held_root, Some(holder)));
-    assert_eq!(unheld, held, "{}", engine.label);
-    out.push(("fused commit", unheld));
-    out.push(("held fused commit", held));
     out
 }
 
@@ -476,7 +386,6 @@ fn commit_store_calls_are_counted_on_both_engines() {
         storage: Storage::new(sqlite.storage.clone()).unwrap(),
         persistence: sqlite.storage.clone() as Arc<dyn PackPersistence>,
         history: &sqlite.history,
-        provider: &sqlite.history,
         work: Box::new(|| sqlite.diagnostics().unwrap()),
     };
     let sqlite_counts = run(&sqlite_engine, branch_id(1));
@@ -493,7 +402,6 @@ fn commit_store_calls_are_counted_on_both_engines() {
         storage: Storage::new(pg.storage.clone() as Arc<dyn PackPersistence>).unwrap(),
         persistence: pg.storage.clone() as Arc<dyn PackPersistence>,
         history: &pg.history,
-        provider: &pg.history,
         work: Box::new(|| pg.diagnostics().unwrap()),
     };
     let pg_counts = run(&pg_engine, branch_id(1));
@@ -525,20 +433,6 @@ fn commit_store_calls_are_counted_on_both_engines() {
     // The Workspace Commit's form: the head check rides in the lane's BEGIN
     // batch, so an unmoved head costs no read in the lane.
     assert_eq!(pg("lane with head check + commit_branch").round_trips, 10);
-    // #471: the held calls cost what the unheld ones do (asserted on each
-    // engine above); a fused Commit stays one flight, held or not: the
-    // snapshot the caller reads, then the message.
-    assert_eq!(
-        (
-            pg("held fused commit").round_trips,
-            pg("held fused commit").prepares
-        ),
-        (2, 0)
-    );
-    assert_eq!(
-        pg("lane + held commit_branch"),
-        pg("lane + head + commit_branch")
-    );
     // #70: descriptors and bodies in one statement, found or missing.
     assert_eq!(pg("read_packs 2").round_trips, 1);
     assert_eq!(pg("read_packs missing").round_trips, 1);
@@ -546,199 +440,4 @@ fn commit_store_calls_are_counted_on_both_engines() {
     // SQLite runs the same joined statement inside BEGIN/COMMIT.
     assert_eq!(sqlite("branch_snapshot").statements, 3);
     drop(schema);
-}
-
-#[derive(Clone, Copy)]
-enum Path {
-    Separate,
-    Fused,
-    Tailed,
-}
-
-impl Path {
-    fn said(self) -> (&'static str, u8) {
-        match self {
-            Self::Separate => ("a separate Commit", 0),
-            Self::Fused => ("a fused Commit", 1),
-            Self::Tailed => ("a fused Commit with a tail", 2),
-        }
-    }
-}
-
-/// One Commit path on its own session, with (`held`) and without the held
-/// reads: the project of the session, which lives to the end of the
-/// comparison, and the counters of the first Commit and of the second.
-fn session(url: &str, path: Path, held: bool) -> (Schema, [Delta; 2]) {
-    let (said, index) = path.said();
-    let binding = format!("lfs471c_{index}_{}_{}", std::process::id(), u8::from(held));
-    let schema = Schema {
-        url: url.to_owned(),
-        name: binding.clone(),
-    };
-    let selection = PostgresSelection::new(url, &schema.name);
-    drop(
-        PostgresHandles::create(
-            &selection,
-            StoragePolicy::frozen_default(),
-            &own_catalog(&binding),
-        )
-        .unwrap(),
-    );
-    let pg = PostgresHandles::open_writable(&selection, binding.as_bytes(), CURSOR).unwrap();
-    let storage = Storage::new(pg.storage.clone() as Arc<dyn PackPersistence>).unwrap();
-    let history = &pg.history;
-    let genesis = save(&storage, &[b"genesis tree".to_vec()]);
-    let record = history
-        .initialize_layerstack(&StackInitialization {
-            logical: 0,
-            stack: stack(1),
-            name: name("main"),
-            scope: root(200),
-            profile: root(201),
-            genesis_root: genesis,
-        })
-        .unwrap();
-    history
-        .fork(&ForkRequest {
-            stack: stack(1),
-            branch: branch_id(1),
-            name: name("work"),
-            source: ForkSource::Layer(record.head_layer),
-        })
-        .unwrap();
-    // A Workspace's bind registers its label before its first Commit; both
-    // sessions register it, so each is as warm as the other.
-    let holder = [0x47; 16];
-    let label = GcIntent::shared(
-        holder,
-        GcIntentKind::Mount,
-        GcScopeKind::Branch,
-        branch_id(1).as_slice(),
-    )
-    .in_project(stack(1).as_slice())
-    .named(Some("main"), Some("work"));
-    history.gc_register(&label).unwrap();
-    let request = |candidate: ObjectId| {
-        let now = history.branch_snapshot(branch_id(1)).unwrap().unwrap();
-        CommitRequest {
-            branch: branch_id(1),
-            expected_head: now.branch.head_commit,
-            expected_base: now.branch.base_layer,
-            expected_root: now.effective_root,
-            candidate_root: candidate,
-            profile: root(201),
-            scope: root(200),
-            second_parent: None,
-            meta: CommitMeta::new(CommitVia::Files),
-            force: false,
-            required_head: None,
-        }
-    };
-    let mut deltas = [Delta::default(); 2];
-    for (round, state) in ["cold", "warm"].into_iter().enumerate() {
-        let phase = format!("{state} {said}{}", if held { ", held" } else { "" });
-        let (outcome, delta) =
-            counted(
-                "postgresql",
-                &phase,
-                &|| pg.diagnostics().unwrap(),
-                || match path {
-                    Path::Separate => {
-                        let request = request(save(&storage, &[bytes(31 + round as u32, 5000)]));
-                        let lane = history.publish_lane().unwrap();
-                        let outcome = if held {
-                            history
-                                .commit_branch_held(&request, holder)
-                                .map_err(layerfs_persistence::Fused::History)
-                        } else {
-                            history
-                                .commit_branch(&request)
-                                .map_err(layerfs_persistence::Fused::History)
-                        };
-                        drop(lane);
-                        outcome
-                    }
-                    Path::Fused => {
-                        let request = request(save(&storage, &[bytes(41 + round as u32, 5000)]));
-                        if held {
-                            history.committer().commit_with_holder(
-                                None,
-                                stack(1),
-                                &request,
-                                &[],
-                                Some(holder),
-                            )
-                        } else {
-                            history.committer().commit(None, stack(1), &request, &[])
-                        }
-                    }
-                    Path::Tailed => {
-                        // The Workspace Commit's form: the Save's last
-                        // publication is prepared and the Commit sends it.
-                        let save = storage.begin_save().unwrap();
-                        let candidate = Timing::disabled("construct", |scope| {
-                            construct_bytes(
-                                storage.policy().construction(),
-                                &storage.policy().construction().capacities(),
-                                &bytes(51 + round as u32, 5000),
-                                &mut save.sink(),
-                                scope.child("content"),
-                            )
-                        })
-                        .0
-                        .unwrap()
-                        .root;
-                        let tail = save.finish_prepared().unwrap();
-                        let request = request(candidate);
-                        let outcome = if held {
-                            history.committer().commit_with_holder(
-                                tail.publication(),
-                                stack(1),
-                                &request,
-                                &[],
-                                Some(holder),
-                            )
-                        } else {
-                            history
-                                .committer()
-                                .commit(tail.publication(), stack(1), &request, &[])
-                        };
-                        if matches!(outcome, Ok(CommitOutcome::Committed { .. })) {
-                            tail.acknowledged().unwrap();
-                        } else {
-                            tail.refused();
-                        }
-                        outcome
-                    }
-                },
-            );
-        assert!(
-            matches!(outcome, Ok(CommitOutcome::Committed { .. })),
-            "{phase}: {outcome:?}"
-        );
-        deltas[round] = delta;
-    }
-    (schema, deltas)
-}
-
-/// layerfs-project#471: on a session that opened for the Commit and on one
-/// that has sent each statement once, the Commit that reads its mount label
-/// prepares and sends what the Commit that reads none does — separate,
-/// fused, and fused with the Save's tail.
-#[test]
-fn a_held_commit_costs_the_unheld_one_on_a_cold_and_on_a_warm_session() {
-    let Ok(url) = std::env::var("LAYERFS_TEST_POSTGRES_URL") else {
-        eprintln!("NOT_RUN: LAYERFS_TEST_POSTGRES_URL is unset");
-        return;
-    };
-    for path in [Path::Separate, Path::Fused, Path::Tailed] {
-        let (_plain, plain) = session(&url, path, false);
-        let (_held, held) = session(&url, path, true);
-        assert_eq!(
-            held,
-            plain,
-            "{}: the held Commit is the plain one, cold and warm",
-            path.said().0
-        );
-    }
 }

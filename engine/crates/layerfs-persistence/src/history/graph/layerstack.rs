@@ -20,22 +20,14 @@ use layerfs_history::error::{
 };
 use layerfs_history::identity::{CatalogId, HistoryName, LayerId, LayerStackId};
 use layerfs_history::records::{
-    AddLayerOutcome, AddLayerRequest, CommitRecord, LayerRecord, LayerStackRecord, Page,
-    PageResult, Publication, StackInitialization,
+    AddLayerOutcome, AddLayerRequest, LayerRecord, LayerStackRecord, Page, PageResult, Publication,
+    StackInitialization,
 };
 
-use super::super::statement::rows::{
-    cell, layer_column, layer_row, many, one, sql, stack_column, stack_row, stack_row_at,
-};
+use super::super::statement::rows::{cell, layer_column, layer_row, many, one, sql, stack_row};
 use layerfs_history::catalog::query::{self, Context, Cursor, Range};
 
 const STACK_BY_ID: &str = "layerstack_stack_by_id";
-
-/// [`STACK_BY_ID`] with the label of a removal at project scope, first.
-const STACK_BY_ID_HELD: &str = "layerstack_stack_by_id_held";
-
-/// An Init's reads of the project it creates, with its own label.
-const INIT_HELD: &str = "layerstack_init_held";
 
 const STACK_BY_NAME: &str = "layerstack_stack_by_name";
 
@@ -69,15 +61,12 @@ const INSERT_RETIRED: &str = "layerstack_insert_retired";
 
 const DELETED_MS: &str = "layerstack_deleted_ms";
 
-/// Creates the genesis Layer and the stack in one transaction. With
-/// `holder`, the Init's own label, both reads of the stack read that label
-/// too, and one no longer live refuses before anything is written.
+/// Creates the genesis Layer and the stack in one transaction.
 pub(crate) fn initialize_layerstack(
     tx: &Transaction<'_>,
     request: &StackInitialization,
-    holder: Option<[u8; 16]>,
 ) -> HistoryResult<LayerStackRecord> {
-    if init_stack(tx, request.stack, holder)?.is_some() {
+    if layer_stack(tx, request.stack)?.is_some() {
         return Err(HistoryError::Integrity("LayerStack identity"));
     }
     if let Some(state) = name_taken(tx, &request.name)? {
@@ -114,34 +103,7 @@ pub(crate) fn initialize_layerstack(
     )
     .map_err(sql)?;
     super::super::lineage::records::record_layer(tx, genesis, request.stack, 0, 0)?;
-    init_stack(tx, request.stack, holder)?.ok_or(HistoryError::Integrity("LayerStack insertion"))
-}
-
-/// [`layer_stack`] for an Init whose own label `holder` registered: the
-/// statement answers one row whether or not the stack exists, with the live
-/// cell of that label first, and one no longer live refuses
-/// ([`crate::gc::fence::held`]).
-fn init_stack(
-    tx: &Transaction<'_>,
-    id: LayerStackId,
-    holder: Option<[u8; 16]>,
-) -> HistoryResult<Option<LayerStackRecord>> {
-    let Some(holder) = holder else {
-        return layer_stack(tx, id);
-    };
-    one(
-        tx,
-        INIT_HELD,
-        params![holder.to_vec(), id.as_slice()],
-        |row| {
-            crate::gc::fence::held(row.cells.first().cloned())?;
-            if stack_column(row, 1)?.is_none() {
-                return Ok(None);
-            }
-            Some(stack_row_at(row, 1)).transpose()
-        },
-    )?
-    .ok_or(HistoryError::Integrity("catalog row"))
+    layer_stack(tx, request.stack)?.ok_or(HistoryError::Integrity("LayerStack insertion"))
 }
 
 /// The typed `NameTaken` state for a project name, live or deleted.
@@ -170,28 +132,6 @@ pub(crate) fn layer_stack(
     id: LayerStackId,
 ) -> HistoryResult<Option<LayerStackRecord>> {
     one(tx, STACK_BY_ID, [id.as_slice()], stack_row)
-}
-
-/// [`layer_stack`] for a removal whose own label `holder` registered: the
-/// statement reads that label first, and a row whose label is no longer live
-/// refuses ([`crate::gc::fence::held_first`]).
-pub(crate) fn layer_stack_at(
-    tx: &Transaction<'_>,
-    id: LayerStackId,
-    holder: Option<[u8; 16]>,
-) -> HistoryResult<Option<LayerStackRecord>> {
-    let Some(holder) = holder else {
-        return layer_stack(tx, id);
-    };
-    let mut rows = tx.query(STACK_BY_ID_HELD, params![holder.to_vec(), id.as_slice()])?;
-    let Some(mut row) = rows.pop() else {
-        return Ok(None);
-    };
-    if !rows.is_empty() {
-        return Err(HistoryError::Integrity("catalog row count"));
-    }
-    crate::gc::fence::held_first(&mut row)?;
-    Some(stack_row(&row)).transpose()
 }
 
 /// [`layer_stack`]'s read, for [`Transaction::ahead`].
@@ -261,16 +201,13 @@ pub(crate) fn publications(
 /// Records a project.delete marker in one write transaction: the project's
 /// epoch is bumped with the marker, and the marker is the commit point. A
 /// hidden or absent stack, and a repeat, are Missing(LayerStack); a repeat
-/// writes nothing, so it cannot bump the epoch twice. With `holder`, the
-/// removal's own label, the read of the stack reads that label too
-/// ([`layer_stack_at`]).
+/// writes nothing, so it cannot bump the epoch twice.
 pub(crate) fn mark_stack_deleted(
     tx: &Transaction<'_>,
     stack: LayerStackId,
     deleted_ms: i64,
-    holder: Option<[u8; 16]>,
 ) -> HistoryResult<()> {
-    if layer_stack_at(tx, stack, holder)?.is_none() {
+    if layer_stack(tx, stack)?.is_none() {
         return Err(HistoryError::Missing(Missing::LayerStack));
     }
     let bumped = tx
@@ -388,16 +325,12 @@ pub(crate) fn verify_layer(tx: &Transaction<'_>, expected: &LayerRecord) -> Hist
 /// What [`add_layer`] reads when its request holds: the Commit is its
 /// Branch's head and covers the expected head of the stack. Another case
 /// asks something else after some of these, and reads on alone from there.
-fn publish_reads(
-    request: &AddLayerRequest,
-    prepared_root: Option<ObjectId>,
-    holder: Option<[u8; 16]>,
-) -> Vec<Asked> {
+fn publish_reads(request: &AddLayerRequest, prepared_root: Option<ObjectId>) -> Vec<Asked> {
     use super::super::lineage::records;
     let head = request.expected_stack_head;
     let mut reads = vec![
         ask_stack(request.stack),
-        crate::gc::fence::ask_open(request.stack, holder),
+        crate::gc::fence::ask_open(request.stack),
         ask_stack(request.stack),
         super::branch::ask_branch(request.branch),
         super::commit::ask_commit(request.commit),
@@ -421,40 +354,6 @@ fn publish_reads(
     reads
 }
 
-/// What [`revalidate_layer`] reads, in its order: [`publish_reads`] up to
-/// the Layer published from the pair, and no read of the write half.
-fn revalidate_reads(request: &AddLayerRequest) -> Vec<Asked> {
-    use super::{branch::ask_branch, commit::ask_commit};
-    vec![
-        ask_stack(request.stack),
-        crate::gc::fence::ask_open(request.stack, None),
-        ask_stack(request.stack),
-        ask_branch(request.branch),
-        ask_commit(request.commit),
-        (
-            LAYER_BY_SOURCE,
-            params![request.branch.as_slice(), request.commit.as_slice()],
-        ),
-    ]
-}
-
-/// A publication the caller found already stored: [`add_layer`]'s reads as
-/// far as the Layer published from that pair, its provenance checked, and
-/// `UpToDate`. The caller holds no label for a new Layer, so when none is
-/// the pair's the answer is `Conflict` and the write half never runs.
-pub(crate) fn revalidate_layer(
-    tx: &Transaction<'_>,
-    request: &AddLayerRequest,
-) -> HistoryResult<AddLayerOutcome> {
-    tx.ahead(|| revalidate_reads(request))?;
-    let id = open(tx, request, None)?
-        .published
-        .ok_or(HistoryError::Conflict("published Layer"))?;
-    Ok(AddLayerOutcome::UpToDate {
-        layer: proven(tx, request, id)?,
-    })
-}
-
 /// The last reads before Layer `id` is written: the serial of its source
 /// Commit, and that no such Layer exists.
 fn publish_checks(request: &AddLayerRequest, id: LayerId) -> Vec<Asked> {
@@ -462,30 +361,21 @@ fn publish_checks(request: &AddLayerRequest, id: LayerId) -> Vec<Asked> {
     vec![serial, ask_layer(id)]
 }
 
-/// What [`add_layer`] reads before it decides: the fence, the stack, the
-/// Branch, its Commit, and the Layer already published from that pair.
-struct Opened {
-    fence: crate::gc::fence::Fence,
-    stack: LayerStackRecord,
-    branch: layerfs_history::BranchRecord,
-    commit: CommitRecord,
-    published: Option<LayerId>,
-}
-
-/// Spec 5: the fence opens before the Branch and Commit reads. The stack is
-/// read once to refuse a missing project with `Missing`, then the fence, then
-/// the stack is read again so a removal that committed in the window is
-/// visible (its row is filtered) instead of the stale head being extended.
-/// With `holder`, the caller's project label, the fence's opening read reads
-/// that label too, and one no longer live is
-/// [`crate::gc::fence::HOLDER_GONE`].
-fn open(
+/// Publishes a saved root as a new Layer against the expected stack head.
+pub(crate) fn add_layer(
     tx: &Transaction<'_>,
     request: &AddLayerRequest,
-    holder: Option<[u8; 16]>,
-) -> HistoryResult<Opened> {
+    prepared_root: Option<ObjectId>,
+) -> HistoryResult<AddLayerOutcome> {
+    // Spec 5: the fence opens before the Branch and Commit reads. The stack
+    // is read once to refuse a missing project with `Missing`, then the
+    // fence, then the stack is read again so a removal that committed in the
+    // window is visible (its row is filtered) instead of the stale head
+    // being extended. The reads run in this order on the server, in one
+    // message or in one each.
+    tx.ahead(|| publish_reads(request, prepared_root))?;
     let _ = layer_stack(tx, request.stack)?.ok_or(HistoryError::Missing(Missing::LayerStack))?;
-    let fence = crate::gc::fence::open(tx, request.stack, holder)?;
+    let fence = crate::gc::fence::open(tx, request.stack)?;
     let stack =
         layer_stack(tx, request.stack)?.ok_or(HistoryError::Missing(Missing::LayerStack))?;
     let branch =
@@ -498,52 +388,17 @@ fn open(
     if commit.stack != request.stack {
         return Err(HistoryError::Integrity("Commit ownership"));
     }
-    Ok(Opened {
-        fence,
-        stack,
-        branch,
-        commit,
-        published: published_source(tx, request.branch, request.commit)?,
-    })
-}
-
-/// The Layer `id` is the one published from `request`'s pair, or its
-/// provenance is `Integrity`.
-fn proven(tx: &Transaction<'_>, request: &AddLayerRequest, id: LayerId) -> HistoryResult<LayerId> {
-    let stored = layer(tx, id)?.ok_or(HistoryError::Integrity("Layer provenance"))?;
-    if stored.stack != request.stack
-        || LayerId::derive(stored.stack, stored.parent, stored.root) != id
-        || stored.source_branch != Some(request.branch)
-        || stored.source_commit != Some(request.commit)
-    {
-        return Err(HistoryError::Integrity("Layer provenance"));
+    if let Some(id) = published_source(tx, request.branch, request.commit)? {
+        let stored = layer(tx, id)?.ok_or(HistoryError::Integrity("Layer provenance"))?;
+        if stored.stack != request.stack
+            || LayerId::derive(stored.stack, stored.parent, stored.root) != id
+            || stored.source_branch != Some(request.branch)
+            || stored.source_commit != Some(request.commit)
+        {
+            return Err(HistoryError::Integrity("Layer provenance"));
+        }
+        return Ok(AddLayerOutcome::UpToDate { layer: id });
     }
-    Ok(id)
-}
-
-/// Publishes a saved root as a new Layer against the expected stack head.
-pub(crate) fn add_layer(
-    tx: &Transaction<'_>,
-    request: &AddLayerRequest,
-    prepared_root: Option<ObjectId>,
-    holder: Option<[u8; 16]>,
-) -> HistoryResult<AddLayerOutcome> {
-    // The reads of [`publish_reads`] run in this order on the server, in one
-    // message or in one each.
-    tx.ahead(|| publish_reads(request, prepared_root, holder))?;
-    let opened = open(tx, request, holder)?;
-    if let Some(id) = opened.published {
-        return Ok(AddLayerOutcome::UpToDate {
-            layer: proven(tx, request, id)?,
-        });
-    }
-    let Opened {
-        fence,
-        stack,
-        branch,
-        commit,
-        published: _,
-    } = opened;
     let moved = || {
         HistoryError::HeadMoved(Box::new(MovedState {
             expected_head: Some(request.commit),

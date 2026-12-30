@@ -15,26 +15,13 @@
 //! judges are the rows it holds, and the batch loop keeps the lock window
 //! bounded.  SQLite's single writer makes the plain scan sufficient there.
 //!
-//! A publication's fence does not see a label: on PostgreSQL a sweep runs
-//! outside the publication lane (`Mode::Admit`), so it takes, without
-//! waiting, the keys a publication holds while it runs.  The Store lane key
-//! shared ([`try_lane`]) excludes a lane write (`Mode::Write`: a merge, an
-//! Init, a removal's marker), and the Branch key exclusive ([`try_branch`])
-//! a Commit on that Branch.  A writer in flight refuses the sweep `Busy` and
-//! its rows stay for the next attempt; a sweep that got the keys first holds
-//! them until its `COMMIT`, so a Commit that starts meanwhile reads its label
-//! after the delete.  Nothing here waits for a lane key.  A mount's
-//! registration takes the same keys when it adopts a dead row
-//! ([`release_adopted_postgresql`]): refused, it is that registration which
-//! answers `Busy`, with nothing registered.
-//!
 //! The sweep runs on the same thread as the admission, in its own short write
 //! transaction(s); it never changes the call's answer, and it records the rows
 //! it leaves as `gc_debt_rows` with a closed reason.
 
 use super::intents::{intent_row, postgres, OwnerView};
 use super::place::PlaceView;
-use crate::backend::postgresql::session::{profile, transaction::Mode};
+use crate::backend::postgresql::session::transaction::Mode;
 use crate::backend::seam::{Engine, Param, Record};
 use crate::gc::metrics::{record_gc_debt, GcDebtReason};
 use crate::history::provider::HistoryProvider;
@@ -42,7 +29,7 @@ use crate::history::statement::bindings::params;
 use crate::history::statement::rows::cell;
 use crate::history::statement::transaction::Transaction;
 use layerfs_history::error::{HistoryError, HistoryResult};
-use layerfs_history::records::{GcIntent, GcIntentKind, GcScopeKind};
+use layerfs_history::records::{GcIntent, GcIntentKind};
 use std::cell::RefCell;
 use std::collections::HashSet;
 
@@ -57,12 +44,6 @@ pub(crate) const MAX_CANDIDATES: usize = 32;
 
 /// The statement key of the tuple-conditioned release.
 const RELEASE_TUPLE: &str = "gc_intent_release_tuple";
-
-/// Takes the Store lane key shared, without waiting.
-const LANE_KEY_SHARED: &str = "gc_lock_xact_key_shared";
-
-/// Takes one Branch's lane key exclusively, without waiting.
-const LANE_KEY_EXCLUSIVE: &str = "gc_lock_xact_key_exclusive";
 
 /// One scanned intent row and the two raw cells the plain intent query does
 /// not decode for `GcIntent`: the evidence text (column 14) and, on
@@ -131,8 +112,6 @@ struct SweepState {
     examined: usize,
     released: usize,
     row_changed: usize,
-    /// Rows a publication in flight kept this sweep from deleting.
-    deferred: usize,
     batches: Vec<TraceBatch>,
 }
 
@@ -169,49 +148,6 @@ pub(crate) fn statement(postgres: bool, key: &str) -> HistoryResult<&'static str
     }
 }
 
-/// The schema of `provider`'s Store on PostgreSQL: its lane keys are named by
-/// it, and its statements that delete a settled row take them.
-pub(super) fn schema(provider: &HistoryProvider) -> Option<&str> {
-    match &provider.engine {
-        Engine::Postgres(session) => Some(session.settings.schema.as_str()),
-        Engine::Sqlite(_) => None,
-    }
-}
-
-/// Whether the server granted the two-key transaction lock of `statement`:
-/// its reply is one row when it did and none when another session holds the
-/// key. Nothing waits.
-fn try_lock(
-    tx: &Transaction<'_>,
-    statement: &str,
-    (class, key): (i32, i32),
-) -> HistoryResult<bool> {
-    let rows = tx.query(statement, params![i64::from(class), i64::from(key)])?;
-    Ok(rows.len() == 1 && cell::<i64>(&rows[0], 0)? == 1)
-}
-
-/// Takes, shared and until the transaction ends, the Store lane key a
-/// publication holds while it writes: `false` when a lane write holds it
-/// exclusively.
-pub(super) fn try_lane(tx: &Transaction<'_>, schema: &str) -> HistoryResult<bool> {
-    try_lock(tx, LANE_KEY_SHARED, profile::store_lane_key(schema))
-}
-
-/// Takes, exclusively and until the transaction ends, `branch`'s lane key,
-/// which a Commit on that Branch holds while it writes: `false` when one
-/// does.
-pub(super) fn try_branch(tx: &Transaction<'_>, schema: &str, branch: &[u8]) -> HistoryResult<bool> {
-    try_lock(tx, LANE_KEY_EXCLUSIVE, profile::branch_key(schema, branch))
-}
-
-/// The keys a statement that settles `intent` needs: the Store lane key, and
-/// for a label at Branch scope that Branch's key. `false`: a publication
-/// holds one, and the row stays.
-fn try_keys(tx: &Transaction<'_>, schema: &str, intent: &GcIntent) -> HistoryResult<bool> {
-    Ok(try_lane(tx, schema)?
-        && (intent.scope_kind != GcScopeKind::Branch || try_branch(tx, schema, &intent.scope_id)?))
-}
-
 fn sweep_row(row: &Record, postgres: bool) -> HistoryResult<SweepRow> {
     Ok(SweepRow {
         intent: intent_row(row)?,
@@ -245,20 +181,10 @@ pub(super) fn settle_dead_tuple(tx: &Transaction<'_>, row: &SweepRow) -> History
 /// PostgreSQL's earlier scope read can race operator settlement even though
 /// the scope's advisory keys are held. A changed candidate refuses admission;
 /// the lock keeps its current tuple stable until the guarded delete commits.
-/// A publication in flight on `expected`'s lane keys keeps its label:
-/// `Busy`, nothing deleted. That `Busy` is the registration's own refusal:
-/// only a mount registers outside the lane (`Mode::Admit`), so the mount that
-/// meets a publication in flight here registers nothing, keeps no key after
-/// its turn and registers on a later call; a removal registers and admits on
-/// the lane, where the keys are already this backend's.
 pub(super) fn release_adopted_postgresql(
     tx: &Transaction<'_>,
     expected: &GcIntent,
-    schema: &str,
 ) -> HistoryResult<()> {
-    if !try_keys(tx, schema, expected)? {
-        return Err(HistoryError::Busy);
-    }
     let rows = tx.query("gc_intent_adopt_locked", params![expected.op_id.to_vec()])?;
     let Some(raw) = rows.first() else {
         return Err(HistoryError::Busy);
@@ -282,17 +208,11 @@ fn prune_rows(intent: &GcIntent, found: &mut Vec<SweepRow>) {
 }
 
 fn done(state: &SweepState, extra_left: usize, reason: Option<GcDebtReason>) -> SweepOutcome {
-    let left = extra_left
-        .saturating_add(state.row_changed)
-        .saturating_add(state.deferred);
+    let left = extra_left.saturating_add(state.row_changed);
     let reason = if left == 0 {
         None
     } else {
-        Some(reason.unwrap_or(if state.deferred > 0 {
-            GcDebtReason::Busy
-        } else {
-            GcDebtReason::RowChanged
-        }))
+        Some(reason.unwrap_or(GcDebtReason::RowChanged))
     };
     SweepOutcome {
         released: state.released,
@@ -301,10 +221,6 @@ fn done(state: &SweepState, extra_left: usize, reason: Option<GcDebtReason>) -> 
     }
 }
 
-/// One batch: the lane key when `schema` names a PostgreSQL Store (a lane
-/// write in flight is `Busy` before anything is read), then the locking
-/// scan, then each row judged dead: on PostgreSQL a Commit on a Branch-scoped
-/// row's Branch keeps that row ([`try_branch`]); the rest is deleted.
 #[allow(clippy::too_many_arguments)]
 fn sweep_batch(
     tx: &Transaction<'_>,
@@ -312,18 +228,12 @@ fn sweep_batch(
     plain_key: &'static str,
     params: &[Param],
     prune_merges: bool,
-    schema: Option<&str>,
+    postgres: bool,
     owners: &OwnerView,
     place: &mut PlaceView,
     state: &mut SweepState,
 ) -> HistoryResult<Option<SweepOutcome>> {
-    let postgres = schema.is_some();
     let key = scan_key(postgres, plain_key)?;
-    if let Some(schema) = schema {
-        if !try_lane(tx, schema)? {
-            return Err(HistoryError::Busy);
-        }
-    }
     let rows = tx.query(key, params.to_vec())?;
     let mut found = rows
         .iter()
@@ -352,21 +262,12 @@ fn sweep_batch(
     for row in unseen.iter().take(take) {
         state.examined += 1;
         state.judged.insert(row.intent.op_id);
-        if !place.settleable(&row.intent, postgres, owners)? {
-            continue;
-        }
-        let kept = match schema {
-            Some(schema) if row.intent.scope_kind == GcScopeKind::Branch => {
-                !try_branch(tx, schema, &row.intent.scope_id)?
+        if place.settleable(&row.intent, postgres, owners)? {
+            if settle_dead_tuple(tx, row)? == 1 {
+                released += 1;
+            } else {
+                state.row_changed += 1;
             }
-            _ => false,
-        };
-        if kept {
-            state.deferred += 1;
-        } else if settle_dead_tuple(tx, row)? == 1 {
-            released += 1;
-        } else {
-            state.row_changed += 1;
         }
     }
     state.released += released;
@@ -386,8 +287,8 @@ fn sweep_batch(
     }
     // Continue: the next short transaction re-reads the conflict set, so a
     // row a retry re-inserted behind this batch is judged live there.  The
-    // in-memory `judged` set is what keeps a 0-released row (`row-changed`,
-    // deferred or live) from being re-applied forever.
+    // in-memory `judged` set is what keeps a 0-released row (`row-changed` or
+    // live) from being re-applied forever.
     Ok(None)
 }
 
@@ -395,8 +296,8 @@ fn sweep_batch(
 ///
 /// The caller reports its original refusal either way; this function never
 /// replaces it.  A sweep transaction that fails (`Busy` from a row lock or a
-/// publication in flight, a `40P01`, `Unknown` from a lost reply) is a
-/// deferral: the dead rows stay for the next refused call.
+/// `40P01`, `Unknown` from a lost reply) is a deferral: the dead rows stay for
+/// the next refused call.
 pub(crate) fn sweep(
     provider: &HistoryProvider,
     intent: &GcIntent,
@@ -404,12 +305,15 @@ pub(crate) fn sweep(
     params: Vec<Param>,
     prune_merges: bool,
 ) -> SweepOutcome {
+    let postgres = postgres(provider);
     let owners = OwnerView::now();
     let mut place = PlaceView::for_intent(intent);
     let mut state = SweepState::default();
     let outcome = loop {
-        let batch = if let Engine::Postgres(session) = &provider.engine {
-            let schema = session.settings.schema.as_str();
+        let batch = if postgres {
+            let Engine::Postgres(session) = &provider.engine else {
+                unreachable!("postgres(provider) matched Engine::Postgres")
+            };
             session.run_as(Mode::Admit, |backend| {
                 sweep_batch(
                     &Transaction::new(backend),
@@ -417,7 +321,7 @@ pub(crate) fn sweep(
                     plain_key,
                     &params,
                     prune_merges,
-                    Some(schema),
+                    postgres,
                     &owners,
                     &mut place,
                     &mut state,
@@ -431,7 +335,7 @@ pub(crate) fn sweep(
                     plain_key,
                     &params,
                     prune_merges,
-                    None,
+                    postgres,
                     &owners,
                     &mut place,
                     &mut state,
@@ -517,17 +421,15 @@ pub(crate) fn scan_candidates(
 }
 
 /// Applies one captured candidate through the tuple-conditioned delete in its
-/// own write transaction, and records a zero count as `row-changed`. On
-/// PostgreSQL a publication in flight on the row's lane keys is `Busy`.
+/// own write transaction, and records a zero count as `row-changed`.
 pub(crate) fn apply_candidate(provider: &HistoryProvider, row: &SweepRow) -> HistoryResult<usize> {
-    let count = if let Engine::Postgres(session) = &provider.engine {
-        let schema = session.settings.schema.as_str();
+    let postgres = postgres(provider);
+    let count = if postgres {
+        let Engine::Postgres(session) = &provider.engine else {
+            unreachable!("postgres(provider) matched Engine::Postgres")
+        };
         session.run_as(Mode::Admit, |backend| {
-            let tx = Transaction::new(backend);
-            if !try_keys(&tx, schema, &row.intent)? {
-                return Err(HistoryError::Busy);
-            }
-            settle_dead_tuple(&tx, row)
+            settle_dead_tuple(&Transaction::new(backend), row)
         })?
     } else {
         provider.write(|tx| settle_dead_tuple(tx, row))?

@@ -68,16 +68,13 @@ impl HistoryCatalog for Locked {
         fork(request: &ForkRequest) -> HistoryResult<BranchSnapshot>;
         merge_base(left: NodeId, right: NodeId) -> HistoryResult<Option<NodeId>>;
         is_ancestor(ancestor: NodeId, descendant: NodeId) -> HistoryResult<bool>;
+        held(holder: [u8; 16]) -> HistoryResult<Box<dyn HistoryCatalog>>;
         commit_branch(request: &CommitRequest) -> HistoryResult<CommitOutcome>;
-        commit_branch_held(request: &CommitRequest, holder: [u8; 16]) -> HistoryResult<CommitOutcome>;
         add_layer(request: &AddLayerRequest) -> HistoryResult<AddLayerOutcome>;
         add_layer_with_root(request: &AddLayerRequest, root: layerfs_content::ObjectId) -> HistoryResult<AddLayerOutcome>;
         published_layer(branch: BranchId, commit: CommitId) -> HistoryResult<Option<LayerId>>;
         overwritten(layer: LayerId, position: u64, limit: u16) -> HistoryResult<Vec<LayerId>>;
         merge_branch(request: &BranchMergeRequest) -> HistoryResult<BranchSnapshot>;
-        merge_held(request: &BranchMergeRequest, existing: bool, holder: [u8; 16]) -> HistoryResult<BranchSnapshot>;
-        add_layer_held(request: &AddLayerRequest, root: layerfs_content::ObjectId, holder: [u8; 16]) -> HistoryResult<AddLayerOutcome>;
-        gc_remove_branch_held(branch: BranchId, removed_ms: i64, intent: &GcIntent) -> HistoryResult<()>;
         gc_intents(scope_kind: GcScopeKind, scope_id: &[u8]) -> HistoryResult<Vec<GcIntent>>;
         path_removals(stack: LayerStackId) -> HistoryResult<Vec<PathRemovalRecord>>;
         node_history_serial(node: NodeId) -> HistoryResult<Option<u64>>;

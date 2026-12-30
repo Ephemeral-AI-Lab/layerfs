@@ -124,13 +124,7 @@ pub fn delete_project(root: &Path, frame: &DeleteFrame) -> Outcome {
             None => worker_project(service.store.history(), frame.stack, None)?,
         };
         let intent = store_admission::project_removal_at(frame.stack, op, project.as_deref());
-        delete_stack_with(
-            &service.store,
-            frame.stack,
-            requested,
-            &intent,
-            frame.op_id.is_some(),
-        )
+        delete_stack_with(&service.store, frame.stack, requested, &intent)
     })?;
     let deleted_ms = deletion.deleted_ms(requested);
     let retired = matches!(deletion, Deletion::Retired { .. });

@@ -1079,12 +1079,11 @@ each).
 
 Why the mount's register and release need no lane:
 
-- A publication reads `gc_intent` only for its own label, by primary key
-  inside its transaction (the [publication label fence](#the-publication-label-fence-471)),
-  which no register or release waits for. The lane barrier (finding #10)
-  guards only the publication head check and the `object_location` existence
-  probe, so a write that touches only `gc_intent` neither needs it nor can
-  break it.
+- A publication reads of `gc_intent` only the label of the call that makes
+  it, by its key ([one label check](#one-label-check-layerfs-project471)).
+  The lane barrier (finding #10) guards only the publication head check and
+  the `object_location` existence probe, so a write that touches only
+  `gc_intent` does not need it.
 - Exclusion is the advisory keys. Every registration a mount must see takes
   a key that conflicts with the mount's before it scans: a compaction the
   exclusive Store key, `branch.remove` the exclusive Branch key,
@@ -1976,6 +1975,7 @@ first refusal decides:
 | 1 | `22012` (generation moved) | `StaleStore` |
 | 3 | `55P03`, `40P01` (lock wait) | `Busy` |
 | 4 | `22012` (Branch moved, absent or retired; root differs) | race |
+| 4 | `22P02` (the Workspace's own label is not live) | `Conflict("holder label is gone")` |
 | 4 | `22003` (no `project_epoch` row) | `Conflict("project epoch")` |
 | 5 | `22012` (an object already stored: a lost identity) | race |
 | 5 | `22003` (a value block or signature refused) | `Integrity` |
@@ -2382,29 +2382,30 @@ write transaction when upgraded; 1, 1, 0 when current.
 - **What stays on the writer.** A Commit's head read (`branch_snapshot`) runs on the writer, never the peer: it does not queue behind a mount, and a quarantined writer reopens (ending its lost backends) before it reads. `prepare_mount_writes` prepares it on the writer first, so a daemon's `store.prepare` is `[1, 2, 1, 2]` (the writer's prepare flight, then the peer's connect and its backend read with the mount prepares) and every Commit pin is unchanged.
 - **The peer is a session of its own.** The writer's reopen reopens only the writer. A quarantined peer reopens in its own next turn (a mount, an unmount or a mount snapshot), within its own one-call budget: that is when its mount keys are taken again and its orphans deleted. Until then the mount rows keep refusing removals and compaction. A peer that cannot reopen (a key it cannot take again, a refused connection) fails only mount calls; the writer's Commits go on. The peer's connection is opened with no lock held, so a slow connect never stalls the writer's calls that look for the peer.
 - **Bounded `lock_timeout` on owner release.** `history/release.rs` wraps `gc_intent_release_owner` in a single-flight pipelined `READ COMMITTED` transaction with `SET LOCAL synchronous_commit`, `SET LOCAL lock_timeout`, and `layerfs.attempt`, followed by `COMMIT` and `mount/unlock.sql` (still 1 round trip). An operator lock on `gc_intent` or `history_meta` returns `HistoryError::Busy` (`55P03`) within `lock_timeout_ms` without quarantining the session; `set_config('layerfs.released', ..., false)` rolls back on abort so session advisory keys remain held. Reopen orphan cleanup (`session/reopen.rs::release_orphans`) uses the same bounded transaction. On a new connection the delete is first prepared under `lock_timeout` too, since parsing it locks `gc_intent`. A `Busy` keeps that orphan and the ones after it for a later reopen, and the reopen goes on rather than failing, so an operator lock never holds the session quarantined. The reopen's re-prepare (`prepare_again`) is bounded the same way; a statement it could not prepare is prepared at its first use.
-- **Publication contract.** A publication path reads `gc_intent` only for its own label, by primary key ([below](#the-publication-label-fence-471)). `Storage::publish` and an unheld `commit_branch` read none. `postgresql_gc::publication_contract` holds each ordinary table lock on `gc_intent` while a held publication runs — `ROW EXCLUSIVE` with an uncommitted insert, the writer's own row `FOR UPDATE`, `SHARE UPDATE EXCLUSIVE` — and requires it to answer; `ACCESS EXCLUSIVE` is the control that blocks it.
+- **Publication contract.** `Storage::publish`, and a separate history write without a label, never read `gc_intent`: verified at runtime by holding `ACCESS EXCLUSIVE` on it and checking `pg_stat_user_tables` scan deltas. A fused Commit names the table even without a label, so that lock refuses it `Busy` within `lock_timeout`, also on a session that has not prepared it yet. A compaction takes it only for its short swap, with every other table a fused Commit names; an operator's `VACUUM FULL` may hold it for long. Preparing ahead (`Session::prepare`) gives up after the same limit and leaves each statement to its first use. A held write reads one row of it, its own label's, by its key, and waits for no ordinary lock on the table or the row: verified beside a session that has updated every row and not committed.
 
-## The publication label fence (#471)
+## One label check (layerfs-project#471)
 
-A lock shows who uses a Store; it is not a saved record. Since
-layerfs-project#471 a publication that registered a label reads that label
-before it writes, in the statement it already sent: no statement, round trip
-or row lock is added.
+A call that registers a `gc_intent` row (its label) and then publishes does so
+through a held catalog, `HistoryCatalog::held(op_id)`: a Workspace Commit, the
+file calls, a merge, a publication, an Init and an import. Before it writes
+anything to the history, each publishing write of that catalog asks
+`gc/intent/live.sql`, on both engines. No row (the label is released, uncertain or `done`) refuses
+`Conflict("holder label is gone")`, and the transaction leaves nothing.
 
-| Writer | Label it reads | Statement that reads it |
-| --- | --- | --- |
-| A mount's fused Commit | `mount`, Branch scope | `fused/head_held.sql` (`$7`), after the head and the epoch check |
-| A mount's separate Commit (under `publish_lane_unmoved` or in a file call's private Workspace) | `mount`, Branch scope | `history/commit/snapshot_epoch_held.sql`, after the epoch |
-| `branch.merge` (new or existing destination), `branch.publish` of new work | `merge`, project scope | `gc/epoch/read_held.sql`, the fence's opening read |
-| Init, through Store Init's genesis and first fork | `init`, project scope | `history/stack/init_held.sql`, both reads of the project: the one that refuses an existing project and the one that returns the new one |
-| A registered `branch.remove` / `project.delete` | `removal`, Branch / project scope | `history/branch/by_id_held.sql`, `history/stack/by_id_held.sql`, at admission and again before the marker |
-
-- **What is read.** `EXISTS (SELECT 1 FROM gc_intent WHERE op_id = $1 AND state = 'live' AND NOT uncertain AND kind = … AND scope_kind = … AND scope_id = …)`: an equality on the primary key, in a snapshot the statement already takes. The planner reaches the row through `gc_intent_pkey` or through the unique `(scope_kind, scope_id, owner_boot)` index, each an equality lookup. On the measured tables (one label, 5,001 labels) the lookup went through an index; on an empty table the planner chose a sequential scan. `tests/postgresql_gc/publication_contract.rs` scans the SQL tree, so these six templates are the only ones outside the GC domain that name `gc_intent`, and proves the plans and the counters on PostgreSQL 17.
-- **What refuses.** A label that is gone, `uncertain` or retained `done` refuses the write `HistoryError::Conflict("holder label is gone")` before anything is written; the Branch, the project's history and the epoch are as they were. On PostgreSQL the fused Commit raises it from the head statement (`22P02`, decoded only for a held Commit), so a refused holder never falls back to the separate path. A moved head still does. A mounted Commit answers `Failed` with `conflict: holder label is gone` and exit 125; a file, merge, publish, Init or removal call answers `Conflict`.
-- **What it costs.** No statement is added and a held statement replaces the plain one, so a call that has sent each statement once has the unheld call's counters: `postgresql::commit_round_trips` for a Commit, the Store service's `round_trips init` for an Init, `postgresql::removal_round_trips` for the removals. A statement is prepared at its first use on a connection, in one round trip, so a connection that sends both the plain and the held text of one read prepares two where it prepared one. A registered `branch.remove` and `project.delete` meet that on every new connection, because the same call reads the Branch or the project plainly before its label exists: its first such call there takes one round trip more. A daemon's open prepares `fused/head_held.sql` with the other fused statements: [`mount::commit_texts`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/history/mount.rs) lists it beside `head.sql`, and `prepare_mount_writes` sends that list in the one prepare flight the open already made, so the first held fused Commit prepares nothing more and the Store service's `mount::round_trips` pins are unchanged.
-- **What holds no label.** `Storage::publish`, an unheld `commit_branch`, a bare `branch.fork`, the repeated exact publication of a pair already on main (`revalidate_layer`, which writes nothing when the pair is gone), readers and marks. A writer registered on a Store without admission publishes unheld. A writer of an older build writes without the read.
-- **Lock order.** A fused Commit takes `store_lane_key` shared then `branch_key` exclusive and reads the label under both; a lane write (`Mode::Write`: a merge, an Init, a removal's marker) holds `store_lane_key` exclusive from its `BEGIN`. The read takes only `ACCESS SHARE` on `gc_intent` until `COMMIT`, which conflicts with no ordinary lock: an operator's `ROW EXCLUSIVE` lock with uncommitted inserts, a `FOR UPDATE` on the writer's own row or `SHARE UPDATE EXCLUSIVE` delays nothing; `ACCESS EXCLUSIVE` blocks the publication until released.
-- **A sweep takes the same keys, without waiting.** The failure-path sweep and a captured candidate's release run as `Mode::Admit`, outside the lane, and the epoch fence does not see a label they delete. So `sweep_batch` takes `store_lane_key` shared with `pg_try_advisory_xact_lock_shared` before its scan — a lane write in flight is `Busy` and its rows stay — and, before it deletes a label at Branch scope, that Branch's key exclusively with `pg_try_advisory_xact_lock`: a Commit on the Branch in flight keeps the row (`GcDebtReason::Busy`). A sweep that got the keys first holds them to its `COMMIT`, so a Commit behind it waits at its lane step and then reads the label gone. `release_adopted_postgresql` takes the same two keys before `gc_intent_adopt_locked`. A mount registers outside the lane: the mount registration that would release a dead label while a Commit on that Branch or a lane write is in flight answers `Busy` instead — nothing is registered, no key stays held, and a later call registers. A removal registers and admits on the lane, where the keys are already this backend's. Nothing in a sweep waits for a lane key: a refused try is a deferral. A Commit on a sibling Branch takes neither key the sweep holds and does not wait.
-- **Which revokers the label read is fenced against.** Between its label read and its `COMMIT` a publication is excluded from the writers that take those keys: `sweep_batch`, `apply_candidate` and `release_adopted_postgresql` by their try-locks ([`sweep.rs`](../../../../engine/crates/layerfs-persistence/src/gc/admission/sweep.rs)), and every lane write, which holds `store_lane_key` exclusively from its `BEGIN` ([`profile.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/profile.rs)) — [`gc_mark_uncertain`](../../../../engine/crates/layerfs-persistence/src/gc/admission/intents.rs) and [`gc_release_done`](../../../../engine/crates/layerfs-persistence/src/gc/admission/authority.rs) among them, so each lands before the read or after the `COMMIT`. [`gc_release`](../../../../engine/crates/layerfs-persistence/src/gc/admission/authority.rs) and [`gc_release_lost`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/reopen.rs) delete a label outside the lane, as a plain `DELETE` does: a revocation one of them lands in that window is not seen by this read. On SQLite one writer orders all of them.
-- **The epoch still fences a removal.** Between the label read and the `COMMIT` the `project_epoch` re-check refuses a removal that landed meanwhile. A label deleted in that window by a writer the lane keys exclude is the case the sweep's try-locks close; an administrative deletion that bypasses the lane and the epoch is Step 3 of the issue and is not prevented here.
-- **Scope.** The keys this fence checks are the durable label only: a peer connection that lost its session advisory keys while its label stays `live` is not detected by this read (Step 2 of the issue).
+- **No round trip.** The question goes in one message with the statements the
+  write asks first (`Transaction::ahead`). A fused Commit asks it inside
+  `fused/head.sql`, whose parameter `$7` is the label, `NULL` for none.
+- **No lock.** It is a plain read. A label that ends between this read and
+  `COMMIT` does not refuse the write. A removal or a compaction cannot use that
+  gap: each registers under the lane's exclusive key, which waits for the
+  publication that holds it shared.
+- **What the caller sees.** `Conflict` from a file call, a merge or a
+  publication, which can be made again. A Workspace Commit answers `Failed`,
+  and so does each later one of that mount that has something to publish: copy
+  the uncommitted files out, then mount the Branch again
+  ([errors](../../api/calls/errors-and-events.md)).
+- **Not held.** `branch.remove` and `project.delete` check and mark in the one
+  transaction that admits them, so they have no label to lose in between.
+  `branch.fork`, and publishing a Commit that is published already, register
+  no label.
