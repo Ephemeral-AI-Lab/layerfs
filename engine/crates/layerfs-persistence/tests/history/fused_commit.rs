@@ -1053,7 +1053,7 @@ impl BarrierPause {
     fn with_retained_server(url: &str, retain: bool) -> Self {
         use std::net::{TcpListener, TcpStream, ToSocketAddrs};
         let config: layerfs_persistence::PostgresConfig = url.parse().unwrap();
-        let layerfs_persistence::PostgresHost::Tcp(host) = &config.get_hosts()[0] else {
+        let Some(layerfs_persistence::PostgresHost::Tcp(host)) = config.get_hosts().first() else {
             panic!("the test server must be reached over TCP");
         };
         let port = config.get_ports().first().copied().unwrap_or(5432);

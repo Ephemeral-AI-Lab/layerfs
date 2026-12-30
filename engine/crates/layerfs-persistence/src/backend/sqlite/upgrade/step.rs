@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Env naming the Unix socket a reached failpoint reports to before it
 /// blocks until the harness kills the process (as compaction's gate).
+#[cfg(unix)]
 pub(crate) const CRASH_GATE_ENV: &str = "LAYERFS_UPGRADE_CRASH_GATE";
 
 /// The open transaction every step works on.

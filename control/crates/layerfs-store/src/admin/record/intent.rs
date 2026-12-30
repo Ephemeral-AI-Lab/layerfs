@@ -397,6 +397,7 @@ pub(crate) fn ended_here(store: &str, op: &Op, result: Result<()>) -> Result<()>
 /// that could not be read or written) leaves the `op` on the record, ended
 /// for this process's own reads ([`Op::end_in_process`]), and answers
 /// [`unended`]: the caller carries it beside its own answer ([`with_settle`]).
+#[cfg(unix)]
 pub(crate) fn end_refusal(
     home: &Path,
     store: &str,
@@ -410,6 +411,7 @@ pub(crate) fn end_refusal(
 
 /// A move or remove can fail between recorded phases. Compare the actual
 /// marker under lock before recording the phase the caller reached.
+#[cfg(unix)]
 pub(crate) fn end_refusal_at(
     home: &Path,
     store: &str,
@@ -453,6 +455,7 @@ pub(crate) fn end_refusal_at(
 
 /// Clears `last_op` on Store `store` when it names `call` and no operation
 /// holds the record.
+#[cfg(unix)]
 pub(crate) fn clear_last_op(home: &Path, store: &str, call: &str) -> Result<()> {
     let initial = StoreRecord::of(home, store)?;
     if initial
@@ -533,6 +536,7 @@ pub fn replace_stop(
     replace_if(home, store, id, op, stop, None)
 }
 
+#[cfg(unix)]
 pub(crate) fn replace_held(
     home: &Path,
     store: &str,

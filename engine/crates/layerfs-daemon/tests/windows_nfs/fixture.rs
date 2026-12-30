@@ -189,13 +189,6 @@ impl Drop for Process {
     }
 }
 
-pub(super) fn setup(
-    url: &str,
-    schema: &str,
-    dir: &Path,
-) -> (DaemonSetup, duplex::Keypair, [u8; 32]) {
-    setup_store(postgres(url, schema), dir)
-}
 pub(super) fn postgres(url: &str, schema: &str) -> DaemonStore {
     DaemonStore::Postgres {
         url: url.to_owned(),

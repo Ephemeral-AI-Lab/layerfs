@@ -227,6 +227,7 @@ fn connect_anatomy(url: &str, selection: &PostgresSelection) {
     let config: postgres::Config = url.parse().unwrap();
     let host = match &config.get_hosts()[0] {
         postgres::config::Host::Tcp(host) => host.clone(),
+        #[cfg(unix)]
         _ => panic!("a TCP host"),
     };
     let port = config.get_ports().first().copied().unwrap_or(5432);

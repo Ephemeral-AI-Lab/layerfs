@@ -54,6 +54,7 @@
 //! [`Repacked::bases_after`]) with the function the mark charges them by, so
 //! the receipt states the figure a mark of the rebuilt Store would.
 
+use super::staged::{read, Rewritten};
 use super::types::db_error;
 use crate::KeptObjects;
 use layerfs_content::{ObjectId, ObjectRole};
@@ -103,19 +104,6 @@ base_only FROM scratch.repack_kept ORDER BY pack_id,group_number,record_number,o
 struct Kept {
     location: ObjectLocation,
     base_only: bool,
-}
-
-/// One pack this rebuild wrote again, as the build computed it.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Rewritten {
-    /// The pack's id, unchanged by the rewrite.
-    pub pack_id: i64,
-    /// The SHA-256 of the new pack bytes.
-    pub digest: [u8; 32],
-    /// Their length.
-    pub length: u64,
-    /// The records the new pack holds.
-    pub records: u64,
 }
 
 /// What a rebuild's repack step did, for the report and the verification.
@@ -182,73 +170,6 @@ pub(crate) fn plan(connection: &Connection, kept: &KeptObjects) -> HistoryResult
     }
     connection.execute(FILL, params![]).map_err(db_error)?;
     Ok(Plan { planned: true })
-}
-
-/// One stored pack row with its complete body.
-pub(super) struct Source {
-    domain: i64,
-    pub(super) digest: Vec<u8>,
-    pub(super) body: Vec<u8>,
-}
-
-/// Reads one pack whole from `schema` (`src`, the sealed Store, or `main`, a
-/// staged file) and checks it against the length and SHA-256 its row records.
-/// `None` is a pack whose stored bytes are not the ones its row describes.
-pub(super) fn read(
-    connection: &Connection,
-    schema: &str,
-    pack_id: i64,
-    units: bool,
-) -> HistoryResult<Option<Source>> {
-    let column = if units { "control" } else { "body" };
-    let (domain, digest, length, mut body): (i64, Vec<u8>, i64, Vec<u8>) = connection
-        .prepare_cached(&format!(
-            "SELECT domain,digest,length,{column} FROM {schema}.pack WHERE pack_id=?1"
-        ))
-        .map_err(db_error)?
-        .query_row(params![pack_id], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })
-        .map_err(db_error)?;
-    if units {
-        let mut statement = connection
-            .prepare_cached(&format!(
-                "SELECT group_number,offset,body FROM {schema}.pack_unit WHERE pack_id=?1 \
-ORDER BY group_number"
-            ))
-            .map_err(db_error)?;
-        let mut rows = statement.query(params![pack_id]).map_err(db_error)?;
-        let mut expected = 0i64;
-        while let Some(row) = rows.next().map_err(db_error)? {
-            let group: i64 = row.get(0).map_err(db_error)?;
-            let offset: i64 = row.get(1).map_err(db_error)?;
-            let unit = row.get_ref(2).map_err(db_error)?;
-            let Ok(unit) = unit.as_blob() else {
-                return Ok(None);
-            };
-            if group != expected || usize::try_from(offset).ok() != Some(body.len()) {
-                return Ok(None);
-            }
-            body.extend_from_slice(unit);
-            expected += 1;
-        }
-    }
-    if usize::try_from(length).ok() != Some(body.len())
-        || ObjectKey::for_bytes(&body).as_bytes().as_slice() != digest.as_slice()
-    {
-        return Ok(None);
-    }
-    // A row may hold more bytes than the pack declares; the pack is what its
-    // own control area says it is.
-    let Ok(used) = layout::declared_length(&body) else {
-        return Ok(None);
-    };
-    body.truncate(used);
-    Ok(Some(Source {
-        domain,
-        digest,
-        body,
-    }))
 }
 
 /// Stores one rebuilt pack in the fresh file, in the Store's own pack layout.

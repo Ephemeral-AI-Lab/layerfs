@@ -1,10 +1,8 @@
 //! §10 install fence, directory sync, atomic rename and §9 residue settling.
 
+use super::artifacts::{artifact_paths, op_temporary_path, remove_op_record};
 use super::build::table_present;
-use super::op::{
-    artifact_paths, hex, op_path, op_temporary_path, remove_op_record, sidecars, stop_at,
-    with_suffix, InstalledReport, RunOp,
-};
+use super::op::{hex, op_path, sidecars, stop_at, with_suffix, InstalledReport, RunOp};
 use super::receipt::receipt;
 use super::types::{db_error, io_error, MarkTuple};
 use super::verify::{file_tuple, open_immutable};
@@ -354,7 +352,7 @@ pub(crate) fn settle_leftover(
         ));
     }
     let op = RunOp::read(store).ok_or(HistoryError::Integrity("unreadable compaction record"))?;
-    if op.catalog_id != catalog_id {
+    if op.recovery.catalog_id != catalog_id {
         return Err(HistoryError::Integrity("compaction record catalog"));
     }
     let status = &op.status;
@@ -385,9 +383,10 @@ pub(crate) fn settle_leftover(
     sync_directory(store)?;
     metrics.leftover_settled = true;
     Ok(op
+        .recovery
         .installed
         .filter(|_| generation == before.saturating_add(1))
-        .map(|report| report.receipt(before, op.history_rows, residue)))
+        .map(|report| report.receipt(before, op.recovery.history_rows, residue)))
 }
 
 fn acquisition_error(error: AcquisitionError) -> HistoryError {

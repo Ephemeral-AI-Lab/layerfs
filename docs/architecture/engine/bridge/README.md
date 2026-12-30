@@ -321,8 +321,11 @@ and [UnlockFileEx](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/n
 on one byte at offset 2^60. That lies beyond
 [SQLite's maximum database](https://www.sqlite.org/fileformat2.html)
 and its lock-byte page. The handle is synchronous and each contender
-opens it independently. The lock neither extends the file nor protects
-access by a non-cooperating application.
+opens it independently. After admission the writer owns that file handle
+and the pinned parent directory chain. It releases the lock on the same
+handle and returns the guard for quarantine if release fails. The writer
+can discard the admission path and file ID. The lock does not extend the
+file. A non-cooperating application can bypass it.
 
 ## Limits and failures
 

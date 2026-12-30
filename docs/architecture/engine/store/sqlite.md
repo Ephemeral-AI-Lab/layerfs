@@ -44,9 +44,20 @@ neither the Unix lane nor the Store format.
   checkpoint's nonblocking probe, and release all use independent
   open-file handles for contenders. There is no sidecar for the lane.
   One SQL attempt still has zero busy timeout and no handler.
+- A [plain seal](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/seal.rs)
+  keeps the writer through close and the file checks. A refused seal also
+  gives up any returned writer after connection teardown. Only an install
+  needs to keep the captured identity, modification time and change
+  counter beyond the seal.
 - [Compaction](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/run.rs)
-  still returns Unsupported on Windows before creating scratch files.
-  Linux and macOS use the recovery paths supplied by the caller.
+  returns `Unsupported` on Windows before marking, sealing or creating
+  scratch files. Only Linux and macOS build, verify and install a replacement
+  SQLite file. The [status reader](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/op.rs)
+  still validates a v1 marker and its installed totals on Windows. Without
+  a lock observation it cannot report that a current worker returned.
+  The [source queries](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/source.rs)
+  also serve upgrade checks. The shared pack reader and staging checks
+  remain available to the PostgreSQL path.
 - This covers native Store creation and ordinary sessions only. It does
   not enable the installer, filesystem maintenance, diagnostic sessions
   or production Windows support. A passing NTFS test does not establish
@@ -79,9 +90,10 @@ children. Use a wall limit of 120 seconds. The
 exercise exclusive ownership and file identity. For `local_store_files`
 also supply an empty `target` directory and `redirect` junction to it,
 both in this fresh root. The
-[SQLite case](../../../../engine/crates/layerfs-persistence/tests/windows_sqlite.rs)
-creates a new Normal Store and retains it. No case needs a change to a
-system or existing directory's permissions.
+[SQLite cases](../../../../engine/crates/layerfs-persistence/tests/windows_sqlite.rs)
+exercise Normal creation and reopen, writer release on both seal outcomes,
+refusal before compaction work, and intact and malformed status records.
+Each retains its own files and requires no permission changes.
 
 ## Schema
 
@@ -386,7 +398,7 @@ The current engine can settle it immediately once the lock is free.
 | Inode value blocks (accepted by the owner, [decision D7](https://github.com/Ephemeral-AI-Lab/layerfs-project/blob/fafdcc917d8069f6506472ba0f2931d058dfed9d/issues/layerfs-project/41/gc-42-decisions.md)) | The mark notes every ordinal its walk asks the Store for, which is every ordinal a read of a kept inode leaf can ask for. The mark keeps them as runs of consecutive ordinals in a list of bounded memory (8 bytes a run, sorted and joined when read). The build writes those runs to `live_ordinal` in the visited scratch and copies an `inode_value_block` row only when it holds one of them, whole and unchanged; `next_ordinal` does not move. The report's `inode_blocks_bytes` is then the bytes of the blocks the rebuilt Store holds | [`values.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/values.rs), [`lists.rs`](../../../../engine/crates/layerfs-persistence/src/gc/spill/lists.rs) |
 | Verification | One `immutable=1` reader of the fresh file. Its passes over the objects and the packs read their tables forward and need no cache; it has the build's 64 MiB cache (`CACHE_KIB`, which the build's connection has given back) for the foreign keys of the history tables, which are still SQLite's check, one lookup per key at random over those tables (a Store of 426 thousand Commits read 453 thousand pages for it through the default 2 MiB cache and 65 thousand through this one). The passes: the schema check, the pass by pack, one statement for the history row count, the logical sum and the foreign keys of every table but `object_location`, the inode value blocks, the live-heads digest and the tuple. The pass by pack is what checks that every locator's pack is in the file (`object_location` has that one foreign key, and the verification refuses a schema that gives it another). One plain scan of `object_location` counts the objects, sums their canonical lengths and puts every locator into a sorter of bounded memory (8 MiB held, 16 bytes an object in an unnamed file beside the Store past 524,288 objects, counted in `peakTempBytes`); read back they are in pack, group and record order. The `pack` rows are then read in pack order and each takes its locators off that stream: a locator whose pack the file does not hold is the foreign-key failure. SQLite's own check looks the pack row of every object up in object identity order, at random over the pack table's pages: with the earlier 64 MiB cache that was 224,418 page reads and 3.2 s on a 4.9 GB Store of 38,666 packs, and 2.4 million page reads and 4.9 s on a Store of 3.0 million packs, where the merge reads 53,584 and 108,582 pages for the whole verification (0.8 s and 1.0 s, against 4.3 s and 5.4 s). The same pass counts the packs and sums their stored and metadata bytes, and checks each pack the build wrote again: its stored bytes are read whole and hashed against its row and the build's digest, and its locators, which arrive in group and record order, must be exactly the records its own directories state. The `pack` rows are read one window at a time, by the same cut over the retained packs alone (the fresh file holds them in the order they were written), made again from the stream of pack lengths and not held: before a window's rows are read the file is asked for the window's range in one sequential request, when the window's packs average under 512 KiB. A pack's row is one page beside its payload, so read in one pass the rows of a file the kernel no longer holds cost one device round trip per pack (23,330 page reads on a 4.9 GB Store of 38,666 packs: 2.3 s with the file out of memory and 3.9 s as the build left it, against 0.7 s and 0.6 s window by window). The windows only place the read-ahead; the ranges read are consecutive and cover every pack identity, so the pass is one scan of the table. One ordered pass over the block keys requires every ordinal the mark read to be inside a staged block. The sealed file's tuple and digest are read back through one reader as well | [`verify.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/verify.rs), [`staged.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/staged.rs), [`values.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/values.rs) |
 | Synchronization | The op record is synchronized at each write, the fresh file before the rename and the directory after it | [`op.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/op.rs), [`install.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/install.rs) |
-| Settle | The run lets go of the writer lane after the rename, removes its artifacts, then takes the lane again for the one transaction that clears its admission intent and the `kept_node` rows in the installed Store. A writer waits at most 1 s for the write lock when it begins, so a settle that wrote beside one could still leave it `Busy`; the settle waits its turn instead. The op record is removed last. A definite failure before the rename clears the intent the same way under the run's own lane, and a stop asked before the seal takes that same path as a failure there does (D5): a refused seal hands it back, and a session another holder still shares is `Busy`, its lane released before that clone is dropped (the clone's close may be the last and waits for the lane). `clear_installed_mark` sets no busy handler | [`install.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/install.rs) |
+| Settle | The run lets go of the writer lane after the rename, removes its artifacts, then takes the lane again for the one transaction that clears its admission intent and the `kept_node` rows in the installed Store. A writer waits at most 1 s for the write lock when it begins, so a settle that wrote beside one could still leave it `Busy`; the settle waits its turn instead. The op record is removed last. A definite failure before the rename clears the intent the same way under the run's own lane, and a stop asked before the seal takes that same path as a failure there does (D5): a refused seal hands it back, and a session another holder still shares is `Busy`, its lane released before that clone is dropped (the clone's close may be the last and waits for the lane). `clear_installed_mark` sets no busy handler | [`install.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/install.rs), [`artifacts.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/compact/artifacts.rs) |
 
 ### The mark's reads
 

@@ -8,6 +8,7 @@ use crate::{backend::error::BackendError, SealedStore};
 use layerfs_storage::port::PersistenceError;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::time::SystemTime;
 
 /// The identity of one closed Store file at the moment its last connection
@@ -23,10 +24,13 @@ pub(crate) struct SealedFacts {
     /// Main-file bytes after the WAL was checkpointed and the connection closed.
     pub(crate) bytes: u64,
     /// Main-file modification time at the same moment.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) modified: SystemTime,
     /// The database header change counter (big-endian bytes 24..28).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) change_counter: u32,
     /// The file's §10 `(dev, ino)` while the lane was still held.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) identity: Option<FileIdentity>,
 }
 
@@ -53,6 +57,9 @@ pub(crate) struct SealFailure {
 
 impl From<SealFailure> for PersistenceError {
     fn from(failure: SealFailure) -> Self {
+        // A plain seal has no compaction cleanup. Release the returned
+        // lane here, after seal_under has closed or dropped the connection.
+        drop(failure.writer);
         failure.error
     }
 }
@@ -83,6 +90,7 @@ enum Extents {
     /// The file is handed off as it is: give the unused allocation back.
     Release,
     /// The file is about to be replaced: leave its allocation alone.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Keep,
 }
 
@@ -129,16 +137,16 @@ impl Session {
     ///
     /// A failure hands the lane back with its error, so the compaction's
     /// cleanup runs under it before letting it go.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn seal_holding(self, writer: Writer) -> Result<(SealedFacts, Writer), SealFailure> {
         self.seal_under(writer, Extents::Keep)
     }
 
-    /// The seal both entry points share; `extents` is their one difference.
-    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+    /// Only macOS distinguishes the extent release policy of the two entry points.
     fn seal_under(
         mut self,
         writer: Writer,
-        extents: Extents,
+        _extents: Extents,
     ) -> Result<(SealedFacts, Writer), SealFailure> {
         if !self.writable {
             // A read-only session's close takes no lane.
@@ -232,7 +240,7 @@ impl Session {
             }
         }
         #[cfg(target_os = "macos")]
-        if matches!(extents, Extents::Release) {
+        if matches!(_extents, Extents::Release) {
             if let Err(error) = super::seal_allocation::release(&self.path, identity) {
                 return Err(refused(error, writer));
             }
@@ -242,17 +250,21 @@ impl Session {
                 status: error.to_string(),
             };
             let metadata = std::fs::metadata(&self.path).map_err(refused)?;
-            let modified = metadata.modified().map_err(refused)?;
-            let change_counter = read_change_counter(&self.path)?;
-            let identity = FileIdentity::capture(&self.path).map_err(refused)?;
+            // Check all three facts even when no install fence consumes them.
+            let _modified = metadata.modified().map_err(refused)?;
+            let _change_counter = read_change_counter(&self.path)?;
+            let _identity = FileIdentity::capture(&self.path).map_err(refused)?;
             Ok(SealedFacts {
                 path: self.path.clone(),
                 profile: self.profile.persistence,
                 sqlite_version: self.profile.sqlite_version.clone(),
                 bytes: metadata.len(),
-                modified,
-                change_counter,
-                identity,
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                modified: _modified,
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                change_counter: _change_counter,
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                identity: _identity,
             })
         })();
         match facts {

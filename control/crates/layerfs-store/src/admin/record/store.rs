@@ -301,6 +301,7 @@ impl StoreRecord {
     }
 
     /// Checks the admission fence of this Store's local host, when it has one.
+    #[cfg(unix)]
     pub(crate) fn admit_machine(&self, home: &Path) -> Result<()> {
         if let StoreRef::Sqlite { machine, .. } = self.store_ref()? {
             layerfs_machine::record::machine::MachineRecord::admit_host(home, machine)?;
@@ -330,6 +331,7 @@ impl StoreRecord {
         &self.fields
     }
 
+    #[cfg(unix)]
     pub(crate) fn into_record(self) -> SdkValue {
         self.fields
     }
@@ -470,6 +472,7 @@ impl StoreRecord {
 
     /// Returns a copy with settled `op` recorded as `last_op { name, phase, at, outcome }`
     /// and the active `op` field removed.
+    #[cfg(unix)]
     pub(crate) fn settle_op_as(self, op: &Op, outcome: &str, at_ms: i64) -> Self {
         self.without(op::FIELD)
             .with(LAST_OP, op.last_op(outcome, at_ms))

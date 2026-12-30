@@ -153,7 +153,7 @@ impl Workspaces {
                 .as_ref()
                 .map(Owner::client)
                 .ok_or(OwnerError::Stopped),
-            _ => Err(OwnerError::Overlay(layerfs_overlay::OverlayError::Stale)),
+            _ => Err(OwnerError::Overlay(OverlayError::Stale)),
         }
     }
     /// A refused close or unlink retains its slot and original file custody.
@@ -185,7 +185,7 @@ impl Workspaces {
     }
     pub(super) fn open(self: &Arc<Self>, incarnation: [u8; 32]) -> Result<OwnerClient, OwnerError> {
         if incarnation == [0; 32] {
-            return Err(OwnerError::Overlay(layerfs_overlay::OverlayError::Invalid(
+            return Err(OwnerError::Overlay(OverlayError::Invalid(
                 "zero incarnation",
             )));
         }
@@ -201,9 +201,7 @@ impl Workspaces {
             bytes
         };
         if bytes != self.template_bytes {
-            return Err(OwnerError::Overlay(layerfs_overlay::OverlayError::Invalid(
-                "template size",
-            )));
+            return Err(OwnerError::Overlay(OverlayError::Invalid("template size")));
         }
         let namespace = {
             let mut state = self.state.lock().map_err(|_| OwnerError::Stopped)?;
@@ -221,7 +219,7 @@ impl Workspaces {
                     ..
                 } => *stored == incarnation,
             }) {
-                return Err(OwnerError::Overlay(layerfs_overlay::OverlayError::Invalid(
+                return Err(OwnerError::Overlay(OverlayError::Invalid(
                     "duplicate incarnation",
                 )));
             }
@@ -283,7 +281,7 @@ impl Workspaces {
             return Err(OwnerError::Stopped);
         }
         if namespace <= 0 || namespace >= state.next || incarnation == [0; 32] {
-            return Err(OwnerError::Overlay(layerfs_overlay::OverlayError::Stale));
+            return Err(OwnerError::Overlay(OverlayError::Stale));
         }
         match state.slots.get(&namespace) {
             Some(Slot::Live {
@@ -304,7 +302,7 @@ impl Workspaces {
                 None => Ok(CleanupTarget::Queued),
             },
             None => Ok(CleanupTarget::Gone),
-            _ => Err(OwnerError::Overlay(layerfs_overlay::OverlayError::Stale)),
+            _ => Err(OwnerError::Overlay(OverlayError::Stale)),
         }
     }
     fn clients(&self) -> Result<Vec<OwnerClient>, OwnerError> {
@@ -343,9 +341,7 @@ impl Workspaces {
         );
         Ok(total)
     }
-    pub fn maintenance_failure(
-        &self,
-    ) -> Result<Option<Arc<layerfs_overlay::OverlayError>>, OwnerError> {
+    pub fn maintenance_failure(&self) -> Result<Option<Arc<OverlayError>>, OwnerError> {
         for client in self.clients()? {
             if let Some(cause) = client.maintenance_failure()? {
                 return Ok(Some(cause));

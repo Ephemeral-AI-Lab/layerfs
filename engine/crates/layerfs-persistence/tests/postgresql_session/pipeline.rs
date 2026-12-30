@@ -134,6 +134,7 @@ fn proxied(url: &str, port: u16, application: &str) -> (String, SocketAddr) {
     let config = PostgresConfig::from_str(url).unwrap();
     let host = match &config.get_hosts()[0] {
         PostgresHost::Tcp(host) => host.clone(),
+        #[cfg(unix)]
         _ => panic!("the test server must be reached over TCP"),
     };
     let upstream = (

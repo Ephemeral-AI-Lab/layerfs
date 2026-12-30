@@ -72,6 +72,7 @@ impl Session {
     /// One `PRAGMA wal_checkpoint(TRUNCATE)` for a caller that already holds the
     /// Store's writer lane (§7 step 1). No lane and no turn are taken here; a
     /// nonzero `busy` is reported, never retried.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn checkpoint_holding(&self) -> Result<(), BackendError> {
         if !self.writable {
             return Err(BackendError::ReadOnly);

@@ -25,16 +25,19 @@ use rusqlite::{params, Connection};
 
 /// The read ordinals as inclusive runs. Runs never overlap, so the run that
 /// starts last at or before an ordinal is the only one that can hold it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const TABLE: &str = "CREATE TABLE scratch.live_ordinal (\
 run_first INTEGER PRIMARY KEY, run_last INTEGER NOT NULL) STRICT;";
 
 /// The filter that keeps a block holding a read ordinal: the last run starting
 /// at or before the block's end must reach the block's start.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) const LIVE_BLOCK: &str = "first_ordinal<=(SELECT run_last FROM scratch.live_ordinal \
 WHERE run_first<=last_ordinal ORDER BY run_first DESC LIMIT 1)";
 
 /// Writes the mark's read ordinals to the scratch the block copy reads.
 /// The runs of `read` ascend, so the rows are appended in key order.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn plan(connection: &Connection, read: &Spans) -> HistoryResult<()> {
     connection.execute_batch(TABLE).map_err(db_error)?;
     let mut insert = connection
@@ -50,6 +53,7 @@ pub(crate) fn plan(connection: &Connection, read: &Spans) -> HistoryResult<()> {
 
 /// The body bytes of the blocks the fresh file holds: the §11
 /// `keptWaste.inodeBlocksBytes` of the rebuilt Store.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn kept_bytes(connection: &Connection) -> HistoryResult<u64> {
     let bytes: i64 = connection
         .query_row(

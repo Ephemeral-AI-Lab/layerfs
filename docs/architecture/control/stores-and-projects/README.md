@@ -25,7 +25,10 @@ The native SQLite backend does not implement Store moves. The
 [staged piece close](../../../../control/crates/layerfs-store/src/admin/stage.rs)
 and its fault injection compile only on Unix, where the
 [transfer step](../../../../control/crates/layerfs-store/src/backend/sqlite/step_run.rs)
-uses them. Windows keeps the shared Store record lock wait setting.
+uses them. The operation stage hooks, machine admission for these
+transfers, and saved PostgreSQL login rollback compile with their Unix
+callers. Windows keeps the shared Store record lock wait setting and the
+record readers.
 
 The experimental [Windows SQLite backend](../../../../control/crates/layerfs-store/src/backend/sqlite/windows.rs)
 creates a new directory below the private home's `store` folder. It records

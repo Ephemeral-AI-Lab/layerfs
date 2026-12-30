@@ -25,6 +25,7 @@ pub(super) fn nfs_route(setup: &DaemonSetup) -> bool {
 
 /// The provider's route choice, asserted before anything is served: `fuse`,
 /// `fuse-user` or `nfs`, and only `nfs` on macOS.
+#[cfg(unix)]
 pub(super) fn check_route(route: KernelRoute) -> std::io::Result<()> {
     match route {
         KernelRoute::Nfs => Ok(()),
@@ -40,6 +41,7 @@ pub(super) fn check_route(route: KernelRoute) -> std::io::Result<()> {
 }
 /// Whether this daemon mounts for an ordinary user through `fusermount3`
 /// and its commands share its identity (host mode on Linux).
+#[cfg(unix)]
 pub(super) fn user_route(setup: &DaemonSetup) -> bool {
     setup.route == KernelRoute::FuseUser
 }

@@ -2,7 +2,7 @@
 use super::{
     super::{Failure, Service},
     export::ExportServing,
-    helper::{Address, Helper, Ran},
+    mounter::{Address, Helper},
 };
 use layerfs_protocol::daemon::{ControlCode, WorkspaceToken};
 use std::path::Path;
@@ -77,13 +77,7 @@ impl ExportServing {
     ) -> Result<(), Failure> {
         let flushed = match helper {
             None => flush_volume(Path::new(directory)),
-            Some(helper) => match self.helpers.run(helper, address, directory) {
-                Ran::Done => Ok(()),
-                Ran::Busy(detail)
-                | Ran::Failed(detail)
-                | Ran::Signaled(detail)
-                | Ran::Interrupted(detail, _) => Err(detail),
-            },
+            Some(helper) => self.helpers.run(helper, address, directory).into_result(),
         };
         flushed.map_err(|detail| Failure::kernel(ControlCode::Failed, phase, detail))
     }

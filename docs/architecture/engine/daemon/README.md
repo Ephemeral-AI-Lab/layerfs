@@ -324,8 +324,14 @@ The
 [Windows package](../../../../engine/crates/layerfs-service/Cargo.toml)
 links only the daemon library in production. It registers no system service
 and adds no process or network hop. The library still owns the listener,
-Workspace registry, NFS server, overlay and Commit lifecycle. A Windows
-workspace build that also compiles the Unix binary gets a refusal under
+Workspace registry, NFS server, overlay and Commit lifecycle. The
+[shared mount code](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/mounter.rs)
+chooses the export path. Only Unix builds the
+[external helper runner](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/helper.rs)
+and interprets its child exit status. Windows uses the native NFS client
+and refuses the Unix helper path without starting a child.
+
+A Windows workspace build that also compiles the Unix binary gets a refusal under
 that old name. Keep it out of the package.
 
 The [foreground entry](../../../../engine/crates/layerfs-service/src/main.rs)

@@ -1,15 +1,24 @@
-//! The `<store>.compact-op` sidecar record, its artifact paths and the crash failpoints.
+//! The `<store>.compact-op` record and its status projection.
 
-use super::types::{db_error, io_error, MarkTuple, ARTIFACT_SUFFIXES, OP_SUFFIX};
-use crate::gc::compact::{CompactFailpoint, CompactKeptWaste, CompactRequest, OwnerLiveness};
+use super::types::{db_error, io_error, OP_SUFFIX};
+use crate::gc::compact::CompactKeptWaste;
 use layerfs_history::error::{HistoryError, HistoryResult};
 use rusqlite::{Connection, OpenFlags};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use {
+    super::{
+        artifacts::{clear_temporary, op_temporary_path},
+        types::MarkTuple,
+    },
+    crate::gc::compact::{CompactFailpoint, CompactRequest, OwnerLiveness},
+};
 
 /// The §11 totals a rebuild recorded once it built the installed Store, so a
 /// later call that adopts an installed `G + 1` leftover answers the original
 /// outcome instead of re-running the decision on the already rebuilt Store.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Clone, Debug)]
 pub(crate) struct InstalledReport {
     pub(crate) dead_bytes: u64,
@@ -21,9 +30,15 @@ pub(crate) struct InstalledReport {
     pub(crate) total_stored: u64,
 }
 
+// Status readers must validate the entire marker, including its optional
+// receipt. Only a rebuild can adopt that receipt and return the totals.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+struct InstalledReport;
+
 impl InstalledReport {
     /// The record's `installed_*` block; appended after the base fields so a
     /// record written before these existed still reads as uninstalled data.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn encode(&self) -> String {
         let references = self
             .kept_waste
@@ -67,23 +82,46 @@ impl InstalledReport {
                     .collect::<Option<Vec<[u8; 32]>>>()
             })
             .unwrap_or(Some(Vec::new()))?;
-        Some(Self {
-            dead_bytes: number("installed_dead")?,
-            logical_discarded: number("installed_logical")?,
-            backend_reusable: number("installed_reusable")?,
-            physical_shrink: number("installed_shrink")?,
-            kept_waste: CompactKeptWaste {
-                dead_in_retained_packs_bytes: number("installed_kept_dead")?,
-                delta_bases_bytes: number("installed_kept_delta")?,
-                delta_base_references: references,
-                delta_base_references_capped: values
-                    .get("installed_kept_capped")
-                    .is_some_and(|value| *value == "1"),
-                inode_blocks_bytes: number("installed_kept_inode")?,
-            },
-            peak_temp: number("installed_peak_temp")?,
-            total_stored: number("installed_total")?,
-        })
+        let dead_bytes = number("installed_dead")?;
+        let logical_discarded = number("installed_logical")?;
+        let backend_reusable = number("installed_reusable")?;
+        let physical_shrink = number("installed_shrink")?;
+        let kept_waste = CompactKeptWaste {
+            dead_in_retained_packs_bytes: number("installed_kept_dead")?,
+            delta_bases_bytes: number("installed_kept_delta")?,
+            delta_base_references: references,
+            delta_base_references_capped: values
+                .get("installed_kept_capped")
+                .is_some_and(|value| *value == "1"),
+            inode_blocks_bytes: number("installed_kept_inode")?,
+        };
+        let peak_temp = number("installed_peak_temp")?;
+        let total_stored = number("installed_total")?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            Some(Self {
+                dead_bytes,
+                logical_discarded,
+                backend_reusable,
+                physical_shrink,
+                kept_waste,
+                peak_temp,
+                total_stored,
+            })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (
+                dead_bytes,
+                logical_discarded,
+                backend_reusable,
+                physical_shrink,
+                kept_waste,
+                peak_temp,
+                total_stored,
+            );
+            Some(Self)
+        }
     }
 }
 
@@ -149,20 +187,16 @@ mark_stamp={}\nhistory_rows={}\nlive_heads_digest={digest}\n",
     Ok(lock)
 }
 
-pub(crate) fn clear_temporary(tmp: &Path) -> HistoryResult<()> {
-    match std::fs::symlink_metadata(tmp) {
-        Ok(meta) if meta.is_file() => std::fs::remove_file(tmp).map_err(io_error),
-        Ok(_) => Err(HistoryError::Integrity(
-            "compaction temporary record is not a regular file",
-        )),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(io_error(e)),
-    }
-}
-
-/// Recovery needs the identity and original receipt, never a saved step.
 pub(crate) struct RunOp {
     pub(crate) status: CompactOpStatus,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) recovery: Recovery,
+}
+
+/// Only the installer can adopt an existing record. It needs the original
+/// identity and totals, never a saved step.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) struct Recovery {
     pub(crate) history_rows: u64,
     pub(crate) installed: Option<InstalledReport>,
     namespace: Option<u64>,
@@ -195,7 +229,7 @@ impl RunOp {
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))
     }
 
-    fn decode(file: std::fs::File, text: &str) -> Option<Self> {
+    fn decode(_file: std::fs::File, text: &str) -> Option<Self> {
         let fields: BTreeMap<_, _> = text
             .lines()
             .map(|l| l.split_once('='))
@@ -239,13 +273,16 @@ impl RunOp {
             // each other. An inconclusive probe must not authorize adoption.
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
-                nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockSharedNonblock).is_ok()
+                nix::fcntl::Flock::lock(_file, nix::fcntl::FlockArg::LockSharedNonblock).is_ok()
             }
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             {
                 false
             }
         };
+        let history_rows = get("history_rows")?.parse::<u64>().ok()?;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = (catalog_id, history_rows);
         Some(Self {
             status: CompactOpStatus {
                 op_id: unhex(get("op_id")?)?,
@@ -260,13 +297,17 @@ impl RunOp {
                 returned,
                 legacy,
             },
-            namespace: get("owner_pid_namespace").and_then(|v| v.parse().ok()),
-            catalog_id,
-            history_rows: get("history_rows")?.parse().ok()?,
-            installed,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            recovery: Recovery {
+                namespace: get("owner_pid_namespace").and_then(|v| v.parse().ok()),
+                catalog_id,
+                history_rows,
+                installed,
+            },
         })
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn busy(&self, owner_live: Option<OwnerLiveness>) -> bool {
         let s = &self.status;
         !s.returned
@@ -276,29 +317,10 @@ impl RunOp {
                         s.owner_pid,
                         s.owner_pid_start,
                         s.owner_pid_boot,
-                        self.namespace,
+                        self.recovery.namespace,
                     )
                 }))
     }
-}
-
-/// True when `<store>.compact-op` still names `op_id`.
-pub(crate) fn op_record_names(store: &Path, op_id: &[u8; 16]) -> bool {
-    RunOp::read(store).is_some_and(|recorded| recorded.status.op_id == *op_id)
-}
-
-/// Removes `<store>.compact-op` only while it still names `op_id`: a record
-/// another run wrote is never deleted. A record that names `op_id` and cannot
-/// be removed is the `Integrity` refusal a settle or abort reports.
-pub(crate) fn remove_op_record(store: &Path, op_id: &[u8; 16]) -> HistoryResult<()> {
-    if !op_record_names(store, op_id) {
-        return Ok(());
-    }
-    let path = op_path(store);
-    if std::fs::remove_file(&path).is_err() && std::fs::symlink_metadata(&path).is_ok() {
-        return Err(HistoryError::Integrity("compaction record"));
-    }
-    Ok(())
 }
 
 /// The operation a Store's `<store>.compact-op` records, as `store.status`
@@ -379,6 +401,7 @@ pub fn checked_compact_op_status(store: &Path) -> std::io::Result<Option<Compact
     Ok(RunOp::read_checked(store)?.map(|op| op.status))
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use layerfs_os::clock::now_ms;
 
 pub(crate) use layerfs_content::object::hex::hex;
@@ -398,91 +421,6 @@ pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 pub(crate) fn op_path(store: &Path) -> PathBuf {
     with_suffix(store, OP_SUFFIX)
-}
-
-/// The incomplete op record an op write leaves when it dies before its rename.
-pub(crate) fn op_temporary_path(store: &Path) -> PathBuf {
-    with_suffix(&op_path(store), ".tmp")
-}
-
-/// The namespace belongs to one Store filename in this directory and one
-/// catalog. Hash the raw name to keep path components short even on long or
-/// non-UTF-8 Store names. Fixed-size catalog ids separate the two inputs.
-fn scratch_prefix(store: &Path, catalog_id: &[u8]) -> String {
-    let name = store.file_name().unwrap_or_default();
-    let scope = blake3::Hasher::new()
-        .update(catalog_id)
-        .update(name.as_encoded_bytes())
-        .finalize();
-    format!(".lfs-rebuild-{}-", hex(&scope.as_bytes()[..16]))
-}
-
-fn scratch_name(rest: &str, only_op: Option<&str>) -> bool {
-    let Some((op, rest)) = rest.split_once('-') else {
-        return false;
-    };
-    let Some((nonce, tail)) = rest.split_once('.') else {
-        return false;
-    };
-    let id = |s: &str| s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-    let side = tail
-        .strip_prefix("db")
-        .or_else(|| tail.strip_prefix("visited"));
-    id(op)
-        && id(nonce)
-        && only_op.is_none_or(|want| want == op)
-        && side
-            .is_some_and(|s| matches!(s, "" | "-wal" | "-shm" | "-journal") || s.starts_with("-mj"))
-}
-
-/// One directory walk for legacy super-journals and this Store's scratch.
-/// Fail before callers unlink anything if the inventory is incomplete.
-pub(crate) fn artifact_paths(
-    store: &Path,
-    catalog_id: &[u8],
-    only_op: Option<&[u8; 16]>,
-) -> HistoryResult<(Vec<PathBuf>, Vec<PathBuf>)> {
-    let mut legacy: Vec<_> = ARTIFACT_SUFFIXES
-        .iter()
-        .map(|suffix| with_suffix(store, suffix))
-        .collect();
-    let mj = with_suffix(store, ".compact-mj");
-    let mj = mj.file_name().unwrap_or_default().as_encoded_bytes();
-    let prefix = scratch_prefix(store, catalog_id);
-    let op = only_op.map(|id| hex(id));
-    let mut scratch = Vec::new();
-    let parent = store
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    for entry in std::fs::read_dir(parent).map_err(io_error)? {
-        let entry = entry.map_err(io_error)?;
-        let name = entry.file_name();
-        if name.as_encoded_bytes().starts_with(mj) {
-            legacy.push(entry.path());
-        } else if name
-            .to_str()
-            .and_then(|s| s.strip_prefix(&prefix))
-            .is_some_and(|rest| scratch_name(rest, op.as_deref()))
-        {
-            scratch.push(entry.path());
-        }
-    }
-    scratch.sort_unstable();
-    Ok((legacy, scratch))
-}
-
-/// Keep both scratch files in the Store directory for the atomic rename.
-pub(crate) fn scratch_paths(
-    store: &Path,
-    catalog_id: &[u8],
-    op_id: &[u8; 16],
-    nonce: &[u8; 16],
-) -> (PathBuf, PathBuf) {
-    let prefix = scratch_prefix(store, catalog_id);
-    let stem = format!("{prefix}{}-{}", hex(op_id), hex(nonce));
-    let path = store.with_file_name(stem);
-    (path.with_extension("db"), path.with_extension("visited"))
 }
 
 pub(crate) fn sidecars(path: &Path) -> [PathBuf; 3] {
@@ -538,11 +476,12 @@ pub(crate) fn open_scratch(path: &Path) -> HistoryResult<Connection> {
 /// a reached failpoint connects to this Unix socket, writes one readiness
 /// byte and blocks until the harness SIGKILLs the process. Production callers
 /// never set it, so a failpoint keeps its in-process behaviour.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) const CRASH_GATE_ENV: &str = "LAYERFS_COMPACT_CRASH_GATE";
 
 /// Holds a reached failpoint until the test harness kills this process. The
 /// variable being absent is a no-op: the in-process stop applies.
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn crash_gate() -> HistoryResult<()> {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
@@ -561,6 +500,7 @@ pub(crate) fn crash_gate() -> HistoryResult<()> {
 /// A test-only crash stop: leaves the state a crash would leave without
 /// writing the marker again. `StopBeforeSeal` is no crash: at `BeforeSeal` it
 /// sets the run's own stop flag and the run goes on to its cooperative stop.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn stop_at(request: &CompactRequest, point: CompactFailpoint) -> HistoryResult<()> {
     if request.failpoint == Some(CompactFailpoint::StopBeforeSeal)
         && point == CompactFailpoint::BeforeSeal
@@ -573,7 +513,6 @@ pub(crate) fn stop_at(request: &CompactRequest, point: CompactFailpoint) -> Hist
     if request.failpoint != Some(point) {
         return Ok(());
     }
-    #[cfg(unix)]
     crash_gate()?;
     Err(HistoryError::UnknownOutcome)
 }

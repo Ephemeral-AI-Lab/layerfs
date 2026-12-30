@@ -11,9 +11,35 @@
 //! file. Nothing here changes a byte SQLite reads back: the sized region is a
 //! hole the load then fills, and [`trim`] cuts whatever the load did not reach.
 
-use super::types::io_error;
+use super::types::{db_error, io_error};
 use layerfs_history::error::HistoryResult;
+use rusqlite::{params, Connection};
 use std::fs::File;
+
+/// §7 step 2's large window for the attached sealed source. The session default
+/// is no mmap (`session/profile.rs:86-87`), so the bulk copy would page the old
+/// file through the 2 MiB pager cache; a 256 MiB window maps the ordered pack
+/// and location reads instead.
+pub const SRC_MMAP_BYTES: i64 = 268_435_456;
+
+/// Apply §7 step 2's source window and return the size SQLite applied (a build
+/// may cap it). The caller attaches the sealed file as `src` first.
+pub fn source_mmap(connection: &Connection) -> HistoryResult<i64> {
+    connection
+        .execute_batch(&format!("PRAGMA src.mmap_size={SRC_MMAP_BYTES};"))
+        .map_err(db_error)?;
+    connection
+        .query_row("PRAGMA src.mmap_size", params![], |row| row.get(0))
+        .map_err(db_error)
+}
+
+/// §11 peak temporary bytes for a rebuild: the fresh Store and the `visited`
+/// scratch. The fresh path stages no whole-Store copy, writes no prune
+/// journal and opens no rewrite temp database, so it has no other artifact to
+/// count.
+pub fn peak_temp_bytes(target_bytes: u64, visited_bytes: u64) -> u64 {
+    target_bytes.saturating_add(visited_bytes)
+}
 
 /// Sizes the fresh file to `bytes` before the bulk load, and on macOS asks
 /// APFS for that much space in one allocation.

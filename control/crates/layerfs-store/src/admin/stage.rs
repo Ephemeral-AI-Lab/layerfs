@@ -21,14 +21,14 @@
 //! Every other process, and every other point, passes straight through.
 
 /// Without `store-fault`: nothing at all.
-#[cfg(not(feature = "store-fault"))]
+#[cfg(all(unix, not(feature = "store-fault")))]
 macro_rules! stage {
     ($call:literal, $point:literal, $stopped:expr) => {};
     (when $cond:expr, $call:literal, $point:literal, $stopped:expr) => {};
 }
 
 /// With `store-fault`: [`gate::reach`] at the named point.
-#[cfg(feature = "store-fault")]
+#[cfg(all(unix, feature = "store-fault"))]
 macro_rules! stage {
     ($call:literal, $point:literal, $stopped:expr) => {
         $crate::admin::stage::gate::reach(concat!($call, ":", $point), &|| $stopped)
@@ -39,6 +39,7 @@ macro_rules! stage {
         }
     };
 }
+#[cfg(unix)]
 pub(crate) use stage;
 
 #[cfg(all(unix, not(feature = "store-fault")))]

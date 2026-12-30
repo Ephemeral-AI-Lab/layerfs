@@ -2,34 +2,15 @@
 
 use crate::backend::sqlite::session::rows;
 use layerfs_history::error::HistoryError;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use layerfs_storage::port::PersistenceError;
 
 /// The durable admission and receipt marker beside the SQLite Store.
 pub(crate) const OP_SUFFIX: &str = ".compact-op";
 
-/// The legacy fresh rebuild suffix, kept for legacy settlement and the
-/// unrecorded-stray refusal only; new runs build a per-run `.lfs-rebuild-*.db`.
-pub(crate) const COMPACT_SUFFIX: &str = ".compact";
-
-/// The legacy visited scratch suffix, for legacy settlement and stray refusal.
-pub(crate) const VISITED_SUFFIX: &str = ".compact-visited";
-
-/// The legacy fixed SQLite artifact suffixes, without the variable `-mj*`
-/// journals: the legacy staged file and visited names plus `.compact-op.tmp`.
-/// The temporary marker is still written. The other fixed names are only
-/// used to settle legacy records or refuse unrecorded strays.
-pub(crate) const ARTIFACT_SUFFIXES: [&str; 7] = [
-    COMPACT_SUFFIX,
-    ".compact-journal",
-    ".compact-wal",
-    ".compact-shm",
-    VISITED_SUFFIX,
-    ".compact-visited-journal",
-    ".compact-op.tmp",
-];
-
 /// The mark tuple a compaction records before its first checkpoint (§8 Phase M
 /// on PostgreSQL; the same first-statement tuple in the SQLite sidecar here).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct MarkTuple {
     pub(crate) catalog_id: Vec<u8>,
@@ -64,6 +45,7 @@ pub fn db_error(error: rusqlite::Error) -> HistoryError {
     rows::error(error).into()
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn seal_error(error: PersistenceError) -> HistoryError {
     match error {
         PersistenceError::Busy => HistoryError::Busy,

@@ -105,6 +105,7 @@ fn upstream(url: &str) -> String {
     let config: postgres::Config = url.parse().expect("LAYERFS_TEST_POSTGRES_URL");
     let host = match config.get_hosts().first().expect("a host") {
         postgres::config::Host::Tcp(host) => host.clone(),
+        #[cfg(unix)]
         other => panic!("the proxy needs a TCP host, not {other:?}"),
     };
     let port = config.get_ports().first().copied().unwrap_or(5432);

@@ -15,6 +15,7 @@ use client::Client;
 use fixture::seed;
 use layerfs_daemon::application::windows::{BUILD_MARKER, SETUP_LIMIT};
 use layerfs_protocol::daemon::DaemonBuild;
+use layerfs_protocol::provision::daemon_setup::DaemonSetup;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -23,6 +24,10 @@ use std::{
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
+
+fn postgres_setup(url: &str, schema: &str, dir: &Path) -> DaemonSetup {
+    fixture::setup_store(fixture::postgres(url, schema), dir).0
+}
 
 fn check_build(exe: &Path, build: &DaemonBuild) {
     let image = std::fs::read(exe).unwrap();
@@ -124,7 +129,7 @@ fn a_missing_or_uninstalled_store_does_not_acquire_an_overlay() {
         assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
         assert_eq!(fs::read_dir(&temp).unwrap().count(), 1);
     };
-    let mut pg = fixture::setup("host=127.0.0.1", "never", &state).0;
+    let mut pg = postgres_setup("host=127.0.0.1", "never", &state);
     pg.idle_exit = Some(layerfs_protocol::provision::daemon_setup::IdleExit {
         after_ms: 1000,
         guard: temp.join("wrong").to_str().unwrap().into(),
@@ -221,7 +226,7 @@ fn private_stream_is_the_only_mode_and_errors_are_redacted() {
     fs::create_dir(&dir).unwrap();
     let input = dir.join("pre-existing");
     fs::write(&input, b"owned").unwrap();
-    let (setup, _, _) = fixture::setup("host=127.0.0.1 password=never-print", "unused", &dir);
+    let setup = postgres_setup("host=127.0.0.1 password=never-print", "unused", &dir);
     refused(
         &[START],
         setup.encode().unwrap(),

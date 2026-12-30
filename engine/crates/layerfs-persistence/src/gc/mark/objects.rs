@@ -21,6 +21,7 @@
 //! ordinals are listed, when a caller wants them, by reading them once more.
 pub(super) use super::history::{self, KeptHistory};
 pub(super) use crate::backend::seam::Param;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) use crate::backend::sqlite::session::transaction::Completion;
 pub(super) use crate::history::provider::HistoryProvider;
 pub(super) use crate::history::statement::rows::cell;
@@ -28,6 +29,7 @@ pub(super) use crate::history::statement::transaction::Transaction;
 pub(super) use layerfs_content::inode_leaf::INODE_VALUE_BYTES;
 pub(super) use layerfs_content::{ObjectId, ObjectRole};
 pub(super) use layerfs_history::error::{HistoryError, HistoryResult};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) use layerfs_history::records::GcIntent;
 pub(super) use layerfs_storage::{
     encoding::{delta::edge::RecordDirectory, PackAcquisition, PackUnit},
@@ -286,6 +288,7 @@ impl HistoryProvider {
     /// locators, the nodes stay in `kept_node`, and no copy of either is
     /// held. Nor are the partly dead packs listed: a rebuild reads them as
     /// a stream ([`KeptObjects::each_partly_dead`]).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn mark_for_compaction(
         &self,
         scratch: &Path,

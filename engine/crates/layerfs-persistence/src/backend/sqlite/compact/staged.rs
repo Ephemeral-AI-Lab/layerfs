@@ -29,8 +29,6 @@
 //! every `(group, record)` named once, none left unnamed and none beyond.
 //! The pass holds one pack body and one pack's group counts at a time.
 
-use super::repack::read;
-use super::repack::Rewritten;
 use super::types::db_error;
 use crate::history::spill::Item;
 use crate::history::spill::Merge;
@@ -39,11 +37,95 @@ use crate::history::spill::Space;
 use layerfs_history::error::HistoryError;
 use layerfs_history::error::HistoryResult;
 use layerfs_storage::encoding::DecompressionWorkspace;
+use layerfs_storage::pack::layout;
 use layerfs_storage::pack::repack::record_counts;
+use layerfs_storage::port::ObjectKey;
 use rusqlite::params;
 use rusqlite::Connection;
 use std::cmp::Ordering;
 use std::sync::Arc;
+
+/// One pack this rebuild wrote again, as the build computed it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Rewritten {
+    /// The pack's id, unchanged by the rewrite.
+    pub pack_id: i64,
+    /// The SHA-256 of the new pack bytes.
+    pub digest: [u8; 32],
+    /// Their length.
+    pub length: u64,
+    /// The records the new pack holds.
+    pub records: u64,
+}
+
+/// One stored pack row with its complete body.
+pub(super) struct Source {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) domain: i64,
+    pub(super) digest: Vec<u8>,
+    pub(super) body: Vec<u8>,
+}
+
+/// Reads one pack whole from `schema` (`src`, the sealed Store, or `main`, a
+/// staged file) and checks it against the length and SHA-256 its row records.
+/// `None` is a pack whose stored bytes are not the ones its row describes.
+pub(super) fn read(
+    connection: &Connection,
+    schema: &str,
+    pack_id: i64,
+    units: bool,
+) -> HistoryResult<Option<Source>> {
+    let column = if units { "control" } else { "body" };
+    let (_domain, digest, length, mut body): (i64, Vec<u8>, i64, Vec<u8>) = connection
+        .prepare_cached(&format!(
+            "SELECT domain,digest,length,{column} FROM {schema}.pack WHERE pack_id=?1"
+        ))
+        .map_err(db_error)?
+        .query_row(params![pack_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .map_err(db_error)?;
+    if units {
+        let mut statement = connection
+            .prepare_cached(&format!(
+                "SELECT group_number,offset,body FROM {schema}.pack_unit WHERE pack_id=?1 \
+ORDER BY group_number"
+            ))
+            .map_err(db_error)?;
+        let mut rows = statement.query(params![pack_id]).map_err(db_error)?;
+        let mut expected = 0i64;
+        while let Some(row) = rows.next().map_err(db_error)? {
+            let group: i64 = row.get(0).map_err(db_error)?;
+            let offset: i64 = row.get(1).map_err(db_error)?;
+            let unit = row.get_ref(2).map_err(db_error)?;
+            let Ok(unit) = unit.as_blob() else {
+                return Ok(None);
+            };
+            if group != expected || usize::try_from(offset).ok() != Some(body.len()) {
+                return Ok(None);
+            }
+            body.extend_from_slice(unit);
+            expected += 1;
+        }
+    }
+    if usize::try_from(length).ok() != Some(body.len())
+        || ObjectKey::for_bytes(&body).as_bytes().as_slice() != digest.as_slice()
+    {
+        return Ok(None);
+    }
+    // A row may hold more bytes than the pack declares; the pack is what its
+    // own control area says it is.
+    let Ok(used) = layout::declared_length(&body) else {
+        return Ok(None);
+    };
+    body.truncate(used);
+    Ok(Some(Source {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        domain: _domain,
+        digest,
+        body,
+    }))
+}
 
 /// Bytes of locators held in memory: 524,288 of them.
 const HELD_BYTES: usize = 8 * 1024 * 1024;

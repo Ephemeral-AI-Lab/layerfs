@@ -2,7 +2,7 @@
 //! the exact schema, the open-time validation and the touched pages.
 use super::frozen::{self, Row};
 use super::step::error;
-use crate::backend::sqlite::compact::verify::{file_heads_digest, TUPLE_SQL};
+use crate::backend::sqlite::compact::source::{file_heads_digest, TUPLE_SQL};
 use crate::backend::sqlite::schema;
 use crate::upgrade::UpgradeError;
 use crate::{SqliteAcquisitionSchema, SqlitePackLayout};

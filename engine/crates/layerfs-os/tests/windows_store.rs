@@ -94,7 +94,7 @@ fn local_store_files() {
 #[test]
 #[ignore = "private local NTFS fixture and a test child"]
 fn writer_ownership() {
-    let dir = root();
+    let dir = root().join("writer");
     let path = dir.join("lane");
     let observed = dir.join("observed");
     const ROLE: &str = "LAYERFS_TEST_STORE_CONTENDER";
@@ -106,8 +106,14 @@ fn writer_ownership() {
         assert!(mine.release().is_ok());
         return;
     }
+    fs::create_dir(&dir).unwrap();
     fs::File::create_new(&path).unwrap();
+    let original = identity(&path).unwrap();
     let mine = acquire(&path);
+    // The writer alone pins the admitted file and its directory.
+    assert!(fs::rename(&path, dir.join("other-file")).is_err());
+    assert!(fs::rename(&dir, dir.with_file_name("other-dir")).is_err());
+    assert_eq!(identity(&path).unwrap(), original);
     assert!(Store::open(&path).unwrap().writer(false).unwrap().is_none());
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
@@ -140,6 +146,7 @@ fn writer_ownership() {
     assert!(blocked && release.is_ok() && exit.success());
     let final_lock = Store::open(&path).unwrap().writer(false).unwrap().unwrap();
     assert!(final_lock.release().is_ok());
-    assert_eq!(fs::metadata(path).unwrap().len(), 0);
+    assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+    assert_eq!(identity(&path).unwrap(), original);
     println!("CHECK NTFS separate handles and child exclusion, release and reacquisition, no file growth");
 }

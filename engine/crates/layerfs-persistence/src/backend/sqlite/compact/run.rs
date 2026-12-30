@@ -1,30 +1,42 @@
 //! `SqliteHandles` compaction: the §7 orchestration (mark, build, verify, install).
 
-use super::build::{build, live_page_metrics, BuildInput};
-use super::install::{
-    abort_before_install, abort_run, install_fence, prepare_target, prepare_working_rows, settle,
-    settle_leftover, sidecar_present, sync_directory,
-};
-use super::lengths::PackLengths;
-use super::op::{now_ms, remove_op_record, scratch_paths, stop_at, InstalledReport};
-use super::receipt::receipt;
-use super::staged::StagedLocators;
-use super::types::{io_error, seal_error};
-use super::verify::{live_tuple, sealed_state, verify, VerifyInput};
-use crate::backend::seam::Param;
-use crate::gc::compact::{
-    CompactFailpoint, CompactKeptWaste, CompactPath, CompactReceipt, CompactRequest, CompactResidue,
-};
-use crate::gc::metrics::{CompactPhase, RunMetrics};
+use crate::gc::compact::{CompactReceipt, CompactRequest};
+use crate::gc::metrics::RunMetrics;
 use crate::SqliteHandles;
 use layerfs_history::error::{HistoryError, HistoryResult};
-use layerfs_history::records::{GcIntent, GcIntentKind, GcScopeKind};
-use std::sync::Arc;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use {
+    super::{
+        artifacts::{remove_op_record, scratch_paths},
+        build::{build, live_page_metrics, BuildInput},
+        install::{
+            abort_before_install, abort_run, install_fence, prepare_target, prepare_working_rows,
+            settle, settle_leftover, sidecar_present, sync_directory,
+        },
+        lengths::PackLengths,
+        op::{now_ms, stop_at, InstalledReport},
+        receipt::receipt,
+        staged::StagedLocators,
+        types::{io_error, seal_error},
+        verify::{live_tuple, sealed_state, verify, VerifyInput},
+    },
+    crate::{
+        backend::seam::Param,
+        gc::{
+            compact::{CompactFailpoint, CompactKeptWaste, CompactPath, CompactResidue},
+            metrics::CompactPhase,
+        },
+    },
+    layerfs_history::records::{GcIntent, GcIntentKind, GcScopeKind},
+    std::sync::Arc,
+};
 
 /// The history statement that reads the stored lengths of the packs after
 /// one pack, a bounded piece of them.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const PACK_LENGTHS: &str = "gc_pack_lengths";
 /// Packs one piece reads.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const PACK_LENGTH_ROWS: i64 = 4096;
 
 impl SqliteHandles {
@@ -82,7 +94,7 @@ impl SqliteHandles {
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (request, metrics);
-            return Err(HistoryError::Unsupported("SQLite Store compaction"));
+            Err(HistoryError::Unsupported("SQLite Store compaction"))
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {

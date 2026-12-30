@@ -3,7 +3,7 @@
 //! this export. No Windows drive mapping or kernel Ready receipt is inferred.
 use super::{
     export::{prepare_root, Stop},
-    helper::export_path,
+    mounter::export_path,
 };
 use crate::store::BoundWorkspace;
 use crate::workspace::Success;

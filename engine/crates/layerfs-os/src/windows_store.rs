@@ -268,7 +268,8 @@ impl Store {
     pub fn writer(self, wait: bool) -> io::Result<Option<Writer>> {
         match native::lane(&self.file, native::Action::Acquire { wait }) {
             Ok(()) => Ok(Some(Writer {
-                store: self,
+                _parent: self.parent,
+                file: self.file,
                 held: true,
             })),
             Err(e) if !wait && e.raw_os_error() == Some(33) => Ok(None), // ERROR_LOCK_VIOLATION
@@ -329,7 +330,10 @@ pub fn identity(path: &Path) -> io::Result<FileId> {
 
 /// An exclusive cooperative byte lock, unrelated to SQLite's own locks.
 pub struct Writer {
-    store: Store,
+    // Pin the same directory chain and locked file through release. The
+    // admission path and identity have already been checked.
+    _parent: Directory,
+    file: File,
     held: bool,
 }
 
@@ -337,7 +341,7 @@ impl Writer {
     /// Return the same handle on failure so its owner can quarantine it.
     pub fn release(mut self) -> Result<(), Self> {
         self.held = false;
-        if native::lane(&self.store.file, native::Action::Release).is_err() {
+        if native::lane(&self.file, native::Action::Release).is_err() {
             Err(self)
         } else {
             Ok(())
@@ -347,7 +351,7 @@ impl Writer {
 impl Drop for Writer {
     fn drop(&mut self) {
         if self.held {
-            let _ = native::lane(&self.store.file, native::Action::Release);
+            let _ = native::lane(&self.file, native::Action::Release);
         }
     }
 }

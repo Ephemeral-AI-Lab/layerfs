@@ -1,8 +1,8 @@
 //! Exercise the installed protocol with the real Windows service executable.
 //! Each generation has its own setup, authentication keys and overlay folder.
 use super::{
-    fixture::{getport, launch, setup, Process},
-    seed, Client,
+    fixture::{getport, launch, Process},
+    postgres_setup, seed, Client,
 };
 use layerfs_history::{BranchId, CommitOutcome, WorkspaceId};
 use layerfs_persistence::PostgresSelection;
@@ -335,7 +335,7 @@ fn case_aliases_of_the_overlay_are_not_separate_mount_homes() {
     // A non-empty fixture also stops the old code before opening a Store.
     let file = dir.join("sentinel");
     fs::write(&file, b"keep").unwrap();
-    let (mut config, _, _) = setup("host=127.0.0.1 dbname=test", "unused", &dir);
+    let mut config = postgres_setup("host=127.0.0.1 dbname=test", "unused", &dir);
     let alias = dir.with_file_name(name.to_lowercase());
     for home in [
         &alias,
@@ -356,7 +356,7 @@ fn case_aliases_of_the_overlay_are_not_separate_mount_homes() {
 fn foreground_rejects_non_loopback_before_acquiring_directories() {
     let dir = std::env::temp_dir().join(format!("win-nfs-{}-reject", std::process::id()));
     fs::create_dir(&dir).unwrap();
-    let (mut config, _, _) = setup("host=127.0.0.1 dbname=test", "unused", &dir);
+    let mut config = postgres_setup("host=127.0.0.1 dbname=test", "unused", &dir);
     config.listen = "0.0.0.0:0".into();
     let mut child = Process::start(&test_daemon());
     child.input(&config.encode().unwrap());

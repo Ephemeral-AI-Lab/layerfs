@@ -177,6 +177,7 @@ use layerfs_content::object::hex::hex as hex16;
 
 /// This process's PID-namespace inode, when the platform names one. A pid is
 /// only meaningful inside the namespace that wrote it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use layerfs_os::process::pid_namespace;
 
 /// The owner evidence every intent records: this process (`pid` and its start

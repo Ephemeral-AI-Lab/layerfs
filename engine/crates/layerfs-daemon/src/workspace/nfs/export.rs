@@ -27,7 +27,7 @@
 //!   A helper that failed or ran out of time is judged by the host's mount
 //!   table, never by the mount itself: only a mount Attach saw listed there,
 //!   and only an ordinary (not lazy) helper, can be known gone
-//!   (`export_helper::listed`, `Helper::lazy`).
+//!   (`mounter::listed`, `Helper::lazy`).
 //!   A helper that outlives its KILL goes to the retained queue, whose one
 //!   background thread polls it (no call waits for it).
 //! - A call that panics fences its export (`layerfs_nfs::Server::fenced`):
@@ -41,7 +41,7 @@ use super::{
         teardown::forced::STILL_MOUNTED,
         Failure, Service, Success,
     },
-    helper::{export_path, listed, mounted_under, Address, Helpers, Ran},
+    mounter::{export_path, listed, mounted_under, Address, Helpers, Ran},
 };
 use crate::workspace::registry::Work;
 use layerfs_nfs::{ExportConfig, Server};
@@ -63,7 +63,7 @@ use std::{
 /// `rsize`/`wsize` it asks the host client to mount with. One source: the
 /// receipt, the mount options and FSINFO cannot drift apart.
 const WINDOW: u32 = layerfs_nfs::TRANSFER_WINDOW;
-pub use super::helper::{Helper, HELPER_WAIT, REAP_WAIT};
+pub use super::mounter::{Helper, HELPER_WAIT, REAP_WAIT};
 
 /// How long a detached export's unmount waits for its threads before the
 /// rest of its teardown moves to the background (`layerfs-retire`).
@@ -509,19 +509,21 @@ impl Service {
         };
         let directory_text = &exported.ready.directory;
         let address = Address::of(&exported.server);
-        match serving
+        let ran = serving
             .helpers
-            .run(&config.mounter.mount, &address, directory_text)
-        {
-            Ran::Done => {
+            .run(&config.mounter.mount, &address, directory_text);
+        if let Ran::Interrupted(detail, _) = ran {
+            return Err(Stop::Broken(
+                Kernel::Exported(Arc::new(exported)),
+                Failure::kernel(ControlCode::Unknown, "attach:mount", detail),
+            ));
+        }
+        match ran.into_result() {
+            Ok(()) => {
                 exported.tracked = Some(serving.is_mounted(directory_text).unwrap_or(false));
                 Ok(exported)
             }
-            Ran::Interrupted(detail, _) => Err(Stop::Broken(
-                Kernel::Exported(Arc::new(exported)),
-                Failure::kernel(ControlCode::Unknown, "attach:mount", detail),
-            )),
-            Ran::Busy(detail) | Ran::Failed(detail) | Ran::Signaled(detail) => {
+            Err(detail) => {
                 exported.server.stop();
                 remove(&directory);
                 drop(std::fs::remove_dir(serving.spill_root()));
@@ -744,12 +746,9 @@ impl Service {
     /// and it is never resent (#1242).
     fn still_mounted(&self, token: WorkspaceToken, commit: CommitKnowledge, ran: Ran) -> Failure {
         let retry = ran.answered();
-        let detail = match ran {
-            Ran::Busy(detail)
-            | Ran::Failed(detail)
-            | Ran::Signaled(detail)
-            | Ran::Interrupted(detail, _) => format!("forced client unmount: {detail}"),
-            Ran::Done => unreachable!("a detach that was established"),
+        let detail = match ran.into_result() {
+            Err(detail) => format!("forced client unmount: {detail}"),
+            Ok(()) => unreachable!("a detach that was established"),
         };
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(value) = bound_mut(&mut entries, token) {

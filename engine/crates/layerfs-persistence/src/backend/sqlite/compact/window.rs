@@ -20,12 +20,11 @@
 //! run's [`super::lengths::PackLengths`]) and a window is used as soon as it
 //! is cut.
 
-use super::types::io_error;
 use crate::Sequence;
 use layerfs_history::error::HistoryError;
 use layerfs_history::error::HistoryResult;
-use std::fs::File;
-use std::path::Path;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use {super::types::io_error, std::fs::File, std::path::Path};
 
 /// Retained payload bytes one window copies before the next read-ahead.
 pub const WINDOW_BYTES: u64 = 64 * 1024 * 1024;
@@ -154,6 +153,7 @@ fn closed(window: Window, end: u64, slack: u64) -> Window {
 /// through. The file (the sealed Store, or the fresh file under verification)
 /// is read `immutable=1`, so SQLite holds no lock on it that closing this
 /// descriptor could drop.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) struct ReadAhead {
     file: File,
     length: u64,
@@ -161,6 +161,7 @@ pub(crate) struct ReadAhead {
     asked: u64,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl ReadAhead {
     pub(crate) fn open(path: &Path) -> HistoryResult<Self> {
         let file = File::open(path).map_err(io_error)?;
@@ -237,6 +238,3 @@ fn advise(file: &File, start: u64, end: u64) {
         offset += count;
     }
 }
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn advise(_file: &File, _start: u64, _end: u64) {}

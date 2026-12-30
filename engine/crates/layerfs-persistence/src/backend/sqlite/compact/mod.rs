@@ -30,28 +30,35 @@
 //! packs and their locators), [`install`], [`receipt`] and [`run`] (the
 //! orchestration on `SqliteHandles`).
 
+// Only Linux and macOS install a replacement SQLite file. Keep the
+// shared pack readers, status decoder and upgrade checks on every host.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod artifacts;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod build;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod install;
 mod lengths;
 mod op;
 mod receipt;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod repack;
 mod run;
+pub(crate) mod source;
 mod space;
 mod staged;
 mod types;
 mod values;
-pub(crate) mod verify;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod verify;
 pub(crate) mod visit;
 mod window;
 
-pub use build::{peak_temp_bytes, source_mmap, SRC_MMAP_BYTES};
 pub use lengths::PackLengths;
 pub use op::{checked_compact_op_status, compact_op_status, CompactOpStatus};
 pub use receipt::receipt;
-pub use repack::Rewritten;
-pub use space::{reserve, trim};
-pub use staged::{PackScan, StagedLocators};
+pub use space::{peak_temp_bytes, reserve, source_mmap, trim, SRC_MMAP_BYTES};
+pub use staged::{PackScan, Rewritten, StagedLocators};
 pub use types::{db_error, io_error};
 pub use values::verify as verify_inode_blocks;
 pub use window::{staged_windows, windows, Window, GAP_BYTES, WINDOW_BYTES};

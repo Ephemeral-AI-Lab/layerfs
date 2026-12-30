@@ -64,11 +64,13 @@ pub fn save(home: &Path, store: &str, password: &str) -> Result<()> {
 
 /// Store `store`'s saved login as kept, whole, to put back with
 /// [`put_back`]; `None` when there is none. No `Debug` reaches it.
+#[cfg(unix)]
 pub(crate) fn kept(home: &Path, store: &str) -> Result<Option<SdkValue>> {
     read_secret(home, KIND, store)
 }
 
 /// Puts back what [`kept`] read: that login, or none.
+#[cfg(unix)]
 pub(crate) fn put_back(home: &Path, store: &str, kept: Option<&SdkValue>) -> Result<()> {
     match kept {
         Some(value) => save_secret(home, KIND, store, value),
@@ -125,6 +127,7 @@ pub(crate) fn saved(record: &StoreRecord) -> Result<Saved> {
 /// The record's own address with its user and `password`, a login a caller
 /// resolved and sent with one request (#819 P-B): what a host worker dials.
 /// The worker reads no password itself.
+#[cfg(unix)]
 pub(crate) fn dial_sent(record: &StoreRecord, password: &str) -> Result<String> {
     let url = crate::admin::record::store::required(record.text("url").map(str::to_owned), "url")?;
     let user =
