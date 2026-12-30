@@ -1,15 +1,23 @@
 import contextlib
 import io
 import json
+import re
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_tests  # noqa: E402
+
+
+def alone(key):
+    return run_tests.ci_tests.among(key, run_tests.ALONE)
+
 
 # Answers as a Rust test program does: `--exact <name>` runs one test.
 PROGRAM = """#!/bin/sh
@@ -29,17 +37,21 @@ case "$2" in
     [ "$2" = leaves ] || sleep 30
     echo "test result: ok. 1 passed; 0 failed" ;;
   place) echo "url=$LAYERFS_TEST_POSTGRES_URL"; echo "1 passed"; exit 1 ;;
+  sweeps)
+    if [ "$LAYERFS_TEST_ALL_STEPS" = 1 ]; then echo "test sweeps ... STEPS kill: all 41"
+    else echo "test sweeps ... STEPS kill: 9 of 41, 32 left out; --all-steps"; echo "STEPS drop: 3 of 11, 8 left out; --all-steps"; fi
+    echo "test result: ok. 1 passed; 0 failed" ;;
 esac
 """
 
 
 class OneProcessForEachTest(unittest.TestCase):
-    def run_all(self, *names, jobs=2, limit=120):
+    def run_all(self, *names, jobs=2, limit=120, all_steps=False):
         with tempfile.TemporaryDirectory() as folder:
             program = Path(folder) / "program"
             program.write_text(PROGRAM)
             program.chmod(0o755)
-            runner = run_tests.Runner({("p", "b"): (Path(folder), str(program))}, jobs, False, False)
+            runner = run_tests.Runner({("p", "b"): (Path(folder), str(program))}, jobs, all_steps=all_steps)
             said = io.StringIO()
             python = mock.patch.dict("os.environ", PYTHON=sys.executable)
             with contextlib.redirect_stdout(said), python, mock.patch.object(run_tests, "LIMIT", limit):
@@ -50,13 +62,13 @@ class OneProcessForEachTest(unittest.TestCase):
         runner, said = self.run_all("good", "bad", "absent", "skips")
         self.assertEqual(runner.passed, 1)
         self.assertEqual({key[2] for key in runner.failed}, {"bad", "absent"})
-        self.assertEqual(runner.skipped, [(("p", "b", "skips"), "NOT_RUN: no server")])
+        self.assertEqual(runner.missing, [(("p", "b", "skips"), "NOT_RUN: no server")])
         self.assertIn("left 1 right 2", said)
 
     def verdict(self, *names, may_be_empty=False, **more):
         runner, _ = self.run_all(*names, **more)
-        code, missing = run_tests.verdict(runner, 0, names, may_be_empty)
-        return run_tests.VERDICT[code], [(key[2], why) for key, why in missing]
+        code = run_tests.verdict(runner, 0, may_be_empty)
+        return run_tests.VERDICT[code], [(key[2], why) for key, why in runner.missing]
 
     def test_only_a_run_that_missed_nothing_required_passes(self):
         self.assertEqual(self.verdict("good"), ("PASS", []))
@@ -71,9 +83,10 @@ class OneProcessForEachTest(unittest.TestCase):
 
     def test_a_missing_fault_switch_is_an_excuse_only_where_none_is_built(self):
         why = "NOT_RUN: the worker was built without layerfs-api/worker-fault"
-        self.assertEqual((run_tests.outside(why), run_tests.outside(why, True)), (run_tests.FAULT, None))
-        self.assertIsNone(run_tests.outside("NOT_RUN: not root"))
-        self.assertIsNone(run_tests.outside("NOT_RUN: LAYERFS_TEST_POSTGRES_URL is unset"))
+        self.assertIn("--fault", run_tests.elsewhere(why))
+        for required in ("NOT_RUN: not root", "NOT_RUN: LAYERFS_TEST_POSTGRES_URL is unset"):
+            self.assertIsNone(run_tests.elsewhere(required))
+        self.assertIsNone(run_tests.elsewhere(why, True))
 
     def test_a_run_without_a_test_does_not_pass(self):
         self.assertEqual(self.verdict()[0], "INCOMPLETE")
@@ -81,11 +94,10 @@ class OneProcessForEachTest(unittest.TestCase):
         self.assertEqual(self.verdict(may_be_empty=True)[0], "PASS")
 
     def test_a_program_that_does_not_start_leaves_the_run_incomplete(self):
-        runner = run_tests.Runner({("p", "b"): (Path("/"), "/no/such/program")}, 1, False, False)
+        runner = run_tests.Runner({("p", "b"): (Path("/"), "/no/such/program")}, 1)
         runner.run([("p", "b", "x"), ("p", "b", "y")])
-        code, missing = run_tests.verdict(runner, 0, [1], False)
-        self.assertEqual((code, len(missing)), (run_tests.INCOMPLETE, 2))
-        self.assertIn("could not start", missing[0][1])
+        self.assertEqual((run_tests.verdict(runner, 0), len(runner.missing)), (run_tests.INCOMPLETE, 2))
+        self.assertIn("could not start", runner.missing[0][1])
 
     def test_a_test_past_the_limit_is_stopped_and_fails(self):
         runner, said = self.run_all("slow", limit=0.3)
@@ -101,10 +113,154 @@ class OneProcessForEachTest(unittest.TestCase):
         self.assertEqual((hangs.passed, [key[2] for key in hangs.failed]), (0, ["leaves_and_hangs"]))
         self.assertLess(max(*ends.took.values(), *hangs.took.values()), 60)
 
+    def test_one_switch_reaches_every_test_and_the_steps_left_out_are_counted(self):
+        runner, _ = self.run_all("sweeps", "good")
+        self.assertEqual((runner.passed, list(runner.not_run.values())), (2, [40]))
+        runner, _ = self.run_all("sweeps", "good", all_steps=True)
+        self.assertEqual((runner.passed, runner.not_run), (2, {}))
+
+    def test_the_variable_of_one_program_is_refused_not_ignored(self):
+        argv = mock.patch.object(sys, "argv", ["run_tests.py", "default"])
+        with argv, mock.patch.dict("os.environ", {run_tests.ci_tests.ALL_STEPS: "1"}):
+            with self.assertRaisesRegex(SystemExit, "here it is `--all-steps`"):
+                run_tests.options()
+
     def test_each_worker_has_its_own_database(self):
         with mock.patch.dict("os.environ", LAYERFS_TEST_POSTGRES_URL="host=x dbname=DBNAME"):
             _, said = self.run_all("place", jobs=1)
         self.assertIn("url=host=x dbname=lfs_test_0", said)
+
+
+class WorkersFromTheMachine(unittest.TestCase):
+    def machine(self, cpus=16, free=64, group="", **files):
+        """A `/` with `free` GiB available, whose cgroup `group` has `files`."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name)
+        own = root / "sys/fs/cgroup" / group
+        own.mkdir(parents=True)
+        (root / "proc/self").mkdir(parents=True)
+        (root / "proc/meminfo").write_text(
+            f"MemTotal: 99999999 kB\nMemFree: 5 kB\nMemAvailable:   {int(free * 2**20)} kB\n"
+        )
+        (root / "proc/self/cgroup").write_text(f"0::/{group}\n")
+        for name, text in files.items():
+            (own / name.replace("_", ".", 1)).write_text(text)
+        allowed = mock.patch.object(run_tests.os, "sched_getaffinity", return_value=set(range(cpus)), create=True)
+        with allowed:
+            return run_tests.workers(root), run_tests.free_memory(root)
+
+    def test_the_cpus_and_the_limit_decide_and_the_line_says_so(self):
+        self.assertEqual(self.machine()[0], (12, "up to 12 tests at once: 16 CPUs, limit 12"))
+        self.assertEqual(self.machine(cpus=3)[0], (3, "up to 3 tests at once: 3 CPUs, limit 12"))
+        self.assertEqual(self.machine(cpu_max="50000 100000\n")[0][0], 1)
+
+    def test_a_container_s_limits_count_and_pages_it_can_give_back_do_not(self):
+        gib = 2**30
+        files = {
+            "memory_max": f"{4 * gib}\n",
+            "memory_current": f"{3 * gib}\n",
+            "memory_stat": f"anon 5\ninactive_file {gib}\nactive_file {gib}\n",
+        }
+        (jobs, _), free = self.machine(**files, cpu_max="250000 100000\n")
+        self.assertEqual((jobs, free), (2, 3.0))
+        self.assertEqual(self.machine(free=1, **files)[1], 1.0, "the machine has less than the limit leaves")
+        none = {"memory_max": "max\n", "memory_current": "9\n", "cpu_max": "max 100000\n"}
+        self.assertEqual(self.machine(**none), ((12, "up to 12 tests at once: 16 CPUs, limit 12"), 64.0))
+
+    def test_a_limit_of_a_group_around_this_one_counts(self):
+        self.assertEqual(self.machine(group="outer", cpu_max="200000 100000\n")[0][0], 2)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name)
+        (root / "sys/fs/cgroup/outer/inner").mkdir(parents=True)
+        (root / "sys/fs/cgroup/outer/cpu.max").write_text("100000 100000\n")
+        (root / "proc/self").mkdir(parents=True)
+        (root / "proc/self/cgroup").write_text("0::/outer/inner\n")
+        self.assertEqual(run_tests.cpus(root), 1)
+
+    def test_without_a_linux_kernel_memory_is_not_known_and_holds_nothing_back(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.assertIsNone(run_tests.free_memory(Path(root)))
+            self.assertEqual(run_tests.workers(Path(root))[0], min(12, int(run_tests.cpus(Path(root)))))
+
+    def test_a_new_test_waits_for_memory_but_never_the_only_one(self):
+        runner = run_tests.Runner({}, 2)
+        room = [0.5]
+        taken = []
+
+        def start(seconds):
+            thread = threading.Thread(target=lambda: taken.append(runner.place(("p", "b", "fast"))), daemon=True)
+            thread.start()
+            thread.join(seconds)
+            return thread
+
+        with mock.patch.object(run_tests, "free_memory", side_effect=lambda: room[0]):
+            start(10)
+            self.assertEqual(len(taken), 1, "nothing runs: it starts, however little is free")
+            waits = start(0.5)
+            self.assertEqual(len(taken), 1)
+            room[0] = 1.5
+            waits.join(10)
+            self.assertEqual(sorted(taken), [0, 1])
+
+    def test_slow_tests_that_can_still_grow_count_as_grown(self):
+        runner = run_tests.Runner({}, 12)
+        runner.known = {("p", "b", "slow"): 9.0}
+        with mock.patch.object(run_tests, "free_memory", return_value=3.2), mock.patch.object(run_tests, "GROWN", 0.5):
+            began = time.monotonic()
+            for _ in range(4):  # 3.2, less 0.7 for each of three, is 1.1
+                runner.place(("p", "b", "slow"))
+            self.assertLess(time.monotonic() - began, 0.4)
+            runner.place(("p", "b", "slow"))
+            self.assertGreaterEqual(time.monotonic() - began, 0.5, "the fifth waits until the first have grown")
+
+
+class WhoRunsAlone(unittest.TestCase):
+    def test_a_test_that_makes_the_kernel_drop_its_cache_runs_alone(self):
+        helper = run_tests.ROOT / "engine/crates/layerfs-daemon/tests/support/kernel/reclaim.rs"
+        drops = re.compile(r"memory\.reclaim|vm/drop_caches|\bReclaim::own\(")
+        found, helpers, tests = set(), set(), set()
+        for package, name, root in run_tests.ci_tests.test_targets(run_tests.ci_tests.metadata()):
+            for file, (path, _) in run_tests.ci_tests.sources(root).items():
+                code = re.sub(r"^\s*//.*", "", file.read_text(), flags=re.MULTILINE)
+                tests |= {(package, name, path + test) for test in re.findall(r"\bfn (\w+)\(\)", code)}
+                if drops.search(code) and "#[test]" in code:
+                    found.add((package, name, path.split("::")[0]) if path else (package, name))
+                elif drops.search(code):
+                    helpers.add(file)
+        self.assertEqual(helpers, {helper}, "look here for the tests that use a new helper too")
+        self.assertTrue(found)
+        for key in found:
+            self.assertTrue(alone((*key, "x")[:3]), f"name {key} in ALONE")
+        for key in run_tests.ALONE:
+            self.assertTrue(
+                key in tests or any(run_tests.ci_tests.among(test, {key}) for test in tests), f"no test is {key}"
+            )
+
+    def test_the_others_run_beside_each_other_and_an_alone_one_after_them(self):
+        order = []
+        runner = run_tests.Runner({}, 2)
+        keys = [("layerfs-daemon", "kernel", "custody::x"), ("layerfs-project", "acquisition", "custody::x")]
+        both = threading.Barrier(2, timeout=10)
+
+        def one(key):
+            if key != keys[0]:
+                both.wait()
+            order.append(key)
+
+        with mock.patch.object(runner, "one", one):
+            runner.run([*keys, ("layerfs-api", "store", "threads::thread_limit_x")])
+        self.assertEqual(order[-1], keys[0])
+
+
+class APlace(unittest.TestCase):
+    def test_a_test_that_could_not_be_written_down_gives_its_place_back(self):
+        runner = run_tests.Runner({("p", "b"): (Path("/"), "/usr/bin/true")}, 2)
+        with mock.patch.object(run_tests.tempfile, "TemporaryFile", side_effect=OSError(28, "no space")):
+            with self.assertRaises(OSError):
+                runner.one(("p", "b", "one"))
+        self.assertEqual(sorted(runner.free), [0, 1])
 
 
 class WhatChanged(unittest.TestCase):
@@ -146,7 +302,7 @@ class WholeRun(unittest.TestCase):
     def setUpClass(cls):
         cls.targets = list(run_tests.ci_tests.test_targets(run_tests.ci_tests.metadata()))
 
-    def main(self, *words, tools=("OK", 0), changed="", also=(), left=None):
+    def main(self, *words, tools=("OK", 0), changed="", also=(), left=None, tests=("good", "install::good")):
         """`also`: programs that the build leaves out. `left`: what `not_compiled` answers."""
         with tempfile.TemporaryDirectory() as folder:
             program = Path(folder) / "program"
@@ -171,11 +327,13 @@ class WholeRun(unittest.TestCase):
                 mock.patch.object(run_tests, "build", build),
                 mock.patch.object(run_tests.ci_tests, "test_targets", lambda meta: targets),
                 mock.patch.object(run_tests.ci_tests, "not_compiled", lambda meta, names, fault: dict(left or {})),
-                mock.patch.object(run_tests, "listed", lambda program, *more: [] if more else ["good", "install::good"]),
+                mock.patch.object(run_tests, "listed", lambda program, *more: [] if more else list(tests)),
                 mock.patch.object(run_tests.ci_tests, "BASIC", set()),
                 mock.patch.object(run_tests.subprocess, "run", run),
                 mock.patch.object(run_tests.os, "geteuid", lambda: 0),
-                mock.patch.object(run_tests.Runner, "command", lambda self, key: [str(program), "--exact", key[2].split("::")[-1]]),
+                mock.patch.object(
+                    run_tests.Runner, "command", lambda self, key: [str(program), "--exact", key[2].split("::")[-1]]
+                ),
                 mock.patch.object(run_tests.shutil, "which", lambda name: name),
                 mock.patch.object(run_tests.Path, "exists", lambda self: True),
                 mock.patch("sys.argv", ["run_tests.py", *words]),
@@ -202,35 +360,64 @@ class WholeRun(unittest.TestCase):
         lost, switched = ("layerfs-api", "project_init", "lost"), ("layerfs-api", "project_init", "switched")
         code, _, said = self.main("default", left={"a fault switch": [switched], "a Mac": [lost, lost]})
         self.assertEqual(code, "PASS")
-        self.assertIn("not compiled here: 2 that need a Mac", said)
-        self.assertIn("not compiled here: 1 that need a fault switch (`default --fault`)", said)
+        self.assertIn("not run: 2 that were not compiled here and need a Mac", said)
+        self.assertIn("not run: 1 that were not compiled here and need a fault switch", said)
         code, _, said = self.main("default", left={None: [lost]})
         self.assertEqual(code, "INCOMPLETE")
         self.assertIn("REQUIRED, not run layerfs-api project_init lost (in the source", said)
         self.assertEqual(self.main("default", "--fault", left={None: [switched]})[0], "INCOMPLETE")
 
-    def test_a_test_of_both_halves_runs_in_each(self):
-        self.assertIn(": 2 tests of", self.main("default")[2])
-        self.assertIn(": 1 tests of", self.main("default", "--mount")[2])
+    def test_a_mount_test_runs_only_with_mount_and_one_of_both_halves_in_each(self):
+        tests = ("good", "install::good", "mounts::bad")
+        with mock.patch.object(run_tests.ci_tests, "ROOT_TARGETS", [("layerfs-api", "project_init", "mounts")]):
+            code, _, said = self.main("default", tests=tests)
+            self.assertEqual((code, ": 2 tests of" in said), ("PASS", True))
+            self.assertIn("not run: 1 that mount FUSE (--mount)", said)
+            code, _, said = self.main("default", "--mount", tests=tests)
+        self.assertEqual((code, ": 2 tests of" in said), ("FAIL", True))
+        self.assertIn("\n  FAILED layerfs-api project_init mounts::bad", said)
+        self.assertIn("not run: 1 that need no mount", said)
+
+    def test_a_required_test_that_did_not_run_is_named(self):
+        code, _, said = self.main("default", tests=("good", "skips", "away"))
+        self.assertEqual(code, "INCOMPLETE")
+        self.assertIn("REQUIRED, not run layerfs-api project_init skips (NOT_RUN: no server)", said)
+        self.assertIn("not run: 1 that need a bucket", said)
+
+    def test_all_steps_reaches_the_tests_and_the_verdict(self):
+        self.assertIn("not run: 40 steps of long tests", self.main("default", tests=("sweeps",))[2])
+        said = self.main("default", "--all-steps", tests=("sweeps",))[2]
+        self.assertNotIn("steps of long tests; ", said)
+        self.assertIn("\ndefault --all-steps: PASS", said)
 
     def test_the_faults_run_unless_the_change_is_known_not_to_reach_them(self):
-        for changed, builds in (("", 1), ("engine/crates/layerfs-store-service/src/lib.rs", 1), ("engine/crates/layerfs-vfs/src/lib.rs", 0)):
-            self.assertEqual(len(self.main("default", "--fault", "--changed", "-", changed=changed)[1]), builds, changed)
+        for changed, builds in (
+            ("", 1),
+            ("engine/crates/layerfs-store-service/src/lib.rs", 1),
+            ("engine/crates/layerfs-vfs/src/lib.rs", 0),
+        ):
+            self.assertEqual(
+                len(self.main("default", "--fault", "--changed", "-", changed=changed)[1]), builds, changed
+            )
 
 
 class NamedInTheRunner(unittest.TestCase):
     def test_what_changes_the_firewall_runs_alone_and_one_test_mounts_its_own_control_files(self):
         found = set()
         for package, name, root in run_tests.ci_tests.test_targets(run_tests.ci_tests.metadata()):
-            for file, path in run_tests.ci_tests.sources(root).items():
+            for file, (path, _) in run_tests.ci_tests.sources(root).items():
                 text = run_tests.ci_tests.text_of(file)
                 tests = [path + test for _, test in run_tests.ci_tests.tests_of(text)]
-                found |= {(package, name, test) for test in tests if run_tests.ALONE.search(test) or test == run_tests.MOUNTS_IT_ITSELF}
+                found |= {
+                    (package, name, test)
+                    for test in tests
+                    if alone((package, name, test)) or test == run_tests.MOUNTS_IT_ITSELF
+                }
                 if "LAYERFS_TEST_NETWORK_ALONE" in text:
-                    self.assertTrue(any(run_tests.ALONE.search(test) for test in tests), file)
+                    self.assertTrue(any(alone((package, name, test)) for test in tests), file)
         (own,) = [key for key in found if key[2] == run_tests.MOUNTS_IT_ITSELF]
         self.assertTrue(any(key[2].endswith("refuses_the_start") for key in found))
-        runner = run_tests.Runner({own[:2]: ("/", "/program")}, 1, True, False)
+        runner = run_tests.Runner({own[:2]: ("/", "/program")}, 1, mount=True)
         self.assertNotIn(run_tests.OWN_MOUNTS, runner.command(own))
         self.assertIn(run_tests.OWN_MOUNTS, runner.command((*own[:2], "another")))
 

@@ -473,6 +473,7 @@ fn start_ready(
     connections: u16,
     namespaces: u32,
     route: KernelRoute,
+    idle_ttl_ms: u32,
 ) -> (Daemon, BranchId) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -522,7 +523,7 @@ fn start_ready(
         limits: DaemonLimits {
             connections,
             handshake_ms: 60_000,
-            idle_ttl_ms: 60_000,
+            idle_ttl_ms,
             request_deadline_ms: 60_000,
             cache_bytes: 1024 * 1024,
             namespaces,
@@ -605,7 +606,7 @@ fn reserved_slot_detaches_live_fuse_with_all_32_connections_held() {
 
 fn saturated_detach(route: KernelRoute) {
     use crate::lifetime::exchange;
-    let (daemon, branch) = start_ready("saturated", 32, 16, route);
+    let (daemon, branch) = start_ready("saturated", 32, 16, route, 60_000);
     let mut holders: Vec<_> = (0..32).map(|_| hello_ready(daemon.address)).collect();
     let workspace = layerfs_history::WorkspaceId::from_authority([71; 32]).unwrap();
     let bound = exchange(&mut holders[0], 2, Request::Mount { workspace, branch });
@@ -683,7 +684,7 @@ fn saturated_detach(route: KernelRoute) {
 /// anything else with `Capacity` and a close (#547 slice 3).
 #[test]
 fn reserved_slot_serves_recovery_and_refuses_everything_else() {
-    let (daemon, _) = start_ready("recovery", CONNECTIONS, 32, KernelRoute::Nfs);
+    let (daemon, _) = start_ready("recovery", CONNECTIONS, 32, KernelRoute::Nfs, 60_000);
     // Hold every pool slot idle; `idle_ttl` is large, so no reclamation runs.
     // Each holder's Hello reply shows the daemon opened its Store and reports
     // ControlReady. None is dropped first: a dropped client's slot comes free
@@ -825,7 +826,7 @@ fn reserved_slot_serves_recovery_and_refuses_everything_else() {
 /// `{ "open": 32, "limit": 32 }`, and refuses the 34th with `NoPoolSlot`.
 #[test]
 fn thirty_two_concurrent_connections_admitted_and_one_recovery_then_capacity() {
-    let (daemon, _) = start_ready("cap32", CONNECTIONS, 32, KernelRoute::Nfs);
+    let (daemon, _) = start_ready("cap32", CONNECTIONS, 32, KernelRoute::Nfs, 60_000);
     let mut holders: Vec<Connection> = (0..CONNECTIONS)
         .map(|_| hello_ready(daemon.address))
         .collect();
@@ -900,8 +901,34 @@ fn thirty_two_concurrent_connections_admitted_and_one_recovery_then_capacity() {
     assert_eq!(after.limit, 32);
 }
 
-/// Thirty-two concurrent Commits over 32 open connections all succeed without
-/// a `Capacity` refusal.
+/// A connection that says nothing keeps its slot, also when every slot is held
+/// and another client asks for one.
+#[test]
+fn idle_control_connections_are_not_reaped_for_an_extra_client() {
+    let (daemon, _) = start_ready("no-reap", CONNECTIONS, 32, KernelRoute::Nfs, 50);
+    let holders: Vec<Connection> = (0..CONNECTIONS)
+        .map(|_| hello_ready(daemon.address))
+        .collect();
+    thread::sleep(Duration::from_millis(600));
+    let recovery = hello_phase(daemon.address, DaemonPhase::Recovery);
+    let refusal = handshake(daemon.address)
+        .err()
+        .expect("an idle slot was reaped for a new client");
+    drop(recovery);
+    match refusal {
+        ChannelError::Admission(notice) => assert_eq!(
+            notice.reason,
+            layerfs_protocol::duplex::admission::AdmissionReason::no_pool_slot()
+        ),
+        other => panic!("expected Admission(NoPoolSlot), got {other:?}"),
+    }
+    drop(holders);
+    let after = settled(daemon.address, 1);
+    assert_eq!((after.open, after.limit), (1, i64::from(CONNECTIONS)));
+}
+
+/// Thirty-two mounts at once and then thirty-two Commits at once, over 32 open
+/// connections, all succeed without a `Capacity` refusal.
 #[test]
 fn thirty_two_concurrent_commits_are_all_served() {
     struct ReadyGate {
@@ -927,37 +954,10 @@ fn thirty_two_concurrent_commits_are_all_served() {
         }
     }
 
-    let (daemon, branch) = start_ready("commits32", CONNECTIONS, 32, KernelRoute::Nfs);
+    let (daemon, branch) = start_ready("commits32", CONNECTIONS, 32, KernelRoute::Nfs, 60_000);
     let address = daemon.address;
     let total = usize::from(CONNECTIONS);
-    let mut connections = Vec::with_capacity(total);
-    for index in 0..total {
-        let mut connection = hello_ready(address);
-        let mut seed = [0u8; 32];
-        seed[0] = index as u8 + 1;
-        connection
-            .send
-            .send(
-                &Call {
-                    id: 2,
-                    request: Request::Mount {
-                        workspace: WorkspaceId::from_authority(seed).unwrap(),
-                        branch,
-                    },
-                }
-                .encode()
-                .unwrap(),
-            )
-            .unwrap();
-        let token = match Answer::decode(connection.receive.receive().unwrap())
-            .unwrap()
-            .reply
-        {
-            Reply::Bound { token, .. } => token,
-            other => panic!("slot {index} bind failed: {other:?}"),
-        };
-        connections.push((connection, token));
-    }
+    let connections: Vec<_> = (0..total).map(|_| hello_ready(address)).collect();
 
     let gate = Arc::new((
         Mutex::new(ReadyGate {
@@ -967,16 +967,39 @@ fn thirty_two_concurrent_commits_are_all_served() {
         }),
         Condvar::new(),
     ));
-    let timeout = Duration::from_secs(10);
+    let timeout = Duration::from_secs(30);
     let workers: Vec<_> = connections
         .into_iter()
         .enumerate()
-        .map(|(index, (mut connection, token))| {
+        .map(|(index, mut connection)| {
             let gate = gate.clone();
             thread::spawn(move || {
                 let mut guard = AbortGuard {
                     gate: &gate,
                     disarmed: false,
+                };
+                let mut seed = [0u8; 32];
+                seed[0] = index as u8 + 1;
+                connection
+                    .send
+                    .send(
+                        &Call {
+                            id: 2,
+                            request: Request::Mount {
+                                workspace: WorkspaceId::from_authority(seed).unwrap(),
+                                branch,
+                            },
+                        }
+                        .encode()
+                        .unwrap(),
+                    )
+                    .unwrap();
+                let token = match Answer::decode(connection.receive.receive().unwrap())
+                    .unwrap()
+                    .reply
+                {
+                    Reply::Bound { token, .. } => token,
+                    other => panic!("slot {index} bind failed: {other:?}"),
                 };
                 {
                     let (lock, cvar) = &*gate;

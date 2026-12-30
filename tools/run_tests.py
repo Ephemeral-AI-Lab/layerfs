@@ -9,49 +9,48 @@
 A whole default or load run is two commands: this one, and the same with `--mount`.
 With Docker, tools/test_container.py runs both, and sets up all that is asked for below.
 
-`quick` finds the changed files with git: everything that differs from where this
-tree left `origin/main`, new files too (inside LayerFS that is the last sync from
-upstream). `--changed FILE` names them instead, one path a line, `-` for stdin:
+`quick` asks git what differs from where this tree left `origin/main`, new files too.
+`--changed FILE` names the changed files instead, one path a line, `-` for stdin:
 
   layerfs commit diff <project> <branch> --from main --json | jq -r '.items[].path' \\
     | tools/run_tests.py quick --changed -
 
-Every test is its own process, stopped after 120 s and never tried again. A run ends as
+Every test is its own process, stopped after 120 s and never tried again. How many run at
+once comes from the CPUs here, a container's limit included, and is printed; `--jobs N`
+overrides it. A new test also waits until there is memory for it. A run ends as
 
   PASS        (exit 0) every required test ran and passed
   FAIL        (exit 1) a test failed, crashed or was stopped, or the build failed
   INCOMPLETE  (exit 2) none failed, but a required test did not run
 
-A test that says NOT_RUN or SKIPPED did not run. It was required unless its reason is
-one of `OUTSIDE` below: what no test container has, such as a bucket or a Mac. Either
-way the end of the run lists it, and the tests that were not compiled here. A test program
-that the build left out, and a test in the source that its program does not have, are
-required too, unless a `cfg` says what is missing here.
+The end of the run names every required test that did not run, with the reason, and
+counts the others. A test that says NOT_RUN or SKIPPED was required, unless its reason
+is one of `ELSEWHERE` below: what no test container has, such as a bucket or a Mac. So
+was a test in the source that no program built here has, unless a `cfg` left it out.
 
-Faults: `default --fault` runs the tests that need a fault switch in the product (cargo
-features no shipped build has), and only those, from a build of their own in the
-folder `fault` of the target. With `--changed` it runs them only if the change reaches
-them.
+Long tests take a fixed list of their steps, sizes or seeds. `--all-steps` takes every
+one; no merge asks for it.
+
+Faults: `default --fault` runs only the tests that need a fault switch in the product (a
+cargo feature no shipped build has), built apart in the folder `fault` of the target.
+With `--changed`, only if the change reaches them.
 
 PostgreSQL: set LAYERFS_TEST_POSTGRES_URL with DBNAME where the database goes, for
 example `host=172.17.0.7 user=postgres dbname=DBNAME sslmode=disable`. Each worker
 takes its own database, `lfs_test_0` to `lfs_test_<jobs - 1>`, made beforehand and
-made anew after a run that was stopped: a killed test leaves its Store there. Use
-a throwaway server with `max_wal_size=128MB` (its log grows to 1 GB otherwise),
-300 connections, `pg_stat_statements` preloaded, and the
-extensions `amcheck`, `pgstattuple` and `pg_stat_statements` in `template1`. Its
-`pg_hba.conf` lets `postgres` in without a password and checks everyone else's
-(`host all postgres all trust`, then `host all all all scram-sha-256`): some tests
-need the one, some the other.
+made anew after a run that was stopped: a killed test leaves its Store there. How to set
+the server up is `SETTINGS`, `LOGINS` and `EXTENSIONS` in tools/test_container.py: some
+tests need `postgres` to come in without a password, some that others cannot.
 
-Mounts: `--mount` runs the tests of the tier that mount FUSE, and only those. It
-needs root and /dev/fuse: a container of its own (`docker run --privileged`), because it
-also makes Sandboxes, with links and firewall rules in the network it runs in.
+Mounts: `--mount` runs only the tests of the tier that mount FUSE. It needs root,
+/dev/fuse and a container of its own (`docker run --privileged`): it also makes
+Sandboxes, with links and firewall rules in the network it runs in.
 """
 
 import argparse
 import collections
 import contextlib
+import functools
 import json
 import os
 import re
@@ -70,36 +69,44 @@ import ci_tests  # noqa: E402
 
 ROOT = ci_tests.ROOT
 LIMIT = 120
+# What core/crates/layerfs-storage/tests/support/take.rs prints for a listed test.
+LEFT_OUT = re.compile(r"STEPS .*: \d+ of \d+, (\d+) left out;")
 # not `field=NOT_RUN`: that is a value which was not measured, of a test that ran
 SAYS_NOT_RUN = re.compile(r"^(?:test \S+ \.\.\. )?(.*(?<![=\w])NOT[_ ]RUN\b.*|SKIPPED\b.*|skipped: .*)", re.MULTILINE)
 PASS, FAIL, INCOMPLETE = 0, 1, 2
 VERDICT = {PASS: "PASS", FAIL: "FAIL", INCOMPLETE: "INCOMPLETE"}
 # What a test may need that the container of tools/test_container.py does not have, by
 # what the test says. A reason that is not here makes a run INCOMPLETE, so a new kind
-# of skip is seen: add a line only for something that this container does not set up.
-FAULT = "a fault switch (`default --fault`)"
-OUTSIDE = (
-    ("a bucket", r"LAYERFS_REMOTE_|not http://"),
-    ("a Mac", r"needs a macOS host"),
-    ("Windows (WSL2)", r"a WSL2 Windows drive"),
-    ("a machine: Docker, Lima or Apple Container", r"docker unavailable|LAYERFS_TEST_(MACHINE|IMAGE|POSTGRES_CONTAINER)|_RESTART_CONTAINER"),
-    ("a built LayerFS to run live", r"LAYERFS_BUILD|LAYERFS_TEST_DAEMON|answered without probing"),
-    (
-        "PostgreSQL set up in another way",
-        r"LAYERFS_TEST_(PG_|PGBOUNCER|PSQL|POSTGRES_(SYNC_EXPECT|REPLICA_URL|MISSING_URL))|LAYERFS_TEST_POSTGRES_URL / LAYERFS_TEST_PSQL"
-        r"|dedicated fixture's standby|fixture accepts any password|fixture server has ssl=off|no isolated PostgreSQL",
-    ),
-    ("another system: hidden processes, or a mount of a rare type at its root", r"pid 1 is readable|(no mount|none) of another type"),
-    ("four CPUs", r"fewer than four CPUs"),
-    ("a person who measures", r"_ARM must be|LAYERFS_BENCH_|LFS354_MODE"),
-    ("nothing: it is a part of another test", r"runs only inside the crash test's child"),
-    ("nothing: one more check does not apply", r"\(Store is on |compares (exact )?store\.sqlite bytes|no worker had the trial"),
-    (FAULT, r"(worker|store)-fault"),
-    ("the other half (`BOTH_HALVES` in ci_tests.py)", r"^not root: the Root view|a reader that is not root"),
-)
-# These count threads, free space or what the kernel keeps in memory, or change the
-# firewall, for the whole machine or user: each runs after the others, by itself.
-ALONE = re.compile(r"thread_limit|refuses_the_start$|a_worker_answers_its_machine_s_space|^(forget_underflow|custody|drain)::")
+# of skip is seen: add a word only for something that this container does not set up.
+FAULT = r"(worker|store)-fault"
+ELSEWHERE = {
+    "a bucket": r"LAYERFS_REMOTE_|not http://",
+    "a Mac, Windows, or a Docker, Lima or Apple Container machine": r"needs a macOS host|a WSL2 Windows drive"
+    r"|docker unavailable|LAYERFS_TEST_(MACHINE|IMAGE|POSTGRES_CONTAINER)|_RESTART_CONTAINER",
+    "PostgreSQL set up in another way": r"LAYERFS_TEST_(PG_|PGBOUNCER|PSQL|POSTGRES_(SYNC_EXPECT|REPLICA_URL|MISSING_URL))"
+    r"|dedicated fixture's standby|fixture accepts any password|fixture server has ssl=off|no isolated PostgreSQL",
+    "a computer set up in another way": r"pid 1 is readable|(no mount|none) of another type|fewer than four CPUs",
+    "a built LayerFS to run live, or a person who measures": r"LAYERFS_BUILD|LAYERFS_TEST_DAEMON|answered without probing"
+    r"|_ARM must be|LAYERFS_BENCH_|LFS354_MODE",
+    "nothing more: a part of another test, or a check that does not apply": r"runs only inside the crash test's child"
+    r"|\(Store is on |compares (exact )?store\.sqlite bytes|no worker had the trial",
+    "the other half (`BOTH_HALVES` in ci_tests.py)": r"^not root: the Root view|a reader that is not root",
+    "a fault switch (`default --fault`)": FAULT,
+}
+# These change something for the whole container, and tests beside them would notice: the
+# first three ask the kernel to drop what it caches, for every mount (`memory.reclaim`),
+# the last closes the firewall. Each runs after the others, by itself. A module or a test,
+# with its program: a bare name also catches tests of other packages.
+ALONE = {
+    ("layerfs-daemon", "kernel", "custody"),
+    ("layerfs-daemon", "kernel", "forget_underflow"),
+    ("layerfs-daemon", "mounted", "drain"),
+    ("layerfs-sandbox", "namespaces", "lifecycle::a_machine_that_would_drop_sandbox_traffic_refuses_the_start"),
+}
+MOST = 12  # tests at once; measured on 14 CPUs: a sample took 17 s with 12 and 20 s with 8
+# A new test waits while less than SPARE GiB would stay free. A slow one can grow to HEAVY
+# (two together once peaked at 1,440 MiB), which counts as taken until it has run for GROWN s.
+SPARE, HEAVY, GROWN = 1.0, 0.7, 2
 # Each mount test gets its own mount table, with the control file system in it, and its
 # own /dev/fuse: a daemon started as root closes the one it finds to every other user.
 OWN_MOUNTS = (
@@ -111,7 +118,8 @@ MOUNTS_IT_ITSELF = "control_root::a_private_control_tree_is_mounted_once_reused_
 
 
 def git(*words):
-    done = subprocess.run(["git", "-c", f"safe.directory={ROOT}", "-C", str(ROOT), *words], capture_output=True, text=True)
+    words = ["git", "-c", f"safe.directory={ROOT}", "-C", str(ROOT), *words]
+    done = subprocess.run(words, capture_output=True, text=True)
     return done.stdout if done.returncode == 0 else None
 
 
@@ -122,7 +130,8 @@ def changed_files(named, committed=False):
         text = sys.stdin.read() if named == "-" else Path(named).read_text()
         return [line.strip().lstrip("/") for line in text.splitlines() if line.strip()], named
     base = (git("merge-base", "HEAD", "origin/main") or not committed and git("rev-parse", "HEAD") or "").strip()
-    known, new = git("diff", "--name-only", "--no-renames", "-z", base), git("ls-files", "-z", "--others", "--exclude-standard")
+    known = git("diff", "--name-only", "--no-renames", "-z", base)
+    new = git("ls-files", "-z", "--others", "--exclude-standard")
     if not base or known is None or new is None:
         raise SystemExit("quick: git cannot say what changed here; name the files with --changed")
     return [path for path in (known + new).split("\0") if path], base[:12]
@@ -130,64 +139,109 @@ def changed_files(named, committed=False):
 
 def explain(change, since):
     """What the changed files bring in, said before anything runs."""
-    lines = [f"changed since {since}:"]
+    said = [(f"{name}: all its quick tests", paths) for name, paths in sorted(change.packages.items())]
+    alone = sorted(key for key in change.programs if key[0] not in change.packages)
+    said += [(f"{' '.join(key)}: this program", change.programs[key]) for key in alone]
+    said += [("the tests of the tools", change.tools), ("no test reads", change.nothing)]
+    said += [("NOT RUN: the JavaScript tests", change.bindings)]
     if change.everything:
-        return f"{lines[0]}\n  every part, because of {some(change.everything)}: all quick tests"
-    for name, paths in sorted(change.packages.items()):
-        lines.append(f"  {name}: all its quick tests ({some(paths)})")
-    for (package, name), paths in sorted(change.programs.items()):
-        if package not in change.packages:
-            lines.append(f"  {package} {name}: this program ({some(paths)})")
-    if change.tools:
-        lines.append(f"  the tests of the tools ({some(change.tools)})")
-    if change.nothing:
-        lines.append(f"  no test reads {some(change.nothing)}")
-    if change.bindings:
-        lines.append(f"  NOT RUN: the JavaScript tests of {some(change.bindings)}")
-    if len(lines) == 1:
-        lines.append("  nothing")
-    return "\n".join(lines + ["  and the basic checks"])
+        said = [("every part: all quick tests", change.everything)]
+    lines = [f"  {what} ({some(paths)})" for what, paths in said if paths]
+    return "\n".join([f"changed since {since}:", *(lines or ["  nothing"]), "  and the basic checks"])
 
 
 def some(paths):
     return ", ".join(paths[:2]) + (f" and {len(paths) - 2} more" if len(paths) > 2 else "")
 
 
-def outside(reason, fault=False):
+def elsewhere(reason, fault=False):
     """What `reason` says is missing here, or None: the test was required. A `fault`
     run has the switches."""
-    return next((need for need, says in OUTSIDE if re.search(says, reason) and not (fault and need == FAULT)), None)
+    return next(
+        (need for need, says in ELSEWHERE.items() if re.search(says, reason) and not (fault and says == FAULT)), None
+    )
 
 
 def build(binaries, features=()):
     """`{(package, binary): (folder, program)}`, built in the repository's one shape.
     With `features` it is another shape, in a target of its own."""
-    what = ["--tests"] if binaries is None else [f"--test={name}" for name in sorted({name for _, name in binaries})]
-    if not what:
+    words = [
+        "cargo",
+        "+1.85.1",
+        "test",
+        "--locked",
+        "--workspace",
+        "--no-run",
+        "--message-format=json-render-diagnostics",
+    ]
+    if binaries is None:
+        words.append("--tests")
+    elif binaries:
+        words += [f"--test={name}" for name in sorted({name for _, name in binaries})]
+    else:
         return {}
     env = dict(os.environ)
     if features:
-        what += ["--features", ",".join(sorted(features))]
+        words += ["--features", ",".join(sorted(features))]
         env["CARGO_TARGET_DIR"] = str(Path(env.get("CARGO_TARGET_DIR") or ROOT / "target") / "fault")
-    done = subprocess.run(
-        ["cargo", "+1.85.1", "test", "--locked", "--workspace", *what]
-        + ["--no-run", "--message-format=json-render-diagnostics"],
-        cwd=ROOT,
-        env=env,
-        stdout=subprocess.PIPE,
-        text=True,
-    )
+    done = subprocess.run(words, cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True)
     if done.returncode:
         raise SystemExit(f"the build failed ({done.returncode}): nothing ran")
     names = {package["manifest_path"]: package["name"] for package in ci_tests.metadata()["packages"]}
     found = {}
     for line in done.stdout.splitlines():
         message = json.loads(line) if line.startswith("{") else {}
-        if message.get("executable") and message["profile"]["test"] and {"test", "example"} & set(message["target"]["kind"]):
+        if (
+            message.get("executable")
+            and message["profile"]["test"]
+            and {"test", "example"} & set(message["target"]["kind"])
+        ):
             key = (names[message["manifest_path"]], message["target"]["name"])
             if key[0] != "layerfs-node" and (binaries is None or key in binaries):
                 found[key] = (Path(message["manifest_path"]).parent, message["executable"])
     return found
+
+
+def kernel(path):
+    """What a file of the kernel says; empty where there is none, as on a Mac."""
+    try:
+        return path.read_text()
+    except OSError:
+        return ""
+
+
+def cgroups(root):
+    """The folders of this process's cgroup v2 and of those around it: each can set a limit."""
+    top, own = root / "sys/fs/cgroup", re.search(r"^0::/(.*)$", kernel(root / "proc/self/cgroup"), re.MULTILINE)
+    return [folder for folder in (top / own[1], *(top / own[1]).parents) if folder.is_relative_to(top)] if own else []
+
+
+def free_memory(root=Path("/")):
+    """The GiB that can still be taken here, or None where the kernel does not say."""
+    machine = re.search(r"^MemAvailable:\s+(\d+) kB", kernel(root / "proc/meminfo"), re.MULTILINE)
+    rooms = [int(machine[1]) * 1024] if machine else []
+    for folder in cgroups(root):
+        most, used = kernel(folder / "memory.max").strip(), kernel(folder / "memory.current").strip()
+        if most.isdigit() and used.isdigit():
+            # pages of files: the kernel gives them back when asked
+            files = re.findall(r"^(?:in)?active_file (\d+)$", kernel(folder / "memory.stat"), re.MULTILINE)
+            rooms.append(int(most) - int(used) + sum(map(int, files)))
+    return min(rooms) / 2**30 if rooms else None
+
+
+def cpus(root=Path("/")):
+    """The CPUs this process may use. What other programs take of them is left out: one
+    second says little about the minutes of a run, and a container cannot see all of it."""
+    may = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+    quotas = [re.match(r"(\d+) (\d+)", kernel(folder / "cpu.max")) for folder in cgroups(root)]
+    return min([may, *(int(quota[1]) / int(quota[2]) for quota in quotas if quota)])
+
+
+def workers(root=Path("/")):
+    """`(how many tests to run at once, the line that says why)`. Memory has its say in `Runner.place`."""
+    have = cpus(root)
+    jobs = max(1, min(int(have), MOST))
+    return jobs, f"up to {jobs} tests at once: {have:g} CPUs, limit {MOST}"
 
 
 def listed(program, *more):
@@ -196,11 +250,37 @@ def listed(program, *more):
 
 
 class Runner:
-    def __init__(self, programs, jobs, mount, ignored, fault=False):
+    def __init__(self, programs, jobs, mount=False, ignored=False, fault=False, all_steps=False):
         self.programs, self.jobs, self.mount, self.ignored, self.fault = programs, jobs, mount, ignored, fault
+        self.all_steps = all_steps
         self.lock, self.free = threading.Lock(), list(range(jobs))
-        self.passed, self.failed, self.skipped, self.took = 0, [], [], {}
-        self.unstarted = []
+        self.known = ci_tests.recorded()
+        self.slow = {}  # place: when its slow test began
+        self.passed, self.failed, self.took = 0, [], {}
+        self.missing = []  # each required test that did not run, and why
+        self.not_run = collections.Counter()  # what the others need
+
+    def skip(self, key, says):
+        """Several cases of one test can say why they did not run: the required one counts."""
+        needs = [elsewhere(why, self.fault) for why in says]
+        if None in needs:
+            self.missing.append((key, says[needs.index(None)]))
+        else:
+            self.not_run[f"that need {needs[0]}"] += 1
+
+    def place(self, key):
+        """Takes a place for one more test, once there is memory for it. With nothing else
+        running it never waits: no memory would come back."""
+        while True:
+            with self.lock:
+                free = free_memory()
+                growing = sum(time.monotonic() - began < GROWN for began in self.slow.values())
+                if len(self.free) == self.jobs or free is None or free - HEAVY * growing >= SPARE:
+                    place = self.free.pop()
+                    if self.ignored or key in self.known:  # a load test has no recorded time
+                        self.slow[place] = time.monotonic()
+                    return place
+            time.sleep(0.2)
 
     def command(self, key):
         words = [self.programs[key[:2]][1], "--exact", key[2], "--nocapture", *(["--ignored"] if self.ignored else [])]
@@ -213,9 +293,16 @@ class Runner:
         return ["unshare", "-m", "--propagation", "private", "sh", "-c", OWN_MOUNTS, "sh", *words]
 
     def one(self, key):
-        with self.lock:
-            place = self.free.pop()
-        env = {**os.environ, "LAYERFS_CALLER": "cargo"}
+        place = self.place(key)
+        try:
+            self.at(place, key)
+        finally:
+            with self.lock:
+                self.free.append(place)
+                self.slow.pop(place, None)
+
+    def at(self, place, key):
+        env = {**os.environ, "LAYERFS_CALLER": "cargo", **({ci_tests.ALL_STEPS: "1"} if self.all_steps else {})}
         if "LAYERFS_TEST_POSTGRES_URL" in env:
             env["LAYERFS_TEST_POSTGRES_URL"] = env["LAYERFS_TEST_POSTGRES_URL"].replace("DBNAME", f"lfs_test_{place}")
         began = time.monotonic()
@@ -234,8 +321,7 @@ class Runner:
                 )
             except OSError as error:  # and the other tests go on
                 with self.lock:
-                    self.free.append(place)
-                    self.unstarted.append((key, f"could not start: {error.strerror}"))
+                    self.missing.append((key, f"could not start: {error.strerror}"))
                 return
             try:
                 code = run.wait(timeout=LIMIT)
@@ -249,55 +335,78 @@ class Runner:
             out = said.read().decode(errors="replace")
         says = [line.strip() for line in SAYS_NOT_RUN.findall(out)]
         with self.lock:
-            self.free.append(place)
             self.took[key] = time.monotonic() - began
+            for steps in LEFT_OUT.findall(out):
+                self.not_run["steps of long tests; `--all-steps` takes them"] += int(steps)
             if code != 0 or "1 passed" not in out:
                 self.failed.append(key)
                 print(f"FAILED {' '.join(key)} ({code})\n" + "\n".join(out.strip().splitlines()[-30:]), flush=True)
-            elif says:  # several cases of one test: the one that was required, if any
-                self.skipped.append((key, next((why for why in says if not outside(why, self.fault)), says[0])))
+            elif says:
+                self.skip(key, says)
             else:
                 self.passed += 1
 
     def run(self, keys):
-        known = ci_tests.recorded()
+        known = self.known
         # the longest first, so that none is left to run alone at the end
-        together = sorted((key for key in keys if not ALONE.search(key[2])), key=lambda key: -known.get(key, 0))
+        together = sorted((key for key in keys if not ci_tests.among(key, ALONE)), key=lambda key: -known.get(key, 0))
         with ThreadPoolExecutor(self.jobs) as pool:
             list(pool.map(self.one, together))
         for key in keys:
-            if ALONE.search(key[2]):
+            if ci_tests.among(key, ALONE):
                 self.one(key)
 
 
-def verdict(runner, tools, keys, may_be_empty):
-    """The end of a run, and the required tests that did not run, with the reason."""
-    missing = runner.unstarted + [(key, why) for key, why in runner.skipped if not outside(why, runner.fault)]
+def verdict(runner, tools, may_be_empty=False):
     if runner.failed or tools:
-        return FAIL, missing
+        return FAIL
     # a run without a test is no pass
-    empty = not runner.passed and (keys or not may_be_empty)
-    return INCOMPLETE if missing or empty else PASS, missing
+    return INCOMPLETE if runner.missing or not runner.passed and not may_be_empty else PASS
 
 
-def main():
+def tool_tests(runner):
+    """Runs the tests of the tools and answers their exit code."""
+    words = [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tools", "-p", "test_*.py"]
+    env = {**os.environ, "PYTHONWARNINGS": "ignore"}
+    with tempfile.TemporaryFile("w+") as out:  # a pipe would wait for what a test left behind
+        code = subprocess.run(words, cwd=ROOT, env=env, stdout=out, stderr=out).returncode
+        out.seek(0)
+        said = out.read()
+    print(said, end="", flush=True)
+    if skips := re.search(r"^OK \((.*skipped=\d+)", said, re.MULTILINE):
+        runner.missing.append((("the tests of the tools",), f"NOT_RUN: {skips[1]}"))
+    return code
+
+
+def options():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("tier", choices=["quick", "default", "load"])
     parser.add_argument("--changed", metavar="FILE", help="quick, --fault: a list of the changed files, `-` for stdin")
     parser.add_argument("--mount", action="store_true", help="only the tests that mount FUSE; as root, in a container")
     parser.add_argument("--fault", action="store_true", help="default: only the tests that need a fault switch")
-    parser.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 1), help="tests at once")
+    parser.add_argument("--all-steps", action="store_true", help="every step of the long tests, not their fixed lists")
+    parser.add_argument("--jobs", type=int, help="tests at once, instead of what fits here")
     parser.add_argument("--show", action="store_true", help="say what would run, and build nothing")
-    parser.add_argument("--record", metavar="FILE", help="write the seconds each test took")
+    parser.add_argument("--record", metavar="FILE", help="write the seconds of each slow test")
     args = parser.parse_args()
-    if args.mount and not args.show and (os.geteuid() != 0 or not Path("/dev/fuse").exists() or not shutil.which("unshare")):
+    if ci_tests.ALL_STEPS in os.environ:
+        raise SystemExit(f"unset {ci_tests.ALL_STEPS}, which is for one program run by hand: here it is `--all-steps`")
+    can_mount = os.geteuid() == 0 and Path("/dev/fuse").exists() and shutil.which("unshare")
+    if args.mount and not args.show and not can_mount:
         raise SystemExit("--mount needs root and /dev/fuse, and changes the network: run it in a container of its own")
     if args.fault and args.tier != "default":
         parser.error("--fault goes with default")
+    return args
+
+
+def main():
+    args = options()
+    args.jobs, why = (args.jobs, f"{args.jobs} tests at once, set by --jobs") if args.jobs else workers()
     url = os.environ.get("LAYERFS_TEST_POSTGRES_URL")
     if url and "DBNAME" not in url and args.jobs > 1:
         raise SystemExit("LAYERFS_TEST_POSTGRES_URL: write DBNAME for the database, so each worker has its own")
 
+    # 1. what the tier takes
     meta = ci_tests.metadata()
     change = None
     if args.tier == "quick":
@@ -305,100 +414,88 @@ def main():
         change = ci_tests.Change(paths, meta)
         print(explain(change, since), flush=True)
     binaries, wanted = ci_tests.picked(args.tier, meta, change)
-    faults = ci_tests.fault_tests()
     if args.fault:
         # an empty list says nothing about what changed
         paths = changed_files(args.changed)[0] if args.changed else []
         if paths and not ci_tests.Change(paths, meta).reaches_faults():
             print("default --fault: PASS, nothing to run: the change reaches no part that has a fault switch")
             return PASS
-        binaries, wanted = sorted({key[:2] for key in faults}), lambda key: ci_tests.among(key, faults)
-    mounts = set(ci_tests.mount_targets(meta))
-    both = set(ci_tests.BOTH_HALVES)
+        binaries = sorted({key[:2] for key in ci_tests.FAULT_TESTS})
+        wanted = functools.partial(ci_tests.among, keys=ci_tests.FAULT_TESTS)
+    mounts, both = set(ci_tests.mount_targets(meta)), set(ci_tests.BOTH_HALVES)
     if args.mount:
         there = {key[:2] for key in mounts | both}
         binaries = sorted(there if binaries is None else there & set(binaries))
     if args.show:
         print(f"programs to build: {'all' if binaries is None else len(binaries)}")
-        return 0
+        return PASS
+    print(why, flush=True)
 
+    # 2. build it, and ask the programs for their tests
     began = time.monotonic()
-    programs = build(binaries, set(faults.values()) if args.fault else ())
+    programs = build(binaries, set(ci_tests.FAULT_TESTS.values()) if args.fault else ())
     built = time.monotonic()
     with ThreadPoolExecutor(args.jobs) as pool:
         names = dict(zip(programs, pool.map(listed, programs.values())))
         by_hand = dict(zip(programs, pool.map(lambda program: set(listed(program, "--ignored")), programs.values())))
-    expected = {key[:2] for key in ci_tests.test_targets(meta)} if binaries is None else set(binaries)
-    apart = ci_tests.not_compiled(meta, names, args.fault)
-    lost = apart.pop(None, [])
-    load = set(ci_tests.load_tests(meta))
-    slow = set(ci_tests.slow_tests(meta))
-    keys, elsewhere, off, later = [], [], 0, 0
-    for binary, tests in names.items():
-        for test in tests:
-            key = (*binary, test)
-            if not wanted(key):
-                later += not args.fault and key in slow and (change is None or change.takes(key))
-                continue
-            if (args.tier == "load") != (key in load) or test in by_hand[binary] and key not in load:
-                off += 1
-            elif ci_tests.among(key, mounts) != args.mount and not ci_tests.among(key, both):
-                elsewhere.append(key)
-            else:
-                keys.append(key)
+    load, slow = set(ci_tests.load_tests(meta)), set(ci_tests.slow_tests(meta))
     # a basic check or a load test that no program has is a list that lies
-    promised = {"quick": ci_tests.BASIC, "default": ci_tests.BASIC, "load": load}[args.tier]
+    promised = load if args.tier == "load" else ci_tests.BASIC
     gone = sorted(key for key in promised if key[:2] in names and key[2] not in names[key[:2]])
     if gone:
         raise SystemExit(f"listed tests that do not exist: {gone}")
+    runner = Runner(programs, args.jobs, args.mount, args.tier == "load", fault=args.fault, all_steps=args.all_steps)
+    keys = []
+    for key in ((*binary, test) for binary, tests in names.items() for test in tests):
+        if not wanted(key):
+            if change and key in slow and change.takes(key):
+                runner.not_run["slow tests of what you changed; `default` runs them"] += 1
+        elif args.tier != "load" and key[2] in by_hand[key[:2]]:
+            runner.not_run["that are off by default: load tests or tests run by hand"] += 1
+        elif ci_tests.among(key, mounts) != args.mount and not ci_tests.among(key, both):
+            runner.not_run["that need no mount (without --mount)" if args.mount else "that mount FUSE (--mount)"] += 1
+        else:
+            keys.append(key)
+    expected = {key[:2] for key in ci_tests.test_targets(meta)} if binaries is None else set(binaries)
+    runner.missing += [((*key, "every test"), "the build left this program out") for key in expected - set(programs)]
+    for need, tests in ci_tests.not_compiled(meta, names, args.fault).items():
+        if need is None:
+            runner.missing += [(key, "in the source, and its program does not have it") for key in tests]
+        elif binaries is None or args.fault and not args.mount:
+            runner.not_run[f"that were not compiled here and need {need}"] += len(tests)
 
-    print(f"{args.tier}: {len(keys)} tests of {len(programs)} programs, {args.jobs} at once", flush=True)
-    runner = Runner(programs, args.jobs, args.mount, args.tier == "load", args.fault)
-    runner.unstarted += [((*key, "every test"), "the build left this program out") for key in expected - set(programs)]
-    runner.unstarted += [(key, "in the source, and its program does not have it") for key in lost]
+    # 3. run it
+    steps = ", every step of the long tests" if args.all_steps else ""
+    print(f"{args.tier}: {len(keys)} tests of {len(programs)} programs, {args.jobs} at once{steps}", flush=True)
     runner.run(sorted(keys))
     tools = 0
     if not args.mount and not args.fault and (args.tier == "default" or change and change.tools):
-        words = [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tools", "-p", "test_*.py"]
-        env = {**os.environ, "PYTHONWARNINGS": "ignore"}
-        with tempfile.TemporaryFile("w+") as out:  # a pipe would wait for what a test left behind
-            tools = subprocess.run(words, cwd=ROOT, env=env, stdout=out, stderr=out).returncode
-            out.seek(0)
-            said = out.read()
-        print(said, end="", flush=True)
-        if skips := re.search(r"^OK \((.*skipped=\d+)", said, re.MULTILINE):
-            runner.skipped.append((("the tests of the tools",), f"NOT_RUN: {skips[1]}"))
+        tools = tool_tests(runner)
     if args.record:
-        Path(args.record).write_text("".join(f"{chr(9).join(key)}\t{took:.1f}\n" for key, took in sorted(runner.took.items())))
+        Path(args.record).write_text(
+            "".join(
+                f"{chr(9).join(key)}\t{took:.1f}\n"
+                for key, took in sorted(runner.took.items())
+                if took >= ci_tests.SLOW_SECONDS
+            )
+        )
 
-    # what quick runs may mount nothing
-    code, missing = verdict(runner, tools, keys, args.tier == "quick" and args.mount)
-    name = " ".join([args.tier, *(["--fault"] if args.fault else []), *(["--mount"] if args.mount else [])])
+    # 4. say how it ended; what quick runs may mount nothing
+    code = verdict(runner, tools, args.tier == "quick" and args.mount and not keys)
+    name = args.tier + " --all-steps" * args.all_steps + " --fault" * args.fault + " --mount" * args.mount
     print(f"\n{name}: {VERDICT[code]}")
-    print(f"  {runner.passed} passed, {len(runner.failed)} failed, {len(missing)} required tests not run; ", end="")
+    print(
+        f"  {runner.passed} passed, {len(runner.failed)} failed, {len(runner.missing)} required tests not run; ", end=""
+    )
     print(f"built in {built - began:.0f} s, ran in {time.monotonic() - built:.0f} s")
     for key in sorted(runner.failed):
         print("  FAILED", *key)
     if tools:
         print("  FAILED the tests of the tools")
-    for key, why in sorted(missing):
+    for key, why in sorted(runner.missing):
         print("  REQUIRED, not run", *key, f"({why[:160]})")
-    away = collections.Counter(outside(why, args.fault) for _, why in runner.skipped)
-    for need, count in away.most_common():
-        if need:
-            print(f"  not run: {count}, {need.removeprefix('nothing: ')}" if need.startswith("nothing") else f"  not run: {count} that need {need}")
-    if binaries is None or args.fault and not args.mount:
-        for reason, left in sorted(apart.items()):
-            more = " (`default --fault`)" if "fault" in reason else ""
-            print(f"  not compiled here: {len(left)} that need {reason}{more}")
-    if elsewhere:
-        print(f"  not run: {len(elsewhere)} " + ("that need no mount (without --mount)" if args.mount else "that mount FUSE (--mount)"))
-    if later and args.tier == "quick":
-        print(f"  not run: {later} slow tests of what you changed; `default` runs them")
-    elif later and args.tier == "default":
-        print(f"  not run: {later} slow tests whose turn is another one; this was turn {ci_tests.turn() + 1} of {ci_tests.TURNS}")
-    if off:
-        print(f"  off by default: {off}, load tests or tests run by hand")
+    for what, count in runner.not_run.most_common():
+        print(f"  not run: {count} {what}")
     if args.tier == "quick":
         print("  not run: the parts that use what you changed; `default` runs them before the merge")
     return code

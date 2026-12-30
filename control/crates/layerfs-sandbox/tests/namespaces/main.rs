@@ -1,5 +1,6 @@
 mod commands;
 mod daemons;
+mod destroy_fault;
 mod environment;
 mod exec_threads;
 #[allow(dead_code)]

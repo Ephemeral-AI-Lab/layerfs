@@ -1,6 +1,6 @@
 //! #768 independent verification on PostgreSQL: the Store's allocators
-//! after a Commit whose reply is lost, at every step of its flight
-//! (`fault_proxy::steps`, a run's turn of them; every message with
+//! after a Commit whose reply is lost, at the listed steps of its flight
+//! (`fault_proxy::steps`, `Take::Listed`; every message with
 //! `LAYERFS_SWEEP_ALL=1`).
 //!
 //! Each run Commits a change that takes many inode ordinals (a new directory
@@ -24,7 +24,7 @@ use crate::adversary::{
     apply, check_attempt, commit, random_bytes, tree_of, verdict, write, Op, Service, TestStore,
     Verdict,
 };
-use crate::fault_proxy::{assert_reached, flight as text, steps, this_turn, Fault, FaultProxy};
+use crate::fault_proxy::{assert_reached, flight as text, steps, Fault, FaultProxy, Take};
 use crate::verify768;
 
 const SEED: &[(&str, &[u8])] = &[("/seed", b"seed\n")];
@@ -148,7 +148,7 @@ fn sweep(tag: &str, flight: Flight, fault: Fault) {
     proxy.rows_as_one();
     run(&store, &proxy, &proxied, "prime", flight, None);
     let (log, _) = run(&store, &proxy, &proxied, "clean", flight, None);
-    let (k, selected) = (log.len(), this_turn(tag, steps(&log, fault)));
+    let (k, selected) = (log.len(), Take::Listed.of(tag, steps(&log, fault)));
     println!(
         "VERIFY_UNKNOWN_FLIGHT {{\"tag\":\"{tag}\",\"flight\":\"{}\"}}",
         text(&log)

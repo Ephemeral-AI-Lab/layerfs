@@ -125,9 +125,9 @@ fn writes_queued_past_the_write_threads_wait_for_go_and_leave_reads_free() {
 
 #[test]
 fn a_stalled_input_is_refused_after_its_waiting_bound_despite_keepalives() {
-    // this worker's 30 s minimum-progress bound is shortened to 3 s
+    // this worker's 30 s minimum-progress bound is shortened to 2 s
     let home = fixture::Fixture::new();
-    let worker = home.start_with("LAYERFS_TEST_STREAM_WAIT_MS", 3_000);
+    let worker = home.start_with("LAYERFS_TEST_STREAM_WAIT_MS", 2_000);
     home.ping();
     let home = prepare_in(home, &["work"]);
     let path = &home.paths.home;
@@ -163,12 +163,12 @@ fn a_stalled_input_is_refused_after_its_waiting_bound_despite_keepalives() {
     let message = error.get_text("message").unwrap();
     assert!(
         message.contains("less than")
-            && message.contains("in 3 s of waiting")
+            && message.contains("in 2 s of waiting")
             && message.contains("nothing was committed"),
         "{answer:?}"
     );
     assert!(
-        waited >= Duration::from_millis(2_900) && waited < Duration::from_secs(13),
+        waited >= Duration::from_millis(1_900) && waited < Duration::from_secs(12),
         "{waited:?}"
     );
     drop(exchange);

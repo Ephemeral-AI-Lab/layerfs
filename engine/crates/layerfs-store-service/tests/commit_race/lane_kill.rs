@@ -14,8 +14,8 @@
 //!   connection that died fails its `BEGIN`; a dead writer is seen before
 //!   the hold is returned (`hold_lane_unmoved`). The Commit publishes in
 //!   neither case.
-//! * Inside the lane: at the writer messages between the lane's grant and
-//!   its release (a run takes its turn of them, `LAYERFS_TEST_TURN`), the writer's replies are held and the lane backend is
+//! * Inside the lane: at the listed writer messages between the lane's grant
+//!   and its release, the writer's replies are held and the lane backend is
 //!   terminated (`support/fault_sweep.rs`, `Fault::HoldKillOther`): finding
 //!   #10's nested write must then not publish without the lane.
 //!
@@ -45,7 +45,7 @@ use adversary::{
     check_attempt, commit, commit_forced, verdict, wait_until, write, Node, Service, TestStore,
     Tree, Verdict,
 };
-use fault_proxy::{Fault, FaultProxy};
+use fault_proxy::{Fault, FaultProxy, Take};
 use fault_sweep::{Flight, Positions};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -254,6 +254,7 @@ fn the_lane_backend_killed_while_the_commit_works_inside_the_lane() {
         Fault::HoldKillOther,
         Flight::Forced,
         Positions::InLaneWriter,
+        Take::Listed,
     );
 }
 

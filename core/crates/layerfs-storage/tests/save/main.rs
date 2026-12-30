@@ -16,6 +16,7 @@ mod encode_workers;
 mod encoder_reuse;
 mod exact_reuse_trust;
 mod files_counted_short;
+mod fixed_lists;
 mod kept_ids_pooled_chains;
 mod kept_reads;
 mod leaves_counted_short;
@@ -38,12 +39,12 @@ mod root_to_restore;
 mod settle_faults;
 #[path = "../support/mod.rs"]
 mod support;
+#[allow(dead_code)]
+#[path = "../support/take.rs"]
+mod take;
+mod trial_fault;
 mod trials_ahead;
 mod trials_and_waiting_records;
-#[allow(dead_code)]
-#[path = "../support/turn.rs"]
-mod turn;
-mod turns;
 mod unsettled_bases;
 mod unsettled_pages;
 mod unsettled_points;
