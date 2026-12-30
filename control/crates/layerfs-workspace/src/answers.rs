@@ -11,16 +11,6 @@ fn take(value: &SdkValue, name: &str) -> SdkValue {
     value.get(name).cloned().unwrap_or_default()
 }
 
-/// The paths of a list of `{ path, .. }` maps.
-fn paths(list: &SdkValue) -> Vec<SdkValue> {
-    let SdkValue::List(items) = list else {
-        return Vec::new();
-    };
-    (items.iter())
-        .map(|item| item.get("path").cloned().unwrap_or_default())
-        .collect()
-}
-
 /// `workspace.mount`: `{ workspace, path, outcome, branch, commit,
 /// base_layer, root, id, namespace }`.
 pub fn mounted(mounted: &Mounted) -> SdkValue {
@@ -58,9 +48,7 @@ pub fn committed(answer: &SdkValue) -> SdkValue {
     let unchanged = answer.get_text("kind") == Some("UpToDate");
     let made = take(answer, "commit");
     let merged = take(answer, "merged");
-    let cut = answer.get_bool("lwwTruncated");
-    let (overwritten, overwritten_count) =
-        layerfs_home::reply::values::shown(paths(&take(answer, "lww")), 0, cut);
+    let (overwritten, overwritten_count) = layerfs_home::reply::values::overwritten(answer);
     let created = made.get_int("time").map_or(SdkValue::Null, |ms| {
         SdkValue::Text(layerfs_home::reply::time::iso(ms))
     });

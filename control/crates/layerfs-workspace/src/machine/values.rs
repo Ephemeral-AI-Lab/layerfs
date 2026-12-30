@@ -6,7 +6,9 @@
 //! codes. A daemon control refusal is the Sandbox's
 //! (`layerfs_sandbox::route::daemon::refusal`).
 use layerfs_history::{CommitId, CommitOutcome};
-use layerfs_protocol::daemon::{CommitKnowledge, ConflictReport, ForcedOutcome, WorkspaceStatus};
+use layerfs_protocol::daemon::{
+    CommitKnowledge, ConflictReport, ForcedOutcome, MergedCommit, WorkspaceStatus,
+};
 use layerfs_protocol::sdk::{
     commit_value, conflicts, conflicts_truncated, hex, lww, lww_truncated,
 };
@@ -96,49 +98,43 @@ pub fn status(status: &WorkspaceStatus, current_head: Option<Option<CommitId>>) 
     ])
 }
 
-fn outcome(
-    outcome: &CommitOutcome,
-    merged: SdkValue,
-    lww_value: SdkValue,
-    lww_omitted: bool,
-) -> SdkValue {
-    match outcome {
+fn outcome(outcome: &CommitOutcome, merge: Option<&MergedCommit>) -> SdkValue {
+    let merged = merge.map_or(SdkValue::Null, |done| {
+        SdkValue::map([("from", head(done.from)), ("head", head(done.head))])
+    });
+    let decisions = merge.map_or(&[][..], |done| done.lww.as_slice());
+    let cut = lww_truncated(decisions);
+    let mut value = match outcome {
         CommitOutcome::Committed { record, displaced } => SdkValue::map([
             ("kind", SdkValue::text("Committed")),
             ("head", SdkValue::text(hex(record.id.as_slice()))),
             ("commit", commit_value(record, None)),
             ("displacedHead", head(*displaced)),
             ("merged", merged),
-            ("lww", lww_value),
-            ("lwwTruncated", SdkValue::Bool(lww_omitted)),
+            ("lww", lww(decisions)),
+            ("lwwTruncated", SdkValue::Bool(cut)),
         ]),
         CommitOutcome::UpToDate { head: at, root } => SdkValue::map([
             ("kind", SdkValue::text("UpToDate")),
             ("head", head(*at)),
             ("root", SdkValue::text(hex(root.as_bytes()))),
             ("merged", merged),
-            ("lww", lww_value),
-            ("lwwTruncated", SdkValue::Bool(lww_omitted)),
+            ("lww", lww(decisions)),
+            ("lwwTruncated", SdkValue::Bool(cut)),
         ]),
-    }
+    };
+    value.add_cut_count("overwrittenCount", decisions.len(), cut);
+    value
 }
 
 /// `sandbox.commit`: Committed or UpToDate, with `merged` when the head had
 /// moved; a conflict is the `Conflict` refusal.
 pub fn commit(reply: &CommitReply) -> Result<SdkValue, SdkRefusal> {
     let value = match reply {
-        CommitReply::Committed(done) | CommitReply::Folded(done) => Ok(outcome(
-            done,
-            SdkValue::Null,
-            SdkValue::List(Vec::new()),
-            false,
-        )),
-        CommitReply::Merged(done) | CommitReply::MergeFolded(done) => Ok(outcome(
-            &done.outcome,
-            SdkValue::map([("from", head(done.from)), ("head", head(done.head))]),
-            lww(&done.lww),
-            lww_truncated(&done.lww),
-        )),
+        CommitReply::Committed(done) | CommitReply::Folded(done) => Ok(outcome(done, None)),
+        CommitReply::Merged(done) | CommitReply::MergeFolded(done) => {
+            Ok(outcome(&done.outcome, Some(done)))
+        }
         CommitReply::Conflict(report) => Err(SdkRefusal {
             code: "Conflict".to_owned(),
             message: conflict_message(report),

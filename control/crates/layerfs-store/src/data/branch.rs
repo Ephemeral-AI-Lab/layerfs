@@ -8,7 +8,7 @@ use layerfs_home::reply::cursor;
 use layerfs_home::reply::events::Events;
 use layerfs_home::reply::outcome::failed;
 use layerfs_home::reply::outcome::{refused, shell_word, with_fix, Outcome};
-use layerfs_home::reply::values::shown;
+use layerfs_home::reply::values::{overwritten, shown};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
@@ -277,13 +277,14 @@ pub fn merge(home: &Path, events: &mut Events<'_>, request: &BranchMerge) -> Out
         (false, true) => "fast_forward",
         (false, false) => "merged",
     };
-    let path = |row: &SdkValue| row.get("path").cloned().unwrap_or_default();
-    let paths = rows(value.get("lww")).iter().map(path).collect();
-    // each list keeps its first 20; its count only when it was cut
-    let (overwritten, overwritten_count) = shown(paths, 0, value.get_bool("lwwTruncated"));
+    let (overwritten, overwritten_count) = overwritten(&value);
+    let total = value
+        .get_int("unitsCount")
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or_default();
     let (units, units_count) = shown(
         rows(value.get("units")).to_vec(),
-        0,
+        total,
         value.get_bool("unitsTruncated"),
     );
     Ok(SdkValue::map([

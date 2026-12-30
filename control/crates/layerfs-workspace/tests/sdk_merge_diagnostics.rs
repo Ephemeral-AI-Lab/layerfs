@@ -53,6 +53,50 @@ fn sdk_conflict_keeps_its_outcome_and_explicit_byte_window_flags() {
     assert_eq!(next.get_int("conflicts_count"), Some(900));
 }
 
+/// The SDK answers from the supplied decisions even for an unchanged
+/// outcome. Both a normal merge and a folded merge use the same total.
+#[test]
+fn workspace_merge_totals_survive_the_sdk_byte_window() {
+    use layerfs_history::CommitOutcome;
+    use layerfs_protocol::daemon::MergedCommit;
+
+    for count in [21, 200, 4000] {
+        let merged = MergedCommit {
+            outcome: CommitOutcome::UpToDate {
+                head: None,
+                root: layerfs_content::ObjectId::for_bytes(b"root"),
+            },
+            from: None,
+            head: None,
+            lww: (0..count)
+                .map(|i| LwwDecision {
+                    path: format!("/generated/{i}.txt"),
+                    kept_ours: true,
+                    deleted: false,
+                    rule: "*.txt".into(),
+                })
+                .collect(),
+        };
+        for reply in [
+            CommitReply::Merged(Box::new(merged.clone())),
+            CommitReply::MergeFolded(Box::new(merged)),
+        ] {
+            let value = values::commit(&reply).unwrap();
+            // With 21 rows the byte window is complete. Only the SDK
+            // display limit cuts it, so the internal reply needs no field.
+            if count == 21 {
+                assert!(value.get("overwrittenCount").is_none());
+            }
+            let answer = layerfs_workspace::answers::committed(&value);
+            let Some(SdkValue::List(paths)) = answer.get("overwritten") else {
+                panic!("missing paths");
+            };
+            assert_eq!(paths.len(), 20);
+            assert_eq!(answer.get_int("overwritten_count"), Some(count));
+        }
+    }
+}
+
 /// A conflict list that was not cut answers no `conflicts_count`.
 #[test]
 fn an_uncut_conflict_list_has_no_count() {

@@ -418,6 +418,13 @@ the first child is absent.
 | `branch.list_commits`, `project.list_branches` | Newest first / byte-name order; catalog pages of `MAXIMUM_PAGE_RECORDS` (128). | same |
 | `branch.commits`, `branch.get_commit` | Saved history from a Branch-qualified pin (`resolve_context`): `main` follows publication Layers, a Branch its Commit parents; a Commit outside the Branch history is `NoSuchCommit`. | [`history/saved.rs`](../../../../engine/crates/layerfs-store-service/src/history/saved.rs), [`src/families/commit/`](../../../../engine/crates/layerfs-store-service/src/families/commit/) |
 
+The Store counts overwrite and unit decisions before bounding the reply by
+bytes. Branch merge carries `overwrittenCount` or `unitsCount` only when
+the corresponding window omits decisions. A file change likewise carries
+`overwrittenCount` with the Commit when its byte window first cuts the
+list. Control shows at most 20 rows and keeps the total for a cut list
+without reading the Commit again.
+
 A merge unit (a glob list) that both sides changed comes whole from the side
 with the later write (ours on a tie); the losing side is reverted in the same
 Save before the ordinary merge. The decision algorithm is in

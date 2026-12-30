@@ -565,8 +565,10 @@ The Workspace stays mounted.
 
 When the Branch moved since the mount the changes are merged first
 (`merged: true`; `overwritten` lists the paths a newer-write-wins rule
-decided, the first 20, then `overwritten_count`); `--force` commits over the
-moved head instead, and `displaced`, in both forms, is the head it replaced.
+decided, up to 20 paths). When the SDK cuts the list, `overwritten_count`
+counts the decisions received from the daemon before the SDK byte window.
+`--force` commits over the moved head instead, and `displaced`, in both
+forms, is the head it replaced.
 Keep that id: the displaced Commit is no longer in this Branch's history, so
 the Branch's lists do not show it and `branch fork` from this Branch refuses it
 (`NotFound`). `commit get`, `commit diff` and `file read --at` still read it, by

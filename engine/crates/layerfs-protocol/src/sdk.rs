@@ -68,6 +68,14 @@ impl SdkValue {
         )
     }
 
+    /// Keep a known total beside a byte-limited list. Complete replies
+    /// already carry their count in the list and retain their original shape.
+    pub fn add_cut_count(&mut self, name: &str, total: usize, cut: bool) {
+        if let (true, Self::Map(fields)) = (cut, self) {
+            fields.push((name.to_owned(), Self::Int(total as i64)));
+        }
+    }
+
     /// Text.
     pub fn text(value: impl Into<String>) -> Self {
         Self::Text(value.into())
@@ -536,6 +544,13 @@ pub fn commit_value(record: &CommitRecord, branch: Option<&str>) -> SdkValue {
             SdkValue::Bool(meta.lww_truncated || meta.lww.len() > count),
         ),
     ]);
+    // A file change answers from this bounded record. Keep the total when
+    // this projection was the first to cut the list.
+    value.add_cut_count(
+        "overwrittenCount",
+        meta.lww.len(),
+        count < meta.lww.len() && !meta.lww_truncated,
+    );
     // The merge units a Branch merge ran with (#352 F-057), only when given.
     if let (false, SdkValue::Map(fields)) = (meta.units.is_empty(), &mut value) {
         let units = meta.units.iter().map(|unit| {

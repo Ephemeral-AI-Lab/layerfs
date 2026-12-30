@@ -812,6 +812,58 @@ fn write_many(home: &Path, branch: &str, count: usize, text: &str) {
     );
 }
 
+/// A merge counts both sets of decisions before the Store bounds either
+/// list by bytes. Only the remaining paths are resolved by `.lww`.
+#[test]
+fn merge_totals_survive_both_reply_windows() {
+    for (paths, units) in [(20, 20), (21, 21), (170, 100)] {
+        let (home, folder) = project();
+        write(&home, "/.lww", t("*.txt\n"));
+        write_many(&home, "dev", paths + units, "base\n");
+        ok(
+            &home,
+            "branch.fork",
+            &[p(), ("name", t("other")), ("from", t("dev"))],
+        );
+        write_many(&home, "dev", paths + units, "ours\n");
+        write_many(&home, "other", paths + units, "theirs\n");
+        let patterns = (0..units).map(|i| t(&format!("/c{i:02}.txt"))).collect();
+        let merged = ok(
+            &home,
+            "branch.merge",
+            &[
+                p(),
+                dev(),
+                ("from", t("other")),
+                ("units", SdkValue::List(patterns)),
+                detail(),
+            ],
+        );
+        let got = ok(
+            &home,
+            "commit.get",
+            &[p(), ("commit", t(&head(&merged))), detail()],
+        );
+        for (key, total) in [("overwritten", paths), ("units", units)] {
+            let Some(SdkValue::List(rows)) = merged.get(key) else {
+                panic!("missing {key}");
+            };
+            assert_eq!(rows.len(), 20);
+            let count = if total > 20 {
+                SdkValue::Int(total as i64)
+            } else {
+                SdkValue::Null
+            };
+            assert_eq!(merged.get(&format!("{key}_count")), Some(&count), "{key}");
+        }
+        for key in ["overwritten", "overwritten_count"] {
+            assert_eq!(merged.get(key), got.get(key), "{key}");
+        }
+        std::fs::remove_dir_all(home).unwrap();
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+}
+
 /// A merge's path `Conflict` (RC-A F1) answers as a Workspace Commit's
 /// does: the head of the Branch merged into as `commit`, the first 20
 /// conflicting paths as `conflicts` (text, no engine objects), and
