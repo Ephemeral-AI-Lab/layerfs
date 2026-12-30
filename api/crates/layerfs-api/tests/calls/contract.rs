@@ -14,7 +14,8 @@
 //!   its short keys, with no I/O.
 //! - The codes, the fold of today's codes, the states and their companions
 //!   and the progress event are the specification's.
-//! - The three pilot calls answer in the row's shape against a real home.
+//! - Unix checks all three pilot calls against their rows. Native Windows
+//!   checks the shared Home state and refuses sections and log calls.
 //!
 //! Every package has landed: [`PENDING_MUST_BE_EMPTY`] holds the pending
 //! file empty.
@@ -1068,7 +1069,22 @@ fn home_get_answers_in_its_row_s_shape() {
     // a section answers only when asked for, in both forms
     assert!(long.get("tree").is_none() && long.get("platforms").is_none());
     call(&home, "store.create", &[("name", SdkValue::text("shop"))]).unwrap();
-    let short = call(&home, "home.get", &[with(&["tree"])]).unwrap();
+    #[cfg(unix)]
+    check_home_tree(&home, &pending, said);
+    #[cfg(windows)]
+    {
+        let short = call(&home, "home.get", &[]).unwrap();
+        let long = call(&home, "home.get", &[DETAIL]).unwrap();
+        check_answer(&pending, said, &short, &long);
+        assert_eq!(short.get_text("state"), Some("ready"));
+        check_no_home_sections(&home);
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+fn check_home_tree(home: &Path, pending: &SdkValue, said: &SdkValue) {
+    let short = call(home, "home.get", &[with(&["tree"])]).unwrap();
     let tree = at(&short, "tree");
     assert_eq!(keys(tree), texts(at(at(at(said, "with"), "tree"), "keys")));
     // The host and its ready sqlite Store have separate lists.
@@ -1087,8 +1103,8 @@ fn home_get_answers_in_its_row_s_shape() {
     assert_eq!(stores[0].get_text("store"), Some("shop"));
     assert_eq!(stores[0].get_text("engine"), Some("sqlite"));
     assert_eq!(stores[0].get_text("machine"), Some(host));
-    let long = call(&home, "home.get", &[DETAIL, with(&["tree"])]).unwrap();
-    let mut top = spelled(&pending, "home.get", at(said, "long"));
+    let long = call(home, "home.get", &[DETAIL, with(&["tree"])]).unwrap();
+    let mut top = spelled(pending, "home.get", at(said, "long"));
     top.push("tree".to_owned());
     assert_eq!(keys(&long), top);
     let tree = at(&long, "tree");
@@ -1104,16 +1120,36 @@ fn home_get_answers_in_its_row_s_shape() {
     assert_eq!(store.get_text("engine"), Some("sqlite"));
     assert_eq!(store.get_text("state"), Some("ready"));
     // an undeclared section is refused before anything is read
-    let refused = call(&home, "home.get", &[with(&["live"])]).unwrap_err();
+    let refused = call(home, "home.get", &[with(&["live"])]).unwrap_err();
     assert_eq!(
         refused,
         "InvalidInput: home.get: `with` names `live`; this call takes platforms, tree"
     );
-    let _ = std::fs::remove_dir_all(&home);
 }
 
+#[cfg(windows)]
+fn check_no_home_sections(home: &Path) {
+    assert!(layerfs_api::find("home.get").unwrap().with.is_empty());
+    for section in ["tree", "platforms", "live"] {
+        let expected = format!(
+            "InvalidInput: home.get: `with` names `{section}`, and this call takes no section"
+        );
+        for args in [vec![with(&[section])], vec![DETAIL, with(&[section])]] {
+            assert_eq!(call(home, "home.get", &args).unwrap_err(), expected);
+        }
+    }
+}
+
+#[cfg(windows)]
 #[test]
-#[cfg(feature = "machine")]
+fn home_get_refuses_sections_before_opening_a_home() {
+    let home = tempdir("home-sections");
+    check_no_home_sections(&home);
+    assert!(!home.exists());
+}
+
+#[cfg(all(unix, feature = "machine"))]
+#[test]
 fn home_get_with_platforms_answers_its_rows_in_both_forms() {
     let spec = read(SPEC);
     let said = at(at(row(&spec, "home.get"), "with"), "platforms");
@@ -1147,6 +1183,19 @@ fn home_get_with_platforms_answers_its_rows_in_both_forms() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn home_log_calls_are_absent_from_the_native_table() {
+    let home = tempdir("home-log");
+    for name in ["home.log", "home.clear_log", "logs.list", "logs.reset"] {
+        assert!(layerfs_api::find(name).is_none(), "{name}");
+        let refused = call(&home, name, &[]).unwrap_err();
+        assert_eq!(refused, format!("InvalidInput: no call named `{name}`"));
+    }
+    assert!(!home.exists());
+}
+
+#[cfg(unix)]
 #[test]
 fn home_log_and_clear_log_answer_in_their_rows_shapes() {
     let spec = read(SPEC);

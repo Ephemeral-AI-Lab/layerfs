@@ -12,6 +12,11 @@ share their implementations with Unix. The table also exposes `project.init`,
 The [table tests](../../../../api/crates/layerfs-api/tests/support/windows_table.rs)
 check the Windows files on both platforms and the live call order on Windows.
 
+Windows supports `home.init` and the short and detailed forms of `home.get`.
+It rejects `--with tree` and `--with platforms`, even after a Store is created.
+The [Home contract tests](../../../../api/crates/layerfs-api/tests/calls/contract.rs)
+also verify that `home.log` and `home.clear_log` are absent on Windows.
+
 A trusted controller owns the daemon, its private control channel and client
 lifetimes. The CLI is one process per call. The Windows Client for NFS opens
 a letterless UNC share on the same host. It uses the existing
