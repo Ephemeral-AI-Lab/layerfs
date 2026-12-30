@@ -21,7 +21,10 @@
 //!    filters), its root as expected, and `project_epoch.epoch` kept in
 //!    `set_config('layerfs.epoch', .., true)`: one statement, one snapshot.
 //!    Checked before the rows, so a Commit whose head moved leaves without
-//!    publishing under the Branch key.
+//!    publishing under the Branch key. For a Workspace that registered a
+//!    mount label, the same statement reads that label by its operation id
+//!    (`head_held.sql`, `$7`): the head and the epoch come first, then the
+//!    label.
 //! 6. The publication's rows (`publish_rows`, checked; only with rows),
 //!    updating a PID-sharded `store_totals` row (`id = 1 + abs(pg_backend_pid()) % 64`).
 //! 7. The next serial (`history_serial_seq`) and the Commit insert with its
@@ -43,9 +46,9 @@
 //! | --- | --- | --- |
 //! | 1 | `22012` (generation moved) | `StaleStore` |
 //! | 4, 6 | `55P03`, `40P01` (lock wait) | `Busy` |
-//! | 5 | `22P02` (the Workspace's own label `$7` is not live) | `Conflict("holder label is gone")` |
 //! | 5 | `22012` (Branch moved, absent or retired; root differs) | race |
 //! | 5 | `22003` (no `project_epoch` row) | `Conflict("project epoch")` |
+//! | 5 | `22P02` (the Workspace's mount label is gone; a held Commit) | `Conflict("holder label is gone")`, no fallback |
 //! | 6 | `22012` (an object already stored: a lost identity) | race |
 //! | 6 | `22003` (a value block or signature refused) | `Integrity` |
 //! | 7 | `22012` (the Commit identity exists) | race |
@@ -87,6 +90,8 @@ use postgres::types::ToSql;
 use std::sync::atomic::Ordering;
 
 const HEAD: &str = include_str!("../../../../sql/postgresql/fused/head.sql");
+/// [`HEAD`] with the Committing Workspace's mount label.
+const HEAD_HELD: &str = include_str!("../../../../sql/postgresql/fused/head_held.sql");
 pub(crate) const HINTS: &str = include_str!("../../../../sql/postgresql/fused/hints.sql");
 const COMMIT: &str = include_str!("../../../../sql/postgresql/fused/commit.sql");
 const LINEAGE_PARENT: &str = include_str!("../../../../sql/postgresql/fused/lineage_parent.sql");
@@ -103,6 +108,7 @@ pub(crate) fn texts(schema: &str) -> Vec<String> {
         PACK,
         ROWS,
         HEAD,
+        HEAD_HELD,
         HINTS,
         COMMIT,
         LINEAGE_PARENT,
@@ -152,7 +158,9 @@ impl<'a> Message<'a> {
     }
 }
 
-/// Makes the fused Commit; see the module documentation.
+/// Makes the fused Commit; see the module documentation. With `holder`, the
+/// Committing Workspace's mount label, the head statement reads that label
+/// too (`head_held.sql`).
 pub(crate) fn commit(
     session: &Session,
     tail: Option<&Publication>,
@@ -242,20 +250,24 @@ pub(crate) fn commit(
         request.expected_base.as_slice(),
     );
     let head = request.expected_head.map(|id| id.to_bytes().to_vec());
-    message.statement(
-        Step::Head,
-        qualified(HEAD),
-        vec![
-            bytes(branch),
-            bytes(stack),
-            bytes(base),
-            optional(head.as_deref()),
-            bytes(request.expected_root.as_bytes()),
-            Box::new(nonce.clone()),
-            optional(holder.as_ref().map(<[u8; 16]>::as_slice)),
-        ],
-        17 + 17 + 33 + 33 + 32 + 32 + 16,
-    );
+    let mut head_values: Vec<Value<'static>> = vec![
+        bytes(branch),
+        bytes(stack),
+        bytes(base),
+        optional(head.as_deref()),
+        bytes(request.expected_root.as_bytes()),
+        Box::new(nonce.clone()),
+    ];
+    let mut head_bound = 17 + 17 + 33 + 33 + 32 + 32;
+    let (head_sql, held) = match holder {
+        None => (HEAD, false),
+        Some(holder) => {
+            head_values.push(bytes(&holder));
+            head_bound += 16;
+            (HEAD_HELD, true)
+        }
+    };
+    message.statement(Step::Head, qualified(head_sql), head_values, head_bound);
     if let Some(batch) = tail {
         let (values, bound) = row_values(batch)?;
         let mut values = with(values, &nonce);
@@ -334,7 +346,7 @@ pub(crate) fn commit(
     let outcome = if parallel_branch_commit {
         session
             .pipeline_on_upload(true, &requests, &release, |replies, trusted| {
-                let outcome = decided(decide(steps, &replies, trusted), trusted);
+                let outcome = decided(decide(steps, &replies, trusted, held), trusted);
                 let unknown = matches!(outcome, Err(Decision::Unknown));
                 (outcome, unknown)
             })
@@ -347,7 +359,7 @@ pub(crate) fn commit(
                 true,
                 Some(&release),
                 |replies, trusted| {
-                    let outcome = decided(decide(steps, &replies, trusted), trusted);
+                    let outcome = decided(decide(steps, &replies, trusted, held), trusted);
                     let unknown = matches!(outcome, Err(Decision::Unknown));
                     (outcome, unknown)
                 },
@@ -418,6 +430,7 @@ fn decide(
     steps: &[Step],
     replies: &[Result<Reply, crate::backend::postgresql::session::pipeline::Refusal>],
     rolled_back: bool,
+    held: bool,
 ) -> Result<(), Decision> {
     if replies.len() != steps.len() {
         return Err(Decision::Unknown);
@@ -439,13 +452,14 @@ fn decide(
         };
         let division = *code == SqlState::DIVISION_BY_ZERO;
         let range = *code == SqlState::NUMERIC_VALUE_OUT_OF_RANGE;
+        // The held head statement's text-to-integer cast is its label's
+        // refusal and its only one.
+        let label = held && *code == SqlState::INVALID_TEXT_REPRESENTATION;
         return Err(match step {
             Step::Begin if division => Decision::Refused(HistoryError::StaleStore),
             Step::Head if division => Decision::Race,
-            Step::Head if *code == SqlState::INVALID_TEXT_REPRESENTATION => {
-                Decision::Refused(crate::gc::fence::HOLDER_GONE)
-            }
             Step::Head if range => Decision::Refused(HistoryError::Conflict("project epoch")),
+            Step::Head if label => Decision::Refused(crate::gc::fence::HOLDER_GONE),
             Step::Rows if division => Decision::Race,
             Step::Rows if range => Decision::Refused(HistoryError::Integrity("persistence")),
             Step::Commit | Step::Lineage | Step::Advance if division => Decision::Race,

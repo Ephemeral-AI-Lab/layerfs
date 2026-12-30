@@ -2,12 +2,12 @@
 //! short-lived guard a shared Init/merge holds.
 use crate::lookup;
 use layerfs_history::records::{
-    GcAuditAfter, GcAuditPage, GcBranchAuditPage, GcIntent, GcIntentDone, GcIntentKind,
-    GcReconcile, GcScopeKind,
+    AddLayerOutcome, AddLayerRequest, BranchMergeRequest, GcAuditAfter, GcAuditPage,
+    GcBranchAuditPage, GcIntent, GcIntentDone, GcIntentKind, GcReconcile, GcScopeKind,
 };
 use layerfs_history::{
-    BranchRecord, HistoryCatalog, HistoryResult, LayerStackId, LayerStackRecord, PlaceAuthority,
-    PlaceView,
+    BranchRecord, BranchSnapshot, HistoryCatalog, HistoryResult, LayerStackId, LayerStackRecord,
+    PlaceAuthority, PlaceView,
 };
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -404,11 +404,40 @@ impl<'a> SharedIntent<'a> {
         })
     }
 
-    /// The catalog this call publishes through, held by the label it
-    /// registered; `None` when it registered none.
-    pub(crate) fn held(&self) -> Result<Option<Box<dyn HistoryCatalog>>, SdkRefusal> {
-        let held = self.admitted.then(|| self.catalog.held(self.op_id));
-        held.transpose().map_err(lookup::history)
+    /// The label a held publication names: `None` when this call registered
+    /// none (a catalog without admission).
+    pub fn holder(&self) -> Option<[u8; 16]> {
+        self.admitted.then_some(self.op_id)
+    }
+
+    /// A merge's one publication, into an existing Branch or a new one: held
+    /// by this call's label when it registered one, so the statement that
+    /// opens the fence reads it.
+    pub(crate) fn merge(
+        &self,
+        catalog: &dyn HistoryCatalog,
+        request: &BranchMergeRequest,
+        existing: bool,
+    ) -> HistoryResult<BranchSnapshot> {
+        match self.holder() {
+            Some(holder) => catalog.merge_held(request, existing, holder),
+            None if existing => catalog.merge_into_branch(request),
+            None => catalog.merge_branch(request),
+        }
+    }
+
+    /// A publication's one write, of the root prepared from `request`'s
+    /// Commit: held by this call's label when it registered one.
+    pub(crate) fn add_layer(
+        &self,
+        catalog: &dyn HistoryCatalog,
+        request: &AddLayerRequest,
+        root: layerfs_content::ObjectId,
+    ) -> HistoryResult<AddLayerOutcome> {
+        match self.holder() {
+            Some(holder) => catalog.add_layer_held(request, root, holder),
+            None => catalog.add_layer_with_root(request, root),
+        }
     }
 
     /// Releases the intent of a change that is published, reporting only a

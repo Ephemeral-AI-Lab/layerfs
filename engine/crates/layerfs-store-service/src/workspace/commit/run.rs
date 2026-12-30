@@ -788,12 +788,7 @@ impl BoundWorkspace {
                     Some(outcome) => Ok(outcome),
                     None => phase(timing, "publish", || {
                         self.authorize_publication()?;
-                        let history = &self.store.history;
-                        let held = self.gc_op.map(|op| history.held(op)).transpose();
-                        held.and_then(|held| {
-                            held.as_deref().unwrap_or(&**history).commit_branch(intent)
-                        })
-                        .map_err(CommitError::History)
+                        self.commit_history(intent)
                     }),
                 };
                 drop(lane);

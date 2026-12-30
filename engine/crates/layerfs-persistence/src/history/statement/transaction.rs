@@ -3,10 +3,8 @@ use super::{super::provider::HistoryProvider, bindings::Parameters};
 use crate::backend::postgresql::{history::binding_append, session::transaction::Mode};
 use crate::backend::seam::{Param, Record};
 use crate::backend::{Column, Engine, HistoryStatements, Mechanics};
-use crate::gc::fence::{HOLDER_GONE, LABEL_LIVE};
 use layerfs_history::HistoryResult;
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::{cell::RefCell, collections::HashMap};
 /// A statement [`Transaction::ahead`] announces: its key and parameters.
 pub(crate) type Asked = (&'static str, Vec<Param>);
 /// Answers by statement and parameters.
@@ -15,39 +13,11 @@ pub(crate) struct Transaction<'a> {
     backend: &'a dyn HistoryStatements,
     /// The answers so far, when the caller asked to keep them.
     seen: Option<Seen>,
-    /// The writer's own label, until the first statement has read it.
-    holder: Cell<Option<[u8; 16]>>,
 }
 impl<'a> Transaction<'a> {
     pub(crate) fn new(backend: &'a dyn HistoryStatements) -> Self {
-        Self::held(backend, None)
-    }
-    /// The write transaction of a call that registered the label `holder`:
-    /// its first statement reads that label, and one no longer live refuses
-    /// with [`HOLDER_GONE`] before the transaction writes. The question goes
-    /// in one message with the statements that follow it, so it costs no
-    /// round trip.
-    pub(crate) fn held(backend: &'a dyn HistoryStatements, holder: Option<[u8; 16]>) -> Self {
-        let (seen, holder) = (None, Cell::new(holder));
-        Self {
-            backend,
-            seen,
-            holder,
-        }
-    }
-    /// Announces `next`, after the question about the label if it is still
-    /// to be asked, and answers that question.
-    fn announce(&self, mut next: Vec<(&str, Vec<Param>)>) -> HistoryResult<()> {
-        let Some(holder) = self.holder.take() else {
-            return self.backend.history_ahead(next).map_err(Into::into);
-        };
-        let label = vec![Param::Bytes(holder.to_vec())];
-        next.insert(0, (LABEL_LIVE, label.clone()));
-        self.backend.history_ahead(next)?;
-        match self.backend.history(LABEL_LIVE, label)?.is_empty() {
-            true => Err(HOLDER_GONE),
-            false => Ok(()),
-        }
+        let seen = None;
+        Self { backend, seen }
     }
     /// This read transaction for one question whose parts read the same
     /// rows: a statement asked again answers what it answered, as it would
@@ -57,14 +27,10 @@ impl<'a> Transaction<'a> {
         Self {
             backend: self.backend,
             seen,
-            holder: self.holder.clone(),
         }
     }
     pub(crate) fn query(&self, key: &str, params: impl Parameters) -> HistoryResult<Vec<Record>> {
         let params = params.into_params();
-        if self.holder.get().is_some() {
-            self.announce(vec![(key, params.clone())])?;
-        }
         let Some(seen) = &self.seen else {
             return self.backend.history(key, params).map_err(Into::into);
         };
@@ -84,7 +50,7 @@ impl<'a> Transaction<'a> {
     /// an engine that then sends them in one message.
     pub(crate) fn ahead(&self, statements: impl FnOnce() -> Vec<Asked>) -> HistoryResult<()> {
         if self.backend.sends_ahead() {
-            self.announce(statements())?;
+            self.backend.history_ahead(statements())?;
         }
         Ok(())
     }
@@ -206,7 +172,7 @@ impl HistoryProvider {
                     for op in &orphans {
                         crate::gc::admission::intents::release_in(&tx, op)?;
                     }
-                    let value = f(&Transaction::held(b, self.holder))?;
+                    let value = f(&tx)?;
                     self.orphans().retain(|op| !orphans.contains(op));
                     deleted = orphans;
                     Ok(value)
@@ -217,9 +183,7 @@ impl HistoryProvider {
                 }
                 written
             }
-            Engine::Postgres(session) => {
-                session.run(true, |b| f(&Transaction::held(b, self.holder)))
-            }
+            Engine::Postgres(session) => session.run(true, |b| f(&Transaction::new(b))),
         }
     }
     /// One history write that needs nothing from the lane: binding hints and

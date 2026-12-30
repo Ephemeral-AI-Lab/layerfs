@@ -56,10 +56,10 @@ fn side_node(
 
 /// What [`merge_branch`] reads when both sides are at their expected nodes,
 /// in its order; with a new Commit, the serial it takes comes last.
-fn merge_reads(request: &BranchMergeRequest, into: Into) -> Vec<Asked> {
+fn merge_reads(request: &BranchMergeRequest, into: Into, holder: Option<[u8; 16]>) -> Vec<Asked> {
     let mut asked = vec![
         super::layerstack::ask_stack(request.stack),
-        crate::gc::fence::ask_open(request.stack),
+        crate::gc::fence::ask_open(request.stack, holder),
     ];
     asked.extend(request.sides.map(|(side, _)| match side {
         MergeSide::Main => super::layerstack::ask_stack(request.stack),
@@ -76,10 +76,14 @@ fn merge_reads(request: &BranchMergeRequest, into: Into) -> Vec<Asked> {
     asked
 }
 
+/// `holder`, when given, is the caller's project label (a merge, a
+/// publication): the fence's opening read reads it in the same statement,
+/// and one no longer live refuses before anything is written.
 pub(crate) fn merge_branch(
     tx: &Transaction<'_>,
     request: &BranchMergeRequest,
     into: Into,
+    holder: Option<[u8; 16]>,
 ) -> HistoryResult<BranchSnapshot> {
     if into == Into::Existing && request.sides[0].0 != MergeSide::Branch(request.branch) {
         return Err(HistoryError::InvalidInput("merge target"));
@@ -90,11 +94,11 @@ pub(crate) fn merge_branch(
     // commits after it changes the epoch `confirm` re-checks; a removal in
     // between is never invisible. The reads run in this order on the
     // server, in one message or in one each.
-    tx.ahead(|| merge_reads(request, into))?;
+    tx.ahead(|| merge_reads(request, into, holder))?;
     if super::layerstack::layer_stack(tx, request.stack)?.is_none() {
         return Err(HistoryError::Missing(Missing::LayerStack));
     }
-    let fence = crate::gc::fence::open(tx, request.stack)?;
+    let fence = crate::gc::fence::open(tx, request.stack, holder)?;
     for (side, expected) in request.sides {
         let actual = side_node(tx, request, side)?;
         if actual == expected {

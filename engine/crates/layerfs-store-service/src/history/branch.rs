@@ -23,9 +23,8 @@ use layerfs_content::{
 };
 use layerfs_history::{
     AddLayerOutcome, AddLayerRequest, BranchId, BranchMergeRequest, CommitHistoryRequest, CommitId,
-    CommitMeta, CommitRecord, CommitVia, ForkRequest, ForkSource, HistoryCatalog, HistoryError,
-    LayerId, LayerStackRecord, MergeCommit, MergeHead, MergeSide, NodeId, Relation,
-    MAXIMUM_PAGE_RECORDS,
+    CommitMeta, CommitRecord, CommitVia, ForkRequest, ForkSource, HistoryError, LayerId,
+    LayerStackRecord, MergeCommit, MergeHead, MergeSide, NodeId, Relation, MAXIMUM_PAGE_RECORDS,
 };
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_vfs::InodeSerials;
@@ -261,9 +260,7 @@ pub fn merge(store: &Arc<Store>, stack: &LayerStackRecord, request: &Merge<'_>) 
         Some(name),
     )?;
     let moving = Cell::new(false);
-    let held = admission.held()?;
-    let publisher = held.as_deref().unwrap_or(store.history());
-    let merged = merge_inner(store, stack, request, publisher, &moving);
+    let merged = merge_inner(store, stack, request, &admission, &moving);
     // Only the write that moves the head can have an unknown outcome.
     let value = merged.map_err(|error| match moving.get() {
         true => error,
@@ -273,13 +270,12 @@ pub fn merge(store: &Arc<Store>, stack: &LayerStackRecord, request: &Merge<'_>) 
     Ok(value)
 }
 
-/// `moving` is set before the one write that moves a head, which goes through
-/// `publisher`.
+/// `moving` is set before the one write that moves a head.
 fn merge_inner(
     store: &Arc<Store>,
     stack: &LayerStackRecord,
     merge: &Merge<'_>,
-    publisher: &dyn HistoryCatalog,
+    admission: &super::gc_admission::SharedIntent<'_>,
     moving: &Cell<bool>,
 ) -> Answer {
     let (left, right, message, units) = (merge.left, merge.right, merge.message, merge.units);
@@ -338,10 +334,7 @@ fn merge_inner(
     };
     let write = |request: &BranchMergeRequest| {
         moving.set(true);
-        match existing {
-            true => publisher.merge_into_branch(request),
-            false => publisher.merge_branch(request),
-        }
+        admission.merge(catalog, request, existing)
     };
     let reuse = |node, base, unchanged| -> Answer {
         let (head, root) = if unchanged {
@@ -707,8 +700,9 @@ pub fn publish(
         expected_branch_base: branch.base_layer,
     };
     let outcome = if published {
-        // Revalidate the stored publication without preparing another root.
-        catalog.add_layer(&request)
+        // The stored publication is revalidated as it is, without preparing
+        // another root: no new Layer, so no label.
+        catalog.revalidate_layer(&request)
     } else {
         let admission = super::gc_admission::SharedIntent::begin_publication(
             catalog,
@@ -717,9 +711,7 @@ pub fn publish(
         )?;
         let root = publication_root(store, stack, commit)
             .map_err(|error| args::before("publication", error))?;
-        let held = admission.held()?;
-        let publisher = held.as_deref().unwrap_or(catalog);
-        let result = publisher.add_layer_with_root(&request, root.0);
+        let result = admission.add_layer(catalog, &request, root.0);
         if result.is_ok() {
             admission.release()?;
         }

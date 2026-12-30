@@ -116,9 +116,11 @@ pub fn init_observed(
         timer,
         counters,
         |stack, holder| {
-            let held = holder.map(|op| catalog.held(op)).transpose()?;
-            let publisher = held.as_deref().unwrap_or(catalog);
-            Ok((publisher.initialize_layerstack(stack)?, ()))
+            match holder {
+                Some(holder) => catalog.initialize_layerstack_held(stack, holder),
+                None => catalog.initialize_layerstack(stack),
+            }
+            .map(|record| (record, ()))
         },
     )
     .map(|(initialized, ())| initialized)
@@ -146,6 +148,7 @@ pub(crate) fn import<T>(
         Option<[u8; 16]>,
     ) -> layerfs_history::HistoryResult<(LayerStackRecord, T)>,
 ) -> ProjectResult<(Initialized, T)> {
+    // `publish` receives the Init's label when its admission registered one.
     use std::os::unix::fs::MetadataExt;
     if stop
         .as_ref()
@@ -260,16 +263,18 @@ pub(crate) fn import<T>(
         })
     })?;
     let (stack, first) = timer.child("history.initialize_layerstack").run(|_| {
-        let created = StackInitialization {
-            stack: request.stack,
-            name: request.name,
-            scope: scope.object(),
-            profile: profile_id(),
-            genesis_root: root,
-            logical,
-        };
-        publish(&created, admission.admitted.then_some(op))
-            .map_err(|error| ProjectError::History(error.with_unknown(unknown.clone())))
+        publish(
+            &StackInitialization {
+                stack: request.stack,
+                name: request.name,
+                scope: scope.object(),
+                profile: profile_id(),
+                genesis_root: root,
+                logical,
+            },
+            admission.holder(),
+        )
+        .map_err(|error| ProjectError::History(error.with_unknown(unknown.clone())))
     })?;
     admission
         .release()
@@ -455,6 +460,12 @@ struct InitAdmission<'a> {
 }
 
 impl InitAdmission<'_> {
+    /// The label the publication is held by: `None` when this Init registered
+    /// none (a catalog without admission).
+    fn holder(&self) -> Option<[u8; 16]> {
+        self.admitted.then_some(self.op_id)
+    }
+
     /// Releases the intent of an Init that is published: only a release whose
     /// outcome is unknown is reported, as the project exists either way.
     fn release(&mut self) -> Result<(), layerfs_history::HistoryError> {

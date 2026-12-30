@@ -14,13 +14,16 @@ const EPOCH_BUMP: &str = "layerstack_bump_project_epoch";
 /// epoch bumped only by that insert. A repeat is `NoSuchBranch` because the
 /// filtered lookup no longer sees the Branch; a concurrent remove that won
 /// between that read and the insert makes the insert a no-op, which is `Busy`.
+/// With `holder`, the removal's own label, the read of the Branch reads that
+/// label too ([`super::branch::branch_at`]).
 pub(crate) fn mark_branch_removed(
     tx: &Transaction<'_>,
     branch: BranchId,
     removed_ms: i64,
+    holder: Option<[u8; 16]>,
 ) -> HistoryResult<()> {
-    let record =
-        super::branch::branch(tx, branch)?.ok_or(HistoryError::Missing(Missing::Branch))?;
+    let record = super::branch::branch_at(tx, branch, holder)?
+        .ok_or(HistoryError::Missing(Missing::Branch))?;
     // The marker transaction bumps the project epoch first; a missing epoch
     // row (a post-cleanup project) is `Conflict`, never a silent create.
     let bumped = tx.execute(EPOCH_BUMP, [record.stack.as_slice()])?;

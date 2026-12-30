@@ -23,9 +23,6 @@ pub struct HistoryProvider {
     /// The budget every mark of this Store, and the compaction around it,
     /// sizes its buffers and caches from ([`super::objects::spill::Space`]).
     pub(crate) mark_budget: std::sync::atomic::AtomicU64,
-    /// The label of the one call that writes through this handle
-    /// ([`Self::held_by`]).
-    pub(crate) holder: Option<[u8; 16]>,
 }
 
 impl HistoryProvider {
@@ -34,22 +31,8 @@ impl HistoryProvider {
         writer: std::sync::Arc<crate::DeferredSqliteWriter>,
     ) -> Self {
         Self {
-            sqlite_writer: Some(writer),
-            ..self.held_by(None)
-        }
-    }
-
-    /// This catalog for the call that registered the label `holder`: every
-    /// write through it first reads that label ([`HistoryCatalog::held`]).
-    /// `None` is a call that registered none.
-    ///
-    /// [`HistoryCatalog::held`]: layerfs_history::HistoryCatalog::held
-    #[must_use]
-    pub fn held_by(&self, holder: Option<[u8; 16]>) -> Self {
-        Self {
-            holder,
             engine: self.engine.clone(),
-            sqlite_writer: self.sqlite_writer.clone(),
+            sqlite_writer: Some(writer),
             catalog_id: self.catalog_id,
             incarnation: self.incarnation,
             cursor_key: self.cursor_key,
