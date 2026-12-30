@@ -27,14 +27,13 @@
 //! read-ahead), [`repack`] (retained packs written again without
 //! their dead records) and [`values`] (only the inode value blocks a kept leaf
 //! reads are copied), [`verify`] with [`staged`] (the pass over the staged
-//! packs and their locators), [`install`], [`receipt`] and [`run`] (the
+//! packs and their locators), [`install`] and [`run`] (the
 //! orchestration on `SqliteHandles`).
 
 mod build;
 mod install;
 mod lengths;
 mod op;
-mod receipt;
 mod repack;
 mod run;
 mod space;
@@ -48,7 +47,6 @@ mod window;
 pub use build::{peak_temp_bytes, source_mmap, SRC_MMAP_BYTES};
 pub use lengths::PackLengths;
 pub use op::{checked_compact_op_status, compact_op_status, CompactOpStatus};
-pub use receipt::receipt;
 pub use repack::Rewritten;
 pub use space::{reserve, trim};
 pub use staged::{PackScan, StagedLocators};

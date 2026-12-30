@@ -7,18 +7,18 @@ use super::op::read_generation;
 use super::op::read_op;
 use super::op::scalar;
 use super::op::scalar_session;
-use super::op::set_phase;
 use super::op::stage;
-use super::receipt::report;
 use super::types::DeadTotals;
 use super::types::OpRow;
 use super::types::PostgresCompactError;
 use crate::backend::postgresql::history::release::release_compaction;
 use crate::backend::postgresql::session::connection::Session;
 use crate::backend::seam::Param;
+use crate::gc::compact::receipt;
 use crate::gc::compact::CompactPath;
 use crate::gc::compact::CompactReceipt;
 use crate::gc::compact::CompactResidue;
+use crate::gc::compact::ReceiptFacts;
 use crate::gc::metrics::CompactPhase;
 use crate::gc::metrics::RunMetrics;
 use crate::HistoryProvider;
@@ -345,6 +345,9 @@ pub(crate) fn settle_leftover(
             Some(op_id) => Some(op_id),
             None => compaction_intent(session, schema)?,
         };
+        // After an interruption the installed tables may have changed.
+        // Recheck the installed generation before deleting any dead rows.
+        verify_resumed_objects(session, schema)?;
         cleanup(
             session,
             schema,
@@ -361,21 +364,20 @@ pub(crate) fn settle_leftover(
     metrics.end_phase();
     metrics.leftover_settled = true;
     let dead_bytes = u64::try_from(op.dead.stored).unwrap_or(0);
-    Ok(Some(report(
+    Ok(Some(receipt(ReceiptFacts {
         path,
-        u64::try_from(op.generation).unwrap_or(0),
-        generation,
+        generation_before: u64::try_from(op.generation).unwrap_or(0),
+        generation_after: generation,
         dead_bytes,
-        dead_bytes,
-        u64::try_from(op.dead.canonical).unwrap_or(0),
-        0,
-        op.physical_before.saturating_sub(op.physical_after),
-        op.kept_waste,
-        op.peak_temp,
-        CompactResidue::default(),
-        u64::try_from(op.total_stored).unwrap_or(0),
-        u64::try_from(rows).unwrap_or(0),
-    )))
+        logical_discarded: u64::try_from(op.dead.canonical).unwrap_or(0),
+        sqlite_reusable: None,
+        physical_shrink: op.physical_before.saturating_sub(op.physical_after),
+        kept_waste: op.kept_waste,
+        peak_temp_bytes: op.peak_temp,
+        residue: CompactResidue::default(),
+        total_stored: u64::try_from(op.total_stored).unwrap_or(0),
+        history_rows: u64::try_from(rows).unwrap_or(0),
+    })))
 }
 
 pub(crate) fn release_completed(
@@ -390,58 +392,22 @@ pub(crate) fn release_completed(
     })
 }
 
-/// The mark-time watermarks recorded in `gc_op`, used only as guards: a row
-/// created after the mark is never a `gc_dead` member, and these keep a
-/// mis-keyed member from naming a newer row.
-fn mark_watermarks(session: &Arc<Session>, schema: &str) -> HistoryResult<(i64, i64, i64)> {
-    stage(session, |tx| {
-        let rows = tx.query(
-            &format!(
-                "SELECT COALESCE(mark_serial,0),COALESCE(mark_stamp,0),COALESCE(mark_visited,0) FROM {schema}.gc_op WHERE id=1"
-            ),
-            Vec::new(),
-        )?;
-        let row = rows
-            .first()
-            .ok_or(HistoryError::Integrity("compaction watermarks"))?;
-        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-    })
-}
-
-/// §8 step 11: the swap copied exactly the visited set, so the retained
-/// `object_location` must have `count(*) = count(DISTINCT object_id) =
-/// |visited|` before Phase C touches anything.
-fn assert_retained_object_set(
-    session: &Arc<Session>,
-    schema: &str,
-    visited: i64,
-) -> HistoryResult<()> {
-    stage(session, |tx| {
-        // One statement, so both counts read one snapshot: in this READ
-        // COMMITTED transaction two statements could see a save land between
-        // them and report a corruption that is not there (#776 P4).
-        let rows = tx.query(
-            &format!(
-                "SELECT count(*)::bigint, count(DISTINCT object_id)::bigint \
-                   FROM {schema}.object_location"
-            ),
-            Vec::new(),
-        )?;
-        let row = rows
-            .first()
-            .ok_or(HistoryError::Integrity("compaction retained object set"))?;
-        let objects: i64 = row.get(0)?;
-        let distinct: i64 = row.get(1)?;
-        // Phase A already asserted the exact `count = count(DISTINCT) =
-        // |visited|` on the scratch tables. The Store is usable at `G + 1`
-        // from the swap on, so a save that lands between the swap and this
-        // cleanup (or a resumed one) can only add object rows: the live set
-        // must never shrink below the mark's copy and must stay duplicate-free.
-        if objects != distinct || objects < visited {
-            return Err(HistoryError::Integrity("compaction retained object set"));
-        }
-        Ok(())
-    })
+/// A later Save can add locators. Compare both counts and the recorded
+/// minimum in one snapshot even if a publication lands during recovery.
+fn verify_resumed_objects(session: &Arc<Session>, schema: &str) -> HistoryResult<()> {
+    let valid = scalar_session(
+        session,
+        &format!(
+            "SELECT (count(*) = count(DISTINCT object_id) AND \
+                     count(*) >= (SELECT COALESCE(mark_visited,0) FROM {schema}.gc_op WHERE id=1))::int::bigint \
+             FROM {schema}.object_location"
+        ),
+        Vec::new(),
+    )?;
+    if valid != 1 {
+        return Err(HistoryError::Integrity("compaction retained object set"));
+    }
+    Ok(())
 }
 
 /// Every layer stack that has a dead row, ascending. One stack's dead rows
@@ -763,7 +729,10 @@ fn settle(
 /// only the persisted `gc_dead` members, in bounded batches (one layer
 /// stack's closed closure per transaction, then the signature and digest
 /// sets), settle the totals once, and clear the op. The Store is usable at
-/// `G + 1` throughout, and the retained object set is asserted exactly.
+/// `G + 1` throughout. The swap verifies the locked tables and installs
+/// their unique object key. While this compactor holds the Store key no
+/// other swap can run, and Saves can add locators or update hints only.
+/// An interrupted round checks the live set again before resuming here.
 /// `scratch` is the op's recorded artifact; a resumed run drops it the same
 /// way, and a scratch already dropped is no error.
 ///
@@ -784,13 +753,21 @@ pub(crate) fn cleanup(
     if let Some(scratch) = scratch {
         drop_scratch(session, scratch)?;
     }
-    let (mark_serial, mark_stamp, visited) = mark_watermarks(session, schema)?;
-    assert_retained_object_set(session, schema, visited)?;
-    // F50R2-3: the `cleanup` phase is its own small transaction before the
-    // first batch, so a long Phase C is observable in `store.status` and a
-    // crash during the batches leaves `cleanup` recorded for the resume. It is
-    // never written into the transaction that deletes `gc_op` itself.
-    set_phase(session, schema, "cleanup")?;
+    // Commit the phase before the first batch so a crash leaves cleanup
+    // visible. Read the guards against deleting newer rows in the same trip.
+    let (mark_serial, mark_stamp) = stage(session, |tx| {
+        let rows = tx.query(
+            &format!(
+                "UPDATE {schema}.gc_op SET phase='cleanup' WHERE id=1 \
+                 RETURNING COALESCE(mark_serial,0),COALESCE(mark_stamp,0)"
+            ),
+            Vec::new(),
+        )?;
+        let row = rows
+            .first()
+            .ok_or(HistoryError::Integrity("compaction watermarks"))?;
+        Ok((row.get(0)?, row.get(1)?))
+    })?;
     for stack in dead_layer_stacks(session, schema)? {
         delete_stack_batch(session, schema, &stack, mark_serial)?;
     }

@@ -272,7 +272,7 @@ render; the runner asserts the raw `phase=compact` line and its coarse
   `sdk_path_removal` (5); and the `layerfs-control
   project_delete_worker` (19), the `layerfs-store
   project_delete` (38), `compact_report_status` (10) and the
-  PostgreSQL AC-44 suite `postgresql_compact` (38 tests; AC-44's nine are
+  PostgreSQL AC-44 suite `postgresql_compact` (40 tests; AC-44's nine are
   `a_fully_privileged_role_compacts`,
   `a_role_without_create_on_the_database_is_refused_as_unsupported`,
   `a_role_without_create_on_the_store_schema_is_refused_as_unsupported`,

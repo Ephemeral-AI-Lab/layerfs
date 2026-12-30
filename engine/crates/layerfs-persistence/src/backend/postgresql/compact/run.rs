@@ -11,8 +11,6 @@ use super::op::read_generation;
 use super::op::scratch_name;
 use super::op::stage;
 use super::op::stop;
-use super::op::Marked;
-use super::receipt::report;
 use super::swap::swap;
 use super::sync::standby_precheck;
 use super::types::PostgresCompactError;
@@ -21,12 +19,14 @@ use crate::backend::postgresql::server::access::compaction_missing;
 use crate::backend::postgresql::session::connection::Session;
 use crate::backend::seam::Param;
 use crate::gc::admission::intents::{advisory_key, OwnerView};
+use crate::gc::compact::receipt;
 use crate::gc::compact::CompactFailpoint;
 use crate::gc::compact::CompactKeptWaste;
 use crate::gc::compact::CompactPath;
 use crate::gc::compact::CompactReceipt;
 use crate::gc::compact::CompactRequest;
 use crate::gc::compact::CompactResidue;
+use crate::gc::compact::ReceiptFacts;
 use crate::gc::metrics::CompactPhase;
 use crate::gc::metrics::RunMetrics;
 use crate::PostgresHandles;
@@ -52,40 +52,36 @@ pub(crate) fn round(
     standby_refused: &Cell<bool>,
 ) -> HistoryResult<CompactReceipt> {
     metrics.begin_phase(CompactPhase::PostgresMark);
-    let Marked {
-        mark,
-        tuple,
-        live,
-        rebuild,
-    } = op::mark(session, schema)?;
+    let marked = op::mark(session, schema)?;
+    let mark = &marked.mark;
+    let tuple = &marked.tuple;
     // §11 `markBytes`: the distinct live-pack body bytes this mark read.
     metrics.mark_bytes = Some(mark.mark_bytes());
     let stored = u64::try_from(tuple.stored).unwrap_or(0);
-    let dead_bytes = stored.saturating_sub(u64::try_from(live).unwrap_or(0));
+    let dead_bytes = stored.saturating_sub(u64::try_from(marked.live).unwrap_or(0));
     // The scratch name is the Store's catalog identity, not this caller's
     // operation id: a crash on another machine can still name the artifact.
     let scratch = scratch_name(handles.history.catalog_id.as_slice());
-    let mark_dead = persist_mark(session, schema, &mark, &tuple, &scratch, request, rebuild)?;
+    let logical = persist_mark(session, schema, &marked, &scratch, request)?;
     let generation = u64::try_from(tuple.generation).unwrap_or(0);
     let kept = CompactKeptWaste::from_waste(mark.objects().waste());
-    if !rebuild {
+    if !marked.rebuild {
         metrics.end_phase();
         clear_round(session, schema, Some(dead_bytes))?;
-        return Ok(report(
-            CompactPath::None,
-            generation,
-            generation,
+        return Ok(receipt(ReceiptFacts {
+            path: CompactPath::None,
+            generation_before: generation,
+            generation_after: generation,
             dead_bytes,
-            dead_bytes,
-            0,
-            0,
-            0,
-            kept,
-            0,
-            CompactResidue::default(),
-            stored,
-            mark.history().len() as u64,
-        ));
+            logical_discarded: 0,
+            sqlite_reusable: None,
+            physical_shrink: 0,
+            kept_waste: kept,
+            peak_temp_bytes: 0,
+            residue: CompactResidue::default(),
+            total_stored: stored,
+            history_rows: mark.history().len() as u64,
+        }));
     }
     metrics.end_phase();
     // Phases B and S. A definite failure here leaves the live Store at `G`
@@ -104,19 +100,10 @@ pub(crate) fn round(
             "mark",
         )?;
         // §11: the op row names the live phase while the run is in it.
-        stage(session, |tx| {
-            tx.batch(&format!(
-                "UPDATE {schema}.gc_op SET phase='build' WHERE id=1"
-            ))?;
-            Ok(())
-        })?;
-        if request.stopped() {
-            return Err(HistoryError::Stopped);
-        }
+        op::set_phase(session, schema, "build")?;
         metrics.begin_phase(CompactPhase::PostgresBuild);
-        let mut built = build(session, schema, &scratch, &mark, &tuple, request)?;
+        let built = build(session, schema, &scratch, &marked, logical, request)?;
         metrics.end_phase();
-        built.dead.logical = mark_dead.logical;
         stop(
             request,
             CompactFailpoint::PostgresAfterBuild,
@@ -131,8 +118,8 @@ pub(crate) fn round(
         swap(
             session,
             schema,
-            &tuple,
-            &mark,
+            tuple,
+            mark,
             &built,
             &request.op_id,
             standby_refused,
@@ -176,21 +163,20 @@ pub(crate) fn round(
     let shrink = swapped
         .physical_before
         .saturating_sub(swapped.physical_after);
-    Ok(report(
-        CompactPath::Rebuild,
-        generation,
-        generation + 1,
-        dead_bytes,
+    Ok(receipt(ReceiptFacts {
+        path: CompactPath::Rebuild,
+        generation_before: generation,
+        generation_after: generation + 1,
         dead_bytes,
         logical_discarded,
-        0,
-        shrink,
-        kept,
-        swapped.peak_temp,
-        CompactResidue::default(),
-        stored,
-        mark.history().len() as u64,
-    ))
+        sqlite_reusable: None,
+        physical_shrink: shrink,
+        kept_waste: kept,
+        peak_temp_bytes: swapped.peak_temp,
+        residue: CompactResidue::default(),
+        total_stored: stored,
+        history_rows: mark.history().len() as u64,
+    }))
 }
 
 fn pg_table_exists(

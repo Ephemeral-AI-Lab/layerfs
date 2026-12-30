@@ -1,0 +1,481 @@
+{
+  "main": "12eb90168f860d",
+  "change": "12a252f86c5895",
+  "cases": {
+    "compact": {
+      "none": {
+        "goal": "time_ms",
+        "env": {
+          "os": "Linux",
+          "cpu": "x86_64, 48 CPUs",
+          "store": "PostgreSQL 18.7 (Debian 18.7-1.pgdg12+5)",
+          "cache": "fresh template copy on tmpfs",
+          "warnings": [
+            "Round trips and memory not measured",
+            "Shared host"
+          ]
+        },
+        "large": {
+          "input_bytes": 5000000000,
+          "time_ms": [
+            32302.07,
+            31545.82
+          ],
+          "switch_ms": [
+            405,
+            408
+          ],
+          "temp_bytes": [
+            49042260,
+            44381012
+          ],
+          "pg_statements": [
+            1140,
+            1083
+          ],
+          "batch_deletes": [
+            10,
+            0
+          ],
+          "full_counts": [
+            3,
+            1
+          ],
+          "cpu_ms": [
+            1757.74,
+            1717.65
+          ],
+          "disk_kb": [
+            -582967.3,
+            -582967.3
+          ],
+          "pairs": {
+            "time_ms": [
+              [
+                31670.52,
+                31545.82
+              ],
+              [
+                32302.07,
+                32326.81
+              ],
+              [
+                33503.11,
+                29614.05
+              ]
+            ],
+            "switch_ms": [
+              [
+                405,
+                408
+              ],
+              [
+                405,
+                408
+              ],
+              [
+                403,
+                408
+              ]
+            ],
+            "temp_bytes": [
+              [
+                49042260,
+                44381012
+              ],
+              [
+                49042260,
+                44381012
+              ],
+              [
+                49042260,
+                44389204
+              ]
+            ],
+            "pg_statements": [
+              [
+                1140,
+                1083
+              ],
+              [
+                1140,
+                1083
+              ],
+              [
+                1140,
+                1083
+              ]
+            ],
+            "batch_deletes": [
+              [
+                10,
+                0
+              ],
+              [
+                10,
+                0
+              ],
+              [
+                10,
+                0
+              ]
+            ],
+            "full_counts": [
+              [
+                3,
+                1
+              ],
+              [
+                3,
+                1
+              ],
+              [
+                3,
+                1
+              ]
+            ],
+            "cpu_ms": [
+              [
+                1757.74,
+                1717.65
+              ],
+              [
+                1715.75,
+                1825.55
+              ],
+              [
+                1874.56,
+                1589.35
+              ]
+            ],
+            "disk_kb": [
+              [
+                -582967.3,
+                -582967.3
+              ],
+              [
+                -582967.3,
+                -582967.3
+              ],
+              [
+                -582967.3,
+                -582967.3
+              ]
+            ]
+          }
+        }
+      }
+    }
+  },
+  "main_vs_main": {
+    "time_ms": [
+      32236.05,
+      32436.97
+    ],
+    "switch_ms": [
+      407,
+      409
+    ],
+    "temp_bytes": [
+      49042260,
+      49050452
+    ],
+    "pg_statements": [
+      1140,
+      1140
+    ],
+    "batch_deletes": [
+      10,
+      10
+    ],
+    "full_counts": [
+      3,
+      3
+    ],
+    "cpu_ms": [
+      1678.15,
+      1838.45
+    ],
+    "disk_kb": [
+      -582967.3,
+      -582967.3
+    ],
+    "pairs": {
+      "time_ms": [
+        [
+          32236.05,
+          32436.97
+        ],
+        [
+          31259.15,
+          32923.01
+        ],
+        [
+          34570.19,
+          32358.8
+        ]
+      ],
+      "switch_ms": [
+        [
+          406,
+          404
+        ],
+        [
+          407,
+          410
+        ],
+        [
+          415,
+          409
+        ]
+      ],
+      "temp_bytes": [
+        [
+          49058644,
+          49058644
+        ],
+        [
+          49042260,
+          49050452
+        ],
+        [
+          49042260,
+          49042260
+        ]
+      ],
+      "pg_statements": [
+        [
+          1140,
+          1140
+        ],
+        [
+          1140,
+          1140
+        ],
+        [
+          1140,
+          1140
+        ]
+      ],
+      "batch_deletes": [
+        [
+          10,
+          10
+        ],
+        [
+          10,
+          10
+        ],
+        [
+          10,
+          10
+        ]
+      ],
+      "full_counts": [
+        [
+          3,
+          3
+        ],
+        [
+          3,
+          3
+        ],
+        [
+          3,
+          3
+        ]
+      ],
+      "cpu_ms": [
+        [
+          1782.83,
+          1734.16
+        ],
+        [
+          1640.11,
+          1851.45
+        ],
+        [
+          1678.15,
+          1838.45
+        ]
+      ],
+      "disk_kb": [
+        [
+          -582967.3,
+          -582967.3
+        ],
+        [
+          -582967.3,
+          -582967.3
+        ],
+        [
+          -582967.3,
+          -582967.3
+        ]
+      ]
+    }
+  },
+  "before_reusing_copy_index": {
+    "change": "12958a6c90cf20",
+    "input_bytes": 5000000000,
+    "time_ms": [
+      35635.46,
+      36144.29
+    ],
+    "switch_ms": [
+      406,
+      415
+    ],
+    "temp_bytes": [
+      49042260,
+      49042260
+    ],
+    "pg_statements": [
+      1140,
+      1097
+    ],
+    "batch_deletes": [
+      10,
+      0
+    ],
+    "full_counts": [
+      3,
+      1
+    ],
+    "cpu_ms": [
+      1852.61,
+      1976.34
+    ],
+    "disk_kb": [
+      -582967.3,
+      -582967.3
+    ],
+    "pairs": {
+      "time_ms": [
+        [
+          35635.46,
+          45098.07
+        ],
+        [
+          36566.21,
+          36144.29
+        ],
+        [
+          33939.8,
+          35450.35
+        ]
+      ],
+      "switch_ms": [
+        [
+          405,
+          415
+        ],
+        [
+          406,
+          418
+        ],
+        [
+          408,
+          409
+        ]
+      ],
+      "temp_bytes": [
+        [
+          49050452,
+          49042260
+        ],
+        [
+          49042260,
+          49050452
+        ],
+        [
+          49042260,
+          49042260
+        ]
+      ],
+      "pg_statements": [
+        [
+          1140,
+          1097
+        ],
+        [
+          1140,
+          1097
+        ],
+        [
+          1140,
+          1097
+        ]
+      ],
+      "batch_deletes": [
+        [
+          10,
+          0
+        ],
+        [
+          10,
+          0
+        ],
+        [
+          10,
+          0
+        ]
+      ],
+      "full_counts": [
+        [
+          3,
+          1
+        ],
+        [
+          3,
+          1
+        ],
+        [
+          3,
+          1
+        ]
+      ],
+      "cpu_ms": [
+        [
+          1820.38,
+          1830.13
+        ],
+        [
+          1899.86,
+          2143.71
+        ],
+        [
+          1852.61,
+          1976.34
+        ]
+      ],
+      "disk_kb": [
+        [
+          -582967.3,
+          -582967.3
+        ],
+        [
+          -582967.3,
+          -582967.3
+        ],
+        [
+          -582967.3,
+          -582967.3
+        ]
+      ]
+    }
+  },
+  "cli_sha256": {
+    "main": "b26c3e992aa2afd305b5d04637386ff8888be27d10623fdb497c6b8d05b089d6",
+    "before_reusing_copy_index": "e27a6e95fea031b02d75efd4ba657457c1e16beb52ce00336e1cd8c0d2339ff3",
+    "change": "aaaef7d7d0704b80524e8b17b4828282d775461fc9cfd77555ffb49caecd8ba1"
+  },
+  "method": {
+    "source": "dev/layerfs. Main and both changes built using cargo build --release --locked --bin layerfs --features layerfs-cli/tls. Only file timestamps differ from 32c70cdb365f99, 1253714064cb6b and 126122e568ecd2 respectively.",
+    "server": "PostgreSQL 18.7 on tmpfs. 10 ms netem egress, 1 MB work_mem, 64 MB maintenance_work_mem, 512 MB shared_buffers, wal_level minimal, autovacuum off. pg_stat_statements and duration logging enabled.",
+    "input": "500 deterministic 10 MB files. Kept 445 files and deleted a project with 55 files. Each run got a new LayerFS home and its own database from the same immutable template.",
+    "pairs": "Every row is [main, change], execution order AB BA AB. Three pairs per comparison, each pair limited to 120 s. The first noise invocation stopped between pairs after the first pair, with no repeated compaction.",
+    "validation": "Each pair compared live object IDs and canonical lengths and the receipt except peak_temp_bytes and freed_bytes, which depend on WAL and file sizes. Disk is the change in pg_database_size. The switch spans lane acquisition through swap commit in server logs at 1 ms resolution.",
+    "limits": "Shared host. Other builds overlapped some samples, particularly the controls and first revision. No claim of cold storage performance. CPU covers the client only."
+  }
+}

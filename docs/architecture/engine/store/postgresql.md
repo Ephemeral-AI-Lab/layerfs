@@ -688,6 +688,20 @@ Phase A's batches of about 1 GiB of pack bodies are cut by the server, which
 returns the first and last pack id and the pack count of each: the client
 holds one row a batch and no list of live packs
 ([`compact/build.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/compact/build.rs)).
+The ranges are disjoint. One statement per batch copies packs and locators
+into fresh scratch tables and returns both counts. The build reuses the
+retained pack and metadata byte totals from the mark snapshot, adjusted for
+repack savings. Repacking reads the same indexed `pg_temp.gc_copy` rows the
+build copied into scratch. Each pack is visited once and only scratch rows
+change. After an interruption at `G`, recovery discards the unfinished
+schema and the next build creates a fresh copy set.
+`verify_scratch` checks the finished tables once under the locks held
+through the swap, before taking the publication lane. The swap installs
+those same tables and their unique object key. Until cleanup releases the
+Store key, no other compaction can swap tables. A Save can add locations or
+update ancestor hints but cannot delete a locator or duplicate its identity.
+When cleanup resumes at `G + 1`, it checks uniqueness and the minimum
+retained count together in one snapshot before deleting any dead rows.
 
 The mark's walk holds the same bounded memory as on SQLite
 ([SQLite: the mark's memory](sqlite.md#the-marks-memory)). Its locator

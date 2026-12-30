@@ -6,9 +6,9 @@
 pub use crate::backend::error::BackendError;
 #[cfg(feature = "store-fault")]
 pub use crate::backend::fault;
-pub use crate::backend::postgresql::compact::{decode_kept_waste, encode_kept_waste, report};
 pub use crate::backend::postgresql::compact::{
-    effective_rank, standby_satisfied, sync_name, sync_rank, takes_rebuild_path, Replica,
+    decode_kept_waste, effective_rank, encode_kept_waste, standby_satisfied, sync_name, sync_rank,
+    Replica,
 };
 pub use crate::backend::postgresql::objects::probe::{
     reads as postgresql_reads, Outcome as PostgresReadOutcome, Read as PostgresRead,
@@ -20,12 +20,14 @@ pub use crate::backend::postgresql::session::pipeline::{
 pub use crate::backend::postgresql::session::rows::sqlstate;
 pub use crate::backend::postgresql::session::transaction::TypedQuery;
 pub use crate::backend::sqlite::compact::{
-    db_error, io_error, peak_temp_bytes, receipt, reserve, source_mmap, staged_windows, trim,
+    db_error, io_error, peak_temp_bytes, reserve, source_mmap, staged_windows, trim,
     verify_inode_blocks, windows, PackLengths, PackScan, Rewritten, StagedLocators, Window,
     GAP_BYTES, SRC_MMAP_BYTES, WINDOW_BYTES,
 };
 pub use crate::backend::sqlite::metadata::locations::locate_width;
-pub use crate::gc::compact::{cap_delta_references, DELTA_BASE_REFERENCES_CAP};
+pub use crate::gc::compact::{
+    cap_delta_references, rebuild_pays, receipt, ReceiptFacts, DELTA_BASE_REFERENCES_CAP,
+};
 pub use crate::history::spill::{Space, BUDGET_BYTES, LEAST_BUDGET_BYTES};
 pub use crate::storage::spill::packs::{
     room as pack_spill_room, spilled_bytes as pack_spill_bytes,
