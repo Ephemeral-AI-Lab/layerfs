@@ -439,6 +439,11 @@ fn held_reference(name: &'static str, label: &str, mode: &str) {
         || format!("{name}: the holder ended {exit:?} after {signals:?}"),
     );
     within("own connection directory removed", || !connection.exists());
+    let overlay = rig
+        .fixture
+        .directory
+        .join(format!("{}.sqlite", token.namespace));
+    within("overlay file released", || !overlay.exists());
     println!(
         "{name} after_force: abort={:?} detach={:?} mount_row=None holder_alive={alive} holder_call={refused:?} holder_exit={:?} {signals:?}",
         outcome.facts.abort,
@@ -492,8 +497,8 @@ fn process_thread_count() -> usize {
         .expect("Threads count in /proc/self/status")
 }
 
-/// 50 rounds of mount + held open descriptor + force unmount leave no leaked
-/// mount rows, overlay files or threads.
+/// 50 rounds of mount + force unmount alternate dirty-unheld and held
+/// descriptor cycles and leave no leaked mount rows, overlay files or threads.
 #[test]
 fn mount_cycle_50_rounds_leaves_no_thread_leak() {
     fusectl::mount();
@@ -509,7 +514,7 @@ fn mount_cycle_50_rounds_leaves_no_thread_leak() {
         let dir = ready.directory.clone();
         let file_path = Path::new(&dir).join("probe.txt");
         fs::write(&file_path, b"x").unwrap();
-        let held = fs::File::open(&file_path).unwrap();
+        let held = (round % 2 != 0).then(|| fs::File::open(&file_path).unwrap());
         let outcome = force(&rig.harness, ready.token);
         assert_eq!(outcome.facts.detach, DetachDisposition::Detached);
         assert!(
@@ -530,6 +535,13 @@ fn mount_cycle_50_rounds_leaves_no_thread_leak() {
             !Path::new(&dir).exists(),
             "round {round} left mount directory {dir}"
         );
+        let overlay = rig
+            .fixture
+            .directory
+            .join(format!("{}.sqlite", ready.token.namespace));
+        within(&format!("round {round} overlay file released"), || {
+            !overlay.exists()
+        });
     }
     within(
         "thread count returned to baseline after 50 force cycles",

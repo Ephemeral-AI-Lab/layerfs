@@ -63,8 +63,7 @@ impl Service {
         facts: ForcedFacts,
         work: MountWork,
     ) -> Result<Success, Failure> {
-        let forced = Some(facts.clone());
-        let kernel = self.closed(token, workspace, kernel, forced, true, &facts.commit)?;
+        let kernel = self.closed(token, workspace, kernel, true, &facts.commit)?;
         let (cleanup, observation_failure) = match self
             .owner
             .observe_cleanup(None, token.namespace, token.workspace.to_bytes())
@@ -123,7 +122,7 @@ impl Service {
         workspace: &BoundWorkspace,
         commit: CommitKnowledge,
     ) -> Result<Success, Failure> {
-        self.closed(token, workspace, None, None, false, &commit)?;
+        self.closed(token, workspace, None, false, &commit)?;
         let reply = match commit {
             CommitKnowledge::Absent => Reply::Unmounted(token),
             _ => Reply::UnmountedWithCommit(token, commit),
@@ -137,7 +136,6 @@ impl Service {
         token: WorkspaceToken,
         workspace: &BoundWorkspace,
         kernel: Receipt,
-        forced: Option<ForcedFacts>,
         detached: bool,
         commit: &CommitKnowledge,
     ) -> Result<Receipt, Failure> {
@@ -153,7 +151,7 @@ impl Service {
                         Failure::Workspace(layerfs_vfs::WorkspaceError::Service(Box::new(cause)))
                     }
                 };
-                Err(self.unclosed(token, failure, kernel, forced, detached, commit))
+                Err(self.unclosed(token, failure, detached, commit))
             }
         }
     }
@@ -212,8 +210,6 @@ impl Service {
         &self,
         token: WorkspaceToken,
         failure: Failure,
-        _kernel: Receipt,
-        _forced: Option<ForcedFacts>,
         detached: bool,
         commit: &CommitKnowledge,
     ) -> Failure {
