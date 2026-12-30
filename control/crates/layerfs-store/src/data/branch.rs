@@ -115,19 +115,12 @@ fn branch_row(row: &SdkValue, namespace: Option<&str>) -> SdkValue {
             let value = match (key.as_str(), value, &prefix) {
                 ("branch", SdkValue::Text(name), Some(prefix)) => name
                     .strip_prefix(prefix.as_str())
-                    .map_or(value.clone(), SdkValue::text),
+                    .map_or_else(|| value.clone(), SdkValue::text),
                 _ => value.clone(),
             };
             (key.clone(), value)
         });
     SdkValue::Map(fields.collect())
-}
-
-fn items(value: &SdkValue) -> Vec<SdkValue> {
-    match value.get("items") {
-        Some(SdkValue::List(items)) => items.clone(),
-        _ => Vec::new(),
-    }
 }
 
 /// `branch.list`: one page of the project's Branches, main among them, in
@@ -183,7 +176,7 @@ pub fn list(home: &Path, events: &mut Events<'_>, request: &BranchList) -> Outco
         _ => SdkValue::Null,
     };
     let namespace = request.namespace.as_deref();
-    let rows = items(&page)
+    let rows = rows(page.get("items"))
         .iter()
         .map(|row| branch_row(row, namespace))
         .collect();
@@ -200,7 +193,7 @@ pub fn get(home: &Path, events: &mut Events<'_>, request: &BranchGet) -> Outcome
         page: Default::default(),
     };
     let page = on_project(home, events, &request.project, op).map_err(next_fields)?;
-    match items(&page).first() {
+    match rows(page.get("items")).first() {
         Some(row) => Ok(branch_row(row, None)),
         None => Err(refused(
             "NoSuchBranch",
@@ -241,10 +234,10 @@ fn taken(refusal: SdkRefusal, again: String) -> SdkRefusal {
 }
 
 /// The rows of a list, or none.
-fn rows(value: Option<&SdkValue>) -> Vec<SdkValue> {
+fn rows(value: Option<&SdkValue>) -> &[SdkValue] {
     match value {
-        Some(SdkValue::List(rows)) => rows.clone(),
-        _ => Vec::new(),
+        Some(SdkValue::List(rows)) => rows,
+        _ => &[],
     }
 }
 
@@ -284,12 +277,12 @@ pub fn merge(home: &Path, events: &mut Events<'_>, request: &BranchMerge) -> Out
         (false, true) => "fast_forward",
         (false, false) => "merged",
     };
-    let path = |row: SdkValue| row.get("path").cloned().unwrap_or_default();
-    let paths = rows(value.get("lww")).into_iter().map(path).collect();
+    let path = |row: &SdkValue| row.get("path").cloned().unwrap_or_default();
+    let paths = rows(value.get("lww")).iter().map(path).collect();
     // each list keeps its first 20; its count only when it was cut
     let (overwritten, overwritten_count) = shown(paths, 0, value.get_bool("lwwTruncated"));
     let (units, units_count) = shown(
-        rows(value.get("units")),
+        rows(value.get("units")).to_vec(),
         0,
         value.get_bool("unitsTruncated"),
     );

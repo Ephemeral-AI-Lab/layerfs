@@ -11,6 +11,9 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+/// A Store operation with a typed value or a public refusal.
+pub(crate) type Result<T> = std::result::Result<T, layerfs_protocol::sdk::SdkRefusal>;
+
 pub mod admin;
 pub mod backend;
 #[doc(hidden)]

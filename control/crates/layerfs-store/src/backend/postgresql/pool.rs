@@ -54,9 +54,10 @@
 //! factory keeps one copy for the readers it opens).
 use crate::admin::open::args::OpenArgs;
 use crate::admin::record::store::{self, StoreRecord};
-use layerfs_home::reply::outcome::{refused, Outcome};
+use crate::Result;
+use layerfs_home::reply::outcome::{conflict, invalid_input, refused, unavailable, Outcome};
 use layerfs_home::secret::wipe::text as wipe;
-use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_protocol::sdk::SdkValue;
 use layerfs_store_service::StoreService;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -99,11 +100,7 @@ impl Session {
     }
 
     /// A new session of `kind` for the call `next` (a read).
-    fn open(
-        kind: Kind,
-        open: &OpenArgs,
-        next: Option<(&str, &SdkValue)>,
-    ) -> Result<Self, SdkRefusal> {
+    fn open(kind: Kind, open: &OpenArgs, next: Option<(&str, &SdkValue)>) -> Result<Self> {
         Ok(match kind {
             Kind::Read => Self {
                 service: Some(crate::admin::open::service::open_postgres_read(open, next)?),
@@ -431,7 +428,7 @@ fn run_kind(
     let key = layerfs_home::disk::paths::store_dir(home, store);
     let dial = (open.postgresql.as_ref())
         .and_then(|postgresql| postgresql.url.as_deref())
-        .ok_or_else(|| refused("InvalidInput", "a held session needs its address"))?;
+        .ok_or_else(|| invalid_input("a held session needs its address"))?;
     let held = HELD.with(|held| held.borrow_mut().take());
     let reservation = match held {
         Some(reservation) if reservation.key == key && reservation.kind == kind => {
@@ -443,10 +440,9 @@ fn run_kind(
         }
     }
     .ok_or_else(|| {
-        refused(
-            "Unavailable",
-            format!("every PostgreSQL session of Store {store} is in use; nothing was run"),
-        )
+        unavailable(format!(
+            "every PostgreSQL session of Store {store} is in use; nothing was run"
+        ))
     })?;
     crate::admin::open::close::reaper()?;
     let mut lent = checkout(home, store, reservation, revision, dial, (open, next))?;
@@ -471,7 +467,7 @@ fn checkout(
     revision: &str,
     dial: &str,
     (open, next): (&OpenArgs, Option<(&str, &SdkValue)>),
-) -> Result<Lent, SdkRefusal> {
+) -> Result<Lent> {
     drop(reservation.evicted.take());
     let (key, kind) = (reservation.key.clone(), reservation.kind);
     let mut taken = reservation.session.take();
@@ -540,18 +536,11 @@ fn checkout(
 /// Makes `revision` the identity of Store `key` if it is the record's
 /// current revision, read under the Store's lock; any other is refused
 /// `Conflict`, leaving the sessions as they are.
-fn adopt(
-    home: &Path,
-    store: &str,
-    key: &Path,
-    revision: &str,
-    dial: &str,
-) -> Result<(), SdkRefusal> {
+fn adopt(home: &Path, store: &str, key: &Path, revision: &str, dial: &str) -> Result<()> {
     let _lock = store::lock(home, store)?;
     let record = StoreRecord::of(home, store)?;
     if record.login_revision() != Some(revision) {
-        return Err(refused(
-            "Conflict",
+        return Err(conflict(
             "the Store's login changed after this call was admitted; nothing was run",
         ));
     }
@@ -592,7 +581,7 @@ pub fn close_idle(idle: Duration) -> usize {
 /// `store connect`, `store upgrade` or `disconnect`), unless it is the record's current
 /// revision: idle sessions serving it close now, lent ones when they come
 /// back; how many closed now.
-pub fn retire(home: &Path, store: &str, revision: &str) -> Result<usize, SdkRefusal> {
+pub fn retire(home: &Path, store: &str, revision: &str) -> Result<usize> {
     // revisions are random and never reused: one read of the record (absent
     // after a disconnect) tells whether `revision` is the current one
     let current = StoreRecord::read(home, store)?;
