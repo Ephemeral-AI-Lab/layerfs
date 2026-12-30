@@ -93,33 +93,31 @@ impl Args {
         self.put(name, SdkValue::text(value))
     }
 
-    pub(crate) fn opt(&mut self, name: &str, value: Option<&str>) -> &mut Self {
+    fn optional(&mut self, name: &str, value: Option<SdkValue>) -> &mut Self {
         match value {
-            Some(value) => self.text(name, value),
+            Some(value) => self.put(name, value),
             None => self,
         }
+    }
+
+    pub(crate) fn opt(&mut self, name: &str, value: Option<&str>) -> &mut Self {
+        self.optional(name, value.map(SdkValue::text))
     }
 
     /// A JSON value; null is not sent.
     fn json(&mut self, name: &str, value: Option<&SdkValue>) -> &mut Self {
-        match value {
-            Some(SdkValue::Null) | None => self,
-            Some(value) => self.put(name, value.clone()),
-        }
+        self.optional(
+            name,
+            value.filter(|v| !matches!(v, SdkValue::Null)).cloned(),
+        )
     }
 
     pub(crate) fn int(&mut self, name: &str, value: Option<i64>) -> &mut Self {
-        match value {
-            Some(value) => self.put(name, SdkValue::Int(value)),
-            None => self,
-        }
+        self.optional(name, value.map(SdkValue::Int))
     }
 
     pub(crate) fn boolean(&mut self, name: &str, value: Option<bool>) -> &mut Self {
-        match value {
-            Some(value) => self.put(name, SdkValue::Bool(value)),
-            None => self,
-        }
+        self.optional(name, value.map(SdkValue::Bool))
     }
     /// The snapshot a read names: its Branch, or the Commit when given.
     pub(crate) fn at(&mut self, branch: &str, commit: Option<&str>) -> &mut Self {

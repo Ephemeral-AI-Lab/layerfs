@@ -3,8 +3,9 @@
 //! and settling those of a machine incarnation proven dead.
 use crate::admin::open::args::OpenArgs;
 use crate::admin::open::service::with_service;
+use crate::Result;
 use layerfs_home::reply::outcome::failed;
-use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_protocol::sdk::SdkValue;
 use std::path::Path;
 
 /// Ends the mount intent Workspace `workspace` of Branch `branch` left in
@@ -18,7 +19,7 @@ pub fn end_mount(
     args: &OpenArgs,
     branch: layerfs_history::BranchId,
     workspace: [u8; 32],
-) -> Result<usize, SdkRefusal> {
+) -> Result<usize> {
     discard(args, &[(branch, workspace)])
 }
 
@@ -26,10 +27,7 @@ pub fn end_mount(
 /// session. Rows already released or marked uncertain are not selected, so a
 /// retry after any completed prefix is a no-op for that prefix. Other
 /// Workspaces, Branches and the Store's committed contents are not touched.
-pub fn discard(
-    args: &OpenArgs,
-    bound: &[(layerfs_history::BranchId, [u8; 32])],
-) -> Result<usize, SdkRefusal> {
+pub fn discard(args: &OpenArgs, bound: &[(layerfs_history::BranchId, [u8; 32])]) -> Result<usize> {
     if bound.is_empty() {
         return Ok(0);
     }
@@ -68,7 +66,7 @@ pub fn reconcile_machine(
     store: &str,
     machine: &str,
     incarnation: &str,
-) -> Result<SdkValue, SdkRefusal> {
+) -> Result<SdkValue> {
     // The host holds the Store's lease while it sends the call, as
     // `store_call` does; a Store an operation is moving is left, never retried.
     let (_lease, record) = crate::admin::open::lease::claim(home, store)?;

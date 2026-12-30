@@ -3,15 +3,14 @@
 //! result. A worker close is checked under the Store lock, never replayed.
 use crate::admin::record::intent;
 use crate::admin::record::store::{self, StoreRecord};
+use crate::Result;
 use layerfs_home::disk;
 use layerfs_home::record::intent::Op;
 use layerfs_home::record::settle::{self as core, Reach};
-use layerfs_home::reply::outcome::refused;
+use layerfs_home::reply::outcome::conflict;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// Kind of leftover byte residue recorded in `leftovers`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,12 +91,12 @@ pub(crate) use super::leftovers::{
     clean_init_staged, discard_init_staged_copy, record_init_staged,
 };
 pub use super::leftovers::{leftovers, visible, VisibleLeftover};
-use super::leftovers::{raw_leftovers, with_raw_leftovers};
+use super::leftovers::{raw_leftovers, remove_matching, with_raw_leftovers};
 
 pub(crate) fn add_leftover(record: StoreRecord, item: Leftover) -> StoreRecord {
     // Migrate a duplicate partial hint in the same write as the proven
     // move residue. Never turn an uncorroborated hint into copy authority.
-    let record = if item.kind == Kind::Partial
+    let mut record = if item.kind == Kind::Partial
         && !item.by.is_empty()
         && record.text("incoming_on") == Some(item.on.as_str())
     {
@@ -105,7 +104,7 @@ pub(crate) fn add_leftover(record: StoreRecord, item: Leftover) -> StoreRecord {
     } else {
         record
     };
-    let mut items = raw_leftovers(&record);
+    let mut items = raw_leftovers(&mut record);
     let kind = item.kind.as_str();
     if !items.iter().any(|existing| {
         existing.get_text("kind") == Some(kind)
@@ -124,26 +123,11 @@ pub(crate) fn is_source_copy(item: &SdkValue, from: &str, by: &str) -> bool {
 }
 
 pub(crate) fn remove_leftover(record: StoreRecord, from: &str, by: &str) -> StoreRecord {
-    let mut items = raw_leftovers(&record);
-    let before = items.len();
-    items.retain(|item| !is_source_copy(item, from, by));
-    if items.len() == before {
-        record
-    } else {
-        with_raw_leftovers(record, items)
-    }
+    remove_matching(record, |item| is_source_copy(item, from, by))
 }
 
 pub(crate) fn remove_kind(record: StoreRecord, kind: Kind) -> StoreRecord {
-    let mut items = raw_leftovers(&record);
-    let before = items.len();
-    let kind_name = kind.as_str();
-    items.retain(|item| item.get_text("kind") != Some(kind_name));
-    if items.len() == before {
-        record
-    } else {
-        with_raw_leftovers(record, items)
-    }
+    remove_matching(record, |item| item.get_text("kind") == Some(kind.as_str()))
 }
 
 /// Build the stopped record once. A worker close has no transfer residue:
@@ -154,7 +138,7 @@ fn stopped(record: &StoreRecord, op: &Op) -> Result<StoreRecord> {
         return Ok(finish());
     }
     match op.name() {
-        name if intent::is_move(name) => {
+        intent::MOVE => {
             let item = crate::backend::sqlite::move_leftover::residue(record, op)?;
             Ok(item.into_iter().fold(finish(), add_leftover))
         }
@@ -233,14 +217,11 @@ fn recover(
         return Ok(Some(now));
     }
     if read.to_record() != now.to_record() {
-        return Err(refused(
-            "Conflict",
-            format!(
-                "the record changed while its ended {} ({}) was being settled; nothing was settled",
-                op.name(),
-                op.id()
-            ),
-        ));
+        return Err(conflict(format!(
+            "the record changed while its ended {} ({}) was being settled; nothing was settled",
+            op.name(),
+            op.id()
+        )));
     }
     if close {
         now.admit_machine(home)?;
@@ -260,31 +241,22 @@ fn recover(
 /// otherwise unrecorded address as a hint. A remove ID cannot identify a
 /// previous move's copy or turn a partial into an installed Store.
 fn removed(record: &StoreRecord, op: &Op) -> Vec<Leftover> {
-    let machine = record.machine().ok();
     let args = op.args();
-    if args.get("leftover").is_none() && args.get("leftovers").is_none() {
-        return Vec::new();
-    }
-    let pending = super::leftovers::pending_cleanups(record);
-    let listed = match args.get("leftovers") {
-        Some(SdkValue::List(items)) => (items.iter())
-            .filter_map(|on| match on {
-                SdkValue::Text(on) => Some(on.as_str()),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
-    let mut on: Vec<&str> = args
+    let mut on: Vec<_> = args
         .get_text("leftover")
         .into_iter()
-        .chain(listed)
+        .chain(store::text_items(args.get("leftovers")))
         .collect();
+    if on.is_empty() {
+        return Vec::new();
+    }
+    let machine = record.sqlite_machine();
+    let pending = super::leftovers::pending_cleanups(record);
     on.sort_unstable();
     on.dedup();
     let at = disk::now_ms();
     on.into_iter()
-        .filter(|on| Some(*on) != machine.as_deref())
+        .filter(|on| Some(*on) != machine)
         .filter(|on| {
             !pending
                 .iter()

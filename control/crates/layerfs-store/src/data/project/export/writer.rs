@@ -6,16 +6,15 @@
 //! `finalize` (below the estimate when hidden paths were skipped).
 use crate::data::project::init::staged;
 use crate::data::project::init::tree::{Reader, Record};
+use crate::Result;
 use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::{refused, stopped};
-use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_home::reply::outcome::{failed, stopped};
+use layerfs_protocol::sdk::SdkValue;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use super::destination::{check_entry_destination, StagingGuard, StagingOwner};
 use super::walk::Counts;
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// The least time between two `export` progress events: at most five a
 /// second however fast entries are written, so the event count follows
@@ -137,9 +136,7 @@ impl LocalWriter {
             || self.symlinks != expected.symlinks
             || self.bytes != expected.bytes
         {
-            return Err(refused(
-                "Failed",
-                format!(
+            return Err(failed(format_args!(
                     "exported counts ({} files, {} directories, {} symlinks, {} bytes) do not match snapshot ({} files, {} directories, {} symlinks, {} bytes)",
                     self.files,
                     self.directories,
