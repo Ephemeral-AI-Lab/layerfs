@@ -156,21 +156,25 @@ The CLI refuses a wrong command line itself, with exit 2, before any call
 | `Busy` | known: nothing was attempted, including a `Busy` Store open (the open changed nothing). A refused file change may have reserved inode serials, but published nothing and is safe to retry | [`intent.rs`](../../../../control/crates/layerfs-home/src/record/intent.rs), [`channel/pool.rs`](../../../../control/crates/layerfs-sandbox/src/route/daemon/channel/pool.rs), [`service.rs`](../../../../control/crates/layerfs-store/src/admin/open/service.rs) |
 | `Unavailable`, `Denied`, `TooLarge` from a worker | known: the request was not sent | [`guest/client.rs`](../../../../control/crates/layerfs-machine/src/route/guest/client.rs) (`Unreached`) |
 
-A file call that committed, a merge, `branch.publish`, `branch.remove` and
-`project.init` answer the change they published. A definite refusal of what
+A file call that committed, a merge, `branch.publish` and `project.init`
+answer the change they published. A definite refusal of what
 they still clean up afterwards, their own `gc_intent` row and a file call's
 private Workspace, never replaces that answer (#1415). Nor does a failed read
 of the publications a forced `branch.publish` replaced: the Store's answer then
 lists none of them and says that there are more. A merge,
-`branch.publish`, `branch.remove` or `project.init` whose release has an
+`branch.publish` or `project.init` whose release has an
 unknown outcome is `Unknown`, naming its operation
 ([`gc_admission.rs`](../../../../engine/crates/layerfs-store-service/src/history/gc_admission.rs)
-`release_landed`); on PostgreSQL the row of a merge, a publish or a
-`branch.remove` is still deleted if the lost backend is proven gone. On SQLite
+`release_landed`). PostgreSQL still deletes the row of a merge or publish
+if the lost backend is proven gone. On SQLite
 a row refused `Busy` is deleted by the next write of the same Store handle. Any
 other refused row stays, marked uncertain if the mark is accepted, and refuses
 the removals it covers. `project.delete` still answers the refusal of its
 release after the project is deleted.
+
+`branch.remove` checks for conflicts and writes its marker in one transaction.
+It registers no row to release. A lost commit reply gives `Unknown` naming
+the Branch with null `phase` and `op`. Check `branch.list` before acting again.
 
 Intents are written by
 [`sqlite/family.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/family.rs),

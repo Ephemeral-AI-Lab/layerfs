@@ -110,23 +110,17 @@ pub fn op_id() -> [u8; 16] {
     body
 }
 
-/// A `branch.remove` intent at Branch scope, in its marker phase. A
-/// concurrent remove that meets this live intent reports `Busy` with
-/// `phase: "retire"` (spec §4.4, contract §2).
+/// Identifies this marker's scope for conflict scans. Nothing is registered,
+/// so there is no owner to identify or durable phase to report.
 pub fn branch_removal(stack: &LayerStackRecord, branch: &BranchRecord) -> GcIntent {
-    let op = op_id();
-    owned(
-        GcIntent::operation(
-            op,
-            GcIntentKind::Removal,
-            GcScopeKind::Branch,
-            branch.id.as_slice(),
-        )
-        .in_project(stack.id.as_slice())
-        .named(Some(stack.name.as_str()), Some(branch.name.as_str())),
-        op,
+    GcIntent::operation(
+        op_id(),
+        GcIntentKind::Removal,
+        GcScopeKind::Branch,
+        branch.id.as_slice(),
     )
-    .with_phase(Some("retire"))
+    .in_project(stack.id.as_slice())
+    .named(Some(stack.name.as_str()), Some(branch.name.as_str()))
 }
 
 /// A `project.delete` or `project.hide_path` intent at project scope.

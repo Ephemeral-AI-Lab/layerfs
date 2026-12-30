@@ -1,7 +1,6 @@
 //! A `branch.merge` or a `branch.publish` holds one row that refuses every
-//! removal in its project; a `branch.remove` holds one that refuses every
-//! other removal of its Branch, and those of the whole project; a file call
-//! holds one that refuses its Branch's removal. When PostgreSQL's connection
+//! removal in its project. A file call holds one that refuses its Branch's
+//! removal. A Branch removal has only its marker. When PostgreSQL's connection
 //! is lost while that row is written or deleted, it goes with the call: the
 //! next removal is not refused. The row stays only where the clean-up loses
 //! its connection too. (A file call's lost registration is in `lost_slots`.)
@@ -31,6 +30,38 @@ fn remove(service: &Service, name: &str) -> Answer {
     service.call("branch.remove", vec![("branch", t(name))])
 }
 
+/// Count the writer only. The project and Branch names use the control reader.
+/// Prime the statement cache on another Branch on this same open.
+#[test]
+fn removing_a_branch_uses_one_writer_transaction() {
+    let _turn = rt::postgresql_turn();
+    let mut costs = Vec::new();
+    for store in TestStore::both("remove_cost", &[("/one", b"one")]) {
+        store.fork("first");
+        store.fork("second");
+        let service = store.open();
+        remove(&service, "first").unwrap();
+        let writer = || {
+            service
+                .service
+                .opened
+                .session_diagnostics(None)
+                .unwrap()
+                .unwrap()
+        };
+        let before = writer();
+        remove(&service, "second").unwrap();
+        let work = writer().since(&before);
+        println!("{:?} removal writer {}", store.kind, rt::work_json(&work));
+        costs.push(work);
+        service.stop();
+    }
+    for work in costs {
+        assert_eq!(work.transactions, 1);
+        assert!(work.round_trips <= 12);
+    }
+}
+
 /// A new Branch `name` of main that writes `path`.
 fn changed(service: &Service, name: &str, path: &str) {
     service
@@ -48,15 +79,29 @@ fn remove_free(service: &Service, name: &str) -> String {
     code(remove(service, name))
 }
 
-/// `branch.remove` again: `Ok`, or the refusal's code. Where the Branch is
-/// gone, `gone` and what `project.hide_path` answers.
-fn remove_again(service: &Service, name: &str) -> String {
-    match code(remove(service, name)) {
-        gone if gone == "NoSuchBranch" => {
-            let hidden = service.call("project.hide_path", vec![("path", t("/none"))]);
-            format!("gone, {}", code(hidden))
-        }
-        again => again,
+/// Two Store opens compete for the same Branch. The winner marks it once,
+/// and the other sees an absent Branch, including at the marker recheck.
+#[test]
+fn competing_removes_have_one_winner_and_one_missing_branch() {
+    let _turn = rt::postgresql_turn();
+    for store in TestStore::both("remove_race", &[("/one", b"one")]) {
+        store.fork("work");
+        let left = store.open();
+        let right = store.open();
+        let start = std::sync::Barrier::new(2);
+        let mut answers = std::thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                start.wait();
+                code(remove(&left, "work"))
+            });
+            start.wait();
+            let b = code(remove(&right, "work"));
+            [a.join().unwrap(), b]
+        });
+        answers.sort();
+        assert_eq!(answers, ["NoSuchBranch", "Ok"]);
+        left.stop();
+        right.stop();
     }
 }
 
@@ -128,7 +173,52 @@ fn postgresql_a_file_call_that_loses_its_last_connection_does_not_hold_its_branc
 
 #[test]
 fn postgresql_a_removal_that_loses_its_connection_does_not_hold_its_branch() {
-    does_not_hold_the_project("removal", remove);
+    let _turn = rt::postgresql_turn();
+    let Some(store) = TestStore::postgres("lostremove", &[("/one", b"one")]) else {
+        return;
+    };
+    let (url, _) = store.postgres.as_ref().unwrap();
+    let (proxy, proxied) = FaultProxy::start(url);
+    let direct = store.open();
+    let run = |name: &str, fault| {
+        store.fork(name);
+        let service = Service::open(&store, store.selection_via(&proxied));
+        proxy.arm(fault);
+        let answer = remove(&service, name);
+        let window = proxy.disarm();
+        service.abandon();
+        (answer, window.log)
+    };
+    let (clean, log) = run("clean", None);
+    clean.unwrap();
+    let mut replies = log.iter().enumerate().rev().filter(|(_, (_, c))| *c == 'Z');
+    let commit = replies.next().unwrap().0 as u64;
+    let marker = replies.next().unwrap().0 as u64;
+    for (name, step) in [("before", marker), ("after", commit)] {
+        let (answer, faulted) = run(name, Some((step, Fault::Drop)));
+        assert_reached(&log, &faulted, step, name);
+        let refusal = answer.unwrap_err();
+        let rows: i64 = store
+            .admin()
+            .query_one("SELECT count(*) FROM gc_intent WHERE kind='removal'", &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(rows, 0);
+        if step == commit {
+            assert_eq!(refusal.code, "Unknown", "{refusal:?}");
+            let detail = refusal.detail;
+            assert_eq!(detail.get("entity").unwrap().get_text("name"), Some(name));
+            assert!(matches!(detail.get("op"), Some(SdkValue::Null)));
+            assert!(matches!(detail.get("phase"), Some(SdkValue::Null)));
+            assert_eq!(code(remove(&direct, name)), "NoSuchBranch");
+        } else {
+            remove(&direct, name).expect("the uncommitted marker rolled back");
+        }
+    }
+    direct
+        .call("project.hide_path", vec![("path", t("/none"))])
+        .unwrap();
+    direct.stop();
 }
 
 #[test]
@@ -154,8 +244,7 @@ fn does_not_hold_the_project(kind: &str, call: fn(&Service, &str) -> Answer) {
     changed(&direct, "left", "/left");
     changed(&direct, "right", "/right");
     let run = |label: &str, fault, times| {
-        let row = if kind == "removal" { kind } else { "merge" };
-        lose_deletes(&store, row, times);
+        lose_deletes(&store, "merge", times);
         let name = format!("{kind}-{label}");
         if kind != "merge" {
             changed(&direct, &name, "/changed");
@@ -166,19 +255,12 @@ fn does_not_hold_the_project(kind: &str, call: fn(&Service, &str) -> Answer) {
         let window = proxy.disarm();
         service.abandon();
         let deletes = deletes(&store);
-        let removed = match kind {
-            "removal" => remove_again(&direct, &name),
-            _ => remove_free(&direct, &format!("free-{name}")),
-        };
+        let removed = remove_free(&direct, &format!("free-{name}"));
         ((answer, deletes, removed), window.log)
     };
     let ended =
         |answer: &str, deletes, removed: &str| (answer.to_owned(), deletes, removed.to_owned());
-    // A removal is over before its row is deleted.
-    let (free, held) = match kind {
-        "removal" => ("gone, Ok", "gone, Busy"),
-        _ => ("Ok", "Busy"),
-    };
+    let (free, held) = ("Ok", "Busy");
     let (clean, log) = run("clean", None, 0);
     assert_eq!(clean, ended("Ok", 1, free));
     let kinds: String = log.iter().map(|(_, kind)| *kind).collect();
