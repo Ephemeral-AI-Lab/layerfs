@@ -113,19 +113,11 @@ LAYERFS_TEST_ALL_STEPS=1 <test program> <test>        # one test by hand
 
 **Every change needs the plain default run and no more,** also one to merge, Commit,
 publish, storage, upgrade or removal (owner, 2026-12-30). The price: a fault that shows
-only at a step outside the list passes every default run. `--all-steps` finds it. It is
-there for whoever wants it and for the daily run, and never a condition.
+only at a step outside the list passes every default run, and can show only before the next release.
 
-**The daily run** takes every step on the newest `main`. A computer with Docker starts it, with a
-folder for this alone; no computer does so by itself until somebody sets that up:
-
-```bash
-python3 tools/daily_test.py ~/layerfs-daily
-```
-
-It writes the verdict and the failed tests to `results.jsonl` in that folder. When it does not
-pass, it names the merges since the last pass: repeat the failed tests on those, then fix or
-revert the one at fault. A commit that passed, or failed in a named test, is not run again.
+**Before a stable release,** run `default --all-steps` once on the commit to release, and look at each
+failure before it goes out. Nothing runs it in between: there is no daily or nightly test run
+(owner, 2026-12-30).
 
 A sweep that comes near 120 s with every step is two tests, each with one `part` of the
 steps. The Commit model has no list: its eight seeds share a Store, and leaving one out
