@@ -63,6 +63,7 @@ class DecoderTests(unittest.TestCase):
     def test_old_and_new_operation_records(self):
         for code, expected in [
             (2, "Commit"),
+            (4, "Unmount"),
             (5, "Fork"),
             (11, "ForceUnmount"),
             (13, "Cleanup"),
