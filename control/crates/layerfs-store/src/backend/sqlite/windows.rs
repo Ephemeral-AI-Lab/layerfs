@@ -6,6 +6,7 @@ mod branch;
 #[path = "windows_project.rs"]
 mod project;
 pub use branch::fork;
+pub(crate) use branch::get_commit;
 #[path = "windows_loss.rs"]
 mod loss;
 pub use loss::MountCustody;

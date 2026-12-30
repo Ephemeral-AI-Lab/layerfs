@@ -7,7 +7,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::fs::OpenOptionsExt;
 
 impl Offered {
-    fn writers(&self, names: &[&str]) -> SdkValue {
+    pub(super) fn writers(&self, names: &[&str]) -> SdkValue {
         with_field(
             self.receipt.clone(),
             "flush_files",

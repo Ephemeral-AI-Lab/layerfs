@@ -263,9 +263,12 @@ The controller checks the token, mount, UNC mode and writable access.
 
 Windows request `0xe1` carries the shared Commit settings, exact mount
 number and a counted list of private relative file names. Its reply uses
-the ordinary Commit result. A live Windows request carries no attempt
-identifier. A Commit after export closure can use the shared control
-records. One request owns one answer. The [codec](../../../../engine/crates/layerfs-protocol/src/daemon/windows_nfs.rs)
+the ordinary Commit result. Windows request `0xe2` prefixes the same
+body with the 16-byte publication attempt. After export closure,
+Commit uses the shared control records. Attachment step 9 drains a
+specific UNC export. Step 12 releases only that closed generation.
+A mismatched generation on either operation returns `InvalidInput`.
+One request owns one answer. The [codec](../../../../engine/crates/layerfs-protocol/src/daemon/windows_nfs.rs)
 rejects a forced request, zero identity, empty list or invalid framing.
 Debug output omits the names. No earlier record authorizes a live Commit.
 

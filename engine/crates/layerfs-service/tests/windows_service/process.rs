@@ -291,6 +291,7 @@ fn windows_commit_records_require_the_exact_export_and_redact_names() {
         unreachable!()
     };
     let live = WindowsCommit {
+        attempt: None,
         control,
         mount: 27,
         files: vec!["private-stage/first".into(), "private-other".into()],
@@ -307,6 +308,18 @@ fn windows_commit_records_require_the_exact_export_and_redact_names() {
     assert!(Call::decode(&record[..record.len() - 1]).is_err());
     record.push(0);
     assert!(Call::decode(&record).is_err());
+    let tagged = call(WindowsCommit {
+        attempt: Some(layerfs_history::CommitAttempt::from_bytes([23; 16])),
+        ..live.clone()
+    });
+    let mut encoded = tagged.encode().unwrap();
+    assert_eq!(encoded[13], 0xe2);
+    assert_eq!(&encoded[14..30], &[23; 16]);
+    assert_eq!(Call::decode(&encoded).unwrap().request, tagged.request);
+    assert!(Call::decode(&encoded[..29]).is_err());
+    assert!(Call::decode(&encoded[..encoded.len() - 1]).is_err());
+    encoded.push(0);
+    assert!(Call::decode(&encoded).is_err());
     for files in [vec![], vec![String::new()], vec!["a".repeat(65536)]] {
         assert!(call(WindowsCommit {
             files,

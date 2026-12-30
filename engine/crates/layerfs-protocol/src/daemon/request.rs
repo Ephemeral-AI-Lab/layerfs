@@ -70,7 +70,12 @@ impl Call {
             }
             #[cfg(windows)]
             Request::WindowsCommit(value) => {
-                out.byte(super::windows_nfs::COMMIT_TAG)?;
+                if let Some(attempt) = value.attempt {
+                    out.byte(super::windows_nfs::ATTEMPT_TAG)?;
+                    out.put(attempt.as_slice())?;
+                } else {
+                    out.byte(super::windows_nfs::COMMIT_TAG)?;
+                }
                 value.put(&mut out)?;
             }
             Request::EndSession => out.byte(8)?,
@@ -232,8 +237,13 @@ impl Call {
                 Request::WindowsNfs(super::WindowsNfsControl::read(&mut input)?)
             }
             #[cfg(windows)]
-            super::windows_nfs::COMMIT_TAG => {
-                Request::WindowsCommit(Box::new(super::WindowsCommit::read(&mut input)?))
+            tag @ (super::windows_nfs::COMMIT_TAG | super::windows_nfs::ATTEMPT_TAG) => {
+                let attempt = if tag == super::windows_nfs::ATTEMPT_TAG {
+                    Some(layerfs_history::CommitAttempt::from_bytes(input.array()?))
+                } else {
+                    None
+                };
+                Request::WindowsCommit(Box::new(super::WindowsCommit::read(&mut input, attempt)?))
             }
             8 => Request::EndSession,
             7 => Request::Hello(crate::daemon::hello::request(&mut input)?),

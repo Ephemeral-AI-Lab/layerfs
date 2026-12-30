@@ -7,7 +7,7 @@
 The CLI and Rust SDK select the same [Windows call table](../../../../api/crates/layerfs-api/src/families/windows/mod.rs)
 at compile time. The two [Home calls](../../../../api/crates/layerfs-api/src/families/windows/home/mod.rs)
 share their implementations with Unix. The table also exposes `project.init`,
-`branch.fork`, `store.create` and five
+`branch.fork`, `commit.get`, `store.create` and five
 [Workspace calls](../../../../api/crates/layerfs-api/src/families/windows/workspace).
 The [table tests](../../../../api/crates/layerfs-api/tests/support/windows_table.rs)
 check the Windows files on both platforms and the live call order on Windows.
@@ -248,6 +248,32 @@ An ordinary `unmount` while the writable UNC export is still active
 reports `Dirty` for edits visible to the service. A clean live export
 reports `Busy`. Both leave the export open. Neither establishes whether
 Windows has buffered more writes. Follow the closure steps above.
+
+## Find a Commit after a lost answer
+
+Choose a fresh 32-hex attempt before each publication and save it before
+sending the command. Omit `--attempt` to let the caller generate a key.
+The commit progress event and detailed answer report the attempt. Keep
+the project name and key even if the service stops. An attempt identifies
+one publication. It never authorizes a retry.
+
+```powershell
+$attempt = [guid]::NewGuid().ToString('N')
+layerfs workspace commit $ws --attempt $attempt --controller-stdin --detail --json
+layerfs commit get shop/web --attempt $attempt --branch work --detail --json
+layerfs commit get shop/web $id --detail --json
+```
+
+The first command uses the private controller input described above.
+The queries read the installed local Store directly and need no live
+daemon or controller. The shared [Commit lookup](commit.md#commitget)
+accepts a full ID, a prefix of at least eight hexadecimal digits, or
+an attempt. Select exactly one. Use `--detail` for the full ID and
+`--branch` to check membership of a Branch history. `NotFound` means
+there is no matching publication visible in that project and selected
+history at read time. A running Commit can still publish. An unchanged
+answer returns the existing head and creates no new attempt row.
+Verify the project, message, parent and root before relying on a result.
 
 ## Commit on a live writable export
 

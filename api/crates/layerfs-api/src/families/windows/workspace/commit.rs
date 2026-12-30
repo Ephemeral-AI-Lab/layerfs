@@ -1,11 +1,11 @@
 //! Commit after the controller has accounted for writers.
-use crate::dispatch::table::Kind::Text;
-use crate::dispatch::table::{a, call, Call, MESSAGE};
+use crate::dispatch::table::Kind::{Name, Text};
+use crate::dispatch::table::{a, call, opt, Call, MESSAGE};
 use crate::dispatch::{Context, Form, Policy};
 use layerfs_home::reply::outcome::Outcome;
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_workspace::answers::committed;
-use layerfs_workspace::route::send::commit;
+use layerfs_workspace::route::send::commit_attempt;
 
 const FORM: Form = Form::of(
     &["commit"],
@@ -29,6 +29,7 @@ const FORM: Form = Form::of(
         "root",
         "message",
         "created_at",
+        "attempt",
         "merged_from",
         "displaced",
         "warning",
@@ -41,7 +42,7 @@ pub(super) const CALL: Call = call(
     "workspace",
     "commit",
     &[a("workspace", Text)],
-    &[MESSAGE, super::CONTROLLER],
+    &[MESSAGE, opt("attempt", Name), super::CONTROLLER],
     "commit after verified closure or with all quiesced writers in controller flush_files",
     run,
 )
@@ -49,12 +50,18 @@ pub(super) const CALL: Call = call(
 .policy(Policy::Workspace("workspace"))
 .saves();
 
-fn run(_: &mut Context<'_>, args: &SdkValue) -> Outcome {
-    let answer = commit(
+fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
+    let answer = commit_attempt(
+        context.parts().1,
         args.get_text("controller").unwrap_or_default(),
         args.get_text("workspace").unwrap_or_default(),
         args.get_text("message"),
         args.get_text(crate::dispatch::CALLER),
+        args.get_text("attempt"),
     )?;
-    Ok(committed(&answer))
+    Ok(layerfs_home::disk::with_field(
+        committed(&answer),
+        "attempt",
+        answer.get("attempt").cloned().unwrap_or_default(),
+    ))
 }

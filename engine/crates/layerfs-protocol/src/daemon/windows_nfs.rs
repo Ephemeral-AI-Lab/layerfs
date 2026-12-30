@@ -14,6 +14,7 @@ use std::fmt;
 // unmount records. The operation byte inside an attachment is independent.
 pub(super) const ATTACHMENT_TAG: u8 = 0xe0;
 pub(super) const COMMIT_TAG: u8 = 0xe1;
+pub(super) const ATTEMPT_TAG: u8 = 0xe2;
 
 /// An explicit same-export Commit. The trusted controller has quiesced
 /// every writer and names the complete set of files needing write-out.
@@ -22,6 +23,8 @@ pub(super) const COMMIT_TAG: u8 = 0xe1;
 pub struct WindowsCommit {
     /// The normal, non-forced Commit. Its token identifies the binding.
     pub control: super::CommitControl,
+    /// Identity of this one publication, if supplied. Never a replay key.
+    pub attempt: Option<layerfs_history::CommitAttempt>,
     /// Exactly the writable UNC attachment returned to this controller.
     pub mount: u64,
     /// Existing regular files relative to that attachment. Private.
@@ -59,7 +62,10 @@ impl WindowsCommit {
         Ok(())
     }
 
-    pub(super) fn read(input: &mut Reader<'_>) -> Result<Self, ControlError> {
+    pub(super) fn read(
+        input: &mut Reader<'_>,
+        attempt: Option<layerfs_history::CommitAttempt>,
+    ) -> Result<Self, ControlError> {
         let control = super::commit::commit_control(input)?;
         let mount = u64::from_be_bytes(input.array()?);
         let count = u16::from_be_bytes(input.array()?);
@@ -69,6 +75,7 @@ impl WindowsCommit {
         }
         let value = Self {
             control,
+            attempt,
             mount,
             files,
         };

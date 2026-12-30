@@ -153,6 +153,7 @@ fn lost_live_reply_stays_unknown() {
     let first_head = a.online(&first, &["left.bin"], "first");
     let (mut channel, token) = b.control();
     let request = WindowsCommit {
+        attempt: Some(layerfs_history::CommitAttempt::from_bytes([0x5a; 16])),
         control: CommitControl {
             token,
             force: false,

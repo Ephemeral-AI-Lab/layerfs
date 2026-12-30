@@ -15,7 +15,7 @@ use std::{
 
 #[test]
 fn local_commands_and_help_are_limited_to_supported_operations() {
-    for name in ["project.init", "store.create", "branch.fork"] {
+    for name in ["project.init", "store.create", "branch.fork", "commit.get"] {
         let call = find(name).unwrap();
         assert!(guide::example(name).is_some());
         for option in call.args.iter().chain(call.options) {
@@ -41,7 +41,7 @@ pub(super) fn new_root() -> PathBuf {
     temp
 }
 
-fn cli(root: &Path, args: &[&str], expected: Option<&str>) -> SdkValue {
+pub(super) fn cli(root: &Path, args: &[&str], expected: Option<&str>) -> SdkValue {
     let exe = PathBuf::from(std::env::var_os("LAYERFS_TEST_CLI").unwrap());
     cli_with(&exe, root, args, expected)
 }

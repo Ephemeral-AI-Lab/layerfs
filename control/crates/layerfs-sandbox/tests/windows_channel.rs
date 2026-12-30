@@ -150,6 +150,7 @@ fn live_commit_preserves_both_folded_answers_without_replay() {
     use layerfs_sandbox::route::daemon::workspace::CommitReply;
 
     let request = WindowsCommit {
+        attempt: Some(layerfs_history::CommitAttempt::from_bytes([0x5a; 16])),
         control: CommitControl {
             token: token(),
             force: false,
@@ -211,6 +212,7 @@ fn each_stage_matches_only_its_own_reply() {
         (Step::Unc { read_only: false }, writable_child()),
         (Step::ForRename(6), writable_child()),
         (Step::ClosedUnc(6), closed(6)),
+        (Step::UnmountUnc(6), closed(6)),
         (Step::ObserveUnc(6), observed(6, 0)),
         (Step::ForRename(6), unc(false)),
         (Step::ObserveUnc(6), observed(6, 3)),
@@ -343,6 +345,9 @@ fn a_mismatched_reply_quarantines_the_connection_without_replay() {
         (Step::Unc { read_only: false }, offer(None, false)),
         (Step::Unc { read_only: true }, unc(false)),
         (Step::ClosedUnc(6), closed(7)),
+        (Step::UnmountUnc(6), closed(7)),
+        (Step::UnmountUnc(6), observed(6, 1)),
+        (Step::UnmountUnc(6), unc(true)),
         (Step::ClosedUnc(6), observed(6, 1)),
         (Step::ObserveUnc(6), closed(6)),
         (Step::ForRename(6), unc(true)),

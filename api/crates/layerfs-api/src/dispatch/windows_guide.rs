@@ -1,9 +1,10 @@
 //! Help for the Windows controller surface only. Public examples never carry
 //! a key, a private share name, or a Sandbox that this build cannot inspect.
 
-/// Describe one of the two available families.
+/// Describe a Windows call family.
 pub fn family(family: &str) -> Option<&'static str> {
     Some(match family {
+        "commit" => "inspect published history in a native project",
         "store" => "private SQLite Stores on this Windows host",
         "project" => "empty projects in a native Windows Store",
         "branch" => "fork a task Branch in a native project",
@@ -17,7 +18,7 @@ pub fn family(family: &str) -> Option<&'static str> {
 pub fn arg(call: &str, name: &str) -> Option<&'static str> {
     Some(match (call, name) {
         ("store.create", "name") => "name for a new local NTFS Store",
-        ("project.init" | "branch.fork", "project") => {
+        ("project.init" | "branch.fork" | "commit.get", "project") => {
             "a local project written as <store>/<project>"
         }
         ("project.init", "folder") => "absolute path of an empty directory on the Store drive",
@@ -37,6 +38,11 @@ pub fn arg(call: &str, name: &str) -> Option<&'static str> {
         ("workspace.unmount", "confirm_unc_closed") => {
             "drain the export only after flushing writers, closing clients and verifying delivery"
         }
+        ("commit.get", "commit") => "a Commit id or a prefix of at least eight hex digits",
+        ("commit.get", "branch") => "require the Commit in this Branch history",
+        ("commit.get" | "workspace.commit", "attempt") => {
+            "one Commit attempt, 32 hexadecimal digits"
+        }
         ("workspace.commit", "message") => "the Commit message",
         ("workspace.rename", "relative") => {
             "ASCII path relative to this mount or absolute on its verified DOS alias"
@@ -53,6 +59,7 @@ pub fn arg(call: &str, name: &str) -> Option<&'static str> {
 /// Examples assume a trusted controller owns stdin and captures stdout.
 pub fn example(call: &str) -> Option<&'static str> {
     Some(match call {
+        "commit.get" => "layerfs commit get shop/web --attempt 021d7f9c6e7a4a68a0855e399ec15fbb --detail --json --caller example",
         "store.create" => "layerfs store create shop --caller example",
         "project.init" => r"layerfs project init shop/web D:\empty --caller example",
         "branch.fork" => "layerfs branch fork shop/web work --caller example",

@@ -444,3 +444,98 @@ fn public_service_loss() {
     assert!(fs::read(&path).unwrap() == original);
     println!("CHECK SDK original abnormal child settled only its own registration without deleting files");
 }
+
+#[test]
+#[ignore = "one unused discovery slot and a new private NTFS Store"]
+fn lookup_by_attempt_and_id() {
+    use super::super::local::cli;
+    let temp = new_root();
+    let (root, base) = provision(&temp);
+    let other = temp.join("other-source");
+    std::fs::create_dir(&other).unwrap();
+    cli(
+        &root,
+        &["project", "init", "store/other", other.to_str().unwrap()],
+        None,
+    );
+    let lookup = |args: &[&str], error| {
+        let mut command = vec!["commit", "get", "store/windows"];
+        command.extend_from_slice(args);
+        cli(&root, &command, error)
+    };
+    let attempt = "00112233445566778899aabbccddeeff";
+    lookup(&[], Some("InvalidInput"));
+    lookup(&["--attempt", "invalid"], Some("InvalidInput"));
+    lookup(&[&base, "--attempt", attempt], Some("InvalidInput"));
+    lookup(&["--attempt", attempt], Some("NotFound"));
+    let mut daemon = Daemon::local(&root, directory().join("writer"), 204);
+    let mut view = Offered::with_controller(&daemon, 204, true, daemon.config.clone());
+    assert_eq!(view.head, base);
+    view.write("a.bin", b"original");
+    let control = view.writers(&["a.bin"]);
+    daemon.run(
+        &control,
+        &["commit", &view.ws, "--attempt", "not-hex"],
+        Some("InvalidInput"),
+    );
+    let answer = daemon.run(
+        &control,
+        &[
+            "commit",
+            &view.ws,
+            "--attempt",
+            attempt,
+            "--message",
+            "one live publication",
+        ],
+        None,
+    );
+    assert_eq!(answer.get_text("attempt"), Some(attempt));
+    let id = answer.get_text("commit").unwrap();
+    assert_ne!(id, base);
+    let result = lookup(&["--attempt", attempt, "--branch", "work"], None);
+    assert_eq!(result.get_text("commit"), Some(id));
+    assert_eq!(result.get_text("message"), Some("one live publication"));
+    assert_eq!(result.get_text("branch"), Some("work"));
+    assert!(result.get_text("created_at").is_some());
+    assert!(answer.get_text("root").is_some());
+    assert_eq!(result.get_text("root"), answer.get_text("root"));
+    assert_eq!(lookup(&[id], None), result);
+    assert_eq!(lookup(&[&id[..16]], None), result);
+    lookup(
+        &["--attempt", attempt, "--branch", "main"],
+        Some("NotFound"),
+    );
+    cli(
+        &root,
+        &["commit", "get", "store/other", "--attempt", attempt],
+        Some("NotFound"),
+    );
+    println!("CHECK live attempt matched id, prefix and root, wrong branch and project refused");
+    view.head = id.into();
+    view.write("b.bin", b"after");
+    view.drain(&daemon, "b.bin");
+    let detached = daemon.run(&view.receipt, &["commit", &view.ws], None);
+    let second = detached.get_text("commit").unwrap();
+    assert_ne!(second, id);
+    let next = detached.get_text("attempt").unwrap();
+    assert_ne!(next, attempt);
+    assert!(layerfs_protocol::sdk::commit_attempt(next).is_some());
+    let empty = daemon.run(&view.receipt, &["commit", &view.ws], None);
+    assert!(empty.get_bool("unchanged"));
+    assert_eq!(empty.get_text("commit"), Some(second));
+    assert_ne!(empty.get_text("attempt"), Some(next));
+    view.end(&daemon);
+    daemon.process.finish().unwrap();
+    let later = lookup(&["--attempt", next], None);
+    assert_eq!(later.get_text("commit"), Some(second));
+    assert_eq!(later.get_text("parent"), Some(id));
+    assert_eq!(lookup(&["--attempt", attempt], None), result);
+    lookup(
+        &["--attempt", empty.get_text("attempt").unwrap()],
+        Some("NotFound"),
+    );
+    println!(
+        "CHECK generated attempt and its parent after service exit, unchanged made no publication"
+    );
+}

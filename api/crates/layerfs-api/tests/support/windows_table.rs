@@ -5,6 +5,7 @@ const FAMILIES: &[(&str, &[&str])] = &[
     ("home", &["init", "get"]),
     ("project", &["init"]),
     ("branch", &["fork"]),
+    ("commit", &["get"]),
     (
         "workspace",
         &["mount", "rename", "commit", "unmount", "status"],
@@ -36,7 +37,7 @@ fn windows_sources_are_one_file_per_native_call() {
         let mut files = Vec::new();
         for call in calls {
             let file = format!("{call}.rs");
-            if family == "home" {
+            if matches!(family, "home" | "commit") {
                 // These entries have a single implementation for both tables.
                 assert!(root.join(family).join(file).is_file());
             } else {

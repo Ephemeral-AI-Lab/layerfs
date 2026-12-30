@@ -24,6 +24,12 @@ pub mod backend;
 pub mod backup;
 #[cfg(unix)]
 pub mod data;
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod data {
+    #[path = "commit_get.rs"]
+    pub mod commit;
+}
 #[cfg(unix)]
 pub(crate) mod users;
 pub mod words;

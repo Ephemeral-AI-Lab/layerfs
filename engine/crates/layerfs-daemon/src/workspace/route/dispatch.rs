@@ -346,13 +346,16 @@ impl Service {
             workspace,
             move || active.prepare_commit(token, writers),
             |workspace, writeback| {
-                workspace.commit_captured(&CommitOptions {
-                    force: control.force,
-                    message: control.message.clone(),
-                    caller: control.caller.clone(),
-                    expected: control.expected,
-                    writeback,
-                })
+                workspace.commit_captured_attempt(
+                    &CommitOptions {
+                        force: control.force,
+                        message: control.message.clone(),
+                        caller: control.caller.clone(),
+                        expected: control.expected,
+                        writeback,
+                    },
+                    request.attempt,
+                )
             },
         )
     }

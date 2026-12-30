@@ -86,8 +86,17 @@ a Ready receipt. A failure to prove closure returns a correlated
 the original refusal, prior publication knowledge and private evidence.
 Status reports `Uncertain` and no detach. An authenticated observer may
 inspect the exact token. No client should repeat an uncertain request.
-A successfully closed Windows export still requires the dirty check
-before the binding can retire.
+A successful UNC drain leaves the binding open. The controller may
+Commit before it explicitly destroys the closed generation. A stale
+mount number on either request returns `InvalidInput`.
+
+A live Windows Commit with a caller identity uses Windows request tag
+`0xe2` followed by the same 16-byte attempt as `CommitAttempt`, then the
+existing `0xe1` body. An untagged caller keeps the original encoding.
+Both forms validate and flush all named writers before capture. The
+tagged form carries the attempt through the common publication path.
+A closed binding uses the ordinary `CommitAttempt` request. A lost
+reply never changes the identity or sends another Commit.
 
 The [Windows control path](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/windows.rs)
 uses the existing authenticated daemon connection and registry. After

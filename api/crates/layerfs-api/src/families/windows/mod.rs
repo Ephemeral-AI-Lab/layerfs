@@ -1,5 +1,6 @@
 //! Native Windows calls in CLI and SDK help order.
 mod branch;
+mod commit;
 mod home;
 mod project;
 mod store;
@@ -14,7 +15,7 @@ pub(crate) fn behavior(_family: &str, _call: &str) -> (Route, Cancellation) {
     (Route::Direct, Cancellation::Immediate)
 }
 
-/// The five families available with the Windows NFS controller.
+/// Families available on native Windows.
 pub fn families() -> Families {
     &[
         Family {
@@ -28,6 +29,10 @@ pub fn families() -> Families {
         Family {
             name: "branch",
             list: branch::calls,
+        },
+        Family {
+            name: "commit",
+            list: commit::calls,
         },
         Family {
             name: "workspace",
