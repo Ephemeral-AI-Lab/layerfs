@@ -522,7 +522,12 @@ impl HistoryCatalog for HistoryProvider {
     }
 
     fn mark_branch_removed(&self, branch: BranchId, removed_ms: i64) -> HistoryResult<()> {
-        self.write(|tx| super::graph::removal::mark_branch_removed(tx, branch, removed_ms))
+        self.write(|tx| {
+            let record = branch::branch(tx, branch)?.ok_or(HistoryError::Missing(
+                layerfs_history::error::Missing::Branch,
+            ))?;
+            super::graph::removal::mark_branch_removed(tx, &record, removed_ms)
+        })
     }
 
     fn reserve_inodes(&self, request: &ReserveRequest) -> HistoryResult<Reservation> {

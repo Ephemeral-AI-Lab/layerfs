@@ -444,17 +444,18 @@ login and both steps share the connect limit (5 s, or the URL's
 exit, and the rest of the call reopens neither session. Then the call closes the
 Workspace, without reading the outcome; the answer stays `Unknown`. A file call
 whose bind loses the reply gives up that intent the same way, and so does a
-merge, a `branch.publish` or a `branch.remove` that loses the reply to its own
-row's registration or release (`gc_admission.rs`). A merge's or publish's row
-refuses every removal in the project; a removal's row refuses every other
-removal of its Branch, and those of the whole project. A file call that ends
-any other way, its change published or refused, does so only when the release
+merge or a `branch.publish` that loses the reply to its own row's registration
+or release (`gc_admission.rs`). Either row refuses every removal in the project.
+`branch.remove` checks for holders and writes its marker in one transaction
+under the publication lane, with no separate registration or release. It
+still respects a live retirement row from an earlier client. A file call
+that ends any other way, its change published or refused, does so only when the release
 of its intent loses the reply; its own answer stands.
 
 **A server that cannot be reached at that moment, falls silent, or refuses or
 loses the one release, leaves the hold.** Nothing is tried again, and the Branch
-counts as mounted (`MountsActive`); the row of a merge, a publish or a removal
-keeps refusing what it refused (`Busy`). Where another connection of the call
+counts as mounted (`MountsActive`). A merge or publish row keeps refusing
+what it refused (`Busy`). Where another connection of the call
 still answers, a lost release marks the row uncertain instead (`Unresolved`),
 and only an operator ends that hold, as below. What ends any other hold
 depends on where the owning process ran (for the CLI the host worker, which
@@ -1061,7 +1062,7 @@ flight lost, after a full statement cache cleared its statements): the op
 left `held_ops` before the flight, so it is recorded as an orphan directly
 (`writer_reopen_release.rs`). A release whose delete was sent and whose
 outcome is unknown is not an orphan: no reopen deletes it a second time (the
-documented limit below). The row of a merge, a publish or a removal is given
+documented limit below). The row of a merge or a publish is given
 up once ([Writer reopen](#writer-reopen)); any other row stays, marked
 uncertain by `release_or_mark`.
 
@@ -1084,13 +1085,16 @@ Why the mount's register and release need no lane:
   The lane barrier (finding #10) guards only the publication head check and
   the `object_location` existence probe, so a write that touches only
   `gc_intent` does not need it.
-- Exclusion is the advisory keys. Every registration a mount must see takes
-  a key that conflicts with the mount's before it scans: a compaction the
-  exclusive Store key, `branch.remove` the exclusive Branch key,
-  `project.delete` and `remove_file` the exclusive project key. The mount
-  takes its keys before its write begins, so under READ COMMITTED its scan
-  sees every such row that committed, and a conflicting registration that
-  starts later fails its key. Mounts never refuse each other.
+- Advisory keys exclude conflicting operations. Compaction takes the
+  exclusive Store key. `project.delete` and `remove_file` take the exclusive
+  project key. A mount holds its keys before its write begins, so its READ
+  COMMITTED scan sees earlier committed registrations. A conflicting
+  registration that starts later fails to acquire its key.
+- `branch.remove` writes no registration. Between its two scans it takes
+  the exclusive Branch key. A mount holding the shared key prevents the
+  marker write. A mount blocked by the marker key answers `Busy` with
+  the Branch name from its own snapshot. After removal commits a mount
+  sees the marker. Mounts never refuse each other.
 - An Init or merge takes only shared keys and refuses another Init or merge
   by its row alone; off the lane two of them on different daemons could both
   register. They stay on the lane, and so do the rare compaction and removal
@@ -1247,7 +1251,7 @@ transaction-pooled connection the session key cannot mean presence, so the
 mount is `Unsupported("transaction-pooled PostgreSQL connection")` (GC spec
 §5.2, #776 C1). Only a catalog with no GC admission at all, whose refusal is
 the trait default's (`HistoryError::no_admission`), mounts without an
-intent; merge, Init and the removals follow the same rule
+intent. Merge, Init and project deletion follow the same rule
 ([Session](#session)).
 
 | Test | Command | Checks |

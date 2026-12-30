@@ -313,6 +313,34 @@ fn a_mount_on_one_session_refuses_compaction_and_removal_on_another() {
         .unwrap();
 }
 
+/// A Branch marker holds only the transaction key. A racing mount can
+/// report the Branch by name without inventing a durable operation id.
+#[test]
+fn a_mount_names_the_branch_when_only_its_marker_key_is_held() {
+    let Some(url) = url() else { return };
+    let schema = Schema::new(url, "branch_marker");
+    let binding = binding("branch_marker");
+    let (a, _b) = sessions(&schema, &binding);
+    let (stack, branch, _) = project(&a.history, 1);
+    let key = mount_keys(&binding, stack, branch)[2];
+    let mut admin = schema.admin();
+    let mut marker = admin.transaction().unwrap();
+    marker
+        .execute("SELECT pg_advisory_xact_lock($1)", &[&key])
+        .unwrap();
+    let refusal = a.history.gc_register(&mount(stack, branch, 1)).unwrap_err();
+    let HistoryError::BusyOp(state) = refusal else {
+        panic!("{refusal:?}");
+    };
+    assert_eq!(state.scope_kind, GcScopeKind::Branch);
+    assert_eq!(state.entity, "work");
+    assert!(state.op.is_empty());
+    assert_eq!(state.phase, None);
+    marker.rollback().unwrap();
+    a.history.gc_register(&mount(stack, branch, 2)).unwrap();
+    a.history.gc_release(&op(2)).unwrap();
+}
+
 /// A compaction on one session holds the Store key exclusively: a mount on
 /// another session is refused with the compaction named, and holds no key
 /// afterwards.
