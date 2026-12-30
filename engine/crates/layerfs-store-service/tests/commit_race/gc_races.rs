@@ -283,7 +283,7 @@ fn path_removals(store: &TestStore) {
 }
 
 /// One compaction on a session of its own: "Ok" or the refusal's class.
-fn compact(store: &TestStore, op: u8) -> String {
+pub fn compact(store: &TestStore, op: u8) -> String {
     let request = CompactRequest {
         op_id: [op; 16],
         ..CompactRequest::default()

@@ -43,6 +43,9 @@ was merged in, is the **final checks**: the evidence lists every
 `workspace exec` on a mount of `<task>` after the last change to
 `<task>`. A fix after the gate is a change: gate again.
 
+When the change adds a new feature (`feat`) to the `layerfs` repository,
+include a concise patch entry in `HISTORY.md` under `New feature log`.
+
 When `skills/`, `.agents/skills/` or `.claude/skills/` changes, run
 `python3 tools/sync_skill_formats.py --check` by hand in the task Workspace
 so both mirrors ship the same instructions. Also run the checks your tier asks for
@@ -54,11 +57,13 @@ over the warm build of `main`
 ([Rust example](../../develop-in-layerfs/examples/rust-layerfs.md#a-task)):
 run Clippy on the whole workspace, then run
 `python3 tools/run_tests.py default`, once, without and with `--mount` (with Docker,
-`python3 tools/test_container.py default` does both and sets up what they need): every
-test but the load tests
+`python3 tools/test_container.py default` does both, adds the fault switches when the
+change reaches them, and sets up what they need): every test but the load tests
 ([three tiers](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/develop/test-speed.md#1-three-tiers)).
-While you work, `run_tests.py quick` after each edit is enough. Say in the pull
-request which tests did not run; the command lists them.
+One plain run is enough for every change, also one to merge, Commit or storage.
+The run must end in PASS. INCOMPLETE is no pass: run what it names where it can run, or
+say in the pull request why it did not. While you work, `run_tests.py quick` after each
+edit is enough. Say in the pull request which tests did not run; the command lists them.
 
 Reuse the warm build of `main` across comparisons so only changed inputs
 rebuild. Keep the workspace flags intact. Narrowing with `-p` or starting a

@@ -270,6 +270,34 @@ fn whole_sandbox_destroy_ends_dead_daemons_records_in_two_stores() {
 }
 
 #[test]
+fn an_unknown_second_daemon_blocks_destroy_before_the_first_effect() {
+    let f = fixture("unknown-second");
+    // Stores are visited in name order. The dead docs daemon precedes shop.
+    let run = &f.runs[0];
+    let name = run.parent().unwrap().parent().unwrap().file_name().unwrap();
+    let mut unknown = LocalProcess::observe(std::process::id()).unwrap();
+    unknown.start = 0;
+    let directory = layerfs_sandbox::record::discovery::daemon_dir(&f.folder, "shop");
+    write_record(
+        &directory.join("record.json"),
+        &local(name.to_str().unwrap(), run, Some(unknown))
+            .of_store("shop", 4)
+            .to_record(),
+    )
+    .unwrap();
+    let Err(refusal) = try_destroy_with(&f.home, Runtime::Stop(0)) else {
+        panic!("destroy accepted an unknown daemon");
+    };
+    assert_eq!(refusal.code, "Unavailable");
+    assert!(refusal.detail.get("runtime_stopped").is_none());
+    assert!(!f.folder.join("destroying.json").exists());
+    assert!(f.runs.iter().all(|path| path.exists()));
+    for store in STORES {
+        assert_eq!(intents(&f.home, store).len(), 1);
+    }
+}
+
+#[test]
 fn mismatched_daemon_record_preserves_both_stores() {
     let f = fixture("mixed-store");
     let record = |store| {
@@ -709,4 +737,299 @@ fn post_stop_overlay_message() {
         gone && kept && !format!("{failed:?}").contains("neither stopped"),
         "gone={gone} kept={kept} failure={failed:?}"
     );
+}
+
+/// Runs `destroy` in a child to the named lifecycle gate and SIGKILLs it
+/// there, returning once the child has been reaped.
+///
+/// Second gate socket block beside `destroy_converges_after_a_kill_at_each_stage`:
+/// that test's inline block names its socket from the stage tag alone (one call
+/// per stage in one test), whereas the new tests below stop children at the same
+/// stage from different tests on parallel threads and call one stage twice. Each
+/// call therefore gets its own unique socket path and a bounded 30 s gate wait so
+/// a child that never reaches its gate fails the test instead of hanging to the
+/// runner's 120 s limit. The base test is left untouched to keep this diff a pure
+/// addition.
+#[cfg(unix)]
+fn kill_destroy_at(point: &str, home: &Path) {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixListener;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_GATE: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT_GATE.fetch_add(1, Ordering::Relaxed);
+    // Short and unique per call: keeps sun_path well under macOS's 104-byte
+    // limit without going through root()'s nested per-test folder.
+    let socket = std::env::temp_dir().join(format!("dg{}_{}.sock", std::process::id(), seq));
+    let _ = std::fs::remove_file(&socket);
+    let listener = UnixListener::bind(&socket).unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "destroy::destroy_fault_child",
+            "--test-threads=1",
+        ])
+        .env("LAYERFS_DESTROY_TEST_ROOT", home)
+        .env("LAYERFS_STAGE_GATE", &socket)
+        .env("LAYERFS_STAGE_POINT", point)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    // Accept and read the announcement off the caller thread with a bounded
+    // wait; hand the stream back so the peer stays open until SIGKILL.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let answer: Result<_, String> = (|| {
+            let (stream, _) = listener.accept().map_err(|e| e.to_string())?;
+            let mut announced = String::new();
+            BufReader::new(&stream)
+                .read_line(&mut announced)
+                .map_err(|e| e.to_string())?;
+            Ok((stream, announced))
+        })();
+        let _ = tx.send(answer);
+    });
+    let (stream, announced) = match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{point}: gate connection failed: {err}");
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{point}: child did not announce its gate within 30 s");
+        }
+    };
+    if announced.trim() != point {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("{point}: child announced {announced:?} instead");
+    }
+    child.kill().unwrap();
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(child.wait().unwrap().signal(), Some(9), "{point}");
+    drop(stream);
+    std::fs::remove_file(&socket).unwrap();
+}
+
+/// layerfs-project#472 remaining work: can the original `record.json`
+/// replace `destroying.json`? Once `record.json` itself is deleted (the
+/// penultimate step of final deletion), a call with only `record.json` as
+/// its record has nothing left to resume from: `force_remove::close` answers
+/// `NoSuchSandbox` and leaves the interrupted folder behind, whereas the
+/// persisted marker in `destroying.json` resumes and finishes it.
+/// Guard for behaviour already on main (passes without a production change);
+/// fails when `in_progress` stops reading `destroying.json`.
+#[test]
+#[cfg(unix)]
+fn record_json_alone_cannot_resume_after_it_was_deleted() {
+    let with_marker = fixture("only-marker-resumes");
+    kill_destroy_at("destroy:RecordDeleted", &with_marker.home);
+    assert!(layerfs_sandbox::lifecycle::destroy::in_progress(&with_marker.folder).unwrap());
+    let answer =
+        layerfs_sandbox::lifecycle::force_remove::close(&host(&with_marker.home), &[]).unwrap();
+    assert_eq!(answer.get_text("kind"), Some("Closed"), "{answer:?}");
+    assert!(!with_marker.folder.exists());
+
+    let record_gone = fixture("no-marker-after-record");
+    kill_destroy_at("destroy:RecordDeleted", &record_gone.home);
+    std::fs::remove_file(record_gone.folder.join("destroying.json")).unwrap();
+    assert!(!layerfs_sandbox::lifecycle::destroy::in_progress(&record_gone.folder).unwrap());
+    let refusal =
+        layerfs_sandbox::lifecycle::force_remove::close(&host(&record_gone.home), &[]).unwrap_err();
+    assert_eq!(refusal.code, "NoSuchSandbox", "{refusal:?}");
+    assert!(
+        record_gone.folder.exists(),
+        "a leftover directory with no record and no marker cannot be resumed"
+    );
+}
+
+/// While `record.json` still exists, removing `destroying.json` leaves only
+/// the original record as the resume authority, so every retry takes the
+/// full (`resume == false`) path. Full re-entry converges at every one of
+/// those deletion boundaries (both through `destroy` directly and through
+/// `force_remove::close`); the marker is not what makes those steps
+/// idempotent. What it adds is the resume authority once `record.json` is
+/// deleted, and `in_progress` distinguishes an interrupted destroy only
+/// after that record is gone.
+/// Guard for behaviour already on main (passes without a production change);
+/// fails when `in_progress` ignores whether `record.json` still exists.
+#[test]
+#[cfg(unix)]
+fn record_only_reentry_converges_until_record_json_is_deleted() {
+    for point in [
+        "destroy:Validated",
+        "destroy:AfterKill",
+        "destroy:RunFolderDeleted",
+        "destroy:AfterRunDeletion",
+        "destroy:StoreDiscarded",
+        "destroy:AfterDiscard",
+        "destroy:BeforeRecordsDeletion",
+    ] {
+        let tag = point.rsplit(':').next().unwrap();
+
+        let direct = fixture(&format!("reentry-direct-{tag}"));
+        kill_destroy_at(point, &direct.home);
+        assert!(
+            paths::sandbox_record(&direct.home, "s1").is_file(),
+            "{point}"
+        );
+        // With `record.json` present, `in_progress` is false for every
+        // caller, with or without a marker on disk.
+        assert!(
+            !layerfs_sandbox::lifecycle::destroy::in_progress(&direct.folder).unwrap(),
+            "{point}: in_progress with record.json present"
+        );
+        std::fs::remove_file(direct.folder.join("destroying.json")).unwrap();
+        destroy_with(&direct.home, Runtime::Stop(0));
+        assert!(!direct.folder.exists(), "{point}: direct folder left");
+        for store in STORES {
+            assert!(
+                intents(&direct.home, store).is_empty(),
+                "{point}: {store} row"
+            );
+        }
+
+        let via_close = fixture(&format!("reentry-close-{tag}"));
+        kill_destroy_at(point, &via_close.home);
+        std::fs::remove_file(via_close.folder.join("destroying.json")).unwrap();
+        let answer = layerfs_sandbox::lifecycle::force_remove::close(&host(&via_close.home), &[])
+            .unwrap_or_else(|refusal| panic!("{point}: force close failed: {refusal:?}"));
+        assert_eq!(
+            answer.get_text("kind"),
+            Some("Closed"),
+            "{point}: {answer:?}"
+        );
+        assert!(!via_close.folder.exists(), "{point}: close folder left");
+        for store in STORES {
+            assert!(
+                intents(&via_close.home, store).is_empty(),
+                "{point}: {store} row"
+            );
+        }
+    }
+}
+
+/// The marker's saved `environment` is not just a flag: on resume its
+/// deployment binding is validated before any effect. A marker naming a
+/// run directory outside this deployment is refused and touches nothing;
+/// once its saved `environment` is the one this deployment owns, the same
+/// resume finishes.
+/// Guard for behaviour already on main: passes without a production change.
+#[test]
+fn resume_validates_the_saved_environment_binding_before_effects() {
+    let f = fixture("marker-binding");
+    let original = SandboxRecord::read(&f.home, "s1")
+        .unwrap()
+        .unwrap()
+        .environment()
+        .cloned()
+        .unwrap();
+    let mut wrong = original.to_record();
+    if let SdkValue::Map(fields) = &mut wrong {
+        for (key, value) in fields {
+            if key == "directory" {
+                *value = t(&f.home.join("other-deployment-run").display().to_string());
+            }
+        }
+    }
+    layerfs_home::record::file::write_entity(&f.folder.join("destroying.json"), &wrong).unwrap();
+    std::fs::remove_file(paths::sandbox_record(&f.home, "s1")).unwrap();
+
+    let refusal = layerfs_sandbox::lifecycle::force_remove::close(&host(&f.home), &[]).unwrap_err();
+    assert_eq!(refusal.code, "InvalidInput", "{refusal:?}");
+    assert!(
+        f.folder.exists(),
+        "refused resume removed the record folder"
+    );
+    assert!(f.runs.iter().all(|run| run.exists()));
+    for store in STORES {
+        assert_eq!(intents(&f.home, store).len(), 1);
+    }
+
+    layerfs_home::record::file::write_entity(
+        &f.folder.join("destroying.json"),
+        &original.to_record(),
+    )
+    .unwrap();
+    let answer = layerfs_sandbox::lifecycle::force_remove::close(&host(&f.home), &[]).unwrap();
+    assert_eq!(answer.get_text("kind"), Some("Closed"), "{answer:?}");
+    assert!(!f.folder.exists());
+    for store in STORES {
+        assert!(intents(&f.home, store).is_empty());
+    }
+}
+
+/// Distinguishing an interrupted removal from a newer Sandbox of the same
+/// name: while the newer `record.json` exists, `in_progress` is false so no
+/// caller resumes from the stale marker. Once a fresh `destroy` runs from
+/// the newer record, it rewrites the marker from the current record's
+/// `environment` (never the stale one) and removes the folder completely.
+/// Guard for behaviour already on main: passes without a production change.
+#[test]
+#[cfg(unix)]
+fn a_newer_same_name_record_supersedes_a_stale_marker() {
+    let f = fixture("newer-record-vs-marker");
+    let stale = f.folder.join("destroying.json");
+    let record_path = paths::sandbox_record(&f.home, "s1");
+    let mut current = disk::read_record(&record_path).unwrap().unwrap();
+
+    let mut stale_env = SandboxRecord::read(&f.home, "s1")
+        .unwrap()
+        .unwrap()
+        .environment()
+        .cloned()
+        .unwrap()
+        .to_record();
+    if let SdkValue::Map(fields) = &mut stale_env {
+        for (key, value) in fields {
+            if key == "container" {
+                *value = t(&"ee".repeat(32));
+            }
+        }
+    }
+    layerfs_home::record::file::write_entity(&stale, &stale_env).unwrap();
+    std::fs::remove_file(&record_path).unwrap();
+    // Only the stale marker remains: this is an interrupted final removal.
+    assert!(layerfs_sandbox::lifecycle::destroy::in_progress(&f.folder).unwrap());
+
+    // A newer Sandbox of the same name now owns `record.json`.
+    if let SdkValue::Map(fields) = &mut current {
+        for (name, value) in fields {
+            if name == "generation" {
+                *value = t("p1:cc33.sandbox:99:dd");
+            }
+        }
+    }
+    write_record(&record_path, &current).unwrap();
+
+    assert!(
+        !layerfs_sandbox::lifecycle::destroy::in_progress(&f.folder).unwrap(),
+        "a live newer record must never be resumed from a stale marker"
+    );
+    // Removal follows the newer record, never the stale marker: interrupt
+    // that removal again after its first effects and read the marker it
+    // rewrote. The saved environment must be the newer record's
+    // (`container` = "ab"*32 from the fixture), never the stale marker's.
+    kill_destroy_at("destroy:AfterDiscard", &f.home);
+    assert!(!layerfs_sandbox::lifecycle::destroy::in_progress(&f.folder).unwrap());
+    let rewritten = layerfs_home::record::file::read_record(&stale)
+        .unwrap()
+        .and_then(|value| DaemonRecord::decode(&value))
+        .expect("the interrupted removal left a valid marker");
+    assert_eq!(rewritten.container(), Some("ab".repeat(32).as_str()));
+
+    // Retrying once more finishes the removal completely.
+    let answer = layerfs_sandbox::lifecycle::force_remove::close(&host(&f.home), &[]).unwrap();
+    assert_eq!(answer.get_text("kind"), Some("Closed"), "{answer:?}");
+    assert!(!f.folder.exists());
+    for store in STORES {
+        assert!(intents(&f.home, store).is_empty());
+    }
 }

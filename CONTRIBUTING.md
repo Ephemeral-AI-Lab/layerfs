@@ -2,8 +2,14 @@
 
 Every LayerFS issue and pull request comes from work done inside LayerFS,
 and carries evidence of it that LayerFS wrote from its own call log. This
-page is the route; the rules it points to are the authority
-([layerfs-project#382](https://github.com/Ephemeral-AI-Lab/layerfs-project/issues/382)).
+page explains how to follow the [review and triage policy](docs/policy/code-review.md).
+
+## Features planned for removal
+
+We no longer accept requests or pull requests to extend features
+[scheduled for removal](README.md#planned-removals).
+We welcome work on migration, replacements and the removal itself.
+Tell us about migration blockers in [LayerFS Discussions](https://github.com/Ephemeral-AI-Lab/layerfs/discussions).
 
 ## Where to start
 

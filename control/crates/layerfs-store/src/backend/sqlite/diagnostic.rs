@@ -1,9 +1,10 @@
 //! Observational sqlite Store engine entry points, without leases or
 //! writable opens (PostgreSQL's are in `backend/postgresql/diagnostic.rs`).
 use crate::admin::record::identity::Identity;
+use crate::Result;
 /// The project id a project audit takes.
 pub use layerfs_history::LayerStackId;
-use layerfs_home::reply::outcome::refused;
+use layerfs_home::reply::outcome::{refused, unavailable, unsupported};
 pub use layerfs_persistence::diagnostic::{
     ConnectionStep, Observation, Options, Outcome, ProjectCoverage, PROJECT_CHECK,
 };
@@ -20,9 +21,9 @@ pub fn verify(
     project: Option<&str>,
     options: Options,
     observer: &mut dyn FnMut(Observation),
-) -> Result<bool, SdkRefusal> {
+) -> Result<bool> {
     layerfs_store_service::store::kernel_guard::check(path)
-        .map_err(|reason| refused("Unsupported", reason.0))?;
+        .map_err(|reason| unsupported(reason.0))?;
     let handles = layerfs_persistence::SqliteHandles::open_verification(
         path,
         &identity.binding,
@@ -64,9 +65,7 @@ pub fn verify(
             let _ = layerfs_persistence::diagnostic::sqlite_structure(path, options, observer);
         }
         if other_store {
-            return refused(
-                "Unavailable",
-                "SQLite authority admission did not pass: the file records another Store's identity; logical integrity checks were not started",
+            return unavailable("SQLite authority admission did not pass: the file records another Store's identity; logical integrity checks were not started",
             );
         }
         open_refusal(error)
@@ -80,9 +79,9 @@ pub fn verify(
 /// `path` opened read-only as Store `identity`, its id and schema checked
 /// against this build's, and nothing else read. A host that cannot open a
 /// sqlite Store is `Unsupported`.
-pub fn sqlite_schema(path: &Path, identity: &Identity) -> Result<(), SdkRefusal> {
+pub fn sqlite_schema(path: &Path, identity: &Identity) -> Result<()> {
     layerfs_store_service::store::kernel_guard::check(path)
-        .map_err(|reason| refused("Unsupported", reason.0))?;
+        .map_err(|reason| unsupported(reason.0))?;
     layerfs_persistence::SqliteHandles::open_diagnostic(
         path,
         &identity.binding,
@@ -94,7 +93,7 @@ pub fn sqlite_schema(path: &Path, identity: &Identity) -> Result<(), SdkRefusal>
 
 /// Whether the sqlite Store file at `path` records this Store's id, read
 /// without the schema checks [`sqlite_schema`] adds.
-pub fn sqlite_identity(path: &Path, identity: &Identity) -> Result<bool, SdkRefusal> {
+pub fn sqlite_identity(path: &Path, identity: &Identity) -> Result<bool> {
     layerfs_persistence::SqliteHandles::diagnostic_identity(path, &identity.binding)
         .map_err(open_refusal)
 }
@@ -122,7 +121,7 @@ pub(super) fn open_refusal(error: layerfs_storage::port::PersistenceError) -> Sd
 
 /// A bounded diagnostic result suitable for forwarding from a worker.
 fn mount_rows(rows: Vec<layerfs_persistence::diagnostic::MountHolder>) -> SdkValue {
-    let text = |s: Option<String>| s.map_or(SdkValue::Null, SdkValue::text);
+    let text = SdkValue::opt_text;
     SdkValue::List(
         rows.into_iter()
             .map(|r| {
@@ -148,37 +147,30 @@ fn mount_rows(rows: Vec<layerfs_persistence::diagnostic::MountHolder>) -> SdkVal
     )
 }
 
-/// One bounded page of retained `done` operator-audit rows of the SQLite
-/// Store at `path`, read on a diagnostic open. It changes no row and never
-/// releases an admission; the live holder view filters these rows out.
-pub fn done_audit(
-    path: &Path,
-    identity: &Identity,
-    page: u32,
-    limit: u32,
-) -> Result<SdkValue, SdkRefusal> {
+fn open_audit(path: &Path, identity: &Identity) -> Result<layerfs_persistence::SqliteHandles> {
     layerfs_store_service::store::kernel_guard::check(path)
-        .map_err(|reason| refused("Unsupported", reason.0))?;
-    let handles = layerfs_persistence::SqliteHandles::open_diagnostic(
+        .map_err(|reason| unsupported(reason.0))?;
+    layerfs_persistence::SqliteHandles::open_diagnostic(
         path,
         &identity.binding,
         identity.cursor_key,
     )
-    .map_err(|error| {
-        refused(
-            "Unavailable",
-            format!("diagnostic read-only Store open failed: {error}"),
-        )
-    })?;
+    .map_err(|error| unavailable(format!("diagnostic read-only Store open failed: {error}")))
+}
+
+/// One bounded page of retained `done` operator-audit rows of the SQLite
+/// Store at `path`, read on a diagnostic open. It changes no row and never
+/// releases an admission; the live holder view filters these rows out.
+pub fn done_audit(path: &Path, identity: &Identity, page: u32, limit: u32) -> Result<SdkValue> {
+    let handles = open_audit(path, identity)?;
     let audit = handles
         .diagnostic_done_audit(page, limit)
         .map_err(|error| {
-            refused(
-                "Unavailable",
-                format!("the retained done audit could not be read: {error}"),
-            )
+            unavailable(format!(
+                "the retained done audit could not be read: {error}"
+            ))
         })?;
-    let text = |s: Option<String>| s.map_or(SdkValue::Null, SdkValue::text);
+    let text = SdkValue::opt_text;
     Ok(SdkValue::map([
         (
             "items",
@@ -213,34 +205,22 @@ pub fn done_audit(
 /// Lists the durable mount admissions of the SQLite Store at `path`, read on
 /// a diagnostic open. Missing local records are reported by the doctor; this
 /// function never releases an admission.
-pub fn mount_holders(path: &Path, identity: &Identity) -> Result<SdkValue, SdkRefusal> {
-    layerfs_store_service::store::kernel_guard::check(path)
-        .map_err(|reason| refused("Unsupported", reason.0))?;
-    let handles = layerfs_persistence::SqliteHandles::open_diagnostic(
-        path,
-        &identity.binding,
-        identity.cursor_key,
-    )
-    .map_err(|error| {
-        refused(
-            "Unavailable",
-            format!("diagnostic read-only Store open failed: {error}"),
-        )
-    })?;
+pub fn mount_holders(path: &Path, identity: &Identity) -> Result<SdkValue> {
+    let handles = open_audit(path, identity)?;
     handles
         .diagnostic_mounts(None)
         .map(mount_rows)
-        .map_err(|error| {
-            refused(
-                "Unavailable",
-                format!("mount admissions could not be read: {error}"),
-            )
-        })
+        .map_err(|error| unavailable(format!("mount admissions could not be read: {error}")))
 }
 
 /// Reads a SQLite Store's header format for `store.schema` (`{ version, latest,
 /// status, raw, variant }`, or `{ error }` if unreadable).
 pub fn sqlite_format_evidence(path: &Path) -> SdkValue {
+    format_evidence(path, "stopped")
+}
+
+// The local schema and worker responses have distinct stop messages.
+pub(crate) fn format_evidence(path: &Path, stopped: &str) -> SdkValue {
     use layerfs_persistence::upgrade::{self, UpgradeError};
     match upgrade::sqlite_format_evidence(path) {
         Ok(evidence) => {
@@ -264,7 +244,7 @@ pub fn sqlite_format_evidence(path: &Path) -> SdkValue {
                 | UpgradeError::Failed(why)
                 | UpgradeError::Unreachable(why)
                 | UpgradeError::Unknown(why) => why,
-                UpgradeError::Stopped => "stopped".to_owned(),
+                UpgradeError::Stopped => stopped.to_owned(),
             };
             SdkValue::map([("error", SdkValue::text(message))])
         }

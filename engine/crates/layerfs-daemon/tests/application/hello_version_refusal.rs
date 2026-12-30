@@ -2,13 +2,7 @@
 //! The previous client needs the version mismatch to diagnose another build.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-#[allow(dead_code)]
-#[path = "support/install/host.rs"]
-mod host;
-#[allow(dead_code)]
-#[path = "application/lifetime.rs"]
-mod lifetime;
-
+use crate::lifetime;
 use layerfs_protocol::daemon::{
     Answer, Call, ControlCode, DaemonPhase, HelloRequest, Reply, Request,
 };

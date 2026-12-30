@@ -1,7 +1,8 @@
 //! #768 independent verification on PostgreSQL: a Workspace Commit whose
-//! session is paused at every step (`fault_proxy::steps`, a run's turn of
-//! them) of its flight (the proxy holds the replies from message `N`; the
-//! client is stopped there), and disturbed from elsewhere while it waits:
+//! session is paused at the listed steps (`fault_proxy::steps`,
+//! `Take::Listed`) of its flight (the proxy holds the replies from message
+//! `N`; the client is stopped there), and disturbed from elsewhere while
+//! it waits:
 //!
 //! * `Swap`: what a compaction swap does, faithfully: one transaction locks
 //!   the base tables `ACCESS EXCLUSIVE NOWAIT` and bumps
@@ -35,7 +36,7 @@ mod verify768;
 use adversary::{
     assert_linear, commit, seed_tree, verdict, write, Node, Service, TestStore, Tree, Verdict,
 };
-use fault_proxy::{assert_reached, flight as text, steps, this_turn, Fault, FaultProxy};
+use fault_proxy::{assert_reached, flight as text, steps, Fault, FaultProxy, Take};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -316,7 +317,7 @@ fn sweep(tag: &str, flight: Flight, disturb: Disturb) {
     let k = log.len();
     // A pause holds a reply from its message on: the client cannot act on a
     // part of it, so a reply is one state, as after a drop.
-    let selected = this_turn(tag, steps(&log, Fault::Drop));
+    let selected = Take::Listed.of(tag, steps(&log, Fault::Drop));
     println!(
         "VERIFY_PAUSE_FLIGHT {{\"tag\":\"{tag}\",\"flight\":\"{}\"}}",
         text(&log)

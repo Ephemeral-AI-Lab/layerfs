@@ -50,6 +50,7 @@ type Sent = Arc<Mutex<Vec<&'static str>>>;
 struct Mode {
     on_status: Option<Arc<dyn Fn() + Send + Sync>>,
     complete: bool,
+    clean_close: bool,
     staged: bool,
     retry_detach: bool,
     pending_release: bool,
@@ -297,7 +298,10 @@ fn serve(stream: TcpStream, mode: Arc<Mutex<Mode>>, seen: Sent) {
             Request::DetachRevoked(_, 17) => {
                 note("force");
                 let state = mode.lock().unwrap().clone();
-                if state.complete {
+                if state.clean_close {
+                    mode.lock().unwrap().missing = true;
+                    Reply::Unmounted(token())
+                } else if state.complete {
                     mode.lock().unwrap().missing = true;
                     Reply::UnmountPending(
                         token(),
@@ -1335,5 +1339,357 @@ fn failed_lazy_detach_allows_a_second_force_only_for_the_original_mount() {
         ["revoke", "force", "revoke", "force"]
     );
     assert!(!json_path(&home).exists());
+    cleanup(&home);
+}
+
+#[test]
+fn a_finished_unmount_is_neither_saved_nor_replayed() {
+    use layerfs_sandbox::record::unmount_guard;
+    let (home, sent, mode, record) = mounted("repeat-after-clean-finish");
+    mode.lock().unwrap().clean_close = true;
+    let id = layerfs_protocol::sdk::hex(&token().workspace.to_bytes());
+    let by_id = || {
+        dispatch::call(
+            host(&home),
+            Call::Unmount {
+                path: Some(id.clone()),
+            },
+        )
+    };
+    let first = by_id().unwrap();
+    assert_eq!(first.get_text("kind"), Some("Unmounted"), "{first:?}");
+    assert_eq!(first.get_text("cleanup"), None, "{first:?}");
+    assert!(!json_path(&home).exists(), "live record unlinked");
+    assert!(!record.exists(), "completed answer is not kept on disk");
+    assert!(
+        !record.with_extension("unmount-lock").exists(),
+        "its lock file is not left behind either"
+    );
+    let calls_after_first = sent.lock().unwrap().clone();
+    mode.lock().unwrap().recovery = true;
+
+    assert_eq!(by_id().unwrap_err().code, "NotMounted");
+    assert_eq!(unmount(&home).unwrap_err().code, "NotMounted");
+    assert_eq!(
+        *sent.lock().unwrap(),
+        calls_after_first,
+        "no revoke, detach or probe reaches the daemon after completion"
+    );
+
+    let state = layerfs_sandbox::lifecycle::registry::sandbox(&host(&home)).unwrap();
+    unmount_guard::prune(&state).unwrap();
+    assert_eq!(by_id().unwrap_err().code, "NotMounted");
+    cleanup(&home);
+}
+
+#[test]
+fn a_lost_reply_after_detach_keeps_unknown_commit_evidence_without_detach_replay() {
+    // Daemon detached, then dropped the reply: detach is proven complete by
+    // Status, but Commit outcome is unknown and stays protected.
+    let (home, sent, mode, record) = mounted("lost-after-detach-commit-unknown");
+    mode.lock().unwrap().process_then_drop = true;
+    let id = layerfs_protocol::sdk::hex(&token().workspace.to_bytes());
+    let by_id = || {
+        dispatch::call(
+            host(&home),
+            Call::Unmount {
+                path: Some(id.clone()),
+            },
+        )
+    };
+    let lost = by_id().expect_err("a lost reply never claims a known success");
+    assert_eq!(lost.code, "Unavailable", "{lost:?}");
+    assert_eq!(lost.detail.get_text("outcome"), Some("unknown"));
+    let kept = records::load(&record).expect("uncertain outcome keeps its witness");
+    assert_eq!(kept.get_text("state"), Some("Unmounted"));
+    assert!(
+        !forceable(&kept),
+        "detach proven done is never forced again"
+    );
+    let calls = sent.lock().unwrap().clone();
+
+    // A repeat never resends detach and never claims a known Commit.
+    let second = by_id();
+    let calls_now = sent.lock().unwrap().clone();
+    assert_eq!(
+        calls_now.iter().filter(|name| **name == "force").count(),
+        calls.iter().filter(|name| **name == "force").count(),
+        "a repeat never resends force after detach completed"
+    );
+    let second = second.expect("an unknown-Commit receipt is answered, never forgotten");
+    assert_eq!(second.get_text("commit"), Some("unknown"), "{second:?}");
+    assert!(record.exists(), "the repeat keeps the witness");
+    assert_eq!(
+        *sent.lock().unwrap(),
+        calls,
+        "a repeat of an unknown-Commit receipt sends nothing to the daemon"
+    );
+    cleanup(&home);
+
+    // Daemon never detached (connection dropped before the effect): witness
+    // stays uncertain and a repeat reports Unknown, never a replayed Ok.
+    let (home, sent, mode, record) = mounted("lost-before-detach-repeat");
+    mode.lock().unwrap().drop = true;
+    assert_eq!(unmount(&home).unwrap_err().code, "Unavailable");
+    assert!(!forceable(&records::load(&record).unwrap()));
+    assert_eq!(unmount(&home).unwrap_err().code, "Unknown");
+    assert_eq!(*sent.lock().unwrap(), ["revoke", "force"]);
+    cleanup(&home);
+}
+
+#[test]
+fn interrupted_store_cleanup_keeps_its_receipt_until_store_cleanup_finishes() {
+    use layerfs_sandbox::record::unmount_guard;
+    let (home, _sent, mode, record) = mounted("interrupted-store-cleanup");
+    mode.lock().unwrap().complete = true;
+    let id = layerfs_protocol::sdk::hex(&token().workspace.to_bytes());
+    let by_id = || {
+        dispatch::call(
+            host(&home),
+            Call::Unmount {
+                path: Some(id.clone()),
+            },
+        )
+    };
+    let first = by_id().unwrap();
+    assert_eq!(first.get_text("cleanup"), Some("Held"));
+    assert!(record.exists(), "pending Store release keeps its receipt");
+    assert!(!json_path(&home).exists());
+
+    // Store cleanup interrupted/pending (Commit may still publish): prune
+    // cannot reclaim the receipt and repeats do not report a clean finish.
+    mode.lock().unwrap().pending_release = true;
+    mode.lock().unwrap().missing = false;
+    let state = layerfs_sandbox::lifecycle::registry::sandbox(&host(&home)).unwrap();
+    unmount_guard::prune(&state).unwrap();
+    assert!(record.exists(), "interrupted Store cleanup blocks removal");
+    let during = by_id().unwrap();
+    assert_eq!(during.get_text("cleanup"), Some("Held"));
+    assert!(record.exists());
+
+    // Store cleanup proven finished by the daemon: prune reclaims the
+    // evidence and later repeats answer NotMounted.
+    mode.lock().unwrap().pending_release = false;
+    mode.lock().unwrap().missing = true;
+    unmount_guard::prune(&state).unwrap();
+    assert!(
+        !record.exists(),
+        "finished Store cleanup lets prune reclaim"
+    );
+    assert_eq!(by_id().unwrap_err().code, "NotMounted");
+    cleanup(&home);
+}
+
+#[test]
+fn a_delayed_repeat_after_remount_never_touches_the_replacement() {
+    let (home, sent, mode, _record) = mounted("delayed-repeat-remount");
+    mode.lock().unwrap().clean_close = true;
+    let id = layerfs_protocol::sdk::hex(&token().workspace.to_bytes());
+    dispatch::call(
+        host(&home),
+        Call::Unmount {
+            path: Some(id.clone()),
+        },
+    )
+    .unwrap();
+    assert!(!json_path(&home).exists());
+
+    // A replacement Workspace now occupies the old mount path.
+    let replacement = layerfs_protocol::sdk::hex(&[7; 32]);
+    let state = layerfs_sandbox::lifecycle::registry::sandbox(&host(&home)).unwrap();
+    let live = state
+        .directory
+        .join("workspace")
+        .join(format!("{replacement}.json"));
+    WorkspaceRecord::mounted(
+        replacement.clone(),
+        Some("replacement"),
+        ("api", "shop"),
+        ("agent", MOUNT),
+        8,
+    )
+    .write(&live)
+    .unwrap();
+
+    let calls = sent.lock().unwrap().clone();
+    let late_by_id = dispatch::call(
+        host(&home),
+        Call::Unmount {
+            path: Some(id.clone()),
+        },
+    );
+    assert_eq!(late_by_id.unwrap_err().code, "NotMounted");
+    // A request carrying the old expected generation through machine unmount.
+    let late_expected =
+        layerfs_workspace::machine::serve::unmount(&host(&home), Some(MOUNT), Some(&id));
+    assert_eq!(late_expected.unwrap_err().code, "NotMounted");
+    assert!(live.exists(), "the replacement's live record is untouched");
+    assert_eq!(
+        *sent.lock().unwrap(),
+        calls,
+        "a late repeat of the old id sends nothing to the daemon"
+    );
+    cleanup(&home);
+}
+
+#[test]
+fn owner_finishing_during_status_is_not_mounted_without_a_second_detach() {
+    use layerfs_sandbox::record::unmount_guard;
+    let (home, sent, mode, file) = mounted("finish-during-status");
+    let state = layerfs_sandbox::lifecycle::registry::sandbox(&host(&home)).unwrap();
+    let owner = unmount_guard::begin(&state, token(), MOUNT).unwrap();
+    let answer = SdkValue::map([("kind", SdkValue::text("Unmounted"))]);
+    unmount_guard::finish(&owner, MOUNT, &Ok(answer), false).unwrap();
+    *mode.lock().unwrap() = Mode {
+        recovery: true,
+        missing: true,
+        on_status: Some(Arc::new(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            unmount_guard::cleanup(&state, token(), deadline).unwrap();
+            unmount_guard::forget_finished(&state, token()).unwrap();
+        })),
+        ..Default::default()
+    };
+    assert_eq!(unmount(&home).unwrap_err().code, "NotMounted");
+    assert_eq!(*sent.lock().unwrap(), ["status"]);
+    assert!(!file.exists() && !json_path(&home).exists());
+    drop(owner);
+    cleanup(&home);
+}
+
+#[test]
+fn join_after_finished_owner_reports_not_mounted_without_dispatch() {
+    use layerfs_sandbox::record::unmount_guard;
+    let (home, sent, _mode, _record) = mounted("join-finished-owner");
+    let state = layerfs_sandbox::lifecycle::registry::sandbox(&host(&home)).unwrap();
+    let owner = unmount_guard::begin(&state, token(), MOUNT).unwrap();
+    let worker_state = state.clone();
+    let worker = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
+        let answer = SdkValue::map([("kind", SdkValue::text("Unmounted"))]);
+        unmount_guard::finish(&owner, MOUNT, &Ok(answer), false).unwrap();
+        unmount_guard::cleanup(
+            &worker_state,
+            token(),
+            std::time::Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap();
+        unmount_guard::forget_finished(&worker_state, token()).unwrap();
+    });
+    match unmount(&home) {
+        Ok(pending) => assert!(pending.get_bool("cleanupPending"), "{pending:?}"),
+        Err(error) => assert_eq!(error.code, "NotMounted"),
+    }
+    worker.join().unwrap();
+    let after = unmount(&home).expect_err("a finished and forgotten unmount answers NotMounted");
+    assert_eq!(after.code, "NotMounted");
+    assert!(
+        sent.lock().unwrap().is_empty(),
+        "a joined repeat never dispatches"
+    );
+    cleanup(&home);
+}
+
+#[test]
+fn queued_or_unobserved_forced_cleanup_is_kept_until_gone() {
+    use layerfs_sandbox::record::unmount_guard;
+    let (home, _sent, _mode, record) = mounted("forced-cleanup-not-finished");
+    let state = layerfs_sandbox::lifecycle::registry::sandbox(&host(&home)).unwrap();
+    for (cleanup, kept) in [
+        ("Held", true),
+        ("Queued", true),
+        ("Unobserved", true),
+        ("Gone", false),
+    ] {
+        records::save(
+            &record,
+            SdkValue::map([
+                ("v", SdkValue::Int(1)),
+                ("state", SdkValue::text("Unmounted")),
+                ("path", SdkValue::text(MOUNT)),
+                ("controlCleanup", SdkValue::Bool(false)),
+                (
+                    "answer",
+                    SdkValue::map([
+                        ("kind", SdkValue::text("ForceUnmounted")),
+                        ("cleanup", SdkValue::text(cleanup)),
+                        ("commit", SdkValue::text("abc123")),
+                    ]),
+                ),
+            ]),
+        )
+        .unwrap();
+        unmount_guard::forget_finished(&state, token()).unwrap();
+        assert_eq!(record.exists(), kept, "cleanup={cleanup} receipt retention");
+    }
+
+    // Positive control: an ordinary clean close has no `cleanup` field.
+    records::save(
+        &record,
+        SdkValue::map([
+            ("v", SdkValue::Int(1)),
+            ("state", SdkValue::text("Unmounted")),
+            ("path", SdkValue::text(MOUNT)),
+            ("controlCleanup", SdkValue::Bool(false)),
+            (
+                "answer",
+                SdkValue::map([("kind", SdkValue::text("Unmounted"))]),
+            ),
+        ]),
+    )
+    .unwrap();
+    unmount_guard::forget_finished(&state, token()).unwrap();
+    assert!(!record.exists(), "ordinary finished unmount is forgotten");
+    cleanup(&home);
+}
+
+#[test]
+fn forget_finished_propagates_receipt_read_errors() {
+    use layerfs_sandbox::record::unmount_guard;
+    let (home, _sent, _mode, record) = mounted("forget-finished-read-error");
+    let state = layerfs_sandbox::lifecycle::registry::sandbox(&host(&home)).unwrap();
+
+    // Corrupt non-Answer bytes (mode 0600 so private() passes and decode fails).
+    std::fs::write(&record, b"{not a daemon Answer").unwrap();
+    std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
+    unmount_guard::forget_finished(&state, token())
+        .expect_err("an undecodable receipt must return Err, not Ok(())");
+    assert!(record.exists(), "an unread receipt is never deleted");
+
+    // Unsupported receipt version refused by observed().
+    records::save(
+        &record,
+        SdkValue::map([
+            ("v", SdkValue::Int(99)),
+            ("state", SdkValue::text("Unmounted")),
+            ("path", SdkValue::text(MOUNT)),
+            ("controlCleanup", SdkValue::Bool(false)),
+        ]),
+    )
+    .unwrap();
+    unmount_guard::forget_finished(&state, token())
+        .expect_err("an unsupported receipt version must return Err");
+    assert!(
+        record.exists(),
+        "an unsupported receipt version is never deleted"
+    );
+
+    // Positive control: a readable finished receipt is forgotten.
+    records::save(
+        &record,
+        SdkValue::map([
+            ("v", SdkValue::Int(1)),
+            ("state", SdkValue::text("Unmounted")),
+            ("path", SdkValue::text(MOUNT)),
+            ("controlCleanup", SdkValue::Bool(false)),
+            (
+                "answer",
+                SdkValue::map([("kind", SdkValue::text("Unmounted"))]),
+            ),
+        ]),
+    )
+    .unwrap();
+    unmount_guard::forget_finished(&state, token()).unwrap();
+    assert!(!record.exists(), "readable finished receipt is forgotten");
     cleanup(&home);
 }

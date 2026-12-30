@@ -500,8 +500,16 @@ fn q19_publication_transaction_excludes_swap_without_holder() {
                     let _ = answered_tx.send(result.clone());
                     result
                 });
+                let at_the_lock = adversary::wait_until(WAIT, || {
+                    let waits = "SELECT EXISTS (SELECT 1 FROM pg_locks \
+                         WHERE locktype='advisory' AND classid=918273 AND objid=4321 \
+                         AND database=(SELECT oid FROM pg_database \
+                                       WHERE datname=current_database()) \
+                         AND NOT granted)";
+                    admin.query_one(waits, &[]).unwrap().get(0)
+                });
                 assert!(
-                    answered_rx.recv_timeout(Duration::from_secs(10)).is_err(),
+                    at_the_lock && answered_rx.try_recv().is_err(),
                     "fused={fused}: commit did not pause inside its transaction"
                 );
                 let busy = compact(&store, &selection, 0x40 + u8::from(fused))

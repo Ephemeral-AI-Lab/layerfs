@@ -222,7 +222,9 @@ caller has written that frame commits nothing and is a definite refusal
 (the worker's own, when it refused early). After it, a lost or invalid
 answer is `Unknown` with the request ID. An engine-uncertain outcome and
 an answer the worker could not deliver are kept under
-`machine/<host>/retained/` and reported by `machine.worker.retained`.
+`machine/<host>/retained/`. The [doctor tree](doctor/README.md) omits
+the host worker. For a file mutation sent through that worker, check the
+[Commit attempt](machines/workers-and-reach.md) using the request ID.
 SDK calls, PostgreSQL writes and guest Stores use their existing routes.
 The non-streaming metadata writes `branch.fork`, `branch.remove`,
 `branch.merge`, `branch.publish` and `project.hide_path` go to the worker

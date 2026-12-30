@@ -348,13 +348,19 @@ resolution, fork, merge, publish and mount of it are refused, and its
 Commits and objects stay until a later
 [`store.compact`](store.md#storecompact). Its name stays taken until then.
 
+The [marker transaction](../../../../engine/crates/layerfs-persistence/src/gc/admission/removal.rs)
+checks holders and writes the marker without registering a separate operation.
+A competing remove that enters after the first commits sees `NotFound`. A live
+retirement row from an earlier version still gives `Busy` with its operation
+details.
+
 | Refusal | When | Source |
 | --- | --- | --- |
 | `InvalidInput` | the Branch is `main` (raised `ReservedName`) | [`families/branch/remove.rs`](../../../../engine/crates/layerfs-store-service/src/families/branch/remove.rs) |
 | `NotFound` | the Branch is missing or already removed | same |
 | `InUse` | a Workspace of the Branch is mounted, a file write runs on it (`workspace list` does not show one), or a mount hold was left behind (raised `MountsActive`); `fix` is the call again once running writes have ended, then the Workspaces to unmount, then `store repair-mount-holders` for a hold that stays while no other computer mounts the Branch | [`history/gc_admission.rs`](../../../../engine/crates/layerfs-store-service/src/history/gc_admission.rs) |
 | `Busy`, `Unresolved` | another operation holds the Branch, or a gone owner left one uncertain | |
-| `Unknown` | worker route: the answer was lost; it names the Branch | [`unknown.rs`](../../../../control/crates/layerfs-store/src/data/unknown.rs) |
+| `Unknown` | the marker commit reply was lost (Branch named, `phase` and `op` null), or a worker reply was lost. Check `branch.list` | [`branch_remove.rs`](../../../../engine/crates/layerfs-store-service/src/history/branch_remove.rs), [`unknown.rs`](../../../../control/crates/layerfs-store/src/data/unknown.rs) |
 
 Run on macOS (`macos-host`) with a debug build:
 

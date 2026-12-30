@@ -27,7 +27,7 @@ use crate::adversary;
 use crate::verify_sizes as sizes;
 
 use adversary::{Kind, Op};
-use sizes::{one_file_seed, run, tiny, Cell, Stores};
+use sizes::{one_file_seed, run, tiny, Cell, Stores, Take};
 
 const BOTH: &[Kind] = &[Kind::Sqlite, Kind::Postgres];
 
@@ -186,6 +186,7 @@ fn staging_set_sqlite() {
         &one_file_seed(),
         &staging_cells(),
         Stores::PerCell,
+        Take::Whole,
     );
 }
 
@@ -197,6 +198,7 @@ fn staging_set_postgresql() {
         &one_file_seed(),
         &staging_cells(),
         Stores::PerCell,
+        Take::Whole,
     );
 }
 
@@ -208,6 +210,7 @@ fn one_directory_sqlite() {
         &one_file_seed(),
         &one_directory_cells(),
         Stores::PerCell,
+        Take::Whole,
     );
 }
 
@@ -219,6 +222,7 @@ fn one_directory_postgresql() {
         &one_file_seed(),
         &one_directory_cells(),
         Stores::PerCell,
+        Take::Whole,
     );
 }
 
@@ -230,6 +234,7 @@ fn many_directories_sqlite() {
         &one_file_seed(),
         &many_directories_cells(),
         Stores::PerCell,
+        Take::Whole,
     );
 }
 
@@ -241,6 +246,7 @@ fn many_directories_postgresql() {
         &one_file_seed(),
         &many_directories_cells(),
         Stores::PerCell,
+        Take::Whole,
     );
 }
 
@@ -252,6 +258,7 @@ fn deep_chains_sqlite() {
         &one_file_seed(),
         &chain_cells(),
         Stores::PerCell,
+        Take::Whole,
     );
 }
 
@@ -263,5 +270,6 @@ fn deep_chains_postgresql() {
         &one_file_seed(),
         &chain_cells(),
         Stores::PerCell,
+        Take::Whole,
     );
 }

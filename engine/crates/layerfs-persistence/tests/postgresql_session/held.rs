@@ -151,7 +151,15 @@ fn the_first_read_leaves_with_the_check() {
     assert_eq!((after.0 - before.0, after.1 - before.1), (1, 1));
 }
 
+/// Both parts wait out the check's limit, so they run at once.
 #[test]
+fn the_check_has_a_time_limit_and_the_first_read_has_none() {
+    std::thread::scope(|threads| {
+        threads.spawn(a_first_read_slower_than_the_check_may_be_is_the_answer_of_its_call);
+        threads.spawn(a_check_not_answered_in_time_closes_the_session);
+    });
+}
+
 fn a_first_read_slower_than_the_check_may_be_is_the_answer_of_its_call() {
     let Some(held) = Held::new("held_slow") else {
         return;
@@ -159,8 +167,8 @@ fn a_first_read_slower_than_the_check_may_be_is_the_answer_of_its_call() {
     let reader = held.opened();
     let expected = held.read(&reader).unwrap();
     let before = sent(&reader);
-    let holder = held.hold("branch", READER_CHECK_TIMEOUT + Duration::from_millis(1500));
     let started = Instant::now();
+    let holder = held.hold("branch", READER_CHECK_TIMEOUT + Duration::from_millis(500));
     assert!(reader.storage.current(Some(&held.first)), "the check");
     assert_eq!(held.read(&reader).unwrap(), expected);
     assert!(started.elapsed() > READER_CHECK_TIMEOUT, "it was slow");
@@ -168,6 +176,21 @@ fn a_first_read_slower_than_the_check_may_be_is_the_answer_of_its_call() {
     assert_eq!((after.0 - before.0, after.1 - before.1), (1, 1), "once");
     assert_eq!(reader.diagnostics().unwrap().connects, 1);
     holder.ended();
+}
+
+fn a_check_not_answered_in_time_closes_the_session() {
+    let Some(held) = Held::new("held_silent") else {
+        return;
+    };
+    let reader = held.opened();
+    held.read(&reader).unwrap();
+    let time = READER_CHECK_TIMEOUT + Duration::from_secs(3);
+    let holder = held.hold("store_policy", time);
+    let started = Instant::now();
+    assert!(!reader.storage.current(Some(&held.first)), "no answer");
+    assert!((READER_CHECK_TIMEOUT..time).contains(&started.elapsed()));
+    assert!(held.read(&reader).unwrap_err().unknown(), "it is closed");
+    holder.free();
 }
 
 #[test]
@@ -184,22 +207,6 @@ fn a_refused_check_does_not_wait_for_the_first_read() {
     let started = Instant::now();
     assert!(!reader.storage.current(Some(&held.first)), "refused");
     assert!(started.elapsed() < Duration::from_secs(2), "at once");
-    assert!(held.read(&reader).unwrap_err().unknown(), "it is closed");
-    holder.free();
-}
-
-#[test]
-fn a_check_not_answered_in_time_closes_the_session() {
-    let Some(held) = Held::new("held_silent") else {
-        return;
-    };
-    let reader = held.opened();
-    held.read(&reader).unwrap();
-    let time = READER_CHECK_TIMEOUT + Duration::from_secs(3);
-    let holder = held.hold("store_policy", time);
-    let started = Instant::now();
-    assert!(!reader.storage.current(Some(&held.first)), "no answer");
-    assert!((READER_CHECK_TIMEOUT..time).contains(&started.elapsed()));
     assert!(held.read(&reader).unwrap_err().unknown(), "it is closed");
     holder.free();
 }

@@ -29,9 +29,7 @@ use layerfs_persistence::internals::{
 };
 use layerfs_persistence::{PostgresHandles, PostgresSelection, SqlWork};
 use std::time::{Duration, Instant};
-use support::pg::fault_proxy::{
-    assert_reached, flight, steps, this_turn, Fault, FaultProxy, Window,
-};
+use support::pg::fault_proxy::{assert_reached, flight, steps, Fault, FaultProxy, Take, Window};
 use support::pg::{url, Schema};
 
 const BINDING: &[u8] = b"session-unit";
@@ -405,7 +403,7 @@ fn sweep(tag: &str, fault: Fault) {
     assert_eq!(answer, Ok(1));
     assert_eq!(clean, vec![(1, 10), (2, 1)]);
     eprintln!("unit_clean_messages {}", flight(&window.log));
-    for at in this_turn(tag, steps(&window.log, fault)) {
+    for at in Take::Whole.of(tag, steps(&window.log, fault)) {
         let (left, answer, run) = sample(&schema, &proxy, &proxied, Some((at, fault)));
         assert_reached(&window.log, &run.log, at, "the unit");
         eprintln!("unit {fault:?} at {at}: {answer:?}, rows {left:?}");

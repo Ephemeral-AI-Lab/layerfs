@@ -4,7 +4,7 @@
 //! `project.init` into a project volume is gone (#536 step 2).
 use super::super::frame::InitFrame;
 use super::sqlite::ProjectAdd;
-use layerfs_home::reply::outcome::{refused, Outcome};
+use layerfs_home::reply::outcome::{failed, invalid_input, not_found, Outcome};
 use layerfs_home::reply::values::required;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -21,14 +21,13 @@ pub fn sixteen(bytes: [u8; 32]) -> [u8; 16] {
 /// positive whole number of milliseconds. There is no default here.
 pub fn deadline(timeout_ms: Option<i64>) -> Result<Instant, layerfs_protocol::sdk::SdkRefusal> {
     let Some(ms @ 1..) = timeout_ms else {
-        return Err(refused(
-            "InvalidInput",
+        return Err(invalid_input(
             "timeoutMs is required: a positive whole number of milliseconds",
         ));
     };
     Instant::now()
         .checked_add(Duration::from_millis(ms as u64))
-        .ok_or_else(|| refused("InvalidInput", "timeoutMs is too large"))
+        .ok_or_else(|| invalid_input("timeoutMs is too large"))
 }
 
 /// `project.init` in a worker (H11, H11a) under its `root` (checked by
@@ -40,18 +39,15 @@ pub fn deadline(timeout_ms: Option<i64>) -> Result<Instant, layerfs_protocol::sd
 pub fn in_worker(root: &Path, frame: &InitFrame) -> Outcome {
     let staged = super::staged::folder(root, &frame.staged);
     if !staged.is_dir() {
-        return Err(refused(
-            "NotFound",
-            format!("no folder copy at {}", staged.display()),
-        ));
+        return Err(not_found(format!("no folder copy at {}", staged.display())));
     }
     // held while the add reads it, so a `project delete` that settles this
     // Init meanwhile leaves the copy to it (spec v20)
     let Some(_held) = super::staged::hold(&staged)? else {
-        return Err(refused(
-            "Failed",
-            format!("the folder copy at {} is being removed", staged.display()),
-        ));
+        return Err(failed(format_args!(
+            "the folder copy at {} is being removed",
+            staged.display()
+        )));
     };
     let add = || {
         // The caller counted what it sent; the copy must hold exactly that
@@ -60,21 +56,18 @@ pub fn in_worker(root: &Path, frame: &InitFrame) -> Outcome {
         if let Some(expected) = frame.counts {
             let found = super::staged::counts(&staged)?;
             if found != expected {
-                return Err(refused(
-                    "Failed",
-                    format!(
-                        "the folder copy at {} holds {} entries, {} files and {} bytes; \
+                return Err(failed(format_args!(
+                    "the folder copy at {} holds {} entries, {} files and {} bytes; \
                          the caller sent {} entries, {} files and {} bytes: it does not \
                          match what was sent, so nothing was added",
-                        staged.display(),
-                        found.entries,
-                        found.files,
-                        found.bytes,
-                        expected.entries,
-                        expected.files,
-                        expected.bytes,
-                    ),
-                ));
+                    staged.display(),
+                    found.entries,
+                    found.files,
+                    found.bytes,
+                    expected.entries,
+                    expected.files,
+                    expected.bytes,
+                )));
             }
         }
         let _lease = crate::admin::open::lease::hold_worker(root, &frame.store)?;

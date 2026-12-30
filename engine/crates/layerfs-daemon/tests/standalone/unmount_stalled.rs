@@ -211,7 +211,15 @@ fn a_failed_directory_removal_survives_a_successful_forced_detach() {
         drained.removed.as_ref().unwrap_err().raw_os_error(),
         Some(nix::libc::EACCES)
     );
-    assert!(!drained.clean());
+    assert!(
+        !(drained.pending.is_none()
+            && drained.removed.is_ok()
+            && drained
+                .outcome
+                .as_ref()
+                .is_none_or(|outcome| outcome.is_clean())),
+        "{drained:?}"
+    );
     assert_eq!(
         drained.forced.unwrap().abort,
         Some(layerfs_fuse::mount::AbortWrite::Written)

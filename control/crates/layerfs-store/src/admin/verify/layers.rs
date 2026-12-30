@@ -54,8 +54,8 @@ fn layer(check: &str) -> usize {
 }
 
 impl Report {
-    pub fn observe(&mut self, observation: Observation, events: &mut Events<'_>) {
-        match observation.update.clone() {
+    pub fn observe(&mut self, mut observation: Observation, events: &mut Events<'_>) {
+        match observation.update.take() {
             Some(Update::Start(phase)) => {
                 let i = index(phase);
                 self.layers[i].started = true;
@@ -64,11 +64,7 @@ impl Report {
             Some(Update::End(phase)) => {
                 let i = index(phase);
                 self.layers[i].completed = true;
-                let total = if i == 2 {
-                    as_int(self.objects)
-                } else {
-                    Some(1)
-                };
+                let total = as_int(if i == 2 { self.objects } else { 1 });
                 events.phase(name(i), total, total, vec![]);
             }
             Some(Update::Objects(objects)) => {
@@ -96,48 +92,43 @@ impl Report {
     }
 
     fn finding(&mut self, observation: Observation) {
-        let i = layer(observation.id);
-        let layer = &mut self.layers[i];
-        let unavailable = if observation.id == "store.database.relations.amcheck" {
-            "amcheck_unavailable"
-        } else {
-            "unavailable"
-        };
-        let outcome = if observation.id.starts_with("store.connection.")
-            && observation.id != "store.connection.identity"
-            && observation.outcome == Outcome::Fail
-        {
-            Outcome::Unknown
-        } else {
-            observation.outcome
-        };
-        if observation.id == "store.connection.tls" {
+        let id = observation.id;
+        if id == "store.connection.tls" {
             return;
         }
-        match outcome {
-            Outcome::Fail if !observation.id.ends_with(".summary") => {
+        let layer = &mut self.layers[layer(id)];
+        let connection = id.starts_with("store.connection.") && id != "store.connection.identity";
+        match observation.outcome {
+            Outcome::Fail if connection => {
+                layer.reason.get_or_insert("unavailable");
+            }
+            Outcome::Fail if !id.ends_with(".summary") => {
                 layer.failures += 1;
                 if self.problems.len() < LIMIT {
                     self.problems.push((observation, None));
                 }
             }
             Outcome::Unknown => {
-                layer.reason.get_or_insert(unavailable);
+                layer.reason.get_or_insert(match id {
+                    "store.database.relations.amcheck" => "amcheck_unavailable",
+                    _ => "unavailable",
+                });
             }
             _ => {}
         }
     }
 
     pub fn unavailable(&mut self, reason: &'static str) {
-        if let Some(layer) = self.layers.iter_mut().rev().find(|layer| layer.started) {
-            layer.reason.get_or_insert(reason);
-        } else {
-            self.layers[1].reason.get_or_insert(reason);
-        }
+        let i = self
+            .layers
+            .iter()
+            .rposition(|layer| layer.started)
+            .unwrap_or(1);
+        self.layers[i].reason.get_or_insert(reason);
     }
 
     pub fn answer(
-        mut self,
+        self,
         store: &str,
         project: Option<&str>,
         engine: &str,
@@ -147,7 +138,7 @@ impl Report {
         let mut coverage = true;
         let layers = self
             .layers
-            .iter_mut()
+            .iter()
             .enumerate()
             .map(|(i, layer)| {
                 let excluded = i == 0 && project.is_some();
@@ -161,15 +152,10 @@ impl Report {
                     ("not_checked", Some(reason))
                 } else if layer.completed {
                     ("ok", None)
+                } else if layer.started {
+                    ("not_checked", Some("unavailable"))
                 } else {
-                    (
-                        "not_checked",
-                        Some(if layer.started {
-                            "unavailable"
-                        } else {
-                            "blocked"
-                        }),
-                    )
+                    ("not_checked", Some("blocked"))
                 };
                 coverage &= excluded || status == "ok";
                 let mut fields = vec![

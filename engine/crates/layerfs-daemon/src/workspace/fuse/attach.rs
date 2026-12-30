@@ -3,7 +3,7 @@ use super::{
     super::{
         kernel::{Kernel, MountPoint},
         receipts::KernelFailure,
-        registry::{bound_mut, CustodyGuard},
+        registry::{bound_mut, UnwindGuard},
         Failure, Service, Success,
     },
     dispatcher::{ready, Attached, KernelServing},
@@ -77,7 +77,7 @@ impl Service {
             ));
         };
         let workspace = self.admit_attach(token, writeback)?;
-        let mut custody = CustodyGuard::arm(self, token);
+        let mut custody = UnwindGuard::custody(self, token);
         #[cfg(feature = "daemon-fault")]
         crate::workspace::fault::hit(crate::workspace::fault::FaultPoint::AttachMount);
         let outcome = match crate::telemetry::phase(timing, "kernel.attach", || {
@@ -276,7 +276,7 @@ impl Service {
                 self.after_detach(token, false, held, move |service| {
                     pending.finish();
                     service.revoke_kernel(&workspace, mount)?;
-                    service.closed(token, &workspace, None, None, true, &commit)?;
+                    service.closed(token, &workspace, None, true, &commit)?;
                     service.depart(token, Success::reply(Reply::Unmounted(token)), true)
                 })
                 .map_err(Stop::Retiring)?;

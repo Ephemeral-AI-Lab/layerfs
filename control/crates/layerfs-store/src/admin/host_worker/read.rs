@@ -1,6 +1,6 @@
 //! The native CLI worker's bounded, read-only Store protocol.
 use layerfs_home::names::{ProjectName, StoreName};
-use layerfs_home::reply::outcome::{refused, Outcome};
+use layerfs_home::reply::outcome::{invalid_input, unsupported, Outcome};
 use layerfs_protocol::sdk::SdkValue;
 use std::cell::Cell;
 use std::path::Path;
@@ -217,6 +217,11 @@ pub(crate) enum ReadMethod {
     StoreStats,
 }
 
+fn text_list(value: &SdkValue) -> bool {
+    matches!(value, SdkValue::List(items) if items.len() <= 256
+        && items.iter().all(|v| matches!(v, SdkValue::Text(_))))
+}
+
 impl ReadMethod {
     pub(crate) fn of(name: &str) -> Option<Self> {
         match name {
@@ -250,7 +255,8 @@ impl ReadMethod {
         };
         match self {
             Self::File(inner) => inner.accepts(args, fields),
-            Self::FileGlob => {
+            Self::FileGlob | Self::FileGrep => {
+                let grep = matches!(self, Self::FileGrep);
                 fields.iter().all(|(name, value)| match name.as_str() {
                     "branch" | "path" | "commit" | "pattern" | "exclude" | "include" => {
                         matches!(value, SdkValue::Text(_))
@@ -258,29 +264,15 @@ impl ReadMethod {
                     "ignoreCase" => matches!(value, SdkValue::Bool(_)),
                     "pageSize" | "pagePos" | "page" => matches!(value, SdkValue::Int(_)),
                     "afterPath" => matches!(value, SdkValue::Text(_)),
-                    "patterns" => matches!(
-                        value,
-                        SdkValue::List(items) if items.len() <= 256
-                            && items.iter().all(|v| matches!(v, SdkValue::Text(_)))
-                    ),
-                    _ => false,
-                }) && args.get_text("branch").is_some()
-                    && args.get_text("pattern").is_some()
-                    && valid_limit(args.get_int("pageSize"))
-                    && args.get_int("pagePos").is_none_or(|pos| pos >= 0)
-            }
-            Self::FileGrep => {
-                fields.iter().all(|(name, value)| match name.as_str() {
-                    "branch" | "path" | "commit" | "pattern" | "exclude" | "include" => {
-                        matches!(value, SdkValue::Text(_))
-                    }
-                    "ignoreCase" | "fixed" | "filesOnly" | "count" | "extended" => {
+                    "patterns" if !grep => text_list(value),
+                    _ if !grep => false,
+                    "fixed" | "filesOnly" | "count" | "extended" => {
                         matches!(value, SdkValue::Bool(_))
                     }
-                    "pageSize" | "pagePos" | "page" | "before" | "after" => {
+                    "before" | "after" => {
                         matches!(value, SdkValue::Int(_))
                     }
-                    "afterPath" | "afterRoot" => matches!(value, SdkValue::Text(_)),
+                    "afterRoot" => matches!(value, SdkValue::Text(_)),
                     "afterSkip" | "afterSkipped" | "afterOffset" => {
                         matches!(value, SdkValue::Int(n) if *n >= 0)
                     }
@@ -290,18 +282,15 @@ impl ReadMethod {
                         matches!(value, SdkValue::Int(n) if (0..=MAX_LINES).contains(n))
                     }
                     "afterDone" => matches!(value, SdkValue::Bool(_)),
-                    "paths" => matches!(
-                        value,
-                        SdkValue::List(items) if items.len() <= 256
-                            && items.iter().all(|v| matches!(v, SdkValue::Text(_)))
-                    ),
+                    "paths" => text_list(value),
                     _ => false,
                 }) && args.get_text("branch").is_some()
                     && args.get_text("pattern").is_some()
                     && valid_limit(args.get_int("pageSize"))
                     && args.get_int("pagePos").is_none_or(|pos| pos >= 0)
-                    && (args.get_int("afterOffset").is_some()
-                        == args.get_text("afterProof").is_some())
+                    && (!grep
+                        || args.get_int("afterOffset").is_some()
+                            == args.get_text("afterProof").is_some())
             }
             Self::FileHistory => {
                 fields.iter().all(|(name, value)| match name.as_str() {
@@ -521,7 +510,7 @@ pub(crate) fn routed(
 
 /// Runs one authenticated request from the native worker's ordinary lane.
 pub fn serve(home: &Path, request: &SdkValue) -> Outcome {
-    let invalid = || refused("InvalidInput", "invalid native Store read request");
+    let invalid = || invalid_input("invalid native Store read request");
     let SdkValue::Map(envelope) = request else {
         return Err(invalid());
     };
@@ -529,20 +518,15 @@ pub fn serve(home: &Path, request: &SdkValue) -> Outcome {
         return Err(invalid());
     }
     let method = request.get_text("method").ok_or_else(invalid)?;
-    let allowed = ReadMethod::of(method).ok_or_else(|| {
-        refused(
-            "Unsupported",
-            "the host worker serves only its bounded Store reads",
-        )
-    })?;
+    let allowed = ReadMethod::of(method)
+        .ok_or_else(|| unsupported("the host worker serves only its bounded Store reads"))?;
     let store = request
         .get_text("store")
         .ok_or_else(invalid)
         .and_then(StoreName::parse)?;
     let fields = request.get("fields").ok_or_else(invalid)?;
     if !allowed.accepts(fields) {
-        return Err(refused(
-            "InvalidInput",
+        return Err(invalid_input(
             "invalid or unbounded native Store read arguments",
         ));
     }

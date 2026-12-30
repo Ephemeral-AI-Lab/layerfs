@@ -308,7 +308,8 @@ impl BoundWorkspace {
         let committer = self
             .store
             .committer()
-            .ok_or(CommitError::Context("fused Commit without a committer"))?;
+            .ok_or(CommitError::Context("fused Commit without a committer"))?
+            .held_by(self.gc_op);
         // Nothing changed against the bound root: not a fused Commit (the
         // separate path answers UpToDate).
         if candidate.0 == snapshot.effective_root {

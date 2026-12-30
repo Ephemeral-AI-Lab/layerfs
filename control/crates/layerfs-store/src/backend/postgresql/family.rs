@@ -10,13 +10,11 @@
 use crate::admin::open::lease;
 use crate::admin::record::store::{self, StoreKind, StoreRecord};
 use crate::Related;
+use crate::Result;
 use layerfs_home::record::intent::{self, Op};
-use layerfs_home::reply::outcome::refused;
-use layerfs_protocol::sdk::SdkRefusal;
+use layerfs_home::reply::outcome::{in_use, invalid_input};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-
-type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// Writes `op` into PostgreSQL Store `name`'s record once `check` lets it
 /// and nothing uses the Store; answers `check`'s answer. A sqlite record
@@ -33,10 +31,9 @@ pub fn begin<T>(
     let store = store::lock_stoppable(home_dir, name, stop)?;
     let record = StoreRecord::of(home_dir, name)?;
     if record.kind()? != StoreKind::Postgresql {
-        return Err(refused(
-            "InvalidInput",
-            format!("Store {name} is not a PostgreSQL Store"),
-        ));
+        return Err(invalid_input(format!(
+            "Store {name} is not a PostgreSQL Store"
+        )));
     }
     let answer = check(&record)?;
     (related.store_idle)(home_dir, name)?;
@@ -71,10 +68,7 @@ pub fn settle(
     let _lock = layerfs_home::lock::home::take_stoppable(home_dir, stop)?;
     let _store = store::lock_stoppable(home_dir, name, stop)?;
     if lease::held_here(home_dir, name) {
-        return Err(refused(
-            "InUse",
-            format!("Store {name} is in use in this process"),
-        ));
+        return Err(in_use(format!("Store {name} is in use in this process")));
     }
     (related.store_idle)(home_dir, name)?;
     lease::hold_exclusive_locked(home_dir, name)

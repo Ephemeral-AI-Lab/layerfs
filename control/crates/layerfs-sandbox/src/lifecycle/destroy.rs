@@ -12,7 +12,7 @@ use crate::route::machine::Host;
 use layerfs_home::reply::outcome::{failed, refused};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_protocol::StoreKind;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// How runtime death is established before Store rows may be discarded.
@@ -37,7 +37,7 @@ pub struct Destroyed {
 struct Validated {
     environment: DaemonRecord,
     environment_handle: Recorded,
-    daemons: Vec<(String, DaemonRecord, RecordedDaemon)>,
+    daemons: Vec<RecordedDaemon>,
     bound: BTreeMap<String, Vec<Bound>>,
     /// The environment record is already deleted: the marker a validated
     /// attempt wrote before its first effect is the resume authority.
@@ -203,8 +203,9 @@ fn validate(host: &Host, id: &str, directory: &Path) -> Result<Validated, SdkRef
     let mut daemons = Vec::new();
     for store in crate::record::discovery::daemon_stores(directory)? {
         let record = daemon_record(directory, &store)?;
-        let handle = crate::record::reopen::recorded_daemon(host, id, &record)?;
-        daemons.push((store, record, handle));
+        let daemon = crate::record::reopen::recorded_daemon(host, id, &record)?;
+        daemon.running()?;
+        daemons.push(daemon);
     }
     let mut bound = BTreeMap::<String, Vec<Bound>>::new();
     let workspace = directory.join("workspace");
@@ -271,28 +272,24 @@ pub fn destroy(
     }
     stage("destroy:Validated");
 
-    let mut runtime_stopped = false;
+    let grace = match runtime {
+        Runtime::Stop(grace) => {
+            if let Some(mut owner) = validated.environment_handle.stop_handle()? {
+                owner
+                    .stop(grace)
+                    .map_err(crate::route::daemon::refusal::wire)?;
+            }
+            grace
+        }
+        Runtime::Gone { .. } => 5,
+    };
+    // Only errors after this point carry proof that the runtime has stopped.
     let result = (|| {
-        let grace = match runtime {
-            Runtime::Stop(grace) => {
-                if let Some(mut owner) = validated.environment_handle.stop_handle()? {
-                    owner
-                        .stop(grace)
-                        .map_err(crate::route::daemon::refusal::wire)?;
-                }
-                runtime_stopped = true;
-                grace
-            }
-            Runtime::Gone { .. } => {
-                runtime_stopped = true;
-                5
-            }
-        };
         stage("destroy:AfterKill");
-        for (_, _, recorded) in &validated.daemons {
+        for recorded in validated.daemons {
             let (daemon, stop) = match recorded.for_stop()? {
                 Some(live) => (live, Some(grace)),
-                None => (recorded.stopped_handle(), None),
+                None => (recorded.stopped(), None),
             };
             retire_daemon(daemon, stop, |_| Ok(()))?;
         }
@@ -301,7 +298,7 @@ pub fn destroy(
         let delete_environment =
             !validated.resume && !matches!(runtime, Runtime::Gone { stopped: false });
         if delete_environment {
-            if let Some(mut owner) = validated.environment_handle.stopped_handle() {
+            if let Some(mut owner) = validated.environment_handle.stopped() {
                 owner
                     .delete()
                     .map_err(crate::route::daemon::refusal::wire)?;
@@ -327,17 +324,8 @@ pub fn destroy(
 
         let mut left = Vec::new();
         let mut ending = Vec::new();
-        // The daemon Stores validated above, plus any Workspace-only Store,
-        // are the one set this call cleans up; records deleted by the daemon
-        // loop are never listed again to make a different decision.
-        let stores = validated
-            .daemons
-            .iter()
-            .map(|(store, _, _)| store.clone())
-            .chain(validated.bound.keys().cloned())
-            .collect::<BTreeSet<_>>();
-        for store in stores {
-            let bound = validated.bound.remove(&store).unwrap_or_default();
+        // Includes Workspace-only Stores and the caller's live bindings.
+        for (store, bound) in validated.bound {
             if bound.is_empty() {
                 continue;
             }
@@ -414,13 +402,11 @@ pub fn destroy(
         Ok(Destroyed { left, ending })
     })();
     result.map_err(|mut refusal: SdkRefusal| {
-        if runtime_stopped {
-            refusal.detail = layerfs_home::disk::with_field(
-                refusal.detail,
-                crate::lifecycle::force_remove::RUNTIME_STOPPED,
-                SdkValue::Bool(true),
-            );
-        }
+        refusal.detail = layerfs_home::disk::with_field(
+            refusal.detail,
+            crate::lifecycle::force_remove::RUNTIME_STOPPED,
+            SdkValue::Bool(true),
+        );
         refusal
     })
 }

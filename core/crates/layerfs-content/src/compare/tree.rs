@@ -305,13 +305,13 @@ pub fn listing_changes(
 
 /// One window's root pages, read in one demand and kept for the window; any
 /// other page is read from `inner`, one demand per request as asked.
-pub(super) struct Held<'a> {
+pub(crate) struct Held<'a> {
     inner: &'a dyn AuthenticatedObjects,
     pages: HashMap<ObjectId, Vec<u8>>,
 }
 
 impl<'a> Held<'a> {
-    pub(super) fn read(
+    pub(crate) fn read(
         inner: &'a dyn AuthenticatedObjects,
         ids: &[ObjectId],
     ) -> ContentResult<Self> {
@@ -326,6 +326,11 @@ impl<'a> Held<'a> {
             inner,
             pages: ids.iter().copied().zip(bodies).collect(),
         })
+    }
+
+    /// The body of a page this window read.
+    pub(crate) fn page(&self, id: &ObjectId) -> Option<&[u8]> {
+        self.pages.get(id).map(Vec::as_slice)
     }
 }
 

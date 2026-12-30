@@ -640,6 +640,58 @@ fn a_hundred_large_inode_roots_do_not_form_one_oversized_provider_batch() {
 }
 
 #[test]
+fn a_later_inode_wave_failure_precedes_an_earlier_bad_child_summary() {
+    use layerfs_content::filesystem::tree::inode::read::{
+        lookup_tables, InodeReadWork, InodeTable,
+    };
+
+    let id = ObjectId::for_bytes(b"unused file and metadata");
+    let value = inode(InodeKind::RegularFile, id, id, 1);
+    let leaf = |start| inode_leaf((start..start + 50).map(|serial| (serial, value)).collect());
+    // Waves follow object ID order, but the branch must stay in serial order.
+    let mut leaves = [(51, leaf(2)), (149, leaf(100))];
+    leaves.sort_by_key(|(_, page)| page.id());
+    let [(maximum, first), (other, last)] = leaves;
+    let mut children = vec![(maximum + 1, first.id()), (other, last.id())];
+    children.sort_unstable();
+
+    let mut store = Store::default();
+    let branch = InodePage::Branch {
+        level: 1,
+        subtree_count: 100,
+        children,
+    };
+    let root = store.put(ObjectRole::InodeBranch, encode_inode_page(&branch).unwrap());
+    let table = InodeTable {
+        root: root.id(),
+        root_serial: 1,
+    };
+    let check = |store: &Store, error, pages_read, read_waves| {
+        store.clear_demands();
+        let mut work = InodeReadWork::default();
+        let result = lookup_tables(store, &[(table, 2), (table, 100)], 1, &mut work);
+        assert_eq!(result, Err(error));
+        assert_eq!(
+            *store.demands.borrow(),
+            [[root.id()], [first.id()], [last.id()]]
+        );
+        assert_eq!(
+            work,
+            InodeReadWork {
+                pages_read,
+                read_waves,
+                demands: 0,
+            }
+        );
+    };
+    store.put(ObjectRole::InodeLeaf, first.canonical().to_vec());
+    check(&store, ContentError::MissingObject, 1, 2);
+    store.put(ObjectRole::InodeLeaf, last.canonical().to_vec());
+    let bad_edge = ContentError::InvalidRecord("inode child summary");
+    check(&store, bad_edge, 2, 3);
+}
+
+#[test]
 fn inode_branches_check_fill_level_maximum_count_and_leaf_ranges() {
     let mut store = Store::default();
     let id = ObjectId::for_bytes(b"not demanded by a direct branch check");

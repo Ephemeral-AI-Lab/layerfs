@@ -12,12 +12,12 @@
 //!   locations than the locator cache keeps (`READ_OBJECT_LIMIT`, 4,096).
 //!   The binding hints also cross the 4,096-row transaction boundary.
 //! * A 20,000-file seed, then 400 files rewritten across it: held inode
-//!   values and metadata packs spread over many leaves.
-//! * New files of 120 KiB that compress well (40 of them beside 300 small
-//!   files, and 200 alone): many canonical bytes per pack, so the last
-//!   publication splits at the transaction byte bound and the held batch
-//!   names objects whose pack an earlier batch of the same finish already
-//!   published.
+//!   values and metadata packs spread over many leaves. PostgreSQL only; on
+//!   SQLite it is the cell `rewrite-400` of
+//!   `standalone/commit_fused_sizes_seeded.rs`.
+//! * 40 new files of 120 KiB that compress well beside 300 small files: many
+//!   canonical bytes per pack. (`sizes_bytes.rs` has enough of them to split
+//!   the last publication at the transaction byte bound.)
 //!
 //! The PostgreSQL halves need `LAYERFS_TEST_POSTGRES_URL` and report
 //! NOT_RUN without it.
@@ -192,7 +192,7 @@ fn spread_rewrites_over_a_large_tree_commit_fused() {
         .zip(&bytes)
         .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
         .collect();
-    for store in TestStore::both("held-spread", &seed) {
+    if let Some(store) = TestStore::postgres("held-spread", &seed) {
         let ops: Vec<Op> = (0..SEEDED)
             .step_by(50)
             .map(|n| Op::Write(paths[n].clone(), small(n, 2)))
@@ -223,11 +223,13 @@ fn padded(n: usize, length: usize) -> Vec<u8> {
     bytes
 }
 
-/// `large` new files of 120 KiB and `small` new files of 40 bytes in one
-/// new directory, Committed fused and read back.
-fn large_files(label: &str, large: usize, small_files: usize) {
+/// 40 new files of 120 KiB and 300 new files of 40 bytes in one new
+/// directory, Committed fused and read back.
+#[test]
+fn large_files_beside_small_ones_commit_fused() {
     const LARGE: usize = 120 * 1024;
-    for store in TestStore::both(label, &[("/seed", b"seed\n")]) {
+    let (large, small_files) = (40, 300);
+    for store in TestStore::both("held-large-mixed", &[("/seed", b"seed\n")]) {
         let mut ops = vec![Op::Mkdir("/big".into())];
         ops.extend((0..large).map(|n| Op::Write(format!("/big/l{n:04}"), padded(n, LARGE))));
         ops.extend((0..small_files).map(|n| Op::Write(format!("/big/s{n:04}"), small(n, 3))));
@@ -236,13 +238,11 @@ fn large_files(label: &str, large: usize, small_files: usize) {
             .into_iter()
             .map(|n| (format!("/big/l{n:04}"), padded(n, LARGE)))
             .collect();
-        if small_files > 0 {
-            checked.extend(
-                [0, small_files - 1]
-                    .into_iter()
-                    .map(|n| (format!("/big/s{n:04}"), small(n, 3))),
-            );
-        }
+        checked.extend(
+            [0, small_files - 1]
+                .into_iter()
+                .map(|n| (format!("/big/s{n:04}"), small(n, 3))),
+        );
         let files: Vec<&str> = checked.iter().map(|(path, _)| path.as_str()).collect();
         let (bytes, counts) = read_back(&store, branch, &files, &["/big"]);
         assert_eq!(counts, [large + small_files], "{:?}", store.kind);
@@ -250,14 +250,4 @@ fn large_files(label: &str, large: usize, small_files: usize) {
             assert!(bytes == *expected, "{:?}: {path} differs", store.kind);
         }
     }
-}
-
-#[test]
-fn large_files_beside_small_ones_commit_fused() {
-    large_files("held-large-mixed", 40, 300);
-}
-
-#[test]
-fn many_large_files_commit_fused() {
-    large_files("held-large", 200, 0);
 }

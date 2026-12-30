@@ -61,7 +61,7 @@ The owner approves a PR, at any tier, in the following cases.
 - falls in the `risk:format`, `risk:store`, `risk:delete` or `risk:security` set;
 - changes an owner-only path: every `AGENTS.md`, `docs/policy/**` (the
   measurement workflow, benchmark rules, release and documentation policies
-  among them), `.config/nextest.toml`, or a guard
+  among them), or a guard
   tool (`tools/{check_product_boundary,production_loc,ci_tests,run_tests}.py`);
 - adds a dependency;
 - changes the concurrency model: which threads, readers, writers or locks
@@ -200,7 +200,7 @@ again.
 | `Tier:` line | R | R | R | R |
 | [Agent review report for the current head](#contributor-agent-review-report) | C: contributor PR requiring code review | C: same | C: same | C: same |
 | `Production LOC: <before> -> <after> (delta <±n>)` per commit, with scope and method | R | R | R | R |
-| Tests: `tools/run_tests.py default`, without and with `--mount`, once on the final version ([three tiers](../develop/test-speed.md#1-three-tiers)), its last lines pasted: passed, failed and not run. After it, [only what a later change reaches](../develop/test-speed.md#what-holds-a-merge). The PR says what did not run: nothing runs it before the merge | R | R | R | C: Rust changed |
+| Tests: `tools/run_tests.py default`, without and with `--mount`, once on the final version ([three tiers](../develop/test-speed.md#1-three-tiers)), its last lines pasted: the verdict (PASS, FAIL or INCOMPLETE), passed, failed and not run. After it, [only what a later change reaches](../develop/test-speed.md#what-holds-a-merge). The PR says what did not run: nothing runs it before the merge | R | R | R | C: Rust changed |
 | `clippy --locked --workspace --all-targets -- -D warnings` and `fmt --all -- --check`; a finding only in `layerfs-node` does not block (the owner keeps it out) | R | R | R | C: Rust changed |
 | `python3 -B tools/check_product_boundary.py` and the tool tests | R | R | R | C: Rust or tools changed |
 | Linux mount proof: the `--mount` half of the default run, in a fresh container with `/dev/fuse` | R | R | R | C: Rust changed |

@@ -238,7 +238,7 @@ is the working procedure. A docs-only change needs no campaign.
   explicitly, never as a silent no-op or fallback.
 - **Every SQLite Store opens Normal/WAL/NORMAL**, on macOS and Linux, tests
   and diagnostics included
-  ([profile](../AGENTS.md#active-persistence-profile--owner-direction-2026-11-17));
+  ([profile](../AGENTS.md#active-persistence-profile));
   the Disposable/WAL/OFF profile was removed (owner, 2026-11-23). Select the
   profile explicitly, never by default argument. Claim process-crash survival
   only until Normal's safety gate is run. Open verifies WAL and never converts an existing
@@ -294,7 +294,8 @@ cargo +1.85.1 test --locked --workspace --tests --no-run
 # as root in a Linux container of its own:
 python3 tools/run_tests.py default
 python3 tools/run_tests.py default --mount
-# with Docker, this runs both and sets up the container and the PostgreSQL:
+# with Docker, this runs both, and the fault switches when the change reaches them, and
+# sets up the container and the PostgreSQL. It must end in PASS, not in INCOMPLETE:
 python3 tools/test_container.py default
 cargo +1.85.1 clippy --locked --workspace --all-targets -- -D warnings
 cargo +1.85.1 fmt --all -- --check
@@ -307,7 +308,7 @@ python3 -B -m unittest discover -s tools -p 'test_*.py'
   whole workspace (`--all-targets`: examples and benches too). `quick` builds only
   the test programs it runs (`--workspace` with `--test <target>`). Say which
   tests did not run: nobody runs them before the merge. The tests that need a
-  kernel mount run with `--mount`, those that need PostgreSQL with a server
+  kernel mount or root run with `--mount`, those that need PostgreSQL with a server
   ([how](../tools/run_tests.py)). Both use the
   repository profile (`Cargo.toml`) and never `-p` or `--exclude`: those
   resolve features differently and leave a second variant of crates in the

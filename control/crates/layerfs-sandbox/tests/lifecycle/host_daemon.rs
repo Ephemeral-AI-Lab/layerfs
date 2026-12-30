@@ -755,3 +755,135 @@ fn force_close_reports_a_binding_disclosed_only_by_the_daemon() {
     alive.wait().unwrap();
     assert!(process.gone());
 }
+
+#[cfg(target_os = "macos")]
+struct StoppedChildGuard(std::process::Child);
+
+#[cfg(target_os = "macos")]
+impl Drop for StoppedChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// layerfs-project#472 comment 8154447276: a daemon that recorded
+/// `kern.boottime` while this caller reads `kern.bootsessionuuid` in the same
+/// boot. Guards the #1701/#1721 rule already on main (passes on unmodified
+/// main; fails when `gone` treats an incomparable pair as another boot).
+/// Note on the refusal code: after #1773 the non-force mount placement
+/// (`route::place::place`) serves a live recorded daemon whose dials match
+/// instead of returning `Busy`, while non-force `close` returns `Busy` when
+/// the live daemon refuses registry admission; neither reclaims it.
+#[cfg(target_os = "macos")]
+#[test]
+fn mixed_fallback_boot_record_keeps_live_daemon_and_refuses_busy() {
+    use nix::sys::signal::{kill, Signal};
+    use nix::unistd::Pid;
+
+    let controls = cached_controls(None);
+    let endpoint = controls.dial().endpoint;
+    let fixture = fixture("mixed-fallback-live", Some(endpoint));
+    let mut alive = StoppedChildGuard(running());
+    let real = LocalProcess::observe(alive.0.id()).unwrap();
+    assert!(
+        real.boot.unwrap() > u64::MAX as u128,
+        "macOS session boot id"
+    );
+    let recorded = LocalProcess {
+        boot: Some(1_798_000_000_000_000),
+        ..real
+    };
+    record_process(&fixture, recorded, endpoint);
+    cache_daemon(&fixture, controls);
+    kill(Pid::from_raw(alive.0.id() as i32), Signal::SIGSTOP).unwrap();
+
+    let (state, _) = layerfs_sandbox::route::place::look(&fixture.folder, "docs").unwrap();
+    assert_eq!(
+        state,
+        Some(ProcessState::Live),
+        "fallback record taken for gone"
+    );
+    assert_eq!(
+        recorded.signal(Signal::SIGTERM).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+
+    // Non-force mount placement reuses the live recorded daemon.
+    let placed = place(&fixture, false);
+    assert!(placed.is_ok(), "{placed:?}");
+    assert_kept(&fixture);
+    assert_eq!(
+        std::fs::read(fixture.run.join("overlay").join("1.sqlite")).unwrap(),
+        b"a change no Commit took"
+    );
+
+    // Non-force close answers Busy for the still-live daemon and keeps every
+    // record, overlay byte and the process itself.
+    let refusal =
+        layerfs_sandbox::lifecycle::serve::close(&fixture.host, false, &[], &NoDrain).unwrap_err();
+    assert_eq!(refusal.code, "Busy", "{refusal:?}");
+    assert_kept(&fixture);
+    assert_eq!(
+        std::fs::read(fixture.run.join("overlay").join("1.sqlite")).unwrap(),
+        b"a change no Commit took"
+    );
+    assert!(std::fs::metadata(fixture.home.join("w")).unwrap().is_dir());
+    assert!(
+        alive.0.try_wait().unwrap().is_none(),
+        "live daemon was signalled"
+    );
+
+    layerfs_sandbox::lifecycle::registry::forget(&fixture.folder).unwrap();
+    kill(Pid::from_raw(alive.0.id() as i32), Signal::SIGKILL).unwrap();
+    alive.0.wait().unwrap();
+}
+
+/// Distinct-UUID reboot control for the test above: two session ids differ,
+/// so the recorded daemon is proven gone and reclaim closes its records and
+/// overlays without signalling the process that holds its pid in this boot.
+/// Passes on main with or without the mixed-id guard (it is the control).
+#[cfg(target_os = "macos")]
+#[test]
+fn distinct_session_boot_record_reclaims_records_without_signalling_current_pid() {
+    use nix::sys::signal::{kill, Signal};
+    use nix::unistd::Pid;
+
+    let nothing = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let fixture = fixture("distinct-session-record", Some(nothing));
+    let mut alive = StoppedChildGuard(running());
+    let real = LocalProcess::observe(alive.0.id()).unwrap();
+    let other_session = LocalProcess {
+        boot: Some((1u128 << 127) | 0x0123_4567_89ab_cdef),
+        ..real
+    };
+    assert_ne!(other_session.boot, real.boot);
+    assert!(layerfs_os::process::boots_comparable(
+        other_session.boot.unwrap(),
+        real.boot.unwrap()
+    ));
+    record_process(&fixture, other_session, nothing);
+    kill(Pid::from_raw(alive.0.id() as i32), Signal::SIGSTOP).unwrap();
+
+    let (state, _) = layerfs_sandbox::route::place::look(&fixture.folder, "docs").unwrap();
+    assert_eq!(
+        state,
+        Some(ProcessState::Gone),
+        "distinct session ids prove reboot"
+    );
+    layerfs_sandbox::lifecycle::serve::reclaim_daemon(&fixture.host, "docs").unwrap();
+    assert!(closed(&fixture));
+    let now = LocalProcess::observe(alive.0.id()).unwrap();
+    assert!(now.alive());
+    assert!(
+        alive.0.try_wait().unwrap().is_none(),
+        "reclaim signalled the reused pid"
+    );
+
+    layerfs_sandbox::lifecycle::registry::forget(&fixture.folder).unwrap();
+    kill(Pid::from_raw(alive.0.id() as i32), Signal::SIGKILL).unwrap();
+    alive.0.wait().unwrap();
+}

@@ -14,9 +14,7 @@ use layerfs_content::{inode_leaf::InodeKind, ObjectId};
 use layerfs_persistence::{PostgresHandles, PostgresSelection};
 use layerfs_storage::port::{acquisition::*, PersistenceError};
 use std::time::{Duration, Instant};
-use support::pg::fault_proxy::{
-    assert_reached, flight, steps, this_turn, Fault, FaultProxy, Window,
-};
+use support::pg::fault_proxy::{assert_reached, flight, steps, Fault, FaultProxy, Take, Window};
 use support::pg::{url, Schema};
 
 const BINDING: &[u8] = b"placement-fault";
@@ -247,7 +245,7 @@ fn sweep(tag: &str, fault: Fault) {
     let clean = sample(&schema, &proxy, &proxied_url, None, None);
     assert!(clean.messages.seen > 0);
     eprintln!("placement_clean_messages {}", flight(&clean.messages.log));
-    for at in this_turn(tag, steps(&clean.messages.log, fault)) {
+    for at in Take::Whole.of(tag, steps(&clean.messages.log, fault)) {
         sample(
             &schema,
             &proxy,
