@@ -29,6 +29,7 @@ use std::{
 
 const WAIT: Duration = Duration::from_secs(8);
 pub(super) const HANDSHAKE_MS: u32 = 4000;
+pub(super) const CONTROL_SLOTS: u16 = 4;
 pub(super) const BINDING: &[u8] = b"layerfs-windows-nfs-integration";
 pub(super) const CURSOR: [u8; 32] = [64; 32];
 
@@ -217,7 +218,7 @@ pub(super) fn setup_store(
         command_uid: 501,
         command_gid: 20,
         limits: DaemonLimits {
-            connections: 4,
+            connections: CONTROL_SLOTS,
             handshake_ms: HANDSHAKE_MS,
             idle_ttl_ms: 16000,
             request_deadline_ms: 20000,
@@ -262,6 +263,19 @@ pub(super) fn launch_store<const N: usize>(
     dir: &Path,
     (uid, gid): (u32, u32),
 ) -> (Process, [Connection; N]) {
+    let (process, connect) = control_listener(exe, store, dir, (uid, gid), N > 1);
+    (process, std::array::from_fn(|_| connect()))
+}
+
+/// Keep the credentials in the dialer for tests that need a fresh
+/// authenticated connection after the preceding one has closed.
+pub(super) fn control_listener(
+    exe: &Path,
+    store: DaemonStore,
+    dir: &Path,
+    (uid, gid): (u32, u32),
+    interrupt_first_handshake: bool,
+) -> (Process, impl Fn() -> Connection) {
     fs::create_dir(dir).unwrap();
     let (mut config, client, public) = setup_store(store, dir);
     (config.command_uid, config.command_gid) = (uid, gid);
@@ -286,20 +300,20 @@ pub(super) fn launch_store<const N: usize>(
     assert_eq!(address.ip(), std::net::Ipv4Addr::LOCALHOST);
     assert_ne!(address.port(), 0);
     assert!(!Path::new(&config.mounts).exists());
-    if N > 1 {
+    if interrupt_first_handshake {
         // One client disconnects before completing a handshake. The
         // listener must still accept both real control connections.
         let mut early = TcpStream::connect_timeout(&address, WAIT).unwrap();
         early.set_write_timeout(Some(WAIT)).unwrap();
         early.write_all(&[0]).unwrap();
     }
-    let connections = std::array::from_fn(|_| {
+    let connect = move || {
         let stream = TcpStream::connect_timeout(&address, WAIT).unwrap();
         stream.set_read_timeout(Some(WAIT)).unwrap();
         stream.set_write_timeout(Some(WAIT)).unwrap();
         duplex::initiate(stream, &client.private, public).unwrap()
-    });
-    (process, connections)
+    };
+    (process, connect)
 }
 
 pub(super) fn getport(address: std::net::Ipv4Addr, program: u32, tcp: bool) -> u16 {

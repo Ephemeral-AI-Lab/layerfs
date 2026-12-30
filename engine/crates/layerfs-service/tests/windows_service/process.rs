@@ -930,6 +930,8 @@ fn unc_endpoint_ends_only_after_exact_ack_and_preserves_mode_after_commit() {
     app.process.terminate();
 }
 
+#[path = "recovery.rs"]
+mod recovery;
 #[path = "system.rs"]
 mod system;
 

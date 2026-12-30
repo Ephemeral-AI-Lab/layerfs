@@ -638,10 +638,13 @@ use `direct_cli::loss::<case>`. Keep the test image name from Cargo and
 the matching service in the isolated kit for the PowerShell actor.
 The active-client case checks the Store before another CLI invocation,
 reopens the Branch, writes through the new UNC export and observes that
-export's own late UMNT. The handoff test holds the old guard through
-the original owner's exit without first draining the client. Only the
-next mount can settle the old registration. It must still observe a new
-UMNT and complete a separate unmount. Other cases replace the guard, leave a
+export's own late UMNT. Both handoff tests hold the old guard through
+the original owner's exit without first draining the client. In one
+case the next mount settles the old registration. In the other, an
+unavailable unmount releases it before that mount. The CLI test bounds
+process exit and pipe EOF separately. Each fresh client must observe
+its own UMNT and complete a separate unmount.
+Other cases replace the guard, leave a
 live peer on the Branch, settle two lost registrations or change the
 catalog between the read and the conditional write. The compatibility
 case loads a legacy two-field binding and leaves an unanswered release

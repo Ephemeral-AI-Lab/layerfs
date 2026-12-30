@@ -306,6 +306,13 @@ Keep the original pair available through the last verified unmount.
 The [controller check](../../control/sandboxes/daemon-channel-and-exec.md)
 uses the service executable beside the client process.
 
+The [Windows recovery test](../../../../engine/crates/layerfs-service/tests/windows_service/recovery.rs)
+holds every ordinary connection after ending a direct NFS export.
+Revocation and detach each use a new recovery connection. The caller
+waits for the first socket to close and dials once for the second.
+It checks the later logical release separately, including the retained
+overlay and the continued use of the ordinary connections.
+
 ```mermaid
 flowchart LR
   C[CLI] -->|one private launch| L[layerfs.exe exit owner]
