@@ -1,6 +1,7 @@
 //! Windows SDK admission and ownership on the existing authenticated channel.
 #![cfg(windows)]
 use layerfs_history::WorkspaceId;
+use layerfs_os::process::wait_bounded;
 use layerfs_protocol::{
     daemon::{
         Answer, Call, ControlCode, ControlRefusal, Reply, Request, WindowsNfsEndpoint,
@@ -95,9 +96,20 @@ fn exchange(
     wrong_id: bool,
 ) -> (Control, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let deadline = std::time::Instant::now() + WAIT;
     let stream = TcpStream::connect_timeout(&listener.local_addr().unwrap(), WAIT).unwrap();
     listener.set_nonblocking(true).unwrap();
-    let (peer, _) = listener.accept().unwrap();
+    // Winsock can finish the connect before the listener reports a queued peer.
+    let (peer, address) = wait_bounded(deadline, Duration::from_millis(1), || {
+        match listener.accept() {
+            Ok(pair) => Ok(Some(pair)),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            Err(error) => Err(error),
+        }
+    })
+    .unwrap()
+    .expect("loopback peer was not ready by the connection deadline");
+    assert_eq!(address, stream.local_addr().unwrap());
     peer.set_nonblocking(false).unwrap();
     for s in [&peer, &stream] {
         s.set_read_timeout(Some(WAIT)).unwrap();
