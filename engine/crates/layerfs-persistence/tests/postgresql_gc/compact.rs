@@ -839,6 +839,77 @@ fn an_observed_run_is_told_each_phase_once_in_order() {
 }
 
 #[test]
+fn a_missing_scratch_object_refuses_the_swap_and_the_next_build_starts_fresh() {
+    let Some(url) = url() else { return };
+    let schema = Schema::new(&url, "short_build");
+    let handles = schema.create();
+    let live = filesystem_root(&handles, 1);
+    initialize(&handles, 1, live);
+    let dead = whole_file(&handles, b"unreachable pack to trigger a rebuild");
+    let before = generation(&handles);
+    let error = handles
+        .compact_observed(&request(81), &mut |phase| {
+            if phase == "swap" {
+                let scratch = schema.scratch();
+                let removed = schema
+                    .client()
+                    .execute(
+                        &format!(
+                            "DELETE FROM {scratch}.object_location WHERE ctid IN \
+                             (SELECT ctid FROM {scratch}.object_location LIMIT 1)"
+                        ),
+                        &[],
+                    )
+                    .unwrap();
+                assert_eq!(removed, 1);
+            }
+        })
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        layerfs_history::HistoryError::Integrity("compaction swapped count")
+    ));
+    assert_eq!(db_generation(&schema), before);
+    assert!(located(&handles, live));
+    assert!(located(&handles, dead));
+    assert!(schema.scratch_exists());
+
+    let receipt = handles.compact(&request(82)).unwrap();
+    assert_eq!(receipt.generation_after, before + 1);
+    assert_settled(&schema, 82);
+    clean(&schema.open());
+}
+
+#[test]
+fn resumed_cleanup_refuses_a_missing_retained_locator_before_deleting_rows() {
+    let Some(url) = url() else { return };
+    let schema = Schema::new(&url, "short_resume");
+    let handles = schema.create();
+    initialize(&handles, 1, filesystem_root(&handles, 1));
+    let _dead = whole_file(&handles, b"unreachable pack to trigger a rebuild");
+    let error = handles
+        .compact(&request_at(83, CompactFailpoint::PostgresAfterSwap))
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        layerfs_history::HistoryError::UnknownOutcome
+    ));
+    let dead = schema.count("gc_dead");
+    assert!(dead > 0);
+    schema
+        .client()
+        .batch_execute("DELETE FROM object_location")
+        .unwrap();
+    let error = schema.open().compact(&request(84)).unwrap_err();
+    assert!(matches!(
+        error,
+        layerfs_history::HistoryError::Integrity("compaction retained object set")
+    ));
+    assert_eq!(schema.count("gc_dead"), dead);
+    assert_eq!(schema.count("gc_op"), 1);
+}
+
+#[test]
 fn retained_roots_survive_a_rebuild_that_collects_a_deleted_project() {
     let Some(url) = url() else { return };
     let schema = Schema::new(&url, "retained");

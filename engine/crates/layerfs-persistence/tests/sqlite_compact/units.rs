@@ -5,7 +5,7 @@
 use crate::support;
 
 use layerfs_history::HistoryError;
-use layerfs_persistence::internals::{io_error, peak_temp_bytes, receipt};
+use layerfs_persistence::internals::{io_error, peak_temp_bytes, receipt, ReceiptFacts};
 use layerfs_persistence::{CompactKeptWaste, CompactPath, CompactResidue};
 
 /// §7 step 3 on a bounded filesystem: `ENOSPC`, `EDQUOT` and `EFBIG` are the
@@ -73,20 +73,20 @@ fn delta_base_references_are_capped_and_the_cap_is_reported() {
 /// does not claim there was no waste (there were 100 dead bytes).
 #[test]
 fn a_rebuild_without_free_pages_explains_no_free_pages() {
-    let receipt = receipt(
-        CompactPath::Rebuild,
-        1,
-        2,
-        100,
-        10,
-        0,
-        64,
-        CompactKeptWaste::default(),
-        64,
-        CompactResidue::default(),
-        1_000,
-        2,
-    );
+    let receipt = receipt(ReceiptFacts {
+        path: CompactPath::Rebuild,
+        generation_before: 1,
+        generation_after: 2,
+        dead_bytes: 100,
+        logical_discarded: 10,
+        sqlite_reusable: Some(0),
+        physical_shrink: 64,
+        kept_waste: CompactKeptWaste::default(),
+        peak_temp_bytes: 64,
+        residue: CompactResidue::default(),
+        total_stored: 1_000,
+        history_rows: 2,
+    });
     assert!(receipt
         .zero_reasons
         .iter()
@@ -104,20 +104,27 @@ fn a_rebuild_without_free_pages_explains_no_free_pages() {
 /// is `no-shrink`, never the misleading `no-waste`.
 #[test]
 fn a_rebuild_with_waste_but_no_shrink_explains_no_shrink() {
-    let receipt = receipt(
-        CompactPath::Rebuild,
-        1,
-        2,
-        100,
-        10,
-        4_096,
-        0,
-        CompactKeptWaste::default(),
-        64,
-        CompactResidue::default(),
-        1_000,
-        2,
-    );
+    let receipt = receipt(ReceiptFacts {
+        path: CompactPath::Rebuild,
+        generation_before: 1,
+        generation_after: 2,
+        dead_bytes: 100,
+        logical_discarded: 10,
+        sqlite_reusable: Some(4_096),
+        physical_shrink: 0,
+        kept_waste: CompactKeptWaste::default(),
+        peak_temp_bytes: 64,
+        residue: CompactResidue::default(),
+        total_stored: 1_000,
+        history_rows: 2,
+    });
+    assert_eq!(receipt.backend_reusable, 4_096);
+    assert_eq!(receipt.dead_bytes_refined, 100);
+    assert_eq!(receipt.dead_bytes_bound, 100);
+    assert!(!receipt
+        .zero_reasons
+        .iter()
+        .any(|zero| zero.field == "backendReusable"));
     assert!(receipt
         .zero_reasons
         .iter()

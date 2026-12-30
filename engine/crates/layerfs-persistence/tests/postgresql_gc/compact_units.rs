@@ -2,8 +2,8 @@
 //! `backend/postgresql/compact/`: product source holds no tests (the
 //! product-boundary guard).
 use layerfs_persistence::internals::{
-    decode_kept_waste, effective_rank, encode_kept_waste, report, standby_satisfied, sync_name,
-    sync_rank, takes_rebuild_path, Replica,
+    decode_kept_waste, effective_rank, encode_kept_waste, rebuild_pays, receipt, standby_satisfied,
+    sync_name, sync_rank, ReceiptFacts, Replica,
 };
 use layerfs_persistence::{CompactKeptWaste, CompactPath, CompactResidue};
 
@@ -174,21 +174,20 @@ fn kept_waste_round_trips_through_the_op_blob() {
 /// `no-shrink` rather than the misleading `no-waste`.
 #[test]
 fn a_resumed_rebuild_with_no_relation_delta_explains_no_shrink() {
-    let receipt = report(
-        CompactPath::Rebuild,
-        1,
-        2,
-        60,
-        60,
-        46,
-        0,
-        0,
-        CompactKeptWaste::default(),
-        57_344,
-        CompactResidue::default(),
-        1_000,
-        1,
-    );
+    let receipt = receipt(ReceiptFacts {
+        path: CompactPath::Rebuild,
+        generation_before: 1,
+        generation_after: 2,
+        dead_bytes: 60,
+        logical_discarded: 46,
+        sqlite_reusable: None,
+        physical_shrink: 0,
+        kept_waste: CompactKeptWaste::default(),
+        peak_temp_bytes: 57_344,
+        residue: CompactResidue::default(),
+        total_stored: 1_000,
+        history_rows: 1,
+    });
     assert!(receipt
         .zero_reasons
         .iter()
@@ -199,6 +198,44 @@ fn a_resumed_rebuild_with_no_relation_delta_explains_no_shrink() {
         .any(|zero| zero.field == "backendReusable" && zero.reason == "postgresql-in-place"));
 }
 
+#[test]
+fn an_empty_mark_explains_every_zero_in_order_on_both_backends() {
+    for (sqlite_reusable, reason) in [(None, "postgresql-in-place"), (Some(0), "none-path")] {
+        let result = receipt(ReceiptFacts {
+            path: CompactPath::None,
+            generation_before: 1,
+            generation_after: 1,
+            dead_bytes: 0,
+            logical_discarded: 0,
+            sqlite_reusable,
+            physical_shrink: 0,
+            kept_waste: CompactKeptWaste::default(),
+            peak_temp_bytes: 0,
+            residue: CompactResidue::default(),
+            total_stored: 0,
+            history_rows: 0,
+        });
+        assert_eq!(result.backend_reusable, 0);
+        assert!(result.estimate);
+        assert_eq!(
+            result
+                .zero_reasons
+                .iter()
+                .map(|zero| (zero.field, zero.reason))
+                .collect::<Vec<_>>(),
+            [
+                ("deadBytesBound", "empty-store"),
+                ("deadBytesRefined", "empty-store"),
+                ("logicalDiscarded", "no-history"),
+                ("physicalShrink", "none-path"),
+                ("backendReusable", reason),
+                ("keptWaste", "no-waste"),
+                ("peakTempBytes", "none-path"),
+            ]
+        );
+    }
+}
+
 /// §3 decides over the mark's snapshot totals. A publication after the mark
 /// lifts a live Store total; the same retained set then reads as mostly dead
 /// against that later total, so the round must keep the mark's denominator.
@@ -206,10 +243,19 @@ fn a_resumed_rebuild_with_no_relation_delta_explains_no_shrink() {
 fn the_rebuild_decision_uses_the_mark_snapshot_total() {
     // The mark measured 1000 stored with 950 retained: 5% dead, below the
     // threshold, so the round takes `none`.
-    assert!(!takes_rebuild_path(1_000, 950));
+    assert!(!rebuild_pays(1_000, 1_000 - 950));
     // The same retained set against a live total moved to 2000 by a post-mark
     // publication would read as >50% dead and rebuild the Store.
-    assert!(takes_rebuild_path(2_000, 950));
+    assert!(rebuild_pays(2_000, 2_000 - 950));
     // The round passes the mark's 1000, so the decision stays `none`.
-    assert!(!takes_rebuild_path(1_000, 950));
+    assert!(!rebuild_pays(1_000, 1_000 - 950));
+}
+
+#[test]
+fn the_shared_threshold_requires_a_nonempty_store_and_at_least_a_tenth() {
+    assert!(!rebuild_pays(0, 0));
+    assert!(!rebuild_pays(0, 1));
+    assert!(!rebuild_pays(1_001, 100));
+    assert!(rebuild_pays(1_000, 100));
+    assert!(rebuild_pays(u64::MAX, u64::MAX));
 }

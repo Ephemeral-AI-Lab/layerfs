@@ -45,6 +45,17 @@ History SQL is written once as SQLite text and runs on PostgreSQL unchanged
 except the statements PostgreSQL replaces
 ([`statements.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/history/statements.rs)).
 
+## Compaction decisions and reports
+
+Both databases use [the same threshold and receipt](../../../../engine/crates/layerfs-persistence/src/gc/compact.rs).
+A nonempty Store rebuilds when reclaimable bytes reach 10% of the bytes stored
+at the mark. SQLite includes all dead records in retained packs. PostgreSQL
+includes only those records it can repack. On a fresh run, both report wholly dead
+pack bytes as the bound and refined totals. When PostgreSQL resumes cleanup,
+the saved totals also include the bytes reclaimed by repacking retained packs.
+SQLite reports the value of its free pages. PostgreSQL reports zero reusable bytes with `postgresql-in-place`.
+A resumed run uses the same receipt builder as a new run.
+
 ## What it does
 
 | Behaviour | Detail | Source |
