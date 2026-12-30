@@ -135,10 +135,19 @@ pub fn join(state: &SandboxState, token: WorkspaceToken, deadline: Instant) -> O
             Err(error) if error.code == "Busy" => {}
             Err(error) => return Err(error),
             Ok(None) => {
+                // A receipt removed after its cleanup finished names a
+                // departed Workspace; only an owner cancelled before its
+                // cleanup finishes leaves live JSON behind with no answer.
+                if !discovery::workspace_file(state, token)
+                    .try_exists()
+                    .unwrap_or(true)
+                {
+                    return Err(refused("NotMounted", "Workspace already unmounted"));
+                }
                 return Err(refused(
                     "Unknown",
                     "unmount ended without a terminal receipt",
-                ))
+                ));
             }
         }
         let left = deadline.saturating_duration_since(Instant::now());

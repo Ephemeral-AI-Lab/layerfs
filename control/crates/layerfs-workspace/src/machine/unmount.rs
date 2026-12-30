@@ -315,6 +315,7 @@ fn unmount_inner(
         if let Err(error) = cleanup.and(saved) {
             return unmount_guard::cleanup_failure(outcome, error);
         }
+        unmount_guard::forget_finished(&state, token);
     }
     outcome
 }

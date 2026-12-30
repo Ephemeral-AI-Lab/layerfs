@@ -652,6 +652,14 @@ to protect dirty work or to refuse a running command. To preserve changes,
 quiesce writers and check the Commit result before calling unmount.
 If cleanup is held, repeat unmount with the original Workspace ID. Only
 a confirmed Store refusal permits resuming the release of its mount intent.
+Once detach, Store release and Control cleanup have all finished and no
+dispatched Commit's outcome is unknown, the completed answer is neither
+saved nor replayed: a repeat by the original Workspace ID returns
+`NotMounted` and never touches a replacement at the same path. Evidence for
+a held Store release, unfinished Control cleanup or an unknown Commit is
+kept for recovery, until `prune` or later cleanup reclaims it.
+A caller restricted to a folder scope is refused out of scope: workspace for
+an ID with no live record, as for any unmounted Workspace.
 A replacement with the old name is a different Workspace.
 
 Do not run unmount from an unconditional cleanup handler if losing edits

@@ -19,6 +19,14 @@
 //!   one this version does not take. Every reader keeps answering version-0
 //!   records exactly as before.
 //!
+//! Once detach, Store release and Control cleanup have all finished,
+//! the completed answer is not saved or replayed: [`forget_finished`]
+//! removes the finished receipt and its `.unmount-lock` file, as `prune`
+//! does, and a repeat finds no receipt and answers `NotMounted`.
+//!
+//! Evidence is kept while a Store release is `Held`, cleanup is unfinished,
+//! or a dispatched Commit's outcome is still `unknown`.
+//!
 //! A published `Retained` result keeps the daemon's refusal detail. Where
 //! that detail says a forced abort was written and its detach refused
 //! `Busy` at `Detach`, the record is [`retryable`]: a later unmount
@@ -104,7 +112,43 @@ pub struct Attempt {
     /// effect of its own (see [`cancel`]).
     prior: Option<SdkValue>,
 }
+/// Detach, Store release and Control cleanup have all finished, and no
+/// dispatched Commit's outcome is still unknown. A receipt without `answer`
+/// came from `terminal` after a lost reply (Commit outcome unknown).
+fn finished(value: &SdkValue) -> bool {
+    if value.get_text("state") != Some("Unmounted")
+        || value.get("controlCleanup") != Some(&SdkValue::Bool(false))
+    {
+        return false;
+    }
+    let Some(answer) = value.get("answer") else {
+        return false;
+    };
+    answer.get_text("cleanup") != Some("Held") && answer.get_text("commit") != Some("unknown")
+}
+
+/// Stop keeping a finished receipt and its lock once detach, Store release
+/// and Control cleanup have all finished. The caller holds this receipt's
+/// exclusive lease and has already unlinked its live record; evidence still
+/// held (pending Store release, unfinished cleanup or an unknown Commit) is
+/// left for its recovery or `prune`.
+pub fn forget_finished(state: &SandboxState, token: WorkspaceToken) {
+    let file = record(state, token);
+    if !matches!(observed(&file), Ok(Some(ref value)) if finished(value)) {
+        return;
+    }
+    if std::fs::remove_file(&file).is_ok() {
+        // Receipt first, then its lock, as `prune` removes them: `open_lease`
+        // only recreates a missing lock while a receipt exists. A failed
+        // unlink leaves the receipt and its lock for `prune`.
+        let _ = std::fs::remove_file(file.with_extension("unmount-lock"));
+    }
+}
+
 pub fn repeat(value: &SdkValue) -> Outcome {
+    if finished(value) {
+        return Err(refused("NotMounted", "Workspace already unmounted"));
+    }
     if value.get_text("state") == Some("Unmounted") {
         let mut answer = value.get("answer").cloned().unwrap_or_else(|| {
             // Missing proves departure only. A lost reply says nothing
@@ -388,6 +432,7 @@ pub fn recover_terminal(
         record_cleanup(&file, Some(&error))?;
         return Err(error);
     }
+    forget_finished(state, token);
     Ok(())
 }
 /// Remove the `workspace/<id>.json` of a terminal record, moving the folder's
