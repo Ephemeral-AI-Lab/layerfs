@@ -56,8 +56,11 @@ In this order. Finding problems comes first; paperwork comes last.
 
 The author answers every finding: fixed (name the commit), or not changed
 and why. The [class](classify.md#what-happens-to-it) decides whether "not
-changed" is possible, and the reviewer keeps the class. A fix is a change: the final checks run again, the
-evidence is made again, and the new commit is reviewed.
+changed" is possible, and the reviewer keeps the class. After a fix, run the
+[checks it reaches](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/develop/test-speed.md#what-holds-a-merge)
+again and make the evidence again. The same reviewer then reads only the
+difference and names the new head. Collect every reviewer's findings first, and
+fix them in one round.
 
 ## The report
 

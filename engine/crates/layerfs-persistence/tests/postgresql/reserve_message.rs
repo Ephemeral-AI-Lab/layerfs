@@ -20,9 +20,7 @@ use crate::support;
 use layerfs_history::*;
 use layerfs_persistence::{PostgresHandles, PostgresSelection, SqlWork};
 use std::time::{Duration, Instant};
-use support::pg::fault_proxy::{
-    assert_reached, flight, steps, this_turn, Fault, FaultProxy, Window,
-};
+use support::pg::fault_proxy::{assert_reached, flight, steps, Fault, FaultProxy, Take, Window};
 use support::pg::{url, Schema};
 use support::root;
 
@@ -180,7 +178,7 @@ fn sweep(tag: &str, fault: Fault) {
     let (answer, before, after, clean) = sample(&schema, &proxy, &proxied, None);
     assert_eq!((answer, before, after), (Ok((1, 4)), 0, 4));
     eprintln!("reserve_clean_messages {}", flight(&clean.log));
-    for at in this_turn(tag, steps(&clean.log, fault)) {
+    for at in Take::Whole.of(tag, steps(&clean.log, fault)) {
         let (answer, before, after, run) = sample(&schema, &proxy, &proxied, Some((at, fault)));
         assert_reached(&clean.log, &run.log, at, "the reservation");
         eprintln!("reserve {fault:?} at {at}: {answer:?}, highwater {before} -> {after}");
@@ -228,7 +226,7 @@ fn prepare_sweep(tag: &str, fault: Fault) {
     drop(handles);
     eprintln!("prepare_clean_messages {}", flight(&clean));
     let mut next = 1;
-    for at in this_turn(tag, steps(&clean, fault)) {
+    for at in Take::Whole.of(tag, steps(&clean, fault)) {
         let handles = open();
         let connections = proxy.pids().len();
         proxy.arm(Some((at, fault)));

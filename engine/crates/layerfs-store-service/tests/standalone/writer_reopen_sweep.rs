@@ -1,6 +1,7 @@
 //! A second fault at each message during writer reopen. An unknown result
 //! breaks only the submitting mount. Observe the final chain independently
 //! after backend settlement, and submit any missing input on a fresh mount.
+//! With every step a sweep takes close to the limit of one test: it is two.
 #[path = "../support/verify/adversary.rs"]
 #[allow(dead_code)]
 mod adversary;
@@ -12,12 +13,12 @@ mod fault_proxy;
 mod testerwr;
 
 use adversary::{assert_linear, commit, verdict, write, Node, Verdict};
-use fault_proxy::{this_turn, Fault};
+use fault_proxy::{take::part, Fault, Take};
 use layerfs_history::CommitId;
 use layerfs_store_service::store::CommitError;
 use testerwr::*;
 
-fn sweep(tag: &str, fault: Fault) {
+fn sweep(tag: &str, fault: Fault, half: usize) {
     let Some(rig) = rig(tag) else {
         return;
     };
@@ -76,7 +77,7 @@ fn sweep(tag: &str, fault: Fault) {
 
     let mut states = std::collections::BTreeMap::<String, u64>::new();
     let mut early = 0;
-    let steps = this_turn(tag, 0..n);
+    let steps = Take::Listed.of(tag, part(half, 0..n));
     for &step in &steps {
         let label = format!("{tag} step {step}");
         let (old, _, backend) = lose_commit_backend(&rig, &lost, lost_branch, &format!("/l{step}"));
@@ -245,11 +246,21 @@ fn sweep(tag: &str, fault: Fault) {
 }
 
 #[test]
-fn a_drop_at_every_message_of_a_reopen_and_its_commit() {
-    sweep("wr_sweep_drop", Fault::Drop);
+fn a_drop_at_every_message_of_a_reopen_and_its_commit_part_1() {
+    sweep("wr_sweep_drop_1", Fault::Drop, 1);
 }
 
 #[test]
-fn a_kill_at_every_message_of_a_reopen_and_its_commit() {
-    sweep("wr_sweep_kill", Fault::HoldKill);
+fn a_drop_at_every_message_of_a_reopen_and_its_commit_part_2() {
+    sweep("wr_sweep_drop_2", Fault::Drop, 2);
+}
+
+#[test]
+fn a_kill_at_every_message_of_a_reopen_and_its_commit_part_1() {
+    sweep("wr_sweep_kill_1", Fault::HoldKill, 1);
+}
+
+#[test]
+fn a_kill_at_every_message_of_a_reopen_and_its_commit_part_2() {
+    sweep("wr_sweep_kill_2", Fault::HoldKill, 2);
 }

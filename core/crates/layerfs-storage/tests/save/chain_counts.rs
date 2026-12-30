@@ -4,6 +4,7 @@
 use crate::chain_count_script::{
     climb, each, emptied, evicted, made_again, none, random, randoms, Alone, DEEP, KINDS, TABLED,
 };
+use crate::take::Take;
 use crate::unsettled_bases::empty;
 
 /// With `peers`, captured waves are in flight while the Save goes on.
@@ -26,23 +27,24 @@ fn a_save_made_again_counts_as_stored() {
 /// Every place of a walk, in two halves for each role: these are the longest.
 mod a_table_emptied_within_a_walk {
     use super::*;
-    macro_rules! emptied_at { ($($name:ident: $role:expr, $places:expr;)*) => { $(#[test]
+    macro_rules! emptied_at { ($($name:ident: $role:expr, $places:expr, $take:expr;)*) => { $(#[test]
     fn $name() {
-        none(emptied(alone(true), TABLED[$role], $places));
+        none(emptied(alone(true), TABLED[$role], $places, $take));
     })* } }
     emptied_at! {
-        files_1: 0, 0..9;
-        files_2: 0, 9..18;
-        chunks_1: 1, 0..9;
-        chunks_2: 1, 9..18;
-        leaves_1: 2, 0..9;
-        leaves_2: 2, 9..18;
+        files_1: 0, 0..9, Take::Whole;
+        files_2: 0, 9..18, Take::Whole;
+        chunks_1: 1, 0..9, Take::Whole;
+        chunks_2: 1, 9..18, Take::Whole;
+        leaves_1: 2, 0..9, Take::Listed;
+        leaves_2: 2, 9..18, Take::Listed;
     }
 }
 #[test]
 fn a_memo_smaller_than_the_chains_counts_as_stored() {
     none(
-        crate::turn::this_turn("evicted", 4..DEEP)
+        Take::Whole
+            .of("evicted", 4..DEEP)
             .into_iter()
             .flat_map(|kind| evicted(alone(true), kind))
             .collect(),
@@ -50,7 +52,7 @@ fn a_memo_smaller_than_the_chains_counts_as_stored() {
 }
 #[test]
 fn random_histories_count_as_stored() {
-    randoms("memory", 0..24, |seed| {
+    randoms("memory", 0..24, Take::Whole, |seed| {
         random(alone(seed % 2 == 0), seed, None)
     });
 }

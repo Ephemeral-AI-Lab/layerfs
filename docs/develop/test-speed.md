@@ -82,25 +82,49 @@ listing or a caller that is served in the end is a right answer, not speed. It c
 that would notice lost, changed or wrong data is never a load test,** however heavy
 it is. Neither is a flaky test: it gets [one fix, then it goes](#what-holds-a-merge).
 
-**Long tests take turns** (owner, 2026-12-26). In a default run a fault sweep breaks
-a fifth of its steps, a size or chain test takes a fifth of its cases, and a family
-of tests that repeat one check runs a fifth of them; five turns take every case.
-`LAYERFS_TEST_TURN` names the turn, `1` to `5`; without it the day does, so name the
-next one yourself for a second run on one day. A test prints its turn, so a failure
-is repeated with that value. A bug that shows at one step alone can take five runs
-to show: **before a merge that changes Commit, publication, storage, upgrade or
-removal, run all five turns.** `all` takes every case in one run, for one test at a
-time: a long sweep then passes the 120 s ceiling.
+**How many run at once** comes from the machine: the smallest of the CPUs the run may use, what
+the free memory holds, and 8. Both count a container's own limits (cgroup v2). It is chosen once and
+printed with the reason; `--jobs N` overrides it. A new test also waits while less than 1 GiB
+is free and others run. For one test it counts 0.7 GiB, an upper bound from a run that peaked
+at 1,440 MiB with two; the 0.75 GiB it leaves free, the 8 and the 1 GiB are estimates. What
+other programs use of the CPUs is not counted: beside one, give `--jobs`.
 
-The Commit model checks one SQLite seed in the quick tier, when the change reaches
-it. Its original eight seeds share a Store, so each turn of a default run replays
-the first 2, 3, 4, 6 or 8 seeds in order. Starting in the middle can change a root. Use
-`LAYERFS_TEST_TURN=all` to check all 120 saved roots on both backends. The move
-and merge cases use fresh Stores and can rotate independently.
+**A few run alone,** after the others: those in `ALONE` of `tools/run_tests.py`, which change
+something for the whole container, as the kernel's cache or the firewall. A test that is slow
+or has a time limit is not one of them. A test that newly asks the kernel to drop its cache
+fails the tool tests until it is named there.
+
+**Long tests take a fixed list of their steps** (owner, 2026-12-30). A fault sweep
+breaks a Commit at each of its messages; other tests repeat one check for many sizes
+or seeds. The source of each says which steps a run takes
+([`take.rs`](../../core/crates/layerfs-storage/tests/support/take.rs)):
+
+| In the source | A default run takes | For |
+| --- | --- | --- |
+| `Take::Whole` | every step | a test that takes up to about 15 s so, or whose cases were picked by hand, such as the sizes at a limit |
+| `Take::Listed` | the first step, every fifth after it, and the last | a longer one |
+
+The same code always takes the same steps: no number, date or measured time chooses. A
+listed test prints how many it left out, and the end of the run adds them up.
+**`--all-steps` takes every one, in one run:**
+
+```bash
+python3 tools/test_container.py default --all-steps   # or run_tests.py, and the same with --mount
+LAYERFS_TEST_ALL_STEPS=1 <test program> <test>        # one test by hand
+```
+
+**Every change needs the plain default run and no more,** also one to merge, Commit,
+publish, storage, upgrade or removal (owner, 2026-12-30). The price: a fault that shows
+only at a step outside the list passes every default run. `--all-steps` finds it, and
+nothing runs that by itself yet. It is there for whoever wants it, and never a condition.
+
+A sweep that comes near 120 s with every step is two tests, each with one `part` of the
+steps. The Commit model has no list: its eight seeds share a Store, and leaving one out
+changes the roots of those after it, so every default run takes them all.
 
 A quick run that passes does not clear a change to those parts: of five faults
 planted in Commit (2026-12-26), the quick tests of the whole workspace found three,
-every turn of the slow ones a fourth, and only some turns the fifth. Of two more
+the slow ones a fourth, and the fifth showed only at some steps of a sweep. Of two more
 (2026-12-28), quick caught a Commit whose lost answer was read as success, and
 missed names listed in the wrong order during a Commit: only the tests that mount
 found that one. **So a default run is both commands, without and with `--mount`,** or

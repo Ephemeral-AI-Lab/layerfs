@@ -32,7 +32,7 @@ mod adversary;
 mod sizes;
 
 use adversary::{Kind, Op};
-use sizes::{run, seed_files, seed_path, spread, tiny, Cell, Stores};
+use sizes::{run, seed_files, seed_path, spread, tiny, Cell, Stores, Take};
 
 fn rewrite(cell: usize, count: usize, seeded: usize) -> Vec<Op> {
     spread(count, seeded)
@@ -67,6 +67,7 @@ fn spread_rewrites_sqlite() {
         &seed_files(8_000),
         &cells,
         Stores::Shared,
+        Take::Whole,
     );
 }
 
@@ -79,6 +80,7 @@ fn spread_rewrites_postgresql() {
         &seed_files(8_000),
         &cells,
         Stores::Shared,
+        Take::Whole,
     );
 }
 
@@ -96,5 +98,6 @@ fn spread_rewrites_over_20000_files_sqlite() {
         &seed_files(20_000),
         &cells,
         Stores::Shared,
+        Take::Whole,
     );
 }

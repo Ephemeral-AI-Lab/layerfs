@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import sys
 import tempfile
@@ -177,8 +178,7 @@ class SelectionAgainstTheTree(unittest.TestCase):
         default = ci_tests.filter_for("default", self.meta)
         self.assertTrue(default.startswith("not ("))
         self.assertIn("binary_id(layerfs-daemon::mounted)", default)
-        slow = ci_tests.slow_tests(self.meta)
-        self.assertEqual(default.count("test(="), len(slow) - len(ci_tests.due(slow, ci_tests.turn())))
+        self.assertNotIn("test(=", default)
         quick = ci_tests.filter_for("quick", self.meta, ["control/crates/layerfs-store/src/lib.rs"])
         self.assertTrue(quick.startswith("((package(=layerfs-store)) & not ("))
         self.assertTrue(quick.endswith(ci_tests.tests_filter(ci_tests.BASIC)))
@@ -187,18 +187,24 @@ class SelectionAgainstTheTree(unittest.TestCase):
         # One argument of a Linux command holds 128 KiB.
         self.assertLess(max(map(len, (default, quick, load))), 120_000)
 
-    def test_the_turns_together_take_every_slow_test(self):
-        slow = ci_tests.slow_tests(self.meta)
-        turns = [ci_tests.due(slow, turn) for turn in range(ci_tests.TURNS)]
-        self.assertEqual(sorted(set().union(*turns)), slow)
-        self.assertEqual(ci_tests.due(slow, None), slow)
-        modules = {(key[0], key[1], key[2].split("::")[0]) for key in slow}
-        self.assertFalse(ci_tests.TURNED - modules, "a turned module has no slow test")
-        for turn in turns:
-            left = {(key[0], key[1], key[2].split("::")[0]) for key in slow if key not in turn}
-            self.assertFalse(left - ci_tests.TURNED)
-        helper = ci_tests.ROOT / "core/crates/layerfs-storage/tests/support/turn.rs"
-        self.assertIn(f"pub const TURNS: usize = {ci_tests.TURNS};", helper.read_text())
+    def test_a_default_run_takes_every_test_but_the_load_tests_whatever_the_day(self):
+        load, default = set(ci_tests.load_tests(self.meta)), ci_tests.picked("default", self.meta)[1]
+        self.assertTrue(all(default(key) for key in ci_tests.recorded()))
+        self.assertFalse(any(default(key) for key in load))
+
+    def test_a_switch_of_the_environment_is_refused_not_ignored(self):
+        with mock.patch.dict("os.environ"):
+            os.environ.pop("LAYERFS_TEST_TURN", None)
+            os.environ.pop(ci_tests.ALL_STEPS, None)
+            ci_tests.refuse_old_switches()
+            for name in ("LAYERFS_TEST_TURN", ci_tests.ALL_STEPS):
+                with mock.patch.dict("os.environ", {name: "1"}), self.assertRaisesRegex(SystemExit, f"{name} .*--all-steps"):
+                    ci_tests.refuse_old_switches()
+
+    def test_the_sweeps_read_the_switch_and_nothing_that_changes(self):
+        helper = (ci_tests.ROOT / "core/crates/layerfs-storage/tests/support/take.rs").read_text()
+        self.assertEqual(set(re.findall(r'env::var\w*\("(\w+)"', helper)), {ci_tests.ALL_STEPS})
+        self.assertNotIn("std::time", helper)
 
     def test_a_filter_names_a_binary_once_and_unit_tests_by_package(self):
         keys = [("p", "b", "m::x"), ("p", "b", "m::a"), ("p", "-", "u")]

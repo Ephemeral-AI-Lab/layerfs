@@ -83,7 +83,7 @@ review it. Start a fresh session.
    |
    +-- S1, S2 or S3, by this change --> fixed, with a test --> review again
    +-- S1 or S2, only suspected ------> try it: seen, or ruled out
-   +-- already on main, seen there ---> its own issue, before the merge
+   +-- already on main, seen there ---> its own issue; the merge goes on
    +-- about security ----------------> never in public, only privately
    +-- S4 ----------------------------> the author decides
    |

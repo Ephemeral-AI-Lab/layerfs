@@ -4,9 +4,9 @@ its tests (docs/develop/test-speed.md, owner, 2026-12-28).
 
   quick    after each edit: the tests of the parts that changed, each under
            `SLOW_SECONDS`, and the few of `BASIC` that look at the whole product
-  default  once before a merge: every test but the load tests. Of the slow ones
-           (tools/test_seconds.tsv) the modules in `TURNED`, and the steps, sizes
-           and seeds inside the sweeps, take turns (`LAYERFS_TEST_TURN`)
+  default  once before a merge: every test but the load tests. The long ones that
+           repeat one check take a fixed list of their steps, sizes or seeds;
+           `run_tests.py default --all-steps` takes every one
   load     off by default, before a release: the tests marked
            `#[ignore = "load: ..."]`, which need heavy load or a fast machine.
            A test that would notice lost or wrong data is never one of them
@@ -48,7 +48,6 @@ import os
 import re
 import subprocess
 import sys
-import time
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -139,43 +138,18 @@ BASIC = {
 }
 
 
-# How many turns take every case, as `TURNS` in the tests' own helper
-# (core/crates/layerfs-storage/tests/support/turn.rs, which says why).
-TURNS = 5
-# Modules whose slow tests are one check on many states or random orders: a
-# default run takes a turn of their tests, the next run the next.
-TURNED = {
-    ("layerfs-persistence", "postgresql", "stale_lists"),
-    ("layerfs-persistence", "postgresql", "random_races"),
-    ("layerfs-storage", "save", "random_races"),
-    ("layerfs-store-service", "ids", "interleavings"),
-    ("layerfs-store-service", "postgresql", "interleave"),
-}
+# What a test program reads: 1 takes every step of the tests that take a fixed list of
+# theirs (core/crates/layerfs-storage/tests/support/take.rs, which says why).
+ALL_STEPS = "LAYERFS_TEST_ALL_STEPS"
 
 
-def turn():
-    """The turn of this run, from 0, or None for every case: what
-    `LAYERFS_TEST_TURN` names (1 to 5, or `all`), else the day's, as in the tests."""
-    named = os.environ.get("LAYERFS_TEST_TURN")
-    if named is None:
-        return int(time.time()) // 86_400 % TURNS
-    if named == "all":
-        return None
-    if named not in {str(turn + 1) for turn in range(TURNS)}:
-        raise SystemExit(f"LAYERFS_TEST_TURN={named}: 1 to {TURNS} or all")
-    return int(named) - 1
-
-
-def due(tests, now):
-    """`tests` without those of a `TURNED` module that are not due in turn `now`."""
-    families = {}
-    for key in sorted(tests):
-        families.setdefault((key[0], key[1], key[2].split("::")[0]), []).append(key)
-    kept = []
-    for family, keys in families.items():
-        every = min(len(keys), TURNS) if family in TURNED else 1
-        kept += [key for at, key in enumerate(keys) if now is None or at % every == now % every]
-    return sorted(kept)
+def refuse_old_switches():
+    """The commands take `--all-steps` and nothing from the environment: a script that
+    still asks for a turn, or sets the variable of one program, must not think it got it."""
+    if "LAYERFS_TEST_TURN" in os.environ:
+        raise SystemExit("LAYERFS_TEST_TURN is gone: tests take no turns. Unset it; `--all-steps` takes every step, in one run")
+    if ALL_STEPS in os.environ:
+        raise SystemExit(f"{ALL_STEPS} is for one test program run by hand. Unset it; here it is `--all-steps`")
 
 
 def recorded():
@@ -486,8 +460,7 @@ def picked(tier, meta, change=None):
     if tier == "load":
         return sorted({key[:2] for key in load}), lambda key: key in load
     if tier == "default":
-        later = slow - set(due(slow, turn()))
-        return None, lambda key: key not in load and key not in later
+        return None, lambda key: key not in load
     if tier != "quick":
         raise SystemExit(f"unknown tier {tier!r}: quick, default or load")
     names = {key[:2] for key in BASIC}
@@ -547,18 +520,16 @@ def tests_filter(keys):
 
 def filter_for(tier, meta, paths=()):
     mount = ids(mount_targets(meta))
-    slow = slow_tests(meta)
     if tier == "load":
         return f"({tests_filter(load_tests(meta))}) & not ({mount})"
     if tier == "default":
-        later = sorted(set(slow) - set(due(slow, turn())))
-        return f"not ({mount}{' | ' + tests_filter(later) if later else ''})"
+        return f"not ({mount})"
     if tier != "quick":
         raise SystemExit(f"unknown tier {tier!r}: quick, default or load")
     change = Change(paths, meta)
     parts = [f"package(={name})" for name in sorted(change.packages)] + [ident(key) for key in sorted(change.programs)]
     parts = ["all()"] if change.everything else parts or ["none()"]
-    return f"(({' | '.join(parts)}) & not ({mount} | {tests_filter(slow)})) | {tests_filter(BASIC)}"
+    return f"(({' | '.join(parts)}) & not ({mount} | {tests_filter(slow_tests(meta))})) | {tests_filter(BASIC)}"
 
 
 def record(junit):

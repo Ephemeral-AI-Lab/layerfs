@@ -117,7 +117,7 @@ class Commands(unittest.TestCase):
             said = next((answers[word] for word in words if word in answers), "172.0.0.9\n")
             return mock.Mock(returncode=code if "tools/run_tests.py" in words else 0, stdout=said)
 
-        with mock.patch.object(container.subprocess, "run", run), mock.patch.dict(os.environ, LAYERFS_TEST_TURN="3"):
+        with mock.patch.object(container.subprocess, "run", run):
             answer = call()
         return lines, answer
 
@@ -156,12 +156,15 @@ class Commands(unittest.TestCase):
             ran = next(line for line in lines if "tools/run_tests.py" in line)
             self.assertIn(f"-u {user} ", ran)
             self.assertEqual("LAYERFS_TEST_NETWORK_ALONE=1" in ran, mount)
-            self.assertIn("LAYERFS_TEST_TURN=3 ", ran)
             self.assertTrue(ran.endswith("quick --jobs 2" + (" --mount" if mount else "") + " --changed -"), ran)
             self.assertIn(" psql ", lines[0])
             self.assertEqual(answer, code)
         lines, _ = self.given(lambda: container.half("one", "host=x", "default", None, False, "a.rs", True))
         self.assertTrue(lines[-1].endswith("default --fault --changed -"), lines[-1])
+        lines, _ = self.given(lambda: container.half("one", "host=x", "default", None, False, None, all_steps=True))
+        self.assertTrue(lines[-1].endswith("default --all-steps"), lines[-1])
+        lines, _ = self.given(lambda: container.half("one", "host=x", "default", None, True, "a.rs", True, True))
+        self.assertTrue(lines[-1].endswith("default --mount --fault --all-steps --changed -"), lines[-1])
 
 
 class Main(unittest.TestCase):
@@ -185,7 +188,7 @@ class Main(unittest.TestCase):
         fakes = {"start": "url", "fill": None, "half": None, "remove": None, "locked": os.open(folder.name, os.O_RDONLY)}
         with mock.patch.multiple(container, **{name: call(name, answer) for name, answer in fakes.items()}):
             git = mock.patch("run_tests.changed_files", side_effect=[changed])
-            with mock.patch("builtins.print") as said, mock.patch.dict(os.environ, LAYERFS_TEST_TURN="3"), git:
+            with mock.patch("builtins.print") as said, git:
                 try:
                     answer = container.main([*given])
                 except SystemExit as stopped:
@@ -195,7 +198,7 @@ class Main(unittest.TestCase):
 
     def test_both_halves_run_and_everything_is_removed(self):
         halves = [
-            ("half", "layerfs-test", "url", "default", 2, mount, "a.rs" if fault else None, fault)
+            ("half", "layerfs-test", "url", "default", 2, mount, "a.rs" if fault else None, fault, False)
             for fault in (False, True)
             for mount in (False, True)
         ]
@@ -203,11 +206,21 @@ class Main(unittest.TestCase):
         name = "layerfs-test"
         self.assertEqual(calls, [("locked", name), ("start", name), ("fill", name), *halves, ("remove", name)])
         self.assertEqual(answer, 0)
-        self.assertIn("LAYERFS_TEST_TURN=3", self.said)
+
+    def test_every_step_is_asked_of_each_part_and_said_with_the_verdict(self):
+        calls, _ = self.ran("default", "--all-steps")
+        self.assertEqual([call[-1] for call in calls if call[0] == "half"], [True] * 4)
+        self.assertTrue(self.said.endswith("\ndefault --all-steps: PASS"), self.said)
+
+    def test_a_turn_is_refused_before_anything_starts(self):
+        with mock.patch.dict(os.environ, LAYERFS_TEST_TURN="all"):
+            calls, answer = self.ran("default")
+        self.assertEqual(calls, [])
+        self.assertIn("LAYERFS_TEST_TURN is gone", answer)
 
     def test_what_changed_is_unknown_so_the_fault_switches_run(self):
         calls, _ = self.ran("default", changed=SystemExit("no git"))
-        self.assertEqual([call[6:] for call in calls if call[0] == "half"], [(None, False)] * 2 + [(None, True)] * 2)
+        self.assertEqual([call[6:8] for call in calls if call[0] == "half"], [(None, False)] * 2 + [(None, True)] * 2)
 
     def test_the_worst_part_is_the_verdict(self):
         for codes, worst, says in (((1, 0, 2, 0), 1, "FAIL"), ((0, 2, 0, 0), 2, "INCOMPLETE"), ((0, 137, 0, 0), 1, "FAIL")):
@@ -225,7 +238,7 @@ class Main(unittest.TestCase):
     def test_a_name_is_always_one_of_its_own(self):
         calls, _ = self.ran("default", "--mount", "--name", "lab")
         self.assertEqual({call[1] for call in calls}, {"layerfs-test_lab"})
-        self.assertEqual([call[5:] for call in calls if call[0] == "half"], [(True, None, False), (True, "a.rs", True)])
+        self.assertEqual([call[5:8] for call in calls if call[0] == "half"], [(True, None, False), (True, "a.rs", True)])
         self.assertIn("\ndefault --mount: PASS", self.said)
         for wrong in (["--name", "a_b"], ["--name", "a b"], ["--show"], ["--record", "x"], ["--jobs", "65"]):
             with mock.patch("sys.stderr"):

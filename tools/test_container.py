@@ -3,6 +3,8 @@
 
   test_container.py default              before a merge: without mounts, with mounts, and
                                          the fault switches when the change reaches them
+  test_container.py default --all-steps  the same with every step of the long tests; no
+                                         merge asks for it
   test_container.py quick                after an edit
   test_container.py default --mount      only the tests that mount
   test_container.py load --jobs 2
@@ -221,16 +223,16 @@ def build_jobs(meminfo):
     return max(1, min(os.cpu_count() or 1, free // 2_000_000))
 
 
-def half(name, url, tier, jobs, mount, changed, fault=False):
+def half(name, url, tier, jobs, mount, changed, fault=False, all_steps=False):
     """One run of the runner: as an ordinary user, or as root for the tests that mount."""
     sql(name, "postgres", [f"drop database if exists lfs_test_{n} with (force);\ncreate database lfs_test_{n};" for n in range(64)])
     words = ["exec", "-i", "-u", "0:0" if mount else USER, "-e", f"LAYERFS_TEST_POSTGRES_URL={url}", "-e", "LAYERFS_TEST_EXPECT_AMCHECK=1"]
     # one test closes the firewall for a moment: this one is the container's own
     words += ["-e", "LAYERFS_TEST_NETWORK_ALONE=1"] if mount else []
-    words += ["-e", f"LAYERFS_TEST_TURN={os.environ['LAYERFS_TEST_TURN']}"]
     words += ["-e", f"CARGO_BUILD_JOBS={os.environ.get('CARGO_BUILD_JOBS') or build_jobs(said('exec', name, 'cat', '/proc/meminfo'))}"]
     words += [name, "python3", "-B", "tools/run_tests.py", tier]
     words += [*(["--jobs", str(jobs)] if jobs else []), *(["--mount"] if mount else []), *(["--fault"] if fault else [])]
+    words += ["--all-steps"] if all_steps else []
     words += [] if changed is None else ["--changed", "-"]
     return subprocess.run(["docker", *words], input=changed or "", text=True).returncode
 
@@ -265,7 +267,8 @@ def main(given=None):
     parser.add_argument("--name", default="")
     parser.add_argument("--keep", action="store_true")
     parser.add_argument("--mount", action="store_true", help="only the tests that mount FUSE")
-    parser.add_argument("--jobs", type=int, help="tests at once")
+    parser.add_argument("--all-steps", action="store_true", help="every step of the long tests, not their fixed lists")
+    parser.add_argument("--jobs", type=int, help="tests at once, instead of what fits in the container")
     parser.add_argument("--changed", metavar="FILE", help="quick: a list of the changed files, `-` for stdin")
     args = parser.parse_args(given)
     if not re.fullmatch("[a-z0-9-]*", args.name):
@@ -278,6 +281,7 @@ def main(given=None):
 
     import run_tests
 
+    ci_tests.refuse_old_switches()
     changed = None
     try:  # git is here, not in the container
         if args.tier != "load":
@@ -286,9 +290,6 @@ def main(given=None):
         if args.tier == "quick":
             raise
         print("git cannot say what changed here: the fault switches run too")
-    # one turn for the whole run, also when the day ends in it
-    turn = ci_tests.turn()
-    os.environ["LAYERFS_TEST_TURN"] = "all" if turn is None else str(turn + 1)
 
     lock = locked(name)
     # each ends in `finally`, not only Ctrl-C; one that is ignored (nohup) stays so
@@ -304,7 +305,7 @@ def main(given=None):
                 print(f"\n== {args.tier}, {title(mount, fault)}", flush=True)
                 # a default run takes every test, whatever changed
                 named = changed if fault or args.tier == "quick" else None
-                codes[mount, fault] = half(name, url, args.tier, args.jobs, mount, named, fault)
+                codes[mount, fault] = half(name, url, args.tier, args.jobs, mount, named, fault, args.all_steps)
     finally:
         for stop in stops:
             signal.signal(stop, signal.SIG_IGN)
@@ -314,10 +315,10 @@ def main(given=None):
             remove(name)
         os.close(lock)
     print()
+    ran = f"{args.tier} --all-steps" if args.all_steps else args.tier
     for (mount, fault), code in codes.items():
-        print(f"{args.tier}, {title(mount, fault)}: {run_tests.VERDICT[worst([code])]}")
-    print(f"the same long tests again: LAYERFS_TEST_TURN={os.environ['LAYERFS_TEST_TURN']}")
-    print(f"{args.tier}{' --mount' if args.mount else ''}: {run_tests.VERDICT[worst(codes.values())]}")
+        print(f"{ran}, {title(mount, fault)}: {run_tests.VERDICT[worst([code])]}")
+    print(f"{ran}{' --mount' if args.mount else ''}: {run_tests.VERDICT[worst(codes.values())]}")
     return worst(codes.values())
 
 
