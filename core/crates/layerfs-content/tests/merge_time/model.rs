@@ -12,12 +12,15 @@ use layerfs_content::merge::{
     merge_roots, stamp_branch_merge, MergeInput, MergeTimeContext, Rules, RulesFrom, WalkSide,
 };
 use layerfs_content::{
-    build_filesystem, construct_bytes, AuthenticatedObjects, ConstructionPolicy, ContentError,
-    ContentResult, DirectoryUpdate, EditRecordApply, EditRecordChange, EditRecordExpected,
-    EditRecordKey, FilesystemInput, FilesystemObjects, FilesystemResources, FinalizedConsumer,
-    FinalizedObject, IndexedEditBacking, InodeUpdate, ObjectId, PathName,
+    apply_edits, build_filesystem, construct_bytes, AuthenticatedObjects, ConstructionPolicy,
+    ContentError, ContentResult, DirectoryUpdate, Edit, EditRecordApply, EditRecordChange,
+    EditRecordExpected, EditRecordKey, EditRequest, FilesystemInput, FilesystemObjects,
+    FilesystemResources, FinalizedConsumer, FinalizedObject, IndexedEditBacking, InodeUpdate,
+    ObjectId, PathName,
 };
 use layerfs_telemetry::timer::Timing;
+
+use crate::edits::{Edits, Parts};
 
 /// Objects in memory, with the reads of each one counted.
 #[derive(Default)]
@@ -25,6 +28,10 @@ pub struct Store {
     objects: RefCell<HashMap<ObjectId, Vec<u8>>>,
     reads: RefCell<HashMap<ObjectId, u64>>,
     total: Cell<u64>,
+    /// Requests answered, whatever each asked for.
+    demands: Cell<u64>,
+    /// Whether the lengths of objects are known without a read of them.
+    pub lengths: Cell<bool>,
     files: RefCell<HashMap<Vec<u8>, ObjectId>>,
 }
 
@@ -39,7 +46,13 @@ impl Store {
         self.total.get()
     }
 
+    /// Requests since the last [`Store::forget_reads`].
+    pub fn demands(&self) -> u64 {
+        self.demands.get()
+    }
+
     pub fn forget_reads(&self) {
+        self.demands.set(0);
         self.reads.borrow_mut().clear();
         self.total.set(0);
     }
@@ -65,10 +78,35 @@ impl Store {
         self.files.borrow_mut().insert(bytes.to_vec(), root);
         root
     }
+
+    /// Another root of the same bytes: ten of them were written by an edit.
+    fn edited(&self, bytes: &[u8]) -> ObjectId {
+        let at = bytes.len() / 2;
+        let short = [&bytes[..at], &bytes[at + 10..]].concat();
+        let mut parts = Parts::new();
+        parts.push(bytes[at..at + 10].to_vec());
+        let edits = Edits::new(short.len() as u64, vec![Edit::insert(at as u64, 10)]);
+        let policy = ConstructionPolicy::frozen_default();
+        let request = EditRequest {
+            root: self.file(&short),
+            edits: &edits.expect("edit"),
+            source: &parts,
+        };
+        let root = Timing::disabled("test.edit", |scope| {
+            let (sink, scope) = (&mut Sink(self), scope.child("edit"));
+            apply_edits(policy, &policy.capacities(), self, request, sink, scope)
+        })
+        .0
+        .expect("edited bytes")
+        .root;
+        assert_ne!(root, self.file(bytes));
+        root
+    }
 }
 
 impl AuthenticatedObjects for Store {
     fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+        self.demands.set(self.demands.get() + 1);
         self.total.set(self.total.get() + ids.len() as u64);
         let objects = self.objects.borrow();
         let mut reads = self.reads.borrow_mut();
@@ -78,6 +116,15 @@ impl AuthenticatedObjects for Store {
                 objects.get(id).cloned().ok_or(ContentError::MissingObject)
             })
             .collect()
+    }
+
+    fn canonical_lengths(&self, ids: &[ObjectId]) -> ContentResult<Option<Vec<usize>>> {
+        if !self.lengths.get() {
+            return Ok(None);
+        }
+        self.demands.set(self.demands.get() + 1);
+        let objects = self.objects.borrow();
+        Ok(ids.iter().map(|id| Some(objects.get(id)?.len())).collect())
     }
 }
 
@@ -164,6 +211,8 @@ pub struct Node {
     pub mtime: (i64, u32),
     pub mode: u32,
     pub root_form: bool,
+    /// The same bytes under another root ([`Store::edited`]).
+    pub edited: bool,
 }
 
 impl Node {
@@ -173,6 +222,7 @@ impl Node {
             mtime: (1_000, 0),
             mode: 0o755,
             root_form: false,
+            edited: false,
         }
     }
 
@@ -182,6 +232,7 @@ impl Node {
             mtime: (mtime, 7),
             mode: 0o644,
             root_form: false,
+            edited: false,
         }
     }
 
@@ -191,6 +242,7 @@ impl Node {
             mtime: (mtime, 0),
             mode: 0o777,
             root_form: false,
+            edited: false,
         }
     }
 
@@ -206,6 +258,7 @@ impl Node {
         let kind = self.kind();
         let content_root = match &self.body {
             Body::Directory => ObjectId::for_bytes(b"branch-time/directory"),
+            Body::File(bytes) if self.edited => store.edited(bytes),
             Body::File(bytes) => store.file(bytes),
             Body::Symlink(target) => emit_symlink(
                 &mut FilesystemObjects::new(store, &mut Sink(store)),

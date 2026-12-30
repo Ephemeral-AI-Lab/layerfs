@@ -7,9 +7,12 @@
 //! skipping each extent both files take from the same chunk at the same
 //! offset, and stops at the first window that differs.
 
+use std::collections::HashMap;
+
 use layerfs_telemetry::timer::{Active, TimingScope};
 
 use crate::error::{ContentError, ContentResult};
+use crate::file::mapping::FILE_STATE_CANONICAL_BYTES;
 use crate::file::{Extent, ExtentCursor, FileView};
 use crate::object::inode_leaf::{InodeKind, InodeValue};
 use crate::object::{AuthenticatedObjects, ObjectId};
@@ -45,56 +48,67 @@ pub fn same_file_bytes_within(
     scope.run(|scope| {
         let a = FileView::open(reader, left, scope.child("compare.open"))?;
         let b = FileView::open(reader, right, scope.child("compare.open"))?;
-        let length = a.logical_len();
-        if length != b.logical_len() || length > limit {
-            return Ok(false);
-        }
-        let sides = Sides {
-            reader,
-            a: &a,
-            b: &b,
-            scope,
-        };
-        let (mut x, mut y) = (a.extents(), b.extents());
-        let (mut p, mut q) = (sides.step(&mut x)?, sides.step(&mut y)?);
-        // `from..at` is read but not yet compared; `at` is where both sides stand.
-        let (mut from, mut at) = (0u64, 0u64);
-        while at < length {
-            let bound = |e: Option<Extent>| {
-                e.map_or(length, |e| {
-                    if e.offset > at {
-                        e.offset
-                    } else {
-                        e.offset + u64::from(e.length)
-                    }
-                })
-            };
-            let end = bound(p).min(bound(q)).min(length);
-            if end <= at {
-                return Err(ContentError::InvalidRecord("file extents out of order"));
-            }
-            let shared = matches!((p, q), (Some(e), Some(f)) if e == f && e.offset == at);
-            if shared {
-                if from < at && !sides.same(from..at)? {
-                    return Ok(false);
-                }
-                from = end;
-            } else if end - from >= WINDOW {
-                if !sides.same(from..end)? {
-                    return Ok(false);
-                }
-                from = end;
-            }
-            at = end;
-            if p.is_some_and(|e| e.offset + u64::from(e.length) <= at) {
-                p = sides.step(&mut x)?;
-            }
-            if q.is_some_and(|e| e.offset + u64::from(e.length) <= at) {
-                q = sides.step(&mut y)?;
-            }
-        }
-        Ok(from >= length || sides.same(from..length)?)
+        same_views(reader, &a, &b, limit, scope)
     })
+}
+
+/// [`same_file_bytes_within`] of two files whose roots are read.
+fn same_views(
+    reader: &dyn AuthenticatedObjects,
+    a: &FileView,
+    b: &FileView,
+    limit: u64,
+    scope: &TimingScope<'_, Active>,
+) -> ContentResult<bool> {
+    let length = a.logical_len();
+    if length != b.logical_len() || length > limit {
+        return Ok(false);
+    }
+    let sides = Sides {
+        reader,
+        a,
+        b,
+        scope,
+    };
+    let (mut x, mut y) = (a.extents(), b.extents());
+    let (mut p, mut q) = (sides.step(&mut x)?, sides.step(&mut y)?);
+    // `from..at` is read but not yet compared; `at` is where both sides stand.
+    let (mut from, mut at) = (0u64, 0u64);
+    while at < length {
+        let bound = |e: Option<Extent>| {
+            e.map_or(length, |e| {
+                if e.offset > at {
+                    e.offset
+                } else {
+                    e.offset + u64::from(e.length)
+                }
+            })
+        };
+        let end = bound(p).min(bound(q)).min(length);
+        if end <= at {
+            return Err(ContentError::InvalidRecord("file extents out of order"));
+        }
+        let shared = matches!((p, q), (Some(e), Some(f)) if e == f && e.offset == at);
+        if shared {
+            if from < at && !sides.same(from..at)? {
+                return Ok(false);
+            }
+            from = end;
+        } else if end - from >= WINDOW {
+            if !sides.same(from..end)? {
+                return Ok(false);
+            }
+            from = end;
+        }
+        at = end;
+        if p.is_some_and(|e| e.offset + u64::from(e.length) <= at) {
+            p = sides.step(&mut x)?;
+        }
+        if q.is_some_and(|e| e.offset + u64::from(e.length) <= at) {
+            q = sides.step(&mut y)?;
+        }
+    }
+    Ok(from >= length || sides.same(from..length)?)
 }
 
 /// Whether two inode values hold the same content: the same kind and root,
@@ -117,6 +131,68 @@ pub fn same_content(
         return Ok(false);
     }
     same_file_bytes_within(reader, left.content_root, right.content_root, limit, scope)
+}
+
+/// Whether each pair of inode values holds the same content, as
+/// [`same_content`] answers without a limit. Two whole-file objects differ
+/// exactly when their roots do, so the Store's recorded lengths, asked once
+/// for all pairs, leave only chunked files to compare; the small states of
+/// those are read together.
+pub(crate) fn same_contents(
+    reader: &dyn AuthenticatedObjects,
+    pairs: &[(InodeValue, InodeValue)],
+    timing: &TimingScope<'_, Active>,
+) -> ContentResult<Vec<bool>> {
+    let mut same = Vec::with_capacity(pairs.len());
+    let mut rewritten = Vec::new();
+    for (index, (old, new)) in pairs.iter().enumerate() {
+        let root = old.content_root == new.content_root;
+        same.push(old.kind == new.kind && root);
+        if !root && [old.kind, new.kind] == [InodeKind::RegularFile; 2] {
+            rewritten.push((index, [old.content_root, new.content_root]));
+        }
+    }
+    if rewritten.is_empty() {
+        return Ok(same);
+    }
+    let roots: Vec<ObjectId> = rewritten.iter().flat_map(|(_, roots)| *roots).collect();
+    let Some(lengths) = reader.canonical_lengths(&roots)? else {
+        for (index, [old, new]) in rewritten {
+            same[index] = same_file_bytes(reader, old, new, timing.child("bytes"))?;
+        }
+        return Ok(same);
+    };
+    let chunked = |pair: &[usize]| pair.contains(&FILE_STATE_CANONICAL_BYTES);
+    rewritten = (rewritten.into_iter().zip(lengths.chunks(2)))
+        .filter_map(|(file, pair)| chunked(pair).then_some(file))
+        .collect();
+    let mut states: Vec<ObjectId> = (roots.into_iter().zip(lengths))
+        .filter_map(|(root, length)| (length == FILE_STATE_CANONICAL_BYTES).then_some(root))
+        .collect();
+    states.sort_unstable();
+    states.dedup();
+    if states.is_empty() {
+        return Ok(same);
+    }
+    let bodies = reader.read_canonical_shared_batch(&states)?;
+    if bodies.len() != states.len() {
+        return Err(ContentError::BatchCardinality {
+            requested: states.len(),
+            returned: bodies.len(),
+        });
+    }
+    let states: HashMap<_, _> = states.into_iter().zip(bodies).collect();
+    for (index, roots) in rewritten {
+        same[index] = timing.child("bytes").run(|scope| {
+            let open = |root: ObjectId| match states.get(&root) {
+                Some(state) => FileView::from_canonical(root, state.clone()),
+                None => FileView::open(reader, root, scope.child("compare.open")),
+            };
+            let [old, new] = roots;
+            same_views(reader, &open(old)?, &open(new)?, u64::MAX, scope)
+        })?;
+    }
+    Ok(same)
 }
 
 struct Sides<'a, 's> {
