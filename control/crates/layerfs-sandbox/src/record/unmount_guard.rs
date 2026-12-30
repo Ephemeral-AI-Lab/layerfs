@@ -424,8 +424,7 @@ pub fn cleanup(
 }
 #[path = "receipts.rs"]
 mod receipts;
-pub(crate) use receipts::retired_by;
-pub use receipts::{completed, join, prune, repeat_completed, subject};
+pub use receipts::{completed, join, prune, repeat_completed, retired_by, subject, Retired};
 
 /// Closing a running Sandbox may not race a registered terminal operation.
 ///

@@ -3,7 +3,7 @@ use super::state::{Drained, KernelSession, PendingCleanup};
 use crate::{mount, MountWork};
 use fuser::SessionPhase;
 use nix::errno::Errno;
-use std::{fs, os::unix::fs::MetadataExt, sync::atomic::Ordering, time::Instant};
+use std::{sync::atomic::Ordering, time::Instant};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Detach {
@@ -106,32 +106,6 @@ impl KernelSession {
         let Some(directory) = &self.owned_directory else {
             return Ok(());
         };
-        remove_owned(directory, &self.directory)
-    }
-}
-
-fn remove_owned(directory: &fs::File, path: &std::path::Path) -> std::io::Result<()> {
-    let original = directory.metadata()?;
-    let current = fs::symlink_metadata(path)?;
-    if (original.dev(), original.ino()) != (current.dev(), current.ino()) {
-        return Err(std::io::Error::from_raw_os_error(Errno::ESTALE as i32));
-    }
-    fs::remove_dir(path)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn detached_session_leaves_a_replacement_directory_alone() {
-        let path = std::env::temp_dir().join(format!("layerfs-dir-{}", std::process::id()));
-        fs::create_dir(&path).unwrap();
-        let original = fs::File::open(&path).unwrap();
-        fs::remove_dir(&path).unwrap();
-        fs::create_dir(&path).unwrap();
-        let error = remove_owned(&original, &path).unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(Errno::ESTALE as i32));
-        fs::remove_dir(&path).unwrap();
+        directory.remove(&self.directory)
     }
 }

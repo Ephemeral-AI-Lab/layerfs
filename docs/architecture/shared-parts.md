@@ -32,7 +32,7 @@ Only Windows uses the existing `getrandom` 0.2.17 package directly.
 NFS export names, Commit attempt IDs and SQLite compaction use this
 same interface. Callers discard the buffer on failure.
 
-### Windows observation waits
+### Observation waits
 
 The [OS tests](../../engine/crates/layerfs-os/tests/facts/shared.rs)
 exercise the common wait contract on both platforms. Listener errors
@@ -42,11 +42,18 @@ belong to the Unix implementation.
 The [controller](../../control/crates/layerfs-sandbox/src/route/daemon/channel/windows.rs)
 uses `layerfs_os::process::wait` for the child it owns. The same fixed
 interval observer checks the old UNC client and its replacement grant
-against a single deadline. Three Windows transport sites need different
-waits. The source guard reports them because it scans for `thread::sleep`.
+against a single deadline. [Receipt joins](../../control/crates/layerfs-sandbox/src/record/receipts.rs)
+and [Unix process groups](../../engine/crates/layerfs-os/src/process/groups.rs)
+use `wait_bounded`. A completed observation or error wins even at the
+deadline. A pending observation can spend only the remaining budget.
+The fixed-interval `wait` retains its full pause.
+
+For transport waits the [NFS server](../../engine/crates/layerfs-nfs/src/server.rs)
+caps short pauses at one millisecond. The duplex channel can wake both
+directions as soon as the first caller quarantines the socket.
 
 | Windows transport | Reason for the local wait |
 | --- | --- |
 | [Direct drain](../../engine/crates/layerfs-nfs/src/server/windows.rs) | Bound the pause by the remaining seal budget. The listener and established connections must both be quiet at the same observation. |
 | [Record I/O](../../engine/crates/layerfs-nfs/src/windows_stream.rs) | Lock admission shares the seal deadline. Idle connections use a variable delay and wake on shutdown. |
-| [Duplex I/O](../../engine/crates/layerfs-protocol/src/duplex/channel.rs) | A nonblocking socket can report zero progress. A short variable delay lets the channel observe cancellation without advancing the frame or sending it again. |
+| [Duplex I/O](../../engine/crates/layerfs-protocol/src/duplex/channel.rs) | A nonblocking socket can report zero progress. A condition variable bounds the pause between 250 microseconds and 8 milliseconds. Shutdown wakes the waiters. The mutex protects wait registration only. The framer retains the partial transfer. |

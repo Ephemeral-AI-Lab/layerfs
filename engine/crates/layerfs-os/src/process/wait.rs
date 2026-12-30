@@ -6,14 +6,36 @@ use std::time::{Duration, Instant};
 pub fn wait<T, E>(
     deadline: Instant,
     pause: Duration,
+    check: impl FnMut() -> Result<Option<T>, E>,
+) -> Result<Option<T>, E> {
+    observe(deadline, |_| pause, check)
+}
+
+/// As [`wait`], but cap each pause by the remaining budget. Callers
+/// sharing one deadline across several stages cannot spend a full poll
+/// interval on each of them. The final observation still wins.
+pub fn wait_bounded<T, E>(
+    deadline: Instant,
+    pause: Duration,
+    check: impl FnMut() -> Result<Option<T>, E>,
+) -> Result<Option<T>, E> {
+    observe(deadline, |left| pause.min(left), check)
+}
+
+fn observe<T, E>(
+    deadline: Instant,
+    pause: impl Fn(Duration) -> Duration,
     mut check: impl FnMut() -> Result<Option<T>, E>,
 ) -> Result<Option<T>, E> {
     loop {
-        let result = check()?;
-        if result.is_some() || Instant::now() >= deadline {
-            return Ok(result);
+        if let Some(value) = check()? {
+            return Ok(Some(value));
         }
-        std::thread::sleep(pause);
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(pause(left));
     }
 }
 

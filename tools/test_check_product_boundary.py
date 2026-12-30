@@ -189,6 +189,39 @@ class ProductBoundaryTests(unittest.TestCase):
         self.assertTrue(worker_fault_violations(user + '[features]\nfault=["layerfs-api/worker-fault"]\n'))
         self.assertTrue(worker_fault_violations(user + "[features]\nworker-fault=[]\n"))
 
+    def test_sandbox_destroy_gate_has_one_owner_and_no_feature_edges(self):
+        crate = Path("control/crates/layerfs-sandbox/src")
+        gate = crate / "lifecycle/stage.rs"
+        enabled = '#[cfg(feature = "sandbox-fault")]\nfn reach() {}'
+        self.assertFalse(violations(gate, enabled))
+        self.assertFalse(violations(gate, '#[cfg(not(feature = "sandbox-fault"))]\nfn reach() {}'))
+        for other in ("lifecycle/destroy.rs", "lifecycle/stage/other.rs", "record/sweep.rs"):
+            self.assertTrue(violations(crate / other, enabled))
+        self.assertTrue(violations(Path("control/crates/layerfs-store/src/lifecycle/stage.rs"), enabled))
+        for condition in (
+            'any(unix, feature = "sandbox-fault")',
+            'all(test, feature = "sandbox-fault")',
+            'all(feature = "sandbox-fault", feature = "store-fault")',
+            "test",
+        ):
+            self.assertTrue(violations(gate, f"#[cfg({condition})] mod gate;"))
+        self.assertTrue(violations(gate, 'fn f() -> bool { cfg!(feature = "sandbox-fault") }'))
+
+        owner = '[package]\nname = "layerfs-sandbox"\n[features]\n'
+        feature = "sandbox-fault = []\n"
+        self.assertFalse(fault_feature_violations(owner + feature))
+        self.assertTrue(fault_feature_violations(owner.replace("layerfs-sandbox", "layerfs-home") + feature))
+        self.assertTrue(fault_feature_violations(owner + 'sandbox-fault = ["machine"]\n'))
+        for name in ("default", "machine"):
+            self.assertTrue(fault_feature_violations(owner + feature + f'{name} = ["sandbox-fault"]'))
+        self.assertTrue(fault_feature_violations('[features]\nx = ["layerfs-sandbox/sandbox-fault"]'))
+        self.assertTrue(fault_feature_violations('[dependencies.layerfs-sandbox]\nfeatures = ["sandbox-fault"]'))
+
+    def test_receipt_and_stop_deadlines_cannot_reintroduce_local_sleeps(self):
+        root = Path("control/crates/layerfs-sandbox/src")
+        for module in ("runtime/stop.rs", "record/receipts.rs"):
+            self.assertTrue(list(shared_part_violations(root / module, "std::thread::sleep(pause);")))
+
     def test_daemon_and_store_fault_features_stay_owned_and_off(self):
         # #214: daemon-fault belongs to layerfs-daemon workspace paths and
         # layerfs-store-service reclaim; store-fault belongs to

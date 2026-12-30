@@ -6,6 +6,7 @@ pub(crate) mod attempt;
 pub(crate) mod connection;
 pub(crate) mod driver;
 pub(crate) mod first;
+mod mode;
 pub(crate) mod pipeline;
 pub(crate) mod prepare;
 pub(crate) mod profile;

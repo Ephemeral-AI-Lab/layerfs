@@ -20,6 +20,27 @@ fn a_finished_check_or_error_wins_even_at_the_deadline() {
     assert_eq!(process::wait::<u8, _>(now, pause, || Err(4)), Err(4));
 }
 
+#[test]
+fn bounded_wait_observes_once_even_when_no_time_remains() {
+    let deadline = Instant::now();
+    let pause = Duration::from_secs(1);
+    let mut calls = 0;
+    let result = process::wait_bounded(deadline, pause, || {
+        calls += 1;
+        Ok::<_, ()>(None::<u8>)
+    });
+    assert_eq!(result, Ok(None));
+    assert_eq!(calls, 1);
+    assert_eq!(
+        process::wait_bounded(deadline, pause, || Ok::<_, ()>(Some(3))),
+        Ok(Some(3))
+    );
+    assert_eq!(
+        process::wait_bounded::<u8, _>(deadline, pause, || Err(4)),
+        Err(4)
+    );
+}
+
 #[cfg(windows)]
 #[test]
 fn winsock_accept_errors_keep_their_log_names() {

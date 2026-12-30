@@ -51,6 +51,27 @@ pub(super) fn recorded_path(file: &Path, record: &WorkspaceRecord) -> String {
 }
 
 impl Bound {
+    /// One Workspace [`handed`] names; one whose ids do not decode is listed
+    /// with neither, and [`end_handed`] says they did not decode.
+    pub fn from_handoff(item: &SdkValue) -> Self {
+        let id = |field: &str| item.get_text(field).and_then(unhex);
+        let workspace = id("workspace").and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
+        // A named branch may itself be 32 lowercase hex characters: the
+        // `project` field discriminates, so it wins over the id decoding.
+        let branch = match item.get_text("project") {
+            Some(project) => item
+                .get_text("branch")
+                .map(|branch| Branch::Named(project.to_owned(), branch.to_owned())),
+            None => id("branch")
+                .and_then(|bytes| BranchId::from_slice(&bytes).ok())
+                .map(Branch::Id),
+        };
+        Self {
+            path: item.get_text("path").unwrap_or_default().to_owned(),
+            bound: workspace.zip(branch),
+        }
+    }
+
     pub(super) fn from_record(file: &Path, record: &WorkspaceRecord) -> Self {
         Self {
             path: recorded_path(file, record),
@@ -298,7 +319,7 @@ pub fn end_handed(home: &Path, record: &SandboxRecord, answer: SdkValue) -> SdkV
     let fallback = allowed.first().cloned();
     let mut by_store = std::collections::BTreeMap::<String, Vec<Bound>>::new();
     for item in &items {
-        let workspace = taken(item);
+        let workspace = Bound::from_handoff(item);
         let Some(store) = item
             .get_text("store")
             .map(str::to_owned)
@@ -326,27 +347,6 @@ pub fn end_handed(home: &Path, record: &SandboxRecord, answer: SdkValue) -> SdkV
         _ => fields.push(("left".to_owned(), SdkValue::List(more))),
     }
     SdkValue::Map(fields)
-}
-
-/// One Workspace [`handed`] names; one whose ids do not decode is listed
-/// with neither, and [`end_handed`] says they did not decode.
-fn taken(item: &SdkValue) -> Bound {
-    let id = |field: &str| item.get_text(field).and_then(unhex);
-    let workspace = id("workspace").and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
-    // A named branch may itself be 32 lowercase hex characters: the
-    // `project` field discriminates, so it wins over the id decoding.
-    let branch = match item.get_text("project") {
-        Some(project) => item
-            .get_text("branch")
-            .map(|branch| Branch::Named(project.to_owned(), branch.to_owned())),
-        None => id("branch")
-            .and_then(|bytes| BranchId::from_slice(&bytes).ok())
-            .map(Branch::Id),
-    };
-    Bound {
-        path: item.get_text("path").unwrap_or_default().to_owned(),
-        bound: workspace.zip(branch),
-    }
 }
 
 /// Encodes reclaimed Workspaces' mount intents for Store `store` as a
@@ -394,7 +394,7 @@ pub fn end_reclaimed_handed(home: &Path, record: &SandboxRecord, answer: SdkValu
         else {
             continue;
         };
-        let workspace = taken(item);
+        let workspace = Bound::from_handoff(item);
         if matches!(workspace.bound, Some((_, Branch::Named(..)))) {
             by_store
                 .entry(store.to_owned())
@@ -461,40 +461,6 @@ pub fn remedy(home: &Path, record: &SandboxRecord, store: &str) -> String {
                 "`layerfs machine stop {machine} && layerfs machine start {machine}` restarts its \
                  kernel, after which {adopts}"
             )
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_hex_named_branch_round_trips_as_named() {
-        // 32 lowercase hex characters are a valid branch name: the decoding
-        // must keep it Named, not mistake it for a Branch id and discard
-        // against the wrong identity.
-        let name = "0123456789abcdef0123456789abcdef";
-        let id = [7u8; 32];
-        let ending = vec![(
-            "s".to_owned(),
-            vec![Bound {
-                path: "/w".to_owned(),
-                bound: Some((id, Branch::Named("p".to_owned(), name.to_owned()))),
-            }],
-        )];
-        let encoded = handed_destroyed(&ending).unwrap();
-        let SdkValue::List(items) = encoded else {
-            panic!("not a list")
-        };
-        let decoded = taken(&items[0]);
-        match decoded.bound {
-            Some((got, Branch::Named(project, branch))) => {
-                assert_eq!(got, id);
-                assert_eq!(project, "p");
-                assert_eq!(branch, name);
-            }
-            _ => panic!("a hex-named branch did not decode as Named"),
         }
     }
 }

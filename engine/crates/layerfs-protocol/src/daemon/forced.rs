@@ -9,6 +9,15 @@ use crate::{
     wire::{Reader, Writer},
 };
 use layerfs_history::CommitOutcome;
+
+/// A revoked generation for which no detach has yet been admitted.
+/// Valid only on Status for the same daemon and token with activity Closing.
+pub const REVOKED_BEFORE_DETACH: &str = "Workspace revoked before detach";
+/// Kernel teardown and reader close finished, but the Store refused the intent release.
+pub const RELEASE_PENDING: &str = "Workspace revoked; Store release refused";
+/// The daemon retained the mount after a definite refusal. Only detach may repeat.
+pub const DETACH_RETRYABLE: &str = "Workspace revoked; detach refused and retryable";
+
 /// Result of the one abort write on the connection's own control.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]

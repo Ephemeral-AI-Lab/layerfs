@@ -16,7 +16,11 @@
 //!
 //! Cancel is one explicit attempt: nothing here times a command out,
 //! retries or replays.
-use layerfs_os::process::LocalProcess;
+pub(crate) use layerfs_os::process::groups::Stoppable;
+use layerfs_os::process::{
+    groups::{end_groups, KILL_WAIT, PAUSE},
+    LocalProcess,
+};
 use nix::sys::signal::Signal;
 use std::{
     io,
@@ -74,11 +78,6 @@ pub enum Cancelled {
     /// grace, else `SIGKILL`.
     Signalled(Signal),
 }
-
-/// Pause between two looks at a signalled command.
-const PAUSE: Duration = Duration::from_millis(20);
-/// Wait for its processes to be gone after the kill.
-const KILL_WAIT: Duration = Duration::from_secs(5);
 
 /// A name usable as one path component of a stop handle: 1 to 128 ASCII
 /// letters, digits, `.`, `_` or `-`, not starting with `.` or `-`.
@@ -142,49 +141,6 @@ pub(crate) fn end_all(stops: &[Stop], deadline: Instant) -> io::Result<()> {
     end_groups(groups, deadline)
 }
 
-fn end_groups(mut groups: Vec<&dyn Stoppable>, deadline: Instant) -> io::Result<()> {
-    let now = Instant::now();
-    let grace = now + (deadline.saturating_duration_since(now) / 2).min(KILL_WAIT);
-    let mut error = None;
-    for (kill, until) in [(false, grace), (true, deadline)] {
-        for group in &groups {
-            if !matches!(group.running(), Ok(true)) {
-                continue;
-            }
-            let signal = if kill {
-                group.kill()
-            } else {
-                group.signal(Signal::SIGTERM)
-            };
-            if let Err(cause) = signal {
-                error.get_or_insert(cause);
-            }
-        }
-        loop {
-            groups.retain(|group| match group.running() {
-                Ok(false) => {
-                    group.release();
-                    false
-                }
-                Ok(true) => true,
-                Err(cause) => {
-                    error.get_or_insert(cause);
-                    true
-                }
-            });
-            if groups.is_empty() {
-                return Ok(());
-            }
-            let remaining = until.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            std::thread::sleep(PAUSE.min(remaining));
-        }
-    }
-    Err(error.unwrap_or_else(|| io::Error::other("Workspace commands still running after SIGKILL")))
-}
-
 /// Ends one command, allowing its individual grace period.
 pub fn cancel(stop: &Stop, grace: Duration) -> io::Result<Cancelled> {
     match stop {
@@ -224,21 +180,6 @@ pub fn kill(stop: &Stop) -> io::Result<Cancelled> {
     }
 }
 
-/// What a stop handle acts on: its running processes, a signal to all of
-/// them, and the kill that cannot be refused.
-pub(crate) trait Stoppable {
-    /// Whether any of its processes still runs.
-    fn running(&self) -> io::Result<bool>;
-    /// Sends `signal` to each of its processes once.
-    fn signal(&self, signal: Signal) -> io::Result<()>;
-    /// Ends every one of its processes with `SIGKILL`.
-    fn kill(&self) -> io::Result<()>;
-    /// Once nothing of it runs: removes what the handle names, if anything
-    /// is left of it (a command's own cgroup). Best effort, one attempt;
-    /// what cannot be removed stays and ends with its Sandbox.
-    fn release(&self);
-}
-
 /// Every answer but an error comes once nothing of `group` runs, after its
 /// [`Stoppable::release`].
 fn ended(group: &dyn Stoppable, grace: Duration) -> io::Result<Cancelled> {
@@ -273,75 +214,6 @@ fn killed(group: &dyn Stoppable) -> io::Result<Cancelled> {
 /// Waits up to `wait` for `group` to have no process left.
 fn gone(group: &dyn Stoppable, wait: Duration) -> io::Result<bool> {
     let deadline = Instant::now() + wait;
-    loop {
-        if !group.running()? {
-            return Ok(true);
-        }
-        if Instant::now() >= deadline {
-            return Ok(false);
-        }
-        std::thread::sleep(PAUSE.min(deadline.saturating_duration_since(Instant::now())));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::Cell;
-
-    struct Resistant<'a> {
-        terms: &'a Cell<usize>,
-        killed: Cell<bool>,
-    }
-
-    impl Stoppable for Resistant<'_> {
-        fn running(&self) -> io::Result<bool> {
-            Ok(!self.killed.get())
-        }
-
-        fn signal(&self, signal: Signal) -> io::Result<()> {
-            assert_eq!(signal, Signal::SIGTERM);
-            self.terms.set(self.terms.get() + 1);
-            Ok(())
-        }
-
-        fn kill(&self) -> io::Result<()> {
-            assert_eq!(
-                self.terms.get(),
-                32,
-                "all groups must receive TERM before escalation"
-            );
-            assert!(!self.killed.replace(true));
-            Ok(())
-        }
-
-        fn release(&self) {
-            assert!(self.killed.get());
-        }
-    }
-
-    #[test]
-    fn one_grace_for_all_resistant_commands_even_when_the_deadline_has_elapsed() {
-        let terms = Cell::new(0);
-        let commands: Vec<_> = (0..32)
-            .map(|_| Resistant {
-                terms: &terms,
-                killed: Cell::new(false),
-            })
-            .collect();
-        let targets = commands
-            .iter()
-            .map(|group| group as &dyn Stoppable)
-            .collect();
-        end_groups(targets, Instant::now()).unwrap();
-        assert!(commands.iter().all(|command| command.killed.get()));
-        // A later cleanup may still find the marked records. Only groups
-        // that still run need signals. Resistant::kill also rejects a repeat.
-        let targets = commands
-            .iter()
-            .map(|group| group as &dyn Stoppable)
-            .collect();
-        end_groups(targets, Instant::now()).unwrap();
-        assert_eq!(terms.get(), 32);
-    }
+    layerfs_os::process::wait_bounded(deadline, PAUSE, || Ok((!group.running()?).then_some(())))
+        .map(|finished| finished.is_some())
 }

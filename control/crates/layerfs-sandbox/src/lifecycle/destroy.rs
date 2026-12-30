@@ -5,6 +5,7 @@
 //! private root go before the binding-scoped Store rows. The tombstone and record
 //! folder go last. Every retry re-reads the persisted Workspace records, so a
 //! crash after any completed Store prefix cannot lose the remaining bindings.
+pub(crate) use super::stage::reach as stage;
 use crate::lifecycle::mount_intents::{recorded_bound, Bound};
 use crate::record::DaemonRecord;
 use crate::route::machine::Host;
@@ -517,7 +518,7 @@ pub(crate) fn destroy_daemon(
             .map(|(file, record)| Bound::from_record(file, record))
             .filter(|workspace| workspace.bound.is_some())
             .collect::<Vec<_>>();
-        bound.extend(retired.iter().map(|receipt| receipt.intent.clone()));
+        bound.extend(retired.iter().map(|receipt| receipt.intent().clone()));
         let handed = crate::lifecycle::mount_intents::end_reclaimed(host, store, &bound);
         for receipt in retired {
             receipt.collect()?;
@@ -568,43 +569,4 @@ pub fn abandon(mut sandbox: Box<crate::Sandbox>) -> Result<(), String> {
                 sandbox.identity()
             )
         })
-}
-
-/// Reaches a deterministic fault point only in the test-only build.
-#[cfg(not(feature = "sandbox-fault"))]
-pub(crate) fn stage(_point: &str) {}
-
-/// Reaches a deterministic fault point only in the test-only build.
-#[cfg(feature = "sandbox-fault")]
-pub(crate) fn stage(point: &str) {
-    gate::reach(point)
-}
-
-/// Test-only Unix-socket fault gate, using the Store gate's environment and
-/// wire format. A parked process can be SIGKILLed without sleeps or races.
-#[cfg(feature = "sandbox-fault")]
-pub mod gate {
-    use std::io::{Read, Write};
-    use std::os::unix::net::UnixStream;
-
-    pub const GATE_ENV: &str = "LAYERFS_STAGE_GATE";
-    pub const POINT_ENV: &str = "LAYERFS_STAGE_POINT";
-
-    pub fn reach(point: &str) {
-        let Some(path) = std::env::var_os(GATE_ENV) else {
-            return;
-        };
-        if !std::env::var(POINT_ENV).is_ok_and(|named| named.split(',').any(|named| named == point))
-        {
-            return;
-        }
-        let Ok(mut gate) = UnixStream::connect(path) else {
-            return;
-        };
-        if gate.write_all(format!("{point}\n").as_bytes()).is_err() {
-            return;
-        }
-        let mut reply = [0u8; 1];
-        let _ = gate.read(&mut reply);
-    }
 }

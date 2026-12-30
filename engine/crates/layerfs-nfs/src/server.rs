@@ -53,6 +53,13 @@ const PAUSE: Duration = Duration::from_millis(50);
 const WAKE: Duration = Duration::from_millis(100);
 const WAKE_PAUSE: Duration = Duration::from_millis(1);
 
+/// Limit a short observation pause to the server's wake interval.
+/// Controller calls pass the remaining budget. A connection worker
+/// passes its current backoff before switching to an interruptible park.
+pub(super) fn wake_pause(budget: Duration) {
+    thread::sleep(WAKE_PAUSE.min(budget));
+}
+
 /// Called once, on the connection thread, when the export is fenced; it must
 /// not block (the daemon revokes the Workspace's publication with it, which
 /// wakes a Commit parked behind a ticket the fenced call retained).
@@ -582,7 +589,7 @@ impl Server {
             if left.is_zero() {
                 return None;
             }
-            thread::sleep(WAKE_PAUSE.min(left));
+            wake_pause(left);
         }
     }
 }

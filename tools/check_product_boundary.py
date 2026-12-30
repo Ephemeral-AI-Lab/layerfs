@@ -18,7 +18,7 @@ IMPL = re.compile(
 DOC_CODE = re.compile(r"^\s*(?:///|//!)\s*```", re.MULTILINE)
 # The test-only cargo features product source may name (worker-fault from
 # layerfs-project#177/#179 E/#828; daemon-fault and store-fault from #214;
-# trial-fault from #433). No
+# trial-fault from #433 and the Sandbox destruction gates). No
 # shipped build turns any of them on: `fault_feature_violations` refuses a
 # default, or a feature or dependency that turns one on, except the declared
 # forward edge from an upper owning crate to its lower owning crate.
@@ -47,6 +47,11 @@ FAULT_FEATURES = {
         "forwards": {
             "layerfs-daemon": ("layerfs-store-service/daemon-fault",),
         },
+    },
+    "sandbox-fault": {
+        "files": {"layerfs-sandbox": ("src/lifecycle/stage.rs",)},
+        "forwards": {},
+        "direct_cfg": True,
     },
     "trial-fault": {
         "files": {
@@ -692,7 +697,6 @@ SHARED_PARTS = (
             "control/crates/layerfs-sandbox/src/bin/layerfs-sandbox-helper/init.rs",
             "control/crates/layerfs-sandbox/src/image/copy/lock.rs",
             "control/crates/layerfs-sandbox/src/route/daemon/channel/pool.rs",
-            "control/crates/layerfs-sandbox/src/runtime/stop.rs",
             "control/crates/layerfs-sandbox/src/spawn/listener.rs",
             "control/crates/layerfs-store/src/admin/host_worker/server.rs",
             "control/crates/layerfs-store/src/admin/maintenance/upgrade.rs",
@@ -874,6 +878,10 @@ def fault_feature_cfg(path, body):
         if owned is None or not _matches_owned_path(relative, owned):
             continue
         rest, named = FAULT_FEATURE_CFGS[feature].subn("", body)
+        # The Sandbox gate and its empty counterpart must be exact
+        # complements. A platform alone must never select the gate.
+        if spec.get("direct_cfg") and "".join(rest.split()) not in ("cfg()", "cfg(not())"):
+            continue
         if named > 0 and not TEST_CFG.search(rest):
             return True
     return False

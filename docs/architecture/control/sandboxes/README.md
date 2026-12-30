@@ -73,6 +73,13 @@ runtime owns command launch, streams, exit status and cancel
 
 ## Store leases
 
+A [handoff](../../../../control/crates/layerfs-sandbox/src/lifecycle/mount_intents.rs)
+with a project decodes its Branch as a name even when it has 32 hexadecimal
+characters. [Retirement](../../../../control/crates/layerfs-sandbox/src/record/receipts.rs)
+selects completed receipts for the recorded daemon instance. Selection holds
+each lease. The destroy path collects the receipts only after daemon retirement
+and the Store intent handoff.
+
 A lease is `store/<store>/open/<pid>` in the home, taken under the Store's
 lock ([Stores and projects](../stores-and-projects/README.md)); `store move`,
 `remove` and `disconnect` refuse `InUse` while another process holds
@@ -133,6 +140,13 @@ home's call log (`trace/calls.jsonl`).
 Whole-Sandbox removal, single-Store reclaim and failed starts share the daemon retirement sequence in `lifecycle/destroy.rs`. The backends discover orphan processes. Host mounts left without a daemon record may be cleared without discarding Store rows. A mismatched record blocks cleanup. Worker-start sweep migration remains a separate step because its result type cannot yet retain Store cleanup failures or PostgreSQL handoff. Validate the target's records before effects. A recorded daemon stops before any mount is cleared, so a refused Stop changes nothing. A live unrecorded daemon requires an empty overlay (apart from `template.sqlite`) and no mounts before Stop. Recheck after death, allowing an already removed overlay directory only once death is known, since unknown overlay or mount custody refuses cleanup and preserves the folder. Then delete its run/private roots; only afterward discard exactly the persisted `(Branch, Workspace)` mount rows and end unmount receipts; remove discovery records last. Busy, force and drain policy stay with callers. Whole-Sandbox retries re-read the Workspace records, and the caller independently repeats their discard from its home records, including a proven-gone `NoSuchSandbox`; PostgreSQL rows a worker cannot dial are handed back per Store. Whole-Sandbox destroy still writes the existing retired tombstone before record-folder deletion. Records-only removal remains explicit and sends no signal, removes no run folder and discards no Store row.
 
 ## Demonstration
+
+The crash cases opt in to `sandbox-fault`. Only the [destruction gate](../../../../control/crates/layerfs-sandbox/src/lifecycle/stage.rs)
+selects the socket protocol. The ordinary build has an empty function at the
+same steps, including RunFolderDeleted. The product guard rejects defaults,
+forwarding, dependency activation and platform conditions that could enable
+the gate. [Process groups](../../../../engine/crates/layerfs-os/src/process/groups.rs)
+share one termination deadline even when several commands resist TERM.
 
 | Test or example | Command | Platform | Shows |
 | --- | --- | --- | --- |

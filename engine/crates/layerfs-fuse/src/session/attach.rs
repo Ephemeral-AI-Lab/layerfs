@@ -76,7 +76,7 @@ impl KernelSession {
             mount::create_directory(&config.directory)
                 .map_err(|cause| unmounted(AttachPhase::Directory, cause, false, true))?;
             Some(
-                fs::File::open(&config.directory)
+                mount::MountDirectory::open(&config.directory)
                     .map_err(|cause| unmounted(AttachPhase::Directory, cause, true, true))?,
             )
         } else {

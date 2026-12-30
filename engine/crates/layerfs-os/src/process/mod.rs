@@ -16,6 +16,8 @@
 mod darwin;
 #[cfg(unix)]
 mod exit_on;
+#[cfg(unix)]
+pub mod groups;
 pub mod heap;
 #[cfg(unix)]
 mod identity;
@@ -42,4 +44,4 @@ pub use linux::{boot, boots_comparable, processes, stat};
 pub use namespace::pid_namespace;
 pub use retained::Retained;
 pub use trim::{trim, TRIMS};
-pub use wait::{wait, wait_while};
+pub use wait::{wait, wait_bounded, wait_while};

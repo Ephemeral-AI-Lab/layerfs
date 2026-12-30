@@ -45,7 +45,7 @@ impl Deadline {
     }
 
     fn pause(self) -> io::Result<()> {
-        thread::sleep(self.remaining()?.min(Duration::from_millis(1)));
+        crate::server::wake_pause(self.remaining()?);
         Ok(())
     }
 
@@ -259,7 +259,7 @@ impl<'a, F: Fn() -> bool> Stream<'a, F> {
                     if elapsed < Duration::from_micros(200) {
                         thread::yield_now();
                     } else if elapsed < Duration::from_millis(32) {
-                        thread::sleep(pause);
+                        crate::server::wake_pause(pause);
                         pause = (pause * 2).min(Duration::from_millis(1));
                     } else {
                         thread::park_timeout(Duration::from_millis(16));

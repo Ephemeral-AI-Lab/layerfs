@@ -16,6 +16,10 @@ struct Shared {
     failed: AtomicBool,
     #[cfg(windows)]
     cancellable: AtomicBool,
+    #[cfg(windows)]
+    wake: std::sync::Condvar,
+    #[cfg(windows)]
+    waiting: std::sync::Mutex<()>,
 }
 
 #[cfg(windows)]
@@ -49,7 +53,7 @@ impl Transfer for WindowsSocket<'_> {
                         thread::yield_now();
                         pause = Duration::from_micros(250);
                     } else {
-                        thread::sleep(pause);
+                        self.shared.wait_for_shutdown(pause);
                         pause = (pause * 2).min(Duration::from_millis(8));
                     }
                 }
@@ -60,6 +64,33 @@ impl Transfer for WindowsSocket<'_> {
 }
 
 impl Shared {
+    // Exactly one caller owns shutdown. Wake both nonblocking directions
+    // on Windows without consuming a caller's thread parking permit.
+    fn begin_shutdown(&self) -> bool {
+        if self.failed.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            // Pair registration with notification so the fence cannot
+            // fall between the last check and entering the timed wait.
+            let _guard = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+            self.wake.notify_all();
+        }
+        true
+    }
+
+    #[cfg(windows)]
+    fn wait_for_shutdown(&self, pause: std::time::Duration) {
+        let guard = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        // The mutex protects only registration. No socket work or frame
+        // state is held under it. The atomic fence remains authoritative.
+        drop(
+            self.wake
+                .wait_timeout_while(guard, pause, |_| !self.failed.load(Ordering::Acquire)),
+        );
+    }
+
     fn socket<'a>(&'a self, stream: &'a mut TcpStream) -> impl Transfer + 'a {
         #[cfg(not(windows))]
         {
@@ -85,7 +116,7 @@ impl Shared {
         self.fail_observed(stream, error).0
     }
     fn fail_observed(&self, stream: &TcpStream, error: ChannelError) -> (ChannelError, bool) {
-        if !self.failed.swap(true, Ordering::AcqRel) {
+        if self.begin_shutdown() {
             if let Err(close) = stream.shutdown(Shutdown::Both) {
                 return (
                     ChannelError::CloseFailed {
@@ -164,6 +195,10 @@ impl Connection {
             failed: AtomicBool::new(false),
             #[cfg(windows)]
             cancellable: AtomicBool::new(false),
+            #[cfg(windows)]
+            wake: std::sync::Condvar::new(),
+            #[cfg(windows)]
+            waiting: std::sync::Mutex::new(()),
         });
         Ok(Self {
             receive: Receiver {
@@ -204,7 +239,7 @@ impl CloseHandle {
     /// Explicitly quarantines and shuts down both directions once. A repeated
     /// close returns Quarantined and never repeats a failed shutdown attempt.
     pub fn close(&self) -> ChannelResult<()> {
-        if self.shared.failed.swap(true, Ordering::AcqRel) {
+        if !self.shared.begin_shutdown() {
             return Err(ChannelError::Quarantined);
         }
         self.stream.shutdown(Shutdown::Both).map_err(Into::into)
@@ -279,7 +314,7 @@ impl Sender {
     }
     /// Explicitly fences this channel's socket directions once.
     pub fn close(&self) -> ChannelResult<()> {
-        if self.shared.failed.swap(true, Ordering::AcqRel) {
+        if !self.shared.begin_shutdown() {
             return Err(ChannelError::Quarantined);
         }
         self.stream.shutdown(Shutdown::Both).map_err(Into::into)
@@ -333,7 +368,7 @@ impl Receiver {
                 return Err(cause);
             }
             phase = super::PeerEndPhase::Fence;
-            if self.shared.failed.swap(true, Ordering::AcqRel) {
+            if !self.shared.begin_shutdown() {
                 return Err(ChannelError::Quarantined);
             }
             fence_attempted = true;
@@ -406,7 +441,7 @@ impl Receiver {
     /// Explicitly fences both socket directions after a logical protocol refusal.
     /// Already quarantined ownership is not closed/retried a second time.
     pub fn close(&self) -> ChannelResult<()> {
-        if self.shared.failed.swap(true, Ordering::AcqRel) {
+        if !self.shared.begin_shutdown() {
             return Err(ChannelError::Quarantined);
         }
         self.stream.shutdown(Shutdown::Both).map_err(Into::into)

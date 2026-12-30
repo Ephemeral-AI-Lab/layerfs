@@ -171,6 +171,7 @@ same admission), writing nothing to the Store
 | Rule | Source |
 | --- | --- |
 | The object checks are the whole-Store scan's; only the set differs: the closure of the project's heads instead of every `object_location` row. | [`project.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/project.rs), [`store.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/store.rs) |
+| An idle SQLite interrupt can be cleared when the next statement starts. Cancellation stays effective through that scan and the watcher joins before connection reuse. | [Scratch cancellation check](../../../../engine/crates/layerfs-persistence/tests/diagnostic/scratch.rs) |
 | Heads, the visited set and the queue live in the scratch temporary database outside the Store, removed when its connection closes; resident state is bounded content windows and operation-owned reader caches. | [`scratch.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/scratch.rs) |
 | An object two trees of the project share is read once; each project's audit has its own visited set. | [`project.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/project.rs) |
 | An object whose own check failed still has its children visited; a context failure a missing child explains is left to that child's `missing` finding. | same |

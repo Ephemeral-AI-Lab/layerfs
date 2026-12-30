@@ -498,6 +498,8 @@ role that can read its own backends' starts (the default) never meets it.
 
 ## Transactions
 
+The [session modes](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/mode.rs) define which statements may write and which must wait for the lane. The [transaction runner](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/transaction.rs) applies the selected mode.
+
 | `Mode` | `BEGIN` | Lane row | Used by |
 | --- | --- | --- | --- |
 | `Read` | `REPEATABLE READ READ ONLY` | no | history reads, policy |

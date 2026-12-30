@@ -39,6 +39,7 @@ Service.entries: Mutex<BTreeMap<WorkspaceId, Entry>>
 
 | Rule | Source |
 | --- | --- |
+| Status distinguishes a revocation before detach, a refused detach and a refused Store release. Only a definite detach refusal allows another detach. | [Teardown status values](../../../../engine/crates/layerfs-protocol/src/daemon/forced.rs) |
 | A token is `(WorkspaceId, namespace)`; a stale namespace is refused, never redirected | [`registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs) |
 | Admission requires `Idle` and marks the activity inside the lock; `Uncertain` or `LocalFailure` answers `Unknown` with the retained publication | [`registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs) |
 | An unresolved Commit stops local use. Keep its publication knowledge for status and teardown. A successful writeback fold finishes within the original call and keeps the second merge base. | [dispatch.rs](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |

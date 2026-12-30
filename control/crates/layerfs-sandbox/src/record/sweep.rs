@@ -178,8 +178,7 @@ pub fn close_run(root: &Path, folder: &Path, daemon: &crate::record::DaemonRecor
             return swept;
         }
     }
-    #[cfg(feature = "sandbox-fault")]
-    crate::lifecycle::destroy::gate::reach("destroy:RunFolderDeleted");
+    crate::lifecycle::destroy::stage("destroy:RunFolderDeleted");
     if let Err(why) = absent(&run) {
         swept.note(root, "run_folder", run, Err(why));
         return swept;

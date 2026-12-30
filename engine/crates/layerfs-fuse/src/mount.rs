@@ -53,6 +53,17 @@ pub struct MountEntry {
     pub super_options: String,
 }
 
+impl MountEntry {
+    /// A bind can share the device and source but has its own kernel id.
+    /// Options may change without replacing the mount.
+    pub fn same_mount(&self, current: &Self) -> bool {
+        self.id == current.id
+            && self.device == current.device
+            && self.filesystem == current.filesystem
+            && self.source == current.source
+    }
+}
+
 /// Who makes and removes a connection's kernel mount.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum Mounting {
@@ -72,6 +83,29 @@ pub enum Mounting {
 pub(crate) fn create_directory(target: &Path) -> io::Result<()> {
     DirBuilder::new().mode(0o755).create(target)
 }
+
+/// The open directory retained underneath a session's own mount.
+#[derive(Debug)]
+pub struct MountDirectory(File);
+
+impl MountDirectory {
+    /// Keep the directory object alive across attach and detach.
+    pub fn open(path: &Path) -> io::Result<Self> {
+        File::open(path).map(Self)
+    }
+
+    /// After detach, refuse a path that no longer names the held inode.
+    pub fn remove(&self, path: &Path) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let original = self.0.metadata()?;
+        let current = std::fs::symlink_metadata(path)?;
+        if (original.dev(), original.ino()) != (current.dev(), current.ino()) {
+            return Err(io::Error::from_raw_os_error(Errno::ESTALE as i32));
+        }
+        std::fs::remove_dir(path)
+    }
+}
+
 pub(crate) fn open_device() -> io::Result<OwnedFd> {
     OpenOptions::new()
         .read(true)
@@ -134,12 +168,12 @@ pub(crate) fn detach_lazy(mounting: Mounting, target: &Path) -> Result<(), Errno
 /// A same-device bind is a mount point too. Only a completed table
 /// read can establish that the canonical target has no mount.
 pub fn is_mount_point(path: &Path) -> io::Result<bool> {
-    scan(path, None).map(|(entry, _)| entry.is_some())
+    mounted_at(path).map(|entry| entry.is_some())
 }
 /// Only a successful scan can establish that no mount is present. In
 /// particular ENOENT opening procfs does not establish a detached mount.
-pub(crate) fn mounted_at(target: &Path) -> io::Result<Option<MountEntry>> {
-    scan(target, None).map(|(entry, _)| entry)
+pub fn mounted_at(target: &Path) -> io::Result<Option<MountEntry>> {
+    scan_table(Path::new(MOUNT_TABLE), target, None).map(|(entry, _)| entry)
 }
 
 /// Read the unique mount at this path. Stacked rows are ambiguous.
@@ -154,7 +188,7 @@ pub(crate) fn entries(
     target: &Path,
     control: Option<&Path>,
 ) -> io::Result<(MountEntry, ControlRow)> {
-    let (found, root) = scan(target, control)?;
+    let (found, root) = scan_table(Path::new(MOUNT_TABLE), target, control)?;
     let entry =
         found.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "kernel mount table entry"))?;
     Ok((entry, root))
@@ -162,11 +196,10 @@ pub(crate) fn entries(
 
 type ControlRow = io::Result<Option<MountEntry>>;
 
-fn scan(target: &Path, control: Option<&Path>) -> io::Result<(Option<MountEntry>, ControlRow)> {
-    scan_table(Path::new(MOUNT_TABLE), target, control)
-}
-
-fn scan_table(
+/// Read a Linux mountinfo table once for a target and its optional
+/// control mount. A missing table is an error, a missing target is None,
+/// and a control error leaves the target available to unwind attach.
+pub fn scan_table(
     table: &Path,
     target: &Path,
     control: Option<&Path>,
@@ -237,9 +270,7 @@ impl Identity {
         ours(current)
             && match self {
                 Self::Pinned(_file, id) => current.id == id,
-                Self::Recorded(row) => {
-                    ours(&row) && current.id == row.id && current.device == row.device
-                }
+                Self::Recorded(row) => row.same_mount(current),
             }
     }
 }
@@ -453,21 +484,4 @@ pub(crate) fn negotiate(config: &mut KernelConfig, writeback: bool) -> io::Resul
         congestion_threshold: background,
         page_size,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn missing_mount_table_does_not_prove_detach() {
-        let target = Path::new("/layerfs-no-mount-here");
-        assert_eq!(
-            scan_table(Path::new("/proc/self/no-such-mount-table"), target, None)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::NotFound
-        );
-        assert_eq!(mounted_at(target).unwrap(), None);
-    }
 }

@@ -26,6 +26,7 @@ pub mod registry;
 pub(crate) mod remove;
 #[doc(hidden)]
 pub mod serve;
+mod stage;
 #[cfg(unix)]
 #[doc(hidden)]
 pub mod startup;

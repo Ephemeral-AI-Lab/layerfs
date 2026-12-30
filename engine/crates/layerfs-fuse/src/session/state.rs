@@ -67,7 +67,7 @@ pub struct KernelSession {
     pub(super) directory: PathBuf,
     /// Pin the original private directory across detach to prevent inode reuse.
     /// Adopted paths have no pin and are never removed.
-    pub(super) owned_directory: Option<File>,
+    pub(super) owned_directory: Option<crate::mount::MountDirectory>,
     /// Who removes the kernel mount: every detach of this session uses it.
     pub(super) mounting: Mounting,
     pub(super) queue: MountRequests,
@@ -134,7 +134,7 @@ impl KernelSession {
                 if self
                     .entry
                     .as_ref()
-                    .is_some_and(|bound| super::forced::same_mount(bound, &current)) =>
+                    .is_some_and(|bound| bound.same_mount(&current)) =>
             {
                 Ok(true)
             }

@@ -1,9 +1,7 @@
 //! Windows TCP admission and retirement. Each probe is nonblocking.
 //! Only the connection table protects accept, initialization and publication.
 //! Filesystem workers never take this lock.
-use super::{
-    give_way, Connection, Lifecycle, Released, Server, Shared, CONNECTIONS_HELD, PAUSE, WAKE_PAUSE,
-};
+use super::{give_way, Connection, Lifecycle, Released, Server, Shared, CONNECTIONS_HELD, PAUSE};
 use std::{
     fmt, io,
     net::{Shutdown, SocketAddr, TcpListener},
@@ -285,7 +283,7 @@ impl Server {
                     "NFS client still connected",
                 ));
             }
-            thread::sleep(remaining.min(WAKE_PAUSE));
+            super::wake_pause(remaining);
         }
     }
 

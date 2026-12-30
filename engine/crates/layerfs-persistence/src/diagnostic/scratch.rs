@@ -5,13 +5,23 @@ use layerfs_content::{
 };
 use rusqlite::{Connection, OptionalExtension};
 
-pub(crate) struct Scratch(pub Connection);
+/// A diagnostic's independent temporary database. Only the diagnostic
+/// code owns the mutable connection. This cannot wrap a Store connection.
+pub struct Scratch(pub(super) Connection);
+
+impl AsRef<Connection> for Scratch {
+    fn as_ref(&self) -> &Connection {
+        &self.0
+    }
+}
+
 fn error(_: rusqlite::Error) -> ContentError {
     ContentError::ProviderFailure {
         what: "diagnostic scratch",
     }
 }
 impl Scratch {
+    /// Create the private backing for a single observation.
     pub fn new() -> ContentResult<Self> {
         // An empty SQLite filename creates an independently owned on-disk
         // temporary database, removed by SQLite when this connection closes.
@@ -29,7 +39,7 @@ impl Scratch {
     ) -> Result<T, crate::backend::error::BackendError> {
         let result = options.watch_sqlite(
             "layerfs-scratch-watch",
-            self.0.get_interrupt_handle(),
+            self.as_ref().get_interrupt_handle(),
             crate::backend::error::BackendError::Cancelled,
             || run(self),
         )?;
@@ -37,7 +47,7 @@ impl Scratch {
         options.check()?;
         result
     }
-    pub fn clear(&mut self) -> ContentResult<()> {
+    pub(super) fn clear(&mut self) -> ContentResult<()> {
         self.0.execute("DELETE FROM records", []).map_err(error)?;
         Ok(())
     }
@@ -104,52 +114,5 @@ impl IndexedEditBacking for Scratch {
                 .map_err(|_| ContentError::InvalidRecord("diagnostic scratch key"))
         })
         .collect()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Scratch;
-    use crate::backend::error::BackendError;
-    use crate::diagnostic::Options;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn cancellation_between_statements_interrupts_the_next_scan() {
-        let mut scratch = Scratch::new().unwrap();
-        let stop = AtomicBool::new(false);
-        let options = Options {
-            cancelled: Some(&stop),
-            ..Options::default()
-        };
-        let result = scratch.observe(options, |scratch| {
-            scratch.0.execute_batch("SELECT 1").unwrap();
-            stop.store(true, Ordering::Relaxed);
-            // Synchronize on the actual idle interrupt, not a guessed sleep.
-            let end = Instant::now() + Duration::from_secs(5);
-            while !scratch.0.is_interrupted() {
-                assert!(Instant::now() < end, "watcher did not interrupt");
-                std::thread::yield_now();
-            }
-            // Starting a statement clears an idle SQLite interrupt. Verify the
-            // scan itself is cut, independently of observe's final flag check.
-            let error = scratch
-                .0
-                .query_row(
-                    "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL
-                     SELECT i+1 FROM seq WHERE i<1000000) SELECT sum(i) FROM seq",
-                    [],
-                    |row| row.get::<_, i64>(0),
-                )
-                .unwrap_err();
-            assert_eq!(
-                error.sqlite_error_code(),
-                Some(rusqlite::ErrorCode::OperationInterrupted)
-            );
-            Ok(())
-        });
-        assert_eq!(result, Err(BackendError::Cancelled));
-        scratch.0.execute_batch("SELECT 1").unwrap();
     }
 }

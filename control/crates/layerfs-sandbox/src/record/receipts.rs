@@ -129,24 +129,18 @@ pub fn completed(directory: &Path, id: &str) -> Result<Option<(WorkspaceRecord, 
 /// Join the owner without holding a discovery turn. A timeout, lost
 /// owner or restored record cannot authorize a second dispatch.
 pub fn join(state: &SandboxState, token: WorkspaceToken, deadline: Instant) -> Outcome {
-    loop {
+    let terminal = layerfs_os::process::wait_bounded(deadline, Duration::from_millis(10), || {
         match super::find_token(state, token) {
-            Ok(Some(value)) => return super::repeat(&value),
-            Err(error) if error.code == "Busy" => {}
-            Err(error) => return Err(error),
-            Ok(None) => {
-                return Err(refused(
-                    "Unknown",
-                    "unmount ended without a terminal receipt",
-                ))
-            }
+            Ok(Some(value)) => super::repeat(&value).map(Some),
+            Err(error) if error.code == "Busy" => Ok(None),
+            Err(error) => Err(error),
+            Ok(None) => Err(refused(
+                "Unknown",
+                "unmount ended without a terminal receipt",
+            )),
         }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(refused("Unknown", "unmount still in progress"));
-        }
-        std::thread::sleep(left.min(Duration::from_millis(10)));
-    }
+    })?;
+    terminal.ok_or_else(|| refused("Unknown", "unmount still in progress"))
 }
 
 /// Recycle only completed receipts. A separate bounded probe budget
@@ -205,15 +199,20 @@ pub fn prune(state: &SandboxState) -> Result<()> {
 /// Detached Workspaces never contribute a mount point to a dead daemon's
 /// kernel cleanup. Their only remaining claim is an exact Store intent.
 /// The lease covers the proof of death and the handoff of that intent.
-pub(crate) struct Retired {
+pub struct Retired {
     file: std::path::PathBuf,
     _lease: super::Lease,
-    pub(crate) intent: crate::lifecycle::mount_intents::Bound,
+    intent: crate::lifecycle::mount_intents::Bound,
 }
 
 impl Retired {
+    /// The binding protected by this receipt's exclusive lease.
+    pub fn intent(&self) -> &crate::lifecycle::mount_intents::Bound {
+        &self.intent
+    }
+
     /// Only after the recorded daemon has stopped and its owner was deleted.
-    pub(crate) fn collect(self) -> Result<()> {
+    pub fn collect(self) -> Result<()> {
         std::fs::remove_file(&self.file).map_err(failed)?;
         std::fs::remove_file(self.file.with_extension("unmount-lock")).map_err(failed)
     }
@@ -222,7 +221,7 @@ impl Retired {
 /// The caller holds the discovery turn. An idle host daemon and a crashed
 /// daemon have the same proof requirement. A missing key or another
 /// incarnation is never evidence that this particular owner has exited.
-pub(crate) fn retired_by(directory: &Path, store: &str) -> Result<Vec<Retired>> {
+pub fn retired_by(directory: &Path, store: &str) -> Result<Vec<Retired>> {
     use crate::lifecycle::mount_intents::{recorded_bound, Bound};
     let Some(instance) = discovery::recorded_instance(directory, store) else {
         return Ok(Vec::new());
@@ -262,73 +261,4 @@ pub(crate) fn retired_by(directory: &Path, store: &str) -> Result<Vec<Retired>> 
         });
     }
     Ok(retired)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn retirement_selection_requires_completed_cleanup_and_exact_owner() {
-        use layerfs_home::{disk::private_dir, secret::keys};
-        let root = std::env::temp_dir().join(format!(
-            "layerfs-retirement-{}",
-            hex(&layerfs_home::record::token::random().unwrap()[..8])
-        ));
-        let workspace = root.join("workspace");
-        let daemon = discovery::daemon_dir(&root, "shop");
-        for directory in [
-            root.as_path(),
-            workspace.as_path(),
-            daemon.parent().unwrap(),
-            daemon.as_path(),
-        ] {
-            private_dir(directory).unwrap();
-        }
-        let instance = [1; 32];
-        let write = |n: u8, owner: [u8; 32], pending: bool| {
-            let id = hex(&[n; 32]);
-            let path = workspace.join(format!("{id}.unmount"));
-            let json = path.with_extension("json");
-            WorkspaceRecord::mounted(id, None, ("app", "shop"), ("b1", "/shared"), 8)
-                .write(&json)
-                .unwrap();
-            let binding = read_record(&json).unwrap().unwrap();
-            layerfs_store::data::project::record::discovery::save(
-                &path,
-                SdkValue::map([
-                    ("v", SdkValue::Int(VERSION)),
-                    ("state", SdkValue::text("Unmounted")),
-                    ("path", SdkValue::text("/shared")),
-                    ("binding", binding),
-                    ("instance", SdkValue::text(hex(&owner))),
-                    ("controlCleanup", SdkValue::Bool(pending)),
-                    (
-                        "answer",
-                        SdkValue::map([("cleanup", SdkValue::text("Held"))]),
-                    ),
-                ]),
-            )
-            .unwrap();
-            std::fs::remove_file(json).unwrap();
-            path
-        };
-        let own = write(3, instance, false);
-        let pending = write(4, instance, true);
-        let other = write(5, [2; 32], false);
-        assert!(retired_by(&root, "shop").unwrap().is_empty());
-        keys::save_daemon_keys(
-            &daemon,
-            &SdkValue::map([("instance", SdkValue::Bytes(instance.to_vec()))]),
-        )
-        .unwrap();
-        let mut selected = retired_by(&root, "shop").unwrap();
-        assert_eq!(selected.len(), 1);
-        let selected = selected.pop().unwrap();
-        assert_eq!(selected.intent.bound.as_ref().unwrap().0, [3; 32]);
-        assert!(own.exists(), "selection alone is not proof of daemon death");
-        selected.collect().unwrap();
-        assert!(!own.exists() && pending.exists() && other.exists());
-        std::fs::remove_dir_all(root).unwrap();
-    }
 }
