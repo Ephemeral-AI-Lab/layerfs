@@ -7,6 +7,8 @@ mod memory;
 mod namespace_scaling;
 mod postgresql;
 #[cfg(unix)]
+mod recorded_names;
+#[cfg(unix)]
 mod sqlite;
 #[path = "../support/mod.rs"]
 mod support;

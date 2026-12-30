@@ -59,19 +59,6 @@ pub(super) struct Reread {
     pub(super) changed: Vec<u64>,
 }
 
-/// Adds a merge Save's counts to the Commit's: its objects, records, packs
-/// and bytes.
-pub(super) fn add_saved(total: &mut WriteOutcome, saved: &WriteOutcome) {
-    total.inserted += saved.inserted;
-    total.reused += saved.reused;
-    total.full_records += saved.full_records;
-    total.prefix_records += saved.prefix_records;
-    total.packs += saved.packs;
-    total.canonical_bytes += saved.canonical_bytes;
-    total.stored_bytes += saved.stored_bytes;
-    total.metadata_bytes += saved.metadata_bytes;
-}
-
 /// Per-Branch contention window: after `HOT_BRANCH_THRESHOLD` fused races on
 /// the same Branch within `HOT_BRANCH_WINDOW`, concurrent Commits on that
 /// Branch skip the doomed optimistic CAS round-trip and go straight to
@@ -272,18 +259,10 @@ impl BoundWorkspace {
             self.merge_candidate(&save, snapshot, &current, root, via)
         })?;
         retained.phase = CommitPhase::Finish;
-        let saved = phase(timing, "finish", || {
-            save.finish().map_err(CommitError::Storage)
-        })?;
-        self.store.note_save(&saved);
-        if let Some(total) = retained.saved.as_mut() {
-            add_saved(total, &saved);
-        }
+        self.finish_merge_save(save, retained, timing, "finish")?;
         let reader = storage.reader_after_save().map_err(CommitError::Storage)?;
-        let mut directories = layerfs_content::compare::ChangedDirectories::default();
-        let logical = phase(timing, "logical.count", || {
-            let counted = report.untimed;
-            self.logical_after(&reader, root.0, counted, logical, Some(&mut directories))
+        let (logical, directories) = phase(timing, "logical.count", || {
+            crate::store::changes::between(&reader, root, report.untimed, logical)
         })?;
         phase(timing, "bindings", || {
             super::hints::record_directory_bindings(&reader, &*self.store.history, &directories)
@@ -461,10 +440,5 @@ impl BoundWorkspace {
             super::hints::record_rows(&*self.store.history, &rows)?;
         }
         Ok(saved)
-    }
-
-    fn settle_saved(&self, saved: WriteOutcome, retained: &mut CommitFailure) {
-        self.store.note_save(&saved);
-        retained.saved = Some(saved);
     }
 }

@@ -578,32 +578,18 @@ fn merge_inner(
     store.note_save(&saved);
     // Counted over finished, reference-closed objects, as a Commit counts.
     let reader = storage.reader_after_save().map_err(args::failed)?;
-    // File lengths from the Store catalogue a window at a time, as a Commit
-    // counts them, never from each changed file's root (#364).
-    let mut refused = None;
-    let logical = layerfs_content::filesystem::construction::statistics::logical_size_after_with(
-        &reader,
-        left_root,
-        merged_root,
-        known,
-        &mut |roots| {
-            reader.file_lengths(roots).map_err(|error| {
-                refused = Some(error);
-                layerfs_content::ContentError::OutputRejected
-            })
-        },
-    )
-    .map_err(|error| match refused.take() {
-        Some(error) => args::storage_failure(error),
-        None => args::walk_failure(reader.take_failure(), error),
-    })?;
-    crate::store::record_new_bindings(&reader, catalog, Some(left_root), merged_root).map_err(
-        |error| match error {
-            CommitError::History(error) => history(error),
-            CommitError::Content { error, .. } => args::walk_failure(reader.take_failure(), error),
-            error => args::failed(format!("{error:?}")),
-        },
-    )?;
+    // File lengths come from the Store catalogue a window at a time, never from
+    // each changed file's root (#364).
+    let failure = |error| match error {
+        CommitError::History(error) => history(error),
+        CommitError::Storage(error) => args::storage_failure(error),
+        CommitError::Content { error, .. } => args::walk_failure(reader.take_failure(), error),
+        error => args::failed(format!("{error:?}")),
+    };
+    let (logical, directories) =
+        crate::store::changes::between(&reader, left_root, merged_root, known).map_err(failure)?;
+    crate::workspace::commit::hints::record_directory_bindings(&reader, catalog, &directories)
+        .map_err(failure)?;
     reader.leave();
     let base = match (left_side, right_side, rn) {
         (MergeSide::Main, _, _) => match ln {

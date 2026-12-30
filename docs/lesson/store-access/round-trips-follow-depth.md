@@ -66,9 +66,10 @@ are **measured**, one sample, in the named commit's own base and head arms.
   difference notes the changed directories (`ChangedDirectories`) and
   `directory_bindings` diffs them 128 at a time, both root pages of a window in one
   demand of at most 2 MiB. Measured C4s4 `bindings` 11,403 → 2,056 (`0e8c0a79ae`).
-  Lives in `core/crates/layerfs-content/src/compare/tree.rs` (`directory_bindings`,
-  `new_bindings`), called from `engine/crates/layerfs-store-service/src/workspace/commit/hints.rs`
-  (`record_new_bindings`).
+  Lives in `core/crates/layerfs-content/src/compare/tree.rs`: `directory_bindings`,
+  called from `engine/crates/layerfs-store-service/src/workspace/commit/hints.rs`
+  (`record_directory_bindings`), and `new_bindings`, called from
+  `engine/crates/layerfs-project/src/import/hints.rs`.
 - **F2, publication waves** (write side). Before: a ~60 B similar file's ring proposal
   was often still unpublished in the same Save, so `register_ready` published it first,
   about 6 trips per file. Now the Save trials against kept bytes

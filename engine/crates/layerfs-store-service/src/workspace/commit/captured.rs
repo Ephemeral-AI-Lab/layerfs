@@ -70,7 +70,7 @@ impl CapturedLogical {
             .take_bindings()
             .map(|bindings| super::hints::CapturedBindings::new(bindings, self.scope));
         let mut records = IndexedEditRecords::new(owner, self.scope);
-        let counted = super::run::with_file_lengths(reader, |lengths| {
+        let counted = crate::store::changes::with_file_lengths(reader, |lengths| {
             self.changes.count(&mut records, known, lengths)
         });
         match (counted, records.into_custody().failure) {

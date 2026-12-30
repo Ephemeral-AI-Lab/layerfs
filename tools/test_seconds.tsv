@@ -856,6 +856,9 @@ layerfs-store-service	merge	by_serial::a_new_link_in_a_merged_directory_is_lost_
 layerfs-store-service	merge	large_text::a_text_of_exactly_the_merge_byte_bound_merges	0.5
 layerfs-store-service	merge	large_text::a_text_past_one_mebibyte_and_the_line_bound_is_too_large	0.5
 layerfs-store-service	merge	paths::a_merge_names_its_paths_without_listing_the_tree	1.2
+layerfs-store-service	merge	saved_tree::a_failure_after_the_save_refuses_the_merge	0.6
+layerfs-store-service	merge	saved_tree::a_merge_records_the_names_it_adds_at_the_folder_limit	1.2
+layerfs-store-service	merge	saved_tree::a_refused_hint_batch_refuses_the_commit	0.9
 layerfs-store-service	merge	scale::a3_directory_move_past_the_former_budget	7.7
 layerfs-store-service	mount	fault_drop::a_connection_dropped_at_any_message_of_a_mount	1.7
 layerfs-store-service	mount	fault_drop::a_connection_dropped_at_any_message_of_an_unmount	1.3
