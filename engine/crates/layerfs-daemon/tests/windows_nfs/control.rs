@@ -1,10 +1,7 @@
 //! The real Workspace registry and its existing status, Commit and unmount
 //! controls. Absence of a Windows drive must never become a Ready reply.
 use super::{seed, start, Client};
-use layerfs_daemon::{
-    workspace::{Failure, Service, WindowsNfsAccess},
-    OwnerError,
-};
+use layerfs_daemon::workspace::{Failure, Service, WindowsNfsAccess};
 use layerfs_history::{BranchId, CommitOutcome, WorkspaceId};
 use layerfs_persistence::PostgresSelection;
 use layerfs_protocol::daemon::{
@@ -70,14 +67,10 @@ fn retire(service: &Service, token: WorkspaceToken, dir: &Path) {
             {
                 std::thread::yield_now()
             }
-            Err(Failure::Owner(OwnerError::Retained(cause))) => {
-                assert!(
-                    matches!(cause.as_ref(),OwnerError::Deletion{cause,..}if cause.kind()==std::io::ErrorKind::Unsupported),
-                    "{cause:?}"
-                );
+            Err(Failure::Rejected(ControlCode::Missing, _)) => {
                 let file = dir.join(format!("{}.sqlite", token.namespace));
-                assert!(file.is_file());
-                println!("NOT_CLEANED {}", file.display());
+                assert!(!file.try_exists().unwrap());
+                println!("CLEANED {}", file.display());
                 break;
             }
             other => panic!("unexpected terminal result {other:?}"),

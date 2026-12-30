@@ -865,13 +865,14 @@ def unsafe_violations(path, source):
         ):
             found.append((1, "Windows drive lookup permits only one QueryDosDeviceW declaration and call"))
     if crate == "layerfs-os" and relative.as_posix() == "src/windows_store/native.rs":
-        # Windows Store admission. Query the current process identity,
-        # the file and its volume, and lock one fixed byte on that file.
+        # NTFS admission, fixed writer lock and the sole approved
+        # disposition class on the terminal Workspace file handle.
         permitted = {
             "GetDriveTypeW",
             "GetVolumeInformationByHandleW",
             "GetFinalPathNameByHandleW",
             "GetFileInformationByHandle",
+            "SetFileInformationByHandle",
             "GetKernelObjectSecurity",
             "GetTokenInformation",
             "LockFileEx",
@@ -886,7 +887,14 @@ def unsafe_violations(path, source):
             or set(names) != permitted
             or any(len(re.findall(r"\b" + name + r"\s*\(", code)) != 2 for name in permitted)
             or compact.count("extern") != 2
-            or compact.count("unsafe") != 10
+            or compact.count("unsafe") != 11
+            or "fnSetFileInformationByHandle(file:Handle,class:i32,info:*constu8,size:u32)->i32;"
+            not in compact.replace(",)", ")")
+            or (
+                "pub(super)fndispose(file:&File)->io::Result<()>{constFILE_DISPOSITION_INFO:i32=4;letdelete:u8=1;"
+                "check(unsafe{SetFileInformationByHandle(file.as_raw_handle(),FILE_DISPOSITION_INFO,&delete,1)})}"
+            )
+            not in compact.replace(",)", ")")
             or compact.count("#[link(") != 2
             or '#[link(name="kernel32")]' not in compact
             or '#[link(name="advapi32")]' not in compact
@@ -898,7 +906,9 @@ def unsafe_violations(path, source):
             or "LockFileEx(raw,EXCLUSIVE|ifwait{0}else{FAIL_IMMEDIATELY},0,1,0,&mutpos" not in compact
             or "UnlockFileEx(raw,0,1,0,&mutpos" not in compact
         ):
-            found.append((1, "Windows Store permits only reviewed identity queries and a fixed writer range"))
+            found.append(
+                (1, "Windows NTFS permits reviewed identity checks, fixed lock and Workspace disposition only")
+            )
     if crate == "layerfs-os" and relative.as_posix() == "src/windows_rename.rs":
         # One synchronous Windows file operation with an owned source handle.
         compact = "".join(code.split())

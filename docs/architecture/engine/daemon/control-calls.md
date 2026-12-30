@@ -170,11 +170,12 @@ accepts its dedicated tag 13 only on the matching terminal request.
 Tag 3 remains an acknowledgement with no proof of file deletion. An
 offer, a client close and an observation cannot certify reclamation.
 
-The Windows owner currently retains the overlay, so the CLI reports
-`cleanup=NOT_CLEANED`. Keep that file. A lost answer leaves the
-outcome unknown. Restart in a fresh
-directory and bind the stored Branch to inspect known committed bytes.
-The old overlay remains in caller custody. The [process test](../../../../engine/crates/layerfs-service/tests/windows_service/process.rs)
+After verified [last-owner disposal](../overlay/README.md), the CLI
+reports `cleanup=CLEANED` for that numeric overlay only. Otherwise a
+known unmount reports `cleanup=NOT_CLEANED`. Keep the runtime and do not
+repeat the request. A lost answer leaves the outcome unknown even when
+the service completed Close. Restart in a fresh directory and bind the
+stored Branch to inspect known committed bytes. The [process test](../../../../engine/crates/layerfs-service/tests/windows_service/process.rs)
 also interrupts a daemon during a later uncommitted edit.
 
 #### Optional discovery for the controller

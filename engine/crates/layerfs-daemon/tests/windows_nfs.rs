@@ -17,7 +17,7 @@ use fixture::{seed, BINDING, CURSOR};
 use layerfs_daemon::{
     bootstrap::open_store_observed,
     store::{BindRequest, BoundWorkspace, CommitOptions, Store},
-    Mounted, Owner, OwnerClient, OwnerConfig, OwnerError,
+    Mounted, Owner, OwnerClient, OwnerConfig,
 };
 use layerfs_history::{BranchId, CommitOutcome, WorkspaceId};
 use layerfs_nfs::{ExportConfig, Server};
@@ -154,14 +154,10 @@ impl View {
                 Ok(layerfs_overlay::CleanupState::Queued) if Instant::now() < deadline => {
                     std::thread::yield_now()
                 }
-                Err(OwnerError::Retained(cause)) => {
-                    assert!(
-                        matches!(cause.as_ref(),OwnerError::Deletion{cause,..} if cause.kind()==std::io::ErrorKind::Unsupported),
-                        "{cause:?}"
-                    );
-                    let retained = dir.join(format!("{namespace}.sqlite"));
-                    assert!(retained.is_file());
-                    println!("NOT_CLEANED {}", retained.display());
+                Ok(layerfs_overlay::CleanupState::Gone) => {
+                    let file = dir.join(format!("{namespace}.sqlite"));
+                    assert!(!file.try_exists().unwrap());
+                    println!("CLEANED {}", file.display());
                     break;
                 }
                 other => panic!("unexpected overlay custody {other:?}"),

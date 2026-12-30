@@ -90,16 +90,20 @@ impl<'a> View<'a> {
         assert_eq!(closed.get("unmounted"), Some(&SdkValue::Bool(false)));
     }
 
+    fn backing(&self) -> PathBuf {
+        self.records
+            .join("runtime")
+            .join(format!("{}.sqlite", self.namespace))
+    }
+
     fn unmount(&self) {
+        let overlay = self.backing();
+        assert!(overlay.is_file());
         let ended = self.run("unmount", &[], None);
         assert_eq!(ended.get_text("outcome"), Some("unmounted"));
         assert!(ended.get_bool("unmounted"));
-        assert_eq!(ended.get_text("cleanup"), Some("NOT_CLEANED"));
-        let overlay = self
-            .records
-            .join("runtime")
-            .join(format!("{}.sqlite", self.namespace));
-        assert!(overlay.is_file());
+        assert_eq!(ended.get_text("cleanup"), Some("CLEANED"));
+        assert!(!overlay.try_exists().unwrap());
     }
 }
 
@@ -336,8 +340,10 @@ fn parallel_mounts_and_discarded_commit_output() {
     println!(
         "CHECK live independent mounts share only the published bytes, Commit found without stdout"
     );
+    assert_ne!(left.backing(), right.backing());
     left.drain("scratch.bin");
     left.unmount();
+    assert!(right.backing().is_file());
     assert_eq!(
         right.run("status", &[], None).get_text("commit"),
         Some(head)
@@ -376,10 +382,7 @@ fn a_blocked_reclamation_does_not_undo_close_or_get_replayed() {
     assert_eq!(view.head, base);
     view.write("unpublished.txt", b"owned by this Workspace");
     view.drain("unpublished.txt");
-    let file = view
-        .records
-        .join("runtime")
-        .join(format!("{}.sqlite", view.namespace));
+    let file = view.backing();
     let held = fs::OpenOptions::new()
         .read(true)
         .share_mode(3)
@@ -453,4 +456,27 @@ fn populated_import_then_edit_and_reopen() {
     assert_eq!(fs::read(temp.join("source/note.txt")).unwrap(), b"imported");
     assert!(fs::read(temp.join("source/folder/raw.bin")).unwrap() == bytes);
     println!("CHECK imported 70169 bytes, shortened one file, reopened Commit and retained source");
+}
+
+#[test]
+#[ignore = "fresh private NTFS root, installed CLI and service, Client for NFS"]
+fn second_name_blocks_disposal_after_verified_close() {
+    assert!(service_available());
+    let temp = new_root();
+    let (root, _) = provision(&temp);
+    let view = View::mount(&root, true);
+    view.write("linked.txt", b"private");
+    view.drain("linked.txt");
+    let file = view.backing();
+    let alias = temp.join("alias.bin");
+    fs::hard_link(&file, &alias).unwrap();
+    let ended = view.run("unmount", &[], None);
+    assert_eq!(ended.get_text("outcome"), Some("unmounted"));
+    assert!(ended.get_bool("unmounted"));
+    assert_eq!(ended.get_text("cleanup"), Some("NOT_CLEANED"));
+    wait_for_idle();
+    let bytes = fs::read(&file).unwrap();
+    assert!(bytes.starts_with(b"SQLite format 3\0"));
+    assert!(fs::read(alias).unwrap() == bytes);
+    println!("CHECK both names of a linked Workspace survived terminal close");
 }

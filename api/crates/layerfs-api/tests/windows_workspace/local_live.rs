@@ -86,7 +86,7 @@ fn public_store_restart() {
         "CHECK SDK held both NTFS records until confirmed idle close and released them unchanged"
     );
     assert!(first.process.controller(super::address(188)).is_err());
-    assert!(writer.backing(&first).is_file());
+    assert!(!writer.backing(&first).try_exists().unwrap());
     reject(&root, &first.state);
     println!("CHECK public project committed CLI bytes and closed the first service");
     let mut second = Daemon::local(&root, runtime.join("restart"), 189);
@@ -99,7 +99,7 @@ fn public_store_restart() {
     reader.drain(&second, "receipt.txt");
     reader.end(&second);
     second.process.finish().unwrap();
-    assert!(reader.backing(&second).is_file());
+    assert!(!reader.backing(&second).try_exists().unwrap());
     println!("CHECK public SDK started and confirmed two guarded service exits");
     println!("CHECK project authority rechecked, new daemon observed committed 70169 bytes");
 }
@@ -164,9 +164,9 @@ fn missing_terminal_reply() {
     drop(connection);
     println!("CHECK terminal reply missing, outcome unknown, no replay");
     first.process.finish().unwrap();
-    assert!(writer.backing(&first).is_file());
+    assert!(!writer.backing(&first).try_exists().unwrap());
     mounts(&root, &[]);
-    println!("CHECK idle exit independently confirmed, NOT_CLEANED overlay retained");
+    println!("CHECK idle exit and file absence independently confirmed despite lost reply");
     let mut other = Daemon::local(&root, runtime.join("restart"), 191);
     let reader = Offered::with_controller(&other, 191, false, other.config.clone());
     assert_eq!(reader.head, head);

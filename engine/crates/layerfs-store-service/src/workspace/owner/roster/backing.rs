@@ -11,7 +11,10 @@ use std::{
 
 pub struct Backing {
     pub path: PathBuf,
+    #[cfg(not(windows))]
     file: Option<std::fs::File>,
+    #[cfg(windows)]
+    file: Option<layerfs_os::windows_store::WorkspaceFile>,
     namespace: i64,
     incarnation: [u8; 32],
     #[cfg(unix)]
@@ -28,27 +31,13 @@ impl Backing {
         namespace: i64,
         incarnation: [u8; 32],
         pool: Weak<Workspaces>,
+        #[cfg(windows)] slot: layerfs_os::windows_store::WorkspaceSlot,
     ) -> io::Result<Self> {
         #[cfg(not(windows))]
         let file = std::fs::File::open(&path)?;
         #[cfg(windows)]
-        let file = {
-            // The newly created Overlay still holds its non-delete-sharing
-            // parent and file. Keep the name pinned past the SQLite close.
-            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .share_mode(3)
-                .custom_flags(0x0020_0000)
-                .open(&path)?;
-            if file.metadata()?.file_attributes() & 0x400 != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "overlay reparse point",
-                ));
-            }
-            file
-        };
+        let file = slot.bind()?;
+        #[cfg(unix)]
         let metadata = file.metadata()?;
         #[cfg(unix)]
         let named = std::fs::symlink_metadata(&path)?;
@@ -65,10 +54,9 @@ impl Backing {
         };
         #[cfg(unix)]
         let valid = metadata.is_file() && links == 1;
-        #[cfg(windows)]
-        let valid = metadata.is_file();
         #[cfg(not(any(unix, windows)))]
         let valid = false;
+        #[cfg(not(windows))]
         if !valid {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -92,6 +80,7 @@ impl Backing {
     pub fn terminal(&self) {
         self.terminal.store(true, Ordering::Release);
     }
+    #[cfg(not(windows))]
     fn delete(&self) -> io::Result<()> {
         #[cfg(unix)]
         let metadata = std::fs::symlink_metadata(&self.path)?;
@@ -131,15 +120,27 @@ impl Drop for Backing {
         if !self.terminal.load(Ordering::Acquire) || !matches!(self.closed.get(), Some(Ok(()))) {
             return;
         }
+        #[cfg(not(windows))]
         let deleted = self.delete();
         let file = self.file.take().expect("retained identity file");
+        #[cfg(not(windows))]
         let result = match deleted {
             Ok(()) => {
                 drop(file);
                 Ok(())
             }
-            Err(cause) => Err((cause, file)),
+            Err(cause) => Err(crate::OwnerError::Deletion {
+                cause,
+                backing: file,
+            }),
         };
+        #[cfg(windows)]
+        let result = file
+            .remove_after_close()
+            .map_err(|(cause, retained)| match retained {
+                Some(backing) => crate::OwnerError::Deletion { cause, backing },
+                None => crate::OwnerError::Io(cause),
+            });
         if let Some(pool) = self.pool.upgrade() {
             pool.deleted(self.namespace, self.incarnation, result);
         }

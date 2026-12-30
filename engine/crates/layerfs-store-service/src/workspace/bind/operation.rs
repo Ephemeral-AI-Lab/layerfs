@@ -144,8 +144,8 @@ impl BoundWorkspace {
     fn close_once(&self, private: bool, release: Release) -> Result<(), crate::store::CloseError> {
         let mut overlay = self.owner.close(self.route());
         // A broken Workspace refuses its logical close, and nothing can use it
-        // again: it is given back as a private one is, and its file goes when
-        // the caller retires its namespace.
+        // again. Its namespace can retire, but on Windows a broken
+        // connection cannot authorize file disposal.
         if overlay.is_err() && !private && self.broken().is_some() {
             overlay = Ok(());
         }

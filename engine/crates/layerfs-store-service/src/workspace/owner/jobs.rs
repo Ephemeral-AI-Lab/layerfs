@@ -462,6 +462,13 @@ impl OwnerClient {
             None => Ok(self.clone()),
         }
     }
+    /// Keep a failed Windows binding even if its database later closes.
+    #[cfg(windows)]
+    pub(crate) fn abandon_namespace(&self, namespace: i64) -> Result<(), OwnerError> {
+        self.roster()
+            .ok_or(OwnerError::InvalidAdmission)?
+            .retire_with(namespace, false)
+    }
     pub fn retire_namespace(&self, namespace: i64) -> Result<(), OwnerError> {
         self.roster()
             .ok_or(OwnerError::InvalidAdmission)?

@@ -12,7 +12,7 @@ use layerfs_store_service::families::call;
 use std::{fs, path::Path};
 
 pub fn lane(label: &str, build: impl FnOnce(&Path) -> usize) -> support::Fixture {
-    let host = installed::Fixture::empty(label);
+    let host = installed::Fixture::empty(label, true);
     let input = host.directory.join("input");
     fs::create_dir(&input).unwrap();
     assert_eq!(build(&input), 1);
@@ -51,7 +51,12 @@ pub fn lane(label: &str, build: impl FnOnce(&Path) -> usize) -> support::Fixture
             ("changes", V::List(vec![write])),
         ]),
     );
-    assert!(fixture.host.directory.join("1.sqlite").is_file());
+    assert!(!fixture
+        .host
+        .directory
+        .join("1.sqlite")
+        .try_exists()
+        .unwrap());
     assert!(!fixture
         .host
         .directory

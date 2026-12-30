@@ -269,9 +269,7 @@ fn explicit_discard_only_after_close() {
             Reply::Refused(r)
                 if r.code == ControlCode::Busy && r.detail == "Workspace cleanup pending" => {}
             Reply::Refused(r) => {
-                assert_eq!(r.code, ControlCode::Failed);
-                assert_eq!(r.phase, "owner submission");
-                assert!(r.detail.contains("overlay deletion platform"), "{r:?}");
+                assert_eq!(r.code, ControlCode::Missing);
                 assert!(r.published.is_none());
                 break;
             }
@@ -289,12 +287,12 @@ fn explicit_discard_only_after_close() {
         control.call(Request::EndSession),
         Ok(Reply::SessionEnded)
     ));
-    assert!(view.backing(&first).is_file());
-    println!("CHECK SDK NOT_CLEANED overlay after explicit discard");
+    assert!(!view.backing(&first).try_exists().unwrap());
+    println!("CHECK SDK verified file absence after explicit discard");
     let snapshot = Offered::open(&first, 199, false);
     assert_eq!(snapshot.head, view.head);
     snapshot.wire_only(&first, file);
-    println!("CHECK explicit discard preserved Branch and left backing in custody");
+    println!("CHECK explicit discard preserved Branch and removed only the closed file");
     first.process.terminate();
 }
 

@@ -230,10 +230,10 @@ mod review {
             )?;
             let ended = self.control("workspace.unmount", &self.receipt, V::map([]))?;
             require(
-                ended.get_bool("unmounted") && text(&ended, "cleanup")? == "NOT_CLEANED",
+                ended.get_bool("unmounted") && text(&ended, "cleanup")? == "CLEANED",
                 "terminal unmount",
             )?;
-            println!("CHECK terminal unmount, NOT_CLEANED overlay retained");
+            println!("CHECK terminal unmount, CLEANED overlay");
             Ok(())
         }
     }

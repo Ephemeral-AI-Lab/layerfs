@@ -534,14 +534,14 @@ mod live {
                 }
                 Err(reason) => {
                     assert!(
-                        matches!(reason.cause,OperationCause::Remote(refusal) if refusal.code==ControlCode::Failed && refusal.phase=="owner submission")
+                        matches!(reason.cause,OperationCause::Remote(refusal) if refusal.code==ControlCode::Missing)
                     );
                     let file = dir.join(format!("{}.sqlite", token.namespace));
-                    assert!(file.is_file());
-                    println!("NOT_CLEANED {}", file.display());
+                    assert!(!file.try_exists().unwrap());
+                    println!("CLEANED {}", file.display());
                     break;
                 }
-                _ => panic!("cleanup must report retained overlay"),
+                _ => panic!("cleanup must report closed overlay"),
             }
         }
     }

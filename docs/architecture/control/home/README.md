@@ -75,6 +75,9 @@ needs both verified records and a matching authenticated service.
 Unreadable or missing data stops the call. The owner never adopts a
 different service or sends a second mutation. Retain the records and
 `runtime` directory on failure, uncertain delivery and terminal Close.
+A [file cleanup receipt](../../engine/daemon/control-calls.md#letterless-unc)
+covers only this Workspace's numeric overlay. Keep the controller records,
+runtime guard and template even after `CLEANED`.
 The startup private key of the service never goes into any record.
 
 A [home lock](../../../../control/crates/layerfs-home/src/lock/home_windows.rs)

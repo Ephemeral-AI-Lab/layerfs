@@ -64,9 +64,11 @@ fn a_full_pool_serves_both_halves_of_unmount() {
             Reply::Refused(r)
                 if r.code == ControlCode::Busy && r.detail == "Workspace cleanup pending" => {}
             Reply::Refused(r) => {
-                assert_eq!(r.code, ControlCode::Failed);
-                assert_eq!(r.phase, "owner submission");
-                assert!(dir.join(format!("{}.sqlite", token.namespace)).is_file());
+                assert_eq!(r.code, ControlCode::Missing);
+                assert!(!dir
+                    .join(format!("{}.sqlite", token.namespace))
+                    .try_exists()
+                    .unwrap());
                 break;
             }
             _ => panic!("unexpected release state"),

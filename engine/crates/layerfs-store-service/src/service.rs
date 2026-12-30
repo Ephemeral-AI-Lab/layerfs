@@ -375,7 +375,7 @@ impl StoreService {
 
     /// Closes a private Workspace, gives its admission back and retires its
     /// overlay namespace. Its call is over and nobody else has it, so it ends
-    /// whatever failed: a broken overlay is closed and its file deleted too.
+    /// whatever failed. Windows keeps a broken or unconfirmed file.
     /// The first failure is reported after all of it. Nothing releases its
     /// mount intent again, so one whose release is lost is given up.
     pub fn release(&self, workspace: &BoundWorkspace) -> Result<(), String> {
@@ -388,6 +388,12 @@ impl StoreService {
             .map_err(|error| format!("{error:?}"));
         self.bound.fetch_sub(1, Ordering::AcqRel);
         let retired = self.owner().and_then(|owner| {
+            #[cfg(windows)]
+            if closed.is_err() {
+                return owner
+                    .abandon_namespace(workspace.route().namespace())
+                    .map_err(|error| error.to_string());
+            }
             owner
                 .retire_namespace(workspace.route().namespace())
                 .map_err(|error| error.to_string())

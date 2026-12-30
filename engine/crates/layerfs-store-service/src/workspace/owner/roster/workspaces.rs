@@ -184,8 +184,8 @@ impl Workspaces {
         }
         OwnerError::Retained(cause)
     }
-    /// The failure of an open whose namespace nobody has seen: its file is
-    /// deleted and its slot free again. A file that stays is logged (`fail`).
+    /// No route was issued. Log retained files, including all failed
+    /// Windows opens, without adopting a name that may predate the call.
     fn unopened(&self, namespace: i64, path: &Path, cause: OwnerError) -> OwnerError {
         if !remove_unopened(path, &cause) {
             return self.fail(namespace, cause);
@@ -250,14 +250,25 @@ impl Workspaces {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join(format!("{namespace}.sqlite"));
+        // Pin an unused private name before the Overlay's create_new.
+        // No failed open, template or previous service file can be bound.
+        #[cfg(windows)]
+        let slot = layerfs_os::windows_store::WorkspaceSlot::prepare(&path, namespace)
+            .map_err(|cause| self.unopened(namespace, &path, OwnerError::Io(cause)))?;
         let shared = Arc::new(Shared::new(namespace, self.reclaimer.clone()));
         let owner =
             match Owner::start_copy(&path, &self.template, self.profile, shared.clone()).result {
                 Ok(owner) => owner,
                 Err(cause) => return Err(self.unopened(namespace, &path, cause)),
             };
-        let backing = match Backing::new(path.clone(), namespace, incarnation, Arc::downgrade(self))
-        {
+        let backing = match Backing::new(
+            path.clone(),
+            namespace,
+            incarnation,
+            Arc::downgrade(self),
+            #[cfg(windows)]
+            slot,
+        ) {
             Ok(backing) => Arc::new(backing),
             Err(cause) => {
                 drop(owner);
@@ -364,7 +375,11 @@ impl Workspaces {
     pub fn retire(&self, namespace: i64) -> Result<(), OwnerError> {
         self.retire_with(namespace, true)
     }
-    fn retire_with(&self, namespace: i64, terminal: bool) -> Result<(), OwnerError> {
+    pub(in crate::workspace::owner) fn retire_with(
+        &self,
+        namespace: i64,
+        terminal: bool,
+    ) -> Result<(), OwnerError> {
         let owner = {
             let mut state = self.state.lock().map_err(|_| OwnerError::Stopped)?;
             let Some(Slot::Live { owner, incarnation }) = state.slots.get(&namespace) else {
@@ -390,11 +405,27 @@ impl Workspaces {
         if terminal {
             let shared = client.connection()?;
             let state = shared.state.lock().map_err(|_| OwnerError::Stopped)?;
-            state
-                .backing
-                .as_ref()
-                .ok_or(OwnerError::Stopped)?
-                .terminal();
+            let backing = state.backing.as_ref().ok_or(OwnerError::Stopped)?;
+            #[cfg(windows)]
+            {
+                // A shutdown, a broken connection or an unfinished logical
+                // close cannot be converted into a successful unmount.
+                if shared.broken.get().is_none()
+                    && state.db.as_ref().is_some_and(|db| {
+                        matches!(
+                            db.cleanup_state(),
+                            Ok(layerfs_overlay::CleanupState::Queued)
+                        )
+                    })
+                {
+                    backing.terminal();
+                } else {
+                    drop(state);
+                    self.fail(namespace, OwnerError::InvalidAdmission);
+                }
+            }
+            #[cfg(not(windows))]
+            backing.terminal();
         }
         let result = owner.stop();
         let mut observed = client.diagnostics()?;
@@ -409,12 +440,7 @@ impl Workspaces {
             Err(cause) => Err(self.fail(namespace, cause)),
         }
     }
-    pub fn deleted(
-        &self,
-        namespace: i64,
-        incarnation: [u8; 32],
-        result: Result<(), (std::io::Error, std::fs::File)>,
-    ) {
+    pub fn deleted(&self, namespace: i64, incarnation: [u8; 32], result: Result<(), OwnerError>) {
         match result {
             Ok(()) => {
                 if let Ok(mut state) = self.state.lock() {
@@ -429,8 +455,8 @@ impl Workspaces {
                         state.retired.closed_namespaces.saturating_add(1);
                 }
             }
-            Err((cause, backing)) => {
-                self.fail(namespace, OwnerError::Deletion { cause, backing });
+            Err(cause) => {
+                self.fail(namespace, cause);
             }
         }
     }

@@ -145,15 +145,15 @@ impl Offered {
     fn end<P>(&self, daemon: &Daemon<P>) {
         let ended = daemon.run(&self.receipt, &["unmount", &self.ws], None);
         assert!(ended.get_bool("unmounted"));
-        assert_eq!(ended.get_text("cleanup"), Some("NOT_CLEANED"));
+        assert_eq!(ended.get_text("cleanup"), Some("CLEANED"));
         let namespace = self.receipt.get_int("namespace").unwrap();
         let held = daemon.state.join(format!("{namespace}.sqlite"));
-        assert!(held.is_file());
+        assert!(!held.try_exists().unwrap());
         daemon.check_trace(&self.share);
         if let Some((_, private)) = self.share.split_once('/') {
             daemon.check_trace(private);
         }
-        println!("CHECK CLI NOT_CLEANED overlay {namespace}");
+        println!("CHECK CLI CLEANED overlay {namespace}");
     }
 }
 

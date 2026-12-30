@@ -186,3 +186,32 @@ fn private_controller_record_requires_its_original_scope() {
     assert!(seal(Vec::new(), scope).is_err());
     assert!(seal(bytes.to_vec(), b"").is_err());
 }
+
+#[test]
+#[ignore = "private local NTFS fixture, one non-elevated user"]
+fn refuse_old_and_replaced_workspace_files() {
+    use layerfs_os::windows_store::WorkspaceSlot;
+    use std::io::Write;
+    let dir = root().join("runtime");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("1.sqlite");
+    assert!(WorkspaceSlot::prepare(&dir.join("template.sqlite"), 1).is_err());
+    assert!(WorkspaceSlot::prepare(&path, 2).is_err());
+    let slot = WorkspaceSlot::prepare(&path, 1).unwrap();
+    let mut created = fs::File::create_new(&path).unwrap();
+    created.write_all(b"original").unwrap();
+    let witnessed = slot.bind().unwrap();
+    drop(created);
+    let moved = dir.join("kept.sqlite");
+    fs::rename(&path, &moved).unwrap();
+    let mut other = fs::File::create_new(&path).unwrap();
+    other.write_all(b"replacement").unwrap();
+    drop(other);
+    assert!(WorkspaceSlot::prepare(&path, 1).is_err());
+    let (why, original) = witnessed.remove_after_close().unwrap_err();
+    assert_eq!(why.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(original.is_some());
+    assert_eq!(fs::read(&path).unwrap(), b"replacement");
+    assert_eq!(fs::read(moved).unwrap(), b"original");
+    println!("CHECK old names and both file identities retained after replacement");
+}

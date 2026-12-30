@@ -1,8 +1,10 @@
-//! Native SQLite Store admission. This module never opens a Workspace
-//! overlay, changes an ACL, follows a reparse point or deletes a file.
+//! Private NTFS admission, read-only Init inputs and checked Workspace
+//! retirement. Never follow a reparse point or change an ACL.
 mod import;
 mod native;
 mod security;
+mod workspace;
+pub use workspace::{WorkspaceFile, WorkspaceSlot};
 
 use std::fs::{File, OpenOptions};
 use std::io;

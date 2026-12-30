@@ -152,14 +152,13 @@ impl Running {
                     std::thread::yield_now()
                 }
                 Reply::Refused(r) => {
-                    assert_eq!(r.code, ControlCode::Failed);
-                    assert_eq!(r.phase, "owner submission");
-                    let retained = dir.join(format!("{}.sqlite", token.namespace));
-                    assert!(retained.is_file());
-                    println!("NOT_CLEANED {}", retained.display());
+                    assert_eq!(r.code, ControlCode::Missing);
+                    let file = dir.join(format!("{}.sqlite", token.namespace));
+                    assert!(!file.try_exists().unwrap());
+                    println!("CLEANED {}", file.display());
                     break;
                 }
-                _ => panic!("expected retained Windows overlay"),
+                _ => panic!("expected completed Windows unmount"),
             }
         }
     }

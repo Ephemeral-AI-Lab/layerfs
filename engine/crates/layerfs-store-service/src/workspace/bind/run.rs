@@ -297,6 +297,9 @@ impl Store {
             };
             if bound.materialize_removals_with(known).is_err() {
                 let _ = bound.owner.close(route);
+                #[cfg(windows)]
+                let _ = owner.abandon_namespace(route.namespace());
+                #[cfg(not(windows))]
                 let _ = owner.retire_namespace(route.namespace());
                 if let Some(op) = bound.gc_op {
                     let _ = crate::history::gc_admission::release_or_mark(self.history(), &op);

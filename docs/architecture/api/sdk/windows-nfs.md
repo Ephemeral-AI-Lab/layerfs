@@ -54,9 +54,8 @@ view. It then drains its only client, closes the export and Workspace,
 waits for confirmed service exit, starts a new service and mounts
 read-only. It compares the exact Commit and all 70,169 deterministic
 bytes, drains and closes again. Exit zero requires both clean service
-exits. Each `NOT_CLEANED` refers to a retained overlay in
-`review\runtime\first` or `review\runtime\restart`. Keep the whole
-directory on every outcome. A missing answer never authorizes another
+exits and two verified `CLEANED` receipts. Keep the remaining directories
+and records on every outcome. A missing answer never authorizes another
 attempt or deletion. This single-user example cannot demonstrate
 isolation from a second local account.
 
@@ -160,8 +159,9 @@ and release that Workspace independently. Each mount starts its own
 foreground service at one generated loopback address. A port conflict
 stops that attempt. The service owns its bindings after the launcher exits.
 After the last one closes, the service can retire on its quiet timer.
-Terminal unmount confirms logical Close. It makes no claim about a
-process exit code or physical deletion.
+Terminal unmount confirms logical Close. Its separate cleanup field
+reports evidence for the numeric overlay alone. Neither field confirms
+process exit.
 
 The [private local records](../../control/home/README.md#native-windows-cli-controller-records)
 bind a controller to this Home and Workspace. The service setup key stays
@@ -170,7 +170,7 @@ controller route below. Do not combine the two stdin options. Missing,
 invalid or stale authority cannot start a replacement service for a follow-up
 call. No command takes a control key on its command line. Preserve the
 whole runtime after an uncertain result, including a partial launch or
-missing receipt. Cleanup remains `NOT_CLEANED`.
+missing receipt. Missing evidence leaves cleanup unknown.
 
 ## Setup and authority
 
@@ -322,11 +322,15 @@ The controller must capture the first answer with `--detail` privately.
 7. Run `unmount $ws --controller-stdin --detail --json`. The terminal call
    permanently destroys that closed Workspace, including uncommitted edits.
    Commit first to keep changes. A successful release reports
-   `unmounted=true` and `cleanup=NOT_CLEANED`. Keep the backing file.
-   This build leaves overlays in place. Only an explicit
-   [terminal receipt](../../engine/daemon/control-calls.md#letterless-unc)
-   for the exact Workspace and mount could report `cleanup=CLEANED`.
-   Closing a client or losing the service never supplies that proof.
+   `unmounted=true`. Only the matching
+[terminal receipt](../../engine/daemon/control-calls.md#letterless-unc)
+can report `cleanup=CLEANED` after the last owner closed SQLite and
+verified that the new overlay is gone. This never includes the Store,
+template, controller records or files from earlier runs. An occupied,
+linked or replaced file prevents disposal. `cleanup=NOT_CLEANED` means
+that cleanup was unconfirmed. Keep any remaining files. Do not replay
+the successful unmount. Closing a client or losing the service never
+supplies that proof.
 8. To read back after a daemon restart, use fresh startup authority, a new
    Workspace ID and the same Store and Branch. Mount read-only, compare
    the exact Commit and bytes, then verify client closure, drain and unmount.
@@ -806,7 +810,9 @@ per invocation and leave `LAYERFS_TEST_POSTGRES_URL` unset. Run only the
 The [fixture](../../../../engine/crates/layerfs-daemon/tests/support/windows_store.rs)
 creates a Normal SQLite Store. Both tests of mount requests seed the
 input bytes through `file.apply` before the request. The registry starts
-empty. Each case checks the two retained overlays after the owner stops.
+empty. The requests check disposal of the private seed and retention of
+the second file on owner stop without retirement. The registry checks
+that both terminal releases removed their files.
 
 The [empty namespace test](../../../../engine/crates/layerfs-store-service/tests/history/saved_namespace_pages.rs)
 uses the same private NTFS prerequisite. Select `history` in

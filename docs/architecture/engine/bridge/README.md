@@ -344,6 +344,16 @@ directories open during each read and admits file handles for read
 sharing only. It neither requires source files to be private Store
 records nor changes their permissions.
 
+[Workspace retirement](../../../../engine/crates/layerfs-os/src/windows_store/workspace.rs)
+checks a fresh positive numeric namespace name under a private local
+directory. The original handle prevents identity reuse across SQLite
+close. On terminal retirement, recheck the directory and original, then
+open the named file without sharing or reparse traversal. Validate its
+private access, volume, file index and single link on that same handle
+before one `SetFileInformationByHandle(FileDispositionInfo)`. Close the
+handles and require file-not-found at the still-pinned parent. No other
+disposition class, path removal, ACL change or retry is allowed.
+
 The standalone NFS controller uses the same checks on an empty
 `runtime.guard`. The foreground service holds a reader for its entire
 lifetime. After loss, [`Record::exclusive_guard`](../../../../engine/crates/layerfs-os/src/windows_store.rs)

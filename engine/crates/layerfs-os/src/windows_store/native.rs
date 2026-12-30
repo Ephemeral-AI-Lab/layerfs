@@ -1,4 +1,4 @@
-//! The complete Store-specific Win32 boundary. All handles are local,
+//! The NTFS Store and Workspace Win32 boundary. All handles are local,
 //! synchronous files opened by the parent module. The token pseudo-handle
 //! is used only for the current process's TokenUser query.
 #![allow(unsafe_code)]
@@ -52,6 +52,7 @@ unsafe extern "system" {
     ) -> i32;
     fn GetFinalPathNameByHandleW(file: Handle, target: *mut u16, count: u32, flags: u32) -> u32;
     fn GetFileInformationByHandle(file: Handle, facts: *mut FileInformation) -> i32;
+    fn SetFileInformationByHandle(file: Handle, class: i32, info: *const u8, size: u32) -> i32;
     fn LockFileEx(
         file: Handle,
         flags: u32,
@@ -155,6 +156,17 @@ pub(super) fn identity(file: &File, directory: bool) -> io::Result<FileId> {
     Ok(FileId {
         volume: info.volume,
         index: (u64::from(info.index_high) << 32) | u64::from(info.index_low),
+    })
+}
+
+/// Only for the verified exclusive handle after Workspace close.
+pub(super) fn dispose(file: &File) -> io::Result<()> {
+    const FILE_DISPOSITION_INFO: i32 = 4;
+    let delete: u8 = 1;
+    // SAFETY: FileDispositionInfo takes one BOOLEAN. Both its one-byte
+    // input and the borrowed synchronous DELETE handle stay live throughout.
+    check(unsafe {
+        SetFileInformationByHandle(file.as_raw_handle(), FILE_DISPOSITION_INFO, &delete, 1)
     })
 }
 

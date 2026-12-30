@@ -1,5 +1,6 @@
 //! Native Store for daemon tests with an explicit private NTFS parent.
-//! These tests each open two overlays. Keep both after confirmed shutdown.
+//! A private call or registered unmount retires its file. Merely stopping
+//! the owner of an unretired request must preserve that file.
 #[allow(dead_code)]
 #[path = "../windows_nfs/fixture.rs"]
 mod fixture;
@@ -18,6 +19,7 @@ pub(super) const BINDING: &[u8] = fixture::BINDING;
 pub(super) const CURSOR: [u8; 32] = fixture::CURSOR;
 
 pub struct Fixture {
+    unretired_request: bool,
     pub directory: PathBuf,
     pub config: PersistenceConfig,
     pub branch: BranchId,
@@ -25,7 +27,7 @@ pub struct Fixture {
 
 impl Fixture {
     pub fn built(label: &str, build: impl FnOnce(&Path) -> usize) -> Self {
-        let host = Self::empty(label);
+        let host = Self::empty(label, false);
         let input = host.directory.join("input");
         fs::create_dir(&input).unwrap();
         assert_eq!(build(&input), 0);
@@ -33,7 +35,7 @@ impl Fixture {
         host
     }
 
-    pub fn empty(label: &str) -> Self {
+    pub fn empty(label: &str, unretired_request: bool) -> Self {
         assert!(env::var_os("LAYERFS_TEST_POSTGRES_URL").is_none());
         let parent = PathBuf::from(env::var_os("LAYERFS_TEST_NTFS_ROOT").unwrap());
         assert!(parent.is_absolute());
@@ -49,6 +51,7 @@ impl Fixture {
         let config =
             PersistenceConfig::sqlite(&path).with_sqlite_profile(SqlitePersistenceProfile::Normal);
         Self {
+            unretired_request,
             directory,
             config,
             branch,
@@ -56,8 +59,12 @@ impl Fixture {
     }
 
     pub fn cleanup(self) {
-        for name in ["1.sqlite", "2.sqlite"] {
-            assert!(self.directory.join(name).metadata().unwrap().len() > 0);
+        assert!(!self.directory.join("1.sqlite").try_exists().unwrap());
+        let second = self.directory.join("2.sqlite");
+        if self.unretired_request {
+            assert!(second.metadata().unwrap().len() > 0);
+        } else {
+            assert!(!second.try_exists().unwrap());
         }
         assert!(!self.directory.join("3.sqlite").try_exists().unwrap());
         eprintln!(
