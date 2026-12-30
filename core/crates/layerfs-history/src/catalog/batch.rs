@@ -1,4 +1,4 @@
-//! The one-at-a-time fallbacks behind the batched [`HistoryCatalog`] reads
+//! Bounded binding writes and the one-at-a-time fallbacks for catalog reads
 //! (#274 WS3A, WS3C, #818 H4): a provider without array queries answers a
 //! batch with one lookup per distinct key, in key order, and a window with
 //! one per row.
@@ -6,8 +6,50 @@ use super::contract::{ChainRow, HistoryCatalog};
 use crate::error::{HistoryError, HistoryResult};
 use crate::identity::{CommitId, NodeId};
 use crate::records::BindingHint;
+use layerfs_content::{ContentError, ContentResult, PathName};
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
+
+/// Records bindings in walk order, returning the number of rows written.
+/// Each write carries at most `batch` rows.
+/// The walk must stop on visitor error. A rejected batch returns the recorder's
+/// error, and only a successful walk writes the final partial batch.
+///
+/// # Panics
+/// Panics if `batch` is zero.
+pub fn write_bindings<E>(
+    batch: usize,
+    mut record: impl FnMut(&[BindingHint]) -> Result<(), E>,
+    walk: impl FnOnce(&mut dyn FnMut(u64, u64, &PathName) -> ContentResult<()>) -> Result<(), E>,
+) -> Result<u64, E> {
+    assert!(batch > 0);
+    let (mut rows, mut recorded, mut failure) = (Vec::new(), 0, None);
+    let walked = walk(&mut |child, parent, name| {
+        rows.push(BindingHint {
+            child,
+            parent,
+            name: name.as_bytes().to_vec(),
+        });
+        if rows.len() == batch {
+            if let Err(error) = record(&rows) {
+                failure = Some(error);
+                return Err(ContentError::OutputRejected);
+            }
+            recorded += rows.len() as u64;
+            rows.clear();
+        }
+        Ok(())
+    });
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    walked?;
+    if !rows.is_empty() {
+        record(&rows)?;
+        recorded += rows.len() as u64;
+    }
+    Ok(recorded)
+}
 
 /// Recorded bindings by the inode serial they bind.
 pub type RecordedBindings = BTreeMap<u64, Vec<BindingHint>>;

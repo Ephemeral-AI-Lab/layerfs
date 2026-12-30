@@ -6,6 +6,10 @@ pub struct MemoryHistory {
     stacks: Mutex<BTreeMap<LayerStackId, LayerStackRecord>>,
     layers: Mutex<BTreeMap<LayerId, LayerRecord>>,
     highwater: Mutex<BTreeMap<layerfs_content::ObjectId, u64>>,
+    /// The binding hints recorded, a batch at a time.
+    pub bindings: Mutex<Vec<Vec<BindingHint>>>,
+    /// The batch of binding hints that is refused `Busy`, from 0.
+    pub refuse_batch: Option<usize>,
     /// The `gc_register` answer is lost when set (F43R4-2).
     pub fail_register: bool,
     /// The `gc_release` answer is lost when set (F43R4-2).
@@ -35,6 +39,14 @@ impl HistoryCatalog for MemoryHistory {
         } else {
             Ok(())
         }
+    }
+    fn record_bindings(&self, rows: &[BindingHint]) -> HistoryResult<()> {
+        let mut bindings = self.bindings.lock().unwrap();
+        if self.refuse_batch == Some(bindings.len()) {
+            return Err(HistoryError::Busy);
+        }
+        bindings.push(rows.to_vec());
+        Ok(())
     }
     fn initialize_layerstack(&self, r: &StackInitialization) -> HistoryResult<LayerStackRecord> {
         let mut stacks = self.stacks.lock().unwrap();

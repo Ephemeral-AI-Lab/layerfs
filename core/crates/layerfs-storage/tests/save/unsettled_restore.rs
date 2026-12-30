@@ -152,7 +152,7 @@ fn objects() -> &'static [FinalizedObject] {
 /// The base in flight loses, then `fault` at read `nth`. How the Save ended,
 /// and which call that read was; `None` when the Save read less often.
 /// `gated` holds the base's wave at the gate, so a wave that does not carry
-/// it takes the script's step first.
+/// it runs first.
 fn faulted(
     store: &Arc<MemoryMetadata>,
     nth: usize,
@@ -162,15 +162,6 @@ fn faulted(
     let (handle, script) = Peered::new(store.clone());
     let storage = Storage::new(handle).unwrap();
     let (other, hook) = (store.clone(), script.clone());
-    // The script's one step goes to whichever publication reaches the peer
-    // first: a wave that does not carry the base would then land it before
-    // the other writer's store. The rival store is pinned to the base's
-    // own wave, so the base loses whichever wave takes the step (#1718).
-    script
-        .rivals
-        .lock()
-        .unwrap()
-        .insert(first()[0].id(), chain(cap()));
     if gated {
         *script.gated.lock().unwrap() = Some(first()[0].id());
     }
@@ -189,7 +180,10 @@ fn faulted(
             fault(&other)
         }));
     });
-    script.steps.lock().unwrap().push_back(Step::Other(wins));
+    // The base's own wave takes the step, whichever wave runs first: it lands,
+    // and is checked, only after the other writer's store (#1718) and once
+    // the fault is armed.
+    *script.named.lock().unwrap() = Some((first()[0].id(), Step::Other(wins)));
     let waits = 41 + 1 + 140;
     let ended = saved(&storage, &script, objects(), |at| {
         if at == waits {
@@ -299,13 +293,11 @@ fn damage_in_the_winners_chain_is_reported_and_not_stored_over() {
     damaged_at_each_read("another pack", swapped, another);
 }
 
-/// Whichever wave takes the script's step, the wave that carries the base
-/// lands after the other writer's store: the base loses, and the file noted
-/// on it is stored whole. A wave that does not carry the base can take the
-/// step first; then the base's wave must still land after the other writer's
-/// store, not before it (#1718).
+/// Whichever wave runs first, the wave that carries the base lands after the
+/// other writer's store: the base loses, and the file noted on it is stored
+/// whole (#1718).
 #[test]
-fn the_base_loses_whichever_wave_takes_the_script_step() {
+fn the_base_loses_whichever_wave_runs_first() {
     let store = empty();
     // No read meets the fault: the race alone is what is checked.
     let (ended, _) = faulted(&store, 1_000, (|_| Ok(())) as Fault, true);
@@ -328,14 +320,20 @@ fn a_lost_object_is_compared_with_the_stored_record() {
                 damage(store, &[version(cap())]);
             }
         };
-        let other = store.clone();
-        let step = Box::new(move || {
-            other_stores(&other, &chain(cap()));
-            wins(&other);
+        // Hold the base itself until the other writer has stored its chain
+        // and, in the damaged case, changed its pack.
+        let mut objects = first();
+        let sent = objects.len();
+        *script.gated.lock().unwrap() = Some(objects[0].id());
+        objects.extend(payloads(120, 200));
+        let in_flight = saved(&storage, &script, &objects, |at| {
+            if at == sent {
+                other_stores(&store, &chain(cap()));
+                wins(&store);
+                script.open();
+            }
         });
-        script.steps.lock().unwrap().push_back(Step::Other(step));
-        let objects = [first(), payloads(120, 200)].concat();
-        let in_flight = saved(&storage, &script, &objects, |_| ());
+        assert!(!script.timed_out(), "the base was released by the writer");
 
         // Nothing in flight: the file loses while it waits in its open pack.
         let store = empty();

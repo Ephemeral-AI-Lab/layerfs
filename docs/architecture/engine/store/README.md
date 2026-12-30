@@ -125,6 +125,26 @@ one statement. Work that grows with the Commit runs before the lane
 `fork`, `merge_branch` and `add_layer` check their expected heads inside their
 own write transaction, which the one writer already orders.
 
+### Counting a saved tree and its new names
+
+After the Save is finished, the new tree's logical size and new names are taken
+from what changed since a root whose size is known. The usual Commit has both
+from its own construction and compares no trees. Two finished trees are compared
+by a Branch merge, and by a Commit whose construction does not have exactly those
+two roots: it merged with a head that moved, or hidden paths were taken out of
+its tree.
+
+The comparison is one walk
+([`changes::between`](../../../../engine/crates/layerfs-store-service/src/store/changes.rs)):
+it counts the logical bytes, with file lengths from the Store catalogue, and
+notes the directories whose listing changed. The binding hints are then read
+from those directories (`record_directory_bindings`), and only a change of more
+directories than Content retains is walked a second time. A Branch merge compares
+the left side's stored root, which the known size and the recorded names belong
+to, with the merged, stamped root, also when `units` took the other side's copy
+of a folder or a hidden path left that side first. Equal roots add nothing and
+read nothing.
+
 ### Merge records
 
 A merge's records (`Store::merge_records`: `branch.merge`, its merge units,

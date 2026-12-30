@@ -9,7 +9,7 @@
 //! that chain, so its base is the root. A leaf waits for its base before that,
 //! which lands the wave in flight, and what was prepared is dropped; the last
 //! chunk is the first to be looked at then, before the next admission.
-use crate::overlapped_waves::{payloads, Peered, Step};
+use crate::overlapped_waves::{payloads, Peered};
 use crate::own_records::handled;
 use crate::trials_ahead::{chunk as declared, chunk_bytes};
 use crate::unsettled_bases::{
@@ -50,7 +50,7 @@ fn ends(base_ends: Base, seal: usize, between: usize) -> Result<String, String> 
     other_stores(&store, &guards);
 
     let (handle, script) = Peered::new(store.clone());
-    script.steps.lock().unwrap().push_back(Step::Gate);
+    *script.gated.lock().unwrap() = Some(base.id());
     let storage = Storage::new(handle).unwrap();
     let mut files = payloads(400, 0).into_iter();
     let mut objects = Vec::new();
