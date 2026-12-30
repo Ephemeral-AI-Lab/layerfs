@@ -228,7 +228,6 @@ FAULT_TESTS = {
     ("layerfs-cli", "host_worker", "uncertain"): "layerfs-api/worker-fault",
     ("layerfs-cli", "host_worker_writes", "postgresql"): "layerfs-api/worker-fault",
     ("layerfs-cli", "store_process", "backup_kill"): "layerfs-cli/store-fault",
-    ("layerfs-daemon", "accept_w2_469_pr4_fuse"): "layerfs-daemon/daemon-fault",
     ("layerfs-sandbox", "lifecycle", "destroy"): "layerfs-sandbox/sandbox-fault",
     ("layerfs-sandbox", "namespaces", "lifecycle"): "layerfs-sandbox/sandbox-fault",
 }
