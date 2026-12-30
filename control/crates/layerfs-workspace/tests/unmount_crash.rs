@@ -1358,7 +1358,7 @@ fn a_finished_unmount_is_neither_saved_nor_replayed() {
     };
     let first = by_id().unwrap();
     assert_eq!(first.get_text("kind"), Some("Unmounted"), "{first:?}");
-    assert_ne!(first.get_text("cleanup"), Some("Held"));
+    assert_eq!(first.get_text("cleanup"), None, "{first:?}");
     assert!(!json_path(&home).exists(), "live record unlinked");
     assert!(!record.exists(), "completed answer is not kept on disk");
     assert!(
@@ -1548,7 +1548,7 @@ fn join_after_finished_owner_reports_not_mounted_without_dispatch() {
             std::time::Instant::now() + Duration::from_secs(2),
         )
         .unwrap();
-        unmount_guard::forget_finished(&worker_state, token());
+        unmount_guard::forget_finished(&worker_state, token()).unwrap();
     });
     match unmount(&home) {
         Ok(pending) => assert!(pending.get_bool("cleanupPending"), "{pending:?}"),
@@ -1561,5 +1561,109 @@ fn join_after_finished_owner_reports_not_mounted_without_dispatch() {
         sent.lock().unwrap().is_empty(),
         "a joined repeat never dispatches"
     );
+    cleanup(&home);
+}
+
+#[test]
+fn queued_or_unobserved_forced_cleanup_is_kept_until_gone() {
+    use layerfs_sandbox::record::unmount_guard;
+    let (home, _sent, _mode, record) = mounted("forced-cleanup-not-finished");
+    let state = layerfs_sandbox::lifecycle::registry::sandbox(&host(&home)).unwrap();
+    for (cleanup, kept) in [
+        ("Held", true),
+        ("Queued", true),
+        ("Unobserved", true),
+        ("Gone", false),
+    ] {
+        records::save(
+            &record,
+            SdkValue::map([
+                ("v", SdkValue::Int(1)),
+                ("state", SdkValue::text("Unmounted")),
+                ("path", SdkValue::text(MOUNT)),
+                ("controlCleanup", SdkValue::Bool(false)),
+                (
+                    "answer",
+                    SdkValue::map([
+                        ("kind", SdkValue::text("ForceUnmounted")),
+                        ("cleanup", SdkValue::text(cleanup)),
+                        ("commit", SdkValue::text("abc123")),
+                    ]),
+                ),
+            ]),
+        )
+        .unwrap();
+        unmount_guard::forget_finished(&state, token()).unwrap();
+        assert_eq!(record.exists(), kept, "cleanup={cleanup} receipt retention");
+    }
+
+    // Positive control: an ordinary clean close has no `cleanup` field.
+    records::save(
+        &record,
+        SdkValue::map([
+            ("v", SdkValue::Int(1)),
+            ("state", SdkValue::text("Unmounted")),
+            ("path", SdkValue::text(MOUNT)),
+            ("controlCleanup", SdkValue::Bool(false)),
+            (
+                "answer",
+                SdkValue::map([("kind", SdkValue::text("Unmounted"))]),
+            ),
+        ]),
+    )
+    .unwrap();
+    unmount_guard::forget_finished(&state, token()).unwrap();
+    assert!(!record.exists(), "ordinary finished unmount is forgotten");
+    cleanup(&home);
+}
+
+#[test]
+fn forget_finished_propagates_receipt_read_errors() {
+    use layerfs_sandbox::record::unmount_guard;
+    let (home, _sent, _mode, record) = mounted("forget-finished-read-error");
+    let state = layerfs_sandbox::lifecycle::registry::sandbox(&host(&home)).unwrap();
+
+    // Corrupt non-Answer bytes (mode 0600 so private() passes and decode fails).
+    std::fs::write(&record, b"{not a daemon Answer").unwrap();
+    std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
+    unmount_guard::forget_finished(&state, token())
+        .expect_err("an undecodable receipt must return Err, not Ok(())");
+    assert!(record.exists(), "an unread receipt is never deleted");
+
+    // Unsupported receipt version refused by observed().
+    records::save(
+        &record,
+        SdkValue::map([
+            ("v", SdkValue::Int(99)),
+            ("state", SdkValue::text("Unmounted")),
+            ("path", SdkValue::text(MOUNT)),
+            ("controlCleanup", SdkValue::Bool(false)),
+        ]),
+    )
+    .unwrap();
+    unmount_guard::forget_finished(&state, token())
+        .expect_err("an unsupported receipt version must return Err");
+    assert!(
+        record.exists(),
+        "an unsupported receipt version is never deleted"
+    );
+
+    // Positive control: a readable finished receipt is forgotten.
+    records::save(
+        &record,
+        SdkValue::map([
+            ("v", SdkValue::Int(1)),
+            ("state", SdkValue::text("Unmounted")),
+            ("path", SdkValue::text(MOUNT)),
+            ("controlCleanup", SdkValue::Bool(false)),
+            (
+                "answer",
+                SdkValue::map([("kind", SdkValue::text("Unmounted"))]),
+            ),
+        ]),
+    )
+    .unwrap();
+    unmount_guard::forget_finished(&state, token()).unwrap();
+    assert!(!record.exists(), "readable finished receipt is forgotten");
     cleanup(&home);
 }

@@ -202,8 +202,7 @@ pub fn prune(state: &SandboxState) -> Result<()> {
             outstanding += 1;
             continue;
         }
-        std::fs::remove_file(&file).map_err(failed)?;
-        std::fs::remove_file(lock).map_err(failed)?;
+        super::remove_files(&file)?;
     }
     if outstanding >= state.workspaces {
         return Err(refused("Capacity", "Workspace cleanup is still pending"));
@@ -223,8 +222,7 @@ pub(crate) struct Retired {
 impl Retired {
     /// Only after the recorded daemon has stopped and its owner was deleted.
     pub(crate) fn collect(self) -> Result<()> {
-        std::fs::remove_file(&self.file).map_err(failed)?;
-        std::fs::remove_file(self.file.with_extension("unmount-lock")).map_err(failed)
+        super::remove_files(&self.file)
     }
 }
 

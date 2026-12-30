@@ -25,7 +25,8 @@
 //! does, and a repeat finds no receipt and answers `NotMounted`.
 //!
 //! Evidence is kept while a Store release is `Held`, cleanup is unfinished,
-//! or a dispatched Commit's outcome is still `unknown`.
+//! or a dispatched Commit's outcome is still `unknown`. An attempt cancelled
+//! before any effect removes its receipt and lease together.
 //!
 //! A published `Retained` result keeps the daemon's refusal detail. Where
 //! that detail says a forced abort was written and its detach refused
@@ -45,7 +46,7 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store::data::project::record::discovery::save;
 use std::{
     fs::{File, OpenOptions},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::PathBuf,
 };
 
@@ -94,12 +95,27 @@ fn open_lease(
         }
         Err(e) => return Err(failed(e)),
     };
-    layerfs_store::data::project::record::discovery::private(path, false)?;
-    if layerfs_home::lock::flock::try_lock(&file, exclusive).map_err(failed)? {
-        Ok(Some(Lease(file)))
-    } else {
-        Ok(None)
+    if !layerfs_home::lock::flock::try_lock(&file, exclusive).map_err(failed)? {
+        return Ok(None);
     }
+    let lease = Lease(file);
+    // A retiring owner unlinks the receipt and then its lease while still
+    // holding it. A waiter that opened the old inode must not acquire that
+    // detached inode beside a newer attempt's lease at the same path.
+    let current = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(failed(error)),
+    };
+    let opened = lease.0.metadata().map_err(failed)?;
+    if opened.dev() != current.dev() || opened.ino() != current.ino() {
+        return Ok(None);
+    }
+    // Check privacy only after locking and matching this path to the opened inode.
+    // A lease retired before try_lock then answers Ok(None) rather than an I/O Failed
+    // from symlink_metadata inside private().
+    layerfs_store::data::project::record::discovery::private(path, false)?;
+    Ok(Some(lease))
 }
 /// Explicit unlock matters when a concurrent fork inherited the descriptor.
 pub struct Attempt {
@@ -114,7 +130,9 @@ pub struct Attempt {
 }
 /// Detach, Store release and Control cleanup have all finished, and no
 /// dispatched Commit's outcome is still unknown. A receipt without `answer`
-/// came from `terminal` after a lost reply (Commit outcome unknown).
+/// came from `terminal` after a lost reply (Commit outcome unknown). A forced
+/// teardown's `answer.cleanup` must be `Gone` (no local row remains); `Held`,
+/// `Queued` and `Unobserved` all leave cleanup unfinished or unproven.
 fn finished(value: &SdkValue) -> bool {
     if value.get_text("state") != Some("Unmounted")
         || value.get("controlCleanup") != Some(&SdkValue::Bool(false))
@@ -124,25 +142,34 @@ fn finished(value: &SdkValue) -> bool {
     let Some(answer) = value.get("answer") else {
         return false;
     };
-    answer.get_text("cleanup") != Some("Held") && answer.get_text("commit") != Some("unknown")
+    answer.get_text("commit") != Some("unknown")
+        && matches!(answer.get_text("cleanup"), None | Some("Gone"))
 }
 
-/// Stop keeping a finished receipt and its lock once detach, Store release
-/// and Control cleanup have all finished. The caller holds this receipt's
-/// exclusive lease and has already unlinked its live record; evidence still
-/// held (pending Store release, unfinished cleanup or an unknown Commit) is
-/// left for its recovery or `prune`.
-pub fn forget_finished(state: &SandboxState, token: WorkspaceToken) {
+/// Remove the receipt before its lease. `open_lease` recreates a missing
+/// lease only while a receipt exists, and its inode check fences waiters that
+/// opened the old lease before this unlink.
+fn remove_files(file: &std::path::Path) -> Result<(), SdkRefusal> {
+    std::fs::remove_file(file).map_err(failed)?;
+    match std::fs::remove_file(file.with_extension("unmount-lock")) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(failed(error)),
+    }
+}
+
+/// Stop keeping a fully settled answer. The caller owns this attempt's lease
+/// and has already unlinked its live Workspace record. Pending Store release,
+/// unfinished or unproven cleanup and unknown Commit outcomes keep their
+/// evidence, and a failed receipt read returns its error without deleting.
+pub fn forget_finished(state: &SandboxState, token: WorkspaceToken) -> Result<(), SdkRefusal> {
     let file = record(state, token);
-    if !matches!(observed(&file), Ok(Some(ref value)) if finished(value)) {
-        return;
+    if let Some(value) = observed(&file)? {
+        if finished(&value) {
+            return remove_files(&file);
+        }
     }
-    if std::fs::remove_file(&file).is_ok() {
-        // Receipt first, then its lock, as `prune` removes them: `open_lease`
-        // only recreates a missing lock while a receipt exists. A failed
-        // unlink leaves the receipt and its lock for `prune`.
-        let _ = std::fs::remove_file(file.with_extension("unmount-lock"));
-    }
+    Ok(())
 }
 
 pub fn repeat(value: &SdkValue) -> Outcome {
@@ -432,8 +459,7 @@ pub fn recover_terminal(
         record_cleanup(&file, Some(&error))?;
         return Err(error);
     }
-    forget_finished(state, token);
-    Ok(())
+    forget_finished(state, token)
 }
 /// Remove the `workspace/<id>.json` of a terminal record, moving the folder's
 /// generation the way a successful unmount does.
@@ -658,7 +684,7 @@ pub fn detaching(attempt: &mut Attempt) -> Result<(), SdkRefusal> {
 pub fn cancel(attempt: &Attempt) -> Result<(), SdkRefusal> {
     match &attempt.prior {
         Some(prior) => save(&attempt.path, prior.clone()),
-        None => std::fs::remove_file(&attempt.path).map_err(failed),
+        None => remove_files(&attempt.path),
     }
 }
 /// Refusals that left the Workspace unchanged, including phases reported
