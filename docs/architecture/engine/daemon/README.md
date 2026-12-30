@@ -209,6 +209,13 @@ compatibility decision.
 | Worker thread | A worker logs any failure before returning its slot. The accept loop joins only finished workers | [`connection/workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs) (`serve`), [`startup/lifecycle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/lifecycle.rs), [`registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs) (`CustodyGuard`) |
 | State lock | The slot table and startup phase share a lock. Operations run outside that lock | [`table.rs`](../../../../engine/crates/layerfs-daemon/src/application/table.rs), [`connection/slots.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/slots.rs) |
 
+Section 99 ends each [observation](../../../../engine/crates/layerfs-daemon/src/application/observed/records.rs).
+The [decoder](../../../../tools/decode_observations.py) checks the preceding
+record count, number count and unavailable record count for each daemon,
+scope and call. A missing, repeated or nonterminal footer, or a mismatch,
+leaves the decoded sections visible with `complete` set to false.
+Matching totals alone cannot detect substitutions of the same size.
+
 ### Operator methods
 
 `Request::Sdk` reaches the daemon only for its own method table; every

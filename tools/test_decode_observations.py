@@ -37,7 +37,7 @@ def group(call, scope=SCOPE):
         row(call, 14, -2, [0] * 55, scope=scope),
         row(call, 16, 0, list(range(42)), scope=scope),
         row(call, 12, 0, [], available=False, scope=scope),
-        row(call, 99, 0, [4, 114, 1], scope=scope),
+        row(call, 99, 0, [5, 117, 1], scope=scope),
     ]
 
 
@@ -96,8 +96,34 @@ class DecoderTests(unittest.TestCase):
         self.assertEqual(sections["reader_sql.closed_sum"]["commit_drop_statement_wall_ns"], 0)
         self.assertEqual(sections["commit_storage"]["forced_seals"], 41)
         self.assertIsNone(sections["kernel_mount"], "unavailable stays null, never zero")
-        self.assertEqual(sections["footer"]["records"], 4)
+        self.assertEqual(sections["footer"], {"records": 5, "numbers": 117, "unavailable": 1})
         self.assertNotIn("trace", decoded)
+
+    def test_footer_must_match_the_rows_of_its_own_call(self):
+        head = row(1, 0, 0, [2, 18, 65536])
+        unavailable = row(1, 12, 0, [], available=False)
+        footer = row(1, 99, 0, [2, 3, 1])
+        # A missing section must not affect another call with the same id.
+        other = group(1, scope=[9, 8, 7, 6])
+        partial, intact = decode_observations.decode([head, *other, footer], {})
+        self.assertFalse(partial["complete"])
+        self.assertEqual(partial["operation"], "Commit")
+        self.assertEqual(partial["sections"]["footer"]["records"], 2)
+        self.assertTrue(intact["complete"])
+
+        for label, tail in [
+            ("record count", [row(1, 99, 0, [3, 3, 1])]),
+            ("value count", [row(1, 99, 0, [2, 4, 1])]),
+            ("unavailable count", [row(1, 99, 0, [2, 3, 0])]),
+            ("short footer", [row(1, 99, 0, [2, 3])]),
+            ("unavailable footer", [row(1, 99, 0, [], available=False)]),
+            ("duplicate footer", [footer, footer]),
+            ("late row", [footer, row(1, 17, 0, [42])]),
+        ]:
+            with self.subTest(label=label):
+                [decoded] = decode_observations.decode([head, unavailable, *tail], {})
+                self.assertFalse(decoded["complete"])
+                self.assertIsNone(decoded["sections"]["kernel_mount"])
 
     def test_joins_traced_calls_by_scope_and_leaves_others_unjoined(self):
         other = [5, 6, 7, 8]
@@ -142,10 +168,14 @@ class DecoderTests(unittest.TestCase):
         split = list(range(47))
         current = list(range(48))
         lines = [
-            *group(7), row(7, 15, 0, old),
-            *group(8), row(8, 15, 0, new),
-            *group(9), row(9, 15, 0, split),
-            *group(13), row(13, 15, 0, current),
+            *group(7),
+            row(7, 15, 0, old),
+            *group(8),
+            row(8, 15, 0, new),
+            *group(9),
+            row(9, 15, 0, split),
+            *group(13),
+            row(13, 15, 0, current),
         ]
         decoded = {g["call"]: g["sections"]["commit_namespace"] for g in decode_observations.decode(lines, {})}
         self.assertEqual(decoded[7]["fresh_points"], 30)
