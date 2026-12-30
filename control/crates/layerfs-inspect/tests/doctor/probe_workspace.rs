@@ -132,9 +132,12 @@ fn an_uncertain_outcome_or_a_local_failure_is_workspace_activity() {
                 ("mounted", SdkValue::Bool(true)),
             ])
         );
-        // no call gives up custody (Ephemeral-AI-Lab/layerfs#747)
+        // its teardown may still run: the caller looks before unmounting again
         let why = verdict.no_fix_reason.as_deref().unwrap();
-        assert!(why.contains("custody") && why.contains("#747"), "{why}");
+        assert!(
+            why.contains("teardown may still be running") && why.contains("detach outcome"),
+            "{why}"
+        );
         server.join().unwrap();
     }
 }
