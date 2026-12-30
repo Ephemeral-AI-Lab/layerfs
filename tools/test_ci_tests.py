@@ -1,11 +1,54 @@
 import json
+import re
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import ci_tests  # noqa: E402
+import ci_tests
+from check_product_boundary import OPENING, matching, rust_tokens
+
+
+def gate_and_modules(file, feature, *, allow_ignore):
+    """Read top-level gates and non-redirected module declarations in the test tree."""
+    gate = f'#![cfg(feature = "{feature}")]'
+    ignored = re.compile(re.escape(f'#[cfg_attr(not(feature = "{feature}"), ignore') + r"\b")
+    text = file.read_text()
+    tokens, offsets = rust_tokens(text)
+    modules = set()
+    redirected = False
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        if token == "#":
+            if text.startswith(gate, offsets[i]) or (allow_ignore and ignored.match(text, offsets[i])):
+                return True, modules
+        elif token in OPENING:
+            end = matching(tokens, i)
+            # #[path] applies across other attributes and visibility modifiers.
+            if token == "[" and any(tokens[j : j + 2] == ["path", "="] for j in range(i + 1, end)):
+                redirected = True
+            elif token == "{":
+                redirected = False
+            i = end
+        elif token == ";":
+            redirected = False
+        elif token == "mod" and not redirected and tokens[i + 2 : i + 3] == [";"]:
+            modules.add(tokens[i + 1])
+        i += 1
+    return False, modules
+
+
+def has_feature_gate(source, feature):
+    gated, declared = gate_and_modules(source, feature, allow_ignore=False)
+    if gated or source.name != "main.rs":
+        return gated
+    return any(
+        gate_and_modules(file, feature, allow_ignore=True)[0]
+        for name, file in ci_tests.modules(source)
+        if name in declared
+    )
 
 
 class SelectionAgainstTheTree(unittest.TestCase):
@@ -24,10 +67,14 @@ class SelectionAgainstTheTree(unittest.TestCase):
     def test_a_load_test_is_marked_in_its_source_and_in_no_other_tier(self):
         load = ci_tests.load_tests(self.meta)
         self.assertIn(("layerfs-sandbox", "full_pool", "many_callers_at_once_are_all_served"), load)
-        self.assertIn(("layerfs-daemon", "writeback_faults2", "memory::rss_after_20k_lookups_writeback_vs_default"), load)
+        self.assertIn(
+            ("layerfs-daemon", "writeback_faults2", "memory::rss_after_20k_lookups_writeback_vs_default"), load
+        )
         self.assertFalse(set(load) & ci_tests.BASIC)
         self.assertFalse(set(load) & set(ci_tests.recorded()), "record leaves them out: the default run skips them")
-        marks = sum(file.read_text().count(ci_tests.LOAD_MARK) for file in ci_tests.ROOT.glob("*/crates/*/tests/**/*.rs"))
+        marks = sum(
+            file.read_text().count(ci_tests.LOAD_MARK) for file in ci_tests.ROOT.glob("*/crates/*/tests/**/*.rs")
+        )
         self.assertEqual(len(load), marks, "a mark in a file no program is made of")
         quick = ci_tests.picked("quick", self.meta, ci_tests.Change(["Cargo.lock"], self.meta))[1]
         default, only = ci_tests.picked("default", self.meta)[1], ci_tests.picked("load", self.meta)[1]
@@ -77,12 +124,9 @@ class SelectionAgainstTheTree(unittest.TestCase):
         for (package, name), (feature, _) in ci_tests.FEATURED.items():
             self.assertIn(feature, features[package])
             self.assertNotIn(feature, features[package].get("default", []))
-            source = sources[(package, name)]
-            whole = f'#![cfg(feature = "{feature}")]' in source.read_text().splitlines()
-            # an area binary may gate only the tests that need the feature
-            ignored = f'#[cfg_attr(not(feature = "{feature}"), ignore'
-            some = source.name == "main.rs" and any(ignored in file.read_text() for _, file in ci_tests.modules(source))
-            self.assertTrue(whole or some, f"{package} {name} is not gated on {feature}")
+            self.assertTrue(
+                has_feature_gate(sources[(package, name)], feature), f"{package} {name} is not gated on {feature}"
+            )
         groups = list(ci_tests.featured_groups())
         self.assertIn(("layerfs-api", "machine", "--test doctors --test project --test sandbox --test store"), groups)
         self.assertIn(("layerfs-api", "worker-fault", "--test worker_fault"), groups)
@@ -92,6 +136,46 @@ class SelectionAgainstTheTree(unittest.TestCase):
         self.assertIn(("layerfs-store", "store-fault", "--test export_race --test store_fault"), groups)
         self.assertIn(("layerfs-storage", "trial-fault", "--test trial_fault"), groups)
         self.assertEqual(len(groups), len({(package, feature) for package, feature, _ in groups}))
+
+    def test_feature_gate_must_match_a_declared_module(self):
+        with tempfile.TemporaryDirectory() as folder:
+            main = Path(folder) / "main.rs"
+            main.write_text("mod area;\n")
+            gate = '#![cfg(feature = "machine")]\n'
+            (main.parent / "unused.rs").write_text(gate)
+            area = main.parent / "area.rs"
+            for source in ("", '#![cfg(feature = "other")]\n', "// " + gate):
+                area.write_text(source)
+                self.assertFalse(has_feature_gate(main, "machine"))
+            area.write_text("/*\n" + gate + "*/\n")
+            self.assertFalse(has_feature_gate(main, "machine"))
+            area.write_text('const SAMPLE: &str = r#"\n' + gate + '"#;\n')
+            self.assertFalse(has_feature_gate(main, "machine"))
+            area.write_text(gate)
+            self.assertTrue(has_feature_gate(main, "machine"))
+            area.write_text('#[cfg_attr(not(feature = "machine"), ignore = "needs machine")]\n')
+            self.assertTrue(has_feature_gate(main, "machine"))
+            area.write_text('#[cfg_attr(not(feature = "machine"), ignore_me)]\n')
+            self.assertFalse(has_feature_gate(main, "machine"))
+            area.write_text('#[cfg_attr(not(feature = "machine"), ignore)]\n')
+            self.assertTrue(has_feature_gate(main, "machine"))
+
+    def test_redirected_module_does_not_use_the_sibling_gate(self):
+        with tempfile.TemporaryDirectory() as folder:
+            main = Path(folder) / "main.rs"
+            main.write_text('#[path = "support/root.rs"]\nmod root;\n// mod unused;\n')
+            support = main.parent / "support"
+            support.mkdir()
+            (support / "root.rs").write_text("")
+            gate = '#![cfg(feature = "machine")]\n'
+            (main.parent / "root.rs").write_text(gate)
+            (main.parent / "unused.rs").write_text(gate)
+            self.assertFalse(has_feature_gate(main, "machine"))
+            main.write_text('#[path = "support/root.rs"]\npub mod root;\n')
+            self.assertFalse(has_feature_gate(main, "machine"))
+            main.write_text("mod support;\n")
+            (support / "mod.rs").write_text(gate)
+            self.assertTrue(has_feature_gate(main, "machine"))
 
     def test_mount_group_includes_moved_sdk_targets(self):
         mount = ci_tests.mount_targets(self.meta)
