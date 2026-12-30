@@ -1,10 +1,12 @@
-//! Reconcile one mount after an abnormal exit of its original child.
+//! Verify and conditionally settle one native Windows mount registration.
 use super::{invalid, selection, Local, Record, Result};
-use layerfs_history::{GcIntentKind, GcScopeKind, HistoryCatalog, HistoryName, NamedSnapshot};
+use layerfs_history::{
+    GcIntent, GcIntentKind, GcScopeKind, HistoryCatalog, HistoryName, NamedSnapshot,
+};
 use layerfs_home::names::{is_workspace_id, HOST_ENVIRONMENT};
 use layerfs_home::reply::outcome::refused;
 use layerfs_persistence::{SqliteHandles, StoreSelection};
-use layerfs_protocol::sdk::unhex;
+use layerfs_protocol::sdk::{hex, unhex, SdkRefusal};
 use layerfs_store_service::history::gc_admission::windows_mount_owner;
 use std::process::Child;
 
@@ -15,6 +17,20 @@ pub struct MountCustody {
     pub(super) project: String,
     pub(super) stack: [u8; 17],
     pub(super) _record: Record,
+}
+
+fn unavailable() -> SdkRefusal {
+    refused(
+        "Unavailable",
+        "cannot check the original Windows mount registration",
+    )
+}
+
+fn absent() -> SdkRefusal {
+    refused(
+        "Unresolved",
+        "no unique matching live registration for this service and Workspace",
+    )
 }
 
 impl MountCustody {
@@ -47,19 +63,32 @@ impl MountCustody {
         let key: [u8; 32] = unhex(workspace)
             .and_then(|v| v.try_into().ok())
             .ok_or_else(invalid)?;
-        let project = HistoryName::new(&self.project).map_err(|_| invalid())?;
-        let name = HistoryName::new(branch).map_err(|_| invalid())?;
+        let handles = self.catalog(true)?;
+        let rows = self.registered(&handles, branch)?;
+        let owner = windows_mount_owner(child.id(), instance);
+        let row = self.matching(&rows, branch, key, &owner)?;
+        Self::release(&handles, row.clone())
+    }
+
+    pub(super) fn catalog(&self, write: bool) -> Result<SqliteHandles> {
         let StoreSelection::Sqlite(config) = selection(&self.local.file) else {
             return Err(invalid());
         };
-        let unavailable = || {
-            refused(
-                "Unavailable",
-                "cannot check the original Windows mount registration",
-            )
-        };
-        let handles = SqliteHandles::open_writable(config, &self.local.binding, self.local.cursor)
-            .map_err(|_| unavailable())?;
+        if write {
+            SqliteHandles::open_writable(config, &self.local.binding, self.local.cursor)
+        } else {
+            SqliteHandles::open_read_only(config, &self.local.binding, self.local.cursor)
+        }
+        .map_err(|_| unavailable())
+    }
+
+    pub(super) fn registered(
+        &self,
+        handles: &SqliteHandles,
+        branch: &str,
+    ) -> Result<Vec<GcIntent>> {
+        let project = HistoryName::new(&self.project).map_err(|_| invalid())?;
+        let name = HistoryName::new(branch).map_err(|_| invalid())?;
         let catalog = &handles.history;
         let NamedSnapshot::Found(snapshot) = catalog
             .branch_snapshot_named(&project, &name)
@@ -71,32 +100,47 @@ impl MountCustody {
             return Err(invalid());
         }
         let scope = snapshot.branch.id.as_slice();
-        let owner = windows_mount_owner(child.id(), instance);
-        let boot = format!("boot:unknown:ws:{workspace}");
-        let absent = || {
-            refused(
-                "Unresolved",
-                "no unique matching live registration for this service and Workspace",
-            )
-        };
-        let mut rows = catalog
+        let rows = catalog
             .gc_intents(GcScopeKind::Branch, scope)
-            .map_err(|_| unavailable())?
-            .into_iter()
-            .filter(|r| r.workspace == Some(key));
+            .map_err(|_| unavailable())?;
+        if rows
+            .iter()
+            .any(|r| r.scope_kind != GcScopeKind::Branch || r.scope_id != scope)
+        {
+            return Err(absent());
+        }
+        Ok(rows)
+    }
+
+    pub(super) fn matching<'a>(
+        &self,
+        rows: &'a [GcIntent],
+        branch: &str,
+        key: [u8; 32],
+        owner: &str,
+    ) -> Result<&'a GcIntent> {
+        let boot = format!("boot:unknown:ws:{}", hex(&key));
+        let mut rows = rows.iter().filter(|r| r.workspace == Some(key));
         let row = rows.next().ok_or_else(absent)?;
         if rows.next().is_some()
             || row.kind != GcIntentKind::Mount
-            || row.scope_kind != GcScopeKind::Branch
-            || row.scope_id != scope
             || row.project.as_deref() != Some(&self.project)
             || row.branch.as_deref() != Some(branch)
             || row.uncertain
-            || row.owner_runtime.as_deref() != Some(&owner)
+            || row.phase.is_some()
+            || row.machine.is_some()
+            || row.sandbox.is_some()
+            || row.machine_incarnation.is_some()
+            || row.sandbox_generation.is_some()
+            || row.owner_runtime.as_deref() != Some(owner)
             || row.owner_boot.as_deref() != Some(&boot)
         {
             return Err(absent());
         }
+        Ok(row)
+    }
+
+    pub(super) fn release(handles: &SqliteHandles, row: GcIntent) -> Result<()> {
         match handles.release_lost_windows_mount(row) {
             Ok(true) => Ok(()),
             Ok(false) => Err(absent()),

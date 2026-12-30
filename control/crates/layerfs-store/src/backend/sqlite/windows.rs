@@ -10,7 +10,10 @@ pub(crate) use branch::get_commit;
 #[path = "windows_loss.rs"]
 mod loss;
 pub use loss::MountCustody;
+#[path = "windows_registration.rs"]
+mod registration;
 pub use project::{init, installed, installed_with_custody};
+pub use registration::{release_cli_loss, CliRegistration};
 
 use crate::admin::record::store::{StoreKind, StoreRecord, PROFILE};
 use layerfs_history::HistoryCatalogConfig;

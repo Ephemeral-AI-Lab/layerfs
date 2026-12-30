@@ -44,13 +44,28 @@ Creation uses fresh names. Open pins each single-link file against writes
 and replacement. No operation repairs ownership or ACLs.
 
 `client.dpapi` stores the sealed client credential before Bind.
-`binding.dpapi` stores the namespace and exact mount after the offer.
+`binding.dpapi` stores the namespace and mount after the offer. New
+bindings also seal the guard and Store volume and file numbers, project,
+stack, Branch and scope, Workspace, service owner and operation id. The
+original UNC path and NFS port are for the
+[late unmount observer](../../engine/kernel-routes/nfs.md#after-loss-of-a-windows-unc-daemon).
+They never replace the control endpoint in `client.dpapi`.
+The [registration evidence](../../../../control/crates/layerfs-store/src/backend/sqlite/windows_registration.rs)
+stays out of the control request and the public result. Older bindings
+supply no loss evidence.
+
+Only after independent proof of loss and a matching catalog read can the
+controller create `release.dpapi`. It records the one operation selected
+for a conditional write. Its existence precludes another automatic
+attempt, even if the original call lost its answer. It does not establish
+success. Check the Store for the result.
+
 The scope distinguishes Home id, Workspace id and record type. A caller
 needs both verified records and a matching authenticated service.
 Unreadable or missing data stops the call. The owner never adopts a
 different service or sends a second mutation. Retain the records and
 `runtime` directory on failure, uncertain delivery and terminal Close.
-The startup private key of the service never goes into either record.
+The startup private key of the service never goes into any record.
 
 A [home lock](../../../../control/crates/layerfs-home/src/lock/home_windows.rs)
 can be taken again by its thread with the same spelling. Windows grants

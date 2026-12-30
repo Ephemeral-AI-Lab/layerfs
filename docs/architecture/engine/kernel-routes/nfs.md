@@ -288,6 +288,15 @@ exit on that handle and binds only the former high TCP port on its exact
 UNC loopback address. No portmapper, NFS server, mount grant, Store or
 Workspace is created. A bind conflict is final.
 
+For a standalone Windows CLI mount the
+[private owner](../../../../control/crates/layerfs-workspace/src/route/windows/owner.rs)
+waits on the actual service. After abnormal exit and a confirmed
+[registration release](../store/sqlite.md#lost-windows-mount-registrations)
+it takes the UNC path and NFS port from the verified offer and calls this
+same helper once. The service image pin ends before the observer waits.
+A later independent command can settle a lost registration but cannot
+supply that child handle or take over any socket.
+
 The controller supplies the complete original UNC path. For a writable
 `\\host\layerfs\<private>` offer the redirector unmounts `/layerfs`.
 For a single-component offer it unmounts that component. Only a complete

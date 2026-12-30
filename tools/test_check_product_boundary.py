@@ -575,6 +575,25 @@ class ProductBoundaryTests(unittest.TestCase):
             )
         )
 
+    def test_only_the_windows_workspace_owner_can_observe_a_lost_export(self):
+        package = '[package]\nname="layerfs-workspace"\n'
+        windows = "[target.'cfg(windows)'.dependencies]\n"
+        crate = 'layerfs-nfs={path="../../../engine/crates/layerfs-nfs"}'
+        self.assertFalse(dependency_violations(package + windows + crate))
+        for section in ("[dependencies]\n", windows.replace("windows", "unix"), windows.replace(".dep", ".build-dep")):
+            self.assertTrue(dependency_violations(package + section + crate))
+        for dep in (
+            crate.replace("engine", "other"),
+            'nfs={package="layerfs-nfs", path="../../../engine/crates/layerfs-nfs"}',
+        ):
+            self.assertTrue(dependency_violations(package + windows + dep))
+        owner = Path("control/crates/layerfs-workspace/src/route/windows/owner.rs")
+        observe = "layerfs_nfs::LostUnc::after_exit(child, path, port)"
+        self.assertFalse(violations(owner, observe))
+        self.assertTrue(violations(owner.with_name("session.rs"), observe))
+        self.assertTrue(violations(owner, "layerfs_nfs::Server::start()"))
+        self.assertTrue(violations(owner, "use layerfs_nfs::LostUnc as Observer;"))
+
     def test_windows_shell_controller_allows_only_os_and_forbids_unsafe(self):
         windows = '[package]\nname="layerfs-shell"\n' + "[target.'cfg(windows)'.dependencies]\n"
         self.assertFalse(dependency_violations(windows + 'layerfs-os={path="../layerfs-os"}'))

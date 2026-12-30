@@ -1,7 +1,10 @@
 //! Checked in-process entry for the Windows NFS executable.
 use super::super::Application;
 use layerfs_os::windows_store::Store;
-use layerfs_protocol::{provision::daemon_setup::DaemonSetup, DaemonStore, KernelRoute};
+use layerfs_protocol::{
+    provision::daemon_setup::{DaemonSetup, IdleExit},
+    DaemonStore, KernelRoute,
+};
 use std::{
     fs, io,
     net::{SocketAddr, TcpListener},
@@ -31,15 +34,20 @@ pub fn serve(
         return Err("setup record size");
     }
     let setup = DaemonSetup::decode(record).map_err(|_| "setup fields")?;
-    let store = check(&setup)?;
-    let idle = setup.idle_exit.clone();
+    let Checked { store, idle } = check(&setup)?;
     let listener = TcpListener::bind(&setup.listen).map_err(|_| "control bind")?;
     let addr = listener.local_addr().map_err(|_| "control address")?;
     let application =
         Application::start(setup).map_err(|_| "startup failed, retain overlay directory")?;
     // An opened SQLite session now owns its own directory and file pins.
     drop(store);
-    if let Some(idle) = idle {
+    if let Some((idle, handle)) = idle {
+        // Only one foreground service per Windows process. Even an error
+        // ending the watcher or listener must not release this read handle
+        // while a worker could still reach the Store. As with process::exit,
+        // the kernel closes it on process teardown, including a forced exit.
+        static SESSION: std::sync::OnceLock<fs::File> = std::sync::OnceLock::new();
+        SESSION.set(handle).map_err(|_| "session already started")?;
         super::idle::watch(&application, idle).map_err(|_| "idle watcher")?;
     }
     ready(addr).map_err(|_| "startup reply")?;
@@ -48,7 +56,12 @@ pub fn serve(
         .map_err(|_| "serve failed, retain overlay directory")
 }
 
-fn check(setup: &DaemonSetup) -> Result<Option<Store>, &'static str> {
+struct Checked {
+    store: Option<Store>,
+    idle: Option<(IdleExit, fs::File)>,
+}
+
+fn check(setup: &DaemonSetup) -> Result<Checked, &'static str> {
     if setup.listen != "127.0.0.1:0"
         || setup.route != KernelRoute::Nfs
         || !setup.store.opens_existing()
@@ -87,17 +100,21 @@ fn check(setup: &DaemonSetup) -> Result<Option<Store>, &'static str> {
     {
         return Err("expected a fresh overlay directory");
     }
-    if let Some(idle) = &setup.idle_exit {
+    let idle = if let Some(idle) = &setup.idle_exit {
         if !matches!(setup.store, DaemonStore::Sqlite { .. })
             || idle.after_ms != 1000
             || idle.guard != format!("{}.guard", dir.to_str().ok_or("runtime directory")?)
         {
             return Err("expected local SDK session guard");
         }
-        super::idle::windows_guard(&idle.guard, 3).map_err(|_| "unverified SDK session guard")?;
-    }
+        let handle = super::idle::windows_guard(&idle.guard, 3)
+            .map_err(|_| "unverified SDK session guard")?;
+        Some((idle.clone(), handle))
+    } else {
+        None
+    };
     match &setup.store {
-        DaemonStore::Postgres { .. } => Ok(None),
+        DaemonStore::Postgres { .. } => Ok(Checked { store: None, idle }),
         DaemonStore::Sqlite {
             locator,
             install: Some(manifest),
@@ -113,7 +130,10 @@ fn check(setup: &DaemonSetup) -> Result<Option<Store>, &'static str> {
                 }
             }
             store.sidecars().map_err(|_| "NTFS Store sidecars")?;
-            Ok(Some(store))
+            Ok(Checked {
+                store: Some(store),
+                idle,
+            })
         }
         DaemonStore::Sqlite { .. } => Err("expected an installed SQLite Store"),
     }

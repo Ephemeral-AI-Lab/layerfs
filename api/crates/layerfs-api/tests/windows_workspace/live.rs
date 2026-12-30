@@ -21,6 +21,8 @@ mod local_live;
 mod online;
 #[path = "session_loss.rs"]
 mod session_loss;
+pub(super) use local_live::registrations;
+pub(super) use session_loss::interrupt_test_service;
 #[path = "upgrade.rs"]
 mod upgrade;
 

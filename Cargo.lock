@@ -991,6 +991,7 @@ dependencies = [
  "layerfs-history",
  "layerfs-home",
  "layerfs-machine",
+ "layerfs-nfs",
  "layerfs-protocol",
  "layerfs-sandbox",
  "layerfs-store",

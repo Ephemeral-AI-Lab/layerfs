@@ -159,9 +159,9 @@ fn sweep_row(row: &Record, postgres: bool) -> HistoryResult<SweepRow> {
 #[cfg(windows)]
 impl crate::SqliteHandles {
     /// Release one local unplaced mount after the controller has proved
-    /// loss. The reader supplies the exact operation and owner. Keep the
-    /// existing SQLite conditional release, including its uncertainty,
-    /// raw evidence and retained-row checks. No shared Store uses this.
+    /// loss. Recheck the operation, complete mount identity and both
+    /// owner tokens in the same SQLite write as the conditional release.
+    /// This entry point never runs on a PostgreSQL or Unix Store.
     pub fn release_lost_windows_mount(&self, intent: GcIntent) -> HistoryResult<bool> {
         if intent.kind != GcIntentKind::Mount
             || intent.scope_kind != layerfs_history::GcScopeKind::Branch
@@ -177,12 +177,24 @@ impl crate::SqliteHandles {
         {
             return Ok(false);
         }
-        let row = SweepRow {
-            intent,
-            evidence: None,
-            updated_ms: None,
-        };
-        apply_candidate(&self.history, &row).map(|count| count == 1)
+        let count = self.history.write(|tx| {
+            tx.execute(
+                "gc_intent_release_windows_mount",
+                params![
+                    intent.op_id.to_vec(),
+                    intent.owner_runtime.clone(),
+                    intent.owner_boot.clone(),
+                    intent.scope_id.clone(),
+                    intent.workspace.map(|bytes| super::intents::hex(&bytes)),
+                    intent.project.clone(),
+                    intent.branch.clone(),
+                ],
+            )
+        })?;
+        if count == 0 {
+            record_gc_debt(1, GcDebtReason::RowChanged);
+        }
+        Ok(count == 1)
     }
 }
 

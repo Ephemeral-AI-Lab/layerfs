@@ -3,7 +3,7 @@
 //! Once the daemon is ControlReady and its registry holds no Workspace and
 //! no bind in flight, a quiet period of `after_ms` starts; any admission or
 //! departure restarts it. When it passes, the daemon takes its launcher's
-//! guard with an exclusive non-blocking flock on Unix or a non-sharing
+//! guard with an exclusive non-blocking flock on Unix or a writer-denying
 //! read handle on Windows. Contention restarts the quiet period. With
 //! ownership established the registry is checked once more under the
 //! startup state's lock; a Workspace that appeared releases the guard and
@@ -77,7 +77,9 @@ fn run(application: &Application, idle: &IdleExit) {
             }
         };
         #[cfg(windows)]
-        let guard = match windows_guard(&idle.guard, 0) {
+        // Allow the service's lifetime reader. The launcher's writer
+        // still conflicts, and this handle denies new writers and delete.
+        let guard = match windows_guard(&idle.guard, 1) {
             // The owner's open handle is evidence of a live controller.
             // Its release allows a later quiet interval to qualify.
             Ok(guard) => guard,
@@ -97,7 +99,7 @@ fn run(application: &Application, idle: &IdleExit) {
 
 /// A read-only, non-following open of the empty SDK guard. The caller
 /// checks the exact sibling path and keeps the runtime private. The
-/// launch check shares with the owner. The end check requires exclusivity.
+/// process pin shares with the owner. The idle check excludes writers.
 #[cfg(windows)]
 pub(super) fn windows_guard(path: &str, share: u32) -> io::Result<File> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};

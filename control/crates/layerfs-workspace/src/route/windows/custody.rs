@@ -9,6 +9,7 @@ use layerfs_home::{
     reply::outcome::{refused, with_next, Outcome},
 };
 use layerfs_protocol::sdk::{hex, SdkRefusal, SdkValue};
+use layerfs_store::backend::sqlite::release_cli_loss;
 use std::{fs, path::Path};
 
 fn invalid() -> SdkRefusal {
@@ -34,7 +35,7 @@ fn start(home: &Path, project: &str, branch: &str, writable: bool) -> Outcome {
     let bytes = random()?;
     let id = hex(&bytes);
     let root = home.parent().ok_or_else(unavailable)?;
-    let (session, place) = WindowsNfsSession::start_with(root, project, |installed| {
+    let (session, place) = WindowsNfsSession::start_with(root, project, Some(&id), |installed| {
         if installed != home {
             return Err(unavailable());
         }
@@ -48,7 +49,22 @@ fn start(home: &Path, project: &str, branch: &str, writable: bool) -> Outcome {
         super::mount(input, project, branch, writable)
     })
     .map_err(held)?;
+    let uncertain = |_| {
+        held(refused(
+            "Unresolved",
+            "the Windows offer lacks a verified private receipt. Retain the runtime",
+        ))
+    };
+    let registration = session
+        .registration(&place, branch, bytes)
+        .map_err(uncertain)?;
     let binding = SdkValue::map([
+        ("registration", registration.evidence()),
+        ("path", result.get("path").cloned().ok_or_else(unavailable)?),
+        (
+            "nfs_port",
+            result.get("port").cloned().ok_or_else(unavailable)?,
+        ),
         (
             "namespace",
             result.get("namespace").cloned().ok_or_else(unavailable)?,
@@ -58,10 +74,8 @@ fn start(home: &Path, project: &str, branch: &str, writable: bool) -> Outcome {
             result.get("mount").cloned().ok_or_else(unavailable)?,
         ),
     ]);
-    place.save_binding(&binding).map_err(|_| held(refused(
-        "Unresolved",
-        "the service offered a Workspace but its private receipt could not be verified. Retain the runtime",
-    )))?;
+    let binding = wipe::Guard::new(binding, true);
+    place.save_binding(binding.get()).map_err(uncertain)?;
     // Exercise the installed redirector once. A server offer alone cannot
     // establish client access. Keep both receipts if access is uncertain.
     let path = result.get_text("path").ok_or_else(unavailable)?;
@@ -71,6 +85,7 @@ fn start(home: &Path, project: &str, branch: &str, writable: bool) -> Outcome {
             "Windows could not verify the offered UNC directory. Retain the Workspace and inspect its status",
         )));
     }
+    registration.settle_peers(home, project);
     // Releasing the startup guard permits idle exit only after the last
     // binding is gone. It does not disconnect the Windows NFS client.
     drop(session);
@@ -176,7 +191,20 @@ impl<'a> WindowsCalls<'a> {
     /// Confirm caller closure or end a previously drained binding.
     pub fn unmount(&self, ws: &str, confirm: bool) -> Outcome {
         run(self.home, ws, self.external, None, |source| {
-            super::unmount(source, ws, confirm)
+            let mut why = match super::unmount(source, ws, confirm) {
+                Err(error) if self.external.is_none() && error.code == "Unavailable" => error,
+                other => return other,
+            };
+            let Some(id) = ws.strip_prefix("host:") else {
+                return Err(why);
+            };
+            let note = match release_cli_loss(self.home, id, None) {
+                Ok(Some(_)) => ". Released only the lost registration. Unmount remains unconfirmed",
+                Ok(None) => "",
+                Err(_) => ". Registration release unconfirmed. Retain the runtime",
+            };
+            why.message.push_str(note);
+            Err(why)
         })
     }
 }

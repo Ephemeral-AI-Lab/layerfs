@@ -253,11 +253,11 @@ fn readonly_policy(reader: &Offered, bytes: &[u8]) {
 
 /// Observe the Branch's actual GC registrations through a separate,
 /// read-only catalog session. No sweeping or reclamation is requested.
-pub(super) fn mounts(root: &Path, views: &[&Offered]) -> Vec<[u8; 16]> {
+pub(crate) fn registrations(root: &Path) -> Vec<layerfs_history::GcIntent> {
     use layerfs_history::{GcIntentKind, GcScopeKind, HistoryCatalog, HistoryName, NamedSnapshot};
     use layerfs_home::{disk, names::ProjectRef};
     use layerfs_persistence::{PersistenceConfig, SqliteHandles, SqlitePersistenceProfile};
-    use layerfs_protocol::{sdk::hex, DaemonStore};
+    use layerfs_protocol::DaemonStore;
     use layerfs_store::backend::sqlite::installed;
     let home = disk::root::home(Some(root)).unwrap();
     let project = ProjectRef::parse("store/windows").unwrap();
@@ -287,6 +287,17 @@ pub(super) fn mounts(root: &Path, views: &[&Offered]) -> Vec<[u8; 16]> {
     };
     let scope = snapshot.branch.id.as_slice();
     let entries = catalog.gc_intents(GcScopeKind::Branch, scope).unwrap();
+    for entry in &entries {
+        assert_eq!(entry.kind, GcIntentKind::Mount);
+        assert_eq!(entry.scope_id, scope);
+        assert_eq!(entry.scope_kind, GcScopeKind::Branch);
+    }
+    entries
+}
+
+pub(super) fn mounts(root: &Path, views: &[&Offered]) -> Vec<[u8; 16]> {
+    use layerfs_protocol::sdk::hex;
+    let entries = registrations(root);
     assert_eq!(entries.len(), views.len());
     views
         .iter()
@@ -299,9 +310,6 @@ pub(super) fn mounts(root: &Path, views: &[&Offered]) -> Vec<[u8; 16]> {
                     })
                 })
                 .expect("Workspace must own a GC registration");
-            assert_eq!(entry.kind, GcIntentKind::Mount);
-            assert_eq!(entry.scope_id, scope);
-            assert_eq!(entry.scope_kind, GcScopeKind::Branch);
             entry.op_id
         })
         .collect()

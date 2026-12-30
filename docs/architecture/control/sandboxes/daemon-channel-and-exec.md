@@ -135,9 +135,17 @@ session with `into_service_process` to retain the exact child for
 This releases the guard, directory and Store pins. It cannot certify
 a clean close, release a GC registration or remove any files.
 
-The [Windows CLI](../../api/sdk/windows-nfs.md) supplies its
-[authority](../../../../control/crates/layerfs-workspace/src/route/windows/authority.rs)
-over a private input pipe. Each [call](../../../../control/crates/layerfs-workspace/src/route/windows.rs)
+The [Windows CLI](../../api/sdk/windows-nfs.md) accepts an explicit
+[controller](../../../../control/crates/layerfs-workspace/src/route/windows/authority.rs)
+over a private pipe. With no external controller, standalone mount uses
+a [private process](../../../../control/crates/layerfs-workspace/src/route/windows/owner.rs)
+to retain the service child. Only the executable opts into this role.
+The calling process authenticates the service before Bind and seals the
+[local receipts](../home/README.md#native-windows-cli-controller-records).
+The private process waits for exit. A later independent command reads
+the receipts without assuming ownership of the old process handle.
+
+Each [call](../../../../control/crates/layerfs-workspace/src/route/windows.rs)
 connects once to the selected local daemon, authenticates and verifies the
 expected instance and ControlReady phase. Before dispatch the [Windows
 channel](../../../../control/crates/layerfs-sandbox/src/route/daemon/channel/windows.rs)
@@ -151,7 +159,7 @@ A missing or unreadable companion, unmarked or different build, or a
 changed instance gives Unavailable before a Workspace operation.
 The controller ends its own session and leaves the owner in place.
 The startup timeout ends after successful verification. There is no
-connection retry, command replay or local registration of keys.
+connection retry or command replay. An explicit controller bypasses local receipts.
 
 Rename requires ForRename on the exact writable UNC attachment. The channel
 matches the token, mount, mode and endpoint. The [controller](../../../../control/crates/layerfs-sandbox/src/route/daemon/workspace/windows.rs)

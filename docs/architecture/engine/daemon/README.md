@@ -308,8 +308,12 @@ uses the service executable beside the client process.
 
 ```mermaid
 flowchart LR
-  C[Private controller] -->|one setup on stdin| W[layerfs-service.exe]
-  W -->|ready address| C
+  C[CLI] -->|one private launch| L[layerfs.exe exit owner]
+  L -->|start and wait| W[layerfs-service.exe]
+  S[Rust session] -->|direct launch| W
+  C -->|setup pipe| W
+  W -->|ready address| L
+  L -->|process id and address| C
   C -->|authenticated control| A
   subgraph Process[Windows foreground process]
     W --> A[Shared daemon library]
@@ -323,7 +327,7 @@ flowchart LR
 The
 [Windows package](../../../../engine/crates/layerfs-service/Cargo.toml)
 links only the daemon library in production. It registers no system service
-and adds no process or network hop. The library still owns the listener,
+and adds no hop to data or control requests. The library owns the listener,
 Workspace registry, NFS server, overlay and Commit lifecycle. The
 [shared mount code](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/mounter.rs)
 chooses the export path. Only Unix builds the
@@ -352,32 +356,41 @@ Without `idle_exit` this is the original foreground lifetime. The
 can opt in for an installed SQLite Store. The only accepted policy uses
 1,000 ms and the empty regular sibling file named by appending `.guard`
 to the state directory path. The controller creates it with a writer
-handle that shares reads only. The service opens it for validation
-without following a reparse point. No caller can supply another guard path.
+handle that shares reads only. The service pins a read handle before
+readiness and keeps it for the process lifetime. It shares reads and
+writes but denies replacement, even if the idle thread stops. No caller
+can supply another guard path or a reparse point.
 
 The shared [idle watcher](../../../../engine/crates/layerfs-daemon/src/application/startup/idle.rs)
 waits for a quiet registry with no Workspace or Bind in progress. On
-Windows it then opens the guard read-only with sharing disabled. A
-sharing violation keeps the service alive. Another error stops the
-watcher with ownership unresolved. An exclusive open allows the same
+Windows it opens a second reader that permits the lifetime reader but
+excludes the startup writer and new writers. A sharing violation keeps
+the service alive. Another error stops the watcher with ownership
+unresolved. Writer exclusion allows the same
 registry and admission checks as on Unix under the startup lock. An
 intervening Bind prevents exit. Only a successful idle close attempts to emit
 `LAYERFS_DAEMON_IDLE_EXIT` on stderr and exits zero. Closing the owner
 handle never requests a Commit, discard, forced unmount or file deletion.
 
-The [standalone Windows CLI](../../api/sdk/windows-nfs.md#separate-cli-processes)
-releases its startup guard after checking the offer and the local UNC
-directory. The Workspace holds the service open across commands.
-There may be no reader left for the marker. Only a session with a retained
-child handle and marker reader can verify its idle exit. A later CLI
-unmount reports the logical Close and [retained backing](../overlay/README.md).
+For a [standalone CLI mount](../../api/sdk/windows-nfs.md#separate-cli-processes),
+a private [owner](../../../../control/crates/layerfs-workspace/src/route/windows/owner.rs)
+starts the same service with the setup pipe, forwards its PID and one
+readiness line, then waits for that child once. The original CLI still
+authenticates the service and its build directly, records the exact
+offer, checks the UNC directory and releases its startup writer.
+The owner is outside the request path. It holds no database open while
+waiting and does no work on normal exit. Only an explicit SDK session
+that observes both the child and the idle marker can attest to idle
+shutdown. Ordinary CLI unmount reports logical Close and
+[retained backing](../overlay/README.md).
 
 Before accepting clients, a Windows foreground service with an installed
 SQLite Store binds its fresh Hello instance to that Store handle once.
 [Mount admission](../../../../engine/crates/layerfs-store-service/src/workspace/bind/run.rs)
-records the instance in each mount's owner token. Neither a replacement
-service nor a normal idle exit settles an old registration. See the
-[explicit loss procedure](../store/sqlite.md#lost-windows-mount-registrations).
+records the instance in each mount's owner token. After nonzero exit the
+private owner can [release the registration](../store/sqlite.md#lost-windows-mount-registrations)
+with matching local evidence. No PID lookup, active probe or service
+replacement is involved.
 
 Supply a new empty folder on local NTFS with access restricted to the
 launcher account and SYSTEM. The setup names `template.sqlite` in it and

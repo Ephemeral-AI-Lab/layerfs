@@ -13,6 +13,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "direct_loss.rs"]
+mod loss;
+
 const PROJECT: &str = "store/windows";
 
 struct View<'a> {

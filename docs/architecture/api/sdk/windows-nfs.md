@@ -414,12 +414,32 @@ unknown. An independently observed head cannot settle the original reply.
 
 ## If the foreground daemon dies
 
-A standalone CLI invocation ends without retaining a child handle.
-If its service disappears, stop using that Workspace and keep its private
-records, Store and runtime. The sealed credential alone cannot settle a
-lost mount, release the old registration or establish an exit. A Store
-lookup by Commit attempt remains available. The following procedure
-requires ownership of the original child.
+For a new standalone Windows CLI mount, one private `layerfs.exe`
+remains after the command returns. It waits for its own
+`layerfs-service.exe` to exit. On abnormal exit it checks the original
+service, Workspace and [sealed admission record](../../control/home/README.md#native-windows-cli-controller-records).
+It can then release that one dead mount's protection from garbage
+collection without another command. After that release, the private
+owner uses its child handle and the original offer to answer
+[late Windows unmounts](../../engine/kernel-routes/nfs.md#after-loss-of-a-windows-unc-daemon)
+for up to 23 seconds. This can let another export drain while Windows
+retires the old one. A new export needs its own closure evidence.
+A normal exit requires neither a loss write nor an observer.
+
+If the owner dies too, the next standalone mount of the same project and
+Branch checks earlier registrations. A standalone unmount that cannot
+reach its service also checks its own registration. The unmount still
+fails. A reported release applies only to the Store registration.
+`workspace status` and `commit get` stay read-only. A missing file,
+different file identity, old credential, uncertain operation or a
+still-held guard cannot authorize release. A recorded attempt with a
+lost result is never replayed automatically. See the
+[exact checks](../../engine/store/sqlite.md#lost-windows-mount-registrations).
+
+Stop using the lost Workspace. Keep its runtime, private files and Store.
+Registration release cannot disconnect Windows or remove the overlay.
+It cannot restore pending edits, publish them or prove a Commit outcome. Use the original attempt to look up a publication.
+Mount the Branch afresh to read published content.
 
 The trusted Rust controller owns the original process and the private mount
 answer. Stop calls and close clients. Keep every original offer and
@@ -443,7 +463,7 @@ all paths private and stable. Use `finish` for normal idle shutdown.
 For each affected offer verify an abnormal exit with
 [`layerfs_nfs::LostUnc::after_exit`](../../../../engine/crates/layerfs-nfs/src/discovery/lost.rs)
 with `&mut child`, the original UNC root as a `&Path` and the original NFS
-port. This is a Windows library operation in the parent. The CLI cannot
+port. This is a Windows library operation in the parent. A later command cannot
 reconstruct the process handle or the association from a Workspace ID.
 Never use the control port, credentials from a log or a guessed address.
 If the process handle is unavailable, the exit uncertain, the child still
@@ -468,7 +488,7 @@ through its private pipe. The SDK retains its original process handle.
 The test checks both GC registrations after loss, the
 surviving registration after one release and the empty set after both.
 It verifies the committed bytes after restart and retains both old overlays.
-PowerShell is needed only for this test.
+Only the test harness uses PowerShell for process interruption.
 
 ## Renaming through Windows
 
@@ -587,12 +607,23 @@ The default cases check inputs, logs and the short response without a
 Store. For a system case set `LAYERFS_TEST_CLI` and `LAYERFS_TEST_DAEMON`
 to verified absolute paths for `layerfs.exe` and `layerfs-service.exe`.
 Use a fresh private temporary directory and a separate isolated fixture.
-For either `direct_cli` case put both executables in the same private
+For each `direct_cli` case put both executables in the same private
 directory and set `LAYERFS_TEST_NTFS_ROOT` to a fresh private NTFS parent.
 Use the default anonymous IDs. Each mount selects a single random loopback
 address and requires TCP and UDP 111 there. Run the cases separately with
 `--ignored --exact direct_cli::<case> --test-threads=1` and a hard timeout
 below 120 seconds. No controller key or server address is provided.
+
+The [CLI loss cases](../../../../api/crates/layerfs-api/tests/windows_workspace/direct_loss.rs)
+use `direct_cli::loss::<case>`. Keep the test image name from Cargo and
+the matching service in the isolated kit for the PowerShell actor.
+The active-client case checks the Store before another CLI invocation,
+reopens the Branch, writes through the new UNC export and observes that
+export's own late UMNT. Other cases hold or replace the guard, leave a
+live peer on the Branch, settle two lost registrations or change the
+catalog between the read and the conditional write. The compatibility
+case loads a legacy two-field binding and leaves an unanswered release
+claim untouched. Missing or ambiguous evidence keeps protection intact.
 
 For all `local_live` cases and `online::public_peer_io_during_drain` set
 `LAYERFS_TEST_NTFS_ROOT` to a fresh

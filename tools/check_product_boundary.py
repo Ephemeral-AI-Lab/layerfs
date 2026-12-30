@@ -468,11 +468,11 @@ def dependency_violations(source):
     if name not in LAYER:
         return [(1, f"crate missing from layer map: {name}")]
     kinds = ("dependencies", "build-dependencies", "dev-dependencies")
-    sections = [(key, manifest.get(key, {})) for key in kinds]
-    for target in manifest.get("target", {}).values():
-        sections.extend((key, target.get(key, {})) for key in kinds)
+    sections = [(None, key, manifest.get(key, {})) for key in kinds]
+    for selector, target in manifest.get("target", {}).items():
+        sections.extend((selector, key, target.get(key, {})) for key in kinds)
     found = []
-    for kind, section in sections:
+    for selector, kind, section in sections:
         for alias, specification in section.items():
             dependency = specification.get("package", alias) if isinstance(specification, dict) else alias
             found.extend(layer_violations(name, dependency, kind))
@@ -496,6 +496,16 @@ def dependency_violations(source):
                         "acquisition is allowed through that boundary"
                     )
                 found.append((1, f"engine dependency in domain {name} -> {dependency}{guidance}"))
+            # The CLI's own Windows child can leave a late redirector unmount.
+            # Do not give Workspace a portable NFS or a build-time dependency.
+            if (
+                name == "layerfs-workspace"
+                and selector == "cfg(windows)"
+                and kind == "dependencies"
+                and alias == dependency == "layerfs-nfs"
+                and specification == {"path": "../../../engine/crates/layerfs-nfs"}
+            ):
+                continue
             if dependency.startswith("layerfs-") and dependency not in ALLOWED_DEPENDENCIES[name]:
                 found.append((1, f"forbidden production dependency {name} -> {dependency}"))
     return found
@@ -631,6 +641,13 @@ def component_violations(path, source):
                 )
     for match in re.finditer(r"\b(layerfs_[a-z0-9_]+)\s*::", source):
         dependency = match[1].replace("_", "-")
+        if (
+            name == "layerfs-workspace"
+            and dependency == "layerfs-nfs"
+            and path.match("control/crates/layerfs-workspace/src/route/windows/owner.rs")
+            and re.compile(r"\s*LostUnc\s*::\s*after_exit\s*\(").match(source, match.end())
+        ):
+            continue
         if dependency != name and dependency not in ALLOWED_DEPENDENCIES[name]:
             found.append(
                 (

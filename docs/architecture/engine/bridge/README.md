@@ -333,6 +333,15 @@ makes the [deny-delete sharing rule](https://learn.microsoft.com/en-us/windows/w
 effective. It requires a normalized local volume GUID path with the
 original suffix, NTFS and single-link file identities.
 
+The standalone NFS controller uses the same checks on an empty
+`runtime.guard`. The foreground service holds a reader for its entire
+lifetime. After loss, [`Record::exclusive_guard`](../../../../engine/crates/layerfs-os/src/windows_store.rs)
+requires a read handle with no sharing and checks the file identity,
+single link, empty length and permissions on that handle. It keeps the
+handle open across [registration settlement](../store/sqlite.md#lost-windows-mount-registrations).
+The caller cannot infer loss from a missing file, a sharing violation,
+a timeout or an absent drive.
+
 A [descriptor check](../../../../engine/crates/layerfs-os/src/windows_store/security.rs)
 reads the file's owner and DACL and the current process's TokenUser.
 It parses offsets within copied buffers and rejects ACL forms outside

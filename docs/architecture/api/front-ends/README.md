@@ -6,7 +6,13 @@ On native Windows, the experimental CLI uses the
 [controller calls](../sdk/windows-nfs.md#separate-cli-processes).
 Separate calls can open a local controller using their Workspace id.
 Before local mount the standalone CLI [isolates its standard streams](../../engine/bridge/README.md#windows-attachment-records)
-from the service. Failure to isolate them refuses the launch.
+from the service and its private exit owner. Failure to isolate them
+refuses the launch. The Windows executable alone enables that internal
+role. It retains one waiting `layerfs.exe` per standalone mount, with no
+console, timers, Store session or client work while waiting. The owner
+starts its sibling service and observes the original process handle.
+[Loss handling](../sdk/windows-nfs.md#if-the-foreground-daemon-dies) can
+release an abandoned registration even if no more commands run.
 The alternative `--controller-stdin` and the live local Commit option
 `--flush-files-stdin` each consume the only private stdin. Inline and
 file forms are refused. Keep the detailed UNC mount answer private.

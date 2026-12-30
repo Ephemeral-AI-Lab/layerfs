@@ -63,6 +63,22 @@ impl ControllerRecords {
         self.path.join("runtime")
     }
 
+    /// A private process owner may start only between creation of the
+    /// launcher guard and the first credential. A prior binding or claim
+    /// prevents adopting an old controller directory.
+    pub fn check_launch(&self) -> Result<()> {
+        let _runtime = Directory::check(&self.runtime()).map_err(private)?;
+        if [CLIENT, BINDING, RELEASE].iter().any(|name| {
+            !matches!(fs::symlink_metadata(self.path.join(name)),Err(e) if e.kind()==io::ErrorKind::NotFound)
+        }) {
+            return Err(unavailable());
+        }
+        match Record::exclusive_guard(&self.runtime().with_extension("guard")) {
+            Err(e) if e.raw_os_error() == Some(32) => Ok(()),
+            _ => Err(unavailable()),
+        }
+    }
+
     /// Record the private controller before Bind.
     pub fn save_client(&self, client: &SdkValue) -> Result<()> {
         self.save(CLIENT, client)
@@ -75,11 +91,24 @@ impl ControllerRecords {
 
     /// Read the client credential and exact binding from distinct sealed records.
     pub fn load(&self) -> Result<SdkValue> {
-        let binding = self.read(BINDING)?;
+        self.open_binding().map(|(client, _)| client)
+    }
+
+    /// Keep private loss evidence separate from the wire credential. A
+    /// legacy binding is still usable but supplies no exit evidence.
+    pub fn open_binding(&self) -> Result<(SdkValue, wipe::Guard)> {
+        let private = wipe::Guard::new(self.read(BINDING)?, true);
+        let binding = private.get();
         let namespace = binding.get("namespace").cloned().ok_or_else(unavailable)?;
         let mount = binding.get("mount").cloned().ok_or_else(unavailable)?;
         let value = disk::with_field(self.read(CLIENT)?, "namespace", namespace);
-        Ok(disk::with_field(value, "mount", mount))
+        Ok((disk::with_field(value, "mount", mount), private))
+    }
+
+    /// Make a single conditional release attempt durable. A late error,
+    /// concurrent caller or unknown transaction outcome cannot replay it.
+    pub fn claim_release(&self, operation: &str) -> Result<()> {
+        self.save(RELEASE, &SdkValue::text(operation))
     }
 
     fn at(home: &Path, id: &str, create: bool) -> Result<Self> {
@@ -143,7 +172,7 @@ impl ControllerRecords {
     fn read(&self, name: &str) -> Result<SdkValue> {
         let path = self.path.join(name);
         let _held = Record::pin(&path).map_err(private)?;
-        // Only fixed identifiers and control keys go in these records.
+        // Only bounded offer, registration and control data go here.
         // Reject a substituted data file before allocating a buffer for it.
         if fs::metadata(&path).map_err(private)?.len() > 64 * 1024 {
             return Err(unavailable());
@@ -159,5 +188,6 @@ impl ControllerRecords {
     }
 }
 
+const RELEASE: &str = "release.dpapi";
 const CLIENT: &str = "client.dpapi";
 const BINDING: &str = "binding.dpapi";

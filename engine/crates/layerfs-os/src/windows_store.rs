@@ -302,22 +302,39 @@ impl Sidecars {
 /// A local Store or project record remains stable while its authority is read.
 pub struct Record {
     _directory: Directory,
-    _file: File,
+    file: File,
 }
 impl Record {
     /// Open one unaliased record, refusing writers and delete sharing.
     pub fn pin(path: &Path) -> io::Result<Self> {
+        Self::open(path, 1).map(|(record, _)| record)
+    }
+
+    /// Require sole access to an existing empty session guard. Verify the
+    /// identity on the same handle and keep it until settlement completes.
+    pub fn exclusive_guard(path: &Path) -> io::Result<(Self, FileId)> {
+        let (record, id) = Self::open(path, 0)?;
+        if record.file.metadata()?.len() != 0 {
+            return Err(invalid());
+        }
+        Ok((record, id))
+    }
+
+    fn open(path: &Path, share: u32) -> io::Result<(Self, FileId)> {
         let directory = Directory::parent(path)?;
         let file = OpenOptions::new()
             .read(true)
-            .share_mode(1)
+            .share_mode(share)
             .custom_flags(0x00200000)
             .open(path)?;
-        directory.verify(&file, path)?;
-        Ok(Self {
-            _directory: directory,
-            _file: file,
-        })
+        let id = directory.verify(&file, path)?;
+        Ok((
+            Self {
+                _directory: directory,
+                file,
+            },
+            id,
+        ))
     }
 }
 

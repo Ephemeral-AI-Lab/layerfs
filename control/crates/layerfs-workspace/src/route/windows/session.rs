@@ -19,20 +19,20 @@ use std::{
         process::CommandExt,
     },
     path::{Component, Path, PathBuf, Prefix},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::mpsc::{self, Receiver},
     thread,
     time::Duration,
 };
 
-type Result<T> = std::result::Result<T, SdkRefusal>;
+pub(super) type Result<T> = std::result::Result<T, SdkRefusal>;
 const STARTUP: Duration = Duration::from_secs(10);
 const ANON: u32 = u32::MAX - 1;
 
-fn unavailable(why: &str) -> SdkRefusal {
+pub(super) fn unavailable(why: &str) -> SdkRefusal {
     refused("Unavailable", why)
 }
-fn bad_path() -> SdkRefusal {
+pub(super) fn bad_path() -> SdkRefusal {
     refused("InvalidInput","provide a fresh directory name below an existing private NTFS runtime, separate from the home")
 }
 
@@ -42,6 +42,7 @@ fn bad_path() -> SdkRefusal {
 /// unmounts a Workspace, publishes changes or removes a backing file.
 pub struct WindowsNfsSession {
     child: Child,
+    service_pid: u32,
     mounts: Option<layerfs_store::backend::sqlite::MountCustody>,
     guard: Option<File>,
     marker: Receiver<bool>,
@@ -59,7 +60,8 @@ impl WindowsNfsSession {
     /// caller owns the private runtime parent. The state directory and
     /// its sibling .guard must not exist. Retain them on every outcome.
     pub fn start(root: &Path, project: &str, state: &Path) -> Result<Self> {
-        Self::start_with(root, project, |_| Ok((state.to_owned(), ()))).map(|(session, ())| session)
+        Self::start_with(root, project, None, |_| Ok((state.to_owned(), ())))
+            .map(|(session, ())| session)
     }
 
     // Refuse a missing installation, project or companion before a CLI-owned
@@ -68,6 +70,7 @@ impl WindowsNfsSession {
     pub(super) fn start_with<T>(
         root: &Path,
         project: &str,
+        cli_id: Option<&str>,
         allocate: impl FnOnce(&Path) -> Result<(PathBuf, T)>,
     ) -> Result<(Self, T)> {
         let project = ProjectRef::parse(project)?;
@@ -132,8 +135,8 @@ impl WindowsNfsSession {
                 .pop()
                 .ok_or_else(bad_path)?,
         );
-        let mut child = Command::new(&exe)
-            .arg("--windows-nfs-stdin")
+        let (mut launcher, supervised) = super::owner::launcher(&exe, root, cli_id)?;
+        let mut child = launcher
             .creation_flags(0x0800_0000)
             .current_dir(exe.parent().ok_or_else(bad_path)?)
             .stdin(Stdio::piped())
@@ -143,11 +146,23 @@ impl WindowsNfsSession {
             .map_err(|_| unavailable("cannot launch the installed Windows service"))?;
         // Before this function returns the caller has no authority to bind
         // anything. On a setup failure, release only this owner's guard.
-        let startup = connect(&mut child, record, &client.private, server.public);
+        let startup = connect(
+            &mut child,
+            record,
+            &client.private,
+            server.public,
+            supervised,
+        );
         match startup {
-            Ok((endpoint, instance, marker)) => Ok((
+            Ok(Ready {
+                endpoint,
+                instance,
+                marker,
+                service_pid,
+            }) => Ok((
                 Self {
                     child,
+                    service_pid,
                     mounts: Some(mounts),
                     guard: Some(guard),
                     marker,
@@ -168,6 +183,20 @@ impl WindowsNfsSession {
                 Err(error)
             }
         }
+    }
+
+    // A CLI launch has exactly one successful offer. Capture its admission
+    // operation before letting go of the startup writer or the Store pins.
+    pub(super) fn registration<'a>(
+        &'a self,
+        place: &layerfs_home::secret::windows::ControllerRecords,
+        branch: &'a str,
+        workspace: [u8; 32],
+    ) -> Result<layerfs_store::backend::sqlite::CliRegistration<'a>> {
+        self.mounts
+            .as_ref()
+            .ok_or_else(|| unavailable("service owner is closing"))?
+            .cli_registration(place, branch, workspace, self.service_pid, &self.instance)
     }
 
     /// The specific process this caller started, for diagnostics only.
@@ -287,7 +316,7 @@ fn runtime(state: &Path, home: &Path) -> Result<Vec<File>> {
 /// Admit only the installed sibling and hold it against writers and
 /// replacement. The build marker detects packaging mistakes before setup.
 /// The authenticated Hello later checks the digest against this package.
-fn image() -> Result<(PathBuf, File)> {
+pub(super) fn image() -> Result<(PathBuf, File)> {
     let missing = || unavailable("unverified Windows service build companion");
     let path = std::env::current_exe()
         .map_err(|_| missing())?
@@ -357,12 +386,20 @@ fn idle_marker(input: impl Read) -> io::Result<bool> {
     }
 }
 
+struct Ready {
+    endpoint: SocketAddr,
+    instance: [u8; 32],
+    marker: Receiver<bool>,
+    service_pid: u32,
+}
+
 fn connect(
     child: &mut Child,
     record: Vec<u8>,
     client: &[u8; 32],
     server: [u8; 32],
-) -> Result<(SocketAddr, [u8; 32], Receiver<bool>)> {
+    supervised: bool,
+) -> Result<Ready> {
     let failed = || unavailable("Windows service setup did not confirm readiness");
     let mut input = child.stdin.take().ok_or_else(failed)?;
     let out = child.stdout.take().ok_or_else(failed)?;
@@ -387,6 +424,17 @@ fn connect(
         })
         .map_err(|_| failed())?;
     let line = receiver.recv_timeout(STARTUP).map_err(|_| failed())?;
+    let (service_pid, line) = if supervised {
+        let (source, rest) = line.split_once(' ').ok_or_else(failed)?;
+        let pid = source
+            .parse::<u32>()
+            .ok()
+            .filter(|p| *p != 0 && *p != child.id() && source == p.to_string())
+            .ok_or_else(failed)?;
+        (pid, rest)
+    } else {
+        (child.id(), line.as_str())
+    };
     let addr: SocketAddr = line
         .strip_prefix("LAYERFS_DAEMON_LISTEN ")
         .and_then(|s| s.strip_suffix('\n'))
@@ -423,5 +471,10 @@ fn connect(
     if !matches!(control.call(Request::EndSession), Ok(Reply::SessionEnded)) {
         return Err(failed());
     }
-    Ok((addr, hello.instance, marker))
+    Ok(Ready {
+        endpoint: addr,
+        instance: hello.instance,
+        marker,
+        service_pid,
+    })
 }

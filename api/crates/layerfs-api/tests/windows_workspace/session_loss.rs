@@ -15,7 +15,7 @@ use std::{
 
 // The test actor stops only our own verified service. The SDK still has
 // its original child and must independently witness the abnormal exit.
-fn interrupt_test_service(service: u32, authenticate: impl FnOnce()) {
+pub(crate) fn interrupt_test_service(service: u32, authenticate: impl FnOnce()) {
     let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
         .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     let child = Command::new(shell)

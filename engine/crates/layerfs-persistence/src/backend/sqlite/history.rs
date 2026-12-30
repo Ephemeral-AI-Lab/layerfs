@@ -198,6 +198,10 @@ pub(crate) fn history(key: &str) -> Result<&'static str, BackendError> {
             "../../../sql/sqlite/gc/intent/release_done.sql"
         )),
         "gc_intent_uncertain" => Ok(include_str!("../../../sql/sqlite/gc/intent/uncertain.sql")),
+        #[cfg(windows)]
+        "gc_intent_release_windows_mount" => Ok(include_str!(
+            "../../../sql/sqlite/gc/intent/release_windows_mount.sql"
+        )),
         "gc_intent_release_tuple" => Ok(include_str!(
             "../../../sql/sqlite/gc/intent/release_tuple.sql"
         )),

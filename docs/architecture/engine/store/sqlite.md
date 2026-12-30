@@ -65,19 +65,38 @@ neither the Unix lane nor the Store format.
 
 ### Lost Windows mount registrations
 
-For a private installed NTFS Store a foreground service marks a mount
-with its [random service instance](../../../../engine/crates/layerfs-store-service/src/history/gc_admission.rs)
+For a private installed NTFS Store the foreground service marks a mount
+with its [random instance](../../../../engine/crates/layerfs-store-service/src/history/gc_admission.rs)
 and process ID. The boot token still says `unknown` and identifies the
-Workspace. Boot and PID probes cannot adopt these rows. An operator with
-the [original controller](../../api/sdk/windows-nfs.md#if-the-foreground-daemon-dies)
-can explicitly settle one unplaced mount after proving abnormal exit.
+Workspace. Generic owner probes cannot adopt these rows.
 
-The [conditional release](../../../../engine/crates/layerfs-persistence/src/gc/admission/sweep.rs)
-uses the original operation, runtime and boot tokens and requires NULL
-placement evidence. SQLite also refuses to delete a done or uncertain
-row. Exactly one match must be returned. Keep custody on a mismatch or
-an unknown answer. This does not sweep other rows, change Branch
-history, settle an unknown Commit or delete an overlay.
+The [Rust session](../../api/sdk/windows-nfs.md#if-the-foreground-daemon-dies)
+can settle one Workspace explicitly after witnessing abnormal exit of the
+original child. The standalone CLI also records the precise admission
+operation in its [private receipt](../../control/home/README.md#native-windows-cli-controller-records).
+Its [exit owner](../../../../control/crates/layerfs-workspace/src/route/windows/owner.rs)
+waits on the actual service. If both processes disappear, the next
+local mount of that Branch can establish loss independently. A failed
+local unmount can check its own registration. A read-only status or
+history lookup makes no changes.
+
+The [controller](../../../../control/crates/layerfs-store/src/backend/sqlite/windows_registration.rs)
+requires sole access to the original session guard. It checks the
+installation, database file, stack, Branch id, Workspace, owner and
+operation against the sealed binding. A fresh mount reads the scoped
+catalog once and groups its candidates in place, without walking the
+runtime directories. An active, uncertain, ambiguous, legacy or
+unverifiable owner remains protected.
+
+Before writing, the CLI creates one sealed claim. A lost acknowledgement
+cannot trigger another automatic release. The
+[conditional delete](../../../../engine/crates/layerfs-persistence/sql/sqlite/gc/intent/release_windows_mount.sql)
+uses the primary key and rechecks the exact kind, scope, names, Workspace
+and both owner tokens in the write transaction. Only a live, certain
+mount with no placement, phase or evidence qualifies. Exactly one
+returned operation confirms release. Keep custody on a mismatch or
+unknown answer. Release neither changes history nor settles a Commit,
+closes a client, recovers an overlay or deletes any of the retained files.
 
 ### Native test setup
 

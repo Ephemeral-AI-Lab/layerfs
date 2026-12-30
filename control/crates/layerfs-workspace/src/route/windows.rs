@@ -5,6 +5,8 @@ mod authority;
 #[path = "windows/custody.rs"]
 mod custody;
 pub use custody::WindowsCalls;
+#[path = "windows/owner.rs"]
+mod owner;
 #[path = "windows/session.rs"]
 mod session;
 pub use super::request::{

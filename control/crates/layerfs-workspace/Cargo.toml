@@ -15,6 +15,10 @@ layerfs-protocol = { path = "../../../engine/crates/layerfs-protocol" }
 layerfs-sandbox = { path = "../layerfs-sandbox" }
 layerfs-store = { path = "../layerfs-store" }
 
+[target.'cfg(windows)'.dependencies]
+# Only the bounded late UMNT observer after losing a CLI-owned service.
+layerfs-nfs = { path = "../../../engine/crates/layerfs-nfs" }
+
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rusqlite = { version = "=0.40.2", features = ["cache"] }
 
