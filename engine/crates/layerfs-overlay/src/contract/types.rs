@@ -272,14 +272,32 @@ pub struct WorkspaceState {
     pub installed: i64,
     pub revision: i64,
     pub base_root: [u8; 32],
+    /// Changed rows of the active generation alone: a capture starts it anew.
     pub dirty_inodes: u64,
     pub dirty_directory_entries: u64,
+    /// Changed rows a capture sealed that are neither installed nor given back
+    /// to the active generation; zero without `captured` or `consolidating`.
+    pub sealed_inodes: u64,
+    pub sealed_directory_entries: u64,
     pub closed: bool,
     /// Maintained exact pending base-source windows, not a namespace scan.
     pub base_readers: u64,
     /// One lower namespace domain being composed after a definite fenced
     /// failure. A next capture waits; ordinary mutations remain live.
     pub consolidating: Option<Generation>,
+}
+impl WorkspaceState {
+    /// Changed inodes and names no Commit has installed: the active ones and
+    /// those a Commit holds, or a refused one has yet to give back. One that
+    /// changed again meanwhile is in both, so it can count twice; the sum is
+    /// never less than the rows above the installed base. A conflicted merge
+    /// is installed as that base, so it is not counted.
+    pub const fn uncommitted(&self) -> (u64, u64) {
+        (
+            self.dirty_inodes + self.sealed_inodes,
+            self.dirty_directory_entries + self.sealed_directory_entries,
+        )
+    }
 }
 /// One exact transient immutable-base source window. Release requires actual
 /// request completion/fencing; open-file and command lifetime are independent.

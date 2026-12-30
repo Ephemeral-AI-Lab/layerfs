@@ -25,6 +25,16 @@ impl Overlay {
             self.enqueue(FOLD, 0, capture.generation.0)
         })
     }
+    /// Everything a refused Commit held is active again. An inode that was
+    /// changed again meanwhile stayed in the sealed count until here.
+    fn fold_done(&self) -> OverlayResult<()> {
+        self.change_state(|state| {
+            state.consolidating = None;
+            state.sealed_inodes = 0;
+            state.sealed_directory_entries = 0;
+            Ok(())
+        })
+    }
     pub(crate) fn fold_namespace(&self, item: &Item) -> OverlayResult<(u64, u64, bool)> {
         let state = self.state()?;
         // No later capture can need a fold after terminal close. Leave its
@@ -77,6 +87,7 @@ impl Overlay {
                 if delta != 0 {
                     self.dirty_counts(0, delta)?;
                 }
+                self.unsealed(0, 1)?;
                 self.unbind_name(StatementKind::Reclaim, parent, &name, item.target)?;
                 self.advance_item(item, 0, parent, -1, &name)?;
                 return Ok((1, name.len() as u64, false));
@@ -89,10 +100,7 @@ impl Overlay {
              FROM fs_inode INDEXED BY fs_inode_capture WHERE generation=?1 AND inode>=?2 ORDER BY inode LIMIT 1",
             &[&item.target,&item.cursor],24,inode::decode)?.pop();
         let Some(lower) = lower else {
-            self.change_state(|state| {
-                state.consolidating = None;
-                Ok(())
-            })?;
+            self.fold_done()?;
             self.enqueue(RETIRE, 0, item.target)?;
             self.finish_item(item)?;
             return Ok((0, 0, true));
@@ -108,16 +116,14 @@ impl Overlay {
             {
                 self.put_inode(&state, &lower)?;
                 self.dirty_counts(1, 0)?;
+                self.unsealed(1, 0)?;
             }
             if let Some(next) = serial.checked_add(1) {
                 self.advance_item(item, 1, next, -1, &[])?;
                 return Ok((1, 0, false));
             }
             // The maximum representable serial is already the last key.
-            self.change_state(|state| {
-                state.consolidating = None;
-                Ok(())
-            })?;
+            self.fold_done()?;
             self.enqueue(RETIRE, 0, item.target)?;
             self.finish_item(item)?;
             return Ok((1, 0, true));
@@ -132,6 +138,7 @@ impl Overlay {
             None => {
                 let (_, layer) = self.put_inode(&state, &lower)?;
                 self.dirty_counts(1, 0)?;
+                self.unsealed(1, 0)?;
                 layer
             }
         };

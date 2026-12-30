@@ -96,7 +96,7 @@ impl Service {
                         .filter(|_| !kernel.detached)
                         .map(|r| r.directory),
                     revision: observed.map(|s| s.revision),
-                    dirty: observed.map(|s| (s.dirty_inodes, s.dirty_directory_entries)),
+                    dirty: observed.map(|s| s.uncommitted()),
                     pending_merge: pending
                         || observed
                             .is_some_and(|s| s.base_root != *binding.effective_root.as_bytes()),

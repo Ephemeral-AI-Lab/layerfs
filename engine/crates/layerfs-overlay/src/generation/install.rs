@@ -23,6 +23,8 @@ impl Overlay {
                 state.installed = capture.generation.0;
                 state.captured = None;
                 state.captured_revision = None;
+                state.sealed_inodes = 0;
+                state.sealed_directory_entries = 0;
                 Ok(())
             })?;
             self.enqueue(crate::reclaim::RETIRE, 0, capture.generation.0)

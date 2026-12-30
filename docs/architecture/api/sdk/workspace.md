@@ -723,7 +723,11 @@ overlay failed for good is `broken`, `reason: failed`, with
 `workspace doctor`. Broken Workspaces reject exec and Commit. Unmount
 permanently ends the instance. The long form adds
 `branch`, `commit`, `base_layer`,
-`branch_head`, `activity`, `overlay` (`{inode_count, entry_count}`),
+`branch_head`, `activity`, `overlay` (`{inode_count, entry_count}`: the
+changed files and folders, and the changed names, that wait for a Commit, also
+while one runs or after it was refused. They can be too high: one changed again
+meanwhile counts twice, and a saved Commit counts until the Workspace has taken
+it over. A conflicted merge is not in them, `pending_merge` tells it),
 `pending_merge` and `writeback` (whether the mount's negotiated kernel
 profile has the writeback cache). For a writeback Workspace the call first
 sends the daemon `Request::Drain`, which writes out the kernel's cached

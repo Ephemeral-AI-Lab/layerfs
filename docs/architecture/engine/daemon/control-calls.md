@@ -83,6 +83,13 @@ or a refused one folds back, the rows that Commit captured. Of two rows for one
 name or inode the upper one counts. So a change stays in the report until the
 Commit that captured it is saved.
 
+The counts of `Status` and of the list of Workspaces cover the same rows, from
+counters and without a scan. A name or inode changed again after the capture is
+in both generations and can count twice until that Commit is saved or its rows
+are back. A conflicted merge is in no row and in no count
+([`types.rs`](../../../../engine/crates/layerfs-overlay/src/contract/types.rs),
+`uncommitted`).
+
 Each row is named by its path in the Workspace's tree as it is now. Folders are
 found from the changed names, the kernel's own links and the names the Store
 has on record for saved trees, each checked against the committed tree
