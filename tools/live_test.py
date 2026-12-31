@@ -131,7 +131,9 @@ class Run:
 
     def layerfs(self, *words, root=None):
         env = {**self.env, **({"LAYERFS_ROOT": root} if root else {})}
-        return json.loads(call([self.program, *words, "--json"], env, 1500) or "{}")  # a VM may download its system
+        said = call([self.program, *words, "--json"], env, 1500)  # a VM may download its system
+        # the answer is the last line: a call planned for removal says so before it
+        return json.loads(said.strip().rpartition("\n")[2] or "{}")
 
     def left(self, kind=""):
         """What is there of this run: lines of the processes, the mounts and what the provider holds."""

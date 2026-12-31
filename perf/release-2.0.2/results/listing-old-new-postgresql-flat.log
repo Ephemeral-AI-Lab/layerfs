@@ -1,0 +1,6 @@
+postgresql flat, 5 pairs, 107 s, load 20.1
+  first listing            1518.5 ->     824.1    -46%  second slower in 0/5; paired median -43%
+  second listing             59.7 ->      49.8    -17%  second slower in 2/5; paired median -13%
+  first read of 2,000      5455.0 ->    5433.2     -0%  second slower in 4/5; paired median +1%
+  daemon peak MB             36.3 ->      36.3     +0%  second slower in 3/5; paired median +0%
+  daemon CPU ms             600.0 ->     510.0    -15%  second slower in 3/5; paired median +2%

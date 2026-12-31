@@ -1,0 +1,6 @@
+sqlite folders, 14 pairs, 35 s, load 24.5
+  first listing             527.1 ->     507.6     -4%  second slower in 4/14; paired median -4%
+  second listing             79.7 ->      77.1     -3%  second slower in 6/14; paired median -2%
+  first read of 2,000       278.5 ->     276.3     -1%  second slower in 7/14; paired median -0%
+  daemon peak MB             38.1 ->      37.3     -2%  second slower in 0/14; paired median -2%
+  daemon CPU ms             510.0 ->     480.0     -6%  second slower in 1/14; paired median -6%

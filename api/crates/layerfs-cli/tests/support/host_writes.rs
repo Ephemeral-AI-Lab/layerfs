@@ -41,6 +41,13 @@ pub fn finish(mut child: Child) -> Output {
     child.wait_with_output().unwrap()
 }
 
+/// The JSON on the last line: a call planned for removal says so before a refusal.
+fn last_json(bytes: &[u8]) -> SdkValue {
+    let text = String::from_utf8_lossy(bytes);
+    let last = text.lines().last().unwrap_or_default();
+    json::parse(last).unwrap_or_else(|_| panic!("not JSON: {text}"))
+}
+
 /// Runs one CLI call with `stdin` piped in; its JSON answer.
 pub fn run(home: &Path, words: &[&str], stdin: &[u8]) -> (bool, SdkValue) {
     let mut child = cli(home, words).stdin(Stdio::piped()).spawn().unwrap();
@@ -56,8 +63,7 @@ pub fn run(home: &Path, words: &[&str], stdin: &[u8]) -> (bool, SdkValue) {
     } else {
         &output.stdout
     };
-    let value = json::parse(String::from_utf8_lossy(text).trim())
-        .unwrap_or_else(|_| panic!("not JSON: {}", String::from_utf8_lossy(text)));
+    let value = last_json(text);
     (output.status.success(), value)
 }
 
@@ -83,8 +89,7 @@ pub fn run_sampled(home: &Path, words: &[&str], stdin: &[u8]) -> (bool, SdkValue
     } else {
         &output.stdout
     };
-    let value = json::parse(String::from_utf8_lossy(text).trim())
-        .unwrap_or_else(|_| panic!("not JSON: {}", String::from_utf8_lossy(text)));
+    let value = last_json(text);
     (output.status.success(), value, peak)
 }
 
