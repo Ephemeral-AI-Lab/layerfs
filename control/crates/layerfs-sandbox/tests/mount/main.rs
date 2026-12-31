@@ -10,4 +10,3 @@ mod serve;
 #[allow(dead_code)]
 #[path = "../../../../../engine/crates/layerfs-daemon/tests/support/install/host.rs"]
 mod support;
-mod unmount_record;

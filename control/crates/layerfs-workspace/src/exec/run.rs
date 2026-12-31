@@ -148,6 +148,11 @@ pub fn exec(host: &Host, exec: &Exec<'_>) -> Outcome {
     let workspace = layerfs_protocol::sdk::hex(&token.workspace.to_bytes());
     // A cached Ready receipt alone does not prove the Workspace is still
     // usable. This observation never drains a writeback mount.
+    // Keep this observation valid until Running::start. A revoke must
+    // either precede the probe or see the registered command.
+    let binding = layerfs_sandbox::record::discovery::workspace_file(&state, token);
+    let admission = layerfs_home::lock::entity::try_existing(&binding, false)?
+        .ok_or_else(|| refused("Busy", "Workspace binding unavailable"))?;
     let status = layerfs_sandbox::internal::workspace(&mut *state.controls.lend()?)
         .status(token)
         .map_err(layerfs_sandbox::route::daemon::refusal::failure)?;
@@ -194,12 +199,15 @@ pub fn exec(host: &Host, exec: &Exec<'_>) -> Outcome {
         // A launch already registered is cancelled at its spawn callback.
         use layerfs_sandbox::record::{discovery, unmount_guard};
         let _turn = discovery::guard(&state.directory)?;
-        if discovery::workspace_token(&state, path)? != Some(token) {
+        if !admission.is_current(&binding)?
+            || discovery::workspace_token(&state, path)? != Some(token)
+        {
             return Err(refused("NotMounted", path));
         }
         unmount_guard::check(&state, path)?;
         Running::start(&state.directory, &state.id, &record)?
     };
+    drop(admission);
     let mut handle: Option<Stop> = None;
     let mut spawned = |stop: &Stop| {
         handle = Some(stop.clone());

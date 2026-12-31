@@ -303,6 +303,16 @@ fn finish(
     validated: Validated,
 ) -> Result<Destroyed, SdkRefusal> {
     let id = host.sandbox()?;
+    let mut bindings = validated.bound;
+    // Never feed retired paths into a drain. A replacement can own the name.
+    for store in validated.daemons.keys() {
+        for retired in crate::record::unmount_guard::retired_by(directory, store)? {
+            bindings
+                .entry(store.clone())
+                .or_default()
+                .extend(retired.intent);
+        }
+    }
     if !validated.resume {
         layerfs_home::record::file::write_entity(
             &marker(directory),
@@ -365,7 +375,7 @@ fn finish(
         let mut left = Vec::new();
         let mut ending = Vec::new();
         // Includes Workspace-only Stores and the caller's live bindings.
-        for (store, bound) in validated.bound {
+        for (store, bound) in bindings {
             if bound.is_empty() {
                 continue;
             }
@@ -510,7 +520,7 @@ pub(crate) fn destroy_daemon(
         .filter(|(_, workspace)| workspace.store() == Some(store))
         .collect::<Vec<_>>();
     for (json, _) in &workspaces {
-        crate::record::unmount_guard::in_flight(&json.with_extension("unmount"))?;
+        crate::record::unmount_guard::in_flight(json)?;
     }
     let clear = || {
         let process = cfg!(target_os = "macos") || crate::record::built_ins::is_host(id);
@@ -553,7 +563,7 @@ pub(crate) fn destroy_daemon(
             .map(|(file, record)| Bound::from_record(file, record))
             .filter(|workspace| workspace.bound.is_some())
             .collect::<Vec<_>>();
-        bound.extend(retired.iter().map(|receipt| receipt.intent.clone()));
+        bound.extend(retired.iter().filter_map(|receipt| receipt.intent.clone()));
         let handed = crate::lifecycle::mount_intents::end_reclaimed(host, store, &bound);
         for receipt in retired {
             receipt.collect()?;

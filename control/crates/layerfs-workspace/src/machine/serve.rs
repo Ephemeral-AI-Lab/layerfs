@@ -240,9 +240,8 @@ pub fn mount(
             let mut error = super::mount_failure::finish_mount_failure(&mut api, place, failure);
             if let Some(token) = stopped {
                 use layerfs_sandbox::backend::select::{runtime_name, NAMESPACES};
-                use layerfs_sandbox::record::{discovery, unmount_guard};
-                // Same placement as lifecycle::boot. The attempt is fenced
-                // before discovery can make this failed mount addressable.
+                use layerfs_sandbox::record::discovery;
+                // Preserve the binding. The daemon decides detach eligibility.
                 let home = if runtime_name(&saved) == NAMESPACES {
                     std::path::PathBuf::from(layerfs_sandbox::SANDBOX_MOUNTS)
                 } else {
@@ -259,12 +258,9 @@ pub fn mount(
                     "phase",
                     SdkValue::text("unmount:still_mounted"),
                 );
-                let save = || {
-                    let attempt = unmount_guard::begin(&state, token, path)?;
-                    unmount_guard::finish(&attempt, path, &Err(error.clone()), false)?;
+                if let Err(record) =
                     discovery::save_binding(&state, token, (project, branch), path, name, caller)
-                };
-                if let Err(record) = save() {
+                {
                     error
                         .message
                         .push_str(&format!("; cleanup record failed: {}", record.message));

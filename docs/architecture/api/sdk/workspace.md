@@ -659,7 +659,9 @@ a replacement at the same path. Evidence for
 a held Store release, unfinished Control cleanup or an unknown Commit is
 kept for recovery, until `prune` or later cleanup reclaims it. An unmount
 cancelled before any effect leaves neither the receipt nor its lock.
-A replacement with the old name is a different Workspace.
+A second unmount returns `Busy` immediately while another caller owns that
+exact binding. It does not wait for the first caller’s result or send another detach. A fresh explicit call consults the daemon after caller death.
+An old Workspace ID never authorizes work on a replacement with the same name.
 
 Do not run unmount from an unconditional cleanup handler if losing edits
 would be unacceptable.

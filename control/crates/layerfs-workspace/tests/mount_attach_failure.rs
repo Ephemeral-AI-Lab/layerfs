@@ -630,9 +630,15 @@ fn a_failed_attach_with_a_live_mount_keeps_the_exact_cleanup_record() {
     assert_eq!(rows.len(), 1, "{error:?}");
     assert_eq!(rows[0].1.id(), Some(id.as_str()));
     assert_eq!(rows[0].1.path(), home.join("checkout").to_str());
-    let witness = layerfs_sandbox::record::unmount_guard::find_in(&dir, rows[0].1.path().unwrap())
-        .unwrap()
-        .unwrap();
-    assert!(layerfs_sandbox::record::unmount_guard::admits(&witness));
+    assert!(!rows[0].0.with_extension("unmount").exists());
+    assert!(!rows[0].0.with_extension("unmount-lock").exists());
+    assert!(!rows[0].0.with_extension("release").exists());
+    assert_eq!(
+        layerfs_home::disk::read_record(&rows[0].0)
+            .unwrap()
+            .unwrap()
+            .get_text("instance"),
+        Some(layerfs_protocol::sdk::hex(&DAEMON_INSTANCE).as_str())
+    );
     std::fs::remove_dir_all(home).unwrap();
 }

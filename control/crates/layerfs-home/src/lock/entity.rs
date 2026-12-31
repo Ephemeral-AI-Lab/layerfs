@@ -100,22 +100,11 @@ pub fn try_current(path: &Path, exclusive: bool) -> Result<Option<EntityLock>, S
     try_opened(open_lock(path)?, path, exclusive)
 }
 
-/// Probe a removable lock. Recreate a missing lock only when its
-/// associated record still exists, as it may on older layouts.
-pub fn try_current_for(
-    path: &Path,
-    exclusive: bool,
-    record: &Path,
-) -> Result<Option<EntityLock>, SdkRefusal> {
+/// Lock the current inode without creating a missing or retired record.
+pub fn try_existing(path: &Path, exclusive: bool) -> Result<Option<EntityLock>, SdkRefusal> {
     match open_file(path, false) {
         Ok(file) => try_opened(file, path, exclusive),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if record.try_exists().map_err(failed)? {
-                try_current(path, exclusive)
-            } else {
-                Ok(None)
-            }
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(failed(error)),
     }
 }
