@@ -187,9 +187,10 @@ fn hello_keeps_a_stale_session_after_a_local_workspace_status() {
             workspace,
             target: layerfs_protocol::daemon::BindTarget::Id(branch),
             place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         },
     );
-    let Reply::Bound { token, .. } = bound else {
+    let Reply::Mounted { token, .. } = bound else {
         panic!("mount: {bound:?}");
     };
 
@@ -203,6 +204,7 @@ fn hello_keeps_a_stale_session_after_a_local_workspace_status() {
             workspace: WorkspaceId::from_authority([52; 32]).unwrap(),
             target: layerfs_protocol::daemon::BindTarget::Id(branch),
             place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         },
     );
     assert!(matches!(stale, Reply::Refused(_)), "{stale:?}");
@@ -250,6 +252,12 @@ pub(crate) fn command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::from(File::create(log(directory)).unwrap()));
+    #[cfg(not(target_os = "macos"))]
+    {
+        command
+            .env("LAYERFS_NFS_MOUNT", "/usr/bin/true")
+            .env("LAYERFS_NFS_FORCE", "/usr/bin/true");
+    }
     if group {
         command.process_group(0);
     }
@@ -403,9 +411,10 @@ fn a_bind_cancels_the_quiet_period() {
         workspace: WorkspaceId::from_authority([91; 32]).unwrap(),
         target: layerfs_protocol::daemon::BindTarget::Id(BranchId::from_authority([55; 16])),
         place: layerfs_protocol::daemon::MountPlace::default(),
+        options: layerfs_protocol::daemon::MountOptions::default(),
     };
     let token = match exchange(&mut connection, 2, mount) {
-        Reply::Bound { token, .. } => token,
+        Reply::Mounted { token, .. } => token,
         other => panic!("unexpected Mount reply: {other:?}"),
     };
     assert!(ended(&mut launched, Duration::from_millis(2500)).is_none());
@@ -425,7 +434,7 @@ fn a_bind_cancels_the_quiet_period() {
         Reply::Refused(ref refusal) if refusal.code == layerfs_protocol::daemon::ControlCode::Invalid
     ));
     match exchange(&mut resumed, 3, Request::DetachRevoked(token, 2)) {
-        Reply::UnmountPending(closed, _) => assert_eq!(closed, token),
+        Reply::ForceUnmounted(done) => assert_eq!(done.token, token),
         other => panic!("unexpected Unmount reply: {other:?}"),
     }
     drop(resumed);
@@ -481,9 +490,10 @@ fn a_bound_workspace_leaves_the_watcher_asleep() {
         workspace: WorkspaceId::from_authority([92; 32]).unwrap(),
         target: layerfs_protocol::daemon::BindTarget::Id(BranchId::from_authority([55; 16])),
         place: layerfs_protocol::daemon::MountPlace::default(),
+        options: layerfs_protocol::daemon::MountOptions::default(),
     };
     let token = match exchange(&mut connection, 2, mount) {
-        Reply::Bound { token, .. } => token,
+        Reply::Mounted { token, .. } => token,
         other => panic!("unexpected Mount reply: {other:?}"),
     };
     let pid = launched.child.id();
@@ -501,7 +511,7 @@ fn a_bound_workspace_leaves_the_watcher_asleep() {
     );
     assert!(matches!(
         exchange(&mut connection, 4, Request::DetachRevoked(token, 1)),
-        Reply::UnmountPending(_, _)
+        Reply::ForceUnmounted(done) if done.token == token
     ));
     drop(connection);
     let status = ended(&mut launched, Duration::from_secs(20)).expect("ended after unmount");
@@ -563,14 +573,16 @@ fn a_drain_writes_back_in_a_child_of_the_daemon_s_program() {
             workspace,
             target: layerfs_protocol::daemon::BindTarget::Id(branch),
             place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         },
     );
-    let Reply::Bound { token, .. } = bound else {
+    let Reply::Mounted {
+        token,
+        ready: Some(ready),
+        ..
+    } = bound
+    else {
         panic!("mount: {bound:?}");
-    };
-    let ready = exchange(&mut connection, 3, Request::attach(token));
-    let Reply::Ready(ready) = ready else {
-        panic!("attach: {ready:?}");
     };
     let drained = exchange(&mut connection, 4, Request::Drain(token));
     assert_eq!(drained, Reply::Drained(token));

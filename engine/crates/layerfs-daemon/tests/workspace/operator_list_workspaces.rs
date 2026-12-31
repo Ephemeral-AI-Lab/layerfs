@@ -142,20 +142,19 @@ fn mount(service: &Service, branch: BranchId, tag: u8) -> WorkspaceToken {
             workspace: id(tag),
             target: layerfs_protocol::daemon::BindTarget::Id(branch),
             place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         })
         .unwrap()
         .reply
     {
-        Reply::Bound { token, .. } => token,
+        Reply::Mounted { token, .. } => token,
         other => panic!("{other:?}"),
     }
 }
 
 /// Ends the Workspace `token` names, dropping its changes.
 fn unmount(service: &Service, token: WorkspaceToken) {
-    let closed = service
-        .execute_control(&Request::ReleaseUnattached(token))
-        .unwrap();
+    let closed = service.unmount(token).unwrap();
     assert_eq!(
         closed.reply,
         Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)

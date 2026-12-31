@@ -226,10 +226,11 @@ impl Fx {
                 workspace: WorkspaceId::from_authority([tag; 32]).unwrap(),
                 target: layerfs_protocol::daemon::BindTarget::Id(self.harness.branch),
                 place: layerfs_protocol::daemon::MountPlace::default(),
+                options: layerfs_protocol::daemon::MountOptions::default(),
             })
             .unwrap();
         let token = match &bound.reply {
-            Reply::Bound { token, binding } => {
+            Reply::Mounted { token, binding, .. } => {
                 assert_eq!(
                     binding.effective_root, root,
                     "a fresh bind selects the published root"
@@ -244,10 +245,10 @@ impl Fx {
         assert!(operation.ports().failure().unwrap().is_none());
         drop(operation);
         let closed = self.harness.release(token).unwrap();
-        assert_eq!(
+        assert!(matches!(
             closed.reply,
-            Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
-        );
+            Reply::ForceUnmounted(ref done) if done.token == token && done.commit == layerfs_protocol::daemon::CommitKnowledge::Absent
+        ));
         flat
     }
     /// `clean`: no mount and no retained session remains, so the serving
@@ -972,13 +973,15 @@ fn published_retry(stage_first: bool) {
     let Reply::ForceUnmounted(done) = call(Request::DetachRevoked(token, 2)) else {
         panic!("expected a detached receipt");
     };
-    within("retry cleanup", || harness.service.workspaces() == Some(0));
+    // `Busy` until the last user of its file is gone, which is after its entry
+    within("retry cleanup", || {
+        matches!(
+            harness.service.execute_control(&Request::Status(token)),
+            Err(Failure::Rejected(ControlCode::Missing, _))
+        )
+    });
     assert!(mount_entry(&ready.directory).is_none());
     assert!(!Path::new(&ready.directory).exists());
-    assert!(matches!(
-        harness.service.execute_control(&Request::Status(token)),
-        Err(Failure::Rejected(ControlCode::Missing, _))
-    ));
     drop(restore_path);
     harness.stop();
     drop(store);

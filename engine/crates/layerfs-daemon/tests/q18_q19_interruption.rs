@@ -362,9 +362,10 @@ fn mount(service: &Service, id: u8, branch: BranchId) -> Result<WorkspaceToken, 
         workspace: WorkspaceId::from_authority([id; 32]).unwrap(),
         target: layerfs_protocol::daemon::BindTarget::Id(branch),
         place: layerfs_protocol::daemon::MountPlace::default(),
+        options: layerfs_protocol::daemon::MountOptions::default(),
     })?;
     match done.reply {
-        Reply::Bound { token, .. } => Ok(token),
+        Reply::Mounted { token, .. } => Ok(token),
         other => panic!("unexpected mount reply: {other:?}"),
     }
 }

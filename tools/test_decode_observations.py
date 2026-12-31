@@ -51,9 +51,11 @@ class DecoderTests(unittest.TestCase):
         active = {int(code): name for name, code in pairs}
         self.assertEqual(len(active), len(pairs), "active requests must use distinct codes")
         retired = {
+            1: "Mount",
             4: "Unmount",
             5: "Fork",
             6: "History",
+            9: "Attach",
             10: "Locate",
             11: "ForceUnmount",
             13: "Cleanup",
@@ -64,6 +66,7 @@ class DecoderTests(unittest.TestCase):
             19: "AttachWith",
             21: "AttachNamed",
             27: "ForceUnmount",
+            31: "ReleaseUnattached",
         }
         self.assertTrue(active.keys().isdisjoint(retired))
         self.assertEqual(decode_observations.OPERATIONS, active | retired)

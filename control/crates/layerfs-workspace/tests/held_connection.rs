@@ -100,16 +100,17 @@ fn serve(stream: TcpStream) {
                 workspace,
                 target: layerfs_protocol::daemon::BindTarget::Named { branch, .. },
                 ..
-            } => Reply::Bound {
-                token: WorkspaceToken {
+            } => {
+                let token = WorkspaceToken {
                     workspace,
                     namespace: NAMESPACE.fetch_add(1, Ordering::SeqCst),
-                },
-                binding: bound(&branch),
-            },
-            // A mount with a name and no explicit target sends a named
-            // `Attach`; a stand-in that does not answer it closes the connection.
-            Request::Attach { token, .. } => Reply::Ready(Box::new(ready(token))),
+                };
+                Reply::Mounted {
+                    token,
+                    binding: bound(&branch),
+                    ready: Some(Box::new(ready(token))),
+                }
+            }
             Request::EndSession => Reply::SessionEnded,
             _ => break,
         };
@@ -260,7 +261,6 @@ fn held(home: &Path, endpoint: SocketAddr) -> std::path::PathBuf {
                 gid: 1000,
             },
             controls: Controls::new(dial.open().unwrap(), dial),
-            mounts: Default::default(),
         }),
     );
     let environment = layerfs_sandbox::backend::process::Sandbox::reopen_environment(

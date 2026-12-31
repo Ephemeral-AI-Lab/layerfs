@@ -569,7 +569,6 @@ fn cache_daemon(fixture: &Fixture, controls: Controls) {
             gid: layerfs_home::lock::flock::egid(),
         },
         controls,
-        mounts: Default::default(),
     });
     layerfs_sandbox::lifecycle::registry::SANDBOXES
         .lock()

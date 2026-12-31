@@ -502,11 +502,14 @@ fn an_address_not_reached_ends_no_daemon_forced_or_not() {
     let closed = nothing.local_addr().unwrap();
     drop(nothing);
     let unreached = format!("postgresql://alice:pw-one@{closed}/db");
-    for (held, url, sync, force) in [
-        (0, unreached.as_str(), "on", false),
-        (1, unreached.as_str(), "on", true),
+    for (held, url, sync, force, older) in [
+        (0, unreached.as_str(), "on", false, false),
+        (1, unreached.as_str(), "on", true, false),
         // the server of [`URL`] is a name nothing resolves
-        (0, URL, "local", false),
+        (0, URL, "local", false, false),
+        // a daemon of an older build, which this mount would replace
+        (0, unreached.as_str(), "on", false, true),
+        (1, unreached.as_str(), "on", true, true),
     ] {
         let Some((mut placed, deploy)) = placed(held, None) else {
             return;
@@ -524,6 +527,14 @@ fn an_address_not_reached_ends_no_daemon_forced_or_not() {
         if held > 0 {
             placed.fixture.record_workspace();
         }
+        let folder = &placed.fixture.folder;
+        let file = discovery::daemon_dir(folder, "shop").join("record.json");
+        let record = layerfs_home::disk::read_record(&file).unwrap().unwrap();
+        if older {
+            let record = record.clone();
+            let record = layerfs_home::disk::with_field(record, "mount_protocol", SdkValue::Null);
+            write_record(&file, &record).unwrap();
+        }
         let Err(refusal) = place(&host(url, sync), 4, force) else {
             panic!("a daemon was started for a server nothing reaches");
         };
@@ -537,10 +548,10 @@ fn an_address_not_reached_ends_no_daemon_forced_or_not() {
         let shown = format!("{refusal:?}");
         assert!(!shown.contains("pw-one") && !shown.contains("alice"));
         // it, its records and what it holds are as they were
-        let folder = &placed.fixture.folder;
         assert!(discovery::daemon_record(folder, "shop").unwrap().is_some());
         let left = discovery::workspaces(folder).unwrap().len();
         assert_eq!(left, usize::from(held > 0));
+        write_record(&file, &record).unwrap();
         let (_, started) = place(&host(URL, "on"), 4, false).unwrap();
         assert!(
             !started,
@@ -593,7 +604,10 @@ fn a_daemon_another_process_started_is_used_and_not_ended() {
 
         let (now, started) = place(&host(&placed, url), 4, false).unwrap();
         assert!(!started && now.controls.dial().instance == LATER);
-        assert!(now.token(POINT).is_ok(), "`w` is known to be there");
+        assert!(
+            discovery::workspace_token(&now, POINT).unwrap().is_some(),
+            "`w` is known to be there"
+        );
         assert!(placed.serves_w());
     }
 }
@@ -616,7 +630,7 @@ fn a_call_is_given_the_daemon_another_process_started() {
     placed.replaced(URL);
     let now = sandbox(&host).unwrap();
     assert_eq!(now.controls.dial().instance, LATER);
-    assert!(now.token(POINT).is_ok());
+    assert!(discovery::workspace_token(&now, POINT).unwrap().is_some());
 }
 
 /// The same before `sandbox remove`, which reads what each daemon holds.

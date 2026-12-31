@@ -379,11 +379,41 @@ pub struct Running {
     ended: bool,
 }
 
+/// The file that marks Workspace `workspace` closing: no command registers
+/// once it is there.
+pub fn closed_marker(dir: &Path, workspace: &str) -> PathBuf {
+    workspace_dir(dir, workspace).join("closed")
+}
+
+/// Marks Workspace `workspace` closing, under the Sandbox lock its caller
+/// holds, before its commands are stopped.
+pub(crate) fn mark_closed(dir: &Path, workspace: &str) -> Result<()> {
+    layerfs_home::disk::private_dir(&workspace_dir(dir, workspace))?;
+    fs::File::create(closed_marker(dir, workspace)).map_err(failed)?;
+    Ok(())
+}
+
+/// Whether Workspace `workspace` is marked closing.
+pub fn is_closed(dir: &Path, workspace: &str) -> Result<bool> {
+    closed_marker(dir, workspace).try_exists().map_err(failed)
+}
+
 impl Running {
     /// Records `record` new. A live record of the same id is the same
     /// command id running: refused `Exists`. A stale one (its owner gone)
     /// is ended first and replaced ([`super::cancel::stale`]).
     pub fn start(dir: &Path, sandbox: &str, record: &ExecRecord) -> Result<Self> {
+        Self::start_checked(dir, sandbox, record, || Ok(()))
+    }
+
+    /// [`Self::start`] of a Workspace not marked closing that `admit` lets
+    /// in, both checked under the lock the record is written under.
+    pub fn start_checked(
+        dir: &Path,
+        sandbox: &str,
+        record: &ExecRecord,
+        admit: impl FnOnce() -> Result<()>,
+    ) -> Result<Self> {
         let path = file(dir, &record.workspace, &record.id);
         let exists = |why: &str| {
             refused(
@@ -397,6 +427,19 @@ impl Running {
             )
         };
         let lock = lock_in(dir, sandbox)?;
+        // a Workspace that is gone says so first
+        admit()?;
+        if is_closed(dir, &record.workspace)? {
+            let name = record.name.as_deref().unwrap_or(&record.workspace);
+            return Err(refused(
+                "NotMounted",
+                format!(
+                    "Workspace {sandbox}:{name} is being closed, or a close of it failed: no \
+                     command starts in it. Commit what it still holds, then unmount it with \
+                     `layerfs workspace unmount {sandbox}:{name}`"
+                ),
+            ));
+        }
         if let Some(found) = read(&path)? {
             if found.active() {
                 return Err(exists("already runs a command with"));
@@ -426,7 +469,7 @@ impl Running {
         let mut record = read(&self.path)
             .map_err(io)?
             .ok_or_else(|| std::io::Error::other("the command's record was removed"))?;
-        if record.cancel.is_some() {
+        if record.cancel.is_some() || is_closed(&self.dir, &record.workspace).unwrap_or(true) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Interrupted,
                 "the command was cancelled as it started",

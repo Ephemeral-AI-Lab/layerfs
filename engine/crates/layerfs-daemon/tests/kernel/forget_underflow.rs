@@ -263,7 +263,7 @@ fn refused_at_the_service(reduced: Reduced) {
     );
     let h = &rig.harness;
     let client = h.owner.client();
-    let helper = h.bind(1);
+    let helper = h.mount(1).token;
     if reduced == Reduced::TooSmall {
         crate::fusectl::mount();
     }
@@ -428,10 +428,10 @@ fn refused_at_the_service(reduced: Reduced) {
     assert_eq!(fs::read(root(&again).join("single")).unwrap(), b"single\n");
     h.unmount(&again);
     drop(guard);
-    assert_eq!(
+    assert!(matches!(
         h.release(helper).unwrap().reply,
-        Reply::Unmounted(helper, layerfs_protocol::daemon::CommitKnowledge::Absent)
-    );
+        Reply::ForceUnmounted(done) if done.token == helper && done.commit == layerfs_protocol::daemon::CommitKnowledge::Absent
+    ));
     drop(client);
     rig.finish();
     checks.done(&name);

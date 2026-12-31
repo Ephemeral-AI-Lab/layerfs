@@ -90,6 +90,18 @@ pub(crate) fn held(token: WorkspaceToken, directory: String) -> WorkspaceStatus 
     }
 }
 
+/// The status of `mount`, idle.
+fn ready(mount: &MountedWorkspace) -> WorkspaceStatus {
+    WorkspaceStatus {
+        kernel: Some(layerfs_protocol::daemon::MountStatus {
+            mounted: true,
+            ready: Some(mount.ready.clone()),
+            detached: false,
+        }),
+        ..status()
+    }
+}
+
 /// A mounted Workspace whose receipt selected `selected`.
 fn mounted(selected: u64) -> MountedWorkspace {
     MountedWorkspace {
@@ -123,23 +135,25 @@ fn mounted(selected: u64) -> MountedWorkspace {
     }
 }
 
-fn daemon(drain: Drain) -> (SocketAddr, Sent) {
+/// A stand-in of a daemon that holds `mount`.
+fn daemon(drain: Drain, mount: &MountedWorkspace) -> (SocketAddr, Sent) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = listener.local_addr().unwrap();
     let sent: Sent = Arc::default();
     let seen = sent.clone();
+    let status = ready(mount);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { return };
-            let seen = seen.clone();
-            std::thread::spawn(move || serve(stream, drain, &seen));
+            let (seen, status) = (seen.clone(), status.clone());
+            std::thread::spawn(move || serve(stream, drain, &status, &seen));
         }
     });
     (endpoint, sent)
 }
 
 /// One connection, until the far side closes it (bounded by its read wait).
-fn serve(stream: TcpStream, drain: Drain, seen: &Sent) {
+fn serve(stream: TcpStream, drain: Drain, status: &WorkspaceStatus, seen: &Sent) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let Ok(mut channel) = duplex::accept(
@@ -176,7 +190,7 @@ fn serve(stream: TcpStream, drain: Drain, seen: &Sent) {
             }
             Request::Status(_) => {
                 seen.lock().unwrap().push("Status");
-                Reply::Status(Box::new(status()))
+                Reply::Status(Box::new(status.clone()))
             }
             _ => {
                 seen.lock().unwrap().push("other");
@@ -202,26 +216,24 @@ fn controls(endpoint: SocketAddr) -> Controls {
 
 #[test]
 fn a_writeback_workspace_is_drained_before_its_status() {
-    let (endpoint, sent) = daemon(Drain::Drained);
+    let mount = mounted(WRITEBACK_CACHE | 1);
+    let (endpoint, sent) = daemon(Drain::Drained, &mount);
     let controls = controls(endpoint);
     let mut control = controls.lend().unwrap();
-    let observed = workspace(&mut control)
-        .observe(&mounted(WRITEBACK_CACHE | 1))
-        .unwrap();
-    assert_eq!(observed.status, status());
+    let observed = workspace(&mut control).observe(token()).unwrap();
+    assert_eq!(observed.status, ready(&mount));
     assert_eq!(observed.drain, None);
-    assert_eq!(*sent.lock().unwrap(), ["Drain", "Status"]);
+    assert_eq!(*sent.lock().unwrap(), ["Status", "Drain", "Status"]);
 }
 
 #[test]
 fn a_workspace_without_the_bit_is_not_drained() {
-    let (endpoint, sent) = daemon(Drain::Drained);
+    let mount = mounted(!WRITEBACK_CACHE);
+    let (endpoint, sent) = daemon(Drain::Drained, &mount);
     let controls = controls(endpoint);
     let mut control = controls.lend().unwrap();
-    let observed = workspace(&mut control)
-        .observe(&mounted(!WRITEBACK_CACHE))
-        .unwrap();
-    assert_eq!(observed.status, status());
+    let observed = workspace(&mut control).observe(token()).unwrap();
+    assert_eq!(observed.status, ready(&mount));
     assert_eq!(observed.drain, None);
     assert_eq!(*sent.lock().unwrap(), ["Status"]);
 }
@@ -229,28 +241,27 @@ fn a_workspace_without_the_bit_is_not_drained() {
 /// An NFS client holds writes too: its receipt has no FUSE ABI and no bit.
 #[test]
 fn a_workspace_served_over_nfs_is_drained_before_its_status() {
-    let (endpoint, sent) = daemon(Drain::Drained);
-    let controls = controls(endpoint);
-    let mut control = controls.lend().unwrap();
     let mut mount = mounted(0);
     mount.ready.receipt.route = layerfs_protocol::provision::daemon_setup::KernelRoute::Nfs;
-    let observed = workspace(&mut control).observe(&mount).unwrap();
-    assert_eq!(observed.status, status());
-    assert_eq!(*sent.lock().unwrap(), ["Drain", "Status"]);
+    let (endpoint, sent) = daemon(Drain::Drained, &mount);
+    let controls = controls(endpoint);
+    let mut control = controls.lend().unwrap();
+    let observed = workspace(&mut control).observe(token()).unwrap();
+    assert_eq!(observed.status, ready(&mount));
+    assert_eq!(*sent.lock().unwrap(), ["Status", "Drain", "Status"]);
 }
 
 #[test]
 fn a_refused_drain_still_answers_the_status_with_its_refusal() {
-    let (endpoint, sent) = daemon(Drain::Busy);
+    let mount = mounted(WRITEBACK_CACHE);
+    let (endpoint, sent) = daemon(Drain::Busy, &mount);
     let controls = controls(endpoint);
     let mut control = controls.lend().unwrap();
-    let observed = workspace(&mut control)
-        .observe(&mounted(WRITEBACK_CACHE))
-        .unwrap();
-    assert_eq!(observed.status, status());
+    let observed = workspace(&mut control).observe(token()).unwrap();
+    assert_eq!(observed.status, ready(&mount));
     let drain = observed.drain.expect("the drain's refusal");
     assert_eq!(drain.code, "Busy");
     assert_eq!(drain.message, "/db.sqlite was renamed while open");
     assert_eq!(drain.detail.get_text("phase"), Some("drain"));
-    assert_eq!(*sent.lock().unwrap(), ["Drain", "Status"]);
+    assert_eq!(*sent.lock().unwrap(), ["Status", "Drain", "Status"]);
 }

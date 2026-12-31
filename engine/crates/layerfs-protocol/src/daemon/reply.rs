@@ -35,10 +35,15 @@ impl Answer {
                 out.byte(8)?;
                 crate::daemon::hello::put_status(&mut out, value)?;
             }
-            Reply::Bound { token, binding } => {
-                out.byte(1)?;
+            Reply::Mounted {
+                token,
+                binding,
+                ready,
+            } => {
+                out.byte(30)?;
                 put_token(&mut out, *token)?;
                 put_binding(&mut out, binding)?;
+                out.optional(ready.as_deref(), put_ready)?;
             }
             Reply::Committed {
                 outcome,
@@ -89,10 +94,6 @@ impl Answer {
                 out.byte(7)?;
                 put_refusal(&mut out, value)?;
             }
-            Reply::Ready(value) => {
-                out.byte(10)?;
-                put_ready(&mut out, value)?;
-            }
             Reply::ForceUnmounted(value) => {
                 out.byte(14)?;
                 put_forced(&mut out, value)?;
@@ -115,16 +116,28 @@ impl Answer {
         } else {
             None
         };
-        // Retired: 5, 6, 17 (#1696), Located (11), teardown (12, 15),
-        // Cleanup (16), and Status, Committed and Unmounted forms (13, 18,
-        // 25–27) folded into 3, 2 and 4.
+        // Retired: 1 (Bound), 5, 6, 10 (Ready), 11 (Located), 12 and 15
+        // (teardown), 16 (Cleanup), 17 (#1696), and Status, Committed and
+        // Unmounted forms (13, 18, 25–27) folded into 3, 2 and 4. Combined
+        // Mount reply is tag 30.
         let reply = match tag {
             9 => Reply::SessionEnded,
             8 => Reply::Hello(crate::daemon::hello::status(&mut input)?),
-            1 => Reply::Bound {
-                token: token(&mut input)?,
-                binding: binding(&mut input)?,
-            },
+            30 => {
+                let token = token(&mut input)?;
+                let binding = binding(&mut input)?;
+                let ready = input.optional(ready)?.map(Box::new);
+                if let Some(ready) = ready.as_deref() {
+                    if ready.token != token {
+                        return Err(ControlError("mounted token mismatch"));
+                    }
+                }
+                Reply::Mounted {
+                    token,
+                    binding,
+                    ready,
+                }
+            }
             2 => Reply::Committed {
                 outcome: outcome(&mut input)?,
                 folded: boolean(&mut input)?,
@@ -139,7 +152,6 @@ impl Answer {
             28 => Reply::UnmountPending(token(&mut input)?, knowledge(&mut input)?),
             24 => Reply::Drained(token(&mut input)?),
             7 => Reply::Refused(refusal(&mut input)?),
-            10 => Reply::Ready(Box::new(ready(&mut input)?)),
             14 => Reply::ForceUnmounted(Box::new(forced(&mut input)?)),
             _ => return Err(ControlError("control reply")),
         };

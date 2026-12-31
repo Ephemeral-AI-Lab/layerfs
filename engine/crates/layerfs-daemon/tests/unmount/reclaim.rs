@@ -14,9 +14,11 @@ mod installed;
 mod support;
 
 use layerfs_content::filesystem::PathName;
-use layerfs_daemon::workspace::Service;
+use layerfs_daemon::workspace::{Failure, Service, Success};
 use layerfs_history::{BranchId, HistoryName, LayerStackId, WorkspaceId};
-use layerfs_protocol::daemon::{CommitControl, Reply, Request, WorkspaceToken};
+use layerfs_protocol::daemon::{
+    CommitControl, CommitKnowledge, ControlCode, Reply, Request, WorkspaceToken,
+};
 use layerfs_vfs::{Operation, Outcome, Position, Time};
 use std::time::{Duration, Instant};
 
@@ -39,6 +41,26 @@ struct Fixture {
     service: Service,
 }
 impl Fixture {
+    /// Unmounts `token`. While the reclaim thread is on this Workspace, the
+    /// answer is that the close goes on. Status then answers `Busy` until the
+    /// file is deleted, and only after that `Missing`.
+    fn unmount(&self, token: WorkspaceToken) -> Success {
+        let closed = self.service.unmount(token).unwrap();
+        if closed.reply == Reply::UnmountPending(token, CommitKnowledge::Absent) {
+            until("the pending close ends", || {
+                matches!(
+                    self.service.execute_control(&Request::Status(token)),
+                    Err(Failure::Rejected(ControlCode::Missing, _))
+                )
+            });
+        } else {
+            assert_eq!(
+                closed.reply,
+                Reply::Unmounted(token, CommitKnowledge::Absent)
+            );
+        }
+        closed
+    }
     fn cleanup(self) {
         drop(self.service);
         self.sdk.cleanup();
@@ -70,10 +92,7 @@ fn written_of(fixture: &Fixture, id: u8, writes: usize) -> WorkspaceToken {
 fn failed_attach_release_never_returns_pending() {
     let fixture = fixture("release-unattached");
     let token = workload(&fixture, 1, 1, 1);
-    let reply = fixture
-        .service
-        .execute_control(&Request::ReleaseUnattached(token))
-        .unwrap();
+    let reply = fixture.service.unmount(token).unwrap();
     assert_eq!(
         reply.reply,
         Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
@@ -91,9 +110,10 @@ fn workload(fixture: &Fixture, id: u8, writes: usize, files: usize) -> Workspace
                 &HistoryName::new(LANE).unwrap(),
             )),
             place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         })
         .unwrap();
-    let Reply::Bound { token, .. } = bound.reply else {
+    let Reply::Mounted { token, .. } = bound.reply else {
         panic!("binding: {:?}", bound.reply);
     };
     write_overlay(fixture, token, id, writes, files);
@@ -211,10 +231,7 @@ fn an_unmount_after_a_commit_runs_none_of_its_reclamation() {
         answered,
         "the Status probe ran queued reclamation (jobs, rows)"
     );
-    let closed = fixture
-        .service
-        .execute_control(&Request::ReleaseUnattached(token))
-        .unwrap();
+    let closed = fixture.service.unmount(token).unwrap();
     assert_eq!(
         closed.reply,
         Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
@@ -254,14 +271,7 @@ fn an_unmount_while_the_reclaim_thread_drains_is_clean() {
     until("the thread is at work", || {
         fixture.maintenance().0 > answered.0
     });
-    let closed = fixture
-        .service
-        .execute_control(&Request::ReleaseUnattached(token))
-        .unwrap();
-    assert_eq!(
-        closed.reply,
-        Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
-    );
+    let _closed = fixture.unmount(token);
     let roster = fixture.sdk.owner.client();
     let gone = || {
         roster

@@ -14,7 +14,7 @@ fn unmount_terminal(reply: &Reply) -> Option<&'static str> {
         Reply::Refused(_) => Some("Refused"),
         Reply::SessionEnded
         | Reply::Hello(_)
-        | Reply::Bound { .. }
+        | Reply::Mounted { .. }
         | Reply::Committed { .. }
         | Reply::Sdk(_)
         | Reply::SdkRefused(_)
@@ -22,7 +22,6 @@ fn unmount_terminal(reply: &Reply) -> Option<&'static str> {
         | Reply::Status(_)
         | Reply::Revoked(_, _)
         | Reply::Drained(_)
-        | Reply::Ready(_)
         | Reply::Observed { .. } => None,
     }
 }

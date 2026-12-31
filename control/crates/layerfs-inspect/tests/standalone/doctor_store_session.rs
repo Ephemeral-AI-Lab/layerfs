@@ -3,7 +3,8 @@
 //!
 //! Each case starts the real `layerfs-daemon` executable (its path from
 //! `LAYERFS_DAEMON_EXE`, else beside this test's own build folder; NOT_RUN
-//! without one) on the NFS route, which needs no FUSE device, waits for
+//! without one) on the NFS route, which needs no FUSE device (the PostgreSQL
+//! case mounts, on the FUSE route, so it runs with `--mount`), waits for
 //! `ControlReady`, breaks its Store session as the field reports it broke,
 //! makes the daemon use its Store once (a Mount), and probes the daemon as
 //! the doctor does, from a home whose saved keys name it:
@@ -256,6 +257,7 @@ fn mount(connection: &mut Connection, branch: BranchId) -> Reply {
             workspace,
             target: layerfs_protocol::daemon::BindTarget::Id(branch),
             place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         },
     )
 }
@@ -473,12 +475,18 @@ fn postgresql_reopens_after_idle_connections_end() {
             cursor_key: CURSOR,
         },
     };
-    let launched = launch(&exe, &directory, &setup(&directory, store));
+    let mut setup = setup(&directory, store);
+    // this Mount succeeds, so it does mount; its commands enter the mount home
+    setup.route = KernelRoute::Fuse;
+    fs::set_permissions(&setup.mounts, fs::Permissions::from_mode(0o755)).unwrap();
+    let launched = launch(&exe, &directory, &setup);
     let (mut connection, instance) = control(launched.address);
     // the server ends the daemon's idle connections
     relay.cut();
     let bound = mount(&mut connection, branch);
-    assert!(matches!(bound, Reply::Bound { .. }), "{bound:?}");
+    let Reply::Mounted { token, .. } = bound else {
+        panic!("{bound:?}");
+    };
     let hello = exchange(
         &mut connection,
         3,
@@ -492,5 +500,11 @@ fn postgresql_reopens_after_idle_connections_end() {
         "{hello:?}"
     );
     println!("DOCTOR_STORE_SESSION session=open after_idle_postgresql_disconnect=true");
+    let revoked = exchange(&mut connection, 4, Request::RevokeForUnmount(token));
+    let Reply::Revoked(_, ticket) = revoked else {
+        panic!("{revoked:?}");
+    };
+    let detached = exchange(&mut connection, 5, Request::DetachRevoked(token, ticket));
+    assert!(matches!(detached, Reply::ForceUnmounted(_)), "{detached:?}");
     // the schema goes with the test database, which the runner drops
 }

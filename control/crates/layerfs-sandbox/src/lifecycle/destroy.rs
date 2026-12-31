@@ -303,6 +303,11 @@ fn finish(
     validated: Validated,
 ) -> Result<Destroyed, SdkRefusal> {
     let id = host.sandbox()?;
+    // No command starts from here, and none that runs outlives its Workspace.
+    // A resumed attempt did this before its first effect.
+    if !validated.resume {
+        crate::exec::settle::cancel_all(directory, id, None)?;
+    }
     let mut bindings = validated.bound;
     // Never feed retired paths into a drain. A replacement can own the name.
     for store in validated.daemons.keys() {
@@ -522,6 +527,17 @@ pub(crate) fn destroy_daemon(
     for (json, _) in &workspaces {
         crate::record::unmount_guard::in_flight(json)?;
     }
+    // No command starts from here. Those that run are stopped once the mounts
+    // are cleared: one that waits on a mount of this daemon ends only then.
+    // A full disk refuses the mark but must not stop what frees it: `close`
+    // marks again, and forgets no Workspace whose mark or stop failed.
+    {
+        let _sandbox = crate::record::lock_in(directory, id)?;
+        for (json, _) in &workspaces {
+            let wsid = crate::record::discovery::commands_id(json);
+            let _ = crate::record::exec::mark_closed(directory, wsid);
+        }
+    }
     let clear = || {
         let process = cfg!(target_os = "macos") || crate::record::built_ins::is_host(id);
         let home = process.then(|| directory.join("workspaces"));
@@ -573,14 +589,8 @@ pub(crate) fn destroy_daemon(
         clear()?;
         Vec::new()
     };
-    let runtime = crate::lifecycle::registry::environment(host).ok();
-    for (path, workspace) in &workspaces {
-        if let Some(wsid) = workspace.id() {
-            crate::exec::settle::cancel_all(directory, id, Some(wsid))?;
-            crate::record::discovery::cleanup_commands(runtime.as_deref(), wsid)?;
-        }
-        let _sandbox = crate::record::lock_in(directory, id)?;
-        crate::record::discovery::forget_records(path)?;
+    for (json, _) in &workspaces {
+        crate::record::discovery::close(host, directory, json)?;
     }
     crate::lifecycle::registry::forget_daemon(directory, store)?;
     crate::record::discovery::forget_daemon(directory, store)?;

@@ -72,6 +72,7 @@ fn pool_unknown_openings_take_all_pool_slots_and_refuse_without_opening() {
                 &HistoryName::new(LANE).unwrap(),
             )),
             place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         })
     };
     let refused = |answer: &Result<_, _>, kind: &str| {

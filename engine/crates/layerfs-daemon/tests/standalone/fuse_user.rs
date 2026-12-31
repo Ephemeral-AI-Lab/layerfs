@@ -243,38 +243,37 @@ impl Control {
             .unwrap()
             .reply
     }
-    fn bind(&mut self, tag: u8) -> WorkspaceToken {
-        match self.call(Request::Mount {
-            workspace: WorkspaceId::from_authority([tag; 32]).unwrap(),
-            target: layerfs_protocol::daemon::BindTarget::Id(BranchId::from_authority([55; 16])),
-            place: layerfs_protocol::daemon::MountPlace::default(),
-        }) {
-            Reply::Bound { token, .. } => token,
-            other => panic!("{other:?}"),
-        }
-    }
-    fn attach(
+    fn mount(
         &mut self,
-        token: WorkspaceToken,
+        tag: u8,
         writeback: bool,
         name: Option<&str>,
         target: Option<&Path>,
+        allow_other: bool,
     ) -> Reply {
-        self.call(Request::Attach {
-            token,
-            writeback,
-            name: name.map(str::to_owned),
-            target: target.map(|path| path.display().to_string()),
-            allow_other: false,
+        self.call(Request::Mount {
+            workspace: WorkspaceId::from_authority([tag; 32]).unwrap(),
+            target: layerfs_protocol::daemon::BindTarget::Id(BranchId::from_authority([55; 16])),
+            place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions {
+                writeback,
+                name: name.map(str::to_owned),
+                target: target.map(|path| path.display().to_string()),
+                allow_other,
+            },
         })
     }
-    /// A user mount requires a writable abort control. Check disposal and
-    /// release the bind if this host does not expose it to the user.
-    fn ready(&mut self, token: WorkspaceToken, reply: Reply, point: &Path) -> Option<ReadyMount> {
+    /// A user mount requires a writable abort control. Check disposal if this
+    /// host does not expose it to the user (daemon rolls back the bind itself).
+    fn ready(&mut self, reply: Reply, point: &Path) -> Option<(WorkspaceToken, ReadyMount)> {
         match reply {
-            Reply::Ready(ready) => {
+            Reply::Mounted {
+                token,
+                ready: Some(ready),
+                ..
+            } => {
                 assert!(ready.receipt.abort_bound, "{:?}", ready.receipt);
-                Some(*ready)
+                Some((token, *ready))
             }
             Reply::Refused(refusal) => {
                 assert_eq!(refusal.code, ControlCode::Failed, "{refusal:?}");
@@ -284,11 +283,7 @@ impl Control {
                         || refusal.detail.contains("FUSE abort control unavailable"),
                     "{refusal:?}"
                 );
-                assert!(row(point).is_none(), "failed attach left a mount");
-                assert_eq!(
-                    self.call(Request::ReleaseUnattached(token)),
-                    Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
-                );
+                assert!(row(point).is_none(), "failed mount left a mount");
                 eprintln!("NOT_RUN: serving requires a writable abort control: {refusal:?}");
                 None
             }
@@ -369,9 +364,8 @@ fn a_user_daemon_mounts_at_an_explicit_target_and_commits() {
     owned(&target, 0o755);
     let daemon = start(directory, &setup, true);
     let mut control = Control::new(&daemon);
-    let token = control.bind(1);
-    let reply = control.attach(token, false, Some("named"), Some(&target));
-    let Some(ready) = control.ready(token, reply, &target) else {
+    let reply = control.mount(1, false, Some("named"), Some(&target), false);
+    let Some((token, ready)) = control.ready(reply, &target) else {
         assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
         return;
     };
@@ -412,10 +406,9 @@ fn a_user_daemon_mounts_in_its_home_with_writeback() {
     let (directory, setup) = prepared("home", user());
     let daemon = start(directory, &setup, true);
     let mut control = Control::new(&daemon);
-    let token = control.bind(2);
     let point = daemon.directory.join("mounts/named");
-    let reply = control.attach(token, true, Some("named"), None);
-    let Some(ready) = control.ready(token, reply, &point) else {
+    let reply = control.mount(2, true, Some("named"), None, false);
+    let Some((token, ready)) = control.ready(reply, &point) else {
         assert!(!point.exists());
         return;
     };
@@ -439,8 +432,7 @@ fn a_user_daemon_refuses_a_full_target_and_forces_when_it_can() {
     fs::write(full.join("note"), b"x").unwrap();
     let daemon = start(directory, &setup, true);
     let mut control = Control::new(&daemon);
-    let token = control.bind(3);
-    match control.attach(token, false, None, Some(&full)) {
+    match control.mount(3, false, None, Some(&full), false) {
         Reply::Refused(refusal) => {
             assert_eq!(refusal.code, ControlCode::Invalid);
             assert_eq!(refusal.phase, "attach:target");
@@ -449,8 +441,8 @@ fn a_user_daemon_refuses_a_full_target_and_forces_when_it_can() {
     }
     assert!(row(&full).is_none());
     let point = daemon.directory.join("mounts/named");
-    let reply = control.attach(token, false, Some("named"), None);
-    let Some(ready) = control.ready(token, reply, &point) else {
+    let reply = control.mount(3, false, Some("named"), None, false);
+    let Some((token, ready)) = control.ready(reply, &point) else {
         assert!(!point.exists());
         return;
     };
@@ -492,8 +484,7 @@ fn a_user_daemon_refuses_a_target_on_a_windows_drive() {
     let (directory, setup) = prepared("9p", user());
     let daemon = start(directory, &setup, true);
     let mut control = Control::new(&daemon);
-    let token = control.bind(4);
-    let reply = control.attach(token, false, None, Some(&target));
+    let reply = control.mount(4, false, None, Some(&target), false);
     let mounted = row(&target);
     fs::remove_dir(&target).unwrap();
     match reply {
@@ -525,19 +516,12 @@ fn a_user_daemon_shares_its_mount_only_when_asked_and_allowed() {
     owned(&target, 0o755);
     let daemon = start(directory, &setup, true);
     let mut control = Control::new(&daemon);
-    let token = control.bind(5);
     let allowed = layerfs_os::share::allows_other_here().unwrap();
     let point = fs::canonicalize(&target).unwrap();
-    let shared = control.call(Request::Attach {
-        token,
-        writeback: false,
-        name: Some("shared".into()),
-        target: Some(point.display().to_string()),
-        allow_other: true,
-    });
+    let shared = control.mount(5, false, Some("shared"), Some(&point), true);
     match shared {
         reply if allowed => {
-            let Some(ready) = control.ready(token, reply, &point) else {
+            let Some((token, ready)) = control.ready(reply, &point) else {
                 assert_eq!(fs::read_dir(&point).unwrap().count(), 0);
                 return;
             };
@@ -617,8 +601,7 @@ exec /usr/bin/fusermount3 -o "$options" -- "$4"
     );
     let daemon = start_with(directory, &setup, true, Some(&helpers));
     let mut control = Control::new(&daemon);
-    let token = control.bind(6);
-    let reply = control.attach(token, false, None, Some(&target));
+    let reply = control.mount(6, false, None, Some(&target), false);
     assert!(
         matches!(
             &reply,
@@ -649,9 +632,8 @@ fn helper_refusal(label: &str, script: &str, expected: &[&str]) {
     let helpers = fake_helper(&directory, script);
     let daemon = start_with(directory, &setup, true, Some(&helpers));
     let mut control = Control::new(&daemon);
-    let token = control.bind(4);
     let asked = Instant::now();
-    match control.attach(token, false, None, Some(&target)) {
+    match control.mount(4, false, None, Some(&target), false) {
         Reply::Refused(refusal) => {
             assert_eq!(
                 (refusal.code, refusal.phase.as_str()),
@@ -670,10 +652,14 @@ fn helper_refusal(label: &str, script: &str, expected: &[&str]) {
     let target = fs::canonicalize(&target).unwrap();
     assert!(row(&target).is_none(), "{:?}", row(&target));
     assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
-    assert_eq!(
-        control.call(Request::ReleaseUnattached(token)),
-        Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
-    );
+    let rolled_back = WorkspaceToken {
+        workspace: WorkspaceId::from_authority([4; 32]).unwrap(),
+        namespace: 1,
+    };
+    assert!(matches!(
+        control.call(Request::Status(rolled_back)),
+        Reply::Refused(refusal) if refusal.code == ControlCode::Missing
+    ));
     deadline_ok(started);
 }
 
@@ -739,22 +725,29 @@ socket.recv_fds(mine, 1, 1)
     );
     let daemon = start_with(directory, &setup, true, Some(&helpers));
     let mut control = Control::new(&daemon);
-    let token = control.bind(7);
-    let reply = control.attach(token, false, None, Some(&target));
+    let reply = control.mount(7, false, None, Some(&target), false);
     assert!(
         matches!(&reply, Reply::Refused(refusal)
-        if refusal.code == ControlCode::Failed && refusal.phase == "attach:mount"
+        if refusal.code == ControlCode::Unknown && refusal.phase == "attach:mount"
         && refusal.detail.contains("the mount it left remains")),
         "{reply:?}"
     );
     assert_eq!(row(&target).unwrap().1, "layerfs");
+    // An answer whose outcome is unknown is the last on its connection.
+    control.connection.receive.receive().unwrap_err();
+    // The binding is kept, broken, and a second Mount of it is refused.
+    let mut control = Control::new(&daemon);
+    let kept = WorkspaceToken {
+        workspace: WorkspaceId::from_authority([7; 32]).unwrap(),
+        namespace: 1,
+    };
+    match control.call(Request::Status(kept)) {
+        Reply::Status(status) => assert!(status.broken.is_some(), "{status:?}"),
+        other => panic!("{other:?}"),
+    }
     assert!(matches!(
-        control.call(Request::ReleaseUnattached(token)),
-        Reply::Refused(_)
-    ));
-    assert!(matches!(
-        control.attach(token, false, None, Some(&target)),
-        Reply::Refused(_)
+        control.mount(7, false, None, Some(&target), false),
+        Reply::Refused(refusal) if refusal.code == ControlCode::Busy
     ));
     assert_eq!(
         fs::read_to_string(helpers.join("calls")).unwrap(),

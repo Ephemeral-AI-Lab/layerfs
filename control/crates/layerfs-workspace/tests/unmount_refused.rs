@@ -298,7 +298,6 @@ fn mounted(code: ControlCode, phase: &'static str) -> (PathBuf, Sent) {
             gid: 1000,
         },
         controls: Controls::new(dial.open().unwrap(), dial),
-        mounts: Default::default(),
     });
     SANDBOXES
         .lock()

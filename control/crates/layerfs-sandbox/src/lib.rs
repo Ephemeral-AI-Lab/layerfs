@@ -15,9 +15,7 @@ pub use route::daemon::call::{SdkError, SdkResult};
 #[doc(hidden)]
 pub use route::daemon::channel::internal;
 pub use route::daemon::failure::{OperationCause, OperationFailure};
-pub use route::daemon::workspace::{
-    BoundWorkspace, MountFailure, MountedWorkspace, Unmounted, WorkspaceApi,
-};
+pub use route::daemon::workspace::{BoundWorkspace, MountedWorkspace, Unmounted, WorkspaceApi};
 #[cfg(unix)]
 #[doc(hidden)]
 pub mod backend;

@@ -272,9 +272,10 @@ fn held_reference(name: &'static str, label: &str, mode: &str) {
     assert_eq!(before.activity, Activity::Idle);
     let service = &rig.harness.service;
     let generation = mounted::doctor_generation(service).expect("the doctor's generation");
+    // A second Mount of the same Workspace id: this one still holds it.
     assert!(matches!(
-        service.execute_control(&Request::ReleaseUnattached(token)),
-        Err(Failure::Kernel(error)) if error.code == ControlCode::Busy
+        rig.harness.try_mount_options(1, Default::default()),
+        Err(Failure::Rejected(ControlCode::Busy, _))
     ));
     assert!(matches!(
         service.execute_control(&Request::DetachRevoked(token, 0)),
@@ -549,11 +550,11 @@ fn still_mounted_marks_aborted_session_broken_and_allows_force_retry() {
     let retry_ticket = revoke();
     assert_ne!(first_ticket, retry_ticket);
     assert!(detach(first_ticket).is_err());
+    // A second Mount of the same id is refused, and spends no ticket: the one
+    // just issued still detaches below.
     assert!(matches!(
-        harness
-            .service
-            .execute_control(&Request::ReleaseUnattached(token)),
-        Err(Failure::Kernel(error)) if error.code == ControlCode::Busy
+        harness.try_mount_options(2, Default::default()),
+        Err(Failure::Rejected(ControlCode::Busy, _))
     ));
     assert!(mount_entry(&ready.directory).is_some());
     let retry_force = detach(retry_ticket);

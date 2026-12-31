@@ -105,17 +105,24 @@ impl WorkspaceRecord {
         (branch, path): (&str, &str),
         namespace: i64,
     ) -> Self {
-        Self::mounted_by(id, name, (project, store), (branch, path), namespace, None)
+        Self::mounted_by(
+            id,
+            name,
+            (project, store),
+            (branch, path),
+            Some(namespace),
+            None,
+        )
     }
 
     /// [`mounted`] with the caller of the `workspace.mount` call, when it
-    /// had one.
+    /// had one; no `namespace` yet before the mount's answer gives it.
     pub fn mounted_by(
         id: String,
         name: Option<&str>,
         (project, store): (&str, &str),
         (branch, path): (&str, &str),
-        namespace: i64,
+        namespace: Option<i64>,
         caller: Option<&str>,
     ) -> Self {
         let mut known = vec![Field::Id(id)];
@@ -125,9 +132,9 @@ impl WorkspaceRecord {
             Field::Store(store.to_owned()),
             Field::Branch(branch.to_owned()),
             Field::Path(path.to_owned()),
-            Field::Namespace(namespace),
-            Field::Created(layerfs_home::disk::now_ms()),
         ]);
+        known.extend(namespace.map(Field::Namespace));
+        known.push(Field::Created(layerfs_home::disk::now_ms()));
         known.extend(caller.map(|caller| Field::Caller(caller.to_owned())));
         Self {
             fields: Fields::of(known),

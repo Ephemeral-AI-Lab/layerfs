@@ -196,7 +196,10 @@ pub fn status(answer: &SdkValue, ws: &str) -> SdkValue {
         ("partial".to_owned(), SdkValue::Bool(partial)),
         (
             "branch_moved".to_owned(),
-            SdkValue::Bool(answer.get_bool("headMovedSinceMount")),
+            match answer.get("headMovedSinceMount") {
+                Some(SdkValue::Bool(moved)) => SdkValue::Bool(*moved),
+                _ => SdkValue::Null,
+            },
         ),
     ];
     let since = answer.get_int("activitySinceMs");

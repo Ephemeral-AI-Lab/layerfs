@@ -146,9 +146,10 @@ fn stale_terminal_requests_cannot_discard_the_replacement_generation() {
                 workspace: WorkspaceId::from_authority([91; 32]).unwrap(),
                 target: layerfs_protocol::daemon::BindTarget::Id(fixture.branch),
                 place: layerfs_protocol::daemon::MountPlace::default(),
+                options: layerfs_protocol::daemon::MountOptions::default(),
             })
             .unwrap();
-        let Reply::Bound { token, .. } = done.reply else {
+        let Reply::Mounted { token, .. } = done.reply else {
             panic!("unexpected binding: {:?}", done.reply);
         };
         token
@@ -172,7 +173,7 @@ fn stale_terminal_requests_cannot_discard_the_replacement_generation() {
     );
     for stale in [
         Request::RevokeForUnmount(old),
-        Request::ReleaseUnattached(old),
+        Request::Drain(old),
         stale_commit,
     ] {
         assert!(matches!(
@@ -194,9 +195,7 @@ fn stale_terminal_requests_cannot_discard_the_replacement_generation() {
             assert_eq!(bytes, [b'b'; 8], "{FILE} after {stale:?}");
         });
     }
-    service
-        .execute_control(&Request::ReleaseUnattached(new))
-        .unwrap();
+    service.unmount(new).unwrap();
     drop(service);
     owner.stop().unwrap();
     drop(store);
@@ -237,9 +236,10 @@ fn unknown_commit_cannot_be_repaired_by_another_control_call() {
                 workspace: WorkspaceId::from_authority([92; 32]).unwrap(),
                 target: layerfs_protocol::daemon::BindTarget::Id(fixture.branch),
                 place: layerfs_protocol::daemon::MountPlace::default(),
+                options: layerfs_protocol::daemon::MountOptions::default(),
             })
             .unwrap();
-        let Reply::Bound { token, binding } = mounted.reply else {
+        let Reply::Mounted { token, binding, .. } = mounted.reply else {
             panic!("bind failed");
         };
         edit(&service, token, 1, b'x');
@@ -370,15 +370,15 @@ fn publication_before_retry_revoke_survives_nfs_detach() {
     )));
     let service = Service::with_export(store, &owner, export);
     let call = |request| service.execute_control(&request).unwrap().reply;
-    let Reply::Bound { token, .. } = call(Request::Mount {
+    let Reply::Mounted { token, .. } = call(Request::Mount {
         workspace: WorkspaceId::from_authority([94; 32]).unwrap(),
         target: layerfs_protocol::daemon::BindTarget::Id(fixture.branch),
         place: layerfs_protocol::daemon::MountPlace::default(),
+        options: layerfs_protocol::daemon::MountOptions::default(),
     }) else {
         panic!("bind failed")
     };
     edit(&service, token, 1, b'x');
-    assert!(matches!(call(Request::attach(token)), Reply::Ready(_)));
     std::thread::scope(|scope| {
         let worker = scope.spawn(|| {
             drop(service.execute_control(&Request::Commit(

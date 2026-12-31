@@ -51,6 +51,7 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
             workspace: token.workspace,
             target: layerfs_protocol::daemon::BindTarget::Id(binding.branch.id),
             place: layerfs_protocol::daemon::MountPlace::default(),
+            options: MountOptions::default(),
         },
         // #64: names travel as given, an invalid one too
         Request::Mount {
@@ -60,6 +61,12 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
                 branch: "Not A Name".into(),
             },
             place: layerfs_protocol::daemon::MountPlace::default(),
+            options: MountOptions {
+                writeback: false,
+                name: Some("feature-login".into()),
+                target: None,
+                allow_other: false,
+            },
         },
         // #G4: a mount that knows where it runs travels with both names,
         // and the Sandbox generation its record named
@@ -69,8 +76,14 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
             place: MountPlace::new(Some("sbx-1"), Some("docker"))
                 .with_generation(Some("p1:sandbox:10:aa"))
                 .with_machine_incarnation(Some("p1:worker:10:cc")),
+            options: MountOptions {
+                writeback: true,
+                name: Some("feature-login".into()),
+                target: None,
+                allow_other: false,
+            },
         },
-        // a name the caller knows alone still travels exactly
+        // host mode `--path` and `--allow-other` (#1207) travel on Request::Mount
         Request::Mount {
             workspace: token.workspace,
             target: layerfs_protocol::daemon::BindTarget::Named {
@@ -78,6 +91,12 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
                 branch: "work".into(),
             },
             place: MountPlace::new(None, Some("machine-1")),
+            options: MountOptions {
+                writeback: true,
+                name: Some("feature-login".into()),
+                target: Some("/home/agent/work tree".into()),
+                allow_other: true,
+            },
         },
         Request::Commit(
             CommitControl {
@@ -101,58 +120,6 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
         ),
         Request::Status(token),
         Request::RevokeForUnmount(token),
-        Request::attach(token),
-        Request::Attach {
-            token,
-            writeback: false,
-            name: Some("feature-login".into()),
-            target: None,
-            allow_other: false,
-        },
-        Request::Attach {
-            token,
-            writeback: true,
-            name: None,
-            target: None,
-            allow_other: false,
-        },
-        Request::Attach {
-            token,
-            writeback: false,
-            name: None,
-            target: None,
-            allow_other: false,
-        },
-        Request::Attach {
-            token,
-            writeback: true,
-            name: Some("feature-login".into()),
-            target: None,
-            allow_other: false,
-        },
-        // host mode `--path`: an explicit mount point travels exactly
-        Request::Attach {
-            token,
-            writeback: false,
-            name: Some("feature-login".into()),
-            target: Some("/home/agent/work tree".into()),
-            allow_other: false,
-        },
-        // host mode `--allow-other` (#1207), with and without a target
-        Request::Attach {
-            token,
-            writeback: false,
-            name: Some("feature-login".into()),
-            target: None,
-            allow_other: true,
-        },
-        Request::Attach {
-            token,
-            writeback: true,
-            name: Some("feature-login".into()),
-            target: Some("/home/agent/work tree".into()),
-            allow_other: true,
-        },
         Request::Drain(token),
     ];
     for (index, request) in commands.into_iter().enumerate() {
@@ -191,23 +158,21 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
         "a-",
         &"a".repeat(64),
     ] {
-        for request in [
-            Request::Attach {
-                token,
-                writeback: false,
-                name: Some(name.into()),
-                target: None,
-                allow_other: false,
-            },
-            Request::Attach {
-                token,
-                writeback: true,
-                name: Some(name.into()),
-                target: None,
-                allow_other: false,
-            },
-        ] {
-            let call = Call { id: 1, request };
+        for writeback in [false, true] {
+            let call = Call {
+                id: 1,
+                request: Request::Mount {
+                    workspace: token.workspace,
+                    target: BindTarget::Id(binding.branch.id),
+                    place: MountPlace::default(),
+                    options: MountOptions {
+                        writeback,
+                        name: Some(name.into()),
+                        target: None,
+                        allow_other: false,
+                    },
+                },
+            };
             assert!(call.encode().is_err(), "{name:?}");
         }
     }
@@ -220,76 +185,76 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
     {
         let call = Call {
             id: 1,
-            request: Request::Attach {
-                token,
-                writeback: false,
-                name: None,
-                target: Some(target.clone()),
-                allow_other: false,
+            request: Request::Mount {
+                workspace: token.workspace,
+                target: BindTarget::Id(binding.branch.id),
+                place: MountPlace::default(),
+                options: MountOptions {
+                    writeback: false,
+                    name: None,
+                    target: Some(target.clone()),
+                    allow_other: false,
+                },
             },
         };
         assert!(call.encode().is_err(), "{target:?}");
     }
     assert_eq!(checked_mount_target("/a/b"), Ok("/a/b"));
 }
-/// Every attach is one record kind (9): a flags byte after the token says
+/// Every mount is one record kind (33): a flags byte after the place says
 /// which of writeback, a name, a target and `allow_other` it carries, and
-/// the retired kinds 18 and 22 to 25 are refused (#469).
+/// retired kinds 1, 9, 18, 22..=25 and 31 are refused (#546).
 #[test]
-fn every_attach_is_one_record_whose_flags_name_its_options() {
-    let token = WorkspaceToken {
-        workspace: WorkspaceId::from_authority([5; 32]).unwrap(),
-        namespace: 9,
-    };
-    let attach = |target: Option<String>, allow_other: bool| {
+fn every_mount_is_one_record_whose_flags_name_its_options() {
+    let workspace = WorkspaceId::from_authority([5; 32]).unwrap();
+    let branch = BranchId::from_authority([6; 16]);
+    let mount = |target: Option<String>, allow_other: bool| {
         Call {
             id: 7,
-            request: Request::Attach {
-                token,
-                writeback: true,
-                name: None,
-                target,
-                allow_other,
+            request: Request::Mount {
+                workspace,
+                target: BindTarget::Id(branch),
+                place: MountPlace::default(),
+                options: MountOptions {
+                    writeback: true,
+                    name: None,
+                    target,
+                    allow_other,
+                },
             },
         }
         .encode()
         .unwrap()
     };
-    let plain = |target: Option<String>| attach(target, false);
+    let plain = |target: Option<String>| mount(target, false);
     let without = plain(None);
     let with = plain(Some("/mnt/work".into()));
     let kind = 5 + 8;
-    let flags = kind + 1 + 32 + 8;
-    assert_eq!((without[kind], with[kind]), (9, 9));
+    let flags = kind + 1 + 32 + 1 + 17 + 1;
+    assert_eq!((without[kind], with[kind]), (33, 33));
     assert_eq!(without[flags], 0b0001);
     assert_eq!(with[flags], 0b0101);
     assert_eq!(with[..flags], without[..flags]);
     assert_eq!(without.len(), flags + 1);
-    // `allow_other` (#1207) is its own flag and changes no other byte.
-    let shared = attach(None, true);
-    let shared_at = attach(Some("/mnt/work".into()), true);
+    let shared = mount(None, true);
+    let shared_at = mount(Some("/mnt/work".into()), true);
     assert_eq!(shared[flags], 0b1001);
     assert_eq!(shared_at[flags], 0b1101);
     assert_eq!(shared[..flags], without[..flags]);
     assert_eq!(shared_at[flags + 1..], with[flags + 1..]);
     for (bytes, target) in [(&shared, None), (&shared_at, Some("/mnt/work"))] {
         match Call::decode(bytes).unwrap().request {
-            Request::Attach {
-                allow_other,
-                target: decoded,
-                ..
-            } => {
-                assert!(allow_other);
-                assert_eq!(decoded.as_deref(), target);
+            Request::Mount { options, .. } => {
+                assert!(options.allow_other);
+                assert_eq!(options.target.as_deref(), target);
             }
             other => panic!("{other:?}"),
         }
     }
-    // An unknown flag bit and the retired kinds are refused.
     let mut unknown = without.clone();
     unknown[flags] |= 0b1_0000;
-    assert_eq!(Call::decode(&unknown).unwrap_err().0, "attach flags");
-    for retired in [18, 22, 23, 24, 25] {
+    assert_eq!(Call::decode(&unknown).unwrap_err().0, "mount flags");
+    for retired in [1, 9, 18, 22, 23, 24, 25, 31] {
         let mut old = without.clone();
         old[kind] = retired;
         assert_eq!(Call::decode(&old).unwrap_err().0, "control operation");
@@ -304,9 +269,10 @@ fn replies_preserve_scoped_status_conflict_and_known_publication() {
         displaced: None,
     };
     let replies = [
-        Reply::Bound {
+        Reply::Mounted {
             token,
             binding: binding.clone(),
+            ready: None,
         },
         Reply::Committed {
             outcome: outcome.clone(),
@@ -438,7 +404,11 @@ fn duplex_replies(binding: &BranchSnapshot, token: WorkspaceToken) -> Vec<Reply>
         detached,
     };
     vec![
-        Reply::Ready(Box::new(ready.clone())),
+        Reply::Mounted {
+            token,
+            binding: binding.clone(),
+            ready: Some(Box::new(ready.clone())),
+        },
         Reply::ForceUnmounted(Box::new(ForceUnmounted {
             token,
             abort: AbortDisposition::Written,
@@ -523,8 +493,11 @@ fn duplex_block_is_additive_and_bounded_fields_are_refused_before_send() {
     assert_eq!((original[presence], additive[presence]), (0, 1));
     assert_eq!(original[..presence], additive[..presence]);
     assert!(Answer::decode(&additive[..original.len()]).is_err());
-    let Reply::Ready(ready) = duplex_replies(&binding, token).remove(0) else {
-        panic!("Ready fixture")
+    let Reply::Mounted {
+        ready: Some(ready), ..
+    } = duplex_replies(&binding, token).remove(0)
+    else {
+        panic!("Mounted fixture")
     };
     for invalid in [
         ReadyMount {
@@ -546,7 +519,11 @@ fn duplex_block_is_additive_and_bounded_fields_are_refused_before_send() {
     ] {
         assert!(Answer {
             id: 1,
-            reply: Reply::Ready(Box::new(invalid))
+            reply: Reply::Mounted {
+                token,
+                binding: binding.clone(),
+                ready: Some(Box::new(invalid)),
+            }
         }
         .encode()
         .is_err());

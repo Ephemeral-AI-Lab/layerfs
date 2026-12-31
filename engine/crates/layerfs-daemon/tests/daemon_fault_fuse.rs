@@ -42,13 +42,13 @@ fn mounted_fuse_commit_publish_panic_allows_force_unmount_and_removes_overlay() 
     )
     .unwrap();
     let harness = mounted::Harness::new(store, &fixture.directory, fixture.branch);
-    let token = harness.bind(10);
+    // the abort control binds at Mount only with fusectl mounted
+    fusectl::mount();
+    let ready = harness.mount(10);
+    let token = ready.token;
     let overlay = fixture
         .directory
         .join(format!("{}.sqlite", token.namespace));
-    // the abort control binds at Attach only with fusectl mounted
-    fusectl::mount();
-    let _ready = harness.attach(token);
 
     let outcome = {
         let _guard = arm(FaultPoint::CommitPublish);
@@ -115,13 +115,13 @@ fn mounted_fuse_post_publish_commit_panic_preserves_published_for_force_unmount(
     )
     .unwrap();
     let harness = mounted::Harness::new(store, &fixture.directory, fixture.branch);
-    let token = harness.bind(11);
+    // the abort control binds at Mount only with fusectl mounted
+    fusectl::mount();
+    let ready = harness.mount(11);
+    let token = ready.token;
     let overlay = fixture
         .directory
         .join(format!("{}.sqlite", token.namespace));
-    // the abort control binds at Attach only with fusectl mounted
-    fusectl::mount();
-    let ready = harness.attach(token);
     std::fs::write(Path::new(&ready.directory).join("written.txt"), b"hello").unwrap();
 
     let outcome = {
@@ -188,13 +188,13 @@ fn mounted_fuse_close_panic_retains_the_detached_receipt() {
     )
     .unwrap();
     let harness = mounted::Harness::new(store, &fixture.directory, fixture.branch);
-    let token = harness.bind(12);
+    // the abort control binds at Mount only with fusectl mounted
+    fusectl::mount();
+    let ready = harness.mount(12);
+    let token = ready.token;
     let overlay = fixture
         .directory
         .join(format!("{}.sqlite", token.namespace));
-    // the abort control binds at Attach only with fusectl mounted
-    fusectl::mount();
-    let _ready = harness.attach(token);
 
     let outcome = {
         let _guard = arm(FaultPoint::TeardownClose);
@@ -235,14 +235,17 @@ fn failed_attach_keeps_only_the_original_session_for_force() {
     )
     .unwrap();
     let harness = mounted::Harness::new(store, &fixture.directory, fixture.branch);
-    let token = harness.bind(15);
     fusectl::mount();
     let _guard = arm(FaultPoint::AttachStillMounted);
-    let Err(failure) = harness.try_attach(token) else {
-        panic!("injected attach succeeded");
+    let Err(failure) = harness.try_mount_options(15, Default::default()) else {
+        panic!("injected mount succeeded");
     };
     assert_eq!(failure.wire().phase, "unmount:still_mounted");
-    assert!(harness.try_attach(token).is_err());
+    assert!(harness.try_mount_options(15, Default::default()).is_err());
+    let token = layerfs_protocol::daemon::WorkspaceToken {
+        workspace: layerfs_history::WorkspaceId::from_authority([15; 32]).unwrap(),
+        namespace: 1,
+    };
     let status = harness
         .service
         .execute_control(&Request::Status(token))

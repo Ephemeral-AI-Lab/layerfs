@@ -39,8 +39,11 @@ ROOT_TARGETS = table(
     layerfs-api worker_upgrade_engine needs_w1_an_old_backup_is_refused_by_name
     layerfs-cli host_worker peer::a_foreign_uid_receives_no_worker_hello
     layerfs-cli host_worker_load writes::a_write_past_the_free_space_is_a_definite_capacity_refusal
+    layerfs-cli live_workspace
     layerfs-daemon application daemon_slots::reserved_slot_detaches_live_fuse_with_all_32_connections_held
+    layerfs-daemon broken_workspace_isolation single_broken_workspace_isolates_peers_new_mounts_and_store_file_calls
     layerfs-inspect doctor_747
+    layerfs-inspect doctor_store_session postgresql_reopens_after_idle_connections_end
     layerfs-inspect reads files::a_mount_under_the_home_is_listed_from_the_table_and_never_entered
     layerfs-inspect reads files::what_is_not_a_file_or_folder_of_the_home_is_refused
     layerfs-sandbox full_pool recovery_detaches_live_fuse_while_pool_and_daemon_are_full

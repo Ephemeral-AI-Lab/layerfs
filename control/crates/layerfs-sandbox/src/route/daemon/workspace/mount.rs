@@ -1,10 +1,9 @@
 //! Logical binding and kernel mount acknowledgements.
 use crate::{internal::Control, OperationFailure};
-use layerfs_history::{BranchId, BranchSnapshot, WorkspaceId};
+use layerfs_history::{BranchSnapshot, WorkspaceId};
 use layerfs_protocol::daemon::{
     BindTarget, MountPlace, ReadyMount, Reply, Request, WorkspaceToken,
 };
-use std::fmt;
 
 /// Explicit filesystem operations on one caller-owned sequential control channel.
 /// Concurrent callers use separate authenticated channels. This owns no process.
@@ -15,14 +14,14 @@ pub struct WorkspaceApi<'a> {
     /// them. Both absent when the caller knows neither.
     pub place: MountPlace,
     /// A mount through this channel asks for the kernel's writeback cache
-    /// ([`Request::Attach`]'s `writeback`).
+    /// ([`Request::Mount`]'s `options`).
     pub writeback: bool,
     /// The existing empty folder a mount through this channel attaches at
-    /// (a host mount's `--path`, [`Request::Attach`]'s `target`); none
+    /// (a host mount's `--path`); none
     /// mounts in the daemon's mount home.
     pub target: Option<String>,
     /// A mount through this channel asks for `allow_other` (a host mount's
-    /// `--allow-other`, #1207, [`Request::Attach`]); the daemon refuses
+    /// `--allow-other`, #1207); the daemon refuses
     /// it off the `fuse-user` route or without `user_allow_other`.
     pub allow_other: bool,
 }
@@ -93,83 +92,43 @@ pub struct MountedWorkspace {
     /// Second acknowledgement: mount directory and negotiated kernel profile.
     pub ready: ReadyMount,
 }
-impl MountedWorkspace {
-    /// Whether it was mounted with the kernel's writeback cache, as its
-    /// Ready receipt's negotiated profile says ([`MountReceipt::writeback`]).
-    ///
-    /// [`MountReceipt::writeback`]: layerfs_protocol::daemon::MountReceipt::writeback
-    pub fn writeback(&self) -> bool {
-        self.ready.receipt.writeback()
-    }
-}
 
-/// A mount stopped at its second acknowledgement. The binding is known and
-/// stays bound; whether a kernel connection exists is exactly what `attach`
-/// records. Nothing was rebound, re-attached or unmounted on the caller's behalf.
-#[derive(Debug)]
-pub struct MountFailure {
-    /// Original acknowledged binding, when the first step completed.
-    pub bound: Option<BoundWorkspace>,
-    /// Original failure of the step that stopped: bind when `bound` is absent.
-    pub failure: Box<OperationFailure>,
-}
-/// In plain words, never `Debug` text: the failed step's cause, and
-/// whether the Workspace stayed bound.
-impl fmt::Display for MountFailure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.failure)?;
-        if self.bound.is_some() {
-            f.write_str("; the Workspace stays bound, not attached")?;
-        }
-        Ok(())
-    }
-}
 impl WorkspaceApi<'_> {
-    /// Two separately acknowledged attempts: bind, then attach. Each keeps its
-    /// own original failure; a failed attach leaves the Workspace bound.
-    pub fn mount(
-        &mut self,
-        workspace: WorkspaceId,
-        branch: BranchId,
-    ) -> Result<MountedWorkspace, Box<MountFailure>> {
-        let bound = self.bind(workspace, branch);
-        self.attached(bound, None)
-    }
-    /// [`Self::mount`] of Branch `branch` of project `project`, which the
-    /// daemon finds by name (#64): the caller reads no Store. A Workspace
-    /// `name` is its mount point's folder (#846); none keeps the daemon's
-    /// namespace number.
+    /// One Mount request, which binds and attaches: a new Workspace of Branch
+    /// `branch` of project `project`, which the daemon finds by name (#64):
+    /// the caller reads no Store. `name` is its mount point's folder (#846);
+    /// none keeps the daemon's namespace number. An attach the daemon
+    /// definitely refuses is unbound there before it answers.
     pub fn mount_named(
         &mut self,
         workspace: WorkspaceId,
         (project, branch): (&str, &str),
         name: Option<&str>,
-    ) -> Result<MountedWorkspace, Box<MountFailure>> {
-        let target = BindTarget::Named {
-            project: project.to_owned(),
-            branch: branch.to_owned(),
+    ) -> Result<MountedWorkspace, Box<OperationFailure>> {
+        let request = Request::Mount {
+            workspace,
+            target: BindTarget::Named {
+                project: project.to_owned(),
+                branch: branch.to_owned(),
+            },
+            place: self.place.clone(),
+            options: layerfs_protocol::daemon::MountOptions {
+                writeback: self.writeback,
+                name: name.map(str::to_owned),
+                target: self.target.clone(),
+                allow_other: self.allow_other,
+            },
         };
-        let bound = self.bind_target(workspace, target);
-        self.attached(bound, name)
-    }
-    /// The attach step of a mount whose bind answered `bound`.
-    fn attached(
-        &mut self,
-        bound: Result<BoundWorkspace, Box<OperationFailure>>,
-        name: Option<&str>,
-    ) -> Result<MountedWorkspace, Box<MountFailure>> {
-        let bound = bound.map_err(|failure| {
-            Box::new(MountFailure {
-                bound: None,
-                failure,
-            })
-        })?;
-        match self.attach_at(bound.token, name.map(str::to_owned)) {
-            Ok(ready) => Ok(MountedWorkspace { bound, ready }),
-            Err(failure) => Err(Box::new(MountFailure {
-                bound: Some(bound),
-                failure,
-            })),
+        match self.exchange(request.clone())? {
+            Reply::Mounted {
+                token,
+                binding,
+                ready: Some(ready),
+            } => Ok(MountedWorkspace {
+                bound: BoundWorkspace { token, binding },
+                ready: *ready,
+            }),
+            reply => Err(OperationFailure::unexpected(request, reply)),
         }
     }
 }

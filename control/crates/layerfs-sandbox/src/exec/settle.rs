@@ -262,9 +262,10 @@ pub fn cancel_all(dir: &Path, sandbox: &str, workspace: Option<&str>) -> Result<
     )
 }
 
-/// Close registration before gathering stop handles. A still-pending
-/// spawn sees the mark when it reports its handle. The caller owns the
-/// generation's unmount lease until cleanup or the published refusal.
+/// Marks the Workspace, or every recorded one, closed before gathering stop
+/// handles, under one short Sandbox lock: no command registers after it, and
+/// a still-pending spawn sees the mark when it reports its handle. Every path
+/// that closes a Workspace stops its commands here.
 pub fn settle_until(
     dir: &Path,
     sandbox: &str,
@@ -279,6 +280,17 @@ pub fn settle_until(
             sandbox,
             deadline.saturating_duration_since(Instant::now()),
         )?;
+        let closing = match workspace {
+            Some(workspace) => vec![workspace.to_owned()],
+            None => (crate::record::discovery::workspaces(dir)?.iter())
+                .map(|(json, _)| crate::record::discovery::commands_id(json).to_owned())
+                .collect(),
+        };
+        for workspace in closing {
+            if let Err(error) = exec::mark_closed(dir, &workspace) {
+                mark_error.get_or_insert(error);
+            }
+        }
         for (path, mut record) in exec::listed(dir, workspace)? {
             if record.owned() && record.cancel.is_none() {
                 record.cancel = Some(now_ms());

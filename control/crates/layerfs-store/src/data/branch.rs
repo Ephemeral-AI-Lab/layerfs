@@ -2,7 +2,7 @@
 //! Store method that does it, its answer the call's full map (the keys of
 //! its long form; the dispatcher shapes it).
 use crate::admin::open::args::OpenArgs;
-use crate::admin::open::service::{call, service, with_service, Route};
+use crate::admin::open::service::{call, with_service};
 use crate::admin::route::methods::{next_fields, on_project, Names, StoreOp};
 use layerfs_home::reply::cursor;
 use layerfs_home::reply::events::Events;
@@ -380,26 +380,22 @@ pub fn remove(home: &Path, events: &mut Events<'_>, request: &BranchRemove) -> O
 }
 
 /// The newest Commit of `branch`, read in this process; `None` when it has none.
+/// Under this read's own use of the Store's lease
+/// ([`lease_of`](crate::admin::open::service::lease_of)). A Branch that is
+/// not there, or retired, is `NoSuchBranch`.
 pub fn head(
     args: &OpenArgs,
     branch: layerfs_history::BranchId,
 ) -> Result<Option<layerfs_history::CommitId>, SdkRefusal> {
+    let _lease = crate::admin::open::service::lease_of(args)?;
     if args.postgresql.is_some() {
         return crate::backend::postgresql::reader::head(args, branch);
     }
-    let service = service(args, Route::Direct)?;
-    let page = service
-        .store
-        .published(|history| {
-            history.commit_history(&layerfs_history::CommitHistoryRequest {
-                branch,
-                start: None,
-                cursor: None,
-                limit: 1,
-            })
-        })
-        .map_err(failed)?;
-    Ok(page.records.first().map(|record| record.id))
+    let found = with_service(args, |service| {
+        (service.store.published(|history| history.branch(branch))).map_err(failed)
+    })?;
+    let record = found.ok_or_else(|| refused("NoSuchBranch", "Branch not found"))?;
+    Ok(record.head_commit)
 }
 
 /// The id of Branch `name` of project `project` in the Store `args` names,

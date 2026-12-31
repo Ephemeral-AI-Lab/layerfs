@@ -216,7 +216,7 @@ pub enum KernelRoute {
     Nfs,
     /// A kernel FUSE mount made for an ordinary user (host mode on Linux):
     /// the setuid `fusermount3` helper mounts without `allow_other` (with
-    /// it when an Attach asks, [`crate::daemon::Request::Attach`]) and
+    /// it when a mount asks, [`crate::daemon::Request::Mount`]) and
     /// unmounts with `fusermount3 -u`; the daemon is not root and its
     /// commands run as its own identity (`command_uid`/`command_gid` equal
     /// the daemon's).

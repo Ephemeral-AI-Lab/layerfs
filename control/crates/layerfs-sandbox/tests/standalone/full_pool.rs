@@ -11,11 +11,14 @@
 //! The daemon is the actual executable with an installed Store. Each `Dial`
 //! stands for one caller process.
 #![cfg(target_os = "linux")]
+#[path = "../support/by_id.rs"]
+mod by_id;
 #[path = "../support/daemon_binary.rs"]
 mod daemon_binary;
 #[allow(dead_code)]
 #[path = "../../../../../engine/crates/layerfs-daemon/tests/support/install/host.rs"]
 mod support;
+use by_id::ById as _;
 use layerfs_history::{CommitOutcome, WorkspaceId};
 use layerfs_protocol::daemon::{HelloRequest, Reply, Request, WorkspaceToken, OPERATION};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -106,15 +109,20 @@ impl Daemon {
         fs::write(&config, setup.encode().unwrap()).unwrap();
         fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
         let log = File::create(fixture.directory.join("daemon.stderr")).unwrap();
+        let mut command = Command::new(daemon_binary::path());
+        command
+            .arg("--config")
+            .arg(&config)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(log));
+        if route == KernelRoute::Nfs {
+            command
+                .env("LAYERFS_NFS_MOUNT", "/usr/bin/true")
+                .env("LAYERFS_NFS_FORCE", "/usr/bin/true");
+        }
         let mut process = Process(
-            Command::new(daemon_binary::path())
-                .arg("--config")
-                .arg(&config)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::from(log))
-                .spawn()
-                .unwrap(),
+            command.spawn().unwrap(),
             (route == KernelRoute::Fuse).then(|| fixture.directory.join("mounts")),
         );
         let stdout = process.0.stdout.take().unwrap();
@@ -369,7 +377,12 @@ fn saturated_recovery(label: &str, route: KernelRoute) {
     let controls = Controls::new(None, daemon.dial.clone());
     let directory = (route == KernelRoute::Fuse).then(|| {
         let mut lease = controls.lend().unwrap();
-        let ready = workspace(&mut lease).attach(token).unwrap();
+        let ready = workspace(&mut lease)
+            .status(token)
+            .unwrap()
+            .kernel
+            .and_then(|k| k.ready)
+            .expect("mounted at Mount time");
         assert!(mounted_at(&ready.directory));
         let file = Path::new(&ready.directory).join("dirty.txt");
         fs::write(&file, b"discard me").unwrap();
@@ -451,7 +464,7 @@ fn saturated_recovery(label: &str, route: KernelRoute) {
         assert_eq!(api.status(next.token).unwrap().token, next.token);
     } else {
         assert!(
-            matches!(reply, Reply::UnmountPending(id, _) if id == token),
+            matches!(reply, Reply::ForceUnmounted(ref done) if done.token == token),
             "{reply:?}"
         );
     }

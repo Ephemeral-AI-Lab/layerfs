@@ -62,7 +62,9 @@ mod mounted;
 #[allow(dead_code)]
 #[path = "../support/mounted_commit.rs"]
 mod rig;
+use layerfs_daemon::store::BindRequest;
 use layerfs_fuse::request::Opcode;
+use layerfs_history::WorkspaceId;
 use layerfs_protocol::daemon::Reply;
 use mounted::{mount_entry, until};
 use nix::{
@@ -250,8 +252,15 @@ fn opcodes(receipt: &str) -> Vec<u64> {
 fn fp2_the_ready_receipt_is_exactly_the_section_8_1_profile_with_every_forbidden_flag_absent() {
     fusectl::mount();
     let rig = Rig::new("fp2-flags");
-    let helper = rig.harness.bind(1);
-    assert_eq!(loop_threads(), 0, "no receive loop before the Attach");
+    // A Workspace that is bound and not attached, as one is inside a Mount.
+    let request = BindRequest {
+        branch: rig.harness.branch,
+        workspace: WorkspaceId::from_authority([1; 32]).unwrap(),
+    };
+    let helper = (rig.store.bind(rig.harness.owner.client(), request))
+        .unwrap()
+        .workspace;
+    assert_eq!(loop_threads(), 0, "no receive loop before the attach");
     let ready = rig.mount(2);
     let guard = Mounted(ready.directory.clone());
     let receipt = ready.receipt;
@@ -447,12 +456,8 @@ fn fp2_the_ready_receipt_is_exactly_the_section_8_1_profile_with_every_forbidden
     until("the receive loop left the thread table", || {
         loop_threads() == 0
     });
-    let closed = rig.harness.release(helper).unwrap();
-    assert_eq!(
-        closed.reply,
-        Reply::Unmounted(helper, layerfs_protocol::daemon::CommitKnowledge::Absent)
-    );
-    drop(closed);
+    helper.close().unwrap();
+    drop(helper);
     rig.finish();
 }
 
@@ -472,7 +477,7 @@ fn fp2_the_ready_receipt_is_exactly_the_section_8_1_profile_with_every_forbidden
 #[test]
 fn fp2_the_kernel_sends_the_requests_of_a_connection_without_four_forbidden_capabilities() {
     let rig = Rig::new("fp2-behaviour");
-    let helper = rig.harness.bind(1);
+    let helper = rig.harness.mount(1).token;
     let ready = rig.mount(2);
     let guard = Mounted(ready.directory.clone());
     let mount = root(&ready);
@@ -544,10 +549,10 @@ fn fp2_the_kernel_sends_the_requests_of_a_connection_without_four_forbidden_capa
     );
     drop(guard);
     let closed = rig.harness.release(helper).unwrap();
-    assert_eq!(
+    assert!(matches!(
         closed.reply,
-        Reply::Unmounted(helper, layerfs_protocol::daemon::CommitKnowledge::Absent)
-    );
+        Reply::ForceUnmounted(ref done) if done.token == helper && done.commit == layerfs_protocol::daemon::CommitKnowledge::Absent
+    ));
     drop(closed);
     rig.finish();
 }
@@ -571,7 +576,7 @@ fn fp2_the_largest_read_and_write_frames_stay_within_the_negotiated_131072() {
     const LIMIT: u64 = 131_072;
     const LENGTH: usize = 1 << 20;
     let rig = Rig::new("fp2-maxima");
-    let helper = rig.harness.bind(1);
+    let helper = rig.harness.mount(1).token;
     let ready = rig.mount(2);
     let guard = Mounted(ready.directory.clone());
     let mount = root(&ready);
@@ -617,10 +622,10 @@ fn fp2_the_largest_read_and_write_frames_stay_within_the_negotiated_131072() {
     assert!(count(Opcode::Write) >= LENGTH as u64 / LIMIT, "{receipt}");
     drop(guard);
     let closed = rig.harness.release(helper).unwrap();
-    assert_eq!(
+    assert!(matches!(
         closed.reply,
-        Reply::Unmounted(helper, layerfs_protocol::daemon::CommitKnowledge::Absent)
-    );
+        Reply::ForceUnmounted(ref done) if done.token == helper && done.commit == layerfs_protocol::daemon::CommitKnowledge::Absent
+    ));
     drop(closed);
     rig.finish();
 }
