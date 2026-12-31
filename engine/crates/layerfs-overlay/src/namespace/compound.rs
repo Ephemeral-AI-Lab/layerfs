@@ -4,9 +4,9 @@ use crate::payload::stream::Meets;
 use crate::{
     db::integer,
     inode::{check, check_name},
+    types::{COMPOUND_DIRECTORY_ENTRIES, COMPOUND_INODES},
     BaseSource, Binding, Changes, Generation, Inode, NameLayers, Overlay, OverlayError,
-    OverlayResult, Publication, StatementKind, WorkspaceState, COMPOUND_DIRECTORY_ENTRIES,
-    COMPOUND_INODES,
+    OverlayResult, Publication, StatementKind, WorkspaceState,
 };
 
 /// Consistent local rows for one owner job over an exact owned base source.

@@ -235,40 +235,6 @@ fn an_unmount_after_a_commit_runs_none_of_its_reclamation() {
     fixture.cleanup();
 }
 
-#[test]
-fn a_released_hold_hands_the_queue_to_the_reclaim_thread() {
-    let fixture = fixture("unmount-hold");
-    let token = committed(&fixture, 82);
-    let answered = fixture.maintenance();
-    let operation = fixture.service.operation(token).unwrap();
-    let route = operation.workspace().route();
-    let roster = fixture.sdk.owner.client();
-    // Holds nest: while either lives, jobs and `reclaim` run no step.
-    let first = roster.hold_maintenance(route).unwrap();
-    let second = roster.hold_maintenance(route).unwrap();
-    operation.overlay().state(route).unwrap();
-    drop(first);
-    operation.overlay().reclaim(route).unwrap();
-    std::thread::sleep(Duration::from_millis(20));
-    assert_eq!(fixture.maintenance(), answered, "held (jobs, rows)");
-    drop(second);
-    // Released: the reclaim thread drains the queue, with no further job.
-    until("the released queue drains", || {
-        fixture.maintenance().1 - answered.1 >= 32
-    });
-    drop(operation);
-    let closed = fixture
-        .service
-        .execute_control(&Request::ReleaseUnattached(token))
-        .unwrap();
-    assert_eq!(
-        closed.reply,
-        Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
-    );
-    drop(closed);
-    fixture.cleanup();
-}
-
 /// An unmount that arrives while the reclaim thread works through a Commit's
 /// queue stops it, deletes the file and leaves the owner without a failure.
 #[test]

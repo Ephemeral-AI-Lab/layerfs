@@ -49,11 +49,10 @@ impl Orphan {
     }
 }
 impl Overlay {
-    /// Current and committed-peak count of in-memory deferred orphans on this
-    /// Workspace (bounded by [`MAX_DEFERRED_ORPHANS`]).
-    pub fn deferred_orphan_counts(&self) -> (usize, usize) {
-        let open = self.open.borrow();
-        (open.orphans.deferred_count(), open.orphans.peak_deferred())
+    /// Count of in-memory deferred orphans on this Workspace (bounded by
+    /// [`MAX_DEFERRED_ORPHANS`]).
+    pub fn deferred_orphan_count(&self) -> usize {
+        self.open.borrow().orphans.deferred_count()
     }
     pub(crate) fn orphan(&self, serial: i64) -> OverlayResult<Option<Orphan>> {
         self.available()?;

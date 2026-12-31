@@ -171,7 +171,7 @@ release_operation(owner) -> OPERATION_RECORD cleanup, one envelope a step
 | Values are written seven to a statement. A change that keeps its record as it is only checks it, and a batch of checks begins no transaction | [`custody/operation_record.rs`](../../../../engine/crates/layerfs-overlay/src/custody/operation_record.rs) `indexed_writes` |
 | Keys of one kind that are at most 4 apart are read, and checked before a write, as one range; any other key by itself. A construction works on inodes in serial order, so a window of its records is about one range for each kind. Answers and refusals are those of one key at a time | same, `indexed_values` |
 | One batch is strictly ordered and fits `OPERATION_RECORD_BYTES` (65 536); key and entry windows hold at most `RECORD_ROWS` (64) rows | [`contract/operation_record.rs`](../../../../engine/crates/layerfs-overlay/src/contract/operation_record.rs) |
-| `explain_indexed_operation_record` returns `EXPLAIN QUERY PLAN` text per statement shape: an operator diagnostic, not a contract | [`explain.rs`](../../../../engine/crates/layerfs-overlay/src/backing/explain.rs) |
+| Every key, range and cleanup statement searches the primary key and sorts in no temporary B-tree; the tests read their `EXPLAIN QUERY PLAN` (the statements are re-exported `#[doc(hidden)]` for that, no product path explains them) | [`statements.rs`](../../../../engine/crates/layerfs-overlay/src/backing/statements.rs), [`tests/support/explain.rs`](../../../../engine/crates/layerfs-overlay/tests/support/explain.rs) |
 
 ## Invariants
 

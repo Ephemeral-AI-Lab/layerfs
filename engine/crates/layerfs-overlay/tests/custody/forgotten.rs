@@ -22,7 +22,7 @@ fn unlinked(db: &Overlay, mount: KernelMount, source: BaseSource, serial: u64, s
 /// The transactions one FORGET of `serial` begins.
 fn forget(db: &Overlay, mount: KernelMount, serial: u64) -> u64 {
     let before = db.diagnostics();
-    db.kernel_forget(mount, serial, 1).unwrap();
+    db.kernel_forget_owner(mount, serial, 1, None).unwrap();
     db.diagnostics().since(&before).statements[StatementKind::Begin as usize].executions
 }
 /// The orphans, the payload rows and the queue items there are.
@@ -353,7 +353,7 @@ fn a_batch_that_fails_leaves_every_file_waiting() {
         before
     );
     assert!(db.releases_waiting());
-    assert_eq!(db.deferred_orphan_counts().0, 2);
+    assert_eq!(db.deferred_orphan_count(), 2);
     for serial in [FIRST, FIRST + 1] {
         let sealed = db.read_captured(reader, serial, 0, 64).unwrap().unwrap();
         assert_eq!(sealed.data, [7; 5]);

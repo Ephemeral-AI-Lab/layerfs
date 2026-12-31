@@ -8,6 +8,8 @@ mod held_writer;
 #[allow(dead_code)]
 #[path = "support/installed_store.rs"]
 mod installed;
+#[path = "../../layerfs-store-service/tests/support/reclaim_pin.rs"]
+mod reclaim_pin;
 #[allow(dead_code)]
 #[path = "support/install/host.rs"]
 mod support;
@@ -499,7 +501,20 @@ fn non_space_maintenance_failure_breaks_only_that_workspace_without_mount_debt()
     for idx in 0..8 {
         write_blob(&service, token_a, &format!("cap-{idx}"), &[0x31; 32 << 10]).unwrap();
     }
-    let hold = owner.client().hold_maintenance(route_a).unwrap();
+    // A third Workspace keeps the reclaim thread from the fold until the
+    // overlay file has its second name.
+    let token_pin = bound_token(
+        &service
+            .execute_control(&Request::Mount {
+                workspace: WorkspaceId::from_authority([0x73; 32]).unwrap(),
+                target: layerfs_protocol::daemon::BindTarget::Id(base.branch),
+                place: layerfs_protocol::daemon::MountPlace::default(),
+            })
+            .unwrap()
+            .reply,
+    );
+    let route_pin = service.operation(token_pin).unwrap().workspace().route();
+    let pin = reclaim_pin::ReclaimPin::hold(&owner.client(), route_pin);
     let capture = owner.client().capture(route_a).unwrap();
     let mut filled = 0;
     while write_blob(
@@ -528,7 +543,10 @@ fn non_space_maintenance_failure_breaks_only_that_workspace_without_mount_debt()
     let overlay_a = base.directory.join(format!("{}.sqlite", token_a.namespace));
     let hardlink_a = overlay_a.with_extension("extra-link");
     std::fs::hard_link(&overlay_a, &hardlink_a).unwrap();
-    drop(hold);
+    pin.release();
+    service
+        .execute_control(&Request::ReleaseUnattached(token_pin))
+        .unwrap();
     owner.client().reclaim(route_a).unwrap();
 
     wait_until("non-space maintenance failure", || {

@@ -261,7 +261,12 @@ fn engine_mount(client: &OwnerClient, route: Route) -> Option<KernelMount> {
         client,
         route,
         |job_client: &layerfs_store_service::OwnerClient, job_route| {
-            job_client.kernel_retained_mount(job_route)
+            job_client.call(
+                job_route,
+                layerfs_store_service::ServiceClass::General,
+                None,
+                |db| db.retained_kernel_mount(),
+            )
         },
     )
 }
@@ -270,7 +275,12 @@ fn mount_state(client: &OwnerClient, route: Route, mount: KernelMount) -> Kernel
         client,
         route,
         |job_client: &layerfs_store_service::OwnerClient, job_route| {
-            job_client.kernel_state(job_route, mount)
+            job_client.call(
+                job_route,
+                layerfs_store_service::ServiceClass::General,
+                None,
+                move |db| db.kernel_mount_state(mount),
+            )
         },
     )
 }

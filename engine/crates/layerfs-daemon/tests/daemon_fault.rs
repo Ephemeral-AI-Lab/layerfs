@@ -8,6 +8,8 @@ mod client;
 #[path = "../../layerfs-store-service/tests/support/installed_store.rs"]
 #[allow(dead_code)]
 mod installed;
+#[path = "../../layerfs-store-service/tests/support/reclaim_pin.rs"]
+mod reclaim_pin;
 #[path = "../../layerfs-store-service/tests/support/sdk.rs"]
 #[allow(dead_code)]
 mod support;
@@ -470,13 +472,22 @@ fn a_fold_stopped_by_a_panic_is_not_tried_again_by_a_commit() {
     let operation = fixture.service.operation(token).unwrap();
     let route = operation.workspace().route();
     let client = fixture.sdk.owner.client();
-    let hold = client.hold_maintenance(route).unwrap();
+    // Another Workspace, with nothing queued, keeps the reclaim thread from
+    // the fold until the fault is armed.
+    let pinned = bind(&fixture, 9);
+    let pinned_route = fixture
+        .service
+        .operation(pinned)
+        .unwrap()
+        .workspace()
+        .route();
+    let pin = reclaim_pin::ReclaimPin::hold(&client, pinned_route);
     let capture = operation.overlay().capture(route).unwrap();
     operation.overlay().resolve_failed(route, capture).unwrap();
     let overlay = fixture.overlay_path(token);
     let kept = {
         let _guard = arm_reclaim(ReclaimFaultPoint::StepBeforeMaintain);
-        drop(hold);
+        pin.release();
         let mut kept = None;
         until("the fold step fails", || {
             if let Err(OwnerError::Retained(cause)) = client.maintenance_failure() {
@@ -530,6 +541,10 @@ fn a_fold_stopped_by_a_panic_is_not_tried_again_by_a_commit() {
         Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
     );
     assert!(!overlay.exists());
+    fixture
+        .service
+        .execute_control(&Request::ReleaseUnattached(pinned))
+        .unwrap();
     fixture.cleanup();
 }
 

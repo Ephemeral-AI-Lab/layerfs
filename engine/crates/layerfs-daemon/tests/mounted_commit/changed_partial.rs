@@ -9,13 +9,15 @@
 //!
 //! Each order between a read and a Commit is fixed by a gate, and nothing is
 //! timed: the Commit stops
-//! before its publication (`support/gate/history.rs`), the fold waits for a
-//! maintenance hold, or the read stops inside its Store read
+//! before its publication (`support/gate/history.rs`), the fold waits while
+//! the reclaim thread is pinned on another Workspace
+//! (`layerfs-store-service/tests/support/reclaim_pin.rs`), or the read stops inside its Store read
 //! (`support/gate/store.rs`) while a Commit runs from start to refusal.
 use crate::{
     history_gate::{self, Hold, Point},
     installed,
     mounted::{until, Harness},
+    reclaim_pin::ReclaimPin,
     rig::{root, Rig},
     store_gate::{Gate, Gated},
 };
@@ -28,6 +30,8 @@ use layerfs_persistence::SqliteHandles;
 use layerfs_protocol::daemon::{CommitControl, ReadyMount, Reply, Request};
 use layerfs_protocol::sdk::{SdkCall, SdkValue};
 use layerfs_storage::{ReservationBlocks, Storage};
+use layerfs_vfs::Route;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{path::Path, sync::Arc, time::Duration};
 
 /// The one file of the base.
@@ -115,11 +119,15 @@ impl Scene {
     fn listed(&self, asked: &Asked) -> (Vec<String>, bool) {
         listed(&self.harness, &self.ready, asked)
     }
+    /// The changed inodes and names the status counts.
+    fn status_counted(&self) -> (u64, u64) {
+        let local = self.harness.status(self.ready.token).local.unwrap();
+        (local.dirty_inodes, local.dirty_directory_entries)
+    }
     /// The changed inodes and names the status counts, which are also those
     /// the list of Workspaces gives.
     fn counted(&self) -> (u64, u64) {
-        let local = self.harness.status(self.ready.token).local.unwrap();
-        let counts = (local.dirty_inodes, local.dirty_directory_entries);
+        let counts = self.status_counted();
         let args = [
             ("project", SdkValue::text("installed")),
             ("history", SdkValue::Bool(false)),
@@ -169,6 +177,24 @@ impl Scene {
         until("the first Commit is reclaimed", || {
             self.harness.engine(self.ready.token).maintenance_targets == 0
         });
+    }
+    /// Keeps the reclaim thread on the lock of an independent Workspace of
+    /// the owner, outside the Service's registry so listing Workspaces does
+    /// not wait on its held lock, until [`Self::unpin`].
+    fn pin(&self) -> (Route, ReclaimPin) {
+        static PINS: AtomicU64 = AtomicU64::new(1);
+        let next = PINS.fetch_add(1, Ordering::Relaxed);
+        let mut incarnation = [0x5b; 32];
+        incarnation[24..].copy_from_slice(&next.to_be_bytes());
+        let client = self.harness.owner.client();
+        let route = client.open(None, incarnation, [9; 32]).unwrap();
+        (route, ReclaimPin::hold(&client, route))
+    }
+    fn unpin(&self, (route, pin): (Route, ReclaimPin)) {
+        pin.release();
+        let client = self.harness.owner.client();
+        client.close(route).unwrap();
+        client.retire_namespace(route.namespace()).unwrap();
     }
     fn end(self) {
         assert_eq!(self.gate.observe().expired, 0);
@@ -264,13 +290,10 @@ fn changes_a_refused_commit_gives_back_are_listed() {
     std::fs::create_dir(Path::new(&scene.ready.directory).join("new")).unwrap();
     scene.write("new/file");
 
-    let operation = scene.harness.service.operation(scene.ready.token).unwrap();
-    let route = operation.workspace().route();
-    let unfolded = operation.overlay().hold_maintenance(route).unwrap();
+    let unfolded = scene.pin();
     scene.refused_commit();
     let during = answers(&scene);
-    drop(unfolded);
-    drop(operation);
+    scene.unpin(unfolded);
     assert_eq!(during, each(&["/new", "/new/file"], false));
     until("the changes are listed again", || {
         answers(&scene) == each(&["/new", "/new/file"], false)
@@ -309,13 +332,10 @@ fn changes_a_refused_commit_gives_back_are_counted() {
     scene.write("new/file");
     let whole = scene.counted();
 
-    let operation = scene.harness.service.operation(scene.ready.token).unwrap();
-    let route = operation.workspace().route();
-    let unfolded = operation.overlay().hold_maintenance(route).unwrap();
+    let unfolded = scene.pin();
     scene.refused_commit();
     let during = scene.counted();
-    drop(unfolded);
-    drop(operation);
+    scene.unpin(unfolded);
     assert_eq!(during, whole);
     until("the changes are given back", || {
         scene.harness.engine(scene.ready.token).maintenance_targets == 0

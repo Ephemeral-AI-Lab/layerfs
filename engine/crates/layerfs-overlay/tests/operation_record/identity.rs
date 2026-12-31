@@ -1,7 +1,7 @@
 //! Public full-identity operation_record, atomicity, lifetime and scoped SQL observations.
 use crate::support::fixture as payload_support;
 use layerfs_overlay::*;
-use payload_support::Temp;
+use payload_support::{explain_indexed_operation_record, Temp};
 
 fn key(kind: u32, number: u64) -> IndexedOperationRecordKey {
     let mut key = [0; 32];
@@ -151,9 +151,7 @@ fn a_window_from_the_start_keeps_zero_identity_and_finds_new_lower_keys() {
             .first(),
         Some(&zero.key)
     );
-    let plans = db
-        .explain_indexed_operation_record(scope, zero, zero.key)
-        .unwrap();
+    let plans = explain_indexed_operation_record(scope, zero, zero.key);
     assert!(plans
         .iter()
         .any(|p| p.starts_with("all-keys: SEARCH commit_record USING PRIMARY KEY")));

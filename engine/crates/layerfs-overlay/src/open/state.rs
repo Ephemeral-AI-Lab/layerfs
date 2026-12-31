@@ -37,7 +37,6 @@ pub(crate) struct OrphanMap {
     /// Payloads present at job entry plus new deferrals this job. A removed
     /// slot remains charged until its undo entry is settled.
     reserved: usize,
-    peak_deferred: usize,
 }
 impl OrphanMap {
     pub fn defer(&mut self, key: i64, mut inode: Inode, left: Left) -> bool {
@@ -76,7 +75,6 @@ impl OrphanMap {
         self.owners.commit();
         self.deferred.commit();
         self.reserved = self.deferred_count();
-        self.peak_deferred = self.peak_deferred.max(self.reserved);
     }
     pub fn rollback(&mut self) {
         self.owners.rollback();
@@ -85,9 +83,6 @@ impl OrphanMap {
     }
     pub fn deferred_count(&self) -> usize {
         self.deferred.rows.len()
-    }
-    pub fn peak_deferred(&self) -> usize {
-        self.peak_deferred
     }
 }
 #[derive(Default)]

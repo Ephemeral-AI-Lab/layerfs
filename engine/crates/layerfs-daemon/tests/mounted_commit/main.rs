@@ -41,6 +41,9 @@ mod mounted;
 mod mutating;
 mod orphan;
 mod parallel;
+#[cfg(target_os = "linux")]
+#[path = "../../../layerfs-store-service/tests/support/reclaim_pin.rs"]
+mod reclaim_pin;
 mod recognizer;
 mod rewind;
 #[cfg(target_os = "linux")]

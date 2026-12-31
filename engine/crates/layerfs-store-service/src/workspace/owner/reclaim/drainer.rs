@@ -41,9 +41,9 @@ impl Reclaimer {
         self.queue.lock().unwrap_or_else(|e| e.into_inner())
     }
     /// Queues one Workspace for a turn. It never waits for maintenance. A
-    /// closing or held Workspace is not queued.
+    /// closing Workspace is not queued.
     pub fn signal(&self, shared: &Arc<Shared>) {
-        if shared.held.load(Ordering::Acquire) != 0 || shared.stopping.load(Ordering::Acquire) {
+        if shared.stopping.load(Ordering::Acquire) {
             return;
         }
         // A namespace is unique for the roster's lifetime. Duplicate wakes

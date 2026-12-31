@@ -272,7 +272,7 @@ fn an_untouched_path_is_read_without_a_statement_and_has_parity() {
     db.kernel_close_file(mount, open_file.serial(), open_file.owner_id())
         .unwrap();
     db.close_kernel_directory(mount, 1, dir.owner_id()).unwrap();
-    db.kernel_forget(mount, 2, 1).unwrap();
+    db.kernel_forget_owner(mount, 2, 1, None).unwrap();
     db.release_base_source(source).unwrap();
     db.close().unwrap();
 }
