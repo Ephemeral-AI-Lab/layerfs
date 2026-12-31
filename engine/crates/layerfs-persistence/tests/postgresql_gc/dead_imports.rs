@@ -1,5 +1,6 @@
 //! #1685: a compaction drops what dead imports left, their
-//! labels and their working rows, whatever host the import ran on.
+//! labels and their working rows, whatever host the import ran on, and the
+//! label of a compaction that died in its mark.
 //!
 //! An import holds the Store key shared from before its label until it ends,
 //! on one connection that never reopens (pinned in `layerfs-project`,
@@ -10,7 +11,7 @@
 use crate::compact::{begin_init, store_advisory_key};
 use crate::support;
 use layerfs_history::records::{GcIntent, GcIntentKind, GcScopeKind, StackInitialization};
-use layerfs_history::{HistoryCatalog, HistoryError};
+use layerfs_history::{CatalogId, HistoryCatalog, HistoryError};
 use layerfs_persistence::{CompactPath, CompactRequest, PostgresHandles};
 use std::time::{Duration, Instant};
 use support::pg::{project, url, Schema};
@@ -122,6 +123,44 @@ fn a_label_an_import_on_another_host_left_blocks_no_compaction() {
 
     assert_eq!(compact(&handles, 10), Ok(CompactPath::None));
     assert_eq!(store.labels(), [""; 0]);
+}
+
+/// The label a compaction on another host registers.
+fn compaction(store: &Store, tag: u8) -> GcIntent {
+    let catalog = CatalogId::derive(store.0.name.as_bytes()).unwrap();
+    let (kind, scope) = (GcIntentKind::Compaction, GcScopeKind::Store);
+    let label = GcIntent::operation(op(tag), kind, scope, catalog.as_slice());
+    elsewhere(label.with_phase(Some("mark")))
+}
+
+/// A compaction that ends in its mark leaves only its label: its op record
+/// comes with the mark's result.
+#[test]
+fn a_compaction_that_died_in_its_mark_refuses_only_while_it_lives() {
+    let Some(url) = url() else { return };
+    let (store, handles) = Store::new(url, "dead_mark");
+    let other = store.open();
+    for uncertain in [false, true] {
+        let killed = store.open();
+        killed.history.gc_register(&compaction(&store, 1)).unwrap();
+        if uncertain {
+            assert!(killed.history.gc_mark_uncertain(&op(1)).unwrap());
+        }
+        let refused = compact(&handles, 10);
+        let expected = match uncertain {
+            false => matches!(&refused, Err(HistoryError::BusyOp(_))),
+            true => matches!(&refused, Err(HistoryError::Unresolved(_))),
+        };
+        assert!(expected, "a live compaction refuses: {refused:?}");
+        assert_eq!(store.labels().len(), 1);
+
+        store.kill();
+        assert!(other.history.gc_register(&import(2)).is_err());
+        assert_eq!(compact(&handles, 11), Ok(CompactPath::None));
+        assert_eq!(store.labels(), [""; 0]);
+        other.history.gc_register(&import(2)).unwrap();
+        other.history.gc_release(&op(2)).unwrap();
+    }
 }
 
 /// A guard that also passes before this rule: a dead import that left rows was
