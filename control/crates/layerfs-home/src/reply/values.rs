@@ -50,6 +50,25 @@ pub fn shown(mut items: Vec<SdkValue>, total: usize, cut: bool) -> (SdkValue, Sd
     (SdkValue::List(items), count)
 }
 
+/// Overwritten paths for a Branch merge or a file change. The producer
+/// can cut the decisions by bytes before we limit the number of paths.
+/// Older replies may lack the total.
+pub fn overwritten(value: &SdkValue) -> (SdkValue, SdkValue) {
+    let Some(SdkValue::List(rows)) = value.get("lww") else {
+        return shown(Vec::new(), 0, false);
+    };
+    let total = value
+        .get_int("overwrittenCount")
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or_default();
+    let paths = rows
+        .iter()
+        .take(SHOWN)
+        .map(|row| row.get("path").cloned().unwrap_or_default())
+        .collect();
+    shown(paths, total.max(rows.len()), value.get_bool("lwwTruncated"))
+}
+
 /// `names` as an answer's list of text and its `<list>_count` companion, as
 /// [`shown`] makes them.
 pub fn shown_names(names: &[String]) -> (SdkValue, SdkValue) {

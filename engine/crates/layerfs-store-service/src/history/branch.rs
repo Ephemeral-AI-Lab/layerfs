@@ -576,6 +576,7 @@ fn merge_inner(
         .saturating_mul(1000)
         .saturating_add(i64::from(stamped.stamped_time.1 / 1_000_000));
     let merged_root = stamped.root;
+    let overwritten_count = decisions.len();
     let lww = layerfs_protocol::sdk::lww(&decisions);
     let lww_truncated = layerfs_protocol::sdk::lww_truncated(&decisions);
     let known = store.logical_size(ln).map_err(history)?;
@@ -637,7 +638,8 @@ fn merge_inner(
     // The merge's one publish write, timed on its own: its writer hold.
     let snapshot =
         crate::telemetry::timed("branch.merge.publish", |_| write(&publish)).map_err(history)?;
-    Ok(SdkValue::map([
+    let units_truncated = layerfs_protocol::sdk::units_truncated(&decided);
+    let mut value = SdkValue::map([
         ("kind", SdkValue::text("Merged")),
         ("fastForward", SdkValue::Bool(false)),
         ("unchanged", SdkValue::Bool(false)),
@@ -658,11 +660,11 @@ fn merge_inner(
         ("conflictsTruncated", SdkValue::Bool(false)),
         ("lwwTruncated", SdkValue::Bool(lww_truncated)),
         ("units", layerfs_protocol::sdk::units(&decided)),
-        (
-            "unitsTruncated",
-            SdkValue::Bool(layerfs_protocol::sdk::units_truncated(&decided)),
-        ),
-    ]))
+        ("unitsTruncated", SdkValue::Bool(units_truncated)),
+    ]);
+    value.add_cut_count("overwrittenCount", overwritten_count, lww_truncated);
+    value.add_cut_count("unitsCount", decided.len(), units_truncated);
+    Ok(value)
 }
 
 /// Publishes the Commit `at` (an id or a prefix; the Branch's head when

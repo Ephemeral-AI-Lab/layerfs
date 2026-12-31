@@ -43,6 +43,35 @@ fn record() -> CommitRecord {
 }
 
 #[test]
+fn file_commit_keeps_the_total_before_cutting_its_decisions_by_bytes() {
+    use layerfs_protocol::sdk::{commit_value, SdkValue};
+
+    let mut record = record();
+    record.meta.via = CommitVia::Files;
+    record.meta.lww = (0..80)
+        .map(|i| layerfs_content::merge::LwwDecision {
+            path: format!("/generated/{i}/{}", "a".repeat(180)),
+            kept_ours: true,
+            deleted: false,
+            rule: "generated/".into(),
+        })
+        .collect();
+    let value = commit_value(&record, Some("dev"));
+    let Some(SdkValue::List(rows)) = value.get("lww") else {
+        panic!("missing decisions");
+    };
+    assert!(rows.len() < 20);
+    assert!(value.get_bool("lwwTruncated"));
+    assert_eq!(value.get_int("overwrittenCount"), Some(80));
+
+    record.meta.lww_truncated = true;
+    assert_eq!(
+        commit_value(&record, None).get_int("overwrittenCount"),
+        None
+    );
+}
+
+#[test]
 fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
     let binding = binding();
     let token = token();

@@ -12,7 +12,7 @@ use super::Content;
 use crate::admin::route::methods::Args;
 use layerfs_home::reply::events::Events;
 use layerfs_home::reply::outcome::{invalid_input, with_fix, Outcome};
-use layerfs_home::reply::values::{map_of, shown};
+use layerfs_home::reply::values::{map_of, overwritten};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
@@ -36,16 +36,6 @@ pub(super) fn not_a_mode(text: &str) -> SdkRefusal {
     invalid_input(format!(
         "`mode` is octal text of four digits, 0000 to 7777, such as 0644; not `{text}`"
     ))
-}
-
-/// The paths of a Commit's overwritten (`.lww`) decisions, the first 20,
-/// and their count only when the list was cut.
-pub(super) fn overwritten(commit: &SdkValue) -> (SdkValue, SdkValue) {
-    let paths = match commit.get("lww") {
-        Some(SdkValue::List(rows)) => rows.iter().map(|row| take(row, "path")).collect(),
-        _ => Vec::new(),
-    };
-    shown(paths, 0, commit.get_bool("lwwTruncated"))
 }
 
 /// A write's answer from the Store's: `replaced` only for `file.edit`.
