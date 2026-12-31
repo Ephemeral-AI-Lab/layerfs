@@ -413,22 +413,25 @@ pub fn close_held(
         }
         return Err(SdkRefusal { detail, ..gone });
     }
+    // One validated set under this guard drives both admission below and
+    // `destroy_with` teardown after it (#1732). Validate daemon records and
+    // process identities before any effect: an unreadable daemon record or
+    // identity refuses before exec settlement cancels commands or writes
+    // state, before any drain and before teardown stops anything.
+    let daemons = crate::lifecycle::destroy::validate_daemons(host, &id, directory)?;
     // its running commands (D-10): `Busy`, or with `force` cancelled first
     crate::exec::settle::settle(directory, &id, force)?;
     // Every recorded daemon is accounted for by its exact process. A proven-
     // gone process needs no control connection; a live one must disclose its
     // Workspace bindings for a non-force close. A forced close explicitly
     // stops a live process even when its operation connection fails.
-    let stores = crate::record::discovery::daemon_stores(directory)?;
     let deadline = std::time::Instant::now() + CLOSE_STATUS_WAIT;
     let mut mounted: Vec<(String, String)> = Vec::new();
     let mut bound = Vec::new();
     let mut unconfirmed = Vec::new();
-    for store in &stores {
-        let Some(value) = crate::record::discovery::daemon_record(directory, store)? else {
-            continue;
-        };
-        let gone = crate::record::discovery::process_gone(&value);
+    for entry in &daemons {
+        let store = &entry.store;
+        let gone = crate::record::discovery::process_gone(&entry.value);
         if force {
             // Force may stop a daemon without a control answer, but it may
             // not discard that Store's binding cleanup with the connection
@@ -565,11 +568,12 @@ pub fn close_held(
         }
         return Err(refused("NoSuchSandbox", format!("Sandbox {id} was closed")));
     }
-    let destroyed = crate::lifecycle::destroy::destroy(
+    let destroyed = crate::lifecycle::destroy::destroy_with(
         host,
         directory,
         crate::lifecycle::destroy::Runtime::Stop(STOP_S),
         &bound,
+        Some(daemons),
     )?;
     let mut left = unconfirmed
         .into_iter()

@@ -34,10 +34,18 @@ pub struct Destroyed {
     pub ending: Vec<(String, Vec<Bound>)>,
 }
 
+/// One daemon of Sandbox `id` validated under the sibling guard: its Store,
+/// the record admission judges and the handle teardown reopens to stop.
+pub(crate) struct ValidatedDaemon {
+    pub store: String,
+    pub value: DaemonRecord,
+    pub handle: RecordedDaemon,
+}
+
 struct Validated {
     environment: DaemonRecord,
     environment_handle: Recorded,
-    daemons: Vec<RecordedDaemon>,
+    daemons: Vec<ValidatedDaemon>,
     bound: BTreeMap<String, Vec<Bound>>,
     /// The environment record is already deleted: the marker a validated
     /// attempt wrote before its first effect is the resume authority.
@@ -180,7 +188,35 @@ fn daemon_record(directory: &Path, store: &str) -> Result<DaemonRecord, SdkRefus
         .ok_or_else(|| refused("Busy", format!("cannot verify the daemon of Store {store}")))
 }
 
-fn validate(host: &Host, id: &str, directory: &Path) -> Result<Validated, SdkRefusal> {
+/// Validates every recorded daemon of Sandbox `id` in `directory` once:
+/// folder name and record agree, the daemon belongs to this deployment's run
+/// folder, and its exact process identity is readable (running or proven
+/// gone). Any failure refuses before a caller drains, signals or deletes.
+pub(crate) fn validate_daemons(
+    host: &Host,
+    id: &str,
+    directory: &Path,
+) -> Result<Vec<ValidatedDaemon>, SdkRefusal> {
+    let mut daemons = Vec::new();
+    for store in crate::record::discovery::daemon_stores(directory)? {
+        let record = daemon_record(directory, &store)?;
+        let handle = crate::record::reopen::recorded_daemon(host, id, &record)?;
+        handle.running()?;
+        daemons.push(ValidatedDaemon {
+            store,
+            value: record,
+            handle,
+        });
+    }
+    Ok(daemons)
+}
+
+fn validate(
+    host: &Host,
+    id: &str,
+    directory: &Path,
+    daemons: Option<Vec<ValidatedDaemon>>,
+) -> Result<Validated, SdkRefusal> {
     let (environment, resume) = match crate::record::discovery::started(directory)? {
         Some(record) => (record, false),
         None => {
@@ -200,13 +236,10 @@ fn validate(host: &Host, id: &str, directory: &Path) -> Result<Validated, SdkRef
     };
     // Validate the environment before reading any effect-bearing owner.
     let environment_handle = crate::record::reopen::recorded(host, id, &environment)?;
-    let mut daemons = Vec::new();
-    for store in crate::record::discovery::daemon_stores(directory)? {
-        let record = daemon_record(directory, &store)?;
-        let daemon = crate::record::reopen::recorded_daemon(host, id, &record)?;
-        daemon.running()?;
-        daemons.push(daemon);
-    }
+    let daemons = match daemons {
+        Some(daemons) => daemons,
+        None => validate_daemons(host, id, directory)?,
+    };
     let mut bound = BTreeMap::<String, Vec<Bound>>::new();
     let workspace = directory.join("workspace");
     if workspace.exists() {
@@ -255,8 +288,21 @@ pub fn destroy(
     runtime: Runtime,
     extra: &[(String, Vec<Bound>)],
 ) -> Result<Destroyed, SdkRefusal> {
+    destroy_with(host, directory, runtime, extra, None)
+}
+
+/// [`destroy`] acting on the daemon set `close_held` already validated under
+/// the same Sandbox guard, so close's admission and teardown use one set of
+/// daemon records rather than listing `daemon/` twice (#1732).
+pub(crate) fn destroy_with(
+    host: &Host,
+    directory: &Path,
+    runtime: Runtime,
+    extra: &[(String, Vec<Bound>)],
+    daemons: Option<Vec<ValidatedDaemon>>,
+) -> Result<Destroyed, SdkRefusal> {
     let id = host.sandbox()?;
-    let mut validated = validate(host, id, directory)?;
+    let mut validated = validate(host, id, directory, daemons)?;
     for (store, bound) in extra {
         validated
             .bound
@@ -286,8 +332,9 @@ pub fn destroy(
     // Only errors after this point carry proof that the runtime has stopped.
     let result = (|| {
         stage("destroy:AfterKill");
-        for recorded in validated.daemons {
-            let (daemon, stop) = match recorded.for_stop()? {
+        for entry in validated.daemons {
+            let recorded = entry.handle;
+            let (daemon, stop) = match recorded.for_close()? {
                 Some(live) => (live, Some(grace)),
                 None => (recorded.stopped(), None),
             };
