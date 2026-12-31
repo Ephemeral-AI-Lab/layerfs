@@ -118,6 +118,7 @@ database. `HistoryCatalogConfig` holds `binding_key` (1–128 bytes, hashed into
 | Point reads | `layer_stack[_named]`, `branch[_named]`, `branch_snapshot`, `commit`, `layer`, `published_layer` (the Layer a Branch's Commit was published as) |
 | Paged reads | `layer_stacks`, `branches`, `commit_history`, `overwritten` |
 | Ancestry | `merge_base`, `is_ancestor`; `relation`: which of two nodes holds the other, or their merge base, in one read |
+| First-parent membership | `on_first_parent_chain` checks whether a walk from one Commit reaches another, without following second parents. The caller decides which rows to list. The default follows parents. The Store checks lineage runs in one read transaction. |
 | Main's publications | `publications`: a window of Layers from one along parents, each with its Branch's name and its Commit's message; a provider without one statement for them answers none, and the caller reads the Layers one by one |
 | Writes | `initialize_layerstack`, `fork`, `commit_branch`, `add_layer`, `add_layer_with_root`, `merge_branch`, `reserve_inodes` |
 | Lane | `publish_lane`: a `PublishLane` hold released on drop |

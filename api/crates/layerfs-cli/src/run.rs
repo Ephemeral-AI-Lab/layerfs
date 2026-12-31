@@ -198,6 +198,7 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
         && args
             .get_text(layerfs_api::WITH)
             .is_some_and(|sections| sections.split(',').any(|section| section.trim() == "patch"));
+    let from_head = args.get("at").is_none() && args.get("cursor").is_none();
     let progress = switches.progress;
     let is_term =
         std::io::stderr().is_terminal() && std::env::var_os("LAYERFS_PROGRESS_JSON").is_none();
@@ -271,7 +272,7 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
         (true, true) => view::exec(&value),
         (false, true) if doctor => output::write_stdout(&output::doctor_text(&value)),
         (false, true) if verify => output::write_stdout(&output::verify_text(&value)),
-        (false, true) => view::show(call, words, &value, patch),
+        (false, true) => view::show(call, words, &value, patch, from_head),
         (_, false) => output::write_result(&value, false, call.form),
     };
     let command_exit = exits.then(|| value.get_int("exit_code")).flatten();

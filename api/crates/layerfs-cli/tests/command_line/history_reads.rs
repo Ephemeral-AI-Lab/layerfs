@@ -65,7 +65,7 @@ fn an_empty_list_and_a_missing_patch_say_why() {
     assert_eq!(
         ok(call(&home, &["commit", "list", "s/p", "dev"])),
         format!(
-            "(none: no Commits since the Branch was forked at {head}, its head; \
+            "(none: no Commits since the Branch was forked at {head}. \
              `commit list <project> main` lists the history before it)\n"
         )
     );
@@ -76,6 +76,24 @@ fn an_empty_list_and_a_missing_patch_say_why() {
     )))
     .unwrap();
     assert_eq!(main.get("forked_from"), None, "{main:?}");
+
+    // A fast-forward to another publication leaves the list empty, but
+    // the original fork is no longer the head.
+    ok(call(&home, &["branch", "fork", "s/p", "other"]));
+    ok(call(&home, &["file", "mkdir", "s/p", "other", "/empty"]));
+    ok(call(&home, &["branch", "publish", "s/p", "other"]));
+    let moved = json::parse(&ok(call(
+        &home,
+        &["branch", "merge", "s/p", "dev", "main", "--json"],
+    )))
+    .unwrap();
+    assert!(moved.get_bool("fast_forward"), "{moved:?}");
+    assert_ne!(moved.get_text("commit").unwrap(), head);
+    let empty = ok(call(&home, &["commit", "list", "s/p", "dev"]));
+    assert!(
+        empty.contains(&head) && !empty.contains("its head"),
+        "{empty}"
+    );
 
     let old = lock(250, usize::MAX);
     write(&home, "dev", "/package-lock.json", old.as_bytes());
@@ -247,6 +265,27 @@ fn a_fork_of_a_task_branch_lists_only_its_own_commits() {
     assert_eq!(items.len(), 1, "{rows:?}");
     let dev = json::parse(&ok(call(&home, &["branch", "get", "s/p", "dev", "--json"]))).unwrap();
     assert_eq!(rows.get("forked_from"), dev.get("commit"), "{rows:?}");
+
+    let fork = dev.get_text("commit").unwrap();
+    let tip = items[0].get_text("commit").unwrap();
+    let cursor = layerfs_home::reply::cursor::make(
+        "commit.list",
+        SdkValue::text(tip),
+        &[
+            ("branch", SdkValue::text("sub")),
+            ("pin", SdkValue::text(tip)),
+        ],
+    );
+    for (flag, position) in [("--at", fork), ("--cursor", cursor.as_str())] {
+        let empty = ok(call(
+            &home,
+            &["commit", "list", "s/p", "sub", flag, position],
+        ));
+        assert!(
+            empty.starts_with("(none)") && !empty.contains("its head"),
+            "{empty}"
+        );
+    }
     std::fs::remove_dir_all(source).unwrap();
     remove_home(&home);
 }

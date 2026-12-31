@@ -309,6 +309,26 @@ pub trait HistoryCatalog: Send + Sync {
         read_context_serial(self, project, target)
     }
 
+    /// Whether walking first parents from `head` visits `target`.
+    /// A merge's second parent is not a step.
+    /// The caller supplies existing Commit identities. Providers with a
+    /// lineage index can skip whole runs of Commits.
+    fn on_first_parent_chain(&self, head: CommitId, target: CommitId) -> HistoryResult<bool> {
+        use crate::error::{HistoryError, Missing};
+
+        let mut next = Some(head);
+        while let Some(id) = next {
+            if id == target {
+                return Ok(true);
+            }
+            next = self
+                .commit(id)?
+                .ok_or(HistoryError::Missing(Missing::Commit))?
+                .parent;
+        }
+        Ok(false)
+    }
+
     /// Up to `count` Commits along first parents from `head`, newest first
     /// ([`ChainRow`]); the window ends early at a Commit whose parent is its
     /// base Layer or has no row. Each row is its own result: a row that

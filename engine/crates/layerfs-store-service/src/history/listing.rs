@@ -14,8 +14,8 @@ use super::{saved::reply_cost, MAIN};
 use crate::lookup::{self as args, hex, invalid, node_text, refuse, Answer};
 use crate::store::Store;
 use layerfs_history::{
-    BranchId, BranchRecord, CommitRecord, CommitVia, LayerRecord, LayerStackRecord, NodeId,
-    ReadContext, MAXIMUM_PAGE_RECORDS,
+    BranchId, BranchRecord, ChainRow, CommitId, CommitRecord, CommitVia, HistoryResult,
+    LayerRecord, LayerStackRecord, NodeId, ReadContext, MAXIMUM_PAGE_RECORDS,
 };
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::collections::BTreeMap;
@@ -603,12 +603,120 @@ fn parent(saved: &Saved) -> Option<NodeId> {
     }
 }
 
+/// Inherited history includes merged Commits and the sources of published
+/// Layers. A Commit made on the fork Layer itself must be newer than it.
+fn inherited(store: &Arc<Store>, fork: NodeId, record: &CommitRecord) -> Result<bool> {
+    let node = NodeId::Commit(record.id);
+    if node == fork {
+        return Ok(true);
+    }
+    if NodeId::Layer(record.base_layer) == fork {
+        return Ok(false);
+    }
+    store
+        .published(|history| history.is_ancestor(node, fork))
+        .map_err(args::published)
+}
+
+/// The inherited rows are a suffix: every parent of an inherited Commit
+/// is inherited too. Probe the oldest row first, then bisect only a window
+/// crossing the boundary. A merged side may never visit the fork itself.
+fn own_prefix(
+    store: &Arc<Store>,
+    fork: NodeId,
+    head: CommitId,
+    rows: &[HistoryResult<ChainRow>],
+) -> Result<usize> {
+    if let Some(at) = rows.iter().position(|entry| {
+        entry
+            .as_ref()
+            .is_ok_and(|row| NodeId::Commit(row.record.id) == fork)
+    }) {
+        return Ok(at);
+    }
+    let outside = |index: usize| {
+        if let Ok(row) = &rows[index] {
+            return inherited(store, fork, &row.record);
+        }
+        // The final row can be an error. Test its expected id without
+        // surfacing that error until the walk actually reaches the row.
+        let id = rows[..index]
+            .last()
+            .and_then(|r| r.as_ref().ok()?.record.parent)
+            .unwrap_or(head);
+        store
+            .published(|history| history.is_ancestor(NodeId::Commit(id), fork))
+            .map_err(args::published)
+    };
+    let mut end = rows.len();
+    if end == 0 || !outside(end - 1)? {
+        return Ok(end);
+    }
+    let mut start = 0;
+    end -= 1;
+    while start < end {
+        let mid = start + (end - start) / 2;
+        if outside(mid)? {
+            end = mid;
+        } else {
+            start = mid + 1;
+        }
+    }
+    Ok(start)
+}
+
+/// A page can resume only after a row the list could have returned.
+/// Main lists Layers. A Branch follows first parents from the pinned
+/// start, excluding all history already held at its fork.
+fn page_position(
+    store: &Arc<Store>,
+    stack: &LayerStackRecord,
+    branch: &str,
+    head: NodeId,
+    fork: Option<NodeId>,
+    from: From<'_>,
+) -> Result<(Option<NodeId>, Option<NodeId>)> {
+    let start = match from.at {
+        Some(at) => {
+            let pin = resolve::commit(store, stack, at)?.node();
+            if pin != head {
+                held(store, branch, head, pin)?;
+            }
+            Some(pin)
+        }
+        None if fork == Some(head) => None,
+        None => Some(head),
+    };
+    let Some(after) = from.after else {
+        let current = start.filter(|node| branch == MAIN || matches!(node, NodeId::Commit(_)));
+        return Ok((start, current));
+    };
+    let last = resolve::commit(store, stack, after)?;
+    match (fork, start, &last) {
+        (None, Some(layer), Saved::Layer(_)) => {
+            held(store, branch, layer, last.node())?;
+        }
+        (Some(fork), Some(NodeId::Commit(pin)), Saved::Commit(row)) => {
+            let on_chain = pin == row.id
+                || store
+                    .published(|history| history.on_first_parent_chain(pin, row.id))
+                    .map_err(args::published)?;
+            if !on_chain || inherited(store, fork, row)? {
+                return Err(not_in_history(&last.text(), branch));
+            }
+        }
+        _ => return Err(not_in_history(&last.text(), branch)),
+    }
+    Ok((start, parent(&last)))
+}
+
 /// One page of the Commits of `branch`, newest first, along first parents;
 /// on `main`, of its publications. The answer's `at` is the Commit the
 /// first page started at, which a later page names as `at` beside `after`:
 /// it then lists what that Commit's history holds even if the Branch has
-/// moved, and is refused `NoSuchCommit` when that Commit is gone. A
-/// Branch's list holds only its own Commits, so its last page also answers
+/// advanced. A missing pin is refused `NoSuchCommit`, a displaced one
+/// outside the Branch history `NotInHistory`. A Branch lists only its
+/// own Commits, so its last page also answers
 /// `forkedFrom`, the node the Branch was forked at: a fresh fork lists no
 /// Commit, and its head is that node.
 pub fn commits(
@@ -627,28 +735,10 @@ pub fn commits(
         None => NodeId::Layer(stack.head_layer),
     };
     let limit = limit?;
-    // a Branch's own Commits end where it was forked, also when that is
-    // another Branch's Commit
-    let fork = record.as_ref().and_then(|record| record.forked_from);
-    let chain = |node: NodeId| match (node, branch == MAIN) {
-        _ if fork == Some(node) => None,
-        (NodeId::Layer(_), true) | (NodeId::Commit(_), false) => Some(node),
-        _ => None,
-    };
-    let (start, mut current) = match (from.at, from.after) {
-        (at, Some(after)) => {
-            // a later page: its pin must still exist, and so must its place
-            let pin = at.map(|at| resolve::commit(store, stack, at)).transpose()?;
-            let last = resolve::commit(store, stack, after)?;
-            (pin.map(|pin| pin.node()), parent(&last).and_then(chain))
-        }
-        (Some(at), None) => {
-            let start = resolve::commit(store, stack, at)?.node();
-            let start = held(store, branch, head, start)?;
-            (Some(start), chain(start))
-        }
-        (None, None) => (chain(head), chain(head)),
-    };
+    let fork = record
+        .as_ref()
+        .map(|r| r.forked_from.unwrap_or(NodeId::Layer(r.base_layer)));
+    let (start, mut current) = page_position(store, stack, branch, head, fork, from)?;
     let mut page = Page::new(limit);
     let mut names = BranchNames::default();
     if let Some(record) = &record {
@@ -656,26 +746,31 @@ pub fn commits(
     }
     let want = |page: &Page| (limit.saturating_sub(page.items.len()) + 1).clamp(1, 128);
     'walk: while let Some(node) = current {
+        if Some(node) == fork {
+            break;
+        }
         // #274 WS3B: fetch Commit first-parent chains in one lineage_chain_window
         // query per window instead of one `resolve::saved()` round trip per Commit.
-        if let NodeId::Commit(head_id) = node {
+        if let (Some(fork), NodeId::Commit(head_id)) = (fork, node) {
             let window = store
                 .published(|history| history.first_parent_window(head_id, want(&page)))
                 .map_err(args::published)?;
             if !window.is_empty() {
-                for entry in window {
+                let count = own_prefix(store, fork, head_id, &window)?;
+                let reached_fork = count < window.len();
+                for entry in window.into_iter().take(count) {
                     let record = entry.map_err(args::history)?.record;
                     if record.stack != stack.id {
                         return Err(not_of_project());
                     }
-                    if fork == Some(NodeId::Commit(record.id)) {
-                        break 'walk;
-                    }
                     let saved = Saved::Commit(Box::new(record));
-                    current = parent(&saved).and_then(chain);
+                    current = parent(&saved);
                     if !page.add(row(store, &mut names, &saved, Use::List)?) {
                         break 'walk;
                     }
+                }
+                if reached_fork {
+                    break;
                 }
                 continue;
             }
@@ -693,7 +788,7 @@ pub fn commits(
                 if record.stack != stack.id {
                     return Err(not_of_project());
                 }
-                current = record.parent.map(NodeId::Layer).and_then(chain);
+                current = record.parent.map(NodeId::Layer);
                 let source = Source {
                     branch: publication.branch.as_ref().map(|name| name.as_str()),
                     message: publication.message.as_deref(),
@@ -707,7 +802,12 @@ pub fn commits(
             }
         }
         let saved = resolve::saved(store, stack, node)?;
-        current = parent(&saved).and_then(chain);
+        if let (Some(fork), Saved::Commit(record)) = (fork, &saved) {
+            if inherited(store, fork, record)? {
+                break;
+            }
+        }
+        current = parent(&saved);
         if !page.add(row(store, &mut names, &saved, Use::List)?) {
             break;
         }
@@ -715,8 +815,7 @@ pub fn commits(
     let last = !page.more;
     let mut fields = page.answer("commit");
     fields.push(("at", SdkValue::opt_text(start.map(node_text))));
-    if let (Some(record), true) = (&record, last) {
-        let fork = (record.forked_from).unwrap_or(NodeId::Layer(record.base_layer));
+    if let (Some(fork), true) = (fork, last) {
         fields.push(("forkedFrom", SdkValue::text(node_text(fork))));
     }
     crate::filesystem::root::answer(fields)

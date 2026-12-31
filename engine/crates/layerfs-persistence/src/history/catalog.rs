@@ -566,6 +566,10 @@ impl HistoryCatalog for HistoryProvider {
         }
     }
 
+    fn on_first_parent_chain(&self, head: CommitId, target: CommitId) -> HistoryResult<bool> {
+        self.read(|tx| commit::ancestry_contains(tx, Some(head), target))
+    }
+
     fn first_parent_window(
         &self,
         head: CommitId,

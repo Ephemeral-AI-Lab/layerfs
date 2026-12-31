@@ -79,8 +79,9 @@ it was forked: its last page answers `forked_from`, the node it was forked
 at (a publication of `main`, else the Commit given to `fork --at`). A fresh
 fork lists no Commit while `branch get` names that node as its head; the
 text output then says `(none: no Commits since the Branch was forked at
-<forked_from>, its head; `commit list <project> main` lists the history
-before it)`. On `main` the rows are its publications, each with the
+<forked_from>. `commit list <project> main` lists the history
+before it)`. The fork remains the same even if the Branch fast-forwards
+to a newer publication without gaining a Commit. On `main` the rows are its publications, each with the
 `source_branch` it came from and the `message` of the Commit it published
 (a publication records no message or caller of its own; `branch publish
 --at` publishes an older Commit, whose message it then shows). A message is cut at 128 characters in a list
@@ -89,7 +90,17 @@ Commit was made: `workspace`, `file` or `merge`, and on `main` `publish` or
 `init`. The long row always carries the byte counts the Commit's Save added
 (`new_canonical_bytes`, `new_stored_bytes`, `new_metadata_bytes`). The
 `next_cursor` carries the Commit the first page started at, so a later page
-lists the same history while the Branch moves on.
+lists the same history while the Branch moves on. On each later page the
+pinned start must still belong to the Branch and the previous page's last
+row must be on the first-parent chain from that start. The list stops
+before the first Commit already in the fork node's history, even when an
+explicit `--at` on a merged side reaches that history without passing the
+fork node itself. This also excludes source Commits already published in
+a Layer at the fork. Starting within that inherited history gives an empty
+page. With `--at` or `--cursor` the CLI shows an empty result without the
+fresh-fork message.
+An invalid position, or a pin displaced by a forced Commit and no longer
+in the Branch's history, is refused `NotFound` (`NotInHistory` in the Store).
 
 Run on macOS (`macos-host`) with a debug build (ids are full, cursor shortened here to `…`):
 

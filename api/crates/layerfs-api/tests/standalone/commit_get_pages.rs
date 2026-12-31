@@ -230,3 +230,82 @@ fn check_attempt(home: &Path, folder: &Path, oldest: &str) {
         assert_eq!(get(&args).unwrap_err().0, "InvalidInput");
     }
 }
+
+#[test]
+fn commit_pages_stop_at_inherited_history_even_on_a_merged_side() {
+    let (home, folder) = project();
+    let p = || ("project", t("shop/api"));
+    let fork = |name: &str, from: &str| {
+        ok(
+            &home,
+            "branch.fork",
+            &[p(), ("name", t(name)), ("from", t(from))],
+        )
+    };
+    let write = |branch: &str, path: &str| {
+        ok(
+            &home,
+            "file.write",
+            &[
+                p(),
+                ("branch", t(branch)),
+                ("path", t(path)),
+                ("content", t("x")),
+            ],
+        )
+        .get_text("commit")
+        .unwrap()
+        .to_owned()
+    };
+    // side left base before tip did. Walking from side never visits tip's fork.
+    let init = fork("base", "main");
+    write("base", "/old");
+    fork("side", "base");
+    let boundary = write("base", "/boundary");
+    fork("tip", "base");
+    write("tip", "/tip");
+    let first = write("side", "/first");
+    let last = write("side", "/last");
+    ok(
+        &home,
+        "branch.merge",
+        &[p(), ("branch", t("tip")), ("from", t("side"))],
+    );
+    let pages = |branch: &str, start: Option<&str>, newest: &str, oldest: &str| {
+        let mut args = vec![p(), ("branch", t(branch)), ("limit", SdkValue::Int(1))];
+        if let Some(id) = start {
+            args.push(("at", t(id)));
+        }
+        let page = ok(&home, "commit.list", &args);
+        assert_eq!(items(&page).len(), 1, "{page:?}");
+        assert_eq!(items(&page)[0].get_text("commit"), Some(newest));
+        let cursor = page.get_text("next_cursor").unwrap();
+        let end = ok(
+            &home,
+            "commit.list",
+            &[
+                p(),
+                ("branch", t(branch)),
+                ("cursor", t(cursor)),
+                ("limit", SdkValue::Int(1)),
+            ],
+        );
+        assert_eq!(items(&end).len(), 1, "{end:?}");
+        assert_eq!(items(&end)[0].get_text("commit"), Some(oldest));
+        assert_eq!(end.get_text("next_cursor"), None, "{end:?}");
+        end
+    };
+    let end = pages("tip", Some(&last), &last, &first);
+    assert_eq!(end.get_text("forked_from"), Some(boundary.as_str()));
+
+    let published = ok(&home, "branch.publish", &[p(), ("branch", t("tip"))]);
+    let end = pages(
+        "main",
+        None,
+        published.get_text("commit").unwrap(),
+        init.get_text("commit").unwrap(),
+    );
+    assert_eq!(end.get("forked_from"), None);
+    std::fs::remove_dir_all(folder).unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}

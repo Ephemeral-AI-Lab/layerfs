@@ -184,6 +184,114 @@ fn a_commit_list_pages_from_the_commit_it_started_at() {
 }
 
 #[test]
+fn a_commit_page_resumes_only_on_the_pinned_first_parent_chain() {
+    let f = seeded("history-commit-resume");
+    f.fork("feat");
+    f.apply("feat", vec![write("/f", "one\n")]);
+    let first = head(&f, "feat");
+    f.apply("feat", vec![write("/f", "two\n")]);
+    let pin = head(&f, "feat");
+    f.fork("other");
+    // Metadata-only changes let the fast-forward below reuse both Commits.
+    let side = f.chmods("other", &[("/a.txt", 0o600)], 77);
+    let other = f.chmods("other", &[("/dir/b.txt", 0o600)], 78);
+
+    let reject = |at: Option<&str>, after: &str| {
+        let mut fields = vec![("branch", t("feat")), ("after", t(after))];
+        if let Some(at) = at {
+            fields.push(("at", t(at)));
+        }
+        let refusal = refused(&f, "commit.list", fields);
+        assert_eq!(refusal.code, "NotInHistory", "{refusal:?}");
+    };
+    reject(Some(&pin), &other);
+    reject(None, &other);
+    reject(Some(&other), &other);
+    reject(Some(&first), &pin);
+    reject(None, &head(&f, "main"));
+
+    // The merge brings the other Branch into history as a second parent,
+    // never as a row of the list starting at the merge.
+    merge(&f, vec![("branch", t("feat")), ("with", t("other"))]).unwrap();
+    let merged = head(&f, "feat");
+    reject(Some(&merged), &other);
+    reject(None, &other);
+    let page = f.call(
+        "commit.list",
+        vec![("branch", t("feat")), ("at", t(&pin)), ("after", t(&pin))],
+    );
+    assert_eq!(texts(&page, "commit"), [first.as_str()]);
+
+    // Explicitly starting at a merged Commit still lists its own parents.
+    let page = f.call(
+        "commit.list",
+        vec![
+            ("branch", t("feat")),
+            ("at", t(&other)),
+            ("after", t(&other)),
+        ],
+    );
+    assert_eq!(texts(&page, "commit"), [side.as_str()]);
+
+    // A fast-forward reuses the source's Commits, including their original
+    // Branch names. They are valid positions on the destination's chain.
+    f.fork("fast");
+    let fast = merge(&f, vec![("branch", t("fast")), ("with", t("other"))]).unwrap();
+    assert!(fast.get_bool("fastForward"), "{fast:?}");
+    let page = f.call(
+        "commit.list",
+        vec![("branch", t("fast")), ("after", t(&other))],
+    );
+    assert_eq!(texts(&page, "branch"), ["other"]);
+    f.cleanup();
+}
+
+#[test]
+fn a_commit_page_cannot_resume_at_or_before_the_fork() {
+    let f = seeded("history-commit-fork");
+    f.fork("base");
+    f.apply("base", vec![write("/a", "one\n")]);
+    let older = head(&f, "base");
+    f.call(
+        "branch.fork",
+        vec![("name", t("side")), ("from", t("base"))],
+    );
+    f.apply("base", vec![write("/a", "two\n")]);
+    let fork = head(&f, "base");
+    f.call("branch.fork", vec![("name", t("tip")), ("from", t("base"))]);
+    f.apply("base", vec![write("/a", "later\n")]);
+    f.apply("tip", vec![write("/b", "three\n")]);
+    let pin = head(&f, "tip");
+    let page = f.call(
+        "commit.list",
+        vec![("branch", t("tip")), ("at", t(&pin)), ("after", t(&pin))],
+    );
+    assert!(items(&page).is_empty());
+    assert_eq!(page.get_text("forkedFrom"), Some(fork.as_str()));
+    let before = f.call("commit.list", vec![("branch", t("tip")), ("at", t(&older))]);
+    assert!(items(&before).is_empty());
+    f.apply("side", vec![write("/side", "x\n")]);
+    let side = head(&f, "side");
+    merge(&f, vec![("branch", t("tip")), ("with", t("side"))]).unwrap();
+    let page = f.call("commit.list", vec![("branch", t("tip")), ("at", t(&side))]);
+    assert_eq!(texts(&page, "commit"), [side.as_str()]);
+    for (at, after) in [
+        (&pin, &fork),
+        (&pin, &older),
+        (&older, &older),
+        (&side, &older),
+    ] {
+        let refusal = refused(
+            &f,
+            "commit.list",
+            vec![("branch", t("tip")), ("at", t(at)), ("after", t(after))],
+        );
+        assert_eq!(refusal.code, "NotInHistory", "{refusal:?}");
+    }
+    f.cleanup();
+}
+
+#[test]
 fn a_commit_is_read_by_its_id_or_a_prefix_without_its_branch() {
     let fixture = seeded("history-commit-prefix");
     fixture.fork("feat");
@@ -475,6 +583,18 @@ fn a_publication_answers_the_message_of_the_commit_it_published() {
     assert_eq!(read.get_text("via"), Some("publish"));
     assert_eq!(read.get("caller"), Some(&SdkValue::Null));
     let newer = publish(vec![]);
+    for after in [&newer, &one] {
+        let invalid = refused(
+            &fixture,
+            "commit.list",
+            vec![
+                ("branch", t("main")),
+                ("at", t(&older)),
+                ("after", t(after)),
+            ],
+        );
+        assert_eq!(invalid.code, "NotInHistory", "{invalid:?}");
+    }
     let read = fixture.call("commit.get", vec![("commit", t(&newer))]);
     assert_eq!(read.get_text("message"), Some("corpus: 13 files"));
     // main's list: both publications, then the project's first Layer,
@@ -566,6 +686,21 @@ fn a_fork_at_a_commit_follows_the_named_branch_history() {
     fixture.call("branch.publish", vec![("branch", t("pubsrc"))]);
     fixture.call("branch.remove", vec![("branch", t("pubsrc"))]);
     fixture.fork("pubchild");
+    let inherited = fixture.call(
+        "commit.list",
+        vec![("branch", t("pubchild")), ("at", t(&c_pub))],
+    );
+    assert!(items(&inherited).is_empty(), "{inherited:?}");
+    let invalid = refused(
+        &fixture,
+        "commit.list",
+        vec![
+            ("branch", t("pubchild")),
+            ("at", t(&c_pub)),
+            ("after", t(&c_pub)),
+        ],
+    );
+    assert_eq!(invalid.code, "NotInHistory");
 
     let forked_pub = fork_at("from-published", "pubchild", &c_pub).unwrap();
     assert_eq!(forked_pub.get_text("commit"), Some(c_pub.as_str()));

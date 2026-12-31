@@ -12,14 +12,22 @@ use std::io::{self, Write};
 /// call's own view, else the generic one; then, on stderr, the command
 /// line of the next page (`next_cursor`), line window (`next_line`) or
 /// byte window (`next_byte_offset`).
-pub fn show(call: &Call, words: &[String], value: &SdkValue, patch: bool) -> io::Result<()> {
+pub fn show(
+    call: &Call,
+    words: &[String],
+    value: &SdkValue,
+    patch: bool,
+    from_head: bool,
+) -> io::Result<()> {
     let printed = match call.name().as_str() {
         "file.read" if value.get_text("text").is_some() => numbered(value),
         "file.grep" => grep(value),
         "file.edit" | "file.apply" => changes(value, call),
         "file.blame" => blame(value),
         "commit.diff" if patch => diff(value, scoped(words)),
-        "commit.list" if items(value).is_empty() && value.get_text("forked_from").is_some() => {
+        "commit.list"
+            if from_head && items(value).is_empty() && value.get_text("forked_from").is_some() =>
+        {
             since_fork(value)
         }
         _ => output::readable(&without(value, "next_cursor"), call.form),
@@ -69,13 +77,12 @@ pub fn empty_page(printed: String, value: &SdkValue) -> String {
     }
 }
 
-/// An empty `commit list` of a Branch: it lists only the Branch's own
-/// Commits, so a fresh fork has none and its head is the node it was
-/// forked at.
+/// An unfiltered empty list names the fork. The Branch's head can have
+/// advanced to a newer publication without adding a Commit.
 pub fn since_fork(value: &SdkValue) -> String {
     let fork = value.get_text("forked_from").unwrap_or_default();
     format!(
-        "(none: no Commits since the Branch was forked at {fork}, its head; \
+        "(none: no Commits since the Branch was forked at {fork}. \
          `commit list <project> main` lists the history before it)\n"
     )
 }

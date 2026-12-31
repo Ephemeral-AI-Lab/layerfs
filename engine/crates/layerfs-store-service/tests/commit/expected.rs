@@ -339,7 +339,7 @@ fn force_with_expected_displaces_that_head() {
 }
 
 #[test]
-fn project_stats_commit_pin_requires_current_first_parent_history() {
+fn project_stats_and_commit_list_reject_a_pin_displaced_by_force() {
     tmp();
     let fixture = support::Fixture::new("stats-after-force", base);
     fixture.fork("lane");
@@ -394,6 +394,18 @@ fn project_stats_commit_pin_requires_current_first_parent_history() {
         assert_eq!(refusal.code, "NoSuchCommit");
     }
     fixture.call("commit.get", vec![("commit", SdkValue::text(&displaced))]);
+    // The old head still exists, but no longer pins a page on this Branch.
+    let refusal = fixture
+        .try_call(
+            "commit.list",
+            vec![
+                ("branch", SdkValue::text("lane")),
+                ("at", SdkValue::text(&displaced)),
+                ("after", SdkValue::text(&displaced)),
+            ],
+        )
+        .unwrap_err();
+    assert_eq!(refusal.code, "NotInHistory");
 
     fixture.call(
         "branch.fork",
