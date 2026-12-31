@@ -147,7 +147,6 @@ layerfs-daemon	mounted	sequential_read::a_mounted_sequential_read_reads_ahead_on
 layerfs-daemon	mounted	sequential_read::a_mounted_sequential_read_reads_ahead_on_sqlite	0.9
 layerfs-daemon	mounted	serial_admission::busy_initial_reservation_has_no_kernel_mount_effect	1.1
 layerfs-daemon	mounted	serial_admission::two_ready_workspaces_create_with_no_store_write_demand	1.1
-layerfs-daemon	mounted	storage_reads::storage_reads_no_base_tree	0.8
 layerfs-daemon	mounted	store_read::force_beside_a_read_inside_its_store_read_detaches_and_hands_off_cleanup	0.5
 layerfs-daemon	mounted_commit	changed_names::a_change_is_named_in_a_tree_of_more_than_4096_folders	0.7
 layerfs-daemon	mounted_commit	changed_names::a_forgotten_new_tree_is_gone_through_once	0.6

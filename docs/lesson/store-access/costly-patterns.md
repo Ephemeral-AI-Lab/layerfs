@@ -230,8 +230,8 @@ and these calls ran 57–419× slower than on SQLite (5–33× locally) (measure
 
 - **What it looks like.** Each `fs.blame` version reads its Commit row and Branch
   name, the parent's row (again next step), the parent's root, an uncached path
-  walk and `node_serial`, one version after another. `fs.revision` (`history` in
-  `engine/crates/layerfs-store-service/src/families/operator/files.rs`) walks twice a version.
+  walk and `node_serial`, one version after another. `fs.revision` (`list` in
+  `engine/crates/layerfs-store-service/src/filesystem/paged/revision.rs`) walked twice a version.
 - **Cost seen.** ~22 trips a version for `blame`, ~40 for `revision`; at 100
   versions 2,325 and 3,890 trips, 31,202 and 50,860 ms at +10 ms (SQLite 173, 286).
   `blame` server reads: 1,212 pages, 252 Commit rows, 250 Branch rows, 101

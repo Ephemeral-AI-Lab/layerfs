@@ -294,12 +294,13 @@ fn split() {
     let distinct: u64 = {
         let mut seen = std::collections::HashMap::new();
         let mut sum = 0;
+        let cached = layerfs_store_service::filesystem::cache::Cached::new(&reader).unwrap();
         // Size per distinct id: the first file's size (all copies are equal).
         window::walk(&reader, &snap, "/", |_, entry| {
             if entry.value.kind == InodeKind::RegularFile
                 && seen.insert(entry.value.content_root, ()).is_none()
             {
-                sum += root::size(&reader, &entry).unwrap();
+                sum += root::size_in(&cached, &entry).unwrap();
             }
             Ok(true)
         })
@@ -1125,7 +1126,7 @@ fn fixed() {
         )
         .unwrap();
         let m2 = mark(&p);
-        root::size(&reader, &entry).unwrap();
+        root::size_in(&cached, &entry).unwrap();
         let m3 = mark(&p);
         // A refusal (Binary) is an answer too.
         let _ = window::lines(&cached, &entry, 48 * 1024, 1, |n, _| Ok(n < 2000));
