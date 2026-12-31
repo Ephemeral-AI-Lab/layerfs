@@ -382,6 +382,22 @@ pub(crate) fn reopen_with_pool(
     if process_gone(&value) {
         return Err(gone(id, container, true));
     }
+    let owner = crate::record::reopen::recorded_daemon(host, id, &value)?;
+    open_recorded(host, store, &environment, &value, &owner, wait)
+}
+
+/// Open exactly the daemon that admission validated, including on a cold close.
+pub(crate) fn open_recorded(
+    host: &Host,
+    store: &str,
+    environment: &DaemonRecord,
+    value: &DaemonRecord,
+    owner: &crate::record::reopen::RecordedDaemon,
+    wait: Option<std::time::Duration>,
+) -> Result<Arc<SandboxState>> {
+    let id = host.sandbox()?;
+    let directory = sandbox_dir(host)?;
+    let container = layerfs_home::reply::values::required(value.container(), "container")?;
     let folder = daemon_dir(&directory, store);
     let keys = layerfs_home::secret::keys::daemon_keys(&folder)?.ok_or_else(|| {
         refused(
@@ -390,15 +406,13 @@ pub(crate) fn reopen_with_pool(
         )
     })?;
     let runtime = crate::lifecycle::registry::environment(host)?;
-    let daemon = crate::record::reopen::recorded_daemon(host, id, &value)?
-        .reopen()
-        .map_err(|failure| {
-            if failure.container_stopped() {
-                gone(id, container, true)
-            } else {
-                crate::route::daemon::refusal::wire(failure)
-            }
-        })?;
+    let daemon = owner.reopen().map_err(|failure| {
+        if failure.container_stopped() {
+            gone(id, container, true)
+        } else {
+            crate::route::daemon::refusal::wire(failure)
+        }
+    })?;
     let endpoint = daemon
         .endpoint()
         .map_err(crate::route::daemon::refusal::wire)?;
@@ -419,7 +433,7 @@ pub(crate) fn reopen_with_pool(
         workspaces: value
             .workspaces()
             .unwrap_or(crate::lifecycle::serve::WORKSPACES),
-        identity: recorded_identity(&value),
+        identity: recorded_identity(value),
         controls: crate::route::daemon::channel::pool::Controls::new(control, dial),
         mounts: Default::default(),
     });

@@ -400,12 +400,9 @@ fn namespaces(
 impl Recorded {
     /// The exact recorded runtime, reopened for a stop that has not started:
     /// nothing is signalled here, so a refusal leaves the runtime as it was.
-    /// `None`: the runtime is already stopped.
-    pub fn for_stop(self) -> Result<Option<Box<Sandbox>>> {
-        self.stop_handle()
-    }
-    /// [`Self::for_stop`] without consuming the validated record, so one
-    /// validation can authorize both the stop and the later stopped Delete.
+    /// `None`: the runtime is already stopped. Does not consume the validated
+    /// record, so one validation can authorize both the stop and the later
+    /// stopped Delete.
     pub(crate) fn stop_handle(&self) -> Result<Option<Box<Sandbox>>> {
         match self.open() {
             Ok(owner) => Ok(Some(owner)),
@@ -511,21 +508,18 @@ pub fn recorded_daemon(host: &Host, id: &str, value: &DaemonRecord) -> Result<Re
 
 impl RecordedDaemon {
     /// The daemon, observed running once (it starts nothing).
-    pub fn reopen(self) -> std::result::Result<crate::Daemon, Box<WireFailure>> {
-        crate::Daemon::reopen(self.directory, self.id, &self.record, self.process)
+    pub fn reopen(&self) -> std::result::Result<crate::Daemon, Box<WireFailure>> {
+        crate::Daemon::reopen(self.directory.clone(), self.id, &self.record, self.process)
     }
     /// The daemon found stopped: only its one Delete is admitted.
     pub fn stopped(self) -> crate::Daemon {
         crate::Daemon::stopped(self.directory, self.id, &self.record, self.process)
     }
-    /// The daemon reopened for a stop that has not started: nothing is
-    /// signalled here. `None` when its exact recorded process is proven
-    /// gone, including when its pid now names another process.
-    pub fn for_stop(&self) -> Result<Option<crate::Daemon>> {
-        self.for_close()
-    }
-    /// Both removal paths use the same process check. An unreadable
-    /// identity authorizes neither a signal nor deletion.
+    /// The daemon reopened for a stop or close that has not started: nothing
+    /// is signalled here. `None` when its exact recorded process is proven
+    /// gone, including when its pid now names another process. Both removal
+    /// paths use this same process check. An unreadable identity authorizes
+    /// neither a signal nor deletion.
     pub fn for_close(&self) -> Result<Option<crate::Daemon>> {
         if !self.running()? {
             return Ok(None);
