@@ -168,7 +168,11 @@ impl Rig {
             .unwrap_or_else(|failure| panic!("{what}: {failure:?}"));
         receipt(&done, what);
         match &done.reply {
-            Reply::Committed(CommitOutcome::Committed { record, .. }) => (**record).clone(),
+            Reply::Committed {
+                outcome: CommitOutcome::Committed { record, .. },
+                merged: None,
+                folded: false,
+            } => (**record).clone(),
             other => panic!("{what}: {other:?}"),
         }
     }
@@ -187,7 +191,11 @@ impl Rig {
             assert_eq!(commit.saved, Default::default(), "{what}");
         }
         match &done.reply {
-            Reply::Committed(CommitOutcome::UpToDate { head, root }) => (*head, *root),
+            Reply::Committed {
+                outcome: CommitOutcome::UpToDate { head, root },
+                merged: None,
+                folded: false,
+            } => (*head, *root),
             other => panic!("{what}: {other:?}"),
         }
     }
@@ -202,7 +210,8 @@ impl Rig {
             .service
             .execute_control(&Request::Mount {
                 workspace: WorkspaceId::from_authority([tag; 32]).unwrap(),
-                branch: self.harness.branch,
+                target: layerfs_protocol::daemon::BindTarget::Id(self.harness.branch),
+                place: layerfs_protocol::daemon::MountPlace::default(),
             })
             .unwrap();
         let token = match &bound.reply {
@@ -221,7 +230,10 @@ impl Rig {
         assert!(operation.ports().failure().unwrap().is_none());
         drop(operation);
         let closed = self.harness.release(token).unwrap();
-        assert_eq!(closed.reply, Reply::Unmounted(token));
+        assert_eq!(
+            closed.reply,
+            Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
+        );
         flat
     }
     /// The newest `HISTORY` records of the Branch's Commit ancestry, head

@@ -7,7 +7,7 @@
 use crate::mounted;
 use crate::mutating;
 use layerfs_daemon::workspace::Failure;
-use layerfs_protocol::daemon::{ControlCode, MountPhase, Reply};
+use layerfs_protocol::daemon::{ControlCode, Reply};
 use mounted::COMMAND;
 use mutating::{harness, shell};
 use std::{fs, os::unix::fs::PermissionsExt};
@@ -34,7 +34,7 @@ fn an_explicit_target_is_adopted_served_and_kept() {
         }
         other => panic!("{other:?}"),
     }
-    assert_eq!(h.phase(token), MountPhase::Unattached);
+    assert!(!h.mounted(token));
     assert!(mounted::mount_entry(full.to_str().unwrap()).is_none());
     let ready = match h.try_attach_at(token, &target).unwrap().reply {
         Reply::Ready(ready) => *ready,
@@ -102,7 +102,7 @@ fn an_explicit_target_is_held_by_one_workspace() {
         h.try_attach_at(second, &places.join("race/../one")),
         "held by another",
     );
-    assert_eq!(h.phase(second), MountPhase::Unattached);
+    assert!(!h.mounted(second));
     assert_eq!(stacked(&point), 1);
     h.try_unmount(first).unwrap();
     assert_eq!(stacked(&point), 0);
@@ -172,7 +172,7 @@ fn a_mount_point_or_a_symbolic_link_target_is_refused() {
         h.try_attach_at(token, &places.join("link")),
         "not a directory",
     );
-    assert_eq!(h.phase(token), MountPhase::Unattached);
+    assert!(!h.mounted(token));
     let umount = std::process::Command::new("umount")
         .arg(&busy)
         .status()
@@ -249,7 +249,7 @@ fn a_target_under_a_hung_mount_stalls_only_its_own_attach() {
         "another attach and an unmount waited on the stalled one"
     );
     assert!(outcome.is_err(), "{outcome:?}");
-    assert_eq!(h.phase(stalled), MountPhase::Unattached);
+    assert!(!h.mounted(stalled));
     h.try_unmount(other).unwrap();
     drop(h);
     f.cleanup();
@@ -283,10 +283,10 @@ fn an_empty_same_device_bind_is_already_a_mount_point() {
     }
     assert_eq!((layers, visible), (1, original));
     refused(outcome, "already a mount point");
-    assert_eq!(h.phase(token), MountPhase::Unattached);
+    assert!(!h.mounted(token));
     assert!(matches!(
         h.release(token).unwrap().reply,
-        Reply::Unmounted(_)
+        Reply::Unmounted(_, layerfs_protocol::daemon::CommitKnowledge::Absent)
     ));
     h.stop();
     f.cleanup();

@@ -7,7 +7,7 @@
 use crate::mounted::{mount_entry, until};
 use crate::mutating;
 use layerfs_daemon::workspace::Failure;
-use layerfs_protocol::daemon::{AbortDisposition, ControlCode, DetachDisposition, Reply, Request};
+use layerfs_protocol::daemon::{AbortDisposition, ControlCode, Reply, Request};
 use mutating::{harness, quiet};
 use nix::libc;
 use std::{
@@ -107,8 +107,7 @@ fn a_descriptor_copied_by_another_threads_fork_does_not_block_detach() {
         panic!("expected ForceUnmounted reply, got {:?}", done.reply);
     };
     assert_eq!(closed.token, ready.token);
-    assert_eq!(closed.outcome.facts.abort, AbortDisposition::Written);
-    assert_eq!(closed.outcome.facts.detach, DetachDisposition::Detached);
+    assert_eq!(closed.abort, AbortDisposition::Written);
     assert!(
         mount_entry(&ready.directory).is_none(),
         "mount row survived lazy detach"

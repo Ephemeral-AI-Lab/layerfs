@@ -12,8 +12,7 @@ use layerfs_daemon::workspace::{
 };
 use layerfs_history::WorkspaceId;
 use layerfs_protocol::daemon::{
-    CommitControl, ControlCode, DetachDisposition, ForcedCleanup, MountPhase, ReadyMount, Reply,
-    Request, WorkspaceToken,
+    CommitControl, ControlCode, ForcedCleanup, ReadyMount, Reply, Request, WorkspaceToken,
 };
 use std::{
     fs,
@@ -59,7 +58,11 @@ fn mounted_path(log: &Path, ready: &ReadyMount) -> String {
 fn bind(service: &Service, tag: u8, branch: layerfs_history::BranchId) -> WorkspaceToken {
     let workspace = WorkspaceId::from_authority([tag; 32]).unwrap();
     match service
-        .execute_control(&Request::Mount { workspace, branch })
+        .execute_control(&Request::Mount {
+            workspace,
+            target: layerfs_protocol::daemon::BindTarget::Id(branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
+        })
         .unwrap()
         .reply
     {
@@ -69,7 +72,7 @@ fn bind(service: &Service, tag: u8, branch: layerfs_history::BranchId) -> Worksp
 }
 fn attach(service: &Service, token: WorkspaceToken) -> ReadyMount {
     match service
-        .execute_control(&Request::Attach(token))
+        .execute_control(&Request::attach(token))
         .unwrap()
         .reply
     {
@@ -77,25 +80,28 @@ fn attach(service: &Service, token: WorkspaceToken) -> ReadyMount {
         other => panic!("{other:?}"),
     }
 }
-fn phase(service: &Service, token: WorkspaceToken) -> MountPhase {
+fn kernel_mounted(service: &Service, token: WorkspaceToken) -> bool {
     match service
         .execute_control(&Request::Status(token))
         .unwrap()
         .reply
     {
-        Reply::Status(status) => status.kernel.expect("kernel block").phase,
+        Reply::Status(status) => status.kernel.expect("kernel block").mounted,
         other => panic!("{other:?}"),
     }
 }
 fn commit(service: &Service, token: WorkspaceToken) -> Reply {
     service
-        .execute_control(&Request::Commit(CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: Some("over nfs".into()),
-            expected: None,
-        }))
+        .execute_control(&Request::Commit(
+            CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: Some("over nfs".into()),
+                expected: None,
+            },
+            None,
+        ))
         .unwrap()
         .reply
 }
@@ -103,7 +109,6 @@ fn unmount(service: &Service, token: WorkspaceToken) -> Result<(), Failure> {
     match service.unmount(token)?.reply {
         Reply::ForceUnmounted(done) => {
             assert_eq!(done.token, token);
-            assert_eq!(done.outcome.facts.detach, DetachDisposition::Detached);
             Ok(())
         }
         other => panic!("{other:?}"),
@@ -153,7 +158,7 @@ fn workspace_control_over_the_nfs_route() {
     fs::create_dir_all(&spill_dir).unwrap();
     let stale_spill = spill_dir.join("stale-from-crashed-daemon");
     fs::write(&stale_spill, b"stale").unwrap();
-    assert_eq!(phase(&service, token), MountPhase::Unattached);
+    assert!(!kernel_mounted(&service, token));
     let ready = attach(&service, token);
     assert!(
         !stale_spill.exists(),
@@ -165,13 +170,13 @@ fn workspace_control_over_the_nfs_route() {
         mounts.join(token.namespace.to_string()).to_str().unwrap()
     );
     assert!(Path::new(&ready.directory).is_dir());
-    assert_eq!(phase(&service, token), MountPhase::Ready);
+    assert!(kernel_mounted(&service, token));
     let port = ready.receipt.mount_id;
     let logged = fs::read_to_string(&log).unwrap();
     let path = mounted_path(&log, &ready);
     assert_eq!(logged, format!("mount {port} {} {path}\n", ready.directory));
     // A second Attach of the same Workspace is refused before effects.
-    assert!(service.execute_control(&Request::Attach(token)).is_err());
+    assert!(service.execute_control(&Request::attach(token)).is_err());
 
     // Writes through the export.
     let mut nfs = connect(&ready);
@@ -197,11 +202,15 @@ fn workspace_control_over_the_nfs_route() {
         }
         other => panic!("{other:?}"),
     }
-    assert_eq!(phase(&service, token), MountPhase::Ready);
+    assert!(kernel_mounted(&service, token));
 
     // Commit: the flush helper ran first, then the product Commit.
     match commit(&service, token) {
-        Reply::Committed(_) => {}
+        Reply::Committed {
+            merged: None,
+            folded: false,
+            ..
+        } => {}
         other => panic!("{other:?}"),
     }
     assert!(fs::read_to_string(&log)
@@ -248,7 +257,7 @@ fn workspace_control_over_the_nfs_route() {
     assert_eq!(refusal.phase, "unmount:still_mounted", "{refusal:?}");
     assert_eq!(refusal.code, ControlCode::Failed, "{refusal:?}");
     assert!(refusal.detail.contains("busy"), "{refusal:?}");
-    assert_eq!(phase(&service, token), MountPhase::Ready);
+    assert!(kernel_mounted(&service, token));
     // A refused detach keeps the owner, but revocation fences the old handle.
     assert_eq!(nfs.read(&made.handle, 0, 4096), Err(5)); // NFS3ERR_IO
     fs::remove_file(&busy).unwrap();
@@ -260,12 +269,9 @@ fn workspace_control_over_the_nfs_route() {
         panic!("expected a final detach receipt");
     };
     assert_eq!(done.token, token);
-    assert_eq!(done.outcome.facts.detach, DetachDisposition::Detached);
-    assert_ne!(done.outcome.cleanup, ForcedCleanup::Unobserved);
+    assert_ne!(done.cleanup, ForcedCleanup::Unobserved);
     assert!(closed.observation_failure.is_none());
     assert!(closed.kernel.is_none());
-    let work = done.outcome.work;
-    assert_eq!((work.loops_exited, work.loops_joined), (1, 1));
     assert!(!Path::new(&ready.directory).exists());
     assert!(!spill_dir.exists());
     let released = service.export_released(token).unwrap();
@@ -416,7 +422,7 @@ fn a_refused_mount_does_not_tell_the_path() {
         let config = ExportServingConfig::new(mounts.clone(), UID, GID, mounter);
         let service = rig.service(Arc::new(ExportServing::start(config)));
         let token = bind(&service, tag, rig.branch);
-        let refused = match service.execute_control(&Request::Attach(token)) {
+        let refused = match service.execute_control(&Request::attach(token)) {
             Err(failure) => format!("{failure:?}"),
             Ok(done) => panic!("{:?}", done.reply),
         };
@@ -528,7 +534,7 @@ fn an_explicit_target_is_adopted_and_kept() {
     let service = rig.service(Arc::new(ExportServing::start(config)));
     let token = bind(&service, 61, rig.branch);
     let attach_at = |target: &Path| {
-        service.execute_control(&Request::AttachWith {
+        service.execute_control(&Request::Attach {
             token,
             writeback: false,
             name: None,
@@ -544,7 +550,7 @@ fn an_explicit_target_is_adopted_and_kept() {
             }
             other => panic!("{refused}: {other:?}"),
         }
-        assert_eq!(phase(&service, token), MountPhase::Unattached, "{refused}");
+        assert!(!kernel_mounted(&service, token), "{refused}");
     }
     assert!(!log.exists(), "no helper ran before the refusals");
     let ready = match attach_at(&places.join("empty")).unwrap().reply {
@@ -605,7 +611,7 @@ fn an_explicit_target_is_held_by_one_workspace() {
     config.spill_root = work.join("appledouble");
     let service = rig.service(Arc::new(ExportServing::start(config)));
     let attach_at = |token: WorkspaceToken, target: &Path| {
-        service.execute_control(&Request::AttachWith {
+        service.execute_control(&Request::Attach {
             token,
             writeback: false,
             name: None,
@@ -642,7 +648,7 @@ fn an_explicit_target_is_held_by_one_workspace() {
         attach_at(second, &places.join("race/../one")),
         "another spelling",
     );
-    assert_eq!(phase(&service, second), MountPhase::Unattached);
+    assert!(!kernel_mounted(&service, second));
     assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), mounted);
     unmount(&service, first).unwrap();
     // Released at the detach: the other Workspace takes it now.

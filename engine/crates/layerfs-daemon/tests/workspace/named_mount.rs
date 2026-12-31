@@ -12,10 +12,13 @@ use layerfs_protocol::daemon::{Reply, Request};
 
 fn named(f: &fixture::Fixture, tag: u8, project: &str, branch: &str) -> Reply {
     f.service
-        .execute_control(&Request::MountNamed {
+        .execute_control(&Request::Mount {
             workspace: WorkspaceId::from_authority([tag; 32]).unwrap(),
-            project: project.to_owned(),
-            branch: branch.to_owned(),
+            target: layerfs_protocol::daemon::BindTarget::Named {
+                project: project.to_owned(),
+                branch: branch.to_owned(),
+            },
+            place: layerfs_protocol::daemon::MountPlace::default(),
         })
         .unwrap()
         .reply
@@ -109,10 +112,13 @@ fn a_named_mount_binds_its_branch_and_refuses_as_the_lookup_does() {
         other => panic!("{other:?}"),
     };
     // the bound identity is admitted now: a second mount of it is refused
-    let again = f.service.execute_control(&Request::MountNamed {
+    let again = f.service.execute_control(&Request::Mount {
         workspace: WorkspaceId::from_authority([7; 32]).unwrap(),
-        project: "project".to_owned(),
-        branch: "work".to_owned(),
+        target: layerfs_protocol::daemon::BindTarget::Named {
+            project: "project".to_owned(),
+            branch: "work".to_owned(),
+        },
+        place: layerfs_protocol::daemon::MountPlace::default(),
     });
     assert!(again.is_err(), "an admitted identity is not bound twice");
     drop(again);
@@ -120,7 +126,10 @@ fn a_named_mount_binds_its_branch_and_refuses_as_the_lookup_does() {
         .service
         .execute_control(&Request::ReleaseUnattached(token))
         .unwrap();
-    assert_eq!(closed.reply, Reply::Unmounted(token));
+    assert_eq!(
+        closed.reply,
+        Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
+    );
     drop(closed);
     f.cleanup();
 }

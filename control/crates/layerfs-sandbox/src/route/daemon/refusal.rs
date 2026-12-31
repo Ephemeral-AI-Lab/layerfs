@@ -42,11 +42,7 @@ pub fn refusal(failure: &OperationFailure) -> Option<SdkRefusal> {
         // Drain it could not finish): the refusal as it came. Any other
         // request's SdkRefused answer keeps the mapping below.
         OperationCause::Unexpected(layerfs_protocol::daemon::Reply::SdkRefused(refused))
-            if matches!(
-                failure.request,
-                layerfs_protocol::daemon::Request::AttachWith { .. }
-                    | layerfs_protocol::daemon::Request::Drain(_)
-            ) =>
+            if super::channel::exchange::refusable(&failure.request) =>
         {
             Some(refused.clone())
         }

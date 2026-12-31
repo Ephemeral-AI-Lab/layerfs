@@ -226,7 +226,7 @@ fn concurrent_remove_dir_all_of_a_hardlink_tree_keeps_the_mount_serving() {
         failures.len(),
         harness.engine_resources(token).open
     );
-    if !failures.is_empty() || work.retained != 0 || stopped.is_some() {
+    if !failures.is_empty() || stopped.is_some() {
         if let Err(failure) = harness.try_unmount(token) {
             println!("#1426 unmount: {}", brief(&failure, 700));
         }
@@ -235,7 +235,7 @@ fn concurrent_remove_dir_all_of_a_hardlink_tree_keeps_the_mount_serving() {
         fixture.cleanup();
         panic!("#1426: a request stopped the mount: {failures:?}");
     }
-    assert_eq!((work.retained, work.terminal), (0, 0), "{work:?}");
+    assert_eq!(work.terminal, 0, "{work:?}");
     assert!(work.completed > 0, "the mount served requests: {work:?}");
     // The mount serves on: `.pnpm` is empty, and its parent still lists it.
     assert_eq!(fs::read_dir(&pnpm).unwrap().count(), 0);

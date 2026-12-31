@@ -118,11 +118,6 @@ impl OwnerClient {
             db.release_base_source(source)
         })
     }
-    pub fn cleanup_state(&self, route: Route) -> Result<layerfs_overlay::CleanupState, OwnerError> {
-        self.call(route, ServiceClass::General, None, move |db| {
-            db.cleanup_state()
-        })
-    }
     /// Terminal close hands over no queued maintenance: the rows go with the
     /// file, which terminal cleanup deletes as a whole.
     pub fn close(&self, route: Route) -> Result<(), OwnerError> {

@@ -121,7 +121,7 @@ fn every_live_directory_reports_one_link_and_removed_reports_zero() {
 
     quiet(&h, ready.token);
     let work = h.status(ready.token).kernel.unwrap().work.unwrap();
-    assert_eq!((work.retained, work.terminal), (0, 0));
+    assert_eq!(work.terminal, 0);
     println!("MOUNTED_LINKS directories={directories} work={work:?}");
     unmounted(&h, &ready);
     h.stop();

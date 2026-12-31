@@ -111,8 +111,6 @@ fn serve(stream: TcpStream, seen: Arc<Seen>) {
             Request::Hello(_) => Reply::Hello(DaemonStatus {
                 instance: DAEMON_INSTANCE,
                 phase: DaemonPhase::ControlReady,
-                overlay_sqlite: Some("3.51.0".into()),
-                store_sqlite: Some("3.51.0".into()),
                 store_session: StoreSession::Unknown,
                 build: DaemonBuild {
                     stamp: "unknown".to_owned(),

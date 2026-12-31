@@ -117,12 +117,29 @@ fn independent_orphan_survives_many_installs_and_failures() {
     let mount = db.retained_kernel_mount().unwrap().unwrap();
     db.close().unwrap();
     db.release_base_source(source).unwrap();
-    assert_eq!(db.cleanup_state().unwrap(), CleanupState::Held);
+    let state = db.state().unwrap();
+    assert!(state.closed);
+    assert_eq!(
+        db.kernel_mount_state(mount).unwrap(),
+        KernelMountState::Live
+    );
     kernel_close_open_file(&db, open).unwrap();
     assert!(db.check_file(open, false).is_err());
     db.revoke_kernel_mount(mount).unwrap();
     maintain(&db);
-    assert_eq!(db.cleanup_state().unwrap(), CleanupState::Queued);
+    let state = db.state().unwrap();
+    let resources = db.resources().unwrap();
+    assert!(state.closed);
+    assert!(state.captured.is_none());
+    assert_eq!(state.base_readers, 0);
+    assert_eq!(
+        (resources.counts.owner_rows, resources.counts.reply_tickets),
+        (0, 0)
+    );
+    assert_eq!(
+        db.kernel_mount_state(mount).unwrap(),
+        KernelMountState::Revoked
+    );
     db.close_database().unwrap();
 }
 #[test]
@@ -182,10 +199,21 @@ fn operation_custody_never_reuses_an_exposed_owner() {
     assert!(db.release_operation(first).is_err());
     maintain(&db);
     db.close().unwrap();
-    assert_eq!(db.cleanup_state().unwrap(), CleanupState::Held);
+    let state = db.state().unwrap();
+    assert!(state.closed);
+    assert!(db.resources().unwrap().counts.owner_rows > 0);
     db.release_operation(second).unwrap();
     maintain(&db);
-    assert_eq!(db.cleanup_state().unwrap(), CleanupState::Queued);
+    let state = db.state().unwrap();
+    let resources = db.resources().unwrap();
+    assert!(state.closed);
+    assert!(state.captured.is_none());
+    assert_eq!(state.base_readers, 0);
+    assert_eq!(
+        (resources.counts.owner_rows, resources.counts.reply_tickets),
+        (0, 0)
+    );
+    assert!(db.retained_kernel_mount().unwrap().is_none());
     db.close_database().unwrap();
 }
 
@@ -330,9 +358,20 @@ fn logical_close_refuses_new_captured_owners_and_keeps_existing_consumers() {
         b"sealed before close"
     );
     db.install(capture, [137; 32]).unwrap();
-    assert_eq!(db.cleanup_state().unwrap(), CleanupState::Held);
+    let state = db.state().unwrap();
+    assert!(state.closed);
+    assert!(db.resources().unwrap().counts.owner_rows > 0);
     db.release_captured_reader(reader).unwrap();
-    assert_eq!(db.cleanup_state().unwrap(), CleanupState::Queued);
+    let state = db.state().unwrap();
+    let resources = db.resources().unwrap();
+    assert!(state.closed);
+    assert!(state.captured.is_none());
+    assert_eq!(state.base_readers, 0);
+    assert_eq!(
+        (resources.counts.owner_rows, resources.counts.reply_tickets),
+        (0, 0)
+    );
+    assert!(db.retained_kernel_mount().unwrap().is_none());
     db.close_database().unwrap();
 }
 
@@ -593,7 +632,15 @@ fn a_closed_workspace_keeps_its_last_file_sweep_for_file_disposal() {
     assert_eq!(now.open.orphan_files, 0);
     assert!(now.counts.maintenance_targets > 0);
     assert!(now.counts.payload_cells > 0);
-    assert_eq!(db.cleanup_state().unwrap(), CleanupState::Queued);
+    let state = db.state().unwrap();
+    assert!(state.closed);
+    assert!(state.captured.is_none());
+    assert_eq!(state.base_readers, 0);
+    assert_eq!((now.counts.owner_rows, now.counts.reply_tickets), (0, 0));
+    assert_eq!(
+        db.kernel_mount_state(mount).unwrap(),
+        KernelMountState::Revoked
+    );
     db.close_database().unwrap();
 }
 

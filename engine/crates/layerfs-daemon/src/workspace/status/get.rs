@@ -34,7 +34,7 @@ impl Service {
         Ok(success)
     }
     pub(crate) fn status(&self, token: WorkspaceToken) -> Result<Success, Failure> {
-        let (workspace, binding, activity, epoch, published, kernel, broken, retired) = {
+        let (workspace, binding, activity, published, kernel, broken, retired) = {
             let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
             let value = match bound(&entries, token) {
                 Ok(value) => value,
@@ -48,11 +48,11 @@ impl Service {
                             token.namespace,
                             token.workspace.to_bytes(),
                         ) {
-                            Ok(layerfs_overlay::CleanupState::Gone)
+                            Ok(true)
                             | Err(layerfs_store_service::OwnerError::Overlay(
                                 layerfs_overlay::OverlayError::Stale,
                             )) => missing,
-                            Ok(_) => {
+                            Ok(false) => {
                                 Failure::Rejected(ControlCode::Busy, "Workspace cleanup pending")
                             }
                             Err(error) => Failure::Owner(error),
@@ -65,7 +65,6 @@ impl Service {
                 value.workspace.clone(),
                 value.snapshot.clone(),
                 value.activity(),
-                value.epoch,
                 value.published.clone(),
                 // Copied with the control fields: maintained counters only.
                 (self.kernel.is_some() || self.export.is_some()).then(|| value.mount_status()),
@@ -100,31 +99,21 @@ impl Service {
             ),
             Some(Ok(state)) => (
                 Some(LocalObservation {
-                    revision: state.revision,
-                    active: state.active.number(),
-                    captured: state.captured.map(|generation| generation.number()),
-                    captured_revision: state.captured_revision,
                     base_root: state.base_root,
                     dirty_inodes: state.uncommitted().0,
                     dirty_directory_entries: state.uncommitted().1,
-                    closed: state.closed,
-                    base_readers: state.base_readers,
                 }),
                 None,
             ),
             Some(Err(error)) => (None, Some(Box::new(error))),
         };
-        let local_failure = observation_failure.as_ref().map(|error| error.wire());
         Ok(Success {
             reply: Reply::Status(Box::new(WorkspaceStatus {
                 token,
                 binding,
                 activity,
-                epoch,
-                epoch_saturated: epoch == u64::MAX,
                 published,
                 local,
-                local_failure,
                 broken,
                 kernel,
             })),

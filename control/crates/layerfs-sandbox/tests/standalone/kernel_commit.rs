@@ -124,8 +124,6 @@ fn start(f: &support::Fixture, mounts: &Path) -> (Process, SocketAddr) {
         limits: DaemonLimits {
             connections: 4,
             handshake_ms: 3000,
-            idle_ttl_ms: 60_000,
-            request_deadline_ms: 60_000,
             cache_bytes: 64 * 1024,
             namespaces: 8,
             pager_kib: 1024,
@@ -314,7 +312,6 @@ fn r5_1_the_actual_daemon_commits_a_change_by_external_bash_and_a_fresh_mount_is
         other => panic!("{other:?}"),
     };
     assert_eq!(hello.phase, DaemonPhase::ControlReady);
-    assert_eq!(hello.store_sqlite, installed.manifest.daemon_sqlite);
     let branch = f.project.branch.branch.id;
 
     // Logical bind, then the kernel Attach.
@@ -332,11 +329,10 @@ fn r5_1_the_actual_daemon_commits_a_change_by_external_bash_and_a_fresh_mount_is
     assert!(mounted_at(&ready.directory));
     let mount = Path::new(&ready.directory);
     println!(
-        "{name} STARTED executable={} pid={} listen={address} phase={:?} store_sqlite={} mount={} command_identity={COMMAND}:{COMMAND}",
+        "{name} STARTED executable={} pid={} listen={address} phase={:?} mount={} command_identity={COMMAND}:{COMMAND}",
         daemon_binary::path().display(),
         process.0.id(),
         hello.phase,
-        hello.store_sqlite.as_deref().unwrap(),
         ready.directory
     );
 

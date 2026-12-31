@@ -47,13 +47,16 @@ fn serve() {
     std::io::stdin().read_line(&mut String::new()).unwrap();
     let (service, token) = (rig.harness.service.clone(), ready.token);
     thread::spawn(move || {
-        service.execute_control(&Request::Commit(CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        }))
+        service.execute_control(&Request::Commit(
+            CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        ))
     });
     assert!(hold.held(), "a write-out is held");
     syncs_below(root(&ready));

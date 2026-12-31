@@ -82,8 +82,6 @@ impl Daemon {
             limits: DaemonLimits {
                 connections: slots,
                 handshake_ms: 5_000,
-                idle_ttl_ms: 60_000,
-                request_deadline_ms: 60_000,
                 cache_bytes: 1024 * 1024,
                 namespaces: 8,
                 pager_kib: 1024,

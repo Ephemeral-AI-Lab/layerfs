@@ -6,6 +6,7 @@ use layerfs_fuse::{
 };
 use layerfs_overlay::KernelMount;
 use layerfs_protocol::daemon::{MountReceipt, MountWork, ReadyMount, WorkspaceToken};
+use layerfs_protocol::provision::daemon_setup::KernelRoute;
 use std::fmt;
 
 /// Kernel serving for every mount of this daemon; each mount has its own receive loops.
@@ -65,7 +66,6 @@ pub(crate) fn work(facts: &SessionFacts) -> MountWork {
         loops_exited: count(exited),
         loops_joined: count(joined),
         active: narrow(lane.active),
-        retained: narrow(lane.retained),
         completed: lane.completed,
         served: facts.opcodes.served,
         inline: facts.opcodes.inline,
@@ -79,6 +79,7 @@ pub(super) fn ready(
     token: WorkspaceToken,
     directory: String,
     session: &KernelSession,
+    mounting: layerfs_fuse::mount::Mounting,
 ) -> Option<ReadyMount> {
     let negotiation = session.negotiation()?;
     let entry = session.entry()?;
@@ -88,6 +89,10 @@ pub(super) fn ready(
         token,
         directory,
         receipt: MountReceipt {
+            route: match mounting {
+                layerfs_fuse::mount::Mounting::Direct => KernelRoute::Fuse,
+                layerfs_fuse::mount::Mounting::User => KernelRoute::FuseUser,
+            },
             mount: facts.mount.owner_id(),
             root: facts.mount.root_serial(),
             mount_id: entry.id,

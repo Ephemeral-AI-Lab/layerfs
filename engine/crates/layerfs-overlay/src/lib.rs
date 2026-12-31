@@ -14,7 +14,6 @@ mod namespace;
 mod open;
 mod payload;
 pub(crate) mod reclaim;
-pub(crate) use backing::close;
 pub(crate) use backing::connection as db;
 pub(crate) use contract::error;
 pub(crate) use namespace::compound;
@@ -31,7 +30,6 @@ pub(crate) use contract::types;
 pub use backing::accounting::{Resources, StoredCounts};
 pub use backing::physical::{AllocationState, AllocationWork, ClosedFile};
 pub use backing::startup::{Creation, CreationWork};
-pub use close::CleanupState;
 pub use compound::SourceRows;
 pub use contract::custody::{CapturedReader, OpenFile, OperationOwner};
 pub use contract::kernel::{

@@ -10,8 +10,8 @@ use crate::mounted;
 use crate::rig;
 use layerfs_daemon::workspace::Failure;
 use layerfs_protocol::daemon::{
-    AbortDisposition, Activity, CommitControl, CommitKnowledge, ControlCode, DetachDisposition,
-    ForcedOutcome, MountPhase, MountWork, Reply, Request, WorkspaceToken,
+    AbortDisposition, Activity, CommitControl, CommitKnowledge, ControlCode, ForceUnmounted,
+    MountWork, Reply, Request, WorkspaceToken,
 };
 use mounted::{mount_entry, Harness, COMMAND};
 use rig::{bash_in, passed, root, Rig};
@@ -336,12 +336,12 @@ fn quiet(rig: &Rig, token: WorkspaceToken) {
     });
 }
 /// One forced terminal unmount, attempted once.
-fn force(harness: &Harness, token: WorkspaceToken) -> ForcedOutcome {
+fn force(harness: &Harness, token: WorkspaceToken) -> ForceUnmounted {
     match harness.try_unmount(token) {
         Ok(done) => match &done.reply {
             Reply::ForceUnmounted(closed) => {
                 assert_eq!(closed.token, token);
-                closed.outcome.clone()
+                closed.as_ref().clone()
             }
             other => panic!("forced unmount replied {other:?}"),
         },
@@ -379,6 +379,7 @@ fn held_reference(name: &'static str, label: &str, mode: &str) {
     let before = rig.harness.status(token);
     assert_eq!(before.activity, Activity::Idle);
     let service = &rig.harness.service;
+    let generation = mounted::doctor_generation(service).expect("the doctor's generation");
     assert!(matches!(
         service.execute_control(&Request::ReleaseUnattached(token)),
         Err(Failure::Kernel(error)) if error.code == ControlCode::Busy
@@ -387,22 +388,36 @@ fn held_reference(name: &'static str, label: &str, mode: &str) {
         service.execute_control(&Request::DetachRevoked(token, 0)),
         Err(Failure::Rejected(ControlCode::Invalid, _))
     ));
-    assert_eq!(rig.harness.status(token).epoch, before.epoch);
+    // Both refusals changed nothing: the same four Status facts, and the
+    // same doctor generation, so no entry's control epoch moved either.
+    let after = rig.harness.status(token);
+    assert_eq!(
+        (
+            after.activity,
+            &after.binding,
+            &after.published,
+            &after.broken
+        ),
+        (
+            before.activity,
+            &before.binding,
+            &before.published,
+            &before.broken
+        )
+    );
+    assert_eq!(mounted::doctor_generation(service), Some(generation));
     println!(
-        "{name} before: holder_pid={pid} holds={mode} holder_call={served:?} abort_bound={} minor={} own_connection={} phase={:?} epoch={}",
+        "{name} before: holder_pid={pid} holds={mode} holder_call={served:?} abort_bound={} minor={} own_connection={} mounted={:?}",
         ready.receipt.abort_bound,
         connection.minor,
         connection.exists(),
-        before.kernel.as_ref().unwrap().phase,
-        before.epoch
+        before.kernel.as_ref().unwrap().mounted
     );
 
     let outcome = force(&rig.harness, token);
     checks.that(
-        outcome.facts.abort == AbortDisposition::Written
-            && outcome.facts.detach == DetachDisposition::Detached
-            && outcome.facts.commit == CommitKnowledge::Absent,
-        || format!("{name}: unexpected forced facts: {:?}", outcome.facts),
+        outcome.abort == AbortDisposition::Written && outcome.commit == CommitKnowledge::Absent,
+        || format!("{name}: unexpected forced facts: {:?}", outcome),
     );
     // The mount is immediately gone from `/proc/self/mountinfo` and routing,
     // even while the external holder is still running.
@@ -445,9 +460,8 @@ fn held_reference(name: &'static str, label: &str, mode: &str) {
         .join(format!("{}.sqlite", token.namespace));
     within("overlay file released", || !overlay.exists());
     println!(
-        "{name} after_force: abort={:?} detach={:?} mount_row=None holder_alive={alive} holder_call={refused:?} holder_exit={:?} {signals:?}",
-        outcome.facts.abort,
-        outcome.facts.detach,
+        "{name} after_force: abort={:?} mount_row=None holder_alive={alive} holder_call={refused:?} holder_exit={:?} {signals:?}",
+        outcome.abort,
         exit.code(),
     );
     if mode == "mapping" {
@@ -515,8 +529,7 @@ fn mount_cycle_50_rounds_leaves_no_thread_leak() {
         let file_path = Path::new(&dir).join("probe.txt");
         fs::write(&file_path, b"x").unwrap();
         let held = (round % 2 != 0).then(|| fs::File::open(&file_path).unwrap());
-        let outcome = force(&rig.harness, ready.token);
-        assert_eq!(outcome.facts.detach, DetachDisposition::Detached);
+        let _outcome = force(&rig.harness, ready.token);
         assert!(
             mount_entry(&dir).is_none(),
             "round {round} left mount row at {dir}"
@@ -630,15 +643,16 @@ fn still_mounted_marks_aborted_session_broken_and_allows_force_retry() {
             Reply::Status(st) => Some(st),
             _ => None,
         });
-    let commit_after = harness
-        .service
-        .execute_control(&Request::Commit(CommitControl {
+    let commit_after = harness.service.execute_control(&Request::Commit(
+        CommitControl {
             caller: None,
             token,
             force: false,
             message: None,
             expected: None,
-        }));
+        },
+        None,
+    ));
     assert!(harness.service.operation(token).is_err());
     let retry_ticket = revoke();
     assert_ne!(first_ticket, retry_ticket);
@@ -741,11 +755,9 @@ fn fp22_a_reference_in_a_never_holds_b_and_force_on_a_signals_no_process() {
 
     let b_before = work(&rig, b.token);
     let outcome = force(&rig.harness, a.token);
-    checks.that(
-        outcome.facts.abort == AbortDisposition::Written
-            && outcome.facts.detach == DetachDisposition::Detached,
-        || format!("{name}: A forced facts: {:?}", outcome.facts),
-    );
+    checks.that(outcome.abort == AbortDisposition::Written, || {
+        format!("{name}: A forced facts: {:?}", outcome)
+    });
     let alive = holder.alive();
     let refused = holder.ask("probe");
     checks.that(
@@ -772,13 +784,13 @@ fn fp22_a_reference_in_a_never_holds_b_and_force_on_a_signals_no_process() {
             .is_some_and(|(status, output)| status.success() && output == b"b\nafter\n")
             && b_after.completed > b_before.completed
             && b_after.terminal == 0
-            && b_status.kernel.as_ref().map(|kernel| kernel.phase) == Some(MountPhase::Ready)
+            && b_status.kernel.as_ref().map(|kernel| kernel.mounted) == Some(true)
             && row(&b.directory).as_deref() == Some(b_row.as_str())
             && on_b.exists(),
         || {
             format!(
                 "{name}: B after Force on A: write {wrote:?}, {b_before:?} -> {b_after:?}, phase {:?}",
-                b_status.kernel.as_ref().map(|kernel| kernel.phase)
+                b_status.kernel.as_ref().map(|kernel| kernel.mounted)
             )
         },
     );

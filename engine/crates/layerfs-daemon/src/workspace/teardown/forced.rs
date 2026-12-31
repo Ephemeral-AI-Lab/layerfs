@@ -7,18 +7,13 @@ use super::super::{
     Failure, Service, Success,
 };
 #[cfg(target_os = "linux")]
-use super::{
-    super::fuse::dispatcher::work,
-    kernel_detach::{abort_disposition, still_mounted_refusal},
-};
+use super::kernel_detach::{abort_disposition, still_mounted_refusal};
 #[cfg(target_os = "linux")]
 use crate::store::BoundWorkspace;
 use crate::workspace::registry::Work;
 #[cfg(target_os = "linux")]
-use layerfs_fuse::session::{KernelSession, SessionFacts};
+use layerfs_fuse::session::KernelSession;
 use layerfs_protocol::daemon::{CommitKnowledge, ControlCode, WorkspaceToken};
-#[cfg(target_os = "linux")]
-use layerfs_protocol::daemon::{DetachDisposition, ForcedFacts};
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
 
@@ -236,7 +231,6 @@ impl Service {
         commit: CommitKnowledge,
     ) -> Result<Success, Failure> {
         let mount = session.mount();
-        let observer = session.observer();
         let mut drained = match session.force_unmount() {
             Ok(drained) => drained,
             Err(still_mounted) => {
@@ -253,26 +247,15 @@ impl Service {
                 return Err(still_mounted_refusal(detail));
             }
         };
-        let facts = ForcedFacts {
-            abort: abort_disposition(drained.forced.and_then(|forced| forced.abort)),
-            detach: DetachDisposition::Detached,
-            commit,
-            fenced: drained.forced.map_or(0, |forced| forced.terminal_replies),
-        };
+        let abort = abort_disposition(drained.forced.abort);
         let pending_drain = drained.pending.is_some();
-        // The mount is released, so its last counters come from the receipt.
-        let work = work(&SessionFacts {
-            work: Ok(drained.work),
-            opcodes: drained.opcodes,
-            ..observer.facts()
-        });
-        let pending = Success::detached(token, &facts, work);
+        let pending = Success::detached(token, abort, &commit);
         self.after_detach(token, inline && !pending_drain, pending, move |service| {
             if let Some(pending) = drained.pending.take() {
                 pending.finish();
             }
             service.revoke_kernel(&workspace, mount)?;
-            service.close_forced(token, &workspace, Some(drained), facts, work)
+            service.close_forced(token, &workspace, Some(drained), abort, commit)
         })
     }
 }

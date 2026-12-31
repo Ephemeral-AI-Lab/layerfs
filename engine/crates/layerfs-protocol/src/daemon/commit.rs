@@ -7,16 +7,14 @@
 //! boundaries, and omitted conflicts or hunks, or clipped hunk text, set
 //! `truncated`.
 use crate::{
-    daemon::history::{
-        boolean, head, node, outcome, put_head, put_node, put_outcome, put_token, token,
-    },
+    daemon::history::{boolean, head, node, put_head, put_node, put_token, token},
     daemon::WorkspaceToken,
     provision::install::ControlError,
     wire::{Reader, Writer, LIMIT},
 };
 use layerfs_content::merge::{Conflict, ConflictKind, Hunk, LwwDecision};
 pub use layerfs_history::MAXIMUM_CALLER_BYTES;
-use layerfs_history::{CommitId, CommitOutcome, NodeId, MAXIMUM_MESSAGE_BYTES};
+use layerfs_history::{CommitId, NodeId, MAXIMUM_MESSAGE_BYTES};
 
 /// Whether `caller` may be a Commit caller (#1104): 1 to
 /// [`MAXIMUM_CALLER_BYTES`] bytes with no control character, the rule
@@ -49,11 +47,9 @@ pub struct CommitControl {
     pub expected: Option<NodeId>,
 }
 
-/// A Commit published after merging with a moved head.
+/// The merge a Commit made with a moved head before it published.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MergedCommit {
-    /// The publication.
-    pub outcome: CommitOutcome,
     /// Head the Workspace was bound to.
     pub from: Option<CommitId>,
     /// Head it merged with.
@@ -190,7 +186,6 @@ fn clip(value: &str) -> String {
 }
 
 pub(crate) fn put_merged(out: &mut Writer, value: &MergedCommit) -> Result<(), ControlError> {
-    put_outcome(out, &value.outcome)?;
     put_head(out, value.from)?;
     put_head(out, value.head)?;
     put_lww(out, &value.lww).map(|_| ())
@@ -198,7 +193,6 @@ pub(crate) fn put_merged(out: &mut Writer, value: &MergedCommit) -> Result<(), C
 
 pub(crate) fn merged(input: &mut Reader<'_>) -> Result<MergedCommit, ControlError> {
     Ok(MergedCommit {
-        outcome: outcome(input)?,
         from: head(input)?,
         head: head(input)?,
         lww: lww(input)?,

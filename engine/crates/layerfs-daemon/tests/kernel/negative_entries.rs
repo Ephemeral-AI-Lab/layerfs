@@ -59,7 +59,14 @@ fn a_name_another_workspace_added_shows_after_the_merged_install() {
     );
     let done = rig.commit(a.token).expect("A commits");
     assert!(
-        matches!(done.reply, Reply::MergeCommitted(_)),
+        matches!(
+            done.reply,
+            Reply::Committed {
+                merged: Some(_),
+                folded: false,
+                ..
+            }
+        ),
         "A's Commit merges: {:?}",
         done.reply
     );

@@ -1,5 +1,5 @@
 //! The Status record keeps its bytes within one control protocol version
-//! (`LFSA\x04`, caller-identified Commit requests, #470). A CLI and a
+//! (`LFSA\x05`, caller-identified Commit requests, #470). A CLI and a
 //! Sandbox daemon of different builds meet whenever a home switches runtime
 //! while Sandboxes run: a field added in the middle of this record made
 //! every Status exchange with an older daemon unreadable (RF re-check N-A).
@@ -34,26 +34,11 @@ fn status(local: bool) -> WorkspaceStatus {
             profile: layerfs_content::filesystem::profile_id(),
         },
         activity: Activity::Committing,
-        epoch: 19,
-        epoch_saturated: false,
         published: None,
         local: local.then_some(LocalObservation {
-            revision: 8,
-            active: 3,
-            captured: Some(2),
-            captured_revision: None,
             base_root: root.to_bytes(),
             dirty_inodes: 11,
             dirty_directory_entries: 2,
-            closed: false,
-            base_readers: 1,
-        }),
-        local_failure: (!local).then(|| ControlRefusal {
-            code: ControlCode::Failed,
-            phase: "observe".into(),
-            moved: None,
-            published: None,
-            detail: "engine row".into(),
         }),
         broken: None,
         kernel: None,
@@ -71,25 +56,26 @@ fn the_status_record_keeps_its_bytes_within_the_protocol_version() {
     let observed = [
         frozen(Reply::Status(Box::new(status(true)))),
         frozen(Reply::Status(Box::new(status(false)))),
-        // Located carries the same record under its own tag
+        // Located carries the same record under its own tag (11)
         frozen(Reply::Located(Box::new(status(true)))),
     ];
     let expected = FROZEN.map(|(digest, len)| (digest.to_owned(), len));
     assert_eq!(observed, expected, "the Status record's layout moved");
 }
 
-/// Observed with a local observation, with an engine refusal, and Located.
+/// Observed with a local observation, without one (an engine refusal), and
+/// Located, which shares the Status codec since #469.
 const FROZEN: [(&str, usize); 3] = [
     (
-        "a15068b54f15543f80b1d666971154812c50cbb095610842cb336c8e8b83ce81",
-        420,
+        "763fb5576ae5d40e6f57eb5b54b85be946fb1b39588cb79e02104aed5e6a3851",
+        377,
     ),
     (
-        "680beb01a3162f49afbca431ded4af71767f1905b508900a309474e2fe7a820f",
-        361,
+        "43d4ef6ffe0bdcb2ce1318319bc97c080c8e500c9e2ae686d1fe73d11413612b",
+        329,
     ),
     (
-        "af9bffc4b9ee8b915c73fd2ae4d2128f5860ae32fd6b47a574596ec2906373f4",
-        421,
+        "f1c864835a65f1b19c3d093c1d017f26eaac28e40689d95e6860de8edea307c7",
+        377,
     ),
 ];

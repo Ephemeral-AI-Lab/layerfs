@@ -43,7 +43,8 @@ fn registry_observation_is_complete_read_only_and_detects_membership_changes() {
     let bound = service
         .execute_control(&Request::Mount {
             workspace: WorkspaceId::from_authority([7; 32]).unwrap(),
-            branch: fixture.host.branch,
+            target: layerfs_protocol::daemon::BindTarget::Id(fixture.host.branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
         })
         .unwrap();
     let Reply::Bound { token, .. } = bound.reply else {
@@ -109,7 +110,8 @@ fn registry_observation_is_complete_read_only_and_detects_membership_changes() {
         let bound = service
             .execute_control(&Request::Mount {
                 workspace: second,
-                branch,
+                target: layerfs_protocol::daemon::BindTarget::Id(branch),
+                place: layerfs_protocol::daemon::MountPlace::default(),
             })
             .unwrap();
         let Reply::Bound { token, .. } = bound.reply else {

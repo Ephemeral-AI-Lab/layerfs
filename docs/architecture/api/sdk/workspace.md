@@ -229,7 +229,7 @@ mount always runs in the caller's process (`Executor::Local`) on this host's
 machine, whose `--workspaces` (`machine update <host machine> --workspaces K`) sets the daemons' K. It mounts at
 `<home>/sandbox/host/workspaces/<name>`, or at `--path P`, which must be an
 existing empty directory the caller owns: checked (and resolved to its real
-path) before any effect and sent as `Request::AttachWith`'s `target`; the
+path) before any effect and sent as `Request::Attach`'s `target`; the
 daemon neither makes nor removes it, and the Workspace's record keeps the
 path. A host daemon is started with `DaemonSetup::idle_exit` (60 s, the
 guard `sandbox/.host.lock`, which placement and the mount hold): with
@@ -267,10 +267,9 @@ notice). It is refused `InvalidInput` without `--host` and `Unsupported`
 on macOS, each before any effect; a daemon that does not serve the
 `fuse-user` route refuses it `Unsupported` too. The worker frame carries
 `allow_other` only when true, and the daemon client then sends
-`Request::AttachWith { allow_other: true }` (record kind 24, or 25 with a
-target); a default mount sends exactly what it sent before. A daemon of an
-earlier build cannot read kinds 24 and 25: it closes the connection and
-mounts nothing. This CLI never sends them to one: a host mount uses a daemon
+`Request::Attach { allow_other: true }` (flag bit 3). A daemon of an
+earlier build cannot read this build's control records at all (`LFSC\x04`):
+it answers the version refusal and mounts nothing. This CLI never sends them to one: a host mount uses a daemon
 of this build (below), and a Sandbox mount refuses `--allow-other` first.
 Nothing records it: the mount's options (`/proc/self/mountinfo`) show it.
 
@@ -318,8 +317,7 @@ is reported to the writer and can refuse the next Commit. Unmount can
 discard cached writes even after a write-out failure. A merged Commit that changes a file the
 kernel still references is refused `Busy`. The worker frame carries
 `writeback` only when true; the daemon client then sends
-`Request::AttachWith { token, writeback: true }` instead of
-`Request::Attach`. Later calls read `writeback` from the daemon's Ready or
+`Request::Attach { writeback: true, .. }`. Later calls read `writeback` from the daemon's Ready or
 Status receipt (`selected` bit `1 << 16`); the Workspace's record does not
 store it. The daemon refuses it `Unsupported` where it serves Workspaces
 over NFS (macOS `macos-host`) or the kernel does not offer the capability,
@@ -873,8 +871,9 @@ Source: [`workspace.doctor`](../../../../api/crates/layerfs-api/src/families/wor
 - [Errors and events](../calls/errors-and-events.md).
 
 A confirmed writeback publication whose local install was refused can finish
-by folding the capture back in the original call. The daemon returns Folded
-(tag 26) or MergeFolded (tag 27), retaining merge decisions. Workspace Commit
+by folding the capture back in the original call. The daemon returns
+`Committed { folded: true }`, with `merged` retaining merge decisions when it
+merged. Workspace Commit
 returns its ordinary publication result and a `warning` that the local base
 did not advance. Unknown publication never takes this path.
 

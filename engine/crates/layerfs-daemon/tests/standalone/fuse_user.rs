@@ -134,8 +134,6 @@ fn prepared(label: &str, command: (u32, u32)) -> (PathBuf, DaemonSetup) {
         limits: DaemonLimits {
             connections: 8,
             handshake_ms: 10_000,
-            idle_ttl_ms: 60_000,
-            request_deadline_ms: 60_000,
             cache_bytes: 8 * 1024 * 1024,
             namespaces: 16,
             pager_kib: 1024,
@@ -248,7 +246,8 @@ impl Control {
     fn bind(&mut self, tag: u8) -> WorkspaceToken {
         match self.call(Request::Mount {
             workspace: WorkspaceId::from_authority([tag; 32]).unwrap(),
-            branch: BranchId::from_authority([55; 16]),
+            target: layerfs_protocol::daemon::BindTarget::Id(BranchId::from_authority([55; 16])),
+            place: layerfs_protocol::daemon::MountPlace::default(),
         }) {
             Reply::Bound { token, .. } => token,
             other => panic!("{other:?}"),
@@ -261,7 +260,7 @@ impl Control {
         name: Option<&str>,
         target: Option<&Path>,
     ) -> Reply {
-        self.call(Request::AttachWith {
+        self.call(Request::Attach {
             token,
             writeback,
             name: name.map(str::to_owned),
@@ -288,7 +287,7 @@ impl Control {
                 assert!(row(point).is_none(), "failed attach left a mount");
                 assert_eq!(
                     self.call(Request::ReleaseUnattached(token)),
-                    Reply::Unmounted(token)
+                    Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
                 );
                 eprintln!("NOT_RUN: serving requires a writable abort control: {refusal:?}");
                 None
@@ -297,14 +296,21 @@ impl Control {
         }
     }
     fn commit(&mut self, token: WorkspaceToken) {
-        match self.call(Request::Commit(CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: Some("host mode".into()),
-            expected: None,
-        })) {
-            Reply::Committed(_) => {}
+        match self.call(Request::Commit(
+            CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: Some("host mode".into()),
+                expected: None,
+            },
+            None,
+        )) {
+            Reply::Committed {
+                merged: None,
+                folded: false,
+                ..
+            } => {}
             other => panic!("{other:?}"),
         }
     }
@@ -522,7 +528,7 @@ fn a_user_daemon_shares_its_mount_only_when_asked_and_allowed() {
     let token = control.bind(5);
     let allowed = layerfs_os::share::allows_other_here().unwrap();
     let point = fs::canonicalize(&target).unwrap();
-    let shared = control.call(Request::AttachWith {
+    let shared = control.call(Request::Attach {
         token,
         writeback: false,
         name: Some("shared".into()),
@@ -666,7 +672,7 @@ fn helper_refusal(label: &str, script: &str, expected: &[&str]) {
     assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
     assert_eq!(
         control.call(Request::ReleaseUnattached(token)),
-        Reply::Unmounted(token)
+        Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
     );
     deadline_ok(started);
 }

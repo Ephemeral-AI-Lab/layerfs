@@ -131,7 +131,8 @@ fn bound(operator: &mut Connection) -> WorkspaceToken {
         operator,
         Request::Mount {
             workspace: WorkspaceId::from_authority([93; 32]).unwrap(),
-            branch: BranchId::from_authority([55; 16]),
+            target: layerfs_protocol::daemon::BindTarget::Id(BranchId::from_authority([55; 16])),
+            place: layerfs_protocol::daemon::MountPlace::default(),
         },
     ) {
         Reply::Bound { token, .. } => token,
@@ -143,7 +144,7 @@ fn bound(operator: &mut Connection) -> WorkspaceToken {
 /// writes a change that is never committed: the mount directory.
 #[cfg(target_os = "macos")]
 fn mount(operator: &mut Connection, token: WorkspaceToken) -> Option<PathBuf> {
-    match answer(operator, Request::Attach(token)) {
+    match answer(operator, Request::attach(token)) {
         Reply::Ready(ready) => {
             let directory = PathBuf::from(&ready.directory);
             fs::write(directory.join("uncommitted.txt"), UNCOMMITTED).unwrap();

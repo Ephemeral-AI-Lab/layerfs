@@ -19,9 +19,7 @@ use layerfs_daemon::{
     workspace::{Failure, Success},
 };
 use layerfs_history::{BranchId, WorkspaceId};
-use layerfs_protocol::daemon::{
-    Call, ControlCode, MountPhase, ReadyMount, Reply, Request, WorkspaceToken,
-};
+use layerfs_protocol::daemon::{Call, ControlCode, ReadyMount, Reply, Request, WorkspaceToken};
 use layerfs_sandbox::internal::Control;
 use layerfs_sandbox::OperationCause;
 use mounted::{until, Harness};
@@ -190,7 +188,8 @@ fn lost_bind_and_attach_acknowledgements_are_located_without_replay() {
         &h,
         Request::Mount {
             workspace,
-            branch: h.branch,
+            target: layerfs_protocol::daemon::BindTarget::Id(h.branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
         },
     )
     .unwrap()
@@ -201,16 +200,16 @@ fn lost_bind_and_attach_acknowledgements_are_located_without_replay() {
     };
     let located = api.locate(workspace).unwrap();
     assert_eq!(located.token, bound);
-    assert_eq!(located.kernel.unwrap().phase, MountPhase::Unattached);
+    assert!(!located.kernel.unwrap().mounted);
     // Observation replayed nothing, and a guessed re-bind is refused.
     assert_eq!(refusal(api.bind(workspace, h.branch)).0, ControlCode::Busy);
     // The daemon attached; the caller never learned the mount directory.
-    let ready: ReadyMount = match lost(&h, Request::Attach(bound)).unwrap().reply {
+    let ready: ReadyMount = match lost(&h, Request::attach(bound)).unwrap().reply {
         Reply::Ready(ready) => *ready,
         other => panic!("{other:?}"),
     };
     let located = api.locate(workspace).unwrap().kernel.unwrap();
-    assert_eq!(located.phase, MountPhase::Ready);
+    assert!(located.mounted);
     assert_eq!(located.ready.as_ref(), Some(&ready));
     let root = PathBuf::from(&located.ready.unwrap().directory);
     whole_root(&root);
@@ -252,7 +251,7 @@ fn lost_bind_and_attach_acknowledgements_are_located_without_replay() {
         (ControlCode::Failed, "attach:mount".into())
     );
     let located = api.locate(next.workspace).unwrap();
-    assert_eq!(located.kernel.unwrap().phase, MountPhase::Unattached);
+    assert!(!located.kernel.unwrap().mounted);
     fs::remove_dir(&occupied).unwrap();
     until("failed attach owner retired", || {
         h.engine(next).maintenance_targets == 0
@@ -336,7 +335,7 @@ fn fresh_mounts_repeat_and_one_mount_sustains_uncached_work() {
         after.completed - before.completed >= (2 * ROUNDS * 10) as u64,
         "{before:?} {after:?}"
     );
-    assert_eq!((after.retained, after.terminal), (0, 0));
+    assert_eq!(after.terminal, 0);
     assert_eq!(
         (after.loops_entered, after.loops_exited),
         (layerfs_fuse::RECEIVE_SLOTS as u16, 0),

@@ -49,38 +49,47 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
     let commands = [
         Request::Mount {
             workspace: token.workspace,
-            branch: binding.branch.id,
+            target: layerfs_protocol::daemon::BindTarget::Id(binding.branch.id),
+            place: layerfs_protocol::daemon::MountPlace::default(),
         },
         // #64: names travel as given, an invalid one too
-        Request::MountNamed {
+        Request::Mount {
             workspace: token.workspace,
-            project: "project".into(),
-            branch: "Not A Name".into(),
+            target: layerfs_protocol::daemon::BindTarget::Named {
+                project: "project".into(),
+                branch: "Not A Name".into(),
+            },
+            place: layerfs_protocol::daemon::MountPlace::default(),
         },
         // #G4: a mount that knows where it runs travels with both names,
         // and the Sandbox generation its record named
-        Request::MountPlaced {
+        Request::Mount {
             workspace: token.workspace,
-            branch: binding.branch.id,
+            target: layerfs_protocol::daemon::BindTarget::Id(binding.branch.id),
             place: MountPlace::new(Some("sbx-1"), Some("docker"))
                 .with_generation(Some("p1:sandbox:10:aa"))
                 .with_machine_incarnation(Some("p1:worker:10:cc")),
         },
         // a name the caller knows alone still travels exactly
-        Request::MountNamedPlaced {
+        Request::Mount {
             workspace: token.workspace,
-            project: "project".into(),
-            branch: "work".into(),
+            target: layerfs_protocol::daemon::BindTarget::Named {
+                project: "project".into(),
+                branch: "work".into(),
+            },
             place: MountPlace::new(None, Some("machine-1")),
         },
-        Request::Commit(CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: Some("agent".into()),
-            expected: None,
-        }),
-        Request::CommitAttempt(
+        Request::Commit(
+            CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: Some("agent".into()),
+                expected: None,
+            },
+            None,
+        ),
+        Request::Commit(
             CommitControl {
                 caller: Some("builder".into()),
                 token,
@@ -88,30 +97,33 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
                 message: Some("agent".into()),
                 expected: None,
             },
-            layerfs_history::CommitAttempt::from_bytes([0x3b; 16]),
+            Some(layerfs_history::CommitAttempt::from_bytes([0x3b; 16])),
         ),
         Request::Status(token),
         Request::RevokeForUnmount(token),
-        Request::Attach(token),
-        Request::AttachNamed {
+        Request::attach(token),
+        Request::Attach {
             token,
-            name: "feature-login".into(),
+            writeback: false,
+            name: Some("feature-login".into()),
+            target: None,
+            allow_other: false,
         },
-        Request::AttachWith {
+        Request::Attach {
             token,
             writeback: true,
             name: None,
             target: None,
             allow_other: false,
         },
-        Request::AttachWith {
+        Request::Attach {
             token,
             writeback: false,
             name: None,
             target: None,
             allow_other: false,
         },
-        Request::AttachWith {
+        Request::Attach {
             token,
             writeback: true,
             name: Some("feature-login".into()),
@@ -119,7 +131,7 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
             allow_other: false,
         },
         // host mode `--path`: an explicit mount point travels exactly
-        Request::AttachWith {
+        Request::Attach {
             token,
             writeback: false,
             name: Some("feature-login".into()),
@@ -127,14 +139,14 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
             allow_other: false,
         },
         // host mode `--allow-other` (#1207), with and without a target
-        Request::AttachWith {
+        Request::Attach {
             token,
             writeback: false,
             name: Some("feature-login".into()),
             target: None,
             allow_other: true,
         },
-        Request::AttachWith {
+        Request::Attach {
             token,
             writeback: true,
             name: Some("feature-login".into()),
@@ -181,11 +193,14 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
         &"a".repeat(64),
     ] {
         for request in [
-            Request::AttachNamed {
+            Request::Attach {
                 token,
-                name: name.into(),
+                writeback: false,
+                name: Some(name.into()),
+                target: None,
+                allow_other: false,
             },
-            Request::AttachWith {
+            Request::Attach {
                 token,
                 writeback: true,
                 name: Some(name.into()),
@@ -206,7 +221,7 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
     {
         let call = Call {
             id: 1,
-            request: Request::AttachWith {
+            request: Request::Attach {
                 token,
                 writeback: false,
                 name: None,
@@ -218,10 +233,11 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
     }
     assert_eq!(checked_mount_target("/a/b"), Ok("/a/b"));
 }
-/// Without a target the attach record keeps the bytes it had before the
-/// field existed; with one it is a separate kind.
+/// Every attach is one record kind (9): a flags byte after the token says
+/// which of writeback, a name, a target and `allow_other` it carries, and
+/// the retired kinds 18 and 22 to 25 are refused (#469).
 #[test]
-fn an_attach_without_a_target_keeps_its_original_record() {
+fn every_attach_is_one_record_whose_flags_name_its_options() {
     let token = WorkspaceToken {
         workspace: WorkspaceId::from_authority([5; 32]).unwrap(),
         namespace: 9,
@@ -229,7 +245,7 @@ fn an_attach_without_a_target_keeps_its_original_record() {
     let attach = |target: Option<String>, allow_other: bool| {
         Call {
             id: 7,
-            request: Request::AttachWith {
+            request: Request::Attach {
                 token,
                 writeback: true,
                 name: None,
@@ -244,22 +260,22 @@ fn an_attach_without_a_target_keeps_its_original_record() {
     let without = plain(None);
     let with = plain(Some("/mnt/work".into()));
     let kind = 5 + 8;
-    assert_eq!(without[kind], 22);
-    assert_eq!(with[kind], 23);
-    assert_eq!(with[..kind], without[..kind]);
-    assert_eq!(with[kind + 1..without.len()], without[kind + 1..]);
-    // `allow_other` (#1207) is its own pair of kinds and changes no other
-    // byte, so a mount without it sends what it always sent
+    let flags = kind + 1 + 32 + 8;
+    assert_eq!((without[kind], with[kind]), (9, 9));
+    assert_eq!(without[flags], 0b0001);
+    assert_eq!(with[flags], 0b0101);
+    assert_eq!(with[..flags], without[..flags]);
+    assert_eq!(without.len(), flags + 1);
+    // `allow_other` (#1207) is its own flag and changes no other byte.
     let shared = attach(None, true);
     let shared_at = attach(Some("/mnt/work".into()), true);
-    assert_eq!(shared[kind], 24);
-    assert_eq!(shared_at[kind], 25);
-    assert_eq!(shared[..kind], without[..kind]);
-    assert_eq!(shared[kind + 1..], without[kind + 1..]);
-    assert_eq!(shared_at[kind + 1..], with[kind + 1..]);
+    assert_eq!(shared[flags], 0b1001);
+    assert_eq!(shared_at[flags], 0b1101);
+    assert_eq!(shared[..flags], without[..flags]);
+    assert_eq!(shared_at[flags + 1..], with[flags + 1..]);
     for (bytes, target) in [(&shared, None), (&shared_at, Some("/mnt/work"))] {
         match Call::decode(bytes).unwrap().request {
-            Request::AttachWith {
+            Request::Attach {
                 allow_other,
                 target: decoded,
                 ..
@@ -269,6 +285,15 @@ fn an_attach_without_a_target_keeps_its_original_record() {
             }
             other => panic!("{other:?}"),
         }
+    }
+    // An unknown flag bit and the retired kinds are refused.
+    let mut unknown = without.clone();
+    unknown[flags] |= 0b1_0000;
+    assert_eq!(Call::decode(&unknown).unwrap_err().0, "attach flags");
+    for retired in [18, 22, 23, 24, 25] {
+        let mut old = without.clone();
+        old[kind] = retired;
+        assert_eq!(Call::decode(&old).unwrap_err().0, "control operation");
     }
 }
 #[test]
@@ -284,39 +309,50 @@ fn replies_preserve_scoped_status_conflict_and_known_publication() {
             token,
             binding: binding.clone(),
         },
-        Reply::Committed(outcome.clone()),
-        Reply::Folded(outcome.clone()),
-        Reply::MergeFolded(Box::new(layerfs_protocol::daemon::MergedCommit {
+        Reply::Committed {
             outcome: outcome.clone(),
-            from: None,
-            head: binding.branch.head_commit,
-            lww: Vec::new(),
-        })),
+            merged: None,
+            folded: false,
+        },
+        Reply::Committed {
+            outcome: outcome.clone(),
+            merged: None,
+            folded: true,
+        },
+        Reply::Committed {
+            outcome: outcome.clone(),
+            merged: Some(Box::new(layerfs_protocol::daemon::MergedCommit {
+                from: None,
+                head: binding.branch.head_commit,
+                lww: Vec::new(),
+            })),
+            folded: true,
+        },
+        Reply::Committed {
+            outcome: outcome.clone(),
+            merged: Some(Box::new(layerfs_protocol::daemon::MergedCommit {
+                from: binding.branch.head_commit,
+                head: None,
+                lww: Vec::new(),
+            })),
+            folded: false,
+        },
         Reply::Status(Box::new(WorkspaceStatus {
             token,
             binding: binding.clone(),
             activity: Activity::LocalFailure,
-            epoch: 19,
-            epoch_saturated: false,
             published: Some(outcome.clone()),
             local: Some(LocalObservation {
-                revision: 8,
-                active: 3,
-                captured: Some(2),
-                captured_revision: Some(7),
                 base_root: binding.effective_root.to_bytes(),
                 dirty_inodes: 11,
                 dirty_directory_entries: 2,
-                closed: false,
-                base_readers: 1,
             }),
-            local_failure: None,
             broken: Some("database disk image is malformed".into()),
             kernel: None,
         })),
-        Reply::Unmounted(token),
-        Reply::UnmountedWithCommit(token, CommitKnowledge::Unknown),
-        Reply::UnmountedWithCommit(token, CommitKnowledge::Published(Box::new(outcome.clone()))),
+        Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent),
+        Reply::Unmounted(token, CommitKnowledge::Unknown),
+        Reply::Unmounted(token, CommitKnowledge::Published(Box::new(outcome.clone()))),
         Reply::Drained(token),
         Reply::Refused(ControlRefusal {
             code: ControlCode::HeadMoved,
@@ -349,13 +385,12 @@ fn replies_preserve_scoped_status_conflict_and_known_publication() {
         assert_eq!(Answer::decode(&bytes).unwrap(), answer);
         if matches!(answer.reply, Reply::ForceUnmounted(_)) {
             // Header, reply tag, workspace id, namespace and abort disposition.
-            let detach = 13 + 1 + 32 + 8 + 1;
-            assert_eq!(bytes[detach], 2);
-            for retired in [1, 3, 4] {
-                let mut old = bytes.clone();
-                old[detach] = retired;
-                assert_eq!(Answer::decode(&old).unwrap_err().0, "detach disposition");
-            }
+            let abort = 13 + 1 + 32 + 8;
+            assert_eq!(bytes[abort], AbortDisposition::Written as u8);
+            // The retired detach disposition byte is not accepted before commit knowledge.
+            let mut legacy = bytes.clone();
+            legacy.insert(abort + 1, 2);
+            assert!(Answer::decode(&legacy).is_err());
         }
         for end in 0..bytes.len() {
             assert!(Answer::decode(&bytes[..end]).is_err());
@@ -370,6 +405,7 @@ fn duplex_replies(binding: &BranchSnapshot, token: WorkspaceToken) -> Vec<Reply>
         token,
         directory: "/mnt/layerfs/".to_owned() + &"d".repeat(MOUNT_DIRECTORY_LIMIT - 13),
         receipt: MountReceipt {
+            route: layerfs_protocol::provision::daemon_setup::KernelRoute::Fuse,
             mount: u64::MAX,
             root: 7,
             mount_id: 911,
@@ -394,7 +430,6 @@ fn duplex_replies(binding: &BranchSnapshot, token: WorkspaceToken) -> Vec<Reply>
         loops_exited: 1,
         loops_joined: 0,
         active: 2,
-        retained: 1,
         completed: u64::MAX,
         served: 12,
         inline: 5,
@@ -406,22 +441,13 @@ fn duplex_replies(binding: &BranchSnapshot, token: WorkspaceToken) -> Vec<Reply>
         token,
         binding: binding.clone(),
         activity,
-        epoch: 3,
-        epoch_saturated: false,
         published: None,
         local: None,
-        local_failure: Some(ControlRefusal {
-            code: ControlCode::Failed,
-            phase: "x".repeat(64),
-            moved: None,
-            published: None,
-            detail: "y".repeat(2048),
-        }),
         broken: None,
         kernel,
     };
-    let kernel = |phase, ready, detached, work| MountStatus {
-        phase,
+    let kernel = |mounted, ready, detached, work| MountStatus {
+        mounted,
         ready,
         detached,
         work,
@@ -430,39 +456,22 @@ fn duplex_replies(binding: &BranchSnapshot, token: WorkspaceToken) -> Vec<Reply>
         Reply::Ready(Box::new(ready.clone())),
         Reply::ForceUnmounted(Box::new(ForceUnmounted {
             token,
-            outcome: ForcedOutcome {
-                facts: ForcedFacts {
-                    abort: AbortDisposition::Written,
-                    detach: DetachDisposition::Detached,
-                    commit: CommitKnowledge::Absent,
-                    fenced: 3,
-                },
-                work,
-                cleanup: ForcedCleanup::Queued,
-            },
+            abort: AbortDisposition::Written,
+            commit: CommitKnowledge::Absent,
+            cleanup: ForcedCleanup::Held,
         })),
         Reply::Status(Box::new(status(
             Activity::Attaching,
-            Some(kernel(MountPhase::Attaching, None, false, None)),
+            Some(kernel(false, None, false, None)),
         ))),
         Reply::Status(Box::new(status(
             Activity::Idle,
-            Some(kernel(
-                MountPhase::Ready,
-                Some(ready.clone()),
-                false,
-                Some(work),
-            )),
+            Some(kernel(true, Some(ready.clone()), false, Some(work))),
         ))),
         Reply::Located(Box::new(status(Activity::Idle, None))),
         Reply::Located(Box::new(status(
             Activity::Closing,
-            Some(kernel(
-                MountPhase::Unmounting,
-                Some(ready),
-                true,
-                Some(work),
-            )),
+            Some(kernel(false, Some(ready), true, Some(work))),
         ))),
     ]
 }
@@ -474,21 +483,12 @@ fn duplex_block_is_additive_and_bounded_fields_are_refused_before_send() {
         token,
         binding: binding.clone(),
         activity: Activity::Idle,
-        epoch: 1,
-        epoch_saturated: false,
         published: None,
         local: Some(LocalObservation {
-            revision: 1,
-            active: 1,
-            captured: None,
-            captured_revision: None,
             base_root: binding.effective_root.to_bytes(),
             dirty_inodes: 0,
             dirty_directory_entries: 0,
-            closed: false,
-            base_readers: 0,
         }),
-        local_failure: None,
         broken: None,
         kernel: None,
     };
@@ -500,7 +500,7 @@ fn duplex_block_is_additive_and_bounded_fields_are_refused_before_send() {
     .unwrap();
     let mut extended = plain;
     extended.kernel = Some(MountStatus {
-        phase: MountPhase::Unattached,
+        mounted: false,
         ready: None,
         detached: false,
         work: None,
@@ -511,31 +511,33 @@ fn duplex_block_is_additive_and_bounded_fields_are_refused_before_send() {
     }
     .encode()
     .unwrap();
-    // Same fields under a distinct tag: the original record is unchanged and
-    // is not a decodable prefix of the extended one.
+    // One tag (3): the mount block follows its presence byte, so the record
+    // without one is not a decodable prefix of the record with one.
     // Five magic bytes and the eight-byte correlation precede the reply tag.
     let tag = 13;
     // Stale peers cannot reinterpret either retired reply as a live result.
-    for retired in [12, 15] {
+    for retired in [12, 13, 15] {
         let mut old = original.clone();
         old[tag] = retired;
         assert_eq!(Answer::decode(&old).unwrap_err().0, "control reply");
     }
     let mut old = additive.clone();
-    for phase in [5, 7] {
-        old[original.len()] = phase;
-        let Reply::Status(value) = Answer::decode(&old).unwrap().reply else {
-            panic!("status")
-        };
-        let mount = value.kernel.unwrap();
-        assert_eq!(mount.phase, MountPhase::Unmounting);
-        assert!(!mount.detached, "phase alone never proves detach");
+    old[original.len()] = 1;
+    let Reply::Status(value) = Answer::decode(&old).unwrap().reply else {
+        panic!("status")
+    };
+    let mount = value.kernel.unwrap();
+    assert!(mount.mounted);
+    assert!(!mount.detached, "mounted alone never proves detach");
+    // The retired phase tags (2 to 7) are not a boolean.
+    for retired in [2, 3, 4, 5, 6, 7] {
+        old[original.len()] = retired;
+        assert_eq!(Answer::decode(&old).unwrap_err().0, "control boolean");
     }
-    old[original.len()] = 6;
-    assert_eq!(Answer::decode(&old).unwrap_err().0, "mount phase");
-    assert_eq!(original[tag], 3);
-    assert_eq!(additive[tag], 13);
-    assert_eq!(original[tag + 1..], additive[tag + 1..original.len()]);
+    assert_eq!((original[tag], additive[tag]), (3, 3));
+    let presence = original.len() - 1;
+    assert_eq!((original[presence], additive[presence]), (0, 1));
+    assert_eq!(original[..presence], additive[..presence]);
     assert!(Answer::decode(&additive[..original.len()]).is_err());
     let Reply::Ready(ready) = duplex_replies(&binding, token).remove(0) else {
         panic!("Ready fixture")
@@ -551,6 +553,7 @@ fn duplex_block_is_additive_and_bounded_fields_are_refused_before_send() {
         },
         ReadyMount {
             receipt: MountReceipt {
+                route: layerfs_protocol::provision::daemon_setup::KernelRoute::Fuse,
                 mount: 0,
                 ..ready.receipt
             },

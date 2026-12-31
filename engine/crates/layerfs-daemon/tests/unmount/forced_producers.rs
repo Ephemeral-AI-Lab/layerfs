@@ -56,11 +56,10 @@ use layerfs_daemon::{
     workspace::{Failure, Service, Success},
 };
 use layerfs_history::{CommitOutcome, HistoryCatalog, HistoryError, WorkspaceId};
-use layerfs_overlay::CleanupState;
 use layerfs_persistence::{PostgresHandles, PostgresSelection, SqliteHandles, StoreSelection};
 use layerfs_protocol::daemon::{
-    AbortDisposition, Activity, CommitKnowledge, ControlCode, DetachDisposition, ForcedCleanup,
-    ForcedOutcome, MountWork, Reply, Request, WorkspaceToken,
+    AbortDisposition, Activity, CommitKnowledge, ControlCode, ForceUnmounted, ForcedCleanup,
+    MountWork, Reply, Request, WorkspaceToken,
 };
 use layerfs_storage::{port::PackPersistence, ReservationBlocks, Storage};
 use model::{assert_same, Flat, Model};
@@ -329,7 +328,8 @@ impl Fx {
             .service
             .execute_control(&Request::Mount {
                 workspace: WorkspaceId::from_authority([tag; 32]).unwrap(),
-                branch: self.harness.branch,
+                target: layerfs_protocol::daemon::BindTarget::Id(self.harness.branch),
+                place: layerfs_protocol::daemon::MountPlace::default(),
             })
             .unwrap();
         let token = match &bound.reply {
@@ -348,7 +348,10 @@ impl Fx {
         assert!(operation.ports().failure().unwrap().is_none());
         drop(operation);
         let closed = self.harness.release(token).unwrap();
-        assert_eq!(closed.reply, Reply::Unmounted(token));
+        assert_eq!(
+            closed.reply,
+            Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
+        );
         flat
     }
     /// `clean`: no mount and no retained session remains, so the serving
@@ -396,7 +399,7 @@ fn serves(mount: &Path, readme: &[u8], what: &str) -> Result<(), String> {
         other => Err(format!("{SERVED}: {other:?}")),
     }
 }
-fn forced(name: &str, harness: &Harness, token: WorkspaceToken) -> (ForcedOutcome, Box<Success>) {
+fn forced(name: &str, harness: &Harness, token: WorkspaceToken) -> (ForceUnmounted, Box<Success>) {
     let revoked = harness
         .service
         .execute_control(&Request::RevokeForUnmount(token))
@@ -412,7 +415,7 @@ fn forced(name: &str, harness: &Harness, token: WorkspaceToken) -> (ForcedOutcom
         Ok(done) => match &done.reply {
             Reply::ForceUnmounted(closed) => {
                 assert_eq!(closed.token, token);
-                let outcome = closed.outcome.clone();
+                let outcome = closed.as_ref().clone();
                 println!("{name} outcome={outcome:?}");
                 (outcome, Box::new(done))
             }
@@ -422,14 +425,12 @@ fn forced(name: &str, harness: &Harness, token: WorkspaceToken) -> (ForcedOutcom
     }
 }
 /// The abort was written, the one detach succeeded and the drain is whole.
-fn completed(outcome: &ForcedOutcome, done: &Success) -> bool {
-    let work = outcome.work;
-    outcome.facts.abort == AbortDisposition::Written
-        && outcome.facts.detach == DetachDisposition::Detached
+fn completed(outcome: &ForceUnmounted, done: &Success) -> bool {
+    outcome.abort == AbortDisposition::Written
         && outcome.cleanup != ForcedCleanup::Unobserved
         && done.observation_failure.is_none()
-        && (work.active, work.retained) == (0, 0)
-        && work.loops_joined == work.loops_configured
+        && (done.kernel.as_ref())
+            .is_none_or(|drained| (drained.work.active, drained.work.retained) == (0, 0))
 }
 /// Independent kernel observations of a completed teardown, and routing.
 fn departed(
@@ -557,13 +558,16 @@ fn commit(
     gate: Option<Arc<Gate>>,
 ) -> JoinHandle<Finished> {
     thread::spawn(move || {
-        let request = Request::Commit(layerfs_protocol::daemon::CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        });
+        let request = Request::Commit(
+            layerfs_protocol::daemon::CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        );
         let result = match gate {
             Some(gate) => service.execute(&request, move |_, _, snapshot| {
                 gate.hold();
@@ -574,7 +578,11 @@ fn commit(
         match result {
             Ok(done) => Finished {
                 outcome: match &done.reply {
-                    Reply::Committed(outcome) => Ok(outcome.clone()),
+                    Reply::Committed {
+                        outcome,
+                        merged: None,
+                        folded: false,
+                    } => Ok(outcome.clone()),
                     other => Err(format!("{other:?}")),
                 },
                 released: done
@@ -667,7 +675,7 @@ fn check_detach(
     assert!(!hold.expired() && !running.is_finished());
     assert!(completed(&outcome, &done));
     assert_eq!(outcome.cleanup, ForcedCleanup::Held);
-    assert_eq!(outcome.facts.commit, CommitKnowledge::Unknown);
+    assert_eq!(outcome.commit, CommitKnowledge::Unknown);
     assert!(row(&ready.directory).is_none());
     assert!(fx.harness.service.operation(token).is_err());
     drop(done);
@@ -784,7 +792,7 @@ fn check_detached_death(postgres_url: Option<&str>) {
         assert!(hold.entered(WAIT));
         let (outcome, done) = forced(&stage, harness, case.token);
         assert!(completed(&outcome, &done));
-        assert_eq!(outcome.facts.commit, CommitKnowledge::Unknown);
+        assert_eq!(outcome.commit, CommitKnowledge::Unknown);
         assert!(row(&case.directory).is_none());
         assert!(!running.is_finished() && !hold.expired());
         fs::write(std::env::temp_dir().join("detached"), []).unwrap();
@@ -932,7 +940,7 @@ impl Custody {
         let state = client
             .observe_cleanup(None, self.token.namespace, self.token.workspace.to_bytes())
             .unwrap();
-        format!("{state:?}")
+        if state { "gone" } else { "held" }.to_string()
     }
 }
 
@@ -1074,7 +1082,6 @@ fn published_retry(stage_first: bool) {
     let Reply::ForceUnmounted(done) = call(Request::DetachRevoked(token, 2)) else {
         panic!("expected a detached receipt");
     };
-    assert_eq!(done.outcome.facts.detach, DetachDisposition::Detached);
     within("retry cleanup", || harness.service.workspaces() == Some(0));
     assert!(mount_entry(&ready.directory).is_none());
     assert!(!Path::new(&ready.directory).exists());
@@ -1086,10 +1093,7 @@ fn published_retry(stage_first: bool) {
     harness.stop();
     drop(store);
     fixture.cleanup();
-    assert_eq!(
-        done.outcome.facts.commit,
-        CommitKnowledge::Published(Box::new(published))
-    );
+    assert_eq!(done.commit, CommitKnowledge::Published(Box::new(published)));
 }
 
 /// The broken mount can be forced without changing an unknown result.
@@ -1139,7 +1143,7 @@ fn fp32_force_of_a_broken_mount_preserves_unknown_publication() {
     let (outcome, done) = forced(name, &fx.harness, token);
     checks.that(
         completed(&outcome, &done)
-            && outcome.facts.commit == CommitKnowledge::Unknown
+            && outcome.commit == CommitKnowledge::Unknown
             && outcome.cleanup == ForcedCleanup::Held,
         || format!("{name}: Force on broken mount: {outcome:?}"),
     );
@@ -1157,7 +1161,7 @@ fn fp32_force_of_a_broken_mount_preserves_unknown_publication() {
     // connection was open. After relinquishment the closed backing is disposed;
     // the original unknown Commit result remains retained independently.
     let engine = case.cleanup();
-    checks.that(engine == format!("{:?}", CleanupState::Gone), || {
+    checks.that(engine == "gone", || {
         format!("{name}: the engine reports the closed namespace {engine}")
     });
     // The receipt is not settled by a read: an independent session of the
@@ -1180,12 +1184,10 @@ fn fp32_force_of_a_broken_mount_preserves_unknown_publication() {
         "{name}: staging: the lost acknowledgement's publication happened"
     );
     println!(
-        "{name} broken: force=ForceUnmounted abort={:?} detach={:?} commit={:?} cleanup={:?} fenced={} engine_cleanup_state={engine} independent_session_root=candidate receipt_settled_by_read=false mount_row=None token=Missing deviations={}",
-        outcome.facts.abort,
-        outcome.facts.detach,
-        outcome.facts.commit,
+        "{name} broken: force=ForceUnmounted abort={:?} commit={:?} cleanup={:?} engine_cleanup_state={engine} independent_session_root=candidate receipt_settled_by_read=false mount_row=None token=Missing deviations={}",
+        outcome.abort,
+        outcome.commit,
         outcome.cleanup,
-        outcome.facts.fenced,
         checks.0.len()
     );
     case.fx.finish(true);

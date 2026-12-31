@@ -390,7 +390,10 @@ fn stored(rig: &Rig, tag: u8, root: ObjectId) -> Flat {
     assert!(operation.ports().failure().unwrap().is_none());
     drop(operation);
     let closed = rig.harness.release(token).unwrap();
-    assert_eq!(closed.reply, Reply::Unmounted(token));
+    assert_eq!(
+        closed.reply,
+        Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
+    );
     flat
 }
 
@@ -1355,7 +1358,14 @@ fn an_open_append_descriptor_writes_at_the_merged_end() {
     rig.committed(b.token, "B publishes L2");
     let done = rig.commit(a.token).expect("A commits");
     assert!(
-        matches!(done.reply, Reply::MergeCommitted(_)),
+        matches!(
+            done.reply,
+            Reply::Committed {
+                merged: Some(_),
+                folded: false,
+                ..
+            }
+        ),
         "A's Commit merges: {:?}",
         done.reply
     );

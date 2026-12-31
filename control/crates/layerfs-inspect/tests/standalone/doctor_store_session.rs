@@ -99,8 +99,6 @@ fn setup(directory: &Path, store: DaemonStore) -> DaemonSetup {
         limits: DaemonLimits {
             connections: 8,
             handshake_ms: 10_000,
-            idle_ttl_ms: 60_000,
-            request_deadline_ms: 60_000,
             cache_bytes: 1024 * 1024,
             namespaces: 16,
             pager_kib: 1024,
@@ -251,7 +249,15 @@ fn home(directory: &Path, address: SocketAddr, instance: [u8; 32]) -> PathBuf {
 /// which its broken session refuses.
 fn mount(connection: &mut Connection, branch: BranchId) -> Reply {
     let workspace = WorkspaceId::from_authority([58; 32]).unwrap();
-    exchange(connection, 2, Request::Mount { workspace, branch })
+    exchange(
+        connection,
+        2,
+        Request::Mount {
+            workspace,
+            target: layerfs_protocol::daemon::BindTarget::Id(branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
+        },
+    )
 }
 
 /// The daemon probe's verdict on `daemon:sb/s` in `home`: its Store

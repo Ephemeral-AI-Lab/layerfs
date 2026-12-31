@@ -67,8 +67,8 @@ use layerfs_history::{
 use layerfs_overlay::{Capture, CapturedReader, OperationOwner};
 use layerfs_persistence::{SqliteHandles, SqlitePersistenceProfile};
 use layerfs_protocol::daemon::{
-    AbortDisposition, Activity, CommitKnowledge, ControlCode, DetachDisposition, ForcedCleanup,
-    ReadyMount, Reply, Request, WorkspaceStatus, WorkspaceToken,
+    AbortDisposition, Activity, CommitKnowledge, ControlCode, ForcedCleanup, ReadyMount, Reply,
+    Request, WorkspaceStatus, WorkspaceToken,
 };
 use layerfs_storage::{port::PackPersistence, ReservationBlocks, Storage, StorageError};
 use model::{assert_same, Flat, Model, FILE};
@@ -382,7 +382,8 @@ impl Fx {
             .service
             .execute_control(&Request::Mount {
                 workspace: WorkspaceId::from_authority([tag; 32]).unwrap(),
-                branch: self.harness.branch,
+                target: layerfs_protocol::daemon::BindTarget::Id(self.harness.branch),
+                place: layerfs_protocol::daemon::MountPlace::default(),
             })
             .unwrap();
         let token = match &bound.reply {
@@ -401,7 +402,10 @@ impl Fx {
         assert!(operation.ports().failure().unwrap().is_none());
         drop(operation);
         let closed = self.harness.release(token).unwrap();
-        assert_eq!(closed.reply, Reply::Unmounted(token));
+        assert_eq!(
+            closed.reply,
+            Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
+        );
         flat
     }
     /// `clean`: no mount and no custody remains, so the serving assembly is
@@ -629,11 +633,10 @@ impl Case {
         let bound = fx.harness.status(ready.token);
         assert_eq!(bound.activity, Activity::Idle);
         println!(
-            "{name} STAGED how={how} route=execute_control(Request::Commit) mount={} changes_by=bash uid={COMMAND} gid={COMMAND} paths={} bound_head={:?} epoch={}",
+            "{name} STAGED how={how} route=execute_control(Request::Commit) mount={} changes_by=bash uid={COMMAND} gid={COMMAND} paths={} bound_head={:?}",
             ready.directory,
             before.len(),
-            bound.binding.branch.head_commit,
-            bound.epoch
+            bound.binding.branch.head_commit
         );
         Self {
             name,
@@ -717,7 +720,11 @@ impl Case {
             }
         };
         let record = match &done.reply {
-            Reply::Committed(CommitOutcome::Committed { record, .. }) => (**record).clone(),
+            Reply::Committed {
+                outcome: CommitOutcome::Committed { record, .. },
+                merged: None,
+                folded: false,
+            } => (**record).clone(),
             other => {
                 expect!(
                     self.checks,
@@ -787,9 +794,7 @@ impl Case {
                 let Reply::ForceUnmounted(closed) = &done.reply else {
                     panic!("{name}: unexpected teardown reply: {:?}", done.reply);
                 };
-                let outcome = &closed.outcome;
-                let work = outcome.work;
-                let loops = layerfs_fuse::RECEIVE_SLOTS as u16;
+                let outcome = closed.as_ref();
                 let commit = if unknown {
                     CommitKnowledge::Unknown
                 } else {
@@ -800,18 +805,13 @@ impl Case {
                 expect!(
                     self.checks,
                     closed.token == token
-                        && outcome.facts.commit == commit
-                        && outcome.facts.abort == AbortDisposition::Written
-                        && outcome.facts.detach == DetachDisposition::Detached
+                        && outcome.commit == commit
+                        && outcome.abort == AbortDisposition::Written
                         && outcome.cleanup != ForcedCleanup::Unobserved
                         && done.observation_failure.is_none()
-                        && (work.active, work.retained) == (0, 0)
-                        && (
-                            work.loops_configured,
-                            work.loops_entered,
-                            work.loops_exited,
-                            work.loops_joined
-                        ) == (loops, loops, loops, loops)
+                        && (done.kernel.as_ref()).is_none_or(|drained| {
+                            (drained.work.active, drained.work.retained) == (0, 0)
+                        })
                         && (deferred || receipt.contains("Drained"))
                         && gone,
                     "{name}: unmount: reply={:?} mount_gone={gone} receipt={}",
@@ -832,7 +832,6 @@ impl Case {
                             && client
                                 .observe_cleanup(None, token.namespace, token.workspace.to_bytes())
                                 .unwrap()
-                                == layerfs_overlay::CleanupState::Gone
                     });
                 }
                 println!(
@@ -967,14 +966,14 @@ impl Case {
         );
         drop(failure);
         let status = self.status();
-        let captured = status.local.as_ref().and_then(|local| local.captured);
+        let captured = (self.fx.harness.try_local(self.token())).and_then(|local| local.captured);
         expect!(
             self.checks,
             status.activity == Activity::Uncertain
                 && status.published.is_none()
                 && status.binding == self.bound.binding
                 && status.broken.is_some()
-                && status.local_failure.is_some()
+                && status.local.is_none()
                 && captured.is_none(),
             "{name}: registry after the failure: activity={:?} published={:?} captured={captured:?}",
             status.activity,
@@ -988,7 +987,21 @@ impl Case {
             "{name}: later Commit must refuse without repair: {}",
             brief(&refused)
         );
-        assert_eq!(self.status().epoch, status.epoch);
+        let after = self.status();
+        assert_eq!(
+            (
+                after.activity,
+                &after.binding,
+                &after.published,
+                &after.broken
+            ),
+            (
+                status.activity,
+                &status.binding,
+                &status.published,
+                &status.broken
+            )
+        );
 
         // An independent session: the Branch head is one Commit of the
         // candidate root, published once, over the bound head.

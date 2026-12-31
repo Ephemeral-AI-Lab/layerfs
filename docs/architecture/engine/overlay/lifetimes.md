@@ -168,8 +168,8 @@ is still queued with the file.
 ```text
 close()             closed = true; no new mutation or acquisition;
                     queued maintenance is not drained
-cleanup_state()     Live | Held (kernel, capture, base readers, tickets,
-                    owners) | Queued | Gone
+state()             closed, held by a live kernel mount, capture, base
+                    readers, tickets or owners; the roster alone knows gone
 retire(namespace)   Backing.terminal(); checked close_database()
                     -> Backing.closed(); last Arc<Backing> dropped
                     -> identity re-checked, remove_file, slot removed

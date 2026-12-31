@@ -226,11 +226,11 @@ fn engine(fx: &Fx, token: WorkspaceToken, limit: Duration) -> (bool, Option<i64>
     let status = fx.harness.status(token);
     (
         quiet,
-        status.local.map(|local| local.revision),
+        fx.harness.try_local(token).map(|local| local.revision),
         status
             .kernel
             .and_then(|kernel| kernel.work)
-            .is_some_and(|work| work.retained == 0 && work.terminal == 0),
+            .is_some_and(|work| work.terminal == 0),
     )
 }
 

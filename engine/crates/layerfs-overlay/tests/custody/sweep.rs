@@ -172,7 +172,19 @@ fn deleted_open_file_changes_across_commits_and_sweeps_to_baseline() {
     db.close().unwrap();
     db.revoke_kernel_mount(mount).unwrap();
     maintain(&db);
-    assert_eq!(db.cleanup_state().unwrap(), CleanupState::Queued);
+    let state = db.state().unwrap();
+    let resources = db.resources().unwrap();
+    assert!(state.closed);
+    assert!(state.captured.is_none());
+    assert_eq!(state.base_readers, 0);
+    assert_eq!(
+        (resources.counts.owner_rows, resources.counts.reply_tickets),
+        (0, 0)
+    );
+    assert_eq!(
+        db.kernel_mount_state(mount).unwrap(),
+        KernelMountState::Revoked
+    );
     db.close_database().unwrap();
 }
 

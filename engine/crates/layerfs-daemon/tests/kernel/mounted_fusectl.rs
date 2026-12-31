@@ -33,7 +33,7 @@ use crate::fusectl;
 mod holds;
 use crate::mounted;
 use crate::rig;
-use layerfs_protocol::daemon::{MountPhase, MountWork, WorkspaceToken};
+use layerfs_protocol::daemon::{MountWork, WorkspaceToken};
 use mounted::{mount_entry, COMMAND};
 use rig::{bash_in, passed, pattern, root, stamp_tree, Rig};
 use std::{
@@ -157,7 +157,7 @@ fn fp2_the_own_connection_agrees_with_the_ready_receipt_and_its_abort_control_is
             "the negotiated profile"
         );
         let kernel = rig.harness.status(ready.token).kernel.unwrap();
-        assert_eq!(kernel.phase, MountPhase::Ready);
+        assert!(kernel.mounted);
         assert_eq!(kernel.ready.as_ref(), Some(ready), "the same receipt");
         quiet(&rig, ready.token);
         println!(

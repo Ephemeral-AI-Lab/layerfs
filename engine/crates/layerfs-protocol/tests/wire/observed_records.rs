@@ -44,16 +44,19 @@ fn actual_inline_initial_record_layout_has_no_large_variant_gap() {
 fn one_checked_scoped_layer_preserves_point_request_capacity() {
     let token = token();
     for request in [
-        Request::Commit(CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        }),
+        Request::Commit(
+            CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        ),
         Request::Status(token),
         Request::RevokeForUnmount(token),
-        Request::Attach(token),
+        Request::attach(token),
         Request::Locate(token.workspace),
     ] {
         let ordinary = Call {
@@ -92,7 +95,7 @@ fn one_checked_scoped_layer_preserves_point_request_capacity() {
         }
     }
     // This expected legacy Status vector is literal field order, not an encoder.
-    let mut old = prefix(b"LFSC\x03", 3);
+    let mut old = prefix(b"LFSC\x04", 3);
     old.extend_from_slice(&[3; 32]);
     old.extend_from_slice(&7i64.to_be_bytes());
     assert_eq!(
@@ -130,7 +133,7 @@ fn observed_lifecycle_and_nesting_are_rejected_before_inner_decode() {
     }
     for inner in [7, 8, 12] {
         for unrelated_bytes in [1, 4096] {
-            let mut bytes = prefix(b"LFSC\x03", 12);
+            let mut bytes = prefix(b"LFSC\x04", 12);
             bytes.extend_from_slice(&[7; 32]);
             bytes.push(inner);
             bytes.extend(std::iter::repeat_n(12, unrelated_bytes));
@@ -153,7 +156,7 @@ fn zero_scope_is_rejected_before_inner_body_decode() {
         "zero observation scope"
     );
     assert!(Call { id: 1, request }.encode().is_err());
-    let mut bytes = prefix(b"LFSC\x03", 12);
+    let mut bytes = prefix(b"LFSC\x04", 12);
     bytes.extend_from_slice(&[0; 32]);
     bytes.extend(std::iter::repeat_n(12, 4096));
     assert_eq!(
@@ -164,7 +167,7 @@ fn zero_scope_is_rejected_before_inner_body_decode() {
 #[test]
 fn the_tags_of_status_and_unmounted_stay() {
     let request = Request::Status(token());
-    let reply = Reply::Unmounted(token());
+    let reply = Reply::Unmounted(token(), layerfs_protocol::daemon::CommitKnowledge::Absent);
     assert_eq!(Call { id: 1, request }.encode().unwrap()[13], 3);
     assert_eq!(Answer { id: 1, reply }.encode().unwrap()[13], 4);
 }
@@ -172,11 +175,11 @@ fn the_tags_of_status_and_unmounted_stay() {
 fn the_removed_cleanup_tags_are_refused() {
     // Removed operations and replies stay unknown, including Unmount and Dirty.
     for tag in [4, 5, 6, 11, 14, 27] {
-        let error = Call::decode(&prefix(b"LFSC\x03", tag)).unwrap_err();
+        let error = Call::decode(&prefix(b"LFSC\x04", tag)).unwrap_err();
         assert_eq!(error.0, "control operation", "request tag {tag}");
     }
     for tag in [5, 6, 17, 22] {
-        let error = Answer::decode(&prefix(b"LFSA\x04", tag)).unwrap_err();
+        let error = Answer::decode(&prefix(b"LFSA\x05", tag)).unwrap_err();
         assert_eq!(error.0, "control reply", "reply tag {tag}");
     }
 }
@@ -204,7 +207,7 @@ fn traced_observation_differs_only_in_its_prefix_tag() {
     assert_eq!(traced_bytes[13], 21);
     assert_eq!(plain_bytes[14..], traced_bytes[14..]);
     assert_eq!(Call::decode(&traced_bytes).unwrap(), traced);
-    let mut nested = prefix(b"LFSC\x03", 21);
+    let mut nested = prefix(b"LFSC\x04", 21);
     nested.extend_from_slice(&[7; 32]);
     nested.push(21);
     assert!(Call::decode(&nested).is_err());
@@ -212,7 +215,7 @@ fn traced_observation_differs_only_in_its_prefix_tag() {
 #[test]
 fn observed_reply_carries_telemetry_beside_the_unchanged_reply() {
     use layerfs_protocol::sdk::SdkValue;
-    let inner = Reply::Unmounted(token());
+    let inner = Reply::Unmounted(token(), layerfs_protocol::daemon::CommitKnowledge::Absent);
     let plain = Answer {
         id: 1,
         reply: inner.clone(),

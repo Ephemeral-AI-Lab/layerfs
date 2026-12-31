@@ -152,8 +152,6 @@ fn serve_doctor_rows(home: &Path, rows: Vec<SdkValue>) -> JoinHandle<()> {
                 Request::Hello(_) => Reply::Hello(DaemonStatus {
                     instance: INSTANCE,
                     phase: DaemonPhase::ControlReady,
-                    overlay_sqlite: Some("3.51.0".into()),
-                    store_sqlite: Some("3.51.0".into()),
                     store_session: StoreSession::Open,
                     build: DaemonBuild {
                         stamp: "unknown".into(),

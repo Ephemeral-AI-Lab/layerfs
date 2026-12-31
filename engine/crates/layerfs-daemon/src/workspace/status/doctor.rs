@@ -3,7 +3,7 @@ use super::{
     super::{registry::Entry, Service},
     list::activity,
 };
-use layerfs_protocol::daemon::{Activity, MountPhase, Reply, StoreSession};
+use layerfs_protocol::daemon::{Activity, Reply, StoreSession};
 use layerfs_protocol::sdk::{SdkCall, SdkRefusal, SdkValue};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -64,7 +64,7 @@ impl Service {
                     Entry::Binding => ("binding", false, None),
                     Entry::Bound(binding) => (
                         activity(binding.activity()),
-                        binding.mount_status().phase == MountPhase::Ready,
+                        binding.mount_status().mounted,
                         binding.broken(),
                     ),
                 };

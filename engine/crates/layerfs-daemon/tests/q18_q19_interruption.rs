@@ -360,7 +360,8 @@ fn open_gated_store(test: &TestStore, lost_ack: bool) -> (Arc<Store>, PhaseGate)
 fn mount(service: &Service, id: u8, branch: BranchId) -> Result<WorkspaceToken, Failure> {
     let done = service.execute_control(&Request::Mount {
         workspace: WorkspaceId::from_authority([id; 32]).unwrap(),
-        branch,
+        target: layerfs_protocol::daemon::BindTarget::Id(branch),
+        place: layerfs_protocol::daemon::MountPlace::default(),
     })?;
     match done.reply {
         Reply::Bound { token, .. } => Ok(token),
@@ -420,13 +421,16 @@ fn write_file(service: &Service, token: WorkspaceToken, name: &str, bytes: &[u8]
 }
 
 fn commit_request(token: WorkspaceToken, force: bool) -> Request {
-    Request::Commit(CommitControl {
-        caller: None,
-        token,
-        force,
-        message: None,
-        expected: None,
-    })
+    Request::Commit(
+        CommitControl {
+            caller: None,
+            token,
+            force,
+            message: None,
+            expected: None,
+        },
+        None,
+    )
 }
 
 fn spawn_commit(
@@ -546,11 +550,12 @@ impl OldPause {
 fn published_id(result: &Result<Success, Failure>) -> Option<layerfs_history::CommitId> {
     match result {
         Ok(success) => match &success.reply {
-            Reply::Committed(CommitOutcome::Committed { record, .. }) => Some(record.id),
-            Reply::MergeCommitted(merged) => match &merged.outcome {
-                CommitOutcome::Committed { record, .. } => Some(record.id),
-                _ => None,
-            },
+            // A plain or merged publication; a folded one is not counted.
+            Reply::Committed {
+                outcome: CommitOutcome::Committed { record, .. },
+                folded: false,
+                ..
+            } => Some(record.id),
             _ => None,
         },
         Err(Failure::Commit(failed)) => match &failed.published {
@@ -727,7 +732,18 @@ fn q18_interruption_matrix_before_after_authorization() {
                     rep_rx.recv_timeout(WAIT).expect("replacement answers");
                 match &replacement_result {
                     Ok(done) => assert!(
-                        matches!(done.reply, Reply::Committed(_) | Reply::MergeCommitted(_)),
+                        matches!(
+                            done.reply,
+                            Reply::Committed {
+                                merged: None,
+                                folded: false,
+                                ..
+                            } | Reply::Committed {
+                                merged: Some(_),
+                                folded: false,
+                                ..
+                            }
+                        ),
                         "{label}: replacement commit: {:?}",
                         done.reply
                     ),
@@ -966,7 +982,7 @@ fn q18_close_bound_keeps_authorized_commit_and_replacement() {
             write_file(&service, new_token, "/new", &new_bytes);
             let replacement = service.execute_control(&commit_request(new_token, false));
             assert!(
-                matches!(&replacement, Ok(done) if matches!(done.reply, Reply::Committed(_) | Reply::MergeCommitted(_))),
+                matches!(&replacement, Ok(done) if matches!(done.reply, Reply::Committed { merged: None, folded: false, .. } | Reply::Committed { merged: Some(_), folded: false, .. })),
                 "{label}: replacement commit after close_bound: {:?}",
                 replacement.as_ref().map(|d| &d.reply)
             );
@@ -980,7 +996,7 @@ fn q18_close_bound_keeps_authorized_commit_and_replacement() {
                 )
             });
             assert!(
-                matches!(&old_result, Ok(done) if matches!(done.reply, Reply::Committed(_) | Reply::MergeCommitted(_))),
+                matches!(&old_result, Ok(done) if matches!(done.reply, Reply::Committed { merged: None, folded: false, .. } | Reply::Committed { merged: Some(_), folded: false, .. })),
                 "{label}: authorized Commit outcome: {}",
                 result_text(&old_result)
             );
@@ -1077,7 +1093,7 @@ fn q18_lost_reply_socket_drop_and_restart_eviction() {
             write_file(&service, new_token, "/new", &new_bytes);
             let replacement = service.execute_control(&commit_request(new_token, false));
             assert!(
-                matches!(&replacement, Ok(done) if matches!(done.reply, Reply::Committed(_) | Reply::MergeCommitted(_))),
+                matches!(&replacement, Ok(done) if matches!(done.reply, Reply::Committed { merged: None, folded: false, .. } | Reply::Committed { merged: Some(_), folded: false, .. })),
                 "{label}: replacement commit: {:?}",
                 replacement.as_ref().map(|d| &d.reply)
             );
@@ -1149,7 +1165,15 @@ fn q18_lost_reply_socket_drop_and_restart_eviction() {
                 .unwrap_or_else(|e| panic!("{label}: post-restart commit: {e:?}"));
             assert!(matches!(
                 result.reply,
-                Reply::Committed(_) | Reply::MergeCommitted(_)
+                Reply::Committed {
+                    merged: None,
+                    folded: false,
+                    ..
+                } | Reply::Committed {
+                    merged: Some(_),
+                    folded: false,
+                    ..
+                }
             ));
             service.unmount(after_token).unwrap();
             wait_until(&format!("{label}: post-restart unmount"), || {

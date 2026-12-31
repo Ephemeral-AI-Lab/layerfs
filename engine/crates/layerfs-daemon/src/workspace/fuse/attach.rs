@@ -225,7 +225,7 @@ impl Service {
             }
         };
         let config = &serving.config;
-        let attached = KernelSession::attach_with_abort(
+        let attached = KernelSession::attach(
             SessionConfig {
                 directory: point.path,
                 adopted: point.adopted,
@@ -252,7 +252,7 @@ impl Service {
                 if super::super::fault::take(super::super::fault::FaultPoint::AttachStillMounted) {
                     return Err(Stop::Mounted(Box::new(session), "injected refusal".into()));
                 }
-                if let Some(receipt) = ready(token, text, &session) {
+                if let Some(receipt) = ready(token, text, &session, config.mounting) {
                     return Ok(Attached::new(session, Some(receipt)));
                 }
                 session.abandon(
@@ -277,7 +277,7 @@ impl Service {
                     pending.finish();
                     service.revoke_kernel(&workspace, mount)?;
                     service.closed(token, &workspace, None, true, &commit)?;
-                    service.depart(token, Success::reply(Reply::Unmounted(token)), true)
+                    service.depart(token, Success::reply(Reply::Unmounted(token, commit)), true)
                 })
                 .map_err(Stop::Retiring)?;
                 return Err(Stop::Retiring(Failure::Kernel(Box::new(failed(

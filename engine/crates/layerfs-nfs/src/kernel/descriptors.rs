@@ -3,8 +3,8 @@
 //! both bounded, the least recently used closed first.
 use super::file_claim::FileClaim;
 use super::state::{Cookie, Held, Kernel, Table, DIRECTORIES_HELD, FILES_HELD, REFUSED_HELD};
-use crate::kernel::wait::wait;
 use crate::protocol::attributes::Status;
+use layerfs_vfs::ports::wait::wait;
 use layerfs_vfs::{ports::mount::ServiceError, KernelReadOperation, ViewStat};
 use std::collections::HashSet;
 use std::hash::BuildHasher;

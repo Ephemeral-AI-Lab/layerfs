@@ -21,8 +21,8 @@ use crate::mounted;
 use crate::reclaim::Reclaim;
 use crate::rig;
 use layerfs_fuse::request::Opcode;
-use layerfs_overlay::{CleanupState, StoredCounts};
-use layerfs_protocol::daemon::{MountPhase, MountWork, Reply, WorkspaceToken};
+use layerfs_overlay::StoredCounts;
+use layerfs_protocol::daemon::{MountWork, Reply, WorkspaceToken};
 use layerfs_store_service::OwnerClient;
 use mounted::mount_entry;
 use nix::libc;
@@ -116,8 +116,8 @@ fn quiet(rig: &Rig, token: WorkspaceToken) {
         settled
     });
 }
-/// One maintained point observation of the namespace's close and cleanup.
-fn cleanup(client: &OwnerClient, route: Route, incarnation: [u8; 32]) -> CleanupState {
+/// One maintained point observation: the namespace's file is gone.
+fn cleanup(client: &OwnerClient, route: Route, incarnation: [u8; 32]) -> bool {
     // The Workspace file can already be gone. Observe through the daemon
     // roster, which authenticates the original namespace and incarnation.
 
@@ -305,7 +305,7 @@ fn fp31_batched_forget_is_exact_and_detach_disposes_outstanding_lookup_memory() 
         "the engine's decrement is the units received"
     );
     assert_eq!(kept.entries() - baseline.entries(), custody(KEPT, 2));
-    assert_eq!((partial.retained, partial.terminal), (0, 0), "{partial:?}");
+    assert_eq!(partial.terminal, 0, "{partial:?}");
 
     // The rest, once nothing references it.
     drop(pins);
@@ -320,8 +320,8 @@ fn fp31_batched_forget_is_exact_and_detach_disposes_outstanding_lookup_memory() 
     quiet(&rig, token);
     let all = work(&rig, token);
     assert_eq!(all.forget_units, INODES, "one unit per inode in all");
-    assert_eq!((all.retained, all.terminal), (0, 0));
-    assert_eq!(rig.harness.phase(token), MountPhase::Ready);
+    assert_eq!(all.terminal, 0);
+    assert!(rig.harness.mounted(token));
 
     // Lookups still outstanding at the detach.
     let (again_names, again_inodes) = walk(&mount, AGAIN);
@@ -342,7 +342,7 @@ fn fp31_batched_forget_is_exact_and_detach_disposes_outstanding_lookup_memory() 
         if states.last() != Some(&state) {
             states.push(state);
         }
-        state == CleanupState::Gone
+        state
     });
     let mut last = owners(&rig, helper);
     before(
@@ -378,13 +378,16 @@ fn fp31_batched_forget_is_exact_and_detach_disposes_outstanding_lookup_memory() 
     assert_eq!(end.maintenance_rows, start.maintenance_rows);
     assert_eq!(end.sql_maintenance, start.sql_maintenance);
     assert_eq!(last.memory, empty.memory);
-    println!("FP-31 disposal: outstanding_entries={OUTSTANDING} row_cleanup_jobs=absent cleanup_states={states:?} counts_equal_baseline=true");
+    println!("FP-31 disposal: outstanding_entries={OUTSTANDING} row_cleanup_jobs=absent gone_states={states:?} counts_equal_baseline=true");
     assert_eq!(end.closed_namespaces, start.closed_namespaces + 1);
     assert!(client.maintenance_failure().unwrap().is_none());
     assert_eq!(last, empty);
     drop(guard);
     let closed = rig.harness.release(helper).unwrap();
-    assert_eq!(closed.reply, Reply::Unmounted(helper));
+    assert_eq!(
+        closed.reply,
+        Reply::Unmounted(helper, layerfs_protocol::daemon::CommitKnowledge::Absent)
+    );
     drop(closed);
     rig.finish();
 }

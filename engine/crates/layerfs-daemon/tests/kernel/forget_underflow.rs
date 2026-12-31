@@ -40,7 +40,7 @@ use crate::mounted;
 use crate::reclaim::Reclaim;
 use crate::rig;
 use layerfs_daemon::OwnerClient;
-use layerfs_overlay::{CleanupState, KernelMount};
+use layerfs_overlay::KernelMount;
 use layerfs_protocol::daemon::{MountWork, Reply, Request, WorkspaceToken};
 use layerfs_vfs::Route;
 use mounted::{mount_entry, Harness};
@@ -332,8 +332,11 @@ fn refused_at_the_service(reduced: Reduced) {
         requests += 1;
         observations += 1;
         reclaim.request();
+        // The unit is counted before it takes a receive slot and its failure
+        // is kept after: only the retained cause, published with the
+        // retained count under one lock, shows the refusal settled.
         let now = work(h, token);
-        now.forget_units == 1 && (now.active, now.retained) == (0, 1)
+        now.forget_units == 1 && now.active == 0 && stopped_by(h, token).is_some()
     });
     let refused = work(h, token);
     let after = seen(observed.overlay());
@@ -352,7 +355,7 @@ fn refused_at_the_service(reduced: Reduced) {
     // Refused and retained: the unit is kept with its failure, uncompleted,
     // and its receive worker is free.
     checks.that(
-        (refused.forget_units, refused.retained, refused.active) == (1, 1, 0)
+        (refused.forget_units, refused.active) == (1, 0)
             && refused.terminal == 0
             && refused.completed == staged.completed
             && refused.served == staged.served + 1,
@@ -402,15 +405,15 @@ fn refused_at_the_service(reduced: Reduced) {
     assert_eq!(listed_stopped(h, token), Some(true));
     let status = h.status(token);
     println!(
-        "{name}: before the Unmount: activity={:?} phase={:?}",
+        "{name}: before the Unmount: activity={:?} mounted={:?}",
         status.activity,
-        status.kernel.as_ref().map(|kernel| kernel.phase)
+        status.kernel.as_ref().map(|kernel| kernel.mounted)
     );
 
     drop(observed);
     assert!(mount_entry(&ready.directory).is_some());
     assert_eq!(stopped_by(h, token), cause);
-    assert_eq!(work(h, token).retained, 1);
+    assert_eq!(work(h, token).forget_units, 1);
     end_with_retained_forget(h, token);
     assert!(mount_entry(&ready.directory).is_none());
     drop(guard);
@@ -418,33 +421,43 @@ fn refused_at_the_service(reduced: Reduced) {
         client
             .observe_cleanup(None, token.namespace, token.workspace.to_bytes())
             .unwrap()
-            == CleanupState::Gone
     });
     let again = rig.mount(3);
     let guard = Mounted(again.directory.clone());
     assert_eq!(fs::read(root(&again).join("single")).unwrap(), b"single\n");
     h.unmount(&again);
     drop(guard);
-    assert_eq!(h.release(helper).unwrap().reply, Reply::Unmounted(helper));
+    assert_eq!(
+        h.release(helper).unwrap().reply,
+        Reply::Unmounted(helper, layerfs_protocol::daemon::CommitKnowledge::Absent)
+    );
     drop(client);
     rig.finish();
     checks.done(&name);
 }
 
 // The receipt records the refused FORGET, even after the connection
-// drained. The caller checks that actual namespace custody disappears.
+// drained: the in-process drain receipt still counts the one retained
+// request. The caller checks that actual namespace custody disappears.
 fn end_with_retained_forget(h: &Harness, token: WorkspaceToken) {
     let done = h.try_unmount(token).unwrap();
     let Reply::ForceUnmounted(closed) = done.reply else {
         panic!("missing forced receipt")
     };
     assert_eq!(closed.token, token);
-    let work = closed.outcome.work;
-    assert_eq!((work.active, work.retained), (0, 1));
-    assert_eq!(work.loops_joined, work.loops_configured);
+    let drained = done
+        .kernel
+        .as_ref()
+        .expect("the drained connection receipt");
     assert_eq!(
-        closed.outcome.facts.detach,
-        layerfs_protocol::daemon::DetachDisposition::Detached
+        (
+            drained.work.active,
+            drained.work.retained,
+            drained.opcodes.forget_units
+        ),
+        (0, 1, 1),
+        "{:?}",
+        drained.work
     );
 }
 
@@ -502,7 +515,10 @@ fn unlink_with_a_missing_lookup_releases_each_broken_generation() {
         let mount = engine_mount(&client, route).unwrap();
         decrement(&client, route, mount, serial(inode), 1).unwrap();
         fs::remove_file(file).unwrap();
-        within("failed FORGET", || work(h, token).retained == 1);
+        within("failed FORGET", || {
+            let now = work(h, token);
+            now.forget_units == 1 && now.active == 0 && stopped_by(h, token).is_some()
+        });
         assert!(stopped_by(h, token).is_some());
         assert!(mount_entry(&ready.directory).is_some());
         end_with_retained_forget(h, token);
@@ -511,7 +527,6 @@ fn unlink_with_a_missing_lookup_releases_each_broken_generation() {
             client
                 .observe_cleanup(None, token.namespace, token.workspace.to_bytes())
                 .unwrap()
-                == CleanupState::Gone
         });
     }
     let again = rig.mount(4);

@@ -65,18 +65,8 @@ fn status() -> WorkspaceStatus {
         token: token(),
         binding: binding(),
         activity: Activity::Idle,
-        epoch: 1,
-        epoch_saturated: false,
         published: None,
-        local: None,
-        // a Status record carries an engine observation or its refusal
-        local_failure: Some(ControlRefusal {
-            code: ControlCode::Failed,
-            phase: "observe".into(),
-            moved: None,
-            published: None,
-            detail: "engine row".into(),
-        }),
+        local: None, // the engine refused the observation
         broken: None,
         kernel: None,
     }
@@ -88,7 +78,7 @@ pub(crate) fn held(token: WorkspaceToken, directory: String) -> WorkspaceStatus 
     WorkspaceStatus {
         token,
         kernel: Some(layerfs_protocol::daemon::MountStatus {
-            phase: layerfs_protocol::daemon::MountPhase::Ready,
+            mounted: true,
             ready: Some(ReadyMount {
                 token,
                 directory,
@@ -112,6 +102,7 @@ fn mounted(selected: u64) -> MountedWorkspace {
             token: token(),
             directory: "/workspaces/1".to_owned(),
             receipt: MountReceipt {
+                route: layerfs_protocol::provision::daemon_setup::KernelRoute::Fuse,
                 mount: 1,
                 root: 1,
                 mount_id: 1,
@@ -165,8 +156,6 @@ fn serve(stream: TcpStream, drain: Drain, seen: &Sent) {
             Request::Hello(_) => Reply::Hello(DaemonStatus {
                 instance: DAEMON_INSTANCE,
                 phase: DaemonPhase::ControlReady,
-                overlay_sqlite: Some("3.51.0".into()),
-                store_sqlite: Some("3.51.0".into()),
                 store_session: layerfs_protocol::daemon::StoreSession::Unknown,
                 build: layerfs_protocol::daemon::DaemonBuild {
                     stamp: "unknown".to_owned(),
@@ -245,7 +234,7 @@ fn a_workspace_served_over_nfs_is_drained_before_its_status() {
     let controls = controls(endpoint);
     let mut control = controls.lend().unwrap();
     let mut mount = mounted(0);
-    mount.ready.receipt.abi_major = 0;
+    mount.ready.receipt.route = layerfs_protocol::provision::daemon_setup::KernelRoute::Nfs;
     let observed = workspace(&mut control).observe(&mount).unwrap();
     assert_eq!(observed.status, status());
     assert_eq!(*sent.lock().unwrap(), ["Drain", "Status"]);

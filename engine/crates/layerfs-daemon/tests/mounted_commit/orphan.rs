@@ -348,17 +348,24 @@ impl Finished {
 /// One product control Commit on its own thread, attempted once.
 fn commit(service: Arc<Service>, token: WorkspaceToken) -> JoinHandle<Finished> {
     thread::spawn(move || {
-        let request = Request::Commit(CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        });
+        let request = Request::Commit(
+            CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        );
         match service.execute_control(&request) {
             Ok(done) => Finished {
                 outcome: match &done.reply {
-                    Reply::Committed(outcome) => Ok(outcome.clone()),
+                    Reply::Committed {
+                        outcome,
+                        merged: None,
+                        folded: false,
+                    } => Ok(outcome.clone()),
                     other => Err(format!("{other:?}")),
                 },
                 released: done
@@ -379,12 +386,10 @@ fn commit(service: Arc<Service>, token: WorkspaceToken) -> JoinHandle<Finished> 
         }
     })
 }
-/// The Workspace's generation waits, open orphans and maintenance targets, read
-/// as an owner job.
-fn counts(service: &Service, token: WorkspaceToken) -> Option<(u64, u64, u64)> {
+/// The Workspace's open orphans and maintenance targets, read as an owner job.
+fn counts(service: &Service, token: WorkspaceToken) -> Option<(u64, u64)> {
     let resources = service.operation(token).ok()?.overlay().resources().ok()?;
     Some((
-        resources.open.generation_waits,
         resources.open.orphan_files,
         resources.counts.maintenance_targets,
     ))
@@ -432,7 +437,7 @@ impl Scene {
         self.parts.as_ref().unwrap().harness.service.clone()
     }
     /// The counts satisfy `holds`, within `WAIT`.
-    fn counted(&self, what: &str, holds: fn((u64, u64, u64)) -> bool) -> Result<(), String> {
+    fn counted(&self, what: &str, holds: fn((u64, u64)) -> bool) -> Result<(), String> {
         let (service, token) = (self.service(), self.token);
         eventually(WAIT, what, move || {
             counts(&service, token).is_some_and(holds)
@@ -482,7 +487,7 @@ impl Scene {
             "rm held/f1 held/f2 held/f3",
         )?;
         self.counted("the unlinked files are held as orphans", |c| {
-            c.0 == 0 && c.1 == 3 && c.2 == 0
+            c.0 == 3 && c.1 == 0
         })?;
         self.hold.release();
         self.settled(running, "first")?.committed("first")?;
@@ -490,7 +495,7 @@ impl Scene {
         // The Workspace serves, the orphans are still held by their descriptors,
         // and the descriptors read the unlinked files.
         serves(&self.mount, "served-after-the-commit")?;
-        self.counted("the orphans left the generation", |c| c.0 == 0 && c.1 == 3)?;
+        self.counted("the orphans left the generation", |c| c.0 == 3)?;
         let mut holder = self.holder.take().unwrap();
         drop(holder.child.stdin.take());
         let read = holder.finish(WAIT);
@@ -500,7 +505,7 @@ impl Scene {
                 "the descriptors did not read their files: {read:?}"
             ));
         }
-        self.counted("the orphans are reclaimed", |c| c.1 == 0 && c.2 == 0)?;
+        self.counted("the orphans are reclaimed", |c| c.0 == 0 && c.1 == 0)?;
         // What was unlinked after the capture is the next Commit's, observed like the first.
         let next = commit(self.service(), self.token);
         self.settled(next, "next")?.committed("next")?;

@@ -427,21 +427,19 @@ fn a_refused_commit_says_what_the_workspace_holds_and_agrees_with_its_detail() {
 #[test]
 fn unmount_preserves_an_unknown_commit_with_or_without_kernel_facts() {
     use layerfs_protocol::daemon::{
-        AbortDisposition, CommitKnowledge, DetachDisposition, ForcedCleanup, ForcedFacts,
-        ForcedOutcome, MountWork,
+        AbortDisposition, CommitKnowledge, ForceUnmounted, ForcedCleanup, WorkspaceToken,
     };
     use layerfs_sandbox::Unmounted;
     use layerfs_workspace::machine::values::unmounted;
     for result in [
         Unmounted::ClosedWithCommit(CommitKnowledge::Unknown),
-        Unmounted::Forced(Box::new(ForcedOutcome {
-            facts: ForcedFacts {
-                abort: AbortDisposition::Written,
-                detach: DetachDisposition::Detached,
-                commit: CommitKnowledge::Unknown,
-                fenced: 0,
+        Unmounted::Forced(Box::new(ForceUnmounted {
+            token: WorkspaceToken {
+                workspace: layerfs_history::WorkspaceId::from_authority([7; 32]).unwrap(),
+                namespace: 1,
             },
-            work: MountWork::default(),
+            abort: AbortDisposition::Written,
+            commit: CommitKnowledge::Unknown,
             cleanup: ForcedCleanup::Gone,
         })),
     ] {
@@ -460,11 +458,11 @@ fn folded_merge_preserves_the_head_and_warns_without_a_refusal() {
     use layerfs_protocol::daemon::MergedCommit;
     use layerfs_sandbox::route::daemon::workspace::CommitReply;
     let head = CommitId::from_bytes([0x12; 33]).unwrap();
+    let outcome = Box::new(CommitOutcome::UpToDate {
+        head: Some(head),
+        root: layerfs_content::ObjectId::for_bytes(b"fold"),
+    });
     let merged = Box::new(MergedCommit {
-        outcome: CommitOutcome::UpToDate {
-            head: Some(head),
-            root: layerfs_content::ObjectId::for_bytes(b"fold"),
-        },
         from: None,
         head: Some(head),
         lww: Vec::new(),
@@ -473,8 +471,16 @@ fn folded_merge_preserves_the_head_and_warns_without_a_refusal() {
         let raw = layerfs_workspace::machine::values::commit(&reply).unwrap();
         layerfs_workspace::answers::committed(&raw)
     };
-    let normal = answer(CommitReply::Merged(merged.clone()));
-    let folded = answer(CommitReply::MergeFolded(merged));
+    let normal = answer(CommitReply::Committed {
+        outcome: outcome.clone(),
+        merged: Some(merged.clone()),
+        folded: false,
+    });
+    let folded = answer(CommitReply::Committed {
+        outcome,
+        merged: Some(merged),
+        folded: true,
+    });
     assert!(normal.get_text("warning").is_none());
     assert!(folded
         .get_text("warning")

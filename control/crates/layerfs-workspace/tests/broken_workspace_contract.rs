@@ -10,8 +10,7 @@ use layerfs_home::reply::state::{Reason, State};
 use layerfs_home::{disk::paths, secret::keys};
 use layerfs_protocol::daemon::{
     Activity, Answer, Call as ControlCall, ControlCode, ControlRefusal, DaemonPhase, DaemonStatus,
-    MountPhase, MountReceipt, MountStatus, ReadyMount, Reply, Request, WorkspaceStatus,
-    WorkspaceToken,
+    MountReceipt, MountStatus, ReadyMount, Reply, Request, WorkspaceStatus, WorkspaceToken,
 };
 use layerfs_protocol::duplex;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -60,6 +59,7 @@ fn broken_refusal() -> ControlRefusal {
 fn broken_status(activity: Activity) -> WorkspaceStatus {
     let root = ObjectId::for_bytes(b"broken-contract-root");
     let receipt = MountReceipt {
+        route: layerfs_protocol::provision::daemon_setup::KernelRoute::Fuse,
         mount: 1,
         root: 1,
         mount_id: 1,
@@ -95,20 +95,11 @@ fn broken_status(activity: Activity) -> WorkspaceStatus {
             profile: layerfs_content::filesystem::profile_id(),
         },
         activity,
-        epoch: 1,
-        epoch_saturated: false,
         published: None,
         local: None,
-        local_failure: Some(ControlRefusal {
-            code: ControlCode::Failed,
-            phase: "observe".to_owned(),
-            moved: None,
-            published: None,
-            detail: CAUSE.to_owned(),
-        }),
         broken: Some(CAUSE.to_owned()),
         kernel: Some(MountStatus {
-            phase: MountPhase::Ready,
+            mounted: true,
             ready: Some(ReadyMount {
                 token: token(),
                 directory: MOUNT.to_owned(),
@@ -139,8 +130,6 @@ fn serve(stream: TcpStream, seen: &Sent) {
             Request::Hello(_) => Reply::Hello(DaemonStatus {
                 instance: DAEMON_INSTANCE,
                 phase: DaemonPhase::ControlReady,
-                overlay_sqlite: Some("3.51.0".into()),
-                store_sqlite: Some("3.51.0".into()),
                 store_session: layerfs_protocol::daemon::StoreSession::Open,
                 build: layerfs_protocol::daemon::DaemonBuild {
                     stamp: "unknown".to_owned(),
@@ -148,11 +137,11 @@ fn serve(stream: TcpStream, seen: &Sent) {
                 },
             }),
             Request::Status(_) => Reply::Status(Box::new(broken_status(Activity::Uncertain))),
-            Request::Commit(_) => {
+            Request::Commit(_, None) => {
                 note("commit");
                 Reply::Refused(broken_refusal())
             }
-            Request::Attach(_) | Request::AttachNamed { .. } | Request::AttachWith { .. } => {
+            Request::Attach { .. } => {
                 note("attach");
                 Reply::Refused(broken_refusal())
             }
@@ -162,7 +151,7 @@ fn serve(stream: TcpStream, seen: &Sent) {
             }
             Request::DetachRevoked(token, 17) => {
                 note("force");
-                Reply::Unmounted(token)
+                Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
             }
             Request::EndSession => Reply::SessionEnded,
             _ => break,
@@ -336,7 +325,7 @@ fn broken_workspace_refuses_commit_and_allows_unmount() {
 
     // 3. Attach refusal maps identically to Failed + workspace:broken + fix.
     let attach_failure = OperationFailure {
-        request: Request::Attach(token()),
+        request: Request::attach(token()),
         cause: OperationCause::Remote(broken_refusal()),
     };
     let attach_refused = daemon_refusal(&attach_failure).expect("remote broken refusal");

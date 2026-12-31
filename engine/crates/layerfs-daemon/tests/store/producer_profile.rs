@@ -189,7 +189,8 @@ fn published(harness: &Harness, fresh: &Cell<u8>, root: ObjectId) -> Flat {
         .service
         .execute_control(&Request::Mount {
             workspace: WorkspaceId::from_authority([tag; 32]).unwrap(),
-            branch: harness.branch,
+            target: layerfs_protocol::daemon::BindTarget::Id(harness.branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
         })
         .unwrap();
     let token = match &bound.reply {
@@ -208,7 +209,10 @@ fn published(harness: &Harness, fresh: &Cell<u8>, root: ObjectId) -> Flat {
     assert!(operation.ports().failure().unwrap().is_none());
     drop(operation);
     let closed = harness.release(token).unwrap();
-    assert_eq!(closed.reply, Reply::Unmounted(token));
+    assert_eq!(
+        closed.reply,
+        Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
+    );
     flat
 }
 /// The writer's database file and its write-ahead log, as the kernel has them.

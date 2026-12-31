@@ -148,13 +148,16 @@ impl Scene {
     fn refused_commit(&self) {
         let base = self.harness.status(self.ready.token).binding.branch;
         let refused: Result<Success, Failure> =
-            (self.harness.service).execute_control(&Request::Commit(CommitControl {
-                caller: None,
-                token: self.ready.token,
-                force: false,
-                message: None,
-                expected: Some(NodeId::Layer(base.base_layer)),
-            }));
+            (self.harness.service).execute_control(&Request::Commit(
+                CommitControl {
+                    caller: None,
+                    token: self.ready.token,
+                    force: false,
+                    message: None,
+                    expected: Some(NodeId::Layer(base.base_layer)),
+                },
+                None,
+            ));
         let failure = format!("{:?}", refused.expect_err("a Commit over a stale head"));
         assert!(failure.contains("HeadMoved"), "{failure}");
     }

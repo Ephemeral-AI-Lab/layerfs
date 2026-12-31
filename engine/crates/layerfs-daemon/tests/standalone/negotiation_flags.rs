@@ -63,7 +63,7 @@ mod mounted;
 #[path = "../support/mounted_commit.rs"]
 mod rig;
 use layerfs_fuse::request::Opcode;
-use layerfs_protocol::daemon::{MountPhase, Reply};
+use layerfs_protocol::daemon::Reply;
 use mounted::{mount_entry, until};
 use nix::{
     libc,
@@ -411,7 +411,7 @@ fn fp2_the_ready_receipt_is_exactly_the_section_8_1_profile_with_every_forbidden
     // kernel's thread table.
     let status = rig.harness.status(ready.token);
     let kernel = status.kernel.unwrap();
-    assert_eq!(kernel.phase, MountPhase::Ready);
+    assert!(kernel.mounted);
     let work = kernel.work.unwrap();
     let threads = loop_threads();
     println!(
@@ -448,7 +448,10 @@ fn fp2_the_ready_receipt_is_exactly_the_section_8_1_profile_with_every_forbidden
         loop_threads() == 0
     });
     let closed = rig.harness.release(helper).unwrap();
-    assert_eq!(closed.reply, Reply::Unmounted(helper));
+    assert_eq!(
+        closed.reply,
+        Reply::Unmounted(helper, layerfs_protocol::daemon::CommitKnowledge::Absent)
+    );
     drop(closed);
     rig.finish();
 }
@@ -509,7 +512,7 @@ fn fp2_the_kernel_sends_the_requests_of_a_connection_without_four_forbidden_capa
         .unwrap()
         .work
         .unwrap();
-    assert_eq!((work.retained, work.terminal), (0, 0));
+    assert_eq!(work.terminal, 0);
     let receipt = rig.unmount(&ready);
     let counts = opcodes(&receipt);
     let count = |opcode: Opcode| counts[opcode as usize];
@@ -547,7 +550,10 @@ fn fp2_the_kernel_sends_the_requests_of_a_connection_without_four_forbidden_capa
     );
     drop(guard);
     let closed = rig.harness.release(helper).unwrap();
-    assert_eq!(closed.reply, Reply::Unmounted(helper));
+    assert_eq!(
+        closed.reply,
+        Reply::Unmounted(helper, layerfs_protocol::daemon::CommitKnowledge::Absent)
+    );
     drop(closed);
     rig.finish();
 }
@@ -617,7 +623,10 @@ fn fp2_the_largest_read_and_write_frames_stay_within_the_negotiated_131072() {
     assert!(count(Opcode::Write) >= LENGTH as u64 / LIMIT, "{receipt}");
     drop(guard);
     let closed = rig.harness.release(helper).unwrap();
-    assert_eq!(closed.reply, Reply::Unmounted(helper));
+    assert_eq!(
+        closed.reply,
+        Reply::Unmounted(helper, layerfs_protocol::daemon::CommitKnowledge::Absent)
+    );
     drop(closed);
     rig.finish();
 }

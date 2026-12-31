@@ -44,10 +44,11 @@ fn fixture(label: &str) -> Fixture {
 fn mount(id: u8) -> Request {
     Request::Mount {
         workspace: WorkspaceId::from_authority([id; 32]).unwrap(),
-        branch: BranchId::named(
+        target: layerfs_protocol::daemon::BindTarget::Id(BranchId::named(
             LayerStackId::from_authority([23; 16]),
             &HistoryName::new(LANE).unwrap(),
-        ),
+        )),
+        place: layerfs_protocol::daemon::MountPlace::default(),
     }
 }
 
@@ -120,13 +121,16 @@ fn commit_together(
                 scope.spawn(move || {
                     barrier.wait();
                     service
-                        .execute_control(&Request::Commit(CommitControl {
-                            caller: None,
-                            token,
-                            force: false,
-                            message: None,
-                            expected: None,
-                        }))
+                        .execute_control(&Request::Commit(
+                            CommitControl {
+                                caller: None,
+                                token,
+                                force: false,
+                                message: None,
+                                expected: None,
+                            },
+                            None,
+                        ))
                         .map(|done| done.reply)
                 })
             })
@@ -178,7 +182,20 @@ fn stale_workspace_commits_of_different_files_all_publish() {
     let replies = commit_together(&fixture, &tokens);
     let published = replies
         .iter()
-        .filter(|reply| matches!(reply, Reply::Committed(_) | Reply::MergeCommitted(_)))
+        .filter(|reply| {
+            matches!(
+                reply,
+                Reply::Committed {
+                    merged: None,
+                    folded: false,
+                    ..
+                } | Reply::Committed {
+                    merged: Some(_),
+                    folded: false,
+                    ..
+                }
+            )
+        })
         .count();
     assert_eq!(
         published,
@@ -202,7 +219,20 @@ fn stale_workspace_commits_of_one_file_give_one_conflict() {
     let replies = commit_together(&fixture, &tokens);
     let published = replies
         .iter()
-        .filter(|reply| matches!(reply, Reply::Committed(_) | Reply::MergeCommitted(_)))
+        .filter(|reply| {
+            matches!(
+                reply,
+                Reply::Committed {
+                    merged: None,
+                    folded: false,
+                    ..
+                } | Reply::Committed {
+                    merged: Some(_),
+                    folded: false,
+                    ..
+                }
+            )
+        })
         .count();
     let conflicts = replies
         .iter()
@@ -273,13 +303,16 @@ fn unmount_during_capture_retires_on_return_and_unwind() {
             let worker = scope.spawn(move || {
                 service
                     .execute(
-                        &Request::Commit(CommitControl {
-                            token,
-                            caller: None,
-                            message: None,
-                            expected: None,
-                            force: false,
-                        }),
+                        &Request::Commit(
+                            CommitControl {
+                                token,
+                                caller: None,
+                                message: None,
+                                expected: None,
+                                force: false,
+                            },
+                            None,
+                        ),
                         move |_, _, snapshot| {
                             entered.send(()).unwrap();
                             wait.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -415,7 +448,7 @@ fn destructive_unmount_replies_while_the_overlay_job_is_still_running() {
     assert!(service.operation(token).is_err());
     let status = service.execute_control(&Request::Status(token)).unwrap();
     assert!(
-        matches!(status.reply, Reply::Status(ref s) if s.broken.is_some() && s.local_failure.is_some())
+        matches!(status.reply, Reply::Status(ref s) if s.broken.is_some() && s.local.is_none())
     );
     release.send(()).unwrap();
     job.join().unwrap();
@@ -440,7 +473,18 @@ fn check_sibling_progress(fixture: &Fixture) {
     assert_eq!(fixture.service.workspaces(), Some(5));
     for reply in commit_together(fixture, &tokens) {
         assert!(
-            matches!(reply, Reply::Committed(_) | Reply::MergeCommitted(_)),
+            matches!(
+                reply,
+                Reply::Committed {
+                    merged: None,
+                    folded: false,
+                    ..
+                } | Reply::Committed {
+                    merged: Some(_),
+                    folded: false,
+                    ..
+                }
+            ),
             "{reply:?}"
         );
     }
@@ -460,7 +504,7 @@ fn supplied_attempt_is_never_republished() {
         let f = fixture(if force { "replay-force" } else { "replay" });
         let id = CommitAttempt::from_bytes([0xdb; 16]);
         let commit = |token| {
-            f.service.execute_control(&Request::CommitAttempt(
+            f.service.execute_control(&Request::Commit(
                 CommitControl {
                     caller: None,
                     token,
@@ -468,13 +512,20 @@ fn supplied_attempt_is_never_republished() {
                     message: None,
                     expected: None,
                 },
-                id,
+                Some(id),
             ))
         };
         let get = || f.sdk.service.store.history().commit_by_attempt(id).unwrap();
         assert!(get().is_none());
         let first = mounted_write(&f, 44, "original", b"first");
-        assert!(matches!(commit(first).unwrap().reply, Reply::Committed(_)));
+        assert!(matches!(
+            commit(first).unwrap().reply,
+            Reply::Committed {
+                merged: None,
+                folded: false,
+                ..
+            }
+        ));
         let record = get().unwrap();
         let next = mounted_write(&f, 45, "second", b"repeat");
         let failure = commit(next).expect_err("reusing the attempt must fail");

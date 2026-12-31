@@ -104,7 +104,7 @@ fn private_directory(path: &Path) {
 }
 
 /// Starts the actual executable and returns it once it reports its listener.
-fn start(label: &str, handshake_ms: u32, idle_ttl_ms: u32, request_deadline_ms: u32) -> Daemon {
+fn start(label: &str, handshake_ms: u32) -> Daemon {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let directory = std::env::temp_dir().join(format!(
@@ -130,8 +130,6 @@ fn start(label: &str, handshake_ms: u32, idle_ttl_ms: u32, request_deadline_ms: 
         limits: DaemonLimits {
             connections: CONNECTIONS,
             handshake_ms,
-            idle_ttl_ms,
-            request_deadline_ms,
             cache_bytes: 1024 * 1024,
             namespaces: 16,
             pager_kib: 1024,
@@ -306,7 +304,7 @@ fn wait_for_log(path: &Path, needle: &str, count: usize) {
 /// admitted, the pool is whole, and one log line names each failure (#540).
 #[test]
 fn undecodable_records_do_not_consume_control_slots() {
-    let daemon = start("slots", 2000, 60_000, 60_000);
+    let daemon = start("slots", 2000);
     for round in 0..ROUNDS {
         let mut connection = connect(daemon.address);
         connection.send.send(DIE).unwrap();
@@ -336,7 +334,7 @@ fn undecodable_records_do_not_consume_control_slots() {
 /// `LAYERFS-CAPACITY` notice instead of a bare EOF.
 #[test]
 fn no_vacant_slot_writes_the_capacity_notice() {
-    let daemon = start("notice", 10_000, 60_000, 60_000);
+    let daemon = start("notice", 10_000);
     let mut holders = Vec::new();
     for _ in 0..CONNECTIONS {
         holders.push(hello(daemon.address));
@@ -387,7 +385,7 @@ fn no_vacant_slot_writes_the_capacity_notice() {
 /// authenticated client is still admitted afterwards.
 #[test]
 fn concurrent_failures_do_not_deadlock_or_leak() {
-    let daemon = start("concurrent", 3000, 60_000, 60_000);
+    let daemon = start("concurrent", 3000);
     let address = daemon.address;
     let mut threads = Vec::new();
     for _ in 0..16 {
@@ -473,7 +471,6 @@ fn start_ready(
     connections: u16,
     namespaces: u32,
     route: KernelRoute,
-    idle_ttl_ms: u32,
 ) -> (Daemon, BranchId) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -523,8 +520,6 @@ fn start_ready(
         limits: DaemonLimits {
             connections,
             handshake_ms: 60_000,
-            idle_ttl_ms,
-            request_deadline_ms: 60_000,
             cache_bytes: 1024 * 1024,
             namespaces,
             pager_kib: 1024,
@@ -606,10 +601,18 @@ fn reserved_slot_detaches_live_fuse_with_all_32_connections_held() {
 
 fn saturated_detach(route: KernelRoute) {
     use crate::lifetime::exchange;
-    let (daemon, branch) = start_ready("saturated", 32, 16, route, 60_000);
+    let (daemon, branch) = start_ready("saturated", 32, 16, route);
     let mut holders: Vec<_> = (0..32).map(|_| hello_ready(daemon.address)).collect();
     let workspace = layerfs_history::WorkspaceId::from_authority([71; 32]).unwrap();
-    let bound = exchange(&mut holders[0], 2, Request::Mount { workspace, branch });
+    let bound = exchange(
+        &mut holders[0],
+        2,
+        Request::Mount {
+            workspace,
+            target: layerfs_protocol::daemon::BindTarget::Id(branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
+        },
+    );
     let Reply::Bound { token, .. } = bound else {
         panic!("bind: {bound:?}")
     };
@@ -618,7 +621,7 @@ fn saturated_detach(route: KernelRoute) {
             .any(|path| path == directory)
     };
     let directory = if route == KernelRoute::Fuse {
-        let attached = exchange(&mut holders[0], 3, Request::Attach(token));
+        let attached = exchange(&mut holders[0], 3, Request::attach(token));
         let Reply::Ready(ready) = attached else {
             panic!("attach: {attached:?}")
         };
@@ -648,14 +651,10 @@ fn saturated_detach(route: KernelRoute) {
             panic!("detach: {detached:?}")
         };
         assert_eq!(done.token, token);
-        assert_eq!(
-            done.outcome.facts.detach,
-            layerfs_protocol::daemon::DetachDisposition::Detached
-        );
         assert!(!mounted(&directory), "still mounted: {directory}");
     } else {
         assert!(
-            matches!(&detached, Reply::Unmounted(actual) | Reply::UnmountPending(actual, layerfs_protocol::daemon::CommitKnowledge::Absent) if *actual == token),
+            matches!(&detached, Reply::Unmounted(actual, layerfs_protocol::daemon::CommitKnowledge::Absent) | Reply::UnmountPending(actual, layerfs_protocol::daemon::CommitKnowledge::Absent) if *actual == token),
             "{detached:?}"
         );
     }
@@ -684,8 +683,8 @@ fn saturated_detach(route: KernelRoute) {
 /// anything else with `Capacity` and a close (#547 slice 3).
 #[test]
 fn reserved_slot_serves_recovery_and_refuses_everything_else() {
-    let (daemon, _) = start_ready("recovery", CONNECTIONS, 32, KernelRoute::Nfs, 60_000);
-    // Hold every pool slot idle; `idle_ttl` is large, so no reclamation runs.
+    let (daemon, _) = start_ready("recovery", CONNECTIONS, 32, KernelRoute::Nfs);
+    // Hold every pool slot idle; the daemon reclaims no idle connection.
     // Each holder's Hello reply shows the daemon opened its Store and reports
     // ControlReady. None is dropped first: a dropped client's slot comes free
     // only once its worker saw the close (#1253).
@@ -826,7 +825,7 @@ fn reserved_slot_serves_recovery_and_refuses_everything_else() {
 /// `{ "open": 32, "limit": 32 }`, and refuses the 34th with `NoPoolSlot`.
 #[test]
 fn thirty_two_concurrent_connections_admitted_and_one_recovery_then_capacity() {
-    let (daemon, _) = start_ready("cap32", CONNECTIONS, 32, KernelRoute::Nfs, 60_000);
+    let (daemon, _) = start_ready("cap32", CONNECTIONS, 32, KernelRoute::Nfs);
     let mut holders: Vec<Connection> = (0..CONNECTIONS)
         .map(|_| hello_ready(daemon.address))
         .collect();
@@ -905,7 +904,7 @@ fn thirty_two_concurrent_connections_admitted_and_one_recovery_then_capacity() {
 /// and another client asks for one.
 #[test]
 fn idle_control_connections_are_not_reaped_for_an_extra_client() {
-    let (daemon, _) = start_ready("no-reap", CONNECTIONS, 32, KernelRoute::Nfs, 50);
+    let (daemon, _) = start_ready("no-reap", CONNECTIONS, 32, KernelRoute::Nfs);
     let holders: Vec<Connection> = (0..CONNECTIONS)
         .map(|_| hello_ready(daemon.address))
         .collect();
@@ -954,7 +953,7 @@ fn thirty_two_concurrent_commits_are_all_served() {
         }
     }
 
-    let (daemon, branch) = start_ready("commits32", CONNECTIONS, 32, KernelRoute::Nfs, 60_000);
+    let (daemon, branch) = start_ready("commits32", CONNECTIONS, 32, KernelRoute::Nfs);
     let address = daemon.address;
     let total = usize::from(CONNECTIONS);
     let connections: Vec<_> = (0..total).map(|_| hello_ready(address)).collect();
@@ -987,7 +986,8 @@ fn thirty_two_concurrent_commits_are_all_served() {
                             id: 2,
                             request: Request::Mount {
                                 workspace: WorkspaceId::from_authority(seed).unwrap(),
-                                branch,
+                                target: layerfs_protocol::daemon::BindTarget::Id(branch),
+                                place: layerfs_protocol::daemon::MountPlace::default(),
                             },
                         }
                         .encode()
@@ -1028,13 +1028,16 @@ fn thirty_two_concurrent_commits_are_all_served() {
                     .send(
                         &Call {
                             id: 3,
-                            request: Request::Commit(CommitControl {
-                                caller: None,
-                                token,
-                                force: false,
-                                message: None,
-                                expected: None,
-                            }),
+                            request: Request::Commit(
+                                CommitControl {
+                                    caller: None,
+                                    token,
+                                    force: false,
+                                    message: None,
+                                    expected: None,
+                                },
+                                None,
+                            ),
                         }
                         .encode()
                         .unwrap(),
@@ -1044,7 +1047,11 @@ fn thirty_two_concurrent_commits_are_all_served() {
                     .unwrap()
                     .reply
                 {
-                    Reply::Committed(CommitOutcome::UpToDate { .. }) => {}
+                    Reply::Committed {
+                        outcome: CommitOutcome::UpToDate { .. },
+                        merged: None,
+                        folded: false,
+                    } => {}
                     other => panic!("slot {index} commit failed: {other:?}"),
                 }
                 connection
@@ -1150,7 +1157,7 @@ fn thread_limit_a_worker_the_os_refused_closes_its_connection_before_the_hello()
         eprintln!("NOT_RUN thread_limit: {reason}");
         return;
     }
-    let mut daemon = start("thread-limit", 10_000, 60_000, 60_000);
+    let mut daemon = start("thread-limit", 10_000);
     let before = capacity(daemon.address);
     let pid = daemon.child.id();
     let (soft, hard) = nproc(pid);

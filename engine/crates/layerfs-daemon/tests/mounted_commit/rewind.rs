@@ -132,7 +132,7 @@ fn rewinddir_retires_the_positions_telldir_gave_before_it() {
 
     quiet(&h, ready.token);
     let work = h.status(ready.token).kernel.unwrap().work.unwrap();
-    assert_eq!((work.retained, work.terminal), (0, 0));
+    assert_eq!(work.terminal, 0);
     println!("MOUNTED_REWIND names={NAMES} work={work:?}");
     unmounted(&h, &ready);
     h.stop();

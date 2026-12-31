@@ -14,11 +14,9 @@ use layerfs_daemon::{
 };
 use layerfs_fuse::request::Opcode;
 use layerfs_history::HistoryCatalog;
-use layerfs_overlay::{CleanupState, KernelMount, KernelMountState, StoredCounts};
+use layerfs_overlay::{KernelMount, KernelMountState, StoredCounts};
 use layerfs_persistence::SqliteHandles;
-use layerfs_protocol::daemon::{
-    Activity, MountPhase, MountWork, ReadyMount, Reply, WorkspaceToken,
-};
+use layerfs_protocol::daemon::{Activity, MountWork, ReadyMount, Reply, WorkspaceToken};
 use layerfs_storage::{port::PackPersistence, ReservationBlocks, Storage};
 use mounted::{mount_entry, Harness, COMMAND};
 use std::{
@@ -142,8 +140,8 @@ fn mount_state(client: &OwnerClient, route: Route, mount: KernelMount) -> Kernel
         },
     )
 }
-/// One maintained point observation of the namespace's close and cleanup.
-fn cleanup(client: &OwnerClient, token: WorkspaceToken) -> CleanupState {
+/// True once the namespace's file is gone.
+fn cleanup(client: &OwnerClient, token: WorkspaceToken) -> bool {
     // The Workspace's own file can already be gone: the daemon roster
     // answers for the original namespace and incarnation.
 
@@ -452,7 +450,7 @@ impl Staged {
     fn live(&self) -> bool {
         engine_mount(&self.client, self.route) == Some(self.mount)
             && mount_state(&self.client, self.route, self.mount) == KernelMountState::Live
-            && cleanup(&self.client, self.ready.token) == CleanupState::Live
+            && !self.client.state(self.route).unwrap().closed
             && self.harness.engine(self.ready.token).namespaces == 1
     }
     /// After a complete teardown: the namespace reaches `Gone`, the engine's
@@ -465,7 +463,7 @@ impl Staged {
             || format!("{name}: Store read calls after the teardown: {calls:?}"),
         );
         before("cleanup state Gone", LONG, || {
-            cleanup(&self.client, self.ready.token) == CleanupState::Gone
+            cleanup(&self.client, self.ready.token)
         });
         let mut last = self.harness.engine(self.helper);
         before(
@@ -497,7 +495,10 @@ impl Staged {
         } = self;
         drop((open, caller, guard));
         let closed = harness.release(helper).unwrap();
-        assert_eq!(closed.reply, Reply::Unmounted(helper));
+        assert_eq!(
+            closed.reply,
+            Reply::Unmounted(helper, layerfs_protocol::daemon::CommitKnowledge::Absent)
+        );
         drop(closed);
         harness.stop();
         drop(store);
@@ -544,8 +545,7 @@ fn unmount_beside(held: Held) {
     let rows = engine_rows(&staged.harness, staged.ready.token);
     let readers = staged
         .harness
-        .status(token)
-        .local
+        .try_local(token)
         .map(|local| local.base_readers);
     println!(
         "{name} held: handoffs={}->{} active={} gate={:?} reader_demands={}->{} engine_rows(idle={:?} held={rows:?}) base_readers={readers:?}",
@@ -576,8 +576,8 @@ fn unmount_beside(held: Held) {
         let status = staged.harness.status(token);
         let now = staged.work();
         let untouched = status.activity == Activity::Idle
-            && staged.harness.phase(token) == MountPhase::Ready
-            && (now.active, now.terminal, now.retained) == (1, inside.terminal, 0)
+            && staged.harness.mounted(token)
+            && (now.active, now.terminal) == (1, inside.terminal)
             && now.completed == inside.completed
             && staged.gate.observe().holding == 1
             && mount_entry(&staged.ready.directory).is_some()
@@ -637,7 +637,7 @@ fn unmount_beside(held: Held) {
     assert!(exit.success(), "{name}: the caller ended {exit:?}");
     quiet(&staged.harness, token);
     let after = staged.work();
-    assert_eq!((after.retained, after.terminal), (0, 0), "{after:?}");
+    assert_eq!(after.terminal, 0, "{after:?}");
 
     // The same Unmount now completes, and the Workspace's rows retire.
     let done = staged.harness.unmount(&staged.ready);

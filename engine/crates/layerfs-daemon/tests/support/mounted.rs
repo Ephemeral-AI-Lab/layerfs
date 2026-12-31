@@ -8,9 +8,7 @@ use layerfs_daemon::{
     Owner, OwnerConfig,
 };
 use layerfs_history::{BranchId, WorkspaceId};
-use layerfs_protocol::daemon::{
-    MountPhase, ReadyMount, Reply, Request, WorkspaceStatus, WorkspaceToken,
-};
+use layerfs_protocol::daemon::{ReadyMount, Reply, Request, WorkspaceStatus, WorkspaceToken};
 use nix::unistd::{Gid, Uid};
 use std::{
     cell::Cell,
@@ -229,7 +227,8 @@ impl Harness {
             .service
             .execute_control(&Request::Mount {
                 workspace,
-                branch: self.branch,
+                target: layerfs_protocol::daemon::BindTarget::Id(self.branch),
+                place: layerfs_protocol::daemon::MountPlace::default(),
             })
             .unwrap()
             .reply
@@ -239,7 +238,7 @@ impl Harness {
         }
     }
     pub fn try_attach(&self, token: WorkspaceToken) -> Result<Success, Failure> {
-        self.service.execute_control(&Request::Attach(token))
+        self.service.execute_control(&Request::attach(token))
     }
     pub fn attach(&self, token: WorkspaceToken) -> ReadyMount {
         match self.try_attach(token).unwrap().reply {
@@ -256,7 +255,7 @@ impl Harness {
         token: WorkspaceToken,
         writeback: bool,
     ) -> Result<Success, Failure> {
-        self.service.execute_control(&Request::AttachWith {
+        self.service.execute_control(&Request::Attach {
             token,
             writeback,
             name: None,
@@ -266,7 +265,7 @@ impl Harness {
     }
     /// One Attach at an explicit mount target, attempted once.
     pub fn try_attach_at(&self, token: WorkspaceToken, target: &Path) -> Result<Success, Failure> {
-        self.service.execute_control(&Request::AttachWith {
+        self.service.execute_control(&Request::Attach {
             token,
             writeback: false,
             name: None,
@@ -285,6 +284,18 @@ impl Harness {
     pub fn try_drain(&self, token: WorkspaceToken) -> Result<Success, Failure> {
         self.service.execute_control(&Request::Drain(token))
     }
+    /// The Workspace's own engine row, observed on its owner as the
+    /// daemon's Status observes it; its revision, capture and base readers
+    /// are not part of the control Status record. `None` when the
+    /// Workspace is closing or the owner refuses the observation.
+    pub fn try_local(&self, token: WorkspaceToken) -> Option<layerfs_overlay::WorkspaceState> {
+        let route = self.service.operation(token).ok()?.workspace().route();
+        self.owner.client().observe_state(route).ok()
+    }
+    /// [`Self::try_local`] of a Workspace whose row must be observable.
+    pub fn local(&self, token: WorkspaceToken) -> layerfs_overlay::WorkspaceState {
+        self.try_local(token).expect("local row")
+    }
     pub fn status(&self, token: WorkspaceToken) -> WorkspaceStatus {
         match self
             .service
@@ -296,20 +307,22 @@ impl Harness {
             other => panic!("{other:?}"),
         }
     }
-    pub fn phase(&self, token: WorkspaceToken) -> MountPhase {
-        self.status(token).kernel.unwrap().phase
+    pub fn mounted(&self, token: WorkspaceToken) -> bool {
+        self.status(token).kernel.unwrap().mounted
     }
     /// One product control Commit: the captured namespace producer through
     /// `execute_control`, attempted once on the caller's thread.
     pub fn try_commit(&self, token: WorkspaceToken) -> Result<Success, Failure> {
-        self.service
-            .execute_control(&Request::Commit(layerfs_protocol::daemon::CommitControl {
+        self.service.execute_control(&Request::Commit(
+            layerfs_protocol::daemon::CommitControl {
                 caller: None,
                 token,
                 force: false,
                 message: None,
                 expected: None,
-            }))
+            },
+            None,
+        ))
     }
     pub fn release(&self, token: WorkspaceToken) -> Result<Success, Failure> {
         self.service
@@ -325,18 +338,12 @@ impl Harness {
             panic!("unexpected unmount reply: {:?}", done.reply);
         };
         assert_eq!(closed.token, ready.token);
-        let work = &closed.outcome.work;
-        assert_eq!((work.active, work.retained), (0, 0));
-        assert_eq!(work.loops_joined, work.loops_configured);
-        assert_eq!(
-            closed.outcome.facts.detach,
-            layerfs_protocol::daemon::DetachDisposition::Detached
-        );
         if let Some(receipt) = &done.kernel {
             assert!(format!("{receipt:?}").contains("Drained"), "{receipt:?}");
+            assert_eq!((receipt.work.active, receipt.work.retained), (0, 0));
         } else {
             assert_eq!(
-                closed.outcome.cleanup,
+                closed.cleanup,
                 layerfs_protocol::daemon::ForcedCleanup::Held
             );
             until("deferred close retires this generation", || {
@@ -373,6 +380,20 @@ impl Harness {
         drop(self.service);
         drop(self.serving);
         self.owner.stop().unwrap();
+    }
+}
+/// The doctor's registry generation, a hash over every entry's internal
+/// control epoch (the Status record no longer carries one): equal before
+/// and after means no entry changed in between. `None` when the registry
+/// admission is busy.
+pub fn doctor_generation(service: &Service) -> Option<String> {
+    let call = Request::Sdk(layerfs_protocol::sdk::SdkCall {
+        method: "sandbox.doctor_workspaces".into(),
+        args: layerfs_protocol::sdk::SdkValue::map([]),
+    });
+    match service.execute_control(&call).ok()?.reply {
+        Reply::Sdk(page) => page.get_text("generation").map(str::to_owned),
+        _ => None,
     }
 }
 /// A bounded observation loop for asynchronous kernel or maintenance effects.

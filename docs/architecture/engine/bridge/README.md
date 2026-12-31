@@ -30,11 +30,11 @@ by [Control: Machines](../../control/machines/workers-and-reach.md).
      record = u16 BE length | AEAD(plaintext <= 65 519) | 16-byte tag
 
  first record (InitialRecord::decode, by magic)
-   "LFSC\x03" Call { id, Request }  --> Answer { id, Reply }  "LFSA\x04"
+   "LFSC\x04" Call { id, Request }  --> Answer { id, Reply }  "LFSA\x05"
    "LFSI\x01" StoreManifest         --> InstallReply           "LFSR\x01"
               file bytes ... "LFSF\x01" INSTALL_FINISH
 
- out of band: protected config file  "LFSD\x09" DaemonSetup
+ out of band: protected config file  "LFSD\x0a" DaemonSetup
 ```
 
 ## What it does
@@ -57,17 +57,21 @@ by [Control: Machines](../../control/machines/workers-and-reach.md).
 ### Control records
 
 ```text
-Call   = "LFSC\x03" | id u64 BE (nonzero) | [12|21, scope[32]] | tag | fields
-Answer = "LFSA\x04" | id u64 BE           | reply kind          | fields
+Call   = "LFSC\x04" | id u64 BE (nonzero) | [12|21, scope[32]] | tag | fields
+Answer = "LFSA\x05" | id u64 BE           | reply kind          | fields
 ```
 
-The versions moved from `LFSC\x02` / `LFSA\x03` to reject older peers
-at Hello before sending a caller-identified Commit (#470). There
-is no compatibility period. A first record that is a control call of another
+The versions moved from `LFSC\x03` / `LFSA\x04` to reject older peers
+after retired fields and states (among them the mount phase and the
+`Queued` forced cleanup) left the wire records (and `LFSD\x0a` replaces
+`LFSD\x09` for the shortened setup limits). The same bump folds the
+alternative Mount, Attach, Commit, Status, Committed and Unmounted forms into
+one record each and drops control fields no caller read (#469); a retired
+tag fails decoding. There is no compatibility period. A first record that is a control call of another
 version (`LFSC` with another version byte) is answered, before the
 connection closes, `Refused { Failed, phase: "hello:version" }` in this
 build's form (`version_refusal`). When reopening a Sandbox, the previous
-client rejects the `LFSA\x04` magic and reports `Failed` with
+client rejects the `LFSA\x05` magic and reports `Failed` with
 `layerfs home doctor` as the fix. It would treat EOF as a busy daemon
 and a `Failed` reply encoded in its own format as a temporary refusal.
 The current client also reports an unreadable Hello or premature EOF
@@ -77,17 +81,15 @@ before sending the requested operation
 
 | Tag | `Request` | Daemon answer on success |
 | --- | --- | --- |
-| 1 | `Mount { workspace, branch }` | `Bound { token, binding }` |
-| 15 | `MountNamed { workspace, project, branch }` | `Bound`, or `SdkRefused` `NoSuchProject` / `NoSuchBranch` |
-| 9 | `Attach(token)` | `Ready(ReadyMount)` |
-| 2 | `Commit(CommitControl)` (legacy, service assigns the attempt) | `Committed`, `MergeCommitted` or `Conflict` |
-| 26 | 16-byte caller attempt followed by the tag 2 fields | Same replies. An older daemon rejects this tag before admission. The caller never retries it as tag 2. |
+| 1 | `Mount { workspace, target, place }`: `target` is `BindTarget::Id(branch)` (kind 1) or `BindTarget::Named { project, branch }` (kind 2); `place` is one flags byte and the names it marks (flags 0 knows none) | `Bound { token, binding }`; a named bind may answer `SdkRefused` `NoSuchProject` / `NoSuchBranch` |
+| 9 | `Attach { token, writeback, name, target, allow_other }`: one flags byte (bit 0 `writeback`, 1 `name`, 2 `target`, 3 `allow_other`), then the name and the target it marks | `Ready(ReadyMount)`; one that asks for writeback, a target or `allow_other` may answer `SdkRefused` `Unsupported` |
+| 2 | `Commit(CommitControl, Option<CommitAttempt>)`: one presence byte, the 16-byte caller attempt when present, then the control | `Committed { outcome, merged, folded }` or `Conflict`. The caller never resends a Commit without its attempt. |
 | 3 | `Status(token)` | `Status(WorkspaceStatus)` |
 | 10 | `Locate(workspace)` | `Located(WorkspaceStatus)` |
 | 19 | `Drain(token)` | `Drained(token)` |
 | 30 | `RevokeForUnmount(token)` | `Revoked(token, ticket)` |
 | 29 | `DetachRevoked(token, ticket)` | `ForceUnmounted` for a mount, `UnmountPending` for deferred logical cleanup |
-| 31 | `ReleaseUnattached(token)` | `Unmounted(token)` after Close |
+| 31 | `ReleaseUnattached(token)` | `Unmounted(token, CommitKnowledge)` after Close |
 | 32 | `ResumeRelease(token)` | The retained detach receipt for the same generation |
 | 4, 11, 27 | Retired teardown requests | Reject these tags. Reply tag 4 still means `Unmounted`. |
 | 7 | `Hello(HelloRequest)` | `Hello(DaemonStatus)` |
@@ -95,9 +97,15 @@ before sending the requested operation
 | 20 | `Sdk(SdkCall { method, args })` | `Sdk(value)` or `SdkRefused` |
 | 12 / 21 | `Observed { scope, request, traced }` | the inner reply; traced (21) wraps it in `Observed { reply, telemetry }` |
 | 5, 6, 14 | retired (`Fork`, `History`, `Branches`; removed 2026-12-28) | refused as unknown; their reply kinds 5, 6 and 17 are retired too; never reuse either |
+| 15 to 18, 22 to 26 | retired (`MountNamed`, `MountPlaced`, `MountNamedPlaced`, `AttachNamed`, `AttachWith` kinds, `CommitAttempt`; folded into 1, 9 and 2 by #469) | refused as unknown; never reuse |
 
-Any operation can answer `Refused(ControlRefusal)`. Reply tags 12 and 15 and
-mount phase 6 are retired. A stale reply using them fails decoding. See
+Any operation can answer `Refused(ControlRefusal)`. Reply tags 12 and 15,
+13 (Status with a mount block), 18, 26 and 27 (the merged and folded
+Commit replies) and 25 (`UnmountedWithCommit`), the last ones folded into
+tags 3, 2 and 4 by #469, and the mount phase tags 2 to 7 (the byte is now
+the `mounted` boolean) are retired. A stale reply using them fails
+decoding. `ForcedCleanup` has no gap since #469: the value of the retired
+`Queued` now names `Gone`, which only a peer of this version reads. See
 [`reply.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/reply.rs),
 [`request.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/request.rs).
 
@@ -105,11 +113,11 @@ mount phase 6 are retired. A stale reply using them fails decoding. See
 | --- | --- | --- |
 | `WorkspaceToken` | `WorkspaceId` + daemon-local `namespace`; a stale token is refused, never redirected | [`request.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/request.rs) |
 | `ControlRefusal` | `ControlCode` (`Busy`, `HeadMoved`, `Missing`, `Capacity`, `Invalid`, `Failed`, `Unknown`), phase, `moved`, `published`, detail. The code decides; detail is never parsed | [`request.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/request.rs) |
-| `WorkspaceStatus` | token, last acknowledged binding, `Activity` (`Idle`, `Committing`, `Closing`, `Uncertain`, `LocalFailure`, `Attaching`), epoch, `published`, `LocalObservation`, `local_failure`, `broken` (the cause, when the Workspace is broken), `MountStatus` | [`request.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/request.rs) |
-| `MountStatus`, `ReadyMount`, `MountReceipt` | `MountPhase` 1–3 and 7 (`Unattached`, `Attaching`, `Ready`, `Unmounting`). Legacy tag 5 also reads as Unmounting. The detached bit records confirmed detach; mount directory at most `MOUNT_DIRECTORY_LIMIT` 1 024 bytes; negotiated kernel facts | [`mount.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/mount.rs) |
-| `ForceUnmounted` | `ForcedFacts { abort, detach, commit, fenced }`, `MountWork`, `ForcedCleanup` (`Held`, `Queued`, `Gone`, `Unobserved`) | [`forced.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/forced.rs) |
-| `ConflictReport`, `MergedCommit` | Text fields carry up to `TEXT_FIELD_LIMIT` (4,096 bytes). The conflict report always fits one control record: it keeps the leading conflicts whose headers fit, then each one's leading hunks, whole, while they fit beside the headers still to come. It sets `truncated` when conflicts or hunks are omitted or a hunk line is clipped. | [`commit.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/commit.rs) |
-| `HelloRequest`, `DaemonStatus` | `expected_instance` (never zero), `wait_for_store`; status = instance, `DaemonPhase` (`InstallPending` 1, `Installing` 2, `Retained` 3, `ControlReady` 4, `Recovery` 5: ready, on the reserved slot), overlay and Store SQLite versions (both required at `ControlReady` and `Recovery`), then one trailing `StoreSession` byte (`Unknown` 0, `NotOpen` 1, `Open` 2, `Quarantined` 3, `Uncertain` 4, `Stale` 5; an answer that ends before it reads `Unknown`, a larger byte is refused; [Daemon](../daemon/README.md#phases-and-hello)) | [`hello.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/hello.rs) |
+| `WorkspaceStatus` | token, last acknowledged binding, `Activity` (`Idle`, `Committing`, `Closing`, `Uncertain`, `LocalFailure`, `Attaching`), `published`, `LocalObservation` (`base_root`, `dirty_inodes`, `dirty_directory_entries`; absent when the engine refused the observation), `broken` (the cause, when the Workspace is broken), then one optional `MountStatus` block, the same codec for `Status` (tag 3) and `Located` (tag 11) | [`request.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/request.rs) |
+| `MountStatus`, `ReadyMount`, `MountReceipt` | `mounted`, one boolean byte: attached, handshake complete and every receive loop serving. It is false while unattached, during an Attach and once a terminal unmount owns the mount. `detached` marks the last; `ready` and `detached` are absent and false both while unattached and during an Attach, which only `Activity` (`Attaching`) tells apart. The retired phase tags 2 to 7 fail decoding as a boolean. The detached bit records confirmed detach; mount directory at most `MOUNT_DIRECTORY_LIMIT` 1 024 bytes; the receipt names its `KernelRoute` (`Fuse` 0, `Nfs` 1, `FuseUser` 2; `holds_writes` is writeback or `Nfs`), then the negotiated kernel facts (all zero but the window on NFS) | [`mount.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/mount.rs) |
+| `ForceUnmounted` | one flat record: token, `abort`, `commit` (`CommitKnowledge`), `ForcedCleanup` (`Held` 1, `Gone` 2, `Unobserved` 3, renumbered by #469). The teardown's counters are not here: a FUSE observation carries them in sections 24 (receive loops), 25 (requests), 26 (opcodes) and 27 (abort); for an NFS Workspace those sections are `unavailable` | [`forced.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/forced.rs) |
+| `ConflictReport`, `MergedCommit` | `MergedCommit` holds the merge decisions only (`from`, `head`, `lww`); its publication is the `Committed` reply's `outcome`. Text fields carry up to `TEXT_FIELD_LIMIT` (4,096 bytes). The conflict report always fits one control record: it keeps the leading conflicts whose headers fit, then each one's leading hunks, whole, while they fit beside the headers still to come. It sets `truncated` when conflicts or hunks are omitted or a hunk line is clipped. | [`commit.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/commit.rs) |
+| `HelloRequest`, `DaemonStatus` | `expected_instance` (never zero), `wait_for_store`; status = instance, `DaemonPhase` (`InstallPending` 1, `Installing` 2, `Retained` 3, `ControlReady` 4, `Recovery` 5: ready, on the reserved slot), then one `StoreSession` byte (`Unknown` 0, `NotOpen` 1, `Open` 2, `Quarantined` 3, `Uncertain` 4, `Stale` 5; only the byte 0 reads `Unknown`, and an answer without the byte or with a larger one is refused; [Daemon](../daemon/README.md#phases-and-hello)), then the `build` it runs, which the answer must carry | [`hello.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/hello.rs) |
 
 ### SDK values
 
@@ -123,7 +131,7 @@ mount phase 6 are retired. A stale reply using them fails decoding. See
 
 ### Daemon setup
 
-`DaemonSetup` is a private config record (`LFSD\x09`), never sent on a
+`DaemonSetup` is a private config record (`LFSD\x0a`), never sent on a
 channel and never in env or argv.
 
 | Field | Meaning |
@@ -136,8 +144,6 @@ channel and never in env or argv.
 | `command_uid`, `command_gid` | Identity presented as every inode's owner |
 | `limits.connections` | Maximum simultaneous ordinary control connections. One additional socket serves installation or recovery |
 | `limits.handshake_ms` | I/O wait during authentication and the first record |
-| `limits.idle_ttl_ms` | Retained for the `LFSD\x09` layout; unused (no idle eviction) |
-| `limits.request_deadline_ms` | Retained for the `LFSD\x09` layout; unused (no request expiry) |
 | `limits.cache_bytes`, `namespaces`, `pager_kib` | Shared immutable cache allowance; admitted Workspaces; overlay pager suggestion |
 | `limits.serial_low_water` | Unconsumed inode serials below which a create reserves early |
 | `store` | `Sqlite { locator, install }` or `Postgres { url, schema, synchronous_commit, authority }` |
