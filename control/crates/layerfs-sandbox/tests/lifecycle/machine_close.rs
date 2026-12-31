@@ -331,41 +331,144 @@ fn a_starting_worker_closes_the_previous_worker_s_sandboxes_and_keeps_leftovers(
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// A worker start leaves an earlier-layout record entirely alone (#1732):
-/// the live process it names is not signalled and its run folder stays.
-#[test]
-fn worker_start_leaves_an_outdated_record_untouched() {
-    let root = new_root("outdated");
-    let mut child = std::process::Command::new("/bin/sleep")
-        .arg("60")
-        .spawn()
-        .unwrap();
-    let live = LocalProcess::observe(child.id()).unwrap();
-    let (run, daemon) = run_folder(&root, "work", live);
+/// [`worker_record`] as LayerFS 2.0.1 wrote it (records layout 4): its init
+/// stages `outer` and `inner` (none for a record that names no inner one),
+/// and one Store's daemon.
+fn worker_record_4(
+    root: &Path,
+    name: &str,
+    outer: LocalProcess,
+    inner: Option<LocalProcess>,
+) -> PathBuf {
+    let (_, store) = run_folder(root, name, inner.unwrap_or(outer));
+    let (run, mut daemon) = run_folder(root, name, outer);
+    if let Some(inner) = inner {
+        daemon = daemon.with_inner(inner.pid, inner.start);
+    }
+    let folder = paths::sandbox_dir(root, name);
+    let of_store = layerfs_sandbox::record::discovery::daemon_dir(&folder, "app");
+    std::fs::create_dir_all(&of_store).unwrap();
+    write_record(&of_store.join("record.json"), &store.to_record()).unwrap();
     write_record(
-        &paths::sandbox_record(&root, "work"),
+        &paths::sandbox_record(root, name),
         &SdkValue::map([
-            ("name", t("work")),
+            ("name", t(name)),
+            ("machine", t("docker")),
             ("layout", SdkValue::Int(4)),
+            ("backend", t("namespaces")),
             ("runtime_id", t("ab")),
             ("environment", daemon.to_record()),
         ]),
     )
     .unwrap();
+    run
+}
+
+/// After an update (layerfs#1939) `machine start` stops the old worker, closes
+/// the home's records and starts a worker of the new build. That worker closes
+/// a Sandbox an earlier build recorded once its init stages are gone, so its
+/// name can be created again: `updated`, whose home record the same start
+/// removed, and `stuck`, whose home record LayerFS 2.0.2 removed before and
+/// whose daemon record cannot be read. One whose record names another
+/// Sandbox's run folder keeps both.
+#[test]
+fn an_update_frees_the_names_of_an_earlier_build_s_sandboxes() {
+    let (home, root) = (new_root("update-home"), new_root("update-worker"));
+    let mut child = std::process::Command::new("/bin/sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let gone = || LocalProcess::observe(child.id()).unwrap();
+    let runs = [
+        worker_record_4(&root, "updated", gone(), Some(gone())),
+        worker_record_4(&root, "stuck", gone(), Some(gone())),
+    ];
+    let unread = paths::sandbox_dir(&root, "stuck").join("daemon/app/record.json");
+    std::fs::write(&unread, b"7").unwrap();
+    let shared = worker_record_4(&root, "shared", gone(), Some(gone()));
+    std::fs::write(shared.join("owner"), b"/elsewhere/sandbox/shared").unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    for run in &runs {
+        std::fs::create_dir(private_root(run)).unwrap();
+    }
+    write_record(
+        &paths::sandbox_record(&home, "updated"),
+        &SdkValue::map([
+            ("name", t("updated")),
+            ("layout", SdkValue::Int(4)),
+            ("machine", t("dev")),
+            ("id", t("updated")),
+            ("runtime", t("namespaces")),
+        ]),
+    )
+    .unwrap();
+    // what `sandbox create` reads on the worker, and refuses
+    let recorded = |name: &str| {
+        layerfs_sandbox::record::discovery::started(&paths::sandbox_dir(&root, name))
+            .map(|found| found.is_some())
+            .map_err(|refusal| refusal.code)
+    };
+    assert_eq!(recorded("updated"), Err("Unsupported".to_owned()));
+    assert_eq!(recorded("stuck"), Err("Unsupported".to_owned()));
+
+    let mut sink = |_| {};
+    let mut events = layerfs_home::reply::events::Events::new(&mut sink);
+    let close = layerfs_sandbox::users::MACHINE.related().close_on;
+    let closed = close(&home, "dev", Reach::Ended, &mut events).unwrap();
+    assert_eq!(closed.closed, ["updated"], "{closed:?}");
+    layerfs_sandbox::record::sweep::worker_start(&root);
+    for (name, run) in ["updated", "stuck"].iter().zip(&runs) {
+        assert_eq!(recorded(name), Ok(false), "{name} is still taken");
+        assert!(!paths::sandbox_dir(&root, name).exists(), "{name}");
+        assert!(free_to_create(run), "{} is left", run.display());
+    }
+    assert!(paths::sandbox_record(&root, "shared").is_file());
+    assert!(shared.join("daemon.log").is_file());
+    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A worker start leaves an earlier-layout record entirely alone (#1732)
+/// until its Sandbox is proven ended: neither init stage is signalled, and its
+/// run folder and record stay, while one of them still runs, when it names no
+/// inner one, and for the retired docker backend. It guards what worked
+/// before #1939 too.
+#[test]
+fn worker_start_leaves_an_outdated_record_not_proven_ended_untouched() {
+    let root = new_root("outdated");
+    let sleep = || {
+        std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .unwrap()
+    };
+    let (mut child, mut ended) = (sleep(), sleep());
+    let live = || LocalProcess::observe(child.id()).unwrap();
+    let gone = || LocalProcess::observe(ended.id()).unwrap();
+    let runs = [
+        worker_record_4(&root, "outer", live(), Some(gone())),
+        worker_record_4(&root, "inner", gone(), Some(live())),
+        worker_record_4(&root, "unnamed", gone(), None),
+        worker_record_4(&root, "docker", gone(), Some(gone())),
+    ];
+    let docker = paths::sandbox_record(&root, "docker");
+    let text = std::fs::read_to_string(&docker).unwrap();
+    let text = text.replace(r#""backend":"namespaces""#, r#""backend":"docker""#);
+    std::fs::write(&docker, text).unwrap();
+    ended.kill().unwrap();
+    ended.wait().unwrap();
     let swept = layerfs_sandbox::record::sweep::worker_start(&root);
     assert!(swept.failed.is_empty(), "{:?}", swept.failed);
     assert!(
         child.try_wait().unwrap().is_none(),
         "the live process named by a layout-4 record was signalled"
     );
-    assert!(
-        run.join("daemon.log").is_file(),
-        "its run folder was closed"
-    );
-    assert!(
-        paths::sandbox_record(&root, "work").is_file(),
-        "its record was removed"
-    );
+    let names = ["outer", "inner", "unnamed", "docker"];
+    for (name, run) in names.iter().zip(&runs) {
+        assert!(run.join("daemon.log").is_file(), "{name}: its run folder");
+        assert!(paths::sandbox_record(&root, name).is_file(), "{name}");
+    }
     child.kill().unwrap();
     child.wait().unwrap();
     std::fs::remove_dir_all(root).unwrap();
