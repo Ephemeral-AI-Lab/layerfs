@@ -358,7 +358,8 @@ impl Store {
     }
     /// Runs one merge over fresh build records, kept by this process and
     /// spilled past their resident bound to a private file in the merge
-    /// spill folder, never to the Store; they go when `body` returns.
+    /// spill folder past `RESIDENT_BYTES`, never to the Store; they go
+    /// when `body` returns.
     /// Returns the records' first failure with the body's result, so a
     /// refused merge reports the cause.
     pub fn merge_records<T>(
@@ -374,8 +375,9 @@ impl Store {
             writer.start()?;
         }
         let mut records = match self.merge_scratch.get() {
-            Some(scratch) => scratch.begin(),
-            None => layerfs_persistence::MergeScratch::default().begin(),
+            Some(scratch) => scratch.begin(layerfs_persistence::RESIDENT_BYTES),
+            None => layerfs_persistence::MergeScratch::default()
+                .begin(layerfs_persistence::RESIDENT_BYTES),
         };
         let value = body(&mut records);
         let failure = records.failure().cloned();

@@ -499,10 +499,12 @@ Callers in the engine:
 Merge records are one operation's working state, kept by the process doing
 the work and never sent to the Store (`Store::merge_records`,
 [`merge_records.rs`](../../../../engine/crates/layerfs-persistence/src/storage/spill/merge_records.rs)):
-in memory up to `RESIDENT_BYTES` (8 MiB), then in a private, nameless SQLite
+in memory up to `RESIDENT_BYTES` (8 MiB, passed by `Store::merge_records`
+to `MergeScratch::begin(resident_bytes)`), then in a private, nameless SQLite
 file of that one operation in the folder of the process's overlay template,
 which goes with the operation; a merge costs the Store no transaction on
-either engine. The operations that use them:
+either engine. In memory records sit in 64-key packed rows and key windows seek
+to `after` rather than re-reading earlier notes.
 
 | Call | Records for |
 | --- | --- |

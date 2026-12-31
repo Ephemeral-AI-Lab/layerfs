@@ -57,8 +57,8 @@ fn records_are_private_guarded_and_spill_to_a_nameless_file() {
     let t = Temp::new("merge-records");
     let scratch = MergeScratch::local(t.path().to_path_buf());
     assert_eq!(scratch.directory(), Some(t.path()));
-    let mut a = scratch.begin();
-    let mut b = scratch.begin();
+    let mut a = scratch.begin(RESIDENT_BYTES);
+    let mut b = scratch.begin(RESIDENT_BYTES);
     assert_eq!(
         a.apply(vec![put(1, b"one"), put(2, b"two"), put(3, b"")])
             .unwrap(),
@@ -107,7 +107,7 @@ fn records_are_private_guarded_and_spill_to_a_nameless_file() {
     // Past the resident bytes every record goes to the spill file at once
     // (one flush), and the key window flushes the record after it (two);
     // then a batch flushes once the buffer is full, without a key window.
-    let mut c = scratch.begin();
+    let mut c = scratch.begin(RESIDENT_BYTES);
     spill_to_file(&mut c, 1);
     let spilled = c.work();
     assert_eq!((spilled.spills, spilled.flushes), (1, 2), "{spilled:?}");
@@ -178,7 +178,7 @@ fn spill_child() {
         return;
     };
     let scratch = MergeScratch::local(directory.into());
-    let mut records = scratch.begin();
+    let mut records = scratch.begin(RESIDENT_BYTES);
     spill_to_file(&mut records, 1);
     assert_eq!(records.work().spills, 1);
     println!("MERGE_SPILLED");
@@ -296,8 +296,8 @@ fn all(records: &mut MergeRecords) -> Vec<([u8; 32], Option<Vec<u8>>)> {
 fn a_merge_past_the_resident_bound_answers_as_a_resident_one() {
     let t = Temp::new("merge-records-spill");
     let scratch = MergeScratch::local(t.path().to_path_buf());
-    let mut resident = scratch.begin();
-    let mut backed = scratch.begin();
+    let mut resident = scratch.begin(RESIDENT_BYTES);
+    let mut backed = scratch.begin(RESIDENT_BYTES);
     // Past RESIDENT_BYTES on another kind: every later call of `backed`
     // reads and writes its spill file; `resident` stays in memory.
     spill_to_file(&mut backed, 9);
@@ -327,7 +327,7 @@ fn a_merge_past_the_resident_bound_answers_as_a_resident_one() {
 fn co_resident_kinds_spill_at_the_exact_byte_limit() {
     let t = Temp::new("merge-records-limit");
     let scratch = MergeScratch::local(t.path().to_path_buf());
-    let mut records = scratch.begin();
+    let mut records = scratch.begin(RESIDENT_BYTES);
     // The backing charges 48 bytes per key in addition to the payload.
     let step = 64 * 1024;
     let payload = vec![7; step - 48];
@@ -372,7 +372,7 @@ fn every_spill_statement_reads_the_key_index() {
     let t = Temp::new("merge-records-plan");
     let scratch = MergeScratch::local(t.path().to_path_buf());
     for size in [2_000u32, 40_000] {
-        let mut records = scratch.begin();
+        let mut records = scratch.begin(RESIDENT_BYTES);
         spill_to_file(&mut records, 9);
         for start in (0..size).step_by(500) {
             let changes = (start..(start + 500).min(size))
@@ -449,8 +449,8 @@ fn concurrent_spilled_merges_are_isolated() {
     let run = |offset: u32| {
         let scratch = scratch.clone();
         move || {
-            let mut model = scratch.begin();
-            let mut backed = scratch.begin();
+            let mut model = scratch.begin(RESIDENT_BYTES);
+            let mut backed = scratch.begin(RESIDENT_BYTES);
             spill_to_file(&mut backed, 9);
             for n in offset..offset + 1_500 {
                 assert_eq!(step(&mut model, n), step(&mut backed, n), "step {n}");
@@ -473,7 +473,7 @@ fn concurrent_spilled_merges_are_isolated() {
 /// Applies records past the resident bound until a call is refused: the
 /// first failure, which ends every later call of the merge.
 fn spill_refused(scratch: &MergeScratch) -> Option<PersistenceError> {
-    let mut records = scratch.begin();
+    let mut records = scratch.begin(RESIDENT_BYTES);
     records.apply(vec![put(1, b"held")]).unwrap();
     let big = vec![7; BUFFER_BYTES / 4];
     let mut outcome = Ok(EditRecordApply::Applied);
@@ -536,7 +536,7 @@ fn an_unusable_spill_directory_refuses_the_merge() {
         );
     }
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let mut good = MergeScratch::local(t.path().to_path_buf()).begin();
+    let mut good = MergeScratch::local(t.path().to_path_buf()).begin(RESIDENT_BYTES);
     spill_to_file(&mut good, 1);
     assert!(good.failure().is_none());
     assert_eq!(good.end().spills, 1);

@@ -9,7 +9,7 @@ use layerfs_content::{
     FilesystemInput, FilesystemObjects, FilesystemRead, FilesystemResources, FinalizedConsumer,
     FinalizedObject, InodeUpdate, ObjectId, PathName,
 };
-use layerfs_persistence::MergeScratch;
+use layerfs_persistence::{MergeScratch, RESIDENT_BYTES};
 use layerfs_telemetry::timer::Timing;
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
@@ -143,7 +143,7 @@ fn root(pool: &Pool, side: Side) -> FilesystemRootId {
 #[test]
 fn backed_assignments_reuse_links_across_the_record_boundary() {
     let directory = Temp::new("merge-assign");
-    let mut records = MergeScratch::local(directory.path().to_owned()).begin();
+    let mut records = MergeScratch::local(directory.path().to_owned()).begin(RESIDENT_BYTES);
     let pool = Pool::default();
     let input = MergeInput {
         base: root(&pool, Side::Base),
