@@ -7,14 +7,16 @@
 //! boundaries, and omitted conflicts or hunks, or clipped hunk text, set
 //! `truncated`.
 use crate::{
-    daemon::history::{boolean, head, node, put_head, put_node, put_token, token},
+    daemon::history::{
+        boolean, description, head, node, put_description, put_head, put_node, put_token, token,
+    },
     daemon::WorkspaceToken,
     provision::install::ControlError,
     wire::{Reader, Writer, LIMIT},
 };
 use layerfs_content::merge::{Conflict, ConflictKind, Hunk, LwwDecision};
 pub use layerfs_history::MAXIMUM_CALLER_BYTES;
-use layerfs_history::{CommitId, NodeId, MAXIMUM_MESSAGE_BYTES};
+use layerfs_history::{CommitId, NodeId};
 
 /// Whether `caller` may be a Commit caller (#1104): 1 to
 /// [`MAXIMUM_CALLER_BYTES`] bytes with no control character, the rule
@@ -83,74 +85,43 @@ pub(crate) fn put_commit_control(
 ) -> Result<(), ControlError> {
     put_token(out, value.token)?;
     out.byte(u8::from(value.force))?;
-    out.byte(u8::from(value.message.is_some()))?;
-    if let Some(text) = &value.message {
-        if text.len() > MAXIMUM_MESSAGE_BYTES {
-            return Err(ControlError("Commit message"));
-        }
-        out.blob(text.as_bytes())?;
-    }
-    out.byte(u8::from(value.caller.is_some()))?;
-    if let Some(text) = &value.caller {
-        if text.len() > MAXIMUM_CALLER_BYTES {
-            return Err(ControlError("Commit caller"));
-        }
-        out.blob(text.as_bytes())?;
-    }
+    put_description(out, value.message.as_deref(), value.caller.as_deref())?;
     put_node(out, value.expected)
 }
 
 pub(crate) fn commit_control(input: &mut Reader<'_>) -> Result<CommitControl, ControlError> {
     let token = token(input)?;
     let force = boolean(input)?;
-    let mut text = || -> Result<Option<String>, ControlError> {
-        if boolean(input)? {
-            Ok(Some(input.text(MAXIMUM_MESSAGE_BYTES)?))
-        } else {
-            Ok(None)
-        }
-    };
-    let message = text()?;
-    let caller = if boolean(input)? {
-        Some(input.text(MAXIMUM_CALLER_BYTES)?)
-    } else {
-        None
-    };
-    let expected = node(input)?;
+    let (message, caller) = description(input)?;
     Ok(CommitControl {
         token,
         force,
         message,
         caller,
-        expected,
+        expected: node(input)?,
     })
 }
 
-fn put_text(out: &mut Writer, value: &str) -> Result<(), ControlError> {
-    if value.len() > TEXT_FIELD_LIMIT {
-        return Err(ControlError("control text field"));
-    }
-    out.blob(value.as_bytes())
-}
-
-fn fits(out: &Writer, extra: usize) -> bool {
-    out.0.len().saturating_add(extra).saturating_add(RESERVE) <= LIMIT
+/// Prefix that fits after accounting for the remaining headers and trailer.
+fn fitting<T>(out: &Writer, items: &[T], reserved: usize, size: impl Fn(&T) -> usize) -> usize {
+    let mut used = out.0.len() + RESERVE + reserved;
+    items
+        .iter()
+        .take_while(|item| {
+            used = used.saturating_add(size(item));
+            used <= LIMIT
+        })
+        .count()
 }
 
 fn put_lww(out: &mut Writer, values: &[LwwDecision]) -> Result<bool, ControlError> {
-    let kept = values
-        .iter()
-        .scan(0usize, |size, value| {
-            *size +=
-                value.path.len().min(TEXT_FIELD_LIMIT) + value.rule.len().min(TEXT_FIELD_LIMIT) + 5;
-            Some(*size)
-        })
-        .take_while(|size| fits(out, *size))
-        .count();
+    let kept = fitting(out, values, 0, |value| {
+        value.path.len().min(TEXT_FIELD_LIMIT) + value.rule.len().min(TEXT_FIELD_LIMIT) + 5
+    });
     out.put(&(kept as u16).to_be_bytes())?;
     for value in &values[..kept] {
-        put_text(out, &clip(&value.path))?;
-        put_text(out, &clip(&value.rule))?;
+        put_clipped(out, &value.path)?;
+        put_clipped(out, &value.rule)?;
         out.byte(u8::from(value.kept_ours) | (u8::from(value.deleted) << 1))?;
     }
     Ok(kept < values.len())
@@ -177,12 +148,12 @@ fn lww(input: &mut Reader<'_>) -> Result<Vec<LwwDecision>, ControlError> {
 }
 
 /// The text cut at a character boundary within the field limit.
-fn clip(value: &str) -> String {
+fn put_clipped(out: &mut Writer, value: &str) -> Result<(), ControlError> {
     let mut end = value.len().min(TEXT_FIELD_LIMIT);
     while !value.is_char_boundary(end) {
         end -= 1;
     }
-    value[..end].to_owned()
+    out.blob(&value.as_bytes()[..end])
 }
 
 pub(crate) fn put_merged(out: &mut Writer, value: &MergedCommit) -> Result<(), ControlError> {
@@ -212,20 +183,13 @@ const KINDS: [ConflictKind; 10] = [
     ConflictKind::Attribute,
 ];
 
-pub(crate) fn put_lines(out: &mut Writer, lines: &[String]) -> Result<bool, ControlError> {
-    let kept = lines
-        .iter()
-        .scan(0usize, |size, line| {
-            *size += line.len().min(TEXT_FIELD_LIMIT) + 2;
-            Some(*size)
-        })
-        .take_while(|size| fits(out, *size))
-        .count();
+fn put_lines(out: &mut Writer, lines: &[String]) -> Result<bool, ControlError> {
+    let kept = fitting(out, lines, 0, |line| line.len().min(TEXT_FIELD_LIMIT) + 2);
     out.put(&(kept as u16).to_be_bytes())?;
     let mut truncated = kept < lines.len();
     for line in &lines[..kept] {
         truncated |= line.len() > TEXT_FIELD_LIMIT;
-        put_text(out, &clip(line))?;
+        put_clipped(out, line)?;
     }
     Ok(truncated)
 }
@@ -256,15 +220,7 @@ pub(crate) fn put_report(out: &mut Writer, value: &ConflictReport) -> Result<(),
     put_head(out, value.base)?;
     out.byte(u8::from(value.markers))?;
     let mut truncated = value.truncated;
-    let kept = value
-        .conflicts
-        .iter()
-        .scan(0usize, |size, conflict| {
-            *size += header_size(conflict);
-            Some(*size)
-        })
-        .take_while(|size| fits(out, *size))
-        .count();
+    let kept = fitting(out, &value.conflicts, 0, header_size);
     truncated |= kept < value.conflicts.len();
     out.put(&(kept as u16).to_be_bytes())?;
     // Headers of the kept conflicts not yet written: their hunks must not
@@ -272,18 +228,10 @@ pub(crate) fn put_report(out: &mut Writer, value: &ConflictReport) -> Result<(),
     let mut headers: usize = value.conflicts[..kept].iter().map(header_size).sum();
     for conflict in &value.conflicts[..kept] {
         headers -= header_size(conflict);
-        put_text(out, &clip(&conflict.path))?;
+        put_clipped(out, &conflict.path)?;
         let kind = KINDS.iter().position(|kind| *kind == conflict.kind);
         out.byte(kind.map_or(0, |index| index as u8 + 1))?;
-        let hunks = conflict
-            .hunks
-            .iter()
-            .scan(2 + headers, |size, hunk| {
-                *size += hunk_size(hunk);
-                Some(*size)
-            })
-            .take_while(|size| fits(out, *size))
-            .count();
+        let hunks = fitting(out, &conflict.hunks, 2 + headers, hunk_size);
         truncated |= hunks < conflict.hunks.len();
         out.put(&(hunks as u16).to_be_bytes())?;
         for hunk in &conflict.hunks[..hunks] {
@@ -293,19 +241,13 @@ pub(crate) fn put_report(out: &mut Writer, value: &ConflictReport) -> Result<(),
         }
     }
     truncated |= put_lww(out, &value.lww)?;
-    let written = value
-        .written
-        .iter()
-        .scan(0usize, |size, path| {
-            *size += path.len().min(TEXT_FIELD_LIMIT) + 2;
-            Some(*size)
-        })
-        .take_while(|size| fits(out, *size))
-        .count();
+    let written = fitting(out, &value.written, 0, |path| {
+        path.len().min(TEXT_FIELD_LIMIT) + 2
+    });
     truncated |= written < value.written.len();
     out.put(&(written as u16).to_be_bytes())?;
     for path in &value.written[..written] {
-        put_text(out, &clip(path))?;
+        put_clipped(out, path)?;
     }
     out.byte(u8::from(truncated))
 }

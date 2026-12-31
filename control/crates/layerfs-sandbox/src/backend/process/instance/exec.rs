@@ -10,7 +10,7 @@ use crate::backend::process::instance::groups;
 use crate::runtime::stop::{ExecSlot, Stop};
 use crate::spawn::search_path::host_search_path;
 use crate::spawn::streams;
-use crate::{ExecExit, ExecRequest, RuntimeError, WireFailure};
+use crate::{ExecExit, ExecRequest, WireFailure};
 use layerfs_os::process::{self, LocalProcess};
 use nix::sys::signal::{killpg, Signal};
 use std::{
@@ -55,7 +55,7 @@ impl Sandbox {
         stdout: &mut (dyn Write + Send),
         stderr: &mut (dyn Write + Send),
     ) -> Result<ExecExit, Box<WireFailure>> {
-        check(request).map_err(|cause| self.failure(cause))?;
+        request.check().map_err(|cause| self.failure(cause))?;
         self.live()?;
         let mut command = Command::new(&request.arguments[0]);
         command
@@ -149,25 +149,6 @@ impl Sandbox {
             output_held: driven.output_held,
         })
     }
-}
-
-/// The Engine's own checks of an ordinary command.
-fn check(request: &ExecRequest) -> Result<(), RuntimeError> {
-    request.identity.check()?;
-    if request.arguments.is_empty()
-        || request.arguments[0].is_empty()
-        || !Path::new(&request.directory).is_absolute()
-        || (request.arguments.iter())
-            .chain(&request.environment)
-            .chain(std::iter::once(&request.directory))
-            .any(|v| v.as_bytes().contains(&0))
-    {
-        return Err(RuntimeError::Protocol("ordinary command fields"));
-    }
-    if (request.environment.iter()).any(|v| !v.contains('=') || v.starts_with('=')) {
-        return Err(RuntimeError::Protocol("ordinary environment field"));
-    }
-    Ok(())
 }
 
 /// The caller's Rust and Git locations, when present, so a command

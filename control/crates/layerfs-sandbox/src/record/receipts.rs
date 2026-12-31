@@ -88,14 +88,22 @@ pub fn repeat_completed(
     Ok(answer)
 }
 
-fn authority(value: &SdkValue, id: &str) -> Option<WorkspaceRecord> {
-    let record = WorkspaceRecord::from_value(value.get("binding")?);
-    (value.get_text("state") == Some("Unmounted")
+/// Only a completed receipt can speak for a removed Workspace. The caller
+/// decides whether the version, Store and lease allow collection.
+fn receipt(file: &Path, id: &str) -> Result<Option<(WorkspaceRecord, SdkValue)>> {
+    let Some(value) = observed(file)? else {
+        return Ok(None);
+    };
+    let Some(binding) = value.get("binding") else {
+        return Ok(None);
+    };
+    let record = WorkspaceRecord::from_value(binding);
+    Ok((value.get_text("state") == Some("Unmounted")
         && record.id() == Some(id)
         && record.path() == value.get_text("path")
         && record.qualified().is_some()
         && record.namespace().is_some())
-    .then_some(record)
+    .then_some((record, value)))
 }
 
 /// Use the same identity for local and worker-side folder scope checks.
@@ -120,10 +128,7 @@ pub fn completed(directory: &Path, id: &str) -> Result<Option<(WorkspaceRecord, 
     if json.try_exists().map_err(failed)? {
         return Ok(None);
     }
-    let Some(value) = observed(&json.with_extension("unmount"))? else {
-        return Ok(None);
-    };
-    Ok(authority(&value, id).map(|record| (record, value)))
+    receipt(&json.with_extension("unmount"), id)
 }
 
 /// Join the owner without holding a discovery turn. A timeout, lost
@@ -160,16 +165,10 @@ pub fn prune(state: &SandboxState) -> Result<()> {
         // A repeat can own the lease during Status. Still charge this Store's
         // receipt, but never probe or unlink it without exclusive ownership.
         let owner = lease(&file, true)?;
-        let Some(value) = observed(&file)? else {
+        let Some((binding, value)) = receipt(&file, id)? else {
             continue;
         };
-        if value.get_int("v") != Some(VERSION) {
-            continue;
-        }
-        let Some(binding) = authority(&value, id) else {
-            continue;
-        };
-        if binding.store() != Some(state.store.as_str()) {
+        if value.get_int("v") != Some(VERSION) || binding.store() != Some(state.store.as_str()) {
             continue;
         }
         let safe = || {
@@ -240,10 +239,9 @@ pub(crate) fn retired_by(directory: &Path, store: &str) -> Result<Vec<Retired>> 
         if observed(&file)?.as_ref() != Some(&value) {
             return Err(refused("Busy", "Workspace receipt changed during cleanup"));
         }
-        let Some(bound) = recorded_bound(&binding) else {
+        let (Some(bound), Some(path)) = (recorded_bound(&binding), binding.path()) else {
             continue;
         };
-        let Some(path) = binding.path() else { continue };
         retired.push(Retired {
             file,
             _lease: guard,

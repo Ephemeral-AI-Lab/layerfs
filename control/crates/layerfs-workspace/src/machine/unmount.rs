@@ -2,8 +2,9 @@
 use super::{reclaim_if_gone, values};
 use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_home::reply::values::required;
-use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_protocol::sdk::{hex, SdkRefusal, SdkValue};
 use layerfs_sandbox::internal::workspace;
+use layerfs_sandbox::record::{discovery, unmount_guard as guard};
 use layerfs_sandbox::route::daemon::refusal;
 use layerfs_sandbox::route::machine::Host;
 use layerfs_sandbox::{OperationCause, Unmounted};
@@ -33,9 +34,9 @@ fn unmount_inner(
         record.path() == Some(path) && record.store() == Some(host.store.as_str())
     };
     let departed = |directory: &std::path::Path, id: &str| {
-        if let Some((record, receipt)) = unmount_guard::completed(directory, id)? {
+        if let Some((record, receipt)) = guard::completed(directory, id)? {
             if matches_path(&record) {
-                return unmount_guard::repeat(&receipt);
+                return guard::repeat(&receipt);
             }
         }
         Err(refused("NotMounted", path))
@@ -58,7 +59,7 @@ fn unmount_inner(
     // its daemon definitively gone: it is closed with that daemon's
     // Workspaces, its stale mount detached first (one-root §3.4a); another
     // Store's record can name the same `--path` folder
-    let directory = layerfs_sandbox::record::discovery::sandbox_dir(host).ok();
+    let directory = discovery::sandbox_dir(host).ok();
     if let Some(directory) = directory.filter(|directory| directory.is_dir()) {
         let _owned_guard = take_turn(&directory)?;
         if let Some(id) = expected {
@@ -73,7 +74,6 @@ fn unmount_inner(
             return Ok(values::unmounted_reclaimed(&store, &handed));
         }
     }
-    use layerfs_sandbox::record::{discovery, unmount_guard};
     let state = match layerfs_sandbox::lifecycle::registry::recovery(host) {
         Ok(state) => state,
         // No daemon of its Store runs here: it ended or crashed, and the
@@ -104,20 +104,19 @@ fn unmount_inner(
     // prior attempt needs a probe to reconcile a crash (#538).
     let target = discovery::workspace_token(&state, path)?;
     if let Some(id) = expected {
-        if target.is_none_or(|token| layerfs_protocol::sdk::hex(&token.workspace.to_bytes()) != id)
-        {
+        if target.is_none_or(|token| hex(&token.workspace.to_bytes()) != id) {
             return departed(&state.directory, id);
         }
     }
     let prior = || match target {
-        Some(token) => unmount_guard::witness(&state, token),
-        None => unmount_guard::find_in(&state.directory, path),
+        Some(token) => guard::witness(&state, token),
+        None => guard::find_in(&state.directory, path),
     };
     // A concurrent caller may only join the existing operation, never
     // turn a deferred observation into a second detach.
     let first = match (prior(), target) {
         (Err(error), Some(token)) if error.code == "Busy" => {
-            return unmount_guard::join(&state, token, deadline);
+            return guard::join(&state, token, deadline);
         }
         (value, _) => value?,
     };
@@ -134,9 +133,9 @@ fn unmount_inner(
         discovery::recorded_instance(&state.directory, &state.store)
             == Some(state.controls.dial().instance)
     };
-    let projected = first.clone().map(unmount_guard::project_witness);
+    let projected = first.clone().map(guard::project_witness);
     let action = if let (Some(value), Some(token)) = (&projected, target) {
-        let instance = layerfs_protocol::sdk::hex(&state.controls.dial().instance);
+        let instance = hex(&state.controls.dial().instance);
         let owner = value.get_text("instance");
         if owner.is_some_and(|id| id != instance) || !same_daemon() {
             return Err(refused("StaleSandbox", "unmount belongs to another daemon"));
@@ -158,8 +157,8 @@ fn unmount_inner(
                 (Closing, Some(REVOKED_BEFORE_DETACH))
                 | (Closing | Uncertain, Some(DETACH_RETRYABLE)),
             ) if lost => Action::Revoke,
-            _ if unmount_guard::admits(value) => Action::Revoke,
-            _ => return unmount_guard::repeat(value),
+            _ if guard::admits(value) => Action::Revoke,
+            _ => return guard::repeat(value),
         }
     } else {
         Action::Revoke
@@ -168,17 +167,17 @@ fn unmount_inner(
     let current = match (prior(), target) {
         (Err(error), Some(token)) if error.code == "Busy" => {
             drop(guard);
-            return unmount_guard::join(&state, token, deadline);
+            return guard::join(&state, token, deadline);
         }
         (value, _) => value?,
     };
     if current != first {
-        let latest = current.ok_or_else(|| unmount_guard::missing_receipt(&state, target))?;
-        return unmount_guard::repeat(&unmount_guard::project_witness(latest));
+        let latest = current.ok_or_else(|| guard::missing_receipt(&state, target))?;
+        return guard::repeat(&guard::project_witness(latest));
     }
     if let (Some(value), None) = (&projected, target) {
-        if !unmount_guard::admits(value) {
-            return unmount_guard::repeat(value);
+        if !guard::admits(value) {
+            return guard::repeat(value);
         }
     }
     // The private record identifies both Ready and Unattached entries.
@@ -196,130 +195,76 @@ fn unmount_inner(
         return Err(refused("StaleSandbox", "the recorded daemon changed"));
     }
     if let Action::Finish(saved) = action {
-        unmount_guard::recover_terminal(&state, path, token, deadline, saved, guard)?;
-        return unmount_guard::find_token(&state, token)?
+        guard::recover_terminal(&state, path, token, deadline, saved, guard)?;
+        return guard::find_token(&state, token)?
             .as_ref()
             .or(saved)
-            .map_or_else(|| Err(refused("NotMounted", path)), unmount_guard::repeat);
+            .map_or_else(|| Err(refused("NotMounted", path)), guard::repeat);
     }
-    let wsid = layerfs_protocol::sdk::hex(&token.workspace.to_bytes());
-    let mut attempt = unmount_guard::begin(&state, token, path)?;
+    let mut attempt = guard::begin(&state, token, path)?;
     drop(guard);
-    // The reserved slot serves one operation per connection. Release it
-    // between revocation and detach. Only a positive acknowledgement
-    // permits detach. An unanswered revocation is safe to re-request
-    // explicitly for this token, never to infer from a path or timeout.
+    // Each recovery connection has one slot. A lost acknowledgement
+    // never authorizes a detach, even when the owner appears revoked.
+    let dial = state.controls.dial();
     let ticket = if let Action::Release = action {
         None
     } else {
         let revoke = remaining().and_then(|wait| {
-            state
-                .controls
-                .dial()
-                .recovery(wait, |control| workspace(control).revoke_for_unmount(token))
+            dial.recovery(wait, |control| workspace(control).revoke_for_unmount(token))
         });
-        let ticket = match revoke {
-            Ok(Ok(ticket)) => ticket,
+        match revoke {
+            Ok(Ok(ticket)) => Some(ticket),
             Ok(Err(failure)) => {
                 if !failure.attempted() {
-                    unmount_guard::cancel(&attempt)?;
+                    guard::cancel(&attempt)?;
                 }
                 return Err(refusal::failure(failure));
             }
             Err(error) => {
-                unmount_guard::cancel(&attempt)?;
+                guard::cancel(&attempt)?;
                 return Err(error);
             }
-        };
-        Some(ticket)
+        }
     };
-    let result = remaining().and_then(|wait| {
-        state.controls.dial().recovery(wait, |control| {
-            unmount_guard::detaching(&mut attempt)?;
-            Ok::<_, SdkRefusal>(match ticket {
-                Some(ticket) => workspace(control).detach_revoked(token, ticket),
-                None => workspace(control).resume_release(token),
-            })
-        })?
-    });
     // A dial or witness write failure leaves revocation intact. Only a
     // definite non-send after the write rolls back to that same witness.
-    let (outcome, publication, sent, detached) = match result {
-        Err(error) => (Err(error), Ok(false), false, false),
-        Ok(Err(failure)) if matches!(&failure.cause, OperationCause::Exchange(_)) => {
-            let attempted = failure.attempted();
+    let reply = dial.recovery(remaining()?, |control| {
+        guard::detaching(&mut attempt)?;
+        Ok::<_, SdkRefusal>(match ticket {
+            Some(ticket) => workspace(control).detach_revoked(token, ticket),
+            None => workspace(control).resume_release(token),
+        })
+    })??;
+    let (outcome, missing) = match reply {
+        Ok(answer) => (Ok(values::unmounted(&answer)), false),
+        Err(failure) if matches!(&failure.cause, OperationCause::Exchange(_)) => {
+            let sent = failure.attempted();
             let outcome = Err(refusal::failure(failure));
-            let saved = if !attempted {
-                unmount_guard::cancel(&attempt).map(|()| false)
+            if !sent {
+                return match guard::cancel(&attempt) {
+                    Ok(()) => outcome,
+                    Err(error) => guard::cleanup_failure(outcome, error),
+                };
+            }
+            // Presence cannot fence a delayed send. Keep the witness unless
+            // the exact token has departed.
+            if remaining().and_then(|wait| discovery::missing_for_recovery(&state, token, wait))
+                != Ok(true)
+            {
+                return outcome;
+            }
+            (outcome, true)
+        }
+        Err(failure) => {
+            let error = refusal::failure(failure);
+            if error.code == "Missing" && error.detail.get_text("phase") == Some("admission") {
+                (Ok(values::unmounted(&Unmounted::Closed)), false)
             } else {
-                // Presence cannot fence a delayed send. Keep the witness
-                // unless a probe proves exact-token departure.
-                let gone = remaining()
-                    .and_then(|wait| discovery::missing_for_recovery(&state, token, wait));
-                if !matches!(gone, Ok(true)) {
-                    return outcome;
-                }
-                unmount_guard::finish(&attempt, path, &outcome, true)
-            };
-            (outcome, saved, attempted, attempted)
-        }
-        Ok(reply) => {
-            let outcome = match reply.map_err(refusal::failure) {
-                Ok(answer) => Ok(values::unmounted(&answer)),
-                Err(error)
-                    if error.code == "Missing"
-                        && error.detail.get_text("phase") == Some("admission") =>
-                {
-                    Ok(SdkValue::map([("kind", SdkValue::text("Unmounted"))]))
-                }
-                Err(error) => Err(error),
-            };
-            let saved = unmount_guard::finish(&attempt, path, &outcome, false);
-            (outcome, saved, true, false)
+                (Err(error), false)
+            }
         }
     };
-    // Revocation alone does not prove that the daemon attempted detach.
-    // Never signal a replacement generation, or infer detach from a timeout.
-    let attempted = sent
-        && (outcome.is_ok()
-            || detached
-            || outcome.as_ref().is_err_and(|error| {
-                matches!(
-                    error.detail.get_text("phase"),
-                    Some("force:detached" | "unmount:still_mounted")
-                ) || error.detail.get_text("stage") == Some("Detach")
-            }));
-    let commands = if attempted {
-        layerfs_sandbox::exec::settle::settle_until(
-            &state.directory,
-            &state.id,
-            Some(&wsid),
-            deadline,
-        )
-    } else {
-        Ok(())
-    };
-    if let Err(error) = commands {
-        if publication.is_ok() && (outcome.is_ok() || detached || matches!(publication, Ok(true))) {
-            let _ = unmount_guard::settled(&attempt, Some(&error));
-        }
-        return unmount_guard::cleanup_failure(outcome, error);
-    }
-    let terminal = match publication {
-        Ok(terminal) => terminal,
-        Err(error) => return unmount_guard::cleanup_failure(outcome, error),
-    };
-    if outcome.is_ok() || terminal {
-        let cleanup = unmount_guard::cleanup(&state, token, deadline);
-        let saved = unmount_guard::settled(&attempt, cleanup.as_ref().err());
-        if let Err(error) = cleanup.and(saved) {
-            return unmount_guard::cleanup_failure(outcome, error);
-        }
-        if let Err(error) = unmount_guard::forget_finished(&state, token) {
-            return unmount_guard::cleanup_failure(outcome, error);
-        }
-    }
-    outcome
+    guard::conclude(&state, token, deadline, &attempt, path, outcome, missing)
 }
 
 /// Whether `refusal`, the daemon lookup's for the call's Store, says no

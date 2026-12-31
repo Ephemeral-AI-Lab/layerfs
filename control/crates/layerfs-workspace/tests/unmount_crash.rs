@@ -571,6 +571,34 @@ fn command(home: &Path) -> PathBuf {
 }
 
 #[test]
+fn failed_publication_still_settles_an_attempted_detach_without_removing_the_mount_record() {
+    use layerfs_sandbox::record::{exec, unmount_guard};
+    let (home, _, _, record) = mounted("failed-publication");
+    let state = layerfs_sandbox::lifecycle::registry::sandbox(&host(&home)).unwrap();
+    let command = command(&home);
+    let mut owner = unmount_guard::begin(&state, token(), MOUNT).unwrap();
+    unmount_guard::detaching(&mut owner).unwrap();
+    std::fs::remove_file(&record).unwrap();
+    std::fs::create_dir(&record).unwrap();
+    let answer = unmount_guard::conclude(
+        &state,
+        token(),
+        std::time::Instant::now() + std::time::Duration::from_secs(5),
+        &owner,
+        MOUNT,
+        Ok(values::unmounted(&layerfs_sandbox::Unmounted::Closed)),
+        false,
+    )
+    .unwrap();
+    assert_eq!(answer.get_text("kind"), Some("Unmounted"));
+    assert!(answer.get_text("cleanupError").is_some());
+    assert!(exec::read(&command).unwrap().unwrap().cancel.is_some());
+    assert!(json_path(&home).exists());
+    drop(owner);
+    cleanup(&home);
+}
+
+#[test]
 fn an_occupied_recovery_slot_leaves_commands_and_mount_unchanged() {
     let (home, sent, mode, record) = mounted("full");
     let command = command(&home);

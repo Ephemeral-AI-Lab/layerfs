@@ -218,7 +218,10 @@ leaves unknown exit and storage facts `None`.
 | `delete` | kill groups if not yet, detach mounts, remove the directory | refuse while the cgroup holds a process; remove cgroup tree, directory and private root |
 | Source | [`instance/handle.rs`](../../../../control/crates/layerfs-sandbox/src/backend/process/instance/handle.rs) | [`instance/handle.rs`](../../../../control/crates/layerfs-sandbox/src/backend/namespaces/instance/handle.rs) |
 
-Neither is retried. On `Drop` an owner only reaps a daemon or init it started
+The process and namespace owners share [one teardown state](../../../../control/crates/layerfs-sandbox/src/spawn/daemon.rs).
+Each records the attempt before running stop or delete. A failed stop does
+not count as a confirmed stop. A directory whose process never started can
+be deleted directly. Neither operation is retried. On `Drop` an owner only reaps a daemon or init it started
 that already exited; a running one is left for `stop`.
 
 ### Exit codes

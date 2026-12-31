@@ -94,10 +94,7 @@ impl Call {
             }
             Request::Commit(value, attempt) => {
                 out.byte(2)?;
-                out.byte(u8::from(attempt.is_some()))?;
-                if let Some(attempt) = attempt {
-                    out.put(attempt.as_slice())?;
-                }
+                out.optional(attempt.as_ref(), |out, id| out.put(id.as_slice()))?;
                 crate::daemon::commit::put_commit_control(&mut out, value)?;
             }
             Request::Status(token) => {
@@ -196,10 +193,9 @@ impl Call {
                 place: place(&mut input)?,
             },
             2 => {
-                let attempt = match boolean(&mut input)? {
-                    true => Some(layerfs_history::CommitAttempt::from_bytes(input.array()?)),
-                    false => None,
-                };
+                let attempt = input.optional(|input| {
+                    Ok(layerfs_history::CommitAttempt::from_bytes(input.array()?))
+                })?;
                 Request::Commit(crate::daemon::commit::commit_control(&mut input)?, attempt)
             }
             20 => Request::Sdk(crate::sdk::call(&mut input)?),
@@ -255,17 +251,16 @@ fn put_place(out: &mut Writer, place: &MountPlace) -> Result<(), ControlError> {
         | (u8::from(place.generation.is_some()) << 2)
         | (u8::from(place.machine_incarnation.is_some()) << 3);
     out.byte(flags)?;
-    if let Some(sandbox) = &place.sandbox {
-        out.blob(sandbox.as_bytes())?;
-    }
-    if let Some(machine) = &place.machine {
-        out.blob(machine.as_bytes())?;
-    }
-    if let Some(generation) = &place.generation {
-        out.blob(generation.as_bytes())?;
-    }
-    if let Some(incarnation) = &place.machine_incarnation {
-        out.blob(incarnation.as_bytes())?;
+    for name in [
+        &place.sandbox,
+        &place.machine,
+        &place.generation,
+        &place.machine_incarnation,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        out.blob(name.as_bytes())?;
     }
     Ok(())
 }
@@ -276,31 +271,16 @@ fn place(input: &mut Reader<'_>) -> Result<MountPlace, ControlError> {
     if flags & !0b1111 != 0 {
         return Err(ControlError("mount place"));
     }
-    let sandbox = if flags & 1 != 0 {
-        Some(input.text(NAME_FIELD)?)
-    } else {
-        None
-    };
-    let machine = if flags & 2 != 0 {
-        Some(input.text(NAME_FIELD)?)
-    } else {
-        None
-    };
-    let generation = if flags & 4 != 0 {
-        Some(input.text(NAME_FIELD)?)
-    } else {
-        None
-    };
-    let machine_incarnation = if flags & 8 != 0 {
-        Some(input.text(NAME_FIELD)?)
-    } else {
-        None
+    let mut name = |bit: u8| {
+        (flags & bit != 0)
+            .then(|| input.text(NAME_FIELD))
+            .transpose()
     };
     Ok(MountPlace {
-        sandbox,
-        machine,
-        generation,
-        machine_incarnation,
+        sandbox: name(1)?,
+        machine: name(2)?,
+        generation: name(4)?,
+        machine_incarnation: name(8)?,
     })
 }
 

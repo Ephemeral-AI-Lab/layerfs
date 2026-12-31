@@ -50,14 +50,21 @@ Service.entries: Mutex<BTreeMap<WorkspaceId, Entry>>
 
 ## Mount and Attach
 
+[Attach](../../../../engine/crates/layerfs-daemon/src/workspace/route/attach.rs)
+admits both routes, reserves the target, reads the root and prepares serials
+in one Workspace operation. NFS creates its directory before requesting the
+engine mount. FUSE creates it during session attach. Neither route creates
+or removes an adopted directory. A clean refusal releases the reservation.
+An unknown outcome keeps it with the binding.
+
 ```text
 Mount                                  Attach (FUSE, Linux)
  registry: absent? capacity?            admit: Idle + Unattached
    insert Entry::Binding                root serial of the bound base
  Store::bind(owner, workspace, branch)  prepare_serials (before any
    copy template -> <n>.sqlite,           kernel request can create)
-   pool mount token (no open)           job: kernel_mount(root)
- Entry::Bound { Idle, Unattached,       serving.register(mount)
+   pool mount token (no open)           kernel_mount_named(root, writeback)
+ Entry::Bound { Idle, Unattached,       MountRequests::new(mount)
    epoch 1 }                            KernelSession::attach: mount,
  reply Bound { token, binding }           handshake, every loop entered
                                         Kernel::Ready, reply Ready
@@ -141,8 +148,10 @@ Workspace's `Uncertain` activity does not make Hello's `store_session`
 
 The NFS route (always on macOS; `route = nfs` on Linux) shares the
 registry, Workspace calls and Store steps with FUSE; only the kernel half
-differs. The entry keeps its `Exported` from Attach until the export is
-stopped and its engine mount revoked: a client detach that is not established
+differs. The entry keeps its `Exported` and a shared reference to the same
+helper configuration from Attach through flush, detach and shutdown. The
+entry releases the export once the server has stopped and the engine mount
+is revoked. A client detach that is not established
 leaves it there, revoked, and answers `unmount:still_mounted`. An NFS call
 that panics fences its export (every later call answers `NFS3ERR_IO`),
 revokes its Workspace's publication and breaks that Workspace alone
@@ -162,10 +171,10 @@ Public unmount permanently destroys the Workspace and discards uncommitted edits
 1. `RevokeForUnmount(token)` closes admission and revokes publication
    authorization for this generation. A refusal leaves commands alone.
 2. `DetachRevoked(token, ticket)` consumes the single-use ticket under the
-   registry lock. For logical and FUSE bindings the same lock acquisition
-   selects Close or the single-path forced detach (including a retry after
-   `unmount:still_mounted`). The export owner rechecks the ticket before
-   taking an NFS mount. A fresh revocation invalidates an earlier ticket, so
+   registry lock. The same lock acquisition selects logical Close, takes
+   the FUSE session or clones the NFS export. The daemon drops the lock
+   before running any of those operations.
+   A fresh revocation invalidates an earlier ticket, so
    a delayed packet cannot consume a newer retry. A transaction authorized
    earlier can still publish. At ticket consumption, include any publication
    the original Commit has reported for this generation, even if it arrived

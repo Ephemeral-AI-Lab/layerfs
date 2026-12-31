@@ -87,12 +87,7 @@ pub(crate) const BROKEN: &str = "workspace:broken";
 /// The refusal of an ordinary operation on a broken Workspace: its detail is
 /// the cause alone, which the caller's answer quotes.
 pub(crate) fn broken(cause: String) -> Failure {
-    Failure::Kernel(Box::new(super::receipts::KernelFailure {
-        code: ControlCode::Failed,
-        phase: BROKEN,
-        detail: cause,
-        evidence: None,
-    }))
+    Failure::kernel(ControlCode::Failed, BROKEN, cause)
 }
 impl Binding {
     /// Checked with the registry lock held through the movement of the

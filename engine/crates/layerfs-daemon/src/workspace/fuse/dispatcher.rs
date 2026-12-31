@@ -1,15 +1,11 @@
 //! Per-mount kernel serving configuration, and the exact owners an entry keeps.
 use super::super::kernel::KernelConfig;
-use layerfs_fuse::{
-    session::{KernelSession, SessionObserver},
-    DispatchError, MountRequests,
-};
-use layerfs_overlay::KernelMount;
+use layerfs_fuse::session::{KernelSession, SessionObserver};
 use layerfs_protocol::daemon::{MountReceipt, ReadyMount, WorkspaceToken};
 use layerfs_protocol::provision::daemon_setup::KernelRoute;
-use std::fmt;
 
 /// Kernel serving for every mount of this daemon; each mount has its own receive loops.
+#[derive(Debug)]
 pub struct KernelServing {
     /// What every mount of this daemon attaches with.
     pub(super) config: KernelConfig,
@@ -21,18 +17,8 @@ impl KernelServing {
     pub fn start(config: KernelConfig) -> Result<Self, std::io::Error> {
         Ok(Self { config })
     }
-    pub(super) fn register(&self, mount: KernelMount) -> Result<MountRequests, DispatchError> {
-        Ok(MountRequests::new(mount))
-    }
     pub fn config(&self) -> &KernelConfig {
         &self.config
-    }
-}
-impl fmt::Debug for KernelServing {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("KernelServing")
-            .field("config", &self.config)
-            .finish()
     }
 }
 /// The receipt and observer remain in the registry for the life of this
@@ -43,7 +29,7 @@ pub(crate) struct Attached {
     pub observer: SessionObserver,
 }
 impl Attached {
-    pub(super) fn new(session: KernelSession, ready: Option<ReadyMount>) -> Self {
+    pub(in crate::workspace) fn new(session: KernelSession, ready: Option<ReadyMount>) -> Self {
         Self {
             observer: session.observer(),
             session: Some(session),

@@ -73,7 +73,7 @@ impl Sandbox {
         stdout: &mut (dyn Write + Send),
         stderr: &mut (dyn Write + Send),
     ) -> Result<ExecExit, Box<WireFailure>> {
-        check(request).map_err(|cause| self.failure(cause))?;
+        request.check().map_err(|cause| self.failure(cause))?;
         if self.init.is_none() {
             return Err(self.invalid("running command admission"));
         }
@@ -263,23 +263,4 @@ fn told(path: &Path, slot: ExecSlot<'_>) -> Option<io::Error> {
     // default disposition makes fatal at once and reports as 143
     let _ = stop::kill(&handle);
     (error.kind() != io::ErrorKind::Interrupted).then_some(error)
-}
-
-/// The Engine's own checks of an ordinary command.
-fn check(request: &ExecRequest) -> Result<(), RuntimeError> {
-    request.identity.check()?;
-    if request.arguments.is_empty()
-        || request.arguments[0].is_empty()
-        || !Path::new(&request.directory).is_absolute()
-        || (request.arguments.iter())
-            .chain(&request.environment)
-            .chain(std::iter::once(&request.directory))
-            .any(|v| v.as_bytes().contains(&0))
-    {
-        return Err(RuntimeError::Protocol("ordinary command fields"));
-    }
-    if (request.environment.iter()).any(|v| !v.contains('=') || v.starts_with('=')) {
-        return Err(RuntimeError::Protocol("ordinary environment field"));
-    }
-    Ok(())
 }

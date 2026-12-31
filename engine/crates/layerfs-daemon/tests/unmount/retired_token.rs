@@ -351,6 +351,26 @@ fn g3_lost_force_reply_spends_ticket_without_second_detach() {
         panic!("expected revocation, got {reply:?}");
     };
     assert_eq!(revoked, token);
+    // A new revocation may replace an unused ticket. The older connection
+    // must never reach the helper, even before the new ticket is consumed.
+    let replaced = ticket;
+    let Reply::Revoked(current, ticket) = service
+        .execute_control(&Request::RevokeForUnmount(token))
+        .unwrap()
+        .reply
+    else {
+        panic!("expected a replacement ticket");
+    };
+    assert_eq!(current, token);
+    assert_ne!(ticket, replaced);
+    let stale = service
+        .execute_control(&Request::DetachRevoked(token, replaced))
+        .unwrap_err();
+    assert!(matches!(
+        stale,
+        Failure::Rejected(ControlCode::Invalid, "stale detach ticket")
+    ));
+    assert_eq!(helper_count(&log, "force"), 0);
     let first = service
         .execute_control(&Request::DetachRevoked(token, ticket))
         .unwrap();

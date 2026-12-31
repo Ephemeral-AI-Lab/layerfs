@@ -79,6 +79,12 @@ one before it.
 
 No step is retried, rebound or re-attached on the caller's behalf.
 
+For unmount, Control records the reply before settling commands. Even when
+the receipt write fails, an attempted detach requires settling commands of
+that generation. Only a recorded departure permits cleanup. Live calls and
+crash recovery both retain the generation lease until cleanup has finished
+or its failure has been recorded. A missing token proves departure alone.
+
 ## `exec/`: commands and cancel
 
 ```text

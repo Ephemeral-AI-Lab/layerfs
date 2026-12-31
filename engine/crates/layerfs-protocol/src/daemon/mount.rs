@@ -155,22 +155,13 @@ pub(crate) fn ready(input: &mut Reader<'_>) -> Result<ReadyMount, ControlError> 
 }
 pub(crate) fn put_mount(out: &mut Writer, value: &MountStatus) -> Result<(), ControlError> {
     out.byte(u8::from(value.mounted))?;
-    out.byte(u8::from(value.ready.is_some()))?;
-    if let Some(ready) = &value.ready {
-        put_ready(out, ready)?;
-    }
+    out.optional(value.ready.as_ref(), put_ready)?;
     out.byte(u8::from(value.detached))
 }
 pub(crate) fn mount(input: &mut Reader<'_>) -> Result<MountStatus, ControlError> {
-    let mounted = boolean(input)?;
-    let ready = if boolean(input)? {
-        Some(ready(input)?)
-    } else {
-        None
-    };
     Ok(MountStatus {
-        mounted,
-        ready,
+        mounted: boolean(input)?,
+        ready: input.optional(ready)?,
         detached: boolean(input)?,
     })
 }

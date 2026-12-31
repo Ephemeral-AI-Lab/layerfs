@@ -72,6 +72,26 @@ fn a_root_must_be_absolute_owned_private_to_write_and_traversable() {
 }
 
 #[test]
+fn failed_delete_consumes_the_attempt_without_losing_the_process_guard() {
+    use layerfs_sandbox::{process::Sandbox, ContainerId};
+
+    let root = fixture();
+    let id = ContainerId::parse(&"1".repeat(64)).unwrap();
+    let process = LocalProcess::observe(std::process::id()).unwrap();
+    let mut sandbox = Sandbox::stopped(root.clone(), id, process, 1234, Vec::new());
+    fs::write(root.join("daemon.log"), b"first\nsecond\n").unwrap();
+    assert_eq!(sandbox.log_tail(1, 5).unwrap(), b"cond\n");
+    let first = sandbox.delete().unwrap_err();
+    assert_eq!(first.requested_container, Some(id));
+    assert!(first.to_string().contains("runs again"));
+    let second = sandbox.delete().unwrap_err();
+    assert!(second.to_string().contains("admission"));
+    assert!(sandbox.log_tail(1, 5).is_err());
+    assert!(root.is_dir());
+    fs::remove_dir_all(root.parent().unwrap()).unwrap();
+}
+
+#[test]
 fn a_zombie_is_not_alive() {
     let mut child = Command::new("true").spawn().unwrap();
     let process = LocalProcess::observe(child.id()).unwrap();

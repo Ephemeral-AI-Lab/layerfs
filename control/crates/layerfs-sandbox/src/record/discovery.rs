@@ -94,20 +94,24 @@ pub fn daemon_record(directory: &Path, store: &str) -> Result<Option<DaemonRecor
 pub fn daemon_recorded(directory: &Path, store: &str) -> bool {
     matches!(daemon_record(directory, store), Ok(Some(_)))
 }
+pub(super) fn entries(dir: &Path) -> Result<Vec<PathBuf>> {
+    match fs::read_dir(dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(failed(error)),
+        Ok(items) => (items.map(|item| item.map(|item| item.path())))
+            .collect::<std::io::Result<_>>()
+            .map_err(failed),
+    }
+}
 /// The Stores whose daemons Sandbox folder `directory` records.
 pub fn daemon_stores(directory: &Path) -> Result<Vec<String>> {
-    let entries = match fs::read_dir(directory.join("daemon")) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        other => other.map_err(failed)?,
-    };
     let mut stores = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(failed)?;
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+    for path in entries(&directory.join("daemon"))? {
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if !name.starts_with('.') && entry.path().join("record.json").is_file() {
-            stores.push(name);
+        if !name.starts_with('.') && path.join("record.json").is_file() {
+            stores.push(name.to_owned());
         }
     }
     stores.sort();
@@ -769,22 +773,21 @@ pub(crate) fn unlink_workspace(json: &Path) -> Result<()> {
     }
     Ok(())
 }
+/// Record discovery ignores hidden writes and non-JSON siblings.
+pub(super) fn json_files(directory: &Path) -> Result<impl Iterator<Item = PathBuf>> {
+    Ok(entries(directory)?.into_iter().filter(|path| {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| !name.starts_with('.') && name.ends_with(".json"))
+    }))
+}
 /// The Workspace records in Sandbox folder `directory`
 /// (`workspace/<id>.json`), each with its file; one its owner removed after
 /// the listing is left out (#352 F-017), and so is one this build cannot
 /// read (skipped, kept on disk).
 pub fn workspaces(directory: &Path) -> Result<Vec<(PathBuf, WorkspaceRecord)>> {
     let mut found = Vec::new();
-    let entries = match fs::read_dir(directory.join("workspace")) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(found),
-        other => other.map_err(failed)?,
-    };
-    for item in entries {
-        let path = item.map_err(failed)?.path();
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or(".");
-        if name.starts_with('.') || !name.ends_with(".json") {
-            continue;
-        }
+    for path in json_files(&directory.join("workspace"))? {
         // a record this build cannot read (old junk, a torn write) is
         // skipped, never a reason to refuse, and never removed here
         if let Ok(Some(value)) = WorkspaceRecord::read(&path) {
@@ -807,14 +810,8 @@ pub(crate) fn token_of(
     value: &WorkspaceRecord,
 ) -> Result<layerfs_protocol::daemon::WorkspaceToken> {
     let id = layerfs_home::reply::values::required(value.id(), "id")?;
-    let bytes: Vec<u8> = (0..id.len())
-        .step_by(2)
-        .map(|i| {
-            id.get(i..i + 2)
-                .and_then(|b| u8::from_str_radix(b, 16).ok())
-        })
-        .collect::<Option<_>>()
-        .filter(|b: &Vec<u8>| b.len() == 32)
+    let bytes = layerfs_protocol::sdk::unhex(id)
+        .filter(|b| b.len() == 32)
         .ok_or_else(|| refused("InvalidInput", "Workspace record id"))?;
     Ok(layerfs_protocol::daemon::WorkspaceToken {
         workspace: layerfs_history::WorkspaceId::from_slice(&bytes).map_err(failed)?,

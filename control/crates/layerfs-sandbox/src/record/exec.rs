@@ -16,7 +16,7 @@
 //! while background descendants remain ([`Running`]). A non-detached record
 //! whose owner is gone is stale: [`running`] leaves it out.
 use crate::exec::id::ExecId;
-use crate::record::lock_in;
+use crate::record::{discovery::entries, lock_in};
 use crate::Stop;
 use layerfs_home::disk::{now_ms, read_record, write_entity};
 use layerfs_home::reply::outcome::{failed, refused};
@@ -311,11 +311,7 @@ pub fn listed(dir: &Path, workspace: Option<&str>) -> Result<Vec<(PathBuf, ExecR
     };
     let mut found = Vec::new();
     for folder in workspaces {
-        for path in entries(&folder.join("exec"))? {
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or(".");
-            if name.starts_with('.') || !name.ends_with(".json") {
-                continue;
-            }
+        for path in super::discovery::json_files(&folder.join("exec"))? {
             found.extend(read(&path)?.map(|record| (path, record)));
         }
     }
@@ -336,16 +332,6 @@ pub fn running(dir: &Path) -> Option<Vec<ExecRecord>> {
         .collect();
     live.sort_by(|a, b| (a.started, &a.id).cmp(&(b.started, &b.id)));
     Some(live)
-}
-
-fn entries(dir: &Path) -> Result<Vec<PathBuf>> {
-    match fs::read_dir(dir) {
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(failed(error)),
-        Ok(items) => (items.map(|item| item.map(|item| item.path())))
-            .collect::<std::io::Result<_>>()
-            .map_err(failed),
-    }
 }
 
 fn folders(dir: &Path) -> Result<Vec<PathBuf>> {

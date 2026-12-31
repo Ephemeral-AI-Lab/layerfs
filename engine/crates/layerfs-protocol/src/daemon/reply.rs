@@ -48,10 +48,7 @@ impl Answer {
                 out.byte(2)?;
                 put_outcome(&mut out, outcome)?;
                 out.byte(u8::from(*folded))?;
-                out.byte(u8::from(merged.is_some()))?;
-                if let Some(merged) = merged {
-                    crate::daemon::commit::put_merged(&mut out, merged)?;
-                }
+                out.optional(merged.as_deref(), crate::daemon::commit::put_merged)?;
             }
             Reply::Sdk(value) => {
                 out.byte(20)?;
@@ -131,10 +128,7 @@ impl Answer {
             2 => Reply::Committed {
                 outcome: outcome(&mut input)?,
                 folded: boolean(&mut input)?,
-                merged: match boolean(&mut input)? {
-                    true => Some(Box::new(crate::daemon::commit::merged(&mut input)?)),
-                    false => None,
-                },
+                merged: input.optional(crate::daemon::commit::merged)?.map(Box::new),
             },
             19 => Reply::Conflict(Box::new(crate::daemon::commit::report(&mut input)?)),
             20 => Reply::Sdk(crate::sdk::value(&mut input, 0)?),
@@ -177,11 +171,8 @@ fn put_refusal(out: &mut Writer, value: &ControlRefusal) -> Result<(), ControlEr
         ControlCode::Unknown => 7,
     })?;
     out.blob(value.phase.as_bytes())?;
-    out.byte(u8::from(value.moved.is_some()))?;
-    if let Some(moved) = &value.moved {
-        put_moved(out, moved)?;
-    }
-    put_publication(out, &value.published)?;
+    out.optional(value.moved.as_ref(), put_moved)?;
+    out.optional(value.published.as_ref(), put_outcome)?;
     out.blob(value.detail.as_bytes())
 }
 fn refusal(input: &mut Reader<'_>) -> Result<ControlRefusal, ControlError> {
@@ -196,11 +187,7 @@ fn refusal(input: &mut Reader<'_>) -> Result<ControlRefusal, ControlError> {
         _ => return Err(ControlError("control refusal code")),
     };
     let phase = input.text(64)?;
-    let moved = if boolean(input)? {
-        Some(moved(input)?)
-    } else {
-        None
-    };
+    let moved = input.optional(moved)?;
     if (code == ControlCode::HeadMoved) != moved.is_some() {
         return Err(ControlError("control conflict fields"));
     }
@@ -208,7 +195,7 @@ fn refusal(input: &mut Reader<'_>) -> Result<ControlRefusal, ControlError> {
         code,
         phase,
         moved,
-        published: publication(input)?,
+        published: input.optional(outcome)?,
         detail: input.text(2048)?,
     })
 }
@@ -223,22 +210,17 @@ fn put_status(out: &mut Writer, value: &WorkspaceStatus) -> Result<(), ControlEr
         Activity::LocalFailure => 5,
         Activity::Attaching => 6,
     })?;
-    put_publication(out, &value.published)?;
+    out.optional(value.published.as_ref(), put_outcome)?;
     out.byte(u8::from(value.local.is_some()))?;
     if let Some(local) = &value.local {
         out.put(&local.base_root)?;
         out.put(&local.dirty_inodes.to_be_bytes())?;
         out.put(&local.dirty_directory_entries.to_be_bytes())?;
     }
-    out.byte(u8::from(value.broken.is_some()))?;
-    if let Some(cause) = &value.broken {
-        out.blob(cause.as_bytes())?;
-    }
-    out.byte(u8::from(value.kernel.is_some()))?;
-    match &value.kernel {
-        Some(mount) => put_mount(out, mount),
-        None => Ok(()),
-    }
+    out.optional(value.broken.as_ref(), |out, cause| {
+        out.blob(cause.as_bytes())
+    })?;
+    out.optional(value.kernel.as_ref(), put_mount)
 }
 fn status(input: &mut Reader<'_>) -> Result<WorkspaceStatus, ControlError> {
     let token = token(input)?;
@@ -252,7 +234,7 @@ fn status(input: &mut Reader<'_>) -> Result<WorkspaceStatus, ControlError> {
         6 => Activity::Attaching,
         _ => return Err(ControlError("control activity")),
     };
-    let published = publication(input)?;
+    let published = input.optional(outcome)?;
     let local = match boolean(input)? {
         true => Some(LocalObservation {
             base_root: input.array()?,
@@ -261,21 +243,13 @@ fn status(input: &mut Reader<'_>) -> Result<WorkspaceStatus, ControlError> {
         }),
         false => None,
     };
-    let broken = match boolean(input)? {
-        true => Some(input.text(2048)?),
-        false => None,
-    };
-    let kernel = match boolean(input)? {
-        true => Some(mount(input)?),
-        false => None,
-    };
     Ok(WorkspaceStatus {
         token,
         binding,
         activity,
         published,
         local,
-        broken,
-        kernel,
+        broken: input.optional(|input| input.text(2048))?,
+        kernel: input.optional(mount)?,
     })
 }

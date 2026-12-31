@@ -6,7 +6,6 @@
 //! boundary; the namespaces keep Sandboxes on one Store out of each other.
 use super::{
     instance::{
-        cgroup,
         create::{self, CreateFailure, Options},
         handle::Sandbox,
         paths::Paths,
@@ -127,20 +126,7 @@ impl NamespaceProvider {
         id: ContainerId,
         record: &SandboxRecord,
     ) -> Result<Sandbox, Box<WireFailure>> {
-        let record = record.namespaces().ok_or_else(|| {
-            WireFailure::local(RuntimeError::Unsupported(
-                "namespaces provider requires a namespaces record",
-            ))
-        })?;
-        let paths = self
-            .record_paths(&record.local().name)
-            .map_err(WireFailure::local)?;
-        let image = self.image(record).map_err(WireFailure::local)?;
-        // the copy its create put in its own `bin` directory, so a later
-        // process runs the helper it was started with
-        let helper = paths.helper.clone();
-        let recorded = recorded(record, image);
-        Sandbox::reopen(paths, cgroup::path(&id), id, helper, recorded)
+        self.restore(id, record, false)
     }
 
     /// A known stopped record admits only the existing runtime's single Delete.
@@ -149,38 +135,33 @@ impl NamespaceProvider {
         id: ContainerId,
         record: &SandboxRecord,
     ) -> Result<Sandbox, Box<WireFailure>> {
+        self.restore(id, record, true)
+    }
+
+    fn restore(
+        &self,
+        id: ContainerId,
+        record: &SandboxRecord,
+        stopped: bool,
+    ) -> Result<Sandbox, Box<WireFailure>> {
         let record = record.namespaces().ok_or_else(|| {
             WireFailure::local(RuntimeError::Unsupported(
                 "namespaces provider requires a namespaces record",
             ))
         })?;
-        let paths = self
-            .record_paths(&record.local().name)
+        let local = self
+            .paths(&record.local().name)
             .map_err(WireFailure::local)?;
-        let image = self.image(record).map_err(WireFailure::local)?;
-        // the copy its create put in its own `bin` directory, so a later
-        // process runs the helper it was started with
-        let helper = paths.helper.clone();
-        let recorded = recorded(record, image);
-        Ok(Sandbox::stopped(
-            paths,
-            cgroup::path(&id),
-            id,
-            helper,
-            recorded,
-        ))
+        let paths = Paths::of(local).map_err(WireFailure::local)?;
+        let image = Self::image(record, &paths).map_err(WireFailure::local)?;
+        Sandbox::restore(id, paths, image, record, stopped)
     }
 
-    fn record_paths(&self, name: &str) -> Result<Paths, RuntimeError> {
-        Paths::of(self.paths(name)?)
-    }
-
-    /// The record's image, as the root this runtime already holds: the lower
-    /// layer the Sandbox's spec names, which its create unpacked. A reopen
-    /// starts and unpacks nothing, so a record whose image is gone is refused
-    /// rather than given a different root.
-    fn image(&self, record: &crate::NamespaceRecord) -> Result<rootfs::ImageRoot, RuntimeError> {
-        let paths = self.record_paths(&record.local().name)?;
+    /// Resolve the original root from the saved spec without unpacking a new image.
+    fn image(
+        record: &crate::NamespaceRecord,
+        paths: &Paths,
+    ) -> Result<rootfs::ImageRoot, RuntimeError> {
         let root = (paths.local.directory.parent())
             .ok_or(RuntimeError::Protocol("namespaces Sandbox root"))?;
         let spec = std::fs::read(&paths.spec).map_err(|error| {
@@ -192,27 +173,6 @@ impl NamespaceProvider {
         })?;
         let lower = crate::HelperSpec::parse(&spec)?.lower;
         rootfs::lookup(record.image(), &rootfs::cache(root), &lower)
-    }
-}
-
-/// The facts a namespaces record carries into a reopen, over `image`.
-fn recorded(
-    record: &crate::NamespaceRecord,
-    image: rootfs::ImageRoot,
-) -> super::instance::handle::Recorded {
-    let init = super::instance::handle::process(record.local());
-    super::instance::handle::Recorded {
-        init,
-        inner: record
-            .inner
-            .map(|(pid, start)| layerfs_os::process::LocalProcess {
-                pid,
-                start,
-                boot: init.boot,
-            }),
-        labels: record.local().labels.clone(),
-        image,
-        network: record.network.clone(),
     }
 }
 
