@@ -294,8 +294,7 @@ impl OwnerClient {
     /// Hands the Workspace's ready maintenance to the roster's reclaim
     /// thread, as the end of a job does, and returns: no step runs on this
     /// thread. A failed step is retained as the maintenance failure; it is
-    /// not returned here. While a terminal unmount holds the Workspace
-    /// (`hold_maintenance`) no step runs.
+    /// not returned here.
     pub fn reclaim(&self, route: Route) -> Result<(), OwnerError> {
         match self.roster() {
             Some(pool) => pool.client(route.namespace())?.reclaim(route),

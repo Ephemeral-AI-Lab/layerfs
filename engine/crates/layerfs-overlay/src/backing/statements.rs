@@ -304,14 +304,14 @@ pub(crate) const DIRECTORY_ENTRY_PUT: &str = "INSERT INTO fs_entry VALUES(?1,?2,
 pub(crate) const DIRECTORY_ENTRY_DROP: &str =
     "DELETE FROM fs_entry WHERE parent=?1 AND name=?2 AND generation=?3";
 
-pub(crate) const INDEXED_OPERATION_RECORD_GET: &str = "SELECT value FROM commit_record
+pub const INDEXED_OPERATION_RECORD_GET: &str = "SELECT value FROM commit_record
     WHERE operation=?1 AND file_scope=?2 AND kind=?3 AND key=?4";
 /// Every record of one kind from one key to another, in key order.
-pub(crate) const INDEXED_OPERATION_RECORD_RANGE: &str = "SELECT value,key FROM commit_record
+pub const INDEXED_OPERATION_RECORD_RANGE: &str = "SELECT value,key FROM commit_record
     WHERE operation=?1 AND file_scope=?2 AND kind=?3 AND key>=?4 AND key<=?5 ORDER BY key";
 /// Writes a record whatever was there. The table has no other index, trigger
 /// or foreign key, so this searches once, an `ON CONFLICT` clause twice.
-pub(crate) const INDEXED_OPERATION_RECORD_PUT: &str =
+pub const INDEXED_OPERATION_RECORD_PUT: &str =
     "INSERT OR REPLACE INTO commit_record VALUES(?1,?2,?3,?4,?5)";
 /// The same for [`INDEXED_OPERATION_RECORD_PUTS`] records of one file scope.
 pub(crate) const INDEXED_OPERATION_RECORD_PUT_MANY: &str =
@@ -320,41 +320,41 @@ pub(crate) const INDEXED_OPERATION_RECORD_PUT_MANY: &str =
     (?1,?2,?15,?16,?17),(?1,?2,?18,?19,?20),(?1,?2,?21,?22,?23)";
 /// A third of the 21 serials whose records a construction writes at a time.
 pub(crate) const INDEXED_OPERATION_RECORD_PUTS: usize = 7;
-pub(crate) const INDEXED_OPERATION_RECORD_DELETE: &str = "DELETE FROM commit_record
+pub const INDEXED_OPERATION_RECORD_DELETE: &str = "DELETE FROM commit_record
     WHERE operation=?1 AND file_scope=?2 AND kind=?3 AND key=?4";
-pub(crate) const INDEXED_OPERATION_RECORD_ALL_KEYS: &str = concat!(
+pub const INDEXED_OPERATION_RECORD_ALL_KEYS: &str = concat!(
     "SELECT key FROM commit_record
     WHERE operation=?1 AND file_scope=?2 AND kind=?3
     ORDER BY key LIMIT ",
     record_limit!()
 );
-pub(crate) const INDEXED_OPERATION_RECORD_KEYS_AFTER: &str = concat!(
+pub const INDEXED_OPERATION_RECORD_KEYS_AFTER: &str = concat!(
     "SELECT key FROM commit_record
     WHERE operation=?1 AND file_scope=?2 AND kind=?3 AND key>?4
     ORDER BY key LIMIT ",
     record_limit!()
 );
 /// Keys with their values in key order: one window of a sealed sequence.
-pub(crate) const INDEXED_OPERATION_RECORD_ENTRIES: &str = concat!(
+pub const INDEXED_OPERATION_RECORD_ENTRIES: &str = concat!(
     "SELECT key,value FROM commit_record
     WHERE operation=?1 AND file_scope=?2 AND kind=?3
     ORDER BY key LIMIT ",
     record_limit!()
 );
-pub(crate) const INDEXED_OPERATION_RECORD_ENTRIES_AFTER: &str = concat!(
+pub const INDEXED_OPERATION_RECORD_ENTRIES_AFTER: &str = concat!(
     "SELECT key,value FROM commit_record
     WHERE operation=?1 AND file_scope=?2 AND kind=?3 AND key>?4
     ORDER BY key LIMIT ",
     record_limit!()
 );
 /// Every record of one operation before one key, in one statement.
-pub(crate) const INDEXED_OPERATION_RECORD_DELETE_OPERATION: &str = "DELETE FROM commit_record
+pub const INDEXED_OPERATION_RECORD_DELETE_OPERATION: &str = "DELETE FROM commit_record
     WHERE operation=?1 AND (file_scope,kind,key)<(?2,?3,?4)";
 /// All that is left of one operation, once a page holds it.
-pub(crate) const INDEXED_OPERATION_RECORD_DELETE_REST: &str =
+pub const INDEXED_OPERATION_RECORD_DELETE_REST: &str =
     "DELETE FROM commit_record WHERE operation=?1";
 /// One page of the records of one operation, and the one after it.
-pub(crate) const INDEXED_OPERATION_RECORD_RECLAIM_OPERATION: &str =
+pub const INDEXED_OPERATION_RECORD_RECLAIM_OPERATION: &str =
     "SELECT file_scope,kind,key,length(value)
     FROM commit_record WHERE operation=?1 ORDER BY file_scope,kind,key LIMIT 65";
 

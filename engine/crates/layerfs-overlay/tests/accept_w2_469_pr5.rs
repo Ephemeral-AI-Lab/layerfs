@@ -796,7 +796,7 @@ fn s4_open_state_requires_live_mount() {
     });
     assert!(opened.result.is_ok());
     let file_handle = opened.open_candidate.unwrap();
-    db.kernel_forget(mount, 9, 1).unwrap();
+    db.kernel_forget_owner(mount, 9, 1, None).unwrap();
     db.check_file(file_handle, true).unwrap();
 
     let capture = db.capture().unwrap();

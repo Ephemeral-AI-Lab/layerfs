@@ -60,15 +60,6 @@ impl OwnerClient {
             Ok(Arc::new(job.perform(db)))
         })
     }
-    pub fn kernel_forget(
-        &self,
-        route: Route,
-        mount: KernelMount,
-        serial: u64,
-        count: u64,
-    ) -> Result<(), OwnerError> {
-        self.kernel_forget_owner(route, mount, serial, count, None)
-    }
     pub fn kernel_forget_owner(
         &self,
         route: Route,
@@ -79,23 +70,6 @@ impl OwnerClient {
     ) -> Result<(), OwnerError> {
         self.call(route, ServiceClass::General, None, move |db| {
             db.kernel_forget_owner(mount, serial, count, lookup_owner)
-        })
-    }
-    pub fn kernel_retained_mount(
-        &self,
-        route: Route,
-    ) -> Result<Option<layerfs_overlay::KernelMount>, OwnerError> {
-        self.call(route, ServiceClass::General, None, move |db| {
-            db.retained_kernel_mount()
-        })
-    }
-    pub fn kernel_state(
-        &self,
-        route: Route,
-        mount: KernelMount,
-    ) -> Result<layerfs_overlay::KernelMountState, OwnerError> {
-        self.call(route, ServiceClass::General, None, move |db| {
-            db.kernel_mount_state(mount)
         })
     }
     pub fn kernel_revoke(&self, route: Route, mount: KernelMount) -> Result<(), OwnerError> {
