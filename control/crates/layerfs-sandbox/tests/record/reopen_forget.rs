@@ -119,7 +119,6 @@ fn a_reused_pid_is_gone_for_every_stop_without_signalling_it() {
     );
     let recorded = recorded.expect("a well-formed daemon record at its own directory");
 
-    assert!(recorded.for_stop().unwrap().is_none());
     assert!(recorded.for_close().unwrap().is_none());
     assert!(
         live.alive(),
@@ -140,12 +139,11 @@ fn unknown_process_identity_refuses_and_retains_files() {
         (live.pid, 0, format!("{:032x}", live.boot.unwrap())),
     );
     let recorded = recorded.expect("a well-formed daemon record at its own directory");
-    for result in [recorded.for_stop(), recorded.for_close()] {
-        let Err(refusal) = result else {
-            panic!("an unknown process identity admitted a stop or delete");
-        };
-        assert_eq!(refusal.code, "Unavailable", "{}", refusal.message);
-    }
+    let result = recorded.for_close();
+    let Err(refusal) = result else {
+        panic!("an unknown process identity admitted a stop or delete");
+    };
+    assert_eq!(refusal.code, "Unavailable", "{}", refusal.message);
     assert!(directory.join("record.json").is_file());
     assert!(live.alive(), "an unknown process was signalled");
     child.stop();

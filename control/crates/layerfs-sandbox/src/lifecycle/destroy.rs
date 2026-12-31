@@ -287,7 +287,7 @@ pub fn destroy(
     let result = (|| {
         stage("destroy:AfterKill");
         for recorded in validated.daemons {
-            let (daemon, stop) = match recorded.for_stop()? {
+            let (daemon, stop) = match recorded.for_close()? {
                 Some(live) => (live, Some(grace)),
                 None => (recorded.stopped(), None),
             };
