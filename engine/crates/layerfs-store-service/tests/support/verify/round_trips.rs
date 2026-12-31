@@ -357,7 +357,10 @@ impl Store {
             _ => None,
         }
     }
-    /// Inits `source` into a new Store and forks `main` from its Layer.
+    /// Inits `source` into a new Store and forks `main` from its Layer. Every
+    /// time in `source` is one instant first ([`freeze_times`]): a Store packs
+    /// times with what it reads, so the clock and the speed of the machine
+    /// would change what a call costs.
     /// `around(true, observer)` runs just before the counted Init and
     /// `around(false, observer)` just after (the probe's delay arm).
     pub fn init(
@@ -365,6 +368,7 @@ impl Store {
         source: &Path,
         around: &mut dyn FnMut(bool, Option<&mut Server>),
     ) -> InitOutcome {
+        freeze_times(source);
         let request = |acquisition| InitRequest {
             source,
             acquisition,
@@ -842,29 +846,30 @@ pub struct InitMeasured {
     pub outcome: InitOutcome,
 }
 
-/// Builds the source with `build`, fixes every entry's times (so the
-/// genesis root repeats from run to run and across backends), then Inits it
-/// into `store` (new).
+/// Builds the source with `build`, then Inits it into `store` (new). The
+/// genesis root repeats from run to run and across backends.
 pub fn init_shape(store: &mut Store, case: &'static str, build: &dyn Fn(&Path)) -> InitMeasured {
     let source = store.dir.join(format!("source-{case}"));
     build(&source);
-    freeze_times(&source);
     let outcome = store.init(&source, &mut |_, _| {});
     InitMeasured { case, outcome }
 }
 
 /// Sets every entry's access and modification time under `path` (a
-/// directory's after its children) to one fixed instant.
-pub fn freeze_times(path: &Path) {
-    let at = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+/// directory's after its children) to one fixed instant, those of symlinks
+/// themselves included; it never follows a link.
+fn freeze_times(path: &Path) {
+    use nix::sys::stat::{utimensat, UtimensatFlags};
+    use nix::sys::time::TimeSpec;
     let meta = std::fs::symlink_metadata(path).unwrap();
     if meta.is_dir() {
         for entry in std::fs::read_dir(path).unwrap() {
             freeze_times(&entry.unwrap().path());
         }
     }
-    let times = std::fs::FileTimes::new().set_accessed(at).set_modified(at);
-    std::fs::File::open(path).unwrap().set_times(times).unwrap();
+    let at = TimeSpec::new(1_700_000_000, 0);
+    let link = UtimensatFlags::NoFollowSymlink;
+    utimensat(nix::fcntl::AT_FDCWD, path, &at, &at, link).unwrap();
 }
 
 /// `dirs` directories of `per` small files each, as the probe's Init cases.
