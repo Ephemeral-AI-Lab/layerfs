@@ -258,7 +258,6 @@ fn mounted() -> (PathBuf, Sent) {
         runtime: None,
         daemon: None,
         workspaces: 4,
-        mount_protocol: layerfs_sandbox::record::MOUNT_PROTOCOL,
         identity: layerfs_sandbox::CommandIdentity {
             uid: 1000,
             gid: 1000,

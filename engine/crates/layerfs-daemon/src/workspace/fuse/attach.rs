@@ -20,41 +20,8 @@ impl Service {
     /// completed, all loops entered, the abort control bound and the registry recorded it.
     /// `name` names its mount home folder (#846); `None` keeps the
     /// namespace number. `target` replaces the mount home's folder with an
-    /// adopted empty directory. `allow_other` (#1207) is
-    /// refused before any effect where [`Self::allow_other_refusal`] says.
-    /// Checks mount options that this daemon cannot serve before binding.
-    pub(crate) fn precheck_mount_options(
-        &self,
-        options: &layerfs_protocol::daemon::MountOptions,
-    ) -> Option<Reply> {
-        if options.allow_other {
-            if let Some(message) = self.allow_other_refusal() {
-                return Some(Self::unsupported_mount(
-                    "attach:allow-other",
-                    &message,
-                    true,
-                ));
-            }
-        }
-        if options.writeback {
-            if self.export.is_some() {
-                return Some(Self::unsupported_mount(
-                    "attach:writeback",
-                    "the kernel writeback cache is a FUSE mount profile; the NFS route has none",
-                    true,
-                ));
-            }
-            if self.kernel.is_none() {
-                return Some(Self::unsupported_mount(
-                    "attach:writeback",
-                    "the kernel writeback cache requires FUSE kernel serving, which this daemon has not assembled",
-                    true,
-                ));
-            }
-        }
-        None
-    }
-
+    /// adopted empty directory. What this daemon cannot serve was refused
+    /// before the bind ([`Self::unserved`]).
     pub(crate) fn attach(
         &self,
         token: WorkspaceToken,
@@ -64,18 +31,7 @@ impl Service {
         target: Option<&str>,
         timing: &layerfs_telemetry::timer::TimingScope<'_, layerfs_telemetry::timer::Active>,
     ) -> Result<Success, Failure> {
-        if allow_other {
-            if let Some(message) = self.allow_other_refusal() {
-                return self.refuse_attach(token, "attach:allow-other", &message);
-            }
-        }
         if let Some(export) = &self.export {
-            if writeback {
-                return self.refuse_writeback(
-                    token,
-                    "the kernel writeback cache is a FUSE mount profile; the NFS route has none",
-                );
-            }
             return crate::telemetry::phase(timing, "kernel.attach", || {
                 self.attach_export(export, token, binding, (name, target))
             });
@@ -103,7 +59,7 @@ impl Service {
     /// it already; the NFS route has no FUSE mount), and `fusermount3`
     /// refuses it unless `/etc/fuse.conf` holds `user_allow_other`. `None`
     /// when it can. One read of the file; nothing is retried.
-    fn allow_other_refusal(&self) -> Option<String> {
+    pub(in crate::workspace) fn allow_other_refusal(&self) -> Option<String> {
         let user =
             (self.kernel.as_ref()).is_some_and(|serving| serving.config.mounting == Mounting::User);
         if self.export.is_some() || !user {

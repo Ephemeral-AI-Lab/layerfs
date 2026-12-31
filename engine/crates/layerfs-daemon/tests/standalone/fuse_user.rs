@@ -733,9 +733,21 @@ socket.recv_fds(mine, 1, 1)
         "{reply:?}"
     );
     assert_eq!(row(&target).unwrap().1, "layerfs");
+    // An answer whose outcome is unknown is the last on its connection.
+    control.connection.receive.receive().unwrap_err();
+    // The binding is kept, broken, and a second Mount of it is refused.
+    let mut control = Control::new(&daemon);
+    let kept = WorkspaceToken {
+        workspace: WorkspaceId::from_authority([7; 32]).unwrap(),
+        namespace: 1,
+    };
+    match control.call(Request::Status(kept)) {
+        Reply::Status(status) => assert!(status.broken.is_some(), "{status:?}"),
+        other => panic!("{other:?}"),
+    }
     assert!(matches!(
         control.mount(7, false, None, Some(&target), false),
-        Reply::Refused(_)
+        Reply::Refused(refusal) if refusal.code == ControlCode::Busy
     ));
     assert_eq!(
         fs::read_to_string(helpers.join("calls")).unwrap(),

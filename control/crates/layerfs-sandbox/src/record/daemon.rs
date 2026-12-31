@@ -15,8 +15,8 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
-/// The daemon mount protocol version this build starts daemons with:
-/// 1 = legacy two-step Mount + Attach; 2 = single combined Request::Mount (tag 33).
+/// The mount protocol of the daemons this build starts: one Mount request that
+/// binds and attaches. A record without it is a daemon that serves two.
 pub const MOUNT_PROTOCOL: i64 = 2;
 
 /// The fields a daemon record knows.
@@ -234,19 +234,12 @@ impl DaemonRecord {
         self
     }
 
-    /// Records the mount protocol version the daemon was started with.
-    pub fn with_mount_protocol(mut self, protocol: i64) -> Self {
-        self.fields.set(Field::MountProtocol(protocol));
-        self
-    }
-
-    /// The mount protocol version the daemon was started with (`None` for older
-    /// records written before combined Mount).
-    pub fn mount_protocol(&self) -> Option<i64> {
+    /// Whether the daemon serves this build's Mount request ([`MOUNT_PROTOCOL`]).
+    pub fn mounts_here(&self) -> bool {
         self.int(|f| match f {
             Field::MountProtocol(n) => Some(*n),
             _ => None,
-        })
+        }) == Some(MOUNT_PROTOCOL)
     }
 
     /// The record naming a namespaces environment's inner init stage,

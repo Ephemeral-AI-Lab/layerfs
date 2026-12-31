@@ -11,11 +11,14 @@
 //! The daemon is the actual executable with an installed Store. Each `Dial`
 //! stands for one caller process.
 #![cfg(target_os = "linux")]
+#[path = "../support/by_id.rs"]
+mod by_id;
 #[path = "../support/daemon_binary.rs"]
 mod daemon_binary;
 #[allow(dead_code)]
 #[path = "../../../../../engine/crates/layerfs-daemon/tests/support/install/host.rs"]
 mod support;
+use by_id::ById as _;
 use layerfs_history::{CommitOutcome, WorkspaceId};
 use layerfs_protocol::daemon::{HelloRequest, Reply, Request, WorkspaceToken, OPERATION};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};

@@ -538,9 +538,10 @@ impl Drop for Lease<'_> {
         };
         let mut pool = self.controls.held();
         // Quarantined when failed: its own failure or its channel's fence
-        // ended it, and a later call may open another. Keep at most `MAX_IDLE`
+        // ended it, or the daemon did after an unknown outcome, and a later
+        // call may open another. Keep at most `MAX_IDLE`
         // healthy idle connections per process; close excess outside the lock.
-        let closing = if control.is_failed() {
+        let closing = if control.is_failed() || control.answered_unknown() {
             pool.open -= 1;
             Some((control, false))
         } else if pool.idle.len() < MAX_IDLE {

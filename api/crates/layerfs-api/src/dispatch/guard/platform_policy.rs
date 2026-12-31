@@ -74,23 +74,26 @@ fn project(home: &Path, name: &str) -> Result {
     Ok(())
 }
 
-fn sandbox_host(home: &Path, name: &str) -> Result {
+/// The Sandbox's record, on a platform and machine allowed here. The Stores
+/// its daemons serve are not looked at.
+fn sandbox_host(home: &Path, name: &str) -> std::result::Result<Option<SandboxRecord>, SdkRefusal> {
     layerfs_home::names::SandboxName::parse(name)?;
-    if let Some(record) = SandboxRecord::read(home, name)? {
+    let record = SandboxRecord::read(home, name)?;
+    if let Some(record) = &record {
         // A saved daemon still names its platform if the machine record is gone.
         platform(record.platform().unwrap_or(""))?;
         machine(home, record.machine())?;
     }
-    Ok(())
+    Ok(record)
 }
 
 fn sandbox(home: &Path, name: &str) -> Result {
-    sandbox_host(home, name)?;
-    if let Some(record) = SandboxRecord::read(home, name)? {
-        // records layout 4: the Stores its daemons serve
-        for name in record.stores() {
-            store(home, &name)?;
-        }
+    // records layout 4: the Stores its daemons serve
+    for name in sandbox_host(home, name)?
+        .iter()
+        .flat_map(SandboxRecord::stores)
+    {
+        store(home, &name)?;
     }
     Ok(())
 }
@@ -130,7 +133,7 @@ pub(crate) fn check(home: &Path, policy: Policy, args: &SdkValue) -> Result {
         Policy::Workspace(field) => match text(field).split_once(':') {
             // Check only the Sandbox host; a broken unrelated Store in the same
             // Sandbox must never block this Workspace's exec or commit (#546).
-            Some((name, _)) => sandbox_host(home, name),
+            Some((name, _)) => sandbox_host(home, name).map(drop),
             None => Ok(()),
         },
         Policy::NewSandbox => match args.get_text("machine") {

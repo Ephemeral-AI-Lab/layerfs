@@ -16,7 +16,7 @@ use layerfs_protocol::daemon::{Reply, Request, WorkspaceToken};
 fn bound_token(reply: &Reply) -> WorkspaceToken {
     match reply {
         Reply::Mounted { token, .. } => *token,
-        other => panic!("expected Reply::Bound, got {other:?}"),
+        other => panic!("expected Reply::Mounted, got {other:?}"),
     }
 }
 

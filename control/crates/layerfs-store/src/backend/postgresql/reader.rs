@@ -29,7 +29,7 @@ use std::path::PathBuf;
 
 mod held {
     use super::*;
-    use layerfs_persistence::{PostgresCheck, PostgresHandles};
+    use layerfs_persistence::PostgresHandles;
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -54,9 +54,7 @@ mod held {
         postgresql: &PgSelection,
         within: Option<Duration>,
     ) -> Result<Option<PostgresHandles>> {
-        let url = postgresql.url()?;
-        let schema = postgresql.schema()?;
-        let sync = postgresql.setting()?;
+        let selection = light(postgresql, within)?;
         // the server is reached first, as a reach check needs; a
         // record without a full identity is refused after, unless its
         // binding already differs (the cursor key pages nothing here)
@@ -64,14 +62,14 @@ mod held {
         let cursor = identity
             .as_ref()
             .map_or([1; 32], |identity| identity.cursor_key);
-        let mut selection = crate::backend::postgresql::open::selection(url, &schema, &sync)
-            .with_check(PostgresCheck::Light);
-        selection.closes_after = within;
         let (binding, handles) =
             PostgresHandles::attach_read_only(&selection, cursor).map_err(|error| {
                 crate::backend::postgresql::open::no_session(&error).unwrap_or_else(|| {
                     let said = crate::words::persistence(&error);
-                    refused("Failed", format!("reading schema {schema}: {said}"))
+                    refused(
+                        "Failed",
+                        format!("reading schema {}: {said}", selection.schema),
+                    )
                 })
             })?;
         if record.binding() != Some(binding.as_slice()) {
@@ -137,6 +135,22 @@ mod held {
     }
 }
 
+/// A light-checked session dialled with `postgresql`, open for `within` at
+/// most when given, whatever it waits for then.
+fn light(
+    postgresql: &PgSelection,
+    within: Option<std::time::Duration>,
+) -> Result<layerfs_persistence::PostgresSelection> {
+    let (url, schema) = (postgresql.url()?, postgresql.schema()?);
+    let selection =
+        crate::backend::postgresql::open::selection(url, &schema, &postgresql.setting()?);
+    Ok(layerfs_persistence::PostgresSelection {
+        check: layerfs_persistence::PostgresCheck::Light,
+        closes_after: within,
+        ..selection
+    })
+}
+
 fn another(store: &str) -> SdkRefusal {
     unavailable(format!(
         "the PostgreSQL server holds another Store than {store}"
@@ -178,11 +192,7 @@ pub fn reach_in_time(
     postgresql: &PgSelection,
     project: &str,
 ) -> Result<std::result::Result<bool, OtherStore>> {
-    let limit = layerfs_persistence::postgresql_dial_limit(postgresql.url()?)
-        + layerfs_machine::test_wait(
-            "LAYERFS_TEST_LOGIN_CHECK_MS",
-            layerfs_persistence::READER_CHECK_TIMEOUT,
-        );
+    let limit = own_limit(postgresql)?;
     let asked = std::time::Instant::now();
     let reached = match held::open(record, postgresql, Some(limit)) {
         Ok(Some(handles)) => holds(&handles, project).map(Ok),
@@ -198,6 +208,30 @@ pub fn reach_in_time(
     })
 }
 
+/// How long a session of its own is open at most ([`reach_in_time`]).
+fn own_limit(postgresql: &PgSelection) -> Result<std::time::Duration> {
+    let answer = layerfs_machine::test_wait(
+        "LAYERFS_TEST_LOGIN_CHECK_MS",
+        layerfs_persistence::READER_CHECK_TIMEOUT,
+    );
+    Ok(layerfs_persistence::postgresql_dial_limit(postgresql.url()?) + answer)
+}
+
+/// A writable session of its own of the PostgreSQL Store `args` names,
+/// bounded as [`reach_in_time`]'s is: whatever is asked on it after the limit
+/// is refused at once.
+pub(crate) fn writes_in_time(args: &OpenArgs) -> Result<layerfs_persistence::PostgresHandles> {
+    let (record, postgresql) = named(args)?;
+    let identity = crate::admin::record::identity::identity_in(&record)?;
+    let selection = light(postgresql, Some(own_limit(postgresql)?))?;
+    layerfs_persistence::PostgresHandles::open_writable(
+        &selection,
+        &identity.binding,
+        identity.cursor_key,
+    )
+    .map_err(failed)
+}
+
 /// The id and head of Branch `name` of project `project`, read on this
 /// process's held session of the PostgreSQL Store `record` keyed by `key`,
 /// dialled with `postgresql` (a Sandbox's status reads its head here, not
@@ -208,9 +242,17 @@ pub(crate) fn branch(
     key: &Path,
     record: &StoreRecord,
     postgresql: &PgSelection,
-    (project, name): (&str, &str),
+    named: (&str, &str),
 ) -> Result<(layerfs_history::BranchId, Option<layerfs_history::CommitId>)> {
     let handles = held::session(key, record, postgresql)?.ok_or_else(|| another(record.name()))?;
+    branch_on(&handles, named)
+}
+
+/// [`branch`] on the session of `handles`.
+pub(crate) fn branch_on(
+    handles: &layerfs_persistence::PostgresHandles,
+    (project, name): (&str, &str),
+) -> Result<(layerfs_history::BranchId, Option<layerfs_history::CommitId>)> {
     use layerfs_store_service::lookup;
     let stack = lookup::project_in(project, |wanted| {
         (handles.history.layer_stack_named(wanted)).map_err(lookup::history)
@@ -239,12 +281,18 @@ pub fn head(
 /// The held session of the call's Store, opened if this process holds none.
 fn held_of(args: &OpenArgs) -> Result<std::sync::Arc<layerfs_persistence::PostgresHandles>> {
     let key = PathBuf::from(args.store_path.as_deref().unwrap_or(""));
+    let (record, postgresql) = named(args)?;
+    held::session(&key, &record, postgresql)?.ok_or_else(|| another(record.name()))
+}
+
+/// The record of the call's Store and what it dials.
+fn named(args: &OpenArgs) -> Result<(StoreRecord, &PgSelection)> {
     let store = args.store.as_deref().unwrap_or("");
     let record = StoreRecord::from_record(store, args.store_record.clone().unwrap_or_default());
     let postgresql = args.postgresql.as_ref().ok_or_else(|| {
         invalid_input("a PostgreSQL Sandbox call carries its server's resolved postgresql value")
     })?;
-    held::session(&key, &record, postgresql)?.ok_or_else(|| another(store))
+    Ok((record, postgresql))
 }
 
 /// Closes every held session unused for at least `idle`; how many.

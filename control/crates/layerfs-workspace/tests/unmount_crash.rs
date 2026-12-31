@@ -454,7 +454,6 @@ fn install(home: &Path, endpoint: std::net::SocketAddr, workspaces: u32) {
         runtime: None,
         daemon: None,
         workspaces,
-        mount_protocol: layerfs_sandbox::record::MOUNT_PROTOCOL,
         identity: layerfs_sandbox::CommandIdentity {
             uid: 1000,
             gid: 1000,
@@ -711,11 +710,10 @@ fn a_stopped_mount_is_broken_failed_with_the_discarding_force_fix() {
     // The same read over the daemon's wire answer.
     let (home, _, mode, _) = mounted("stopped");
     let over = || {
-        serve::status_with(
-            &host(&home),
-            (Some(MOUNT), serve::Listing::default()),
-            &mut |_, _| None,
-        )
+        let dir = paths::sandbox_dir(&home, "s1");
+        let record = layerfs_sandbox::record::discovery::workspace_at(&dir, MOUNT);
+        let record = record.unwrap().expect("its record");
+        serve::status(&host(&home), &record, serve::Listing::default())
     };
     mode.lock().unwrap().stopped = true;
     broken(&answers::status(&over().unwrap(), "s1:agent"));

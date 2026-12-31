@@ -80,6 +80,7 @@ pub(crate) fn write_record_as(
     let parent = path
         .parent()
         .ok_or_else(|| refused("Failed", "a record needs a folder"))?;
+    private_dir(parent)?;
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -87,22 +88,13 @@ pub(crate) fn write_record_as(
     // one name per write: threads of one process never share a temporary
     let unique = NEXT.fetch_add(1, Ordering::Relaxed);
     let temporary = parent.join(format!(".{name}.{}.{unique}.tmp", std::process::id()));
-    let open_tmp = || {
-        fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temporary)
-    };
-    let mut file = match open_tmp() {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            private_dir(parent)?;
-            open_tmp().map_err(failed)?
-        }
-        Err(error) => return Err(failed(error)),
-    };
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&temporary)
+        .map_err(failed)?;
     let copy = to_hex(value.clone());
     let text = json::print(&copy);
     // the line's end is written apart: `text` never grows into a new buffer

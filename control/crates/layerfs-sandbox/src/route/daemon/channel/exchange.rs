@@ -1,6 +1,6 @@
 //! One attempted authenticated control exchange, retaining the original unknown.
 use layerfs_protocol::{
-    daemon::{Answer, BindTarget, Call, Reply, Request},
+    daemon::{Answer, BindTarget, Call, ControlCode, Reply, Request},
     duplex::{ChannelError, CloseHandle, Connection},
     provision::install::ControlError,
 };
@@ -10,6 +10,7 @@ pub struct Control {
     connection: Connection,
     next: u64,
     failed: bool,
+    unknown: bool,
 }
 /// Exact point at which the original control exchange stopped.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -56,6 +57,7 @@ impl Control {
             connection,
             next: 1,
             failed: false,
+            unknown: false,
         }
     }
     /// True once this connection cannot carry another call: an exchange
@@ -65,6 +67,11 @@ impl Control {
     /// sending, so a quarantined connection is never reported as an attempt.
     pub fn is_failed(&self) -> bool {
         self.failed || self.connection.is_quarantined()
+    }
+    /// True when its last answer was a refusal whose outcome is unknown: the
+    /// daemon ends the connection after one, so the pool does not lend it again.
+    pub(super) fn answered_unknown(&self) -> bool {
+        self.unknown
     }
     /// Sends one request record once and awaits the original reply once; no
     /// record follows the request, and the daemon reads none. Typed remote
@@ -115,6 +122,12 @@ impl Control {
                     "original control correlation or result",
                 )));
             }
+            let reply = match &answer.reply {
+                Reply::Observed { reply, .. } => reply.as_ref(),
+                reply => reply,
+            };
+            self.unknown =
+                matches!(reply, Reply::Refused(cause) if cause.code == ControlCode::Unknown);
             if matches!(answer.reply, Reply::SessionEnded) {
                 self.failed = true;
                 phase = ControlPhase::Fence;

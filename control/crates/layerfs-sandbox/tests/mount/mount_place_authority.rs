@@ -3,6 +3,7 @@
 //! records their generation and incarnation on its mount intent, and after
 //! the Sandbox's retirement tombstone admission settles it so the Branch can
 //! be removed without an operator.
+use crate::by_id::ById as _;
 use crate::fixture;
 use crate::serve;
 use crate::support;

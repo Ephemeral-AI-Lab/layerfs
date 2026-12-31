@@ -18,6 +18,8 @@
 //! "chosen by the clock" (`rig::clock_masked`). Owner, `st_nlink`, `st_size`
 //! and `st_ino` sharing are checked against the kernel's own table.
 #![cfg(target_os = "linux")]
+#[path = "../support/by_id.rs"]
+mod by_id;
 #[path = "../support/daemon_binary.rs"]
 mod daemon_binary;
 #[allow(dead_code)]
@@ -35,6 +37,7 @@ mod rig;
 #[allow(dead_code)]
 #[path = "../../../../../engine/crates/layerfs-daemon/tests/support/install/host.rs"]
 mod support;
+use by_id::ById as _;
 use layerfs_history::{BranchId, CommitOutcome, CommitRecord, WorkspaceId};
 use layerfs_protocol::daemon::{Activity, DaemonPhase, HelloRequest, ReadyMount, Reply, Request};
 use layerfs_protocol::{

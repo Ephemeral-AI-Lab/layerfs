@@ -72,7 +72,7 @@ use layerfs_content::{
 };
 use layerfs_overlay::{KernelNames, CHANGED_ROWS};
 use layerfs_protocol::{
-    daemon::{ControlCode, Reply, WorkspaceToken},
+    daemon::{ControlCode, MountOptions, Reply, WorkspaceToken},
     sdk::{SdkRefusal, SdkValue},
 };
 use std::{
@@ -102,21 +102,21 @@ pub(crate) struct Fsyncs {
 }
 
 impl Service {
-    /// A writeback Attach the route or kernel cannot serve: `Unsupported`
-    /// (phase `attach:writeback`), with no fallback to the default profile.
-    /// Only a binding an Attach could still admit (no kernel connection, no
-    /// operation, no custody) is touched: any other is refused as a second
-    /// Attach is, with no side effect. The bind before it is released
-    /// first: its caller sends no unmount after this refusal, and a fresh
-    /// binding's overlay file must not stay behind. A binding no kernel
-    /// ever served holds only what its bind wrote (its marker frontier's
-    /// whiteouts). Never implicitly release a previously served binding.
-    pub(crate) fn refuse_writeback(
-        &self,
-        token: WorkspaceToken,
-        message: &str,
-    ) -> Result<Success, Failure> {
-        self.refuse_attach(token, "attach:writeback", message)
+    /// The `Unsupported` answer to mount options this daemon cannot serve,
+    /// asked before the bind, so nothing is bound for it. A kernel without
+    /// the writeback cache is known only once it answers a mount: `attach`
+    /// undoes that one.
+    pub(crate) fn unserved(&self, options: &MountOptions) -> Option<Reply> {
+        let refused = |phase, why| Some(Self::unsupported(phase, why, true));
+        if let (true, Some(why)) = (options.allow_other, self.allow_other_refusal()) {
+            return refused("attach:allow-other", &why);
+        }
+        if options.writeback && (self.export.is_some() || self.kernel.is_none()) {
+            let why =
+                "the kernel writeback cache needs a FUSE mount, which this daemon does not serve";
+            return refused("attach:writeback", why);
+        }
+        None
     }
     /// Why an `allow_other` Attach (#1207) is refused by a daemon whose
     /// mounts are not the `fuse-user` route: the direct FUSE route, NFS, and
@@ -124,11 +124,9 @@ impl Service {
     pub(crate) const ALLOW_OTHER_OFF_ROUTE: &'static str =
         "allow_other is a host-mount option of the fuse-user route (host mode on Linux); \
          this daemon's mounts take no such choice: mount without --allow-other";
-    /// [`Self::refuse_writeback`] for any mount profile an Attach asked for
-    /// and this daemon cannot serve, under its own `phase`
-    /// (`attach:allow-other`, #1207): the same release of the bind before
-    /// it, and the same `Unsupported` answer.
-    pub(crate) fn unsupported_mount(phase: &str, message: &str, released: bool) -> Reply {
+    /// Mount options refused under `phase`, with no fallback to a mount
+    /// without them; `released`: nothing stays bound.
+    pub(crate) fn unsupported(phase: &str, message: &str, released: bool) -> Reply {
         Reply::SdkRefused(SdkRefusal {
             code: "Unsupported".into(),
             message: message.into(),
@@ -137,19 +135,6 @@ impl Service {
                 ("released", SdkValue::Bool(released)),
             ]),
         })
-    }
-
-    pub(crate) fn refuse_attach(
-        &self,
-        token: WorkspaceToken,
-        phase: &str,
-        message: &str,
-    ) -> Result<Success, Failure> {
-        let workspace = self.claim_unattached(token, true)?;
-        let released = self.finish_unattached(token, workspace).is_ok();
-        Ok(Success::reply(Self::unsupported_mount(
-            phase, message, released,
-        )))
     }
     /// Answers [`layerfs_protocol::daemon::Request::Drain`]: a drain of a
     /// writeback Workspace, the client's write-back of one served over NFS

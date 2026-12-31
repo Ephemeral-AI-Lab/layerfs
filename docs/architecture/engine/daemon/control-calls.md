@@ -16,12 +16,12 @@ once on its connection's worker thread; a refusal is
 
 | `Request` | Daemon action | Source |
 | --- | --- | --- |
-| `Mount` | Combined bind + kernel attach in one request (tag 33, #546): binds the Workspace (overlay file, pool mount closing token with per-demand readers, registry entry; `BindTarget::Named` resolves project and Branch name inside the daemon), then attaches the FUSE or NFS mount when the daemon has a kernel route (`name` picks the mount home folder; `mount_target` reserves an explicit host `--path` directory via `Targets::reserve`; `writeback` negotiates FUSE writeback; `allow_other` adds `allow_other` on `fuse-user` after verifying `/etc/fuse.conf`). On a definite attach failure or refusal, the daemon automatically rolls back and releases the fresh binding before replying (`released: true` when clean, `released: false` if release itself failed). Answers `Reply::Mounted { token, binding, ready }` (with `ready: None` when the daemon serves no kernel route). Separate `Attach` and `ReleaseUnattached` requests are retired. | [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs), [`attach.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/fuse/attach.rs), [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs), [`run.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/run.rs) |
+| `Mount` | Combined bind + kernel attach in one request (tag 33, #546): refuses options this daemon cannot serve (`Service::unserved`: `SdkRefused` `Unsupported`, nothing bound), binds the Workspace (overlay file, pool mount closing token with per-demand readers, registry entry; `BindTarget::Named` resolves project and Branch name inside the daemon), then attaches the FUSE or NFS mount when the daemon has a kernel route (`name` picks the mount home folder; `target` reserves an explicit host `--path` directory via `Targets::reserve`; `writeback` negotiates FUSE writeback; `allow_other` adds `allow_other` on `fuse-user` after verifying `/etc/fuse.conf`). On a definite attach failure, the daemon rolls back and releases the fresh binding before replying; if that release fails it keeps the binding and answers `Unknown` at `mount:rollback`. A kernel that does not offer the writeback cache is known only then: `Unsupported`, with `released` saying whether the bind was undone. Answers `Reply::Mounted { token, binding, ready }` (with `ready: None` when the daemon serves no kernel route). Separate `Attach` and `ReleaseUnattached` requests are retired. | [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs), [`attach.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/fuse/attach.rs), [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs), [`run.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/run.rs) |
 | `Drain` | A writeback Workspace: write out the kernel's dirty pages of every file open for writing, each opened by a name the kernel gave it ([FUSE](../kernel-routes/fuse.md#writeback-mounts)), answered `Drained(token)`; a refusal is at `drain`: `Busy` for a file it cannot reach, `Failed` for a failed `fsync` ([FUSE](../kernel-routes/fuse.md#writeback-mounts)). A Workspace served over NFS: the host's client writes back what it holds, the same flush a Commit starts with, on macOS in a helper that is ended after `HELPER_WAIT` (`flush_client`), refused `Failed` at `drain`; nothing while the Workspace is not `Idle`. Nothing for any other bound Workspace. The control route sends it before `Status`; the reserved recovery slot serves it as it serves `Status`. On a writeback mount it lasts as long as the kernel's write-out of the dirty bytes | [`writeback.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/writeback.rs), [`flush.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/flush.rs) |
 | `Commit` | A writeback Workspace drains first ([Commit](../commit/README.md)); capture, construct, merge or publish, install; after the answer, what the released reader left is handed to the [reclaim thread](../overlay/lifetimes.md#maintenance) | [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
 | `Status` | Observe; settle nothing | [`get.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/get.rs) |
 | `RevokeForUnmount`, `DetachRevoked` | Revoke the exact generation, then detach with its ticket. | [Unmount](#unmount) |
-| `ReleaseUnattached`, `ResumeRelease` | Release an idle binding or resume a refused cleanup after detach. | [Unmount](#unmount) |
+| `ResumeRelease` | Resume a refused cleanup after detach. | [Unmount](#unmount) |
 
 ## Registry
 
@@ -206,9 +206,10 @@ covers resuming a saved release and completing its local cleanup. For an
 already retired generation, an explicit repeat by ID holds the lease while
 probing and rechecks the saved receipt and daemon before resuming release.
 
-A definite Attach refusal leaves no discovery record. ReleaseUnattached
-checks for an idle logical binding and waits for Close. It cannot detach
-a kernel mount or acknowledge deferred cleanup.
+A definite refusal of a Mount leaves no binding and no discovery record: the
+daemon closes the binding before it answers. One whose close failed was never
+served by a kernel; `RevokeForUnmount` admits it again each time, as long as
+no other close of it runs.
 
 After a definite refusal during cleanup of a detached generation,
 `ResumeRelease` resumes that release. It does not repeat the kernel detach.

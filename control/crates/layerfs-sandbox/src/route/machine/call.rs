@@ -353,16 +353,6 @@ impl Host {
         self.deploy.as_ref()
     }
 
-    /// The request directed at the daemon of Store `store` and project
-    /// `project`, without reading or requiring any Store record on this side:
-    /// used by operations that talk only to the Workspace's own daemon.
-    pub fn select_daemon(&self, store: &str, project: &str) -> Host {
-        let mut host = self.clone();
-        host.store = store.to_owned();
-        host.project = project.to_owned();
-        host
-    }
-
     /// The request on Store `store` and its project `project` (records
     /// layout 4: a Workspace call runs on its Workspace's Store): the
     /// request itself when it names that Store, else the full record and
@@ -370,20 +360,11 @@ impl Host {
     /// Store's record as this side keeps it) and its path. A Store neither
     /// carried nor recorded on this side is `NoSuchStore`.
     pub fn select(&self, store: &str, project: &str) -> Result<Host, SdkRefusal> {
-        if store == self.store {
-            let mut host = self.clone();
-            host.project = project.to_owned();
-            return Ok(host);
-        }
-        self.load_store(store, project)
-    }
-
-    /// Loads the Store record, file path and any carried PostgreSQL selection
-    /// for `store` and `project` on this side, even when `store == self.store`
-    /// (e.g. after [`Self::select_daemon`] set `store` without reading records).
-    pub fn load_store(&self, store: &str, project: &str) -> Result<Host, SdkRefusal> {
         let mut host = self.clone();
         host.project = project.to_owned();
+        if store == self.store {
+            return Ok(host);
+        }
         let other = (self.others.iter()).find(|(name, _, _)| name == store);
         let record = match other {
             Some((_, record, _)) => record.clone(),

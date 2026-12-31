@@ -973,13 +973,15 @@ fn published_retry(stage_first: bool) {
     let Reply::ForceUnmounted(done) = call(Request::DetachRevoked(token, 2)) else {
         panic!("expected a detached receipt");
     };
-    within("retry cleanup", || harness.service.workspaces() == Some(0));
+    // `Busy` until the last user of its file is gone, which is after its entry
+    within("retry cleanup", || {
+        matches!(
+            harness.service.execute_control(&Request::Status(token)),
+            Err(Failure::Rejected(ControlCode::Missing, _))
+        )
+    });
     assert!(mount_entry(&ready.directory).is_none());
     assert!(!Path::new(&ready.directory).exists());
-    assert!(matches!(
-        harness.service.execute_control(&Request::Status(token)),
-        Err(Failure::Rejected(ControlCode::Missing, _))
-    ));
     drop(restore_path);
     harness.stop();
     drop(store);

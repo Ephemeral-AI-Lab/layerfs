@@ -4,8 +4,7 @@
 //!   RPC; commit --expected full 66-hex id skips Store and checks once in
 //!   daemon; broken/locked Store A never blocks Store B.
 //! - Part 2: exec does not wait behind the Sandbox folder lock held by a
-//!   stalled mount; racing exec against close_workspace leaves zero surviving
-//!   commands.
+//!   stalled mount; racing exec against a close leaves zero surviving commands.
 //! - Part 3: single Request::Mount (no Attach/ReleaseUnattached); lost mount
 //!   reply leaves pending Workspace record resolved via sandbox.doctor_workspaces
 //!   on unmount; older daemon (mount_protocol absent/1) refuses Mount before
@@ -24,7 +23,7 @@ use layerfs_protocol::daemon::{
 };
 use layerfs_protocol::duplex;
 use layerfs_protocol::sdk::{hex, SdkRefusal, SdkValue};
-use layerfs_sandbox::exec::settle::close_workspace_default;
+use layerfs_sandbox::exec::settle::cancel_all;
 use layerfs_sandbox::lifecycle::registry::{SandboxState, ENVIRONMENTS, SANDBOXES};
 use layerfs_sandbox::record::{
     discovery, exec as exec_record, DaemonRecord, Local, WorkspaceRecord,
@@ -79,12 +78,14 @@ struct ServerState {
     revoke_calls: AtomicUsize,
     detach_calls: AtomicUsize,
     doctor_calls: AtomicUsize,
-    list_changed_calls: AtomicUsize,
-    dirty_inodes: std::sync::atomic::AtomicU64,
-    clean_base_root: AtomicBool,
     last_expected: Mutex<Option<Option<NodeId>>>,
     /// When set, Request::Mount records the workspace with this namespace and drops the connection.
     drop_mount_with_namespace: Mutex<Option<Option<i64>>>,
+    /// If true, the next Request::Mount is refused `Unknown`, and its
+    /// connection ended after that answer, as the daemon does.
+    refuse_mount_unknown: AtomicBool,
+    /// The folder the last Request::Mount asked for in the mount home.
+    mount_folder: Mutex<Option<String>>,
     /// Workspaces visible to sandbox.doctor_workspaces: hex_id -> (state, Option<namespace>).
     doctor_entries: Mutex<BTreeMap<String, (&'static str, Option<i64>)>>,
     /// If true, Commit refuses Conflict when `expected` is Some(_).
@@ -118,6 +119,7 @@ fn serve_mock(stream: TcpStream, state: &ServerState) {
     ) else {
         return;
     };
+    let mut last = false;
     while let Ok(bytes) = channel.receive.receive() {
         let Ok(call) = ControlCall::decode(bytes) else {
             break;
@@ -129,7 +131,10 @@ fn serve_mock(stream: TcpStream, state: &ServerState) {
                 store_session: layerfs_protocol::daemon::StoreSession::Unknown,
                 build: DaemonBuild::parse(&format!("unknown {EMPTY_SHA256}")).unwrap(),
             }),
-            Request::Mount { workspace, .. } => {
+            Request::Mount {
+                workspace, options, ..
+            } => {
+                *state.mount_folder.lock().unwrap() = options.name;
                 state.mount_calls.fetch_add(1, Ordering::SeqCst);
                 if let Some(opt_ns) = *state.drop_mount_with_namespace.lock().unwrap() {
                     if let Some(ns) = opt_ns {
@@ -142,6 +147,7 @@ fn serve_mock(stream: TcpStream, state: &ServerState) {
                     // Simulate lost mount reply.
                     break;
                 }
+                last = state.refuse_mount_unknown.swap(false, Ordering::SeqCst);
                 let token = WorkspaceToken {
                     workspace,
                     namespace: 9,
@@ -217,19 +223,14 @@ fn serve_mock(stream: TcpStream, state: &ServerState) {
                     },
                 };
                 let binding = snapshot("dev", Some(head));
-                let base_root = if state.clean_base_root.load(Ordering::SeqCst) {
-                    *binding.effective_root.as_bytes()
-                } else {
-                    [7u8; 32]
-                };
                 Reply::Status(Box::new(WorkspaceStatus {
                     token,
                     binding,
                     activity: Activity::Idle,
                     published: None,
                     local: Some(LocalObservation {
-                        base_root,
-                        dirty_inodes: state.dirty_inodes.load(Ordering::SeqCst),
+                        base_root: [7; 32],
+                        dirty_inodes: 0,
                         dirty_directory_entries: 0,
                     }),
                     kernel: Some(MountStatus {
@@ -306,7 +307,6 @@ fn serve_mock(stream: TcpStream, state: &ServerState) {
                 if call.method == "backend.daemon.workspace.list_changed"
                     || call.method == "workspace.changed" =>
             {
-                state.list_changed_calls.fetch_add(1, Ordering::SeqCst);
                 Reply::Sdk(SdkValue::map([
                     ("entries", SdkValue::List(Vec::new())),
                     ("partial", SdkValue::Bool(false)),
@@ -337,6 +337,7 @@ fn serve_mock(stream: TcpStream, state: &ServerState) {
                     .collect();
                 Reply::Sdk(SdkValue::map([
                     ("generation", SdkValue::text("1")),
+                    ("total", SdkValue::Int(list.len() as i64)),
                     ("workspaces", SdkValue::List(list)),
                 ]))
             }
@@ -346,8 +347,18 @@ fn serve_mock(stream: TcpStream, state: &ServerState) {
                 break;
             }
         };
+        let reply = match last {
+            true => Reply::Refused(ControlRefusal {
+                code: ControlCode::Unknown,
+                phase: "attach:mount".to_owned(),
+                moved: None,
+                published: None,
+                detail: "the mount it left remains".to_owned(),
+            }),
+            false => reply,
+        };
         let answer = Answer { id: call.id, reply }.encode().unwrap();
-        if channel.send.send(&answer).is_err() {
+        if channel.send.send(&answer).is_err() || last {
             break;
         }
     }
@@ -367,9 +378,15 @@ impl Fixture {
         let home = std::env::temp_dir().join(format!("lfs-546-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         private(&home);
+        let home = home.canonicalize().unwrap();
+        layerfs_home::disk::ensure(&home).unwrap();
+        let local_host = layerfs_sandbox::lifecycle::force_remove::local_host(&home, &sandbox);
+        let name =
+            layerfs_sandbox::lifecycle::serve::sandbox_name(local_host.unwrap().deploy(), &sandbox)
+                .unwrap();
         let directory = paths::sandbox_dir(&home, &sandbox);
         let daemon = discovery::daemon_dir(&directory, store);
-        let run = home.join("run");
+        let run = paths::run_root(&home).join(&name);
         let work_dir = home.join("work");
         for path in [
             &directory,
@@ -396,7 +413,7 @@ impl Fixture {
         .unwrap();
         let local = DaemonRecord::local(Local {
             platform: "test".to_owned(),
-            name: format!("layerfs-00000000-{sandbox}"),
+            name: name.clone(),
             container: "ab".repeat(32),
             runtime: "process",
             uid: 1000,
@@ -453,7 +470,6 @@ impl Fixture {
             .lock()
             .unwrap()
             .insert(directory.clone(), runtime.clone());
-        let proto = mount_protocol.unwrap_or(1);
         let meta = std::fs::metadata(&work_dir).unwrap();
         use std::os::unix::fs::MetadataExt;
         SANDBOXES.lock().unwrap().insert(
@@ -461,12 +477,11 @@ impl Fixture {
             Arc::new(SandboxState {
                 id: sandbox.clone(),
                 store: store.to_owned(),
-                name: format!("layerfs-00000000-{sandbox}"),
+                name,
                 directory: directory.clone(),
                 runtime: Some(runtime),
                 daemon: None,
                 workspaces: 32,
-                mount_protocol: proto,
                 identity: layerfs_sandbox::CommandIdentity {
                     uid: meta.uid(),
                     gid: meta.gid(),
@@ -612,6 +627,25 @@ fn part1_own_workspace_only_one_status_rpc_and_expected_conflict() {
     // Commit did NOT send any extra Status RPC to pre-check --expected.
     assert_eq!(state.status_calls.load(Ordering::SeqCst), 1);
 
+    // A fresh fork's head is the Layer it was forked at, sent as it is too.
+    let layer = LayerId::from_bytes([0x32; 33]).unwrap();
+    let refused = dispatch::call(
+        fx.host(),
+        Call::Commit {
+            path: Some(target_dir.display().to_string()),
+            force: Some(false),
+            expected: Some(hex(layer.as_slice())),
+            attempt: None,
+            caller: None,
+            detail: false,
+        },
+    );
+    assert_eq!(refused.unwrap_err().code, "Conflict");
+    assert_eq!(
+        *state.last_expected.lock().unwrap(),
+        Some(Some(NodeId::Layer(layer)))
+    );
+
     // 3. Status with missing/unreadable own Store answers local part with branch_moved: null.
     let status_ans = dispatch::call(
         fx.host(),
@@ -686,10 +720,10 @@ fn part2_exec_does_not_wait_behind_stalled_mount_folder_lock() {
     );
 }
 
-/// Part 2 proof: racing concurrent exec starts against `close_workspace_default`
+/// Part 2 proof: racing concurrent exec starts against `settle::cancel_all`
 /// guarantees ZERO commands outlive their Workspace.
 #[test]
-fn part2_zero_commands_outlive_close_workspace() {
+fn part2_zero_commands_outlive_a_close() {
     let state = Arc::new(ServerState::default());
     let endpoint = start_mock_daemon(state.clone());
     let fx = Fixture::new("part2-race", "store_b", endpoint, Some(2));
@@ -725,7 +759,7 @@ fn part2_zero_commands_outlive_close_workspace() {
             }));
         }
         std::thread::sleep(Duration::from_millis(40));
-        close_workspace_default(&fx.directory, &fx.sandbox, &ws_id).unwrap();
+        cancel_all(&fx.directory, &fx.sandbox, Some(&ws_id)).unwrap();
         stop.store(true, Ordering::Release);
         for w in workers {
             w.join().unwrap();
@@ -741,7 +775,7 @@ fn part2_zero_commands_outlive_close_workspace() {
             .collect();
         assert!(
             surviving.is_empty(),
-            "round {round}: zero commands may outlive close_workspace, found {surviving:?}"
+            "round {round}: zero commands may outlive a close, found {surviving:?}"
         );
         // Clean record before next round.
         let _ = std::fs::remove_dir_all(fx.directory.join("workspace").join(&ws_id));
@@ -812,11 +846,10 @@ fn part3_lost_mount_reply_resolved_by_unmount_via_doctor() {
             Some(expect_kind),
             "{case_tag}: {unmounted:?}"
         );
-        let expect_doctor = if doctor_ns.is_some() { 1 } else { 2 };
         assert_eq!(
             state.doctor_calls.load(Ordering::SeqCst),
-            expect_doctor,
-            "{case_tag}: unmount must query sandbox.doctor_workspaces ({expect_doctor}x)"
+            1,
+            "{case_tag}: unmount must query sandbox.doctor_workspaces once"
         );
         assert_eq!(state.revoke_calls.load(Ordering::SeqCst), expect_revoke);
         assert_eq!(state.detach_calls.load(Ordering::SeqCst), expect_revoke);
@@ -828,6 +861,71 @@ fn part3_lost_mount_reply_resolved_by_unmount_via_doctor() {
             "{case_tag}: pending record must be gone after unmount"
         );
     }
+}
+
+/// A mount given no name is recorded, before its request is sent, at the
+/// folder the request names: with the answer lost, whatever cleans up looks
+/// where the daemon mounted it.
+#[test]
+fn part3_lost_mount_without_a_name_is_recorded_where_it_mounts() {
+    let state = Arc::new(ServerState::default());
+    *state.drop_mount_with_namespace.lock().unwrap() = Some(None);
+    let endpoint = start_mock_daemon(state.clone());
+    let fx = Fixture::new("part3-unnamed", "store_b", endpoint, Some(2));
+    let refused = dispatch::call(
+        fx.host(),
+        Call::Mount {
+            branch: Some("dev".to_owned()),
+            name: None,
+            writeback: false,
+            allow_other: false,
+            workspaces: None,
+            target: None,
+            force: false,
+            caller: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(refused.detail.get_text("outcome"), Some("unknown"));
+    let left = discovery::workspaces(&fx.directory).unwrap();
+    let folder = state.mount_folder.lock().unwrap().clone();
+    let folder = folder.expect("the request names its folder");
+    let point = fx.directory.join("workspaces").join(&folder);
+    assert_eq!(left.len(), 1);
+    assert_eq!((left[0].1.name(), left[0].1.path()), (None, point.to_str()));
+    assert!(left[0].1.id().unwrap().starts_with(&folder));
+}
+
+/// A mount refused `Unknown` keeps its record for an unmount, and the daemon
+/// ends that connection after the answer: the next call of this process does
+/// not go out on it.
+#[test]
+fn part3_a_mount_refused_unknown_leaves_the_next_call_a_live_connection() {
+    let state = Arc::new(ServerState::default());
+    let endpoint = start_mock_daemon(state.clone());
+    let fx = Fixture::new("part3-unknown", "store_b", endpoint, Some(2));
+    let mount = |name: &str| {
+        let call = Call::Mount {
+            branch: Some("dev".to_owned()),
+            name: Some(name.to_owned()),
+            writeback: false,
+            allow_other: false,
+            workspaces: None,
+            target: None,
+            force: false,
+            caller: None,
+        };
+        dispatch::call(fx.host(), call)
+    };
+    state.refuse_mount_unknown.store(true, Ordering::SeqCst);
+    let refused = mount("left").unwrap_err();
+    assert_eq!(refused.code, "Unknown", "{refused:?}");
+    let left = discovery::workspaces(&fx.directory).unwrap();
+    assert_eq!((left.len(), left[0].1.name()), (1, Some("left")));
+    let next = refused.detail.get("next").expect("what to unmount");
+    assert_eq!(next.get_text("workspace"), left[0].1.id());
+    mount("next").unwrap();
+    assert_eq!(state.mount_calls.load(Ordering::SeqCst), 2);
 }
 
 /// Part 3 proof: an older daemon (`mount_protocol` absent / 1) is refused BEFORE
@@ -842,7 +940,11 @@ fn part3_older_daemon_refuses_mount_before_send_but_allows_other_ops() {
     let checkout = fx.home.join("checkout");
     private(&checkout);
 
-    // 1. Mount is refused before sending Request::Mount or writing any Workspace record.
+    // 1. It holds a Workspace: Mount is refused before sending Request::Mount
+    //    or writing any Workspace record.
+    let existing_dir = fx.work_dir.join("existing");
+    private(&existing_dir);
+    fx.register_workspace(&state, 55, "old_ws", "store_b", &existing_dir, 55);
     let refused = dispatch::call(
         fx.host(),
         Call::Mount {
@@ -857,24 +959,20 @@ fn part3_older_daemon_refuses_mount_before_send_but_allows_other_ops() {
         },
     )
     .unwrap_err();
-    assert!(
-        refused.message.contains("older") || refused.code == "Unsupported",
-        "expected older daemon refusal, got {refused:?}"
-    );
+    assert_eq!(refused.code, "Unavailable", "{refused:?}");
+    assert!(refused.detail.get_bool("older_daemon"), "{refused:?}");
     assert_eq!(
         state.mount_calls.load(Ordering::SeqCst),
         0,
         "must not send Request::Mount to an older daemon"
     );
-    assert!(
-        discovery::workspaces(&fx.directory).unwrap().is_empty(),
+    assert_eq!(
+        discovery::workspaces(&fx.directory).unwrap().len(),
+        1,
         "must not write a pending record when refusing an older daemon"
     );
 
     // 2. Existing Workspace on that same older daemon still runs status, commit, exec, unmount!
-    let existing_dir = fx.work_dir.join("existing");
-    private(&existing_dir);
-    fx.register_workspace(&state, 55, "old_ws", "store_b", &existing_dir, 55);
 
     let st = dispatch::call(
         fx.host(),
@@ -931,91 +1029,14 @@ fn part3_older_daemon_refuses_mount_before_send_but_allows_other_ops() {
     assert_eq!(*state.unmounted_namespaces.lock().unwrap(), vec![55]);
 }
 
-/// Phase 1 scaling proof (two sizes 100x apart: N=16 and N=1600):
-/// - `workspace_by_id` is O(1): 1 file read and 1 JSON parse at both N=16 and N=1600.
-/// - `find_workspace_by_name` parses only 1 JSON record at both N=16 and N=1600.
-/// - `mount_inventory` does 0 JSON parses on the happy path at both N=16 and N=1600,
-///   detects collisions, falls back accurately on pretty-printed and `\u`-escaped JSON,
-///   and never counts corrupt junk files toward Capacity.
+/// Workspace lookup by id, name and path reads records as they are on disk:
+/// pretty-printed, `\u`-escaped, and beside a file that is no record.
 #[test]
-fn perf_discovery_scaling_counts_two_sizes_and_fallbacks() {
-    let base = std::env::temp_dir().join(format!("lfs-546-scale-{}", std::process::id()));
+fn a_record_is_found_however_its_json_is_written() {
+    let base = std::env::temp_dir().join(format!("lfs-546-lookup-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
-
-    for n in [16usize, 1600usize] {
-        let dir = base.join(format!("n{n}"));
-        let ws_dir = dir.join("workspace");
-        private(&dir);
-        private(&ws_dir);
-        let mut target_id = String::new();
-        let target_name = format!("ws-{:04}", n - 1);
-        for i in 0..n {
-            let mut id_bytes = [0u8; 32];
-            id_bytes[0..8].copy_from_slice(&(i as u64).to_be_bytes());
-            id_bytes[31] = 0x5a;
-            let id = hex(&id_bytes);
-            let name = format!("ws-{i:04}");
-            let store = if i % 2 == 0 { "store_a" } else { "store_b" };
-            let rec = WorkspaceRecord::mounted(
-                id.clone(),
-                Some(&name),
-                ("proj", store),
-                ("dev", &format!("/mnt/{name}")),
-                (i + 1) as i64,
-            );
-            rec.write(&ws_dir.join(format!("{id}.json"))).unwrap();
-            if i == n - 1 {
-                target_id = id;
-            }
-        }
-
-        // 1. O(1) ID lookup: strictly 1 file read and 1 JSON parse regardless of N.
-        discovery::reset_discovery_counts();
-        let found = discovery::workspace_by_id(&dir, &target_id)
-            .unwrap()
-            .expect("target id must be found");
-        let (reads, parses) = discovery::discovery_counts();
-        assert_eq!(found.1.name(), Some(target_name.as_str()));
-        assert_eq!(reads, 1, "N={n}: ID lookup must read 1 file, read {reads}");
-        assert_eq!(
-            parses, 1,
-            "N={n}: ID lookup must parse 1 JSON, parsed {parses}"
-        );
-
-        // 2. Streaming raw-byte pre-filtered name lookup: strictly 1 JSON parse regardless of N.
-        discovery::reset_discovery_counts();
-        let found_name = discovery::find_workspace_by_name(&dir, &target_name)
-            .unwrap()
-            .expect("target name must be found");
-        let (_reads, parses) = discovery::discovery_counts();
-        assert_eq!(found_name.1.id(), Some(target_id.as_str()));
-        assert_eq!(
-            parses, 1,
-            "N={n}: name lookup must parse 1 JSON, parsed {parses}"
-        );
-
-        // 3. Single-pass mount inventory on happy path: 0 JSON parses regardless of N.
-        discovery::reset_discovery_counts();
-        let inv = discovery::mount_inventory(&dir, Some("brand-new-ws"), "store_a").unwrap();
-        let held = discovery::count_store_candidates(&inv.store_candidates, "store_a", n * 2);
-        let (_reads, parses) = discovery::discovery_counts();
-        assert!(inv.name_collision.is_none());
-        assert!(!inv.has_retired);
-        assert_eq!(held, n / 2);
-        assert_eq!(
-            parses, 0,
-            "N={n}: happy-path mount inventory must parse 0 JSONs, parsed {parses}"
-        );
-
-        // 4. Collision detection on existing name.
-        let coll = discovery::mount_inventory(&dir, Some(&target_name), "store_a").unwrap();
-        assert_eq!(coll.name_collision, Some(Some("store_b".to_owned())));
-    }
-
-    // 5. Fallback correctness: pretty-printed JSON, \u-escaped JSON, and corrupt junk file.
-    let fb = base.join("fallbacks");
-    let ws_dir = fb.join("workspace");
-    private(&fb);
+    let ws_dir = base.join("workspace");
+    private(&base);
     private(&ws_dir);
     let pretty_id = "11".repeat(32);
     std::fs::write(
@@ -1033,105 +1054,365 @@ fn perf_discovery_scaling_counts_two_sizes_and_fallbacks() {
         ),
     )
     .unwrap();
-    // Corrupt junk file containing raw substring `"store":"store_a"`.
-    std::fs::write(
-        ws_dir.join(format!("{}.json", "33".repeat(32))),
-        "not valid json \"store\":\"store_a\" {{{",
-    )
-    .unwrap();
+    let junk_id = "33".repeat(32);
+    let junk = "not valid json \"store\":\"store_a\" {{{";
+    std::fs::write(ws_dir.join(format!("{junk_id}.json")), junk).unwrap();
 
-    assert_eq!(
-        discovery::find_workspace_by_name(&fb, "pretty-ws")
-            .unwrap()
-            .and_then(|(_, r)| r.id().map(str::to_owned)),
-        Some(pretty_id)
-    );
-    assert_eq!(
-        discovery::find_workspace_by_name(&fb, "uni-ws")
-            .unwrap()
-            .and_then(|(_, r)| r.id().map(str::to_owned)),
-        Some(esc_id)
-    );
-    let inv = discovery::mount_inventory(&fb, Some("free-ws"), "store_a").unwrap();
-    assert_eq!(inv.store_candidates.len(), 3);
-    // At limit == 3, exact parsing runs and excludes the corrupt junk file -> count is 2.
-    let exact = discovery::count_store_candidates(&inv.store_candidates, "store_a", 3);
-    assert_eq!(exact, 2, "corrupt junk file must not count toward Capacity");
-
+    for (id, name, path) in [
+        (&pretty_id, "pretty-ws", "/mnt/pretty"),
+        (&esc_id, "uni-ws", "/mnt/uni"),
+    ] {
+        for handle in [name, path] {
+            let found = discovery::workspace_at(&base, handle).unwrap();
+            assert_eq!(found.unwrap().id(), Some(id.as_str()), "{handle}");
+        }
+        let (_, found) = discovery::workspace_by_id(&base, id).unwrap().unwrap();
+        assert_eq!(found.name(), Some(name));
+    }
+    assert!(discovery::workspace_by_id(&base, &junk_id)
+        .unwrap()
+        .is_none());
+    // what is no record does not count toward Capacity
+    assert_eq!(discovery::workspaces(&base).unwrap().len(), 2);
     let _ = std::fs::remove_dir_all(&base);
 }
 
-/// Phase 1 RPC proof: clean, idle, ready `workspace.status` skips the redundant
-/// `backend.daemon.workspace.list_changed` RPC (1 RPC total) and returns a
-/// byte-identical formatted status; dirty status still sends `list_changed`.
+/// A command that runs in the Sandbox's runtime until something ends it.
+struct Sleeping {
+    stop: layerfs_sandbox::Stop,
+    ended: std::sync::mpsc::Receiver<()>,
+}
+
+impl Sleeping {
+    /// Whether it ends within a moment; ended here if not.
+    fn ends(self) -> bool {
+        let ended = self.ended.recv_timeout(Duration::from_secs(5)).is_ok();
+        if !ended {
+            self.kill();
+        }
+        ended
+    }
+
+    fn kill(self) {
+        let layerfs_sandbox::Stop::Group { pgid, .. } = self.stop else {
+            unreachable!("a command of a process Sandbox")
+        };
+        let mut kill = std::process::Command::new("/bin/kill");
+        kill.args(["-9", &pgid.to_string()]).status().unwrap();
+        self.ended.recv().unwrap();
+    }
+}
+
+impl Fixture {
+    /// Starts a command; one of Workspace `ws` is recorded as
+    /// `workspace exec` records it.
+    fn sleeping(&self, ws: Option<&str>) -> Sleeping {
+        let runtime = ENVIRONMENTS.lock().unwrap()[&self.directory].clone();
+        let running = ws.map(|ws| {
+            let id = layerfs_sandbox::exec::id::ExecId::mint().unwrap();
+            let record = exec_record::ExecRecord::new(&id, ws, ("/w", Some("w")));
+            exec_record::Running::start(&self.directory, &self.sandbox, &record).unwrap()
+        });
+        let request = layerfs_sandbox::ExecRequest {
+            identity: layerfs_sandbox::CommandIdentity {
+                uid: layerfs_home::lock::flock::euid(),
+                gid: layerfs_home::lock::flock::egid(),
+            },
+            arguments: vec!["/bin/sleep".to_owned(), "300".to_owned()],
+            environment: Vec::new(),
+            directory: "/".to_owned(),
+            stdin: None,
+        };
+        let (started, stop) = std::sync::mpsc::channel();
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            #[allow(irrefutable_let_patterns)] // one runtime is built on some hosts
+            let layerfs_sandbox::Sandbox::Process(process) = &*runtime
+            else {
+                unreachable!("the fixture's runtime")
+            };
+            let mut spawned = |stop: &layerfs_sandbox::Stop| {
+                running.as_ref().map_or(Ok(()), |r| r.spawned(stop))?;
+                started.send(stop.clone()).unwrap();
+                Ok(())
+            };
+            let slot = layerfs_sandbox::runtime::stop::ExecSlot {
+                workspace: "w",
+                exec: "e",
+                spawned: &mut spawned,
+            };
+            let (mut out, mut err) = (std::io::sink(), std::io::sink());
+            let _ = process.run_in(&request, Some(slot), &mut out, &mut err);
+            let _ = done.send(());
+        });
+        let stop = stop.recv().unwrap();
+        Sleeping { stop, ended }
+    }
+
+    /// The Host of a call that ends this Sandbox or its daemon: the one whose
+    /// deployment gives the recorded names.
+    fn owner(&self) -> Host {
+        let host = layerfs_sandbox::lifecycle::force_remove::local_host(&self.home, &self.sandbox);
+        Host {
+            store: self.store.clone(),
+            ..host.unwrap()
+        }
+    }
+
+    /// Records the daemon as the exact process of `command`, in a run folder
+    /// of its own, which this returns.
+    fn daemon_is(&self, command: &Sleeping, protocol: Option<i64>) -> PathBuf {
+        let layerfs_sandbox::Stop::Group { leader, .. } = &command.stop else {
+            unreachable!("a command of a process Sandbox")
+        };
+        let environment = discovery::started(&self.directory).unwrap().unwrap();
+        let environment_run = Path::new(environment.directory().unwrap());
+        let owner = self.directory.canonicalize().unwrap();
+        let owner = owner.as_os_str().as_encoded_bytes();
+        std::fs::write(environment_run.join("owner"), owner).unwrap();
+        let run = environment_run.join("daemon").join(&self.store);
+        std::fs::create_dir_all(&run).unwrap();
+        let record = DaemonRecord::local(Local {
+            platform: "test".to_owned(),
+            name: environment.name().unwrap().to_owned(),
+            container: "ab".repeat(32),
+            runtime: "process",
+            uid: layerfs_home::lock::flock::euid(),
+            gid: layerfs_home::lock::flock::egid(),
+            directory: run.display().to_string(),
+            process: Some((
+                leader.pid,
+                leader.start,
+                format!("{:032x}", leader.boot.unwrap()),
+            )),
+            port: Some(9),
+            image: "local".to_owned(),
+            labels: Vec::new(),
+            network: None,
+        });
+        let record = record.of_store(&self.store, 32).to_record();
+        let protocol = protocol.map_or(SdkValue::Null, SdkValue::Int);
+        write_record(
+            &discovery::daemon_dir(&self.directory, &self.store).join("record.json"),
+            &layerfs_home::disk::with_field(record, "mount_protocol", protocol),
+        )
+        .unwrap();
+        run
+    }
+
+    /// [`Self::daemon_is`] with a process that ended.
+    fn daemon_ended(&self) -> PathBuf {
+        let command = self.sleeping(None);
+        let run = self.daemon_is(&command, Some(2));
+        command.kill();
+        run
+    }
+}
+
+/// A plain removal looks for commands once, and one may start after that: the
+/// removal itself ends whatever runs before it deletes the records that name
+/// it. So does a reclaim, which looks for none.
 #[test]
-fn perf_clean_status_skips_list_changed_rpc_dirty_still_asks() {
+fn a_removed_sandbox_leaves_no_command_that_started_beside_the_removal() {
+    use layerfs_sandbox::lifecycle::destroy::{destroy, Runtime};
     let state = Arc::new(ServerState::default());
-    state.clean_base_root.store(true, Ordering::SeqCst);
     let endpoint = start_mock_daemon(state.clone());
-    let fx = Fixture::new("clean-status", "store_b", endpoint, Some(2));
-    let dir = fx.work_dir.join("ws");
-    private(&dir);
-    fx.register_workspace(&state, 99, "clean_ws", "store_b", &dir, 99);
+    let fx = Fixture::new("removed", "store_b", endpoint, Some(2));
+    fx.daemon_ended();
+    let ws = fx.register_workspace(&state, 61, "w", "store_b", &fx.work_dir, 61);
+    let command = fx.sleeping(Some(&ws));
+    let done = destroy(&fx.owner(), &fx.directory, Runtime::Gone { stopped: false });
+    assert!(command.ends(), "a command outlived its Sandbox");
+    done.map(drop).unwrap();
+    assert!(!fx.directory.exists());
+}
 
-    // Clean idle status -> 1 Status RPC, 0 list_changed RPCs.
-    let clean = dispatch::call(
+/// A dead daemon is reclaimed even where nothing can be written, which its
+/// reclaim may be what frees; a Workspace whose commands could not be stopped
+/// keeps its record for the next one. A command it refuses meanwhile says why.
+#[test]
+fn a_dead_daemon_is_reclaimed_when_no_closed_mark_can_be_written() {
+    use layerfs_sandbox::lifecycle::serve::reclaim_daemon;
+    let state = Arc::new(ServerState::default());
+    let endpoint = start_mock_daemon(state.clone());
+    let fx = Fixture::new("unmarked", "store_b", endpoint, Some(2));
+    let run = fx.daemon_ended();
+    let ws = fx.register_workspace(&state, 62, "w", "store_b", &fx.work_dir, 62);
+    let command = fx.sleeping(Some(&ws));
+    // no mark can be made here: a folder stands where its file goes
+    let mark = exec_record::closed_marker(&fx.directory, &ws);
+    private(&mark);
+    reclaim_daemon(&fx.owner(), "store_b").unwrap_err();
+    assert!(!run.exists(), "the daemon's run folder is freed first");
+    assert!(command.ends());
+    let left = discovery::workspaces(&fx.directory).unwrap();
+    assert_eq!(left.len(), 1, "it is not forgotten");
+    let refused = dispatch::call(
         fx.host(),
-        Call::Status {
-            path: Some("clean_ws".to_owned()),
-            under: None,
-            after: None,
-            limit: None,
+        Call::Exec {
+            path: Some(fx.work_dir.display().to_string()),
+            command: Some("true".to_owned()),
+            cwd: None,
+            env: Vec::new(),
+            stdin: None,
+            exec_id: None,
+            tag: None,
+            caller: None,
         },
     )
-    .unwrap();
-    assert_eq!(state.status_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        state.list_changed_calls.load(Ordering::SeqCst),
-        0,
-        "clean idle status must skip redundant list_changed RPC"
-    );
-    let clean_fmt = layerfs_workspace::answers::status(&clean, "s:clean_ws");
-    assert_eq!(clean_fmt.get_text("state"), Some("ready"));
-    assert_eq!(clean_fmt.get("changes"), Some(&SdkValue::List(Vec::new())));
-    assert_eq!(clean_fmt.get("partial"), Some(&SdkValue::Bool(false)));
-    assert_eq!(clean_fmt.get("pending_merge"), Some(&SdkValue::Bool(false)));
+    .unwrap_err();
+    assert_eq!(refused.code, "NotMounted");
+    let fix = format!("layerfs workspace unmount {}:w", fx.sandbox);
+    assert!(refused.message.contains(&fix), "{refused:?}");
+    std::fs::remove_dir(&mark).unwrap();
+    reclaim_daemon(&fx.owner(), "store_b").unwrap();
+    assert!(discovery::workspaces(&fx.directory).unwrap().is_empty());
+}
 
-    // Dirty status -> calls list_changed RPC (1 call).
-    state.dirty_inodes.store(1, Ordering::SeqCst);
-    let dirty = dispatch::call(
-        fx.host(),
-        Call::Status {
-            path: Some("clean_ws".to_owned()),
-            under: None,
-            after: None,
-            limit: None,
-        },
+/// A Workspace record whose id is damaged, or gone, does not keep a dead
+/// daemon from being reclaimed: its commands are those of its file's name.
+#[test]
+fn a_dead_daemon_with_damaged_workspace_ids_is_reclaimed() {
+    let state = Arc::new(ServerState::default());
+    let endpoint = start_mock_daemon(state.clone());
+    let fx = Fixture::new("damaged", "store_b", endpoint, Some(2));
+    fx.daemon_ended();
+    let damaged = [SdkValue::text("../../../outside"), SdkValue::Null];
+    let commands = [63, 64].map(|tag| {
+        let id = fx.register_workspace(&state, tag, "w", "store_b", &fx.work_dir, 63);
+        let json = fx.directory.join("workspace").join(format!("{id}.json"));
+        let record = layerfs_home::disk::read_record(&json).unwrap().unwrap();
+        let id_now = damaged[usize::from(tag) - 63].clone();
+        write_record(&json, &layerfs_home::disk::with_field(record, "id", id_now)).unwrap();
+        fx.sleeping(Some(&id))
+    });
+    assert_eq!(discovery::workspaces(&fx.directory).unwrap().len(), 2);
+    let done = layerfs_sandbox::lifecycle::serve::reclaim_daemon(&fx.owner(), "store_b");
+    for command in commands {
+        assert!(command.ends(), "a command outlived its Workspace");
+    }
+    done.unwrap();
+    assert!(discovery::workspaces(&fx.directory).unwrap().is_empty());
+    let daemon = discovery::daemon_record(&fx.directory, "store_b").unwrap();
+    assert!(daemon.is_none(), "the daemon is forgotten");
+    assert!(!fx.home.join("outside").exists());
+}
+
+/// An older daemon that says it holds no Workspace is ended for the mount,
+/// as one with another login is; one that holds a Workspace no record names
+/// is refused and left.
+#[test]
+fn part3_an_older_daemon_is_ended_only_when_it_holds_nothing() {
+    use layerfs_sandbox::route::place::place;
+    for held in [true, false] {
+        let state = Arc::new(ServerState::default());
+        if held {
+            let mut entries = state.doctor_entries.lock().unwrap();
+            entries.insert("ab".repeat(32), ("bound", Some(4)));
+        }
+        let endpoint = start_mock_daemon(state.clone());
+        let fx = Fixture::new(&format!("part3-idle-{held}"), "store_b", endpoint, None);
+        let daemon = fx.sleeping(None);
+        fx.daemon_is(&daemon, None);
+        let refused = place(&fx.owner(), 4, false).map(drop).unwrap_err();
+        assert_eq!(refused.detail.get_bool("older_daemon"), held, "{refused:?}");
+        let recorded = discovery::daemon_record(&fx.directory, "store_b").unwrap();
+        assert_eq!(recorded.is_some(), held);
+        assert_eq!(daemon.ends(), !held);
+    }
+}
+
+/// A mount at a folder that a mount with a lost answer may hold is refused,
+/// so two records never name one folder.
+#[test]
+fn part3_a_folder_of_an_unanswered_mount_takes_no_other() {
+    let state = Arc::new(ServerState::default());
+    *state.drop_mount_with_namespace.lock().unwrap() = Some(Some(77));
+    let endpoint = start_mock_daemon(state.clone());
+    let fx = Fixture::new("part3-folder", "store_b", endpoint, Some(2));
+    let checkout = fx.home.join("checkout");
+    private(&checkout);
+    let mount = |name: &str| {
+        let call = Call::Mount {
+            branch: Some("dev".to_owned()),
+            name: Some(name.to_owned()),
+            writeback: false,
+            allow_other: false,
+            workspaces: None,
+            target: Some(checkout.display().to_string()),
+            force: false,
+            caller: None,
+        };
+        dispatch::call(fx.host(), call).unwrap_err()
+    };
+    mount("lost");
+    let refused = mount("next");
+    assert_eq!(refused.code, "Busy", "{refused:?}");
+    let fix = format!("layerfs workspace unmount {}:lost", fx.sandbox);
+    assert_eq!(refused.detail.get_text("fix"), Some(fix.as_str()));
+    assert_eq!(state.mount_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(discovery::workspaces(&fx.directory).unwrap().len(), 1);
+}
+
+/// A name held by another Store's dead daemon is freed by the mount. That
+/// Store is PostgreSQL and the call carries no URL of it, so what the daemon
+/// left there goes back to the caller, also when the mount fails.
+#[test]
+fn a_mount_hands_back_what_another_stores_dead_daemon_left() {
+    use layerfs_sandbox::lifecycle::mount_intents::HANDED;
+    let state = Arc::new(ServerState::default());
+    let endpoint = start_mock_daemon(state.clone());
+    let mut fx = Fixture::new("handed", "store_b", endpoint, Some(2));
+    layerfs_store::admin::record::store::StoreRecord::from_record(
+        "pg",
+        SdkValue::map([
+            ("v", SdkValue::Int(1)),
+            ("name", SdkValue::text("pg")),
+            ("kind", SdkValue::text("postgresql")),
+            ("url", SdkValue::text("postgresql://a@db.invalid/db")),
+        ]),
     )
+    .write(&fx.home)
     .unwrap();
-    assert_eq!(state.status_calls.load(Ordering::SeqCst), 2);
-    assert_eq!(
-        state.list_changed_calls.load(Ordering::SeqCst),
-        1,
-        "dirty status must still call list_changed RPC"
-    );
-    let dirty_fmt = layerfs_workspace::answers::status(&dirty, "s:clean_ws");
-    assert_eq!(dirty_fmt.get_text("state"), Some("ready"));
-
-    // Out-of-range limit on clean status -> still calls list_changed so daemon validates it.
-    state.dirty_inodes.store(0, Ordering::SeqCst);
-    let _ = dispatch::call(
-        fx.host(),
-        Call::Status {
-            path: Some("clean_ws".to_owned()),
-            under: None,
-            after: None,
-            limit: Some(5000),
-        },
-    );
-    assert_eq!(
-        state.list_changed_calls.load(Ordering::SeqCst),
-        2,
-        "out-of-range limit must still reach list_changed for validation"
-    );
+    for (round, fails) in [(1, false), (2, true)] {
+        fx.store = "pg".to_owned();
+        private(&discovery::daemon_dir(&fx.directory, "pg"));
+        fx.daemon_ended();
+        let gone = fx.register_workspace(&state, 70 + round, "w", "pg", &fx.work_dir, 1);
+        fx.store = "store_b".to_owned();
+        if fails {
+            *state.drop_mount_with_namespace.lock().unwrap() = Some(None);
+        }
+        let answer = dispatch::call(
+            Host {
+                deploy: fx.owner().deploy,
+                ..fx.host()
+            },
+            Call::Mount {
+                branch: Some("dev".to_owned()),
+                name: Some("w".to_owned()),
+                writeback: false,
+                allow_other: false,
+                workspaces: None,
+                target: None,
+                force: false,
+                caller: None,
+            },
+        );
+        let shown = match answer {
+            Ok(value) if !fails => value,
+            Err(refusal) if fails => refusal.detail,
+            other => panic!("{other:?}"),
+        };
+        let Some(SdkValue::List(items)) = shown.get(HANDED) else {
+            panic!("nothing was handed back: {shown:?}");
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].get_text("store"), Some("pg"));
+        assert_eq!(items[0].get_text("workspace"), Some(gone.as_str()));
+        // the name is free for the next round
+        for (json, _) in discovery::workspaces(&fx.directory).unwrap() {
+            std::fs::remove_file(json).unwrap();
+        }
+    }
 }

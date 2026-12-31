@@ -1,13 +1,12 @@
-//! A mount whose attach the daemon refused (#1342). The Workspace the call
-//! just bound was never mounted and holds no work. When the daemon's
-//! refusal is definite, the call sends one revoke and detach for it and
-//! answers `Failed` in the daemon's words: nothing stays bound that no
-//! Workspace handle names. When that unmount is refused too, or the attach's
-//! outcome is not known (`Unknown`, custody the daemon kept), nothing more
-//! is sent, and the refusal says the Workspace stays bound and names it.
+//! A mount the daemon refused (#1342). A definite refusal means the daemon
+//! undid the bind: the call answers `Failed` in the daemon's words and drops
+//! the record it wrote. When the daemon says it could not undo the bind
+//! (`released: false`), or the outcome is not known (`Unknown`, a lost
+//! answer), the record stays and the refusal names the Workspace. One request
+//! is sent in every case.
 //!
-//! Nothing runs: a stand-in daemon answers Hello, binds, and answers the
-//! Attach and the Unmount as each case says, recording what it was sent.
+//! Nothing runs: a stand-in daemon answers Hello, and the Mount as each case
+//! says, recording what it was sent.
 use layerfs_history::WorkspaceId;
 use layerfs_home::disk::{paths, write_record};
 use layerfs_home::secret::keys;
@@ -43,18 +42,12 @@ const ATTACH_REFUSED: &str = "stand-in refusal at attach:mount";
 enum Attach {
     Refused(ControlCode, &'static str, &'static str),
     Drop,
-    /// Never asked: the bind before it was refused with this detail.
+    /// The daemon could not undo the bind of a mount it cannot serve.
+    Kept,
+    /// The bind was refused with this detail.
     Unbound(&'static str),
     /// Never asked: the daemon already holds as many Workspaces as it may.
     Full,
-}
-
-/// Legacy test fixture tag for mount rollback assertions.
-#[derive(Clone, Copy)]
-enum Release {
-    Ok,
-    /// `Missing` at admission: the daemon holds no such Workspace.
-    Absent,
 }
 
 /// The requests the stand-in was sent, in order, Hello and Status left out:
@@ -66,7 +59,7 @@ fn id(workspace: &WorkspaceId) -> String {
 }
 
 /// One connection, until the far side closes it (bounded by its read wait).
-fn serve(stream: TcpStream, attach: Attach, release: Release, seen: &Sent) {
+fn serve(stream: TcpStream, attach: Attach, seen: &Sent) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let Ok(mut channel) = duplex::accept(
@@ -97,13 +90,20 @@ fn serve(stream: TcpStream, attach: Attach, release: Release, seen: &Sent) {
                 build: DaemonBuild::parse(&format!("unknown {EMPTY_SHA256}")).unwrap(),
             }),
             Request::Mount { workspace, .. } => {
-                let _ = release;
                 seen.lock()
                     .unwrap()
                     .push(format!("MountNamed {}", id(&workspace)));
                 match attach {
                     Attach::Unbound(detail) => refused(ControlCode::Failed, "bind", detail),
                     Attach::Refused(code, phase, detail) => refused(code, phase, detail),
+                    Attach::Kept => Reply::SdkRefused(SdkRefusal {
+                        code: "Unsupported".to_owned(),
+                        message: ATTACH_REFUSED.to_owned(),
+                        detail: SdkValue::map([
+                            ("phase", SdkValue::text("attach:writeback")),
+                            ("released", SdkValue::Bool(false)),
+                        ]),
+                    }),
                     Attach::Drop | Attach::Full => break,
                 }
             }
@@ -160,9 +160,12 @@ fn records(home: &Path, sandbox: &str, endpoint: SocketAddr) {
         labels: Vec::new(),
         network: None,
     });
+    // a process id alone, which says nothing of whose it is now: this test's
+    let pid = SdkValue::Int(std::process::id().into());
+    let served = local.clone().of_store("shop", 4).to_record();
     write_record(
         &daemon.join("record.json"),
-        &local.clone().of_store("shop", 4).to_record(),
+        &layerfs_home::disk::with_field(served, "pid", pid),
     )
     .unwrap();
     write_record(
@@ -216,7 +219,6 @@ fn mount(
     tag: &str,
     sandbox: &str,
     attach: Attach,
-    release: Release,
 ) -> (PathBuf, Sent, Result<SdkValue, SdkRefusal>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = listener.local_addr().unwrap();
@@ -226,7 +228,7 @@ fn mount(
         for stream in listener.incoming() {
             let Ok(stream) = stream else { return };
             let seen = seen.clone();
-            std::thread::spawn(move || serve(stream, attach, release, &seen));
+            std::thread::spawn(move || serve(stream, attach, &seen));
         }
     });
     let home = std::env::temp_dir().join(format!("lfs-attfail-{tag}-{}", std::process::id()));
@@ -270,7 +272,6 @@ fn mount(
             runtime: None,
             daemon: None,
             workspaces: 4,
-            mount_protocol: layerfs_sandbox::record::MOUNT_PROTOCOL,
             identity: layerfs_sandbox::CommandIdentity {
                 uid: 1000,
                 gid: 1000,
@@ -316,22 +317,18 @@ fn asked(sent: &Sent) -> (Vec<String>, String) {
     (sent, id)
 }
 
-/// The daemon definitely refused the attach: the call releases the Workspace
-/// it just bound with one discarding unmount and answers `Failed` in the
-/// daemon's words and phase, whatever the daemon's own control code, without
-/// the Workspace staying bound or the refusal saying so. An unmount the
-/// daemon refuses `Missing` at admission found nothing bound and answers the
-/// same, with no `fix`.
+/// The daemon definitely refused the attach and undid the bind: the call
+/// answers `Failed` in the daemon's words and phase, whatever the daemon's own
+/// control code, with no `fix`, and no record of the Workspace is left.
 #[test]
 fn a_refused_attach_releases_the_workspace_the_mount_just_bound() {
-    for (tag, sandbox, code, phase, said, release) in [
+    for (tag, sandbox, code, phase, said) in [
         (
             "release",
             "s1",
             ControlCode::Failed,
             "attach:mount",
             USERNAME,
-            Release::Ok,
         ),
         (
             "release-host",
@@ -339,7 +336,6 @@ fn a_refused_attach_releases_the_workspace_the_mount_just_bound() {
             ControlCode::Failed,
             "attach:mount",
             USERNAME,
-            Release::Ok,
         ),
         (
             "release-busy",
@@ -347,18 +343,9 @@ fn a_refused_attach_releases_the_workspace_the_mount_just_bound() {
             ControlCode::Busy,
             "attach:directory",
             POINT,
-            Release::Ok,
-        ),
-        (
-            "release-absent",
-            "s1",
-            ControlCode::Failed,
-            "attach:mount",
-            USERNAME,
-            Release::Absent,
         ),
     ] {
-        let (home, sent, answer) = mount(tag, sandbox, Attach::Refused(code, phase, said), release);
+        let (home, sent, answer) = mount(tag, sandbox, Attach::Refused(code, phase, said));
         let refused = answer.expect_err("the mount is refused");
         let (sent, id) = asked(&sent);
         assert_eq!(sent, [format!("MountNamed {id}")], "{tag}");
@@ -384,30 +371,54 @@ fn a_refused_attach_releases_the_workspace_the_mount_just_bound() {
     }
 }
 
-/// The daemon refused the release too, or dropped the connection before
-/// answering it: one unmount, none repeated. The refusal says the Workspace
-/// stays bound and names it, with the `fix` that ends it in a Sandbox; the
-/// host environment is never removed, so its refusal has no such `fix`. A
-/// dropped release preserves `attempted: true` in `detail` and `next`.
-/// If Mount returns Unknown or its reply is lost, the Workspace may own a
-/// kernel mount. Control keeps the pending Workspace record it wrote before
-/// sending so `workspace unmount` can clear it, and sends no second request.
+/// The daemon could not undo the bind: the refusal says the Workspace stays
+/// bound and names it, with the `fix` that ends it in a Sandbox; the host
+/// environment is never removed, so its refusal has no such `fix`. The record
+/// stays, so `workspace unmount` finds the Workspace.
 #[test]
-fn an_unknown_attach_sends_no_unmount() {
-    for (tag, attach) in [
-        (
-            "unknown",
-            Attach::Refused(ControlCode::Unknown, "attach:mount", ATTACH_REFUSED),
-        ),
-        ("drop", Attach::Drop),
-    ] {
-        let (home, sent, answer) = mount(tag, "s1", attach, Release::Ok);
+fn a_bind_the_daemon_could_not_undo_names_the_workspace_that_stays_bound() {
+    for (tag, sandbox) in [("kept", "s1"), ("kept-host", "host")] {
+        let (home, sent, answer) = mount(tag, sandbox, Attach::Kept);
         let refused = answer.expect_err("the mount is refused");
         let (sent, id) = asked(&sent);
         assert_eq!(sent, [format!("MountNamed {id}")], "{tag}");
+        assert_eq!(refused.code, "Unsupported", "{tag}: {refused:?}");
+        assert!(
+            refused.message.contains(ATTACH_REFUSED) && refused.message.contains("stays bound"),
+            "{tag}: {refused:?}"
+        );
         let next = refused.detail.get("next").expect("next");
         assert_eq!(next.get_text("workspace"), Some(id.as_str()), "{tag}");
-        let dir = paths::sandbox_dir(&home, "s1");
+        let fix = format!("layerfs workspace unmount {sandbox}:{id}");
+        assert_eq!(refused.detail.get_text("fix"), Some(&*fix), "{tag}");
+        let rows = discovery::workspaces(&paths::sandbox_dir(&home, sandbox)).unwrap();
+        assert_eq!(rows.len(), 1, "{tag}");
+        assert_eq!(rows[0].1.id(), Some(id.as_str()), "{tag}");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}
+
+/// If Mount answers `Unknown` or its reply is lost, the Workspace may own a
+/// kernel mount: its record stays, the refusal names it, and no second
+/// request is sent. A lost reply says `attempted: true` in `detail` and `next`.
+#[test]
+fn an_unknown_attach_sends_no_unmount() {
+    let unknown = Attach::Refused(ControlCode::Unknown, "attach:mount", ATTACH_REFUSED);
+    for (tag, sandbox, attach) in [
+        ("unknown", "s1", unknown),
+        ("unknown-host", "host", unknown),
+        ("drop", "s1", Attach::Drop),
+    ] {
+        let (home, sent, answer) = mount(tag, sandbox, attach);
+        let refused = answer.expect_err("the mount is refused");
+        let (sent, id) = asked(&sent);
+        assert_eq!(sent, [format!("MountNamed {id}")], "{tag}");
+        assert!(refused.message.contains("stay bound"), "{tag}: {refused:?}");
+        // the recorded pid is not known to be the daemon's
+        assert!(!refused.message.contains("`kill "), "{tag}: {refused:?}");
+        let next = refused.detail.get("next").expect("next");
+        assert_eq!(next.get_text("workspace"), Some(id.as_str()), "{tag}");
+        let dir = paths::sandbox_dir(&home, sandbox);
         let rows = discovery::workspaces(&dir).unwrap();
         assert_eq!(
             rows.len(),
@@ -445,7 +456,7 @@ fn a_bind_refused_for_want_of_a_session_is_said_plainly() {
         ),
     ];
     for (tag, detail, said) in engine {
-        let (home, sent, answer) = mount(tag, "dev", Attach::Unbound(detail), Release::Ok);
+        let (home, sent, answer) = mount(tag, "dev", Attach::Unbound(detail));
         let refusal = answer.unwrap_err();
         assert_eq!(refusal.code, "Unavailable", "{refusal:?}");
         assert!(refusal.message.contains(said), "{refusal:?}");
@@ -457,7 +468,7 @@ fn a_bind_refused_for_want_of_a_session_is_said_plainly() {
         let _ = std::fs::remove_dir_all(home);
     }
     let other = "stand-in refusal at bind";
-    let (home, _, answer) = mount("other", "dev", Attach::Unbound(other), Release::Ok);
+    let (home, _, answer) = mount("other", "dev", Attach::Unbound(other));
     let refusal = answer.unwrap_err();
     assert_eq!(refusal.code, "Failed", "{refusal:?}");
     assert!(refusal.message.contains(other), "{refusal:?}");
@@ -470,7 +481,7 @@ fn a_bind_refused_for_want_of_a_session_is_said_plainly() {
 #[test]
 fn a_mount_refused_for_capacity_was_placed() {
     for (tag, sandbox) in [("full", "s1"), ("full-host", "host")] {
-        let (home, sent, answer) = mount(tag, sandbox, Attach::Full, Release::Ok);
+        let (home, sent, answer) = mount(tag, sandbox, Attach::Full);
         let refusal = answer.unwrap_err();
         assert_eq!(refusal.code, "Capacity", "{refusal:?}");
         assert!(refusal.detail.get_bool("daemon"), "{refusal:?}");
@@ -490,7 +501,6 @@ fn a_failed_attach_with_a_live_mount_keeps_the_exact_cleanup_record() {
             "unmount:still_mounted",
             ATTACH_REFUSED,
         ),
-        Release::Ok,
     );
     let (calls, id) = asked(&sent);
     assert_eq!(calls.len(), 1, "{calls:?}");

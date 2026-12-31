@@ -568,35 +568,27 @@ pub fn call(method: &str, open: &OpenArgs, args: SdkValue) -> Outcome {
     call_owned(method, open, args, Route::Direct)
 }
 
-/// [`call`] for one read (`commit.get`, `branch.list`) on the Store `open`
-/// names, whether or not this process holds it, all of it under this
-/// read's own use of the Store's lease ([`lease_of`]): on the Store's service
-/// when this process holds one (a PostgreSQL Store's too), else a sqlite
-/// Store's opened for the read and closed after ([`with_service`]), a
-/// PostgreSQL Store's on one new read session ([`postgres_read`]).
+/// One read (`commit.get`) of a Store no call here opened, under its own
+/// lease ([`lease_of`]): a sqlite Store's as every call runs it
+/// ([`cache::run`](super::cache::run)), a PostgreSQL Store's on one read
+/// session, no service opened.
 pub fn read(method: &str, open: &OpenArgs, args: SdkValue) -> Outcome {
-    let _lease = lease_of(open)?;
-    match service(open, Route::Direct) {
-        Ok(service) => dispatch(&service, method, args),
-        Err(_) if open.postgresql.is_some() => postgres_read(method, open, args),
-        Err(_) => with_service(open, |service| dispatch(service, method, args)),
+    let lease = lease_of(open)?;
+    match open.postgresql {
+        Some(_) => postgres_read(method, open, args),
+        None => super::cache::run(method, open, args, Some(lease)),
     }
 }
 
-/// This process's use of the lease of the Store `open` names, held for one
-/// read on it, so the read never outlives it: one more use of a lease a
-/// call's checked admission took here ([`lease::share_claimed`]); else under
-/// a worker's own root one held there ([`lease::hold_locked`]); else one
-/// taken through checked admission ([`lease::hold`]).
+/// This process's use of the lease of the Store `open` names, for a read of
+/// a Store no call here opened: under a worker's own root, whose records
+/// admit nothing, one held there; else one taken through checked admission.
+/// An operation that holds the Store alone refuses either.
 pub(crate) fn lease_of(open: &OpenArgs) -> Result<lease::Lease, SdkRefusal> {
     use layerfs_home::disk::layout::{detect, Layout};
     let (Some(home), Some(store)) = (open.home.as_deref(), open.store.as_deref()) else {
-        let why = "a Store read names its home and Store";
-        return Err(refused("InvalidInput", why));
+        return Err(refused("InvalidInput", "a Store read names its Store"));
     };
-    if let Some(shared) = lease::share_claimed(home, store) {
-        return Ok(shared);
-    }
     match detect(home) {
         Ok(Layout::WorkerRoot) => lease::hold_locked(home, store),
         _ => lease::hold(home, store),

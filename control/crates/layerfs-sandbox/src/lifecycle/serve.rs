@@ -474,12 +474,7 @@ pub fn close_held(
         // intent while the SDK's ordinary 60 s admission wait runs out. One
         // shared deadline bounds every daemon's probes (#540).
         let wait = deadline.saturating_duration_since(std::time::Instant::now());
-        let mut paths = crate::record::discovery::present_within(&state, wait)?
-            .into_iter()
-            .filter_map(|(path, presence)| {
-                (presence == crate::record::discovery::EntryPresence::Present).then_some(path)
-            })
-            .collect::<Vec<_>>();
+        let mut paths = crate::record::discovery::present_within(&state, wait)?;
         let present = paths.len();
         // These bindings have no record path to name. Their exact labels are
         // less important than retaining their custody and refusing the close.

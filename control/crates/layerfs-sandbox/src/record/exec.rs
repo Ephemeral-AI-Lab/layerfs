@@ -379,32 +379,21 @@ pub struct Running {
     ended: bool,
 }
 
-/// The closing marker file of Workspace `workspace` in Sandbox folder `dir`:
-/// written under the Sandbox record lock before any closing path stops the
-/// Workspace's commands, and checked by `exec` under the same lock before
-/// registering a new command.
+/// The file that marks Workspace `workspace` closing: no command registers
+/// once it is there.
 pub fn closed_marker(dir: &Path, workspace: &str) -> PathBuf {
     workspace_dir(dir, workspace).join("closed")
 }
 
-/// Marks Workspace `workspace` closed under the caller's held Sandbox record
-/// lock so no new command may register after this point.
-pub(crate) fn mark_closed_locked(dir: &Path, workspace: &str) -> Result<()> {
-    let folder = workspace_dir(dir, workspace);
-    layerfs_home::disk::private_dir(&folder)?;
-    let marker = folder.join("closed");
-    use std::os::unix::fs::OpenOptionsExt;
-    fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(&marker)
-        .map_err(failed)?;
+/// Marks Workspace `workspace` closing, under the Sandbox lock its caller
+/// holds, before its commands are stopped.
+pub(crate) fn mark_closed(dir: &Path, workspace: &str) -> Result<()> {
+    layerfs_home::disk::private_dir(&workspace_dir(dir, workspace))?;
+    fs::File::create(closed_marker(dir, workspace)).map_err(failed)?;
     Ok(())
 }
 
-/// Whether Workspace `workspace` has been marked closed.
+/// Whether Workspace `workspace` is marked closing.
 pub fn is_closed(dir: &Path, workspace: &str) -> Result<bool> {
     closed_marker(dir, workspace).try_exists().map_err(failed)
 }
@@ -417,9 +406,8 @@ impl Running {
         Self::start_checked(dir, sandbox, record, || Ok(()))
     }
 
-    /// [`Self::start`], atomically checking that the Workspace is not marked
-    /// closed and running `admit` under the same short Sandbox record lock
-    /// before writing the command's record.
+    /// [`Self::start`] of a Workspace not marked closing that `admit` lets
+    /// in, both checked under the lock the record is written under.
     pub fn start_checked(
         dir: &Path,
         sandbox: &str,
@@ -439,10 +427,19 @@ impl Running {
             )
         };
         let lock = lock_in(dir, sandbox)?;
-        if is_closed(dir, &record.workspace)? {
-            return Err(refused("NotMounted", &record.path));
-        }
+        // a Workspace that is gone says so first
         admit()?;
+        if is_closed(dir, &record.workspace)? {
+            let name = record.name.as_deref().unwrap_or(&record.workspace);
+            return Err(refused(
+                "NotMounted",
+                format!(
+                    "Workspace {sandbox}:{name} is being closed, or a close of it failed: no \
+                     command starts in it. Commit what it still holds, then unmount it with \
+                     `layerfs workspace unmount {sandbox}:{name}`"
+                ),
+            ));
+        }
         if let Some(found) = read(&path)? {
             if found.active() {
                 return Err(exists("already runs a command with"));

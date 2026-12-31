@@ -5,6 +5,7 @@
 //!
 //! Nothing runs: a stand-in daemon answers Hello and refuses everything
 //! else, recording what it was sent.
+use crate::by_id::ById as _;
 use layerfs_history::{BranchId, WorkspaceId};
 use layerfs_protocol::daemon::{
     Answer, BindTarget, Call, ControlCode, ControlRefusal, DaemonPhase, DaemonStatus, MountOptions,

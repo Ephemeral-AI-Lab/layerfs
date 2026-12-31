@@ -8,11 +8,13 @@ use super::super::{
 };
 #[cfg(target_os = "linux")]
 use super::kernel_detach::{abort_disposition, still_mounted_refusal};
+#[cfg(target_os = "linux")]
 use crate::store::BoundWorkspace;
 use crate::workspace::registry::{Detach, Work};
 #[cfg(target_os = "linux")]
 use layerfs_fuse::session::KernelSession;
 use layerfs_protocol::daemon::{CommitKnowledge, ControlCode, Reply, WorkspaceToken};
+#[cfg(target_os = "linux")]
 use std::sync::Arc;
 
 const ADMISSION: &str = "force:admission";
@@ -41,43 +43,25 @@ fn fresh_commit(value: &Binding) -> Result<CommitKnowledge, Failure> {
 }
 
 impl Service {
-    pub(crate) fn claim_unattached(
-        &self,
-        token: WorkspaceToken,
-        refused_attach: bool,
-    ) -> Result<Arc<BoundWorkspace>, Failure> {
-        let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
-        let value = bound_mut(&mut entries, token)?;
-        if refused_attach {
-            super::super::registry::attachable(token, value)?;
-            if value.attach_started {
+    /// Closes the binding a refused attach left idle and never served, and
+    /// waits for it. One that does not close stays for an unmount.
+    pub(crate) fn roll_back(&self, token: WorkspaceToken) -> Result<Success, Failure> {
+        let workspace = {
+            let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+            let value = bound_mut(&mut entries, token)?;
+            if !matches!(value.kernel, Kernel::Unattached)
+                || value.work != Work::Idle
+                || value.retirement.is_some()
+            {
                 return Err(Failure::kernel(
                     ControlCode::Busy,
                     ADMISSION,
-                    "previously served binding",
+                    "binding in use",
                 ));
             }
-        }
-        if !matches!(value.kernel, Kernel::Unattached)
-            || value.work != Work::Idle
-            || value.retirement.is_some()
-        {
-            return Err(Failure::kernel(
-                ControlCode::Busy,
-                ADMISSION,
-                "binding in use",
-            ));
-        }
-        let workspace = value.workspace.clone();
-        value.revoke();
-        Ok(workspace)
-    }
-
-    pub(crate) fn finish_unattached(
-        &self,
-        token: WorkspaceToken,
-        workspace: Arc<BoundWorkspace>,
-    ) -> Result<Success, Failure> {
+            value.revoke();
+            value.workspace.clone()
+        };
         self.guard_custody(token, || {
             self.close_logical(token, &workspace, CommitKnowledge::Absent)
         })
@@ -104,9 +88,11 @@ impl Service {
             Some(Detach::Staged(commit)) => value.latest(commit),
             Some(Detach::Retryable(commit)) if value.kernel.mounted() => value.latest(commit),
             Some(_) => match &value.kernel {
-                // An interrupted logical release never owned a kernel mount.
+                // No kernel ever served this binding, and its last close
+                // ended: a failed one (a Mount's rollback too) may run again.
                 Kernel::Unattached
-                    if previous == 0 && matches!(value.work, Work::Broken { .. }) =>
+                    if !value.attach_started
+                        && matches!(value.work, Work::Idle | Work::Broken { .. }) =>
                 {
                     value.closing_commit()
                 }

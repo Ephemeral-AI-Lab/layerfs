@@ -1,4 +1,6 @@
 //! Authenticated control over an actually installed Store and one real owner.
+#[path = "../support/by_id.rs"]
+mod by_id;
 #[path = "../../../../../engine/crates/layerfs-daemon/tests/support/install/control_fixture.rs"]
 mod fixture;
 #[path = "../../../../../engine/crates/layerfs-daemon/tests/support/gate/held_writer.rs"]
@@ -9,6 +11,7 @@ mod serve;
 #[allow(dead_code)]
 #[path = "../../../../../engine/crates/layerfs-daemon/tests/support/install/host.rs"]
 mod support;
+use by_id::ById as _;
 use layerfs_daemon::workspace::Service;
 use layerfs_history::{BranchId, CommitOutcome, WorkspaceId};
 use layerfs_protocol::daemon::{Activity, ControlCode, Reply, Request, WorkspaceToken};

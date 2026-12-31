@@ -17,12 +17,13 @@ mod support;
 use layerfs_content::filesystem::PathName;
 use layerfs_daemon::workspace::fault::{arm, arm_reclaim, FaultPoint, ReclaimFaultPoint};
 use layerfs_daemon::workspace::{
-    ExportServing, ExportServingConfig, Failure, Helper, Mounter, Service,
+    ExportServing, ExportServingConfig, Failure, Helper, Mounter, Service, Success,
 };
 use layerfs_daemon::OwnerError;
 use layerfs_history::{BranchId, CommitOutcome, HistoryName, LayerStackId, WorkspaceId};
 use layerfs_protocol::daemon::{
-    Activity, CommitControl, ControlCode, ForcedCleanup, Reply, Request, WorkspaceToken,
+    Activity, CommitControl, CommitKnowledge, ControlCode, ForcedCleanup, Reply, Request,
+    WorkspaceToken,
 };
 use layerfs_vfs::{Operation, Outcome, Position, Time};
 use std::path::PathBuf;
@@ -184,6 +185,27 @@ fn commit(fixture: &Fixture, token: WorkspaceToken) {
         "unexpected commit reply: {:?}",
         done.reply
     );
+}
+
+/// Unmounts `token`. While the reclaim thread is on this Workspace, the answer
+/// is that the close goes on. Status then answers `Busy` until the file is
+/// deleted, and only after that `Missing`.
+fn unmount(fixture: &Fixture, token: WorkspaceToken, what: &str) -> Success {
+    let closed = fixture.service.unmount(token).expect(what);
+    if closed.reply == Reply::UnmountPending(token, CommitKnowledge::Absent) {
+        until("the pending close ends", || {
+            matches!(
+                fixture.service.execute_control(&Request::Status(token)),
+                Err(Failure::Rejected(ControlCode::Missing, _))
+            )
+        });
+    } else {
+        assert_eq!(
+            closed.reply,
+            Reply::Unmounted(token, CommitKnowledge::Absent)
+        );
+    }
+    closed
 }
 
 fn destroy_after_fault(
@@ -403,13 +425,10 @@ fn reclaim_step_panic_clears_poison_and_running_deletes_overlay_and_continues() 
     }
 
     // Releasing the broken binding deletes its overlay.
-    let unmounted_a = fixture
-        .service
-        .unmount(token_a)
-        .expect("discarding unmount after reclaim step panic must succeed");
-    assert_eq!(
-        unmounted_a.reply,
-        Reply::Unmounted(token_a, layerfs_protocol::daemon::CommitKnowledge::Absent)
+    let unmounted_a = unmount(
+        &fixture,
+        token_a,
+        "discarding unmount after reclaim step panic must succeed",
     );
     drop(unmounted_a);
     assert!(
@@ -428,13 +447,10 @@ fn reclaim_step_panic_clears_poison_and_running_deletes_overlay_and_continues() 
             broken_word(&fixture, token_b).is_some_and(|why| why.contains("reclaim turn panicked"))
         });
     }
-    let unmounted_b = fixture
-        .service
-        .unmount(token_b)
-        .expect("Workspace B unmount succeeds after TurnLoop panic");
-    assert_eq!(
-        unmounted_b.reply,
-        Reply::Unmounted(token_b, layerfs_protocol::daemon::CommitKnowledge::Absent)
+    let unmounted_b = unmount(
+        &fixture,
+        token_b,
+        "Workspace B unmount succeeds after TurnLoop panic",
     );
     drop(unmounted_b);
     assert!(!overlay_b.exists());
@@ -447,14 +463,7 @@ fn reclaim_step_panic_clears_poison_and_running_deletes_overlay_and_continues() 
     until("reclaim thread continues serving Workspace C", || {
         fixture.maintenance().1 > rows_before
     });
-    let unmounted_c = fixture
-        .service
-        .unmount(token_c)
-        .expect("Workspace C unmount succeeds");
-    assert_eq!(
-        unmounted_c.reply,
-        Reply::Unmounted(token_c, layerfs_protocol::daemon::CommitKnowledge::Absent)
-    );
+    let unmounted_c = unmount(&fixture, token_c, "Workspace C unmount succeeds");
     drop(unmounted_c);
     assert!(!overlay_c.exists());
     fixture.cleanup();
@@ -531,19 +540,13 @@ fn a_fold_stopped_by_a_panic_is_not_tried_again_by_a_commit() {
     }
     assert_eq!(fixture.maintenance(), steps, "a step ran");
     drop(operation);
-    let unmounted = fixture
-        .service
-        .unmount(token)
-        .expect("a stopped Workspace is unmounted with its changes discarded");
-    assert_eq!(
-        unmounted.reply,
-        Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
+    let _unmounted = unmount(
+        &fixture,
+        token,
+        "a stopped Workspace is unmounted with its changes discarded",
     );
     assert!(!overlay.exists());
-    fixture
-        .service
-        .execute_control(&Request::ReleaseUnattached(pinned))
-        .unwrap();
+    fixture.service.unmount(pinned).unwrap();
     fixture.cleanup();
 }
 
@@ -602,13 +605,10 @@ fn make_room_panic_preserves_state_lock_and_allows_unmount() {
         ),
         "make_room panic must record the broken cause cleanly"
     );
-    let unmounted = fixture
-        .service
-        .unmount(token)
-        .expect("unmount after make_room panic succeeds cleanly");
-    assert_eq!(
-        unmounted.reply,
-        Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
+    let unmounted = unmount(
+        &fixture,
+        token,
+        "unmount after make_room panic succeeds cleanly",
     );
     drop(unmounted);
     assert!(!overlay.exists());

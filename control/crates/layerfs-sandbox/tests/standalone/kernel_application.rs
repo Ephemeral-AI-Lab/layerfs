@@ -1,10 +1,13 @@
 //! Actual Linux daemon binary, protected config and direct Store installation.
 #![cfg(target_os = "linux")]
+#[path = "../support/by_id.rs"]
+mod by_id;
 #[path = "../support/daemon_binary.rs"]
 mod daemon_binary;
 #[allow(dead_code)]
 #[path = "../../../../../engine/crates/layerfs-daemon/tests/support/install/host.rs"]
 mod support;
+use by_id::ById as _;
 use layerfs_history::WorkspaceId;
 use layerfs_protocol::daemon::{ControlCode, DaemonPhase, HelloRequest, Reply, Request};
 use layerfs_protocol::{

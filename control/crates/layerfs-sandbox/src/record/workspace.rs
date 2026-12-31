@@ -26,8 +26,6 @@ enum Field {
     Namespace(i64),
     Created(i64),
     Caller(String),
-    BaseLayer(String),
-    Writeback(bool),
 }
 
 impl fields::Field for Field {
@@ -45,11 +43,6 @@ impl fields::Field for Field {
             "namespace" => Self::Namespace(int()?),
             "created" => Self::Created(int()?),
             "caller" => Self::Caller(text()?),
-            "base_layer" => Self::BaseLayer(text()?),
-            "writeback" => Self::Writeback(match value {
-                SdkValue::Bool(b) => *b,
-                _ => return None,
-            }),
             _ => return None,
         })
     }
@@ -66,8 +59,6 @@ impl fields::Field for Field {
             Self::Namespace(_) => "namespace",
             Self::Created(_) => "created",
             Self::Caller(_) => "caller",
-            Self::BaseLayer(_) => "base_layer",
-            Self::Writeback(_) => "writeback",
         }
     }
 
@@ -80,9 +71,7 @@ impl fields::Field for Field {
             | Self::Store(text)
             | Self::Branch(text)
             | Self::Path(text)
-            | Self::Caller(text)
-            | Self::BaseLayer(text) => SdkValue::text(text),
-            Self::Writeback(b) => SdkValue::Bool(*b),
+            | Self::Caller(text) => SdkValue::text(text),
         }
     }
 }
@@ -97,11 +86,6 @@ impl WorkspaceRecord {
     /// The record at `path`, if there is one.
     pub fn read(path: &Path) -> Result<Option<Self>> {
         Ok(read_record(path)?.as_ref().map(Self::from_value))
-    }
-
-    /// Parses a Workspace record from already-read JSON `text` of `path`.
-    pub fn parse(path: &Path, text: &str) -> Result<Self> {
-        layerfs_home::record::file::record_of(path, text).map(|value| Self::from_value(&value))
     }
 
     pub(crate) fn from_value(value: &SdkValue) -> Self {
@@ -121,44 +105,24 @@ impl WorkspaceRecord {
         (branch, path): (&str, &str),
         namespace: i64,
     ) -> Self {
-        Self::mounted_by(id, name, (project, store), (branch, path), namespace, None)
-    }
-
-    /// A pending Workspace record written before sending `Request::Mount`
-    /// so a lost mount answer still leaves a record `workspace unmount` can
-    /// find and clear. Has no `namespace` until `Ready` arrives.
-    pub fn pending_by(
-        id: String,
-        name: Option<&str>,
-        (project, store): (&str, &str),
-        (branch, path): (&str, &str),
-        writeback: bool,
-        caller: Option<&str>,
-    ) -> Self {
-        let mut known = vec![Field::Id(id)];
-        known.extend(name.map(|name| Field::Name(name.to_owned())));
-        known.extend([
-            Field::Project(project.to_owned()),
-            Field::Store(store.to_owned()),
-            Field::Branch(branch.to_owned()),
-            Field::Path(path.to_owned()),
-            Field::Created(layerfs_home::disk::now_ms()),
-            Field::Writeback(writeback),
-        ]);
-        known.extend(caller.map(|caller| Field::Caller(caller.to_owned())));
-        Self {
-            fields: Fields::of(known),
-        }
+        Self::mounted_by(
+            id,
+            name,
+            (project, store),
+            (branch, path),
+            Some(namespace),
+            None,
+        )
     }
 
     /// [`mounted`] with the caller of the `workspace.mount` call, when it
-    /// had one.
+    /// had one; no `namespace` yet before the mount's answer gives it.
     pub fn mounted_by(
         id: String,
         name: Option<&str>,
         (project, store): (&str, &str),
         (branch, path): (&str, &str),
-        namespace: i64,
+        namespace: Option<i64>,
         caller: Option<&str>,
     ) -> Self {
         let mut known = vec![Field::Id(id)];
@@ -168,9 +132,9 @@ impl WorkspaceRecord {
             Field::Store(store.to_owned()),
             Field::Branch(branch.to_owned()),
             Field::Path(path.to_owned()),
-            Field::Namespace(namespace),
-            Field::Created(layerfs_home::disk::now_ms()),
         ]);
+        known.extend(namespace.map(Field::Namespace));
+        known.push(Field::Created(layerfs_home::disk::now_ms()));
         known.extend(caller.map(|caller| Field::Caller(caller.to_owned())));
         Self {
             fields: Fields::of(known),
@@ -273,31 +237,6 @@ impl WorkspaceRecord {
             Field::Namespace(n) => Some(*n),
             _ => None,
         })
-    }
-
-    /// The Layer its Branch was forked at (66 hex digits), when recorded at mount.
-    pub fn base_layer(&self) -> Option<&str> {
-        self.text(|f| match f {
-            Field::BaseLayer(text) => Some(text),
-            _ => None,
-        })
-    }
-
-    /// Whether the Workspace was mounted with kernel writeback, when recorded at mount.
-    pub fn writeback(&self) -> Option<bool> {
-        self.fields.get(|f| match f {
-            Field::Writeback(b) => Some(*b),
-            _ => None,
-        })
-    }
-
-    /// Records `base_layer` and `writeback` from the mount acknowledgement.
-    pub fn with_mount_facts(mut self, base_layer: String, writeback: bool) -> Self {
-        let mut known = vec![Field::BaseLayer(base_layer), Field::Writeback(writeback)];
-        for field in known.drain(..) {
-            self.fields.set(field);
-        }
-        self
     }
 }
 

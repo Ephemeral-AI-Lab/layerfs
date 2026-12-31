@@ -252,56 +252,24 @@ pub(crate) fn reap_inactive(dir: &Path, file: &Path, record: &ExecRecord) -> Res
     }
 }
 
-/// Marks `workspace` closed under the short Sandbox record lock, then stops
-/// every command running in it by `deadline`. Every path that closes a
-/// Workspace uses this function so no command can register after closing starts.
-pub fn close_workspace(
-    dir: &Path,
-    sandbox: &str,
-    workspace: &str,
-    deadline: Instant,
-) -> Result<()> {
-    settle_marked(dir, sandbox, Some(workspace), true, deadline)
-}
-
-/// [`close_workspace`] with the default grace deadline.
-pub fn close_workspace_default(dir: &Path, sandbox: &str, workspace: &str) -> Result<()> {
-    close_workspace(
-        dir,
-        sandbox,
-        workspace,
-        Instant::now() + Duration::from_millis(GRACE_MS as u64),
-    )
-}
-
 /// Cancel one Workspace's commands or all commands on forced Sandbox removal.
-/// Marks the targeted Workspace(s) closed under the short record lock first.
 pub fn cancel_all(dir: &Path, sandbox: &str, workspace: Option<&str>) -> Result<()> {
-    settle_marked(
+    settle_until(
         dir,
         sandbox,
         workspace,
-        true,
         Instant::now() + Duration::from_millis(GRACE_MS as u64),
     )
 }
 
-/// Close registration before gathering stop handles. A still-pending
-/// spawn sees the mark when it reports its handle.
+/// Marks the Workspace, or every recorded one, closed before gathering stop
+/// handles, under one short Sandbox lock: no command registers after it, and
+/// a still-pending spawn sees the mark when it reports its handle. Every path
+/// that closes a Workspace stops its commands here.
 pub fn settle_until(
     dir: &Path,
     sandbox: &str,
     workspace: Option<&str>,
-    deadline: Instant,
-) -> Result<()> {
-    settle_marked(dir, sandbox, workspace, true, deadline)
-}
-
-fn settle_marked(
-    dir: &Path,
-    sandbox: &str,
-    workspace: Option<&str>,
-    mark_closed: bool,
     deadline: Instant,
 ) -> Result<()> {
     let mut stops = Vec::new();
@@ -312,24 +280,15 @@ fn settle_marked(
             sandbox,
             deadline.saturating_duration_since(Instant::now()),
         )?;
-        if mark_closed {
-            match workspace {
-                Some(wsid) => {
-                    if let Err(error) = exec::mark_closed_locked(dir, wsid) {
-                        mark_error.get_or_insert(error);
-                    }
-                }
-                None => {
-                    if let Ok(records) = crate::record::discovery::workspaces(dir) {
-                        for (_, record) in records {
-                            if let Some(wsid) = record.id() {
-                                if let Err(error) = exec::mark_closed_locked(dir, wsid) {
-                                    mark_error.get_or_insert(error);
-                                }
-                            }
-                        }
-                    }
-                }
+        let closing = match workspace {
+            Some(workspace) => vec![workspace.to_owned()],
+            None => (crate::record::discovery::workspaces(dir)?.iter())
+                .map(|(json, _)| crate::record::discovery::commands_id(json).to_owned())
+                .collect(),
+        };
+        for workspace in closing {
+            if let Err(error) = exec::mark_closed(dir, &workspace) {
+                mark_error.get_or_insert(error);
             }
         }
         for (path, mut record) in exec::listed(dir, workspace)? {

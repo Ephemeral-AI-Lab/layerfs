@@ -256,7 +256,6 @@ fn held(home: &Path, endpoint: SocketAddr) -> std::path::PathBuf {
             runtime: None,
             daemon: Some(Box::new(running(home, endpoint))),
             workspaces: 2,
-            mount_protocol: layerfs_sandbox::record::MOUNT_PROTOCOL,
             identity: layerfs_sandbox::CommandIdentity {
                 uid: 1000,
                 gid: 1000,

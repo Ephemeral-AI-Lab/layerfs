@@ -127,7 +127,7 @@ pub fn subject(directory: &Path, handle: &str) -> Result<Option<WorkspaceRecord>
     if !layerfs_home::names::is_workspace_id(handle) {
         return discovery::workspace_at(directory, handle);
     }
-    let json = directory.join("workspace").join(format!("{handle}.json"));
+    let json = discovery::record_file(directory, handle);
     if let Some(record) = WorkspaceRecord::read(&json)? {
         return Ok((record.id() == Some(handle)).then_some(record));
     }
@@ -148,7 +148,7 @@ fn retired_binding(directory: &Path, id: &str) -> Result<Option<(WorkspaceRecord
     if !layerfs_home::names::is_workspace_id(id) {
         return Ok(None);
     }
-    let json = directory.join("workspace").join(format!("{id}.json"));
+    let json = discovery::record_file(directory, id);
     if json.try_exists().map_err(failed)? {
         return Ok(None);
     }

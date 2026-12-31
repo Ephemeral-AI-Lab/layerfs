@@ -158,7 +158,7 @@ impl Service {
         options: &layerfs_protocol::daemon::MountOptions,
         timing: &layerfs_telemetry::timer::TimingScope<'_, layerfs_telemetry::timer::Active>,
     ) -> Result<Success, Failure> {
-        if let Some(refused) = self.precheck_mount_options(options) {
+        if let Some(refused) = self.unserved(options) {
             return Ok(Success::reply(refused));
         }
         let workspace = intent.workspace();
@@ -229,27 +229,22 @@ impl Service {
             .workspace
             .snapshot()
             .expect("new unshared binding metadata");
-        let installed = self.entries.lock().map(|mut entries| {
-            entries.insert(
-                workspace,
-                Entry::Bound(Box::new(Binding {
-                    retirement: None,
-                    kernel: super::super::kernel::Kernel::Unattached,
-                    workspace: Arc::new(bound.workspace),
-                    snapshot: snapshot.clone(),
-                    work: Work::Idle,
-                    since_ms: super::super::registry::now_ms(),
-                    epoch: 1,
-                    published: None,
-                    writeback: false,
-                    attach_started: false,
-                    target: None,
-                })),
-            )
-        });
-        if installed.is_err() {
-            return Err(Failure::Poisoned);
-        }
+        self.entries.lock().map_err(|_| Failure::Poisoned)?.insert(
+            workspace,
+            Entry::Bound(Box::new(Binding {
+                retirement: None,
+                kernel: super::super::kernel::Kernel::Unattached,
+                workspace: Arc::new(bound.workspace),
+                snapshot: snapshot.clone(),
+                work: Work::Idle,
+                since_ms: super::super::registry::now_ms(),
+                epoch: 1,
+                published: None,
+                writeback: false,
+                attach_started: false,
+                target: None,
+            })),
+        );
         self.attach(
             token,
             snapshot,

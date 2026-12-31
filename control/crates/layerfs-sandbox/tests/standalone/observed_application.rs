@@ -1,11 +1,14 @@
 //! Daemon observations (sent as the engine protocol carries them) preserve
 //! ordinary effects, and the serial low-water reaches the served Store.
 #![cfg(target_os = "linux")]
+#[path = "../support/by_id.rs"]
+mod by_id;
 #[path = "../support/daemon_binary.rs"]
 mod daemon_binary;
 #[allow(dead_code)]
 #[path = "../../../../../engine/crates/layerfs-daemon/tests/support/install/host.rs"]
 mod support;
+use by_id::ById as _;
 use layerfs_history::WorkspaceId;
 use layerfs_protocol::daemon::{Answer, Call, CommitControl, Reply, Request};
 use layerfs_protocol::{
@@ -49,6 +52,13 @@ fn observed_status(
         Reply::Status(status) => *status,
         other => panic!("{other:?}"),
     }
+}
+
+/// Unmounts `token` as `workspace unmount` does: revoke, then detach.
+fn unmount(control: &mut Control, token: layerfs_protocol::daemon::WorkspaceToken) {
+    let mut api = layerfs_sandbox::internal::workspace(control);
+    let ticket = api.revoke_for_unmount(token).unwrap();
+    api.detach_revoked(token, ticket).unwrap();
 }
 
 struct Process(Child);
@@ -221,12 +231,13 @@ fn resource_and_output_failure_preserve_original_status_reply() {
             .token,
         bound.token
     );
+    unmount(&mut observer, bound.token);
     assert_eq!(
         observer.call(Request::EndSession).unwrap(),
         Reply::SessionEnded
     );
     // The backing precondition remains failed; explicit owned process stop is
-    // crash scope, rather than a guessed normal unmount or corrective replay.
+    // crash scope.
     drop(process);
     f.cleanup();
 }
@@ -280,6 +291,7 @@ fn a_traced_commit_is_answered_with_its_telemetry() {
         !fields.iter().any(|(name, _)| name == "diagnosticError"),
         "{fields:?}"
     );
+    unmount(&mut control, bound.token);
     drop(control);
     drop(process);
     f.cleanup();
@@ -401,9 +413,7 @@ fn configured_serial_low_water_reaches_a_mounted_create_on_both_startup_routes()
         println!(
             "LOW_WATER application route={route} configured={low_water}: store serial_reservations after 0..3 creates={counts:?} serials={serials:?}"
         );
-        let mut api = layerfs_sandbox::internal::workspace(&mut control);
-        let ticket = api.revoke_for_unmount(bound.token).unwrap();
-        api.detach_revoked(bound.token, ticket).unwrap();
+        unmount(&mut control, bound.token);
         drop(guard);
         assert_eq!(
             control.call(Request::EndSession).unwrap(),
@@ -601,9 +611,7 @@ fn a_traced_commit_reports_its_save_and_handoff_walls() {
         save[1] > 0 && save[18] > 0,
         "begin_wall_ns and handoff_accept_ns: {save:?}"
     );
-    let mut api = layerfs_sandbox::internal::workspace(&mut control);
-    let ticket = api.revoke_for_unmount(bound.token).unwrap();
-    api.detach_revoked(bound.token, ticket).unwrap();
+    unmount(&mut control, bound.token);
     drop(guard);
     assert_eq!(
         control.call(Request::EndSession).unwrap(),

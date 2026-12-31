@@ -495,6 +495,80 @@ fn a_forgotten_host_daemon_s_mount_intents_end_from_the_store_s_record() {
     );
 }
 
+/// The Workspace records of a daemon that ended before it was recorded go with
+/// it, those of another Store stay. Each is closed under the environment's own
+/// lock, which the forgetting must not hold by then.
+#[test]
+fn a_forgotten_daemon_that_never_recorded_leaves_no_workspace_record() {
+    let f = placed("unrecorded", HOST_ENVIRONMENT);
+    let daemon = discovery::daemon_dir(&f.folder, "shop");
+    std::fs::remove_file(daemon.join("record.json")).unwrap();
+    built_ins::forget_gone(&f.home, "shop").unwrap();
+    let left = discovery::workspaces(&f.folder).unwrap();
+    let stores: Vec<_> = left.iter().map(|(_, record)| record.store()).collect();
+    assert_eq!(stores, [Some("docs")]);
+    let record = layerfs_sandbox::record::SandboxRecord::read(&f.home, HOST_ENVIRONMENT);
+    let record = record.unwrap().unwrap();
+    assert!(record.daemon_of("shop").is_none() && record.daemon_of("docs").is_some());
+}
+
+/// The host environment's record, with a started daemon of each of `stores`.
+fn serving(stores: &[&str]) -> SandboxRecord {
+    let daemon = |store: &&str| SdkValue::map([("store", t(store)), ("state", t("started"))]);
+    SandboxRecord::from_record(
+        HOST_ENVIRONMENT,
+        SdkValue::map([
+            ("layout", SdkValue::Int(5)),
+            ("name", t(HOST_ENVIRONMENT)),
+            ("id", t(HOST_ENVIRONMENT)),
+            ("machine", t(HOST_MACHINE)),
+            (
+                "daemons",
+                SdkValue::List(stores.iter().map(daemon).collect()),
+            ),
+        ]),
+    )
+}
+
+/// `call` in Sandbox `record` as the CLI sends it, `side` standing for the
+/// side that runs it. The call needs a build folder with a daemon in it, not
+/// that it runs; one test at a time names its own.
+fn with_build(
+    home: &Path,
+    record: &SandboxRecord,
+    call: Call,
+    side: fn(Host, Call) -> Outcome,
+) -> Outcome {
+    static BUILD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = BUILD.lock().unwrap_or_else(|e| e.into_inner());
+    let build = home.join("build");
+    std::fs::create_dir_all(build.join("bin")).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", build.join("bin").join("layerfs-daemon")).unwrap();
+    let before = std::env::var_os("LAYERFS_BUILD");
+    std::env::set_var("LAYERFS_BUILD", &build);
+    let mut emit = |_| {};
+    let answer = on_machine(home, &mut Events::new(&mut emit), record, call, side);
+    match before {
+        Some(value) => std::env::set_var("LAYERFS_BUILD", value),
+        None => std::env::remove_var("LAYERFS_BUILD"),
+    }
+    answer
+}
+
+/// A mount as the CLI sends it.
+fn a_mount() -> Call {
+    Call::Mount {
+        branch: Some("b1".to_owned()),
+        name: Some("shop".to_owned()),
+        writeback: false,
+        allow_other: false,
+        workspaces: None,
+        target: None,
+        force: false,
+        caller: None,
+    }
+}
+
 fn unmount_without_pg_url(host: Host, _call: Call) -> Outcome {
     assert!(
         host.postgresql.is_none(),
@@ -531,22 +605,7 @@ fn an_unmount_never_reads_or_sends_postgresql_url_and_ends_handed_reclaimed_inte
         ]),
     );
     pg.write(&f.home).unwrap();
-    let sandbox = SandboxRecord::from_record(
-        HOST_ENVIRONMENT,
-        SdkValue::map([
-            ("layout", SdkValue::Int(5)),
-            ("name", t(HOST_ENVIRONMENT)),
-            ("id", t(HOST_ENVIRONMENT)),
-            ("machine", t(HOST_MACHINE)),
-            (
-                "daemons",
-                SdkValue::List(vec![
-                    SdkValue::map([("store", t("shop")), ("state", t("started"))]),
-                    SdkValue::map([("store", t("pg")), ("state", t("started"))]),
-                ]),
-            ),
-        ]),
-    );
+    let sandbox = serving(&["shop", "pg"]);
     // Only a named binding can be reclaimed, even for a known Store and valid ids.
     let id_only = SdkValue::map([
         ("store", t("shop")),
@@ -560,26 +619,10 @@ fn an_unmount_never_reads_or_sends_postgresql_url_and_ends_handed_reclaimed_inte
     );
     assert!(ignored.get(HANDED).is_none());
     assert_eq!(intents(&f, 0).len(), 1);
-    let build = f.home.join("build");
-    std::fs::create_dir_all(build.join("bin")).unwrap();
-    std::os::unix::fs::symlink("/bin/sh", build.join("bin").join("layerfs-daemon")).unwrap();
-    let prev_build = std::env::var_os("LAYERFS_BUILD");
-    std::env::set_var("LAYERFS_BUILD", &build);
-    let mut emit = |_| {};
-    let mut events = Events::new(&mut emit);
-    let answer = on_machine(
-        &f.home,
-        &mut events,
-        &sandbox,
-        Call::Unmount {
-            path: Some("/w/shop".to_owned()),
-        },
-        unmount_without_pg_url,
-    );
-    match prev_build {
-        Some(value) => std::env::set_var("LAYERFS_BUILD", value),
-        None => std::env::remove_var("LAYERFS_BUILD"),
-    }
+    let unmount = Call::Unmount {
+        path: Some("/w/shop".to_owned()),
+    };
+    let answer = with_build(&f.home, &sandbox, unmount, unmount_without_pg_url);
     let answer = answer.expect("missing login for sibling PG Store must not refuse unmount");
     assert_eq!(answer.get_text("kind"), Some("Unmounted"), "{answer:?}");
     assert!(
@@ -658,6 +701,112 @@ fn an_unmount_never_reads_or_sends_postgresql_url_and_ends_handed_reclaimed_inte
     );
     assert_eq!(stripped.get_text("kind"), Some("Unmounted"));
     assert!(stripped.get(HANDED).is_none());
+}
+
+/// What a mount that was `refused` or answered hands back: it closed the dead
+/// daemon of `shop` for its name.
+fn handing(refused: bool) -> Outcome {
+    let handed = [Bound {
+        path: "/w/shop".to_owned(),
+        bound: Some(([7; 32], Branch::Named("app".to_owned(), "b1".to_owned()))),
+    }];
+    let value = SdkValue::map([
+        ("kind", t("Mounted")),
+        (HANDED, handed_reclaimed("shop", &handed).unwrap()),
+    ]);
+    match refused {
+        false => Ok(value),
+        true => Err(layerfs_protocol::sdk::SdkRefusal {
+            code: "Capacity".to_owned(),
+            message: "full".to_owned(),
+            detail: value,
+        }),
+    }
+}
+
+/// A mount that freed its name from another Store's dead daemon ends what
+/// that daemon left in its Store, on the caller's side, whether the mount was
+/// then answered or refused, and neither shows it.
+#[test]
+fn a_mount_ends_the_handed_intents_of_the_daemon_it_closed() {
+    fn answered(_: Host, _: Call) -> Outcome {
+        handing(false)
+    }
+    fn refused(_: Host, _: Call) -> Outcome {
+        handing(true)
+    }
+    for (tag, side) in [
+        ("mount-answered", answered as fn(Host, Call) -> Outcome),
+        ("mount-refused", refused),
+    ] {
+        let f = placed(tag, HOST_ENVIRONMENT);
+        let record = SandboxRecord::read(&f.home, HOST_ENVIRONMENT).unwrap();
+        assert_eq!(intents(&f, 0).len(), 1);
+        let answer = with_build(&f.home, &record.unwrap(), a_mount(), side);
+        let shown = match (answer, tag) {
+            (Ok(value), "mount-answered") => value,
+            (Err(refusal), "mount-refused") if refusal.code == "Capacity" => refusal.detail,
+            (other, _) => panic!("{tag}: {other:?}"),
+        };
+        assert_eq!(shown.get_text("kind"), Some("Mounted"), "{tag}");
+        assert!(shown.get(HANDED).is_none(), "{tag}: {shown:?}");
+        assert!(intents(&f, 0).is_empty(), "{tag}: its mount intent stays");
+        assert_eq!(intents(&f, 1).len(), 1, "{tag}: another Store's ended");
+    }
+}
+
+/// The other Store's server takes the login and says nothing more: a mount
+/// that hands back three of its Workspaces asks it once and is answered at that
+/// one ask's limit.
+#[test]
+fn a_mount_waits_once_for_the_silent_server_of_the_daemon_it_closed() {
+    use std::io::{Read, Write};
+    fn side(_: Host, _: Call) -> Outcome {
+        let handed = [7, 8, 9].map(|id| Bound {
+            path: "/w/pg".to_owned(),
+            bound: Some(([id; 32], Branch::Named("app".to_owned(), "b1".to_owned()))),
+        });
+        let handed = handed_reclaimed("pg", &handed).unwrap();
+        Ok(SdkValue::map([("kind", t("Mounted")), (HANDED, handed)]))
+    }
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let (login, logins) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for mut client in server.incoming().flatten() {
+            let _ = client.read(&mut [0; 1024]);
+            // `AuthenticationOk`, `ReadyForQuery`
+            let _ = client.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I");
+            let _ = login.send(client);
+        }
+    });
+    let home = std::env::temp_dir().join(format!("lfs-silent-pg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    disk::private_dir(&home).unwrap();
+    disk::ensure(&home).unwrap();
+    MachineRecord::built_in(HOST_MACHINE, "home-id")
+        .write(&home)
+        .unwrap();
+    let url = format!("postgresql://127.0.0.1:{port}/db?connect_timeout=1&sslmode=disable");
+    StoreRecord::connected("pg", &url, "a", "layerfs", "on")
+        .with("binding", SdkValue::Bytes(vec![7; 32]))
+        .with("cursor", SdkValue::Bytes(vec![9; 32]))
+        .write(&home)
+        .unwrap();
+    layerfs_store::backend::postgresql::login::save(&home, "pg", "pw").unwrap();
+    std::env::set_var("LAYERFS_TEST_LOGIN_CHECK_MS", "200");
+    let asked = std::time::Instant::now();
+    let answer = with_build(&home, &serving(&["pg"]), a_mount(), side).unwrap();
+    // 1 s to dial and 0.2 s to answer, once
+    assert!(
+        asked.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert_eq!(answer.get_text("kind"), Some("Mounted"));
+    assert!(answer.get(HANDED).is_none(), "{answer:?}");
+    assert_eq!(logins.try_iter().count(), 1, "the server is asked once");
+    std::fs::remove_dir_all(home).unwrap();
 }
 
 #[test]

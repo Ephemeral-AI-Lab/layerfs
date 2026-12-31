@@ -7,14 +7,16 @@
 //! no kernel mount.
 use crate::fixture;
 use layerfs_content::filesystem::PathName;
-use layerfs_daemon::workspace::Service;
+use layerfs_daemon::workspace::{Failure, Service};
 use layerfs_history::{BranchId, ForkRequest, ForkSource, HistoryName, LayerStackId, WorkspaceId};
-use layerfs_protocol::daemon::{CommitControl, Reply, Request, WorkspaceToken};
+use layerfs_protocol::daemon::{
+    CommitControl, CommitKnowledge, ControlCode, Reply, Request, WorkspaceToken,
+};
 use layerfs_protocol::sdk::{SdkCall, SdkValue};
 use layerfs_vfs::{Operation, Outcome, Position, Time};
 use std::{
     sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// Paths to conflict on.
@@ -71,10 +73,22 @@ fn bound(label: &str, tag: u8) -> (fixture::Fixture, [WorkspaceToken; 2]) {
 fn released(f: fixture::Fixture, [ours, theirs]: [WorkspaceToken; 2]) {
     for token in [ours, theirs] {
         let closed = f.service.unmount(token).unwrap();
-        assert_eq!(
-            closed.reply,
-            Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
-        );
+        if closed.reply == Reply::UnmountPending(token, CommitKnowledge::Absent) {
+            // The reclaim thread is on what a Commit left: the close goes on.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !matches!(
+                f.service.execute_control(&Request::Status(token)),
+                Err(Failure::Rejected(ControlCode::Missing, _))
+            ) {
+                assert!(Instant::now() < deadline, "the pending close ends");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        } else {
+            assert_eq!(
+                closed.reply,
+                Reply::Unmounted(token, CommitKnowledge::Absent)
+            );
+        }
     }
     f.cleanup();
 }

@@ -161,7 +161,8 @@ fn shared_mapping_stores_are_published_and_never_change_size() {
 #[test]
 fn removed_references_keep_exact_state_without_open_custody() {
     let (f, h) = harness("-removed");
-    let helper = h.mount(1).token;
+    let through = h.mount(1);
+    let helper = through.token;
     let ready = h.mount(2);
     let root = Path::new(&ready.directory);
     let missing = |path: &Path| {
@@ -358,6 +359,7 @@ fn removed_references_keep_exact_state_without_open_custody() {
     let work = h.mount_work(ready.token);
     assert_eq!((work.retained, work.terminal), (0, 0));
     unmounted(&h, &ready);
+    unmounted(&h, &through);
     h.stop();
     f.cleanup();
 }

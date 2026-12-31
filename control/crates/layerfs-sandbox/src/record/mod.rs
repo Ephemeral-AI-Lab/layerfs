@@ -16,7 +16,6 @@ mod daemon;
 pub mod discovery;
 mod entry;
 pub mod exec;
-mod lookup;
 #[doc(hidden)]
 pub mod reopen;
 mod sandbox;

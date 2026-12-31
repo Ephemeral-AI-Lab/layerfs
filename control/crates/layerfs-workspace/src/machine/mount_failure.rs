@@ -1,94 +1,93 @@
-//! What [`mount`](super::serve::mount) answers when the single Mount request
-//! failed: on a definite attach refusal the daemon already undid the binding
-//! itself; on an uncertain outcome or kept custody the pending Workspace record
-//! stays so `workspace unmount` can clear it.
+//! What [`mount`](super::serve::mount) answers when its Mount request failed.
+//! On a definite refusal the daemon has undone the binding itself; on an
+//! unknown outcome, or a binding it kept, the Workspace's record stays, so
+//! `workspace unmount` clears it.
 use layerfs_home::reply::outcome::{shell_word, with_fix, with_next};
 use layerfs_protocol::daemon::{ControlCode, Reply};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::record::built_ins::is_host;
+use layerfs_sandbox::record::reopen::recorded_process;
 use layerfs_sandbox::route::daemon::refusal;
-use layerfs_sandbox::{BoundWorkspace, MountFailure, OperationCause};
+use layerfs_sandbox::{OperationCause, OperationFailure};
 
-/// Whether a Mount failure definitely left nothing mounted or bound in the
-/// daemon, so control removes the pending Workspace record it wrote before
-/// sending.
-pub(crate) fn is_definite_clean_failure(failure: &MountFailure) -> bool {
-    match &failure.failure.cause {
+/// Whether `failure` left nothing mounted or bound in the daemon.
+pub(crate) fn nothing_kept(failure: &OperationFailure) -> bool {
+    match &failure.cause {
         OperationCause::Unexpected(Reply::SdkRefused(refusal)) => {
             refusal.detail.get("released") != Some(&SdkValue::Bool(false))
         }
         OperationCause::Remote(refused) => refused.code != ControlCode::Unknown,
-        _ => !failure.failure.attempted(),
+        _ => !failure.attempted(),
     }
 }
 
-/// A mount's failure after its placement: the refusal the call answers.
-/// The daemon performs bind + attach in one request and undoes the bind itself
-/// on definite attach refusals.
-pub(crate) fn finish_mount_failure(
+/// The refusal a mount of Workspace `id` by Sandbox `sandbox`'s daemon of
+/// Store `store` answers for `failure`. One that may have left it there names
+/// it (`next.workspace`).
+pub(crate) fn answer(
+    directory: &std::path::Path,
     (sandbox, store): (&str, &str),
-    workspace_id: &str,
-    failure: Box<MountFailure>,
+    id: &str,
+    failure: Box<OperationFailure>,
 ) -> SdkRefusal {
-    let refusal = match &failure.failure.cause {
+    let kept = !nothing_kept(&failure);
+    let refusal = match &failure.cause {
         OperationCause::Unexpected(Reply::SdkRefused(refusal)) => {
-            if refusal.detail.get("released") == Some(&SdkValue::Bool(false)) {
-                return still_bound_id(refusal.clone(), sandbox, workspace_id);
-            }
-            refusal.clone()
+            still_bound(refusal.clone(), sandbox, id)
         }
         OperationCause::Remote(refused) if refused.code != ControlCode::Unknown => SdkRefusal {
             code: "Failed".to_owned(),
-            ..refusal::failure(failure.failure)
+            ..refusal::failure(failure)
         },
-        OperationCause::Remote(refused) if refused.phase == "unmount:still_mounted" => {
-            let mut err = with_next(
-                refusal::mount_failure(failure),
-                "workspace",
-                SdkValue::text(workspace_id),
-            );
-            err.detail = layerfs_home::disk::with_field(
-                err.detail,
-                "phase",
-                SdkValue::text("unmount:still_mounted"),
-            );
-            return err;
+        _ if kept => {
+            let mut refusal = refusal::failure(failure);
+            let ends = remedy(directory, sandbox, store);
+            let kept = format!("; Workspace {id} may stay bound: {ends}");
+            refusal.message.push_str(&kept);
+            with_next(refusal, "workspace", SdkValue::text(id))
         }
-        _ => {
-            let mut err = refusal::failure(failure.failure);
-            if err.detail.get_bool(refusal::ATTEMPTED) || err.code == "Unknown" {
-                err = with_next(err, "workspace", SdkValue::text(workspace_id));
-            }
-            return layerfs_store::backend::postgresql::open::daemon_session_refused(
-                sandbox, store, err,
-            );
-        }
+        _ => refusal::failure(failure),
     };
     layerfs_store::backend::postgresql::open::daemon_session_refused(sandbox, store, refusal)
 }
 
-/// Name the Workspace binding and recovery when synchronous release did not finish.
-pub fn still_bound(refusal: SdkRefusal, sandbox: &str, bound: &BoundWorkspace) -> SdkRefusal {
-    let id = layerfs_protocol::sdk::hex(&bound.token.workspace.to_bytes());
-    still_bound_id(refusal, sandbox, &id)
+/// What ends a Workspace whose mount gave no answer. An attach that was cut
+/// off is never undone while its daemon runs, so its unmount stays refused;
+/// no call ends a host's daemon that holds a Workspace.
+pub(crate) fn remedy(directory: &std::path::Path, sandbox: &str, store: &str) -> String {
+    let unmount = "unmount it with `layerfs workspace unmount`. If that is refused `Unknown` or \
+                   `Busy` each time,";
+    let closes = "which closes its other Workspaces too and discards their uncommitted changes";
+    if !is_host(sandbox) {
+        let sandbox = shell_word(sandbox);
+        return format!(
+            "{unmount} remove the Sandbox with `layerfs sandbox remove {sandbox} --force`, {closes}"
+        );
+    }
+    let record = layerfs_sandbox::record::discovery::daemon_record(directory, store);
+    // a pid is named only while it is that daemon: it may be another's now
+    let process = (record.ok().flatten())
+        .and_then(|record| recorded_process(&record).ok())
+        .filter(|process| process.alive())
+        .map_or_else(String::new, |process| format!(" (`kill {}`)", process.pid));
+    format!("{unmount} end this host's daemon of Store {store}{process}, {closes}, then unmount it")
 }
 
-fn still_bound_id(refusal: SdkRefusal, sandbox: &str, id: &str) -> SdkRefusal {
+/// `refusal` with the Workspace it names and how to end it, when the daemon
+/// says it could not undo the bind (`released: false`).
+pub fn still_bound(refusal: SdkRefusal, sandbox: &str, id: &str) -> SdkRefusal {
     if refusal.detail.get("released") != Some(&SdkValue::Bool(false)) {
         return refusal;
     }
     let mut refusal = with_next(refusal, "workspace", SdkValue::text(id));
-    if is_host(sandbox) {
-        refusal.message.push_str(&format!(
-            "; Workspace {id} stays bound in the host environment because release failed. Unmount it with `layerfs workspace unmount` or restart the host daemon."
-        ));
-        return refusal;
-    }
+    let place = match is_host(sandbox) {
+        true => "the host environment".to_owned(),
+        false => format!("Sandbox {sandbox}"),
+    };
+    let fix = shell_word(&format!("{sandbox}:{id}"));
+    let fix = format!("layerfs workspace unmount {fix}");
     refusal.message.push_str(&format!(
-        "; Workspace {id} stays bound in Sandbox {sandbox} because release failed. Unmount it with `layerfs workspace unmount`, or remove the Sandbox with `layerfs sandbox remove {sandbox} --force`."
+        "; Workspace {id} stays bound in {place} because release failed. Unmount it with `{fix}`."
     ));
-    with_fix(
-        refusal,
-        format!("layerfs sandbox remove {} --force", shell_word(sandbox)),
-    )
+    with_fix(refusal, fix)
 }

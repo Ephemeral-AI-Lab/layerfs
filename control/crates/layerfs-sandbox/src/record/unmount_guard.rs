@@ -162,12 +162,9 @@ pub fn retain(
     layerfs_home::disk::write_record(&json.with_extension("release"), &proof)
 }
 
-fn forget_legacy(json: &Path) -> Result<(), SdkRefusal> {
+pub(crate) fn forget_legacy(json: &Path) -> Result<(), SdkRefusal> {
     for ext in ["unmount", "unmount-lock"] {
-        match std::fs::remove_file(json.with_extension(ext)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(failed(e)),
-            _ => {}
-        }
+        discovery::gone_file(std::fs::remove_file(json.with_extension(ext)))?;
     }
     Ok(())
 }
@@ -179,20 +176,13 @@ pub fn cleanup(
 ) -> Result<(), SdkRefusal> {
     let json = &discovery::workspace_file(state, token);
     let wsid = layerfs_protocol::sdk::hex(&token.workspace.to_bytes());
-    let wsid = wsid.as_str();
-    discovery::cleanup_commands(state.runtime().ok(), wsid)?;
+    discovery::cleanup_commands(state.runtime().ok(), &wsid)?;
     let _sandbox = crate::record::lock_within(
         &state.directory,
         &state.id,
         deadline.saturating_duration_since(std::time::Instant::now()),
     )?;
-    let folder = crate::record::exec::workspace_dir(&state.directory, wsid);
-    match std::fs::remove_dir_all(folder) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(failed(error)),
-        _ => {}
-    }
-    forget_legacy(json)?;
-    discovery::unlink_workspace(json)
+    discovery::forget_binding(json)
 }
 
 pub fn cleanup_failure(mut outcome: Outcome, error: SdkRefusal) -> Outcome {

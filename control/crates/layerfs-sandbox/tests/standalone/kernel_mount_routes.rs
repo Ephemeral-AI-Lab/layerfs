@@ -2,6 +2,8 @@
 //! acknowledgements observed without replay, the SDK's two-step mount,
 //! frequent fresh mounts and sustained work on one mount.
 #![cfg(target_os = "linux")]
+#[path = "../support/by_id.rs"]
+mod by_id;
 #[allow(dead_code)]
 #[path = "../../../../../engine/crates/layerfs-daemon/tests/support/mounted.rs"]
 mod mounted;
@@ -11,6 +13,7 @@ mod serve;
 #[allow(dead_code)]
 #[path = "../../../../../engine/crates/layerfs-daemon/tests/support/install/host.rs"]
 mod support;
+use by_id::ById as _;
 use layerfs_daemon::{
     install::{
         outcome::{InstalledStore, StoreSettings},
@@ -229,9 +232,8 @@ fn lost_bind_and_attach_acknowledgements_do_not_replay_operations() {
     let occupied = h.mounts.join(next_ns.to_string());
     fs::create_dir(&occupied).unwrap();
     let failed = api.mount(next_ws, h.branch).unwrap_err();
-    assert!(failed.bound.is_none());
     assert_eq!(
-        refusal(Err::<(), _>(failed.failure)),
+        refusal(Err::<(), _>(failed)),
         (ControlCode::Failed, "attach:mount".into())
     );
     assert!(matches!(

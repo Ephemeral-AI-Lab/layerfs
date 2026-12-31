@@ -389,7 +389,7 @@ fn project_and_by_filter_before_the_budget_and_ride_the_cursor() {
             Some(name),
             project,
             ("dev", "/w"),
-            id as i64,
+            Some(id as i64),
             caller,
         )
         .write(&file)
@@ -572,7 +572,7 @@ fn a_filtered_list_leaves_out_unrelated_lost_sandboxes() {
             Some("w"),
             ("project", "store"),
             ("dev", "/w"),
-            id as i64,
+            Some(id as i64),
             Some(caller),
         )
         .write(&file)

@@ -51,45 +51,35 @@ impl Service {
                     ready: Some(Box::new(ready)),
                 }))
             }
-            Err(Stop::Broken(kernel, failure)) => {
+            Err(Stop::Broken(kernel, mut failure)) => {
                 self.settle(token, kernel, Work::Broken { local: false });
                 // A broken entry stays in the daemon for explicit cleanup;
                 // answer Unknown so control keeps its Workspace record.
-                let failure = match failure {
-                    Failure::Kernel(mut k) if k.code != ControlCode::Unknown => {
-                        k.code = ControlCode::Unknown;
-                        Failure::Kernel(k)
-                    }
-                    other => other,
-                };
+                if let Failure::Kernel(refusal) = &mut failure {
+                    refusal.code = ControlCode::Unknown;
+                }
                 Err(failure)
             }
             Err(Stop::Unattached(failure)) => {
                 self.settle(token, Kernel::Unattached, Work::Idle);
+                // Undo the fresh binding synchronously before answering so
+                // no unattached Workspace or Store row remains.
+                let undone = self.roll_back(token);
                 if matches!(&failure, Failure::Kernel(kernel) if kernel.phase == "attach:writeback")
                 {
-                    self.refuse_writeback(
-                        token,
-                        "the kernel does not offer the FUSE writeback cache",
-                    )
+                    let why = "the kernel does not offer the FUSE writeback cache";
+                    let refused = Self::unsupported("attach:writeback", why, undone.is_ok());
+                    Ok(Success::reply(refused))
+                } else if let Err(kept) = undone {
+                    let (failed, kept) = (failure.wire().detail, kept.wire().detail);
+                    let said = format!("{failed}; releasing the fresh binding failed too: {kept}");
+                    Err(Failure::kernel(
+                        ControlCode::Unknown,
+                        "mount:rollback",
+                        said,
+                    ))
                 } else {
-                    // Undo the fresh binding synchronously before answering so
-                    // no unattached Workspace or Store row remains.
-                    match self
-                        .claim_unattached(token, false)
-                        .and_then(|ws| self.finish_unattached(token, ws))
-                    {
-                        Ok(_) => Err(failure),
-                        Err(rollback) => Err(Failure::kernel(
-                            ControlCode::Unknown,
-                            "mount:rollback",
-                            format!(
-                                "{}; releasing the fresh binding failed too: {}",
-                                failure.wire().detail,
-                                rollback.wire().detail
-                            ),
-                        )),
-                    }
+                    Err(failure)
                 }
             }
             #[cfg(target_os = "linux")]

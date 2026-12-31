@@ -86,10 +86,10 @@ pub fn recovery_request(request: &layerfs_protocol::daemon::Request) -> bool {
         | Request::RevokeForUnmount(_)
         | Request::DetachRevoked(_, _)
         | Request::Drain(_) => true,
-        Request::Sdk(call) => {
-            call.method == layerfs_protocol::daemon::OPERATION
-                || call.method == "sandbox.doctor_workspaces"
-        }
+        Request::Sdk(call) => matches!(
+            call.method.as_str(),
+            layerfs_protocol::daemon::OPERATION | "sandbox.doctor_workspaces"
+        ),
         _ => false,
     }
 }

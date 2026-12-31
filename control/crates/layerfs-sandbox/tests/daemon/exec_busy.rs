@@ -34,6 +34,25 @@ fn workspace_cleanup_cancels_only_its_own_commands() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The id of a damaged record never becomes a path: nothing is made outside
+/// the Sandbox's folder, and it does not stop the removal of the Sandbox.
+#[test]
+fn an_id_that_is_no_name_is_never_a_path() {
+    use layerfs_sandbox::record::WorkspaceRecord;
+    let dir = folder("damaged");
+    let sandbox = dir.join("box");
+    std::fs::create_dir_all(sandbox.join("workspace")).unwrap();
+    let id = "../../outside";
+    let of = (("app", "shop"), ("b1", "/w"));
+    WorkspaceRecord::mounted(id.to_owned(), None, of.0, of.1, 1)
+        .write(&sandbox.join("workspace/damaged.json"))
+        .unwrap();
+    layerfs_sandbox::exec::settle::cancel_all(&sandbox, "box", None).unwrap();
+    assert!(layerfs_sandbox::record::exec::is_closed(&sandbox, "damaged").unwrap());
+    assert!(!dir.join("outside").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn sandbox_removal_names_the_sandbox_and_the_cli_spellings() {
     let dir = folder("unnamed");
