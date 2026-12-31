@@ -564,12 +564,12 @@ fn cache_daemon(fixture: &Fixture, controls: Controls) {
         runtime: None,
         daemon: Some(Box::new(daemon)),
         workspaces: 4,
+        mount_protocol: layerfs_sandbox::record::MOUNT_PROTOCOL,
         identity: layerfs_sandbox::CommandIdentity {
             uid: layerfs_home::lock::flock::euid(),
             gid: layerfs_home::lock::flock::egid(),
         },
         controls,
-        mounts: Default::default(),
     });
     layerfs_sandbox::lifecycle::registry::SANDBOXES
         .lock()

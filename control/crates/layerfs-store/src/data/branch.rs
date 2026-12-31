@@ -380,26 +380,32 @@ pub fn remove(home: &Path, events: &mut Events<'_>, request: &BranchRemove) -> O
 }
 
 /// The newest Commit of `branch`, read in this process; `None` when it has none.
+/// Reads under this read's own use of the Store's lease
+/// ([`lease_of`](crate::admin::open::service::lease_of)): on the Store's
+/// service when this process already holds one, else on one lightweight
+/// read-only SQLite lookup (no StoreService or overlay template) or one
+/// PostgreSQL `branch` trip. Missing or retired Branch refuses `NoSuchBranch`.
 pub fn head(
     args: &OpenArgs,
     branch: layerfs_history::BranchId,
 ) -> Result<Option<layerfs_history::CommitId>, SdkRefusal> {
+    let _lease = crate::admin::open::service::lease_of(args)?;
     if args.postgresql.is_some() {
         return crate::backend::postgresql::reader::head(args, branch);
     }
-    let service = service(args, Route::Direct)?;
-    let page = service
-        .store
-        .published(|history| {
-            history.commit_history(&layerfs_history::CommitHistoryRequest {
-                branch,
-                start: None,
-                cursor: None,
-                limit: 1,
-            })
-        })
-        .map_err(failed)?;
-    Ok(page.records.first().map(|record| record.id))
+    if let Ok(service) = service(args, Route::Direct) {
+        let record = service
+            .store
+            .published(|history| history.branch(branch))
+            .map_err(failed)?
+            .ok_or_else(|| refused("NoSuchBranch", "Branch not found"))?;
+        return Ok(record.head_commit);
+    }
+    let identity = crate::admin::record::identity::identity(args)?;
+    let path = args.store_path()?;
+    layerfs_persistence::read_branch_head(&path, &identity.binding, branch)
+        .map_err(failed)?
+        .ok_or_else(|| refused("NoSuchBranch", "Branch not found"))
 }
 
 /// The id of Branch `name` of project `project` in the Store `args` names,

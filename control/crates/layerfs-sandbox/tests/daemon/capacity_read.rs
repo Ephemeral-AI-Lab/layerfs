@@ -348,12 +348,12 @@ fn the_worker_s_side_reads_the_capacity_model() {
         runtime: None,
         daemon: None,
         workspaces: 4,
+        mount_protocol: layerfs_sandbox::record::MOUNT_PROTOCOL,
         identity: layerfs_sandbox::CommandIdentity {
             uid: 1000,
             gid: 1000,
         },
         controls: Controls::new(dial(endpoint).open().unwrap(), dial(endpoint)),
-        mounts: Default::default(),
     };
     (layerfs_sandbox::lifecycle::registry::SANDBOXES.lock())
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -417,12 +417,12 @@ fn a_process_ends_the_sessions_of_the_sandboxes_it_reached() {
         runtime: None,
         daemon: None,
         workspaces: 16,
+        mount_protocol: layerfs_sandbox::record::MOUNT_PROTOCOL,
         identity: layerfs_sandbox::CommandIdentity {
             uid: 1000,
             gid: 1000,
         },
         controls: Controls::new(first, dial),
-        mounts: Default::default(),
     });
     let key = (directory.clone(), "shop".to_owned());
     SANDBOXES.lock().unwrap().insert(key.clone(), state);

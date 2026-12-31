@@ -80,7 +80,7 @@ fn an_idle_workspace_is_forced_with_one_abort_and_one_detach() {
     for request in [
         Request::RevokeForUnmount(ready.token),
         Request::Status(ready.token),
-        Request::attach(ready.token),
+        Request::Drain(ready.token),
     ] {
         assert!(
             matches!(

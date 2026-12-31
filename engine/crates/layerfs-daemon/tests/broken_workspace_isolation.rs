@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 fn bound_token(reply: &Reply) -> WorkspaceToken {
     match reply {
-        Reply::Bound { token, .. } => *token,
+        Reply::Mounted { token, .. } => *token,
         other => panic!("expected Reply::Bound, got {other:?}"),
     }
 }
@@ -251,6 +251,7 @@ fn single_broken_workspace_isolates_peers_new_mounts_and_store_file_calls() {
                 workspace: ws_a_id,
                 target: layerfs_protocol::daemon::BindTarget::Id(branch),
                 place: layerfs_protocol::daemon::MountPlace::default(),
+                options: layerfs_protocol::daemon::MountOptions::default(),
             })
             .unwrap()
             .reply,
@@ -261,6 +262,7 @@ fn single_broken_workspace_isolates_peers_new_mounts_and_store_file_calls() {
                 workspace: ws_b_id,
                 target: layerfs_protocol::daemon::BindTarget::Id(branch),
                 place: layerfs_protocol::daemon::MountPlace::default(),
+                options: layerfs_protocol::daemon::MountOptions::default(),
             })
             .unwrap()
             .reply,
@@ -306,9 +308,9 @@ fn single_broken_workspace_isolates_peers_new_mounts_and_store_file_calls() {
         "commit broken A",
     );
     assert_broken_kernel_refusal(
-        f.service.execute_control(&Request::attach(token_a)),
+        f.service.execute_control(&Request::Drain(token_a)),
         "first-isolation-panic",
-        "attach broken A",
+        "drain broken A",
     );
 
     // Peer Workspace B still writes and commits cleanly.
@@ -346,6 +348,7 @@ fn single_broken_workspace_isolates_peers_new_mounts_and_store_file_calls() {
                 workspace: ws_c_id,
                 target: layerfs_protocol::daemon::BindTarget::Id(branch),
                 place: layerfs_protocol::daemon::MountPlace::default(),
+                options: layerfs_protocol::daemon::MountOptions::default(),
             })
             .expect("new Mount beside broken Workspace must succeed without mount:debt")
             .reply,
@@ -444,9 +447,7 @@ fn single_broken_workspace_isolates_peers_new_mounts_and_store_file_calls() {
     assert_eq!(doc_b.get("broken"), Some(&SdkValue::Null), "{doc_b:?}");
 
     for token in [token_a, token_b, token_c] {
-        f.service
-            .execute_control(&Request::ReleaseUnattached(token))
-            .unwrap();
+        f.service.unmount(token).unwrap();
     }
     f.cleanup();
 }
@@ -485,6 +486,7 @@ fn non_space_maintenance_failure_breaks_only_that_workspace_without_mount_debt()
                 workspace: ws_a,
                 target: layerfs_protocol::daemon::BindTarget::Id(base.branch),
                 place: layerfs_protocol::daemon::MountPlace::default(),
+                options: layerfs_protocol::daemon::MountOptions::default(),
             })
             .unwrap()
             .reply,
@@ -546,6 +548,7 @@ fn non_space_maintenance_failure_breaks_only_that_workspace_without_mount_debt()
                 workspace: ws_b,
                 target: layerfs_protocol::daemon::BindTarget::Id(base.branch),
                 place: layerfs_protocol::daemon::MountPlace::default(),
+                options: layerfs_protocol::daemon::MountOptions::default(),
             })
             .expect("Mount must not be blocked by mount:debt after peer maintenance failure")
             .reply,
@@ -602,9 +605,7 @@ fn non_space_maintenance_failure_breaks_only_that_workspace_without_mount_debt()
         "overlay file of broken Workspace A must be deleted"
     );
 
-    service
-        .execute_control(&Request::ReleaseUnattached(token_b))
-        .unwrap();
+    service.unmount(token_b).unwrap();
     drop(service);
     owner.stop().unwrap();
     drop(opened);
@@ -644,6 +645,7 @@ fn unmount_ends_broken_workspace_and_releases_all_resources() {
             workspace: ws_a,
             target: layerfs_protocol::daemon::BindTarget::Id(base.branch),
             place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         })
         .unwrap();
     let token_a = bound_token(&bound_a.reply);
@@ -718,6 +720,7 @@ fn unmount_ends_broken_workspace_and_releases_all_resources() {
             workspace: ws_b,
             target: layerfs_protocol::daemon::BindTarget::Id(base.branch),
             place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         })
         .expect("immediate remount on same 1-slot Store/Branch after unmount must succeed");
     let token_b = bound_token(&bound_b.reply);
@@ -827,6 +830,7 @@ fn unmount_ends_broken_workspace_and_releases_all_resources() {
                 workspace: ws_c,
                 target: layerfs_protocol::daemon::BindTarget::Id(base.branch),
                 place: layerfs_protocol::daemon::MountPlace::default(),
+                options: layerfs_protocol::daemon::MountOptions::default(),
             })
             .expect("immediate remount on same 1-slot Store/Branch after unmount must succeed")
             .reply,
@@ -883,39 +887,26 @@ fn unmount_ends_broken_workspace_and_releases_all_resources() {
         .unwrap()
         .is_empty());
 
-    // Unsupported Attach closes the fresh binding synchronously. If the
-    // intent delete is refused, the same token must still permit release.
-    let token = bound_token(
-        &service
-            .execute_control(&Request::Mount {
-                workspace: WorkspaceId::from_authority([0x84; 32]).unwrap(),
-                target: layerfs_protocol::daemon::BindTarget::Id(base.branch),
-                place: layerfs_protocol::daemon::MountPlace::default(),
-            })
-            .unwrap()
-            .reply,
-    );
+    // Unsupported writeback Mount is refused before binding so no Store row
+    // or Workspace entry is created even if the Store writer is held.
     let writer = held_writer::HeldWriter::acquire(&base.config.path);
-    let reply = call(Request::Attach {
-        token,
-        name: None,
-        target: None,
-        writeback: true,
-        allow_other: false,
+    let reply = call(Request::Mount {
+        workspace: WorkspaceId::from_authority([0x84; 32]).unwrap(),
+        target: layerfs_protocol::daemon::BindTarget::Id(base.branch),
+        place: layerfs_protocol::daemon::MountPlace::default(),
+        options: layerfs_protocol::daemon::MountOptions {
+            writeback: true,
+            ..Default::default()
+        },
     })
     .unwrap();
     assert!(
         matches!(&reply, Reply::SdkRefused(refusal) if refusal.code == "Unsupported"
-        && refusal.detail.get("released") == Some(&SdkValue::Bool(false))),
+        && refusal.detail.get("released") == Some(&SdkValue::Bool(true))),
         "{reply:?}"
     );
     writer.release();
-    assert!(service.operation(token).is_err());
-    assert!(matches!(call(Request::ResumeRelease(token)).unwrap(),
-        Reply::UnmountPending(t, layerfs_protocol::daemon::CommitKnowledge::Absent) if t == token));
-    wait_until("unsupported Attach release", || {
-        service.workspaces() == Some(0)
-    });
+    assert_eq!(service.workspaces(), Some(0));
     assert!(opened
         .store
         .history()
@@ -968,6 +959,7 @@ fn mount(service: &Service, base: &installed::Fixture, tag: u8) -> Result<Worksp
             workspace: WorkspaceId::from_authority([tag; 32]).unwrap(),
             target: layerfs_protocol::daemon::BindTarget::Id(base.branch),
             place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         })
         .map(|done| bound_token(&done.reply))
 }
@@ -1080,9 +1072,7 @@ fn four_mounted_one_broken_three_serve_and_a_fifth_mounts() {
     // Five of five slots are taken: the broken Workspace still counts.
     assert_full(&service, &base, 0xa0, "sixth of five");
     for token in tokens.iter().chain([&fifth]) {
-        service
-            .execute_control(&Request::ReleaseUnattached(*token))
-            .unwrap();
+        service.unmount(*token).unwrap();
     }
     wait_until("every overlay file deleted", || {
         service.workspaces() == Some(0)
@@ -1108,9 +1098,7 @@ fn a_retiring_workspace_counts_toward_k_until_its_file_is_deleted() {
     let a_file = base.directory.join(format!("{}.sqlite", a.namespace));
     // A retained request keeps A's file after its terminal close.
     let held = service.operation(a).unwrap();
-    let closed = service
-        .execute_control(&Request::ReleaseUnattached(a))
-        .unwrap();
+    let closed = service.unmount(a).unwrap();
     assert_eq!(
         closed.reply,
         Reply::Unmounted(a, layerfs_protocol::daemon::CommitKnowledge::Absent)
@@ -1142,7 +1130,7 @@ fn a_retiring_workspace_counts_toward_k_until_its_file_is_deleted() {
     std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o555)).unwrap();
     let denied = std::fs::File::create(directory.join("probe")).is_err();
     if denied {
-        let closed = service.execute_control(&Request::ReleaseUnattached(b));
+        let closed = service.unmount(b);
         drop(closed);
         let observed = owner
             .client()
@@ -1166,13 +1154,9 @@ fn a_retiring_workspace_counts_toward_k_until_its_file_is_deleted() {
         // Root ignores the directory mode: no deletion can be made to fail.
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755)).unwrap();
         println!("retiring-k: deletion failure not provoked (directory still writable)");
-        service
-            .execute_control(&Request::ReleaseUnattached(b))
-            .unwrap();
+        service.unmount(b).unwrap();
     }
-    service
-        .execute_control(&Request::ReleaseUnattached(c))
-        .unwrap();
+    service.unmount(c).unwrap();
     drop(service);
     // B's kept file may make the owner's stop answer its failure.
     let _ = owner.stop();

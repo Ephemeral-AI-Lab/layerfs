@@ -375,7 +375,7 @@ impl Staged {
             drain_wait,
         );
         let client = harness.owner.client();
-        let helper = harness.bind(1);
+        let helper = harness.mount(1).token;
         let empty = harness.engine(helper);
         let ready = harness.mount(2);
         let guard = Mounted(ready.directory.clone());
@@ -551,10 +551,10 @@ impl Staged {
         } = self;
         drop((open, caller, guard));
         let closed = harness.release(helper).unwrap();
-        assert_eq!(
+        assert!(matches!(
             closed.reply,
-            Reply::Unmounted(helper, layerfs_protocol::daemon::CommitKnowledge::Absent)
-        );
+            Reply::ForceUnmounted(ref done) if done.token == helper && done.commit == layerfs_protocol::daemon::CommitKnowledge::Absent
+        ));
         drop(closed);
         harness.stop();
         drop(store);

@@ -314,9 +314,10 @@ impl Service {
         &self,
         serving: &Arc<ExportServing>,
         token: WorkspaceToken,
+        binding: layerfs_history::BranchSnapshot,
         (name, target): (Option<&str>, Option<&str>),
     ) -> Result<Success, Failure> {
-        self.attach_kernel(token, false, |workspace| {
+        self.attach_kernel(token, binding, false, |workspace| {
             self.export_admitted(serving, (token, name, target), workspace)
         })
     }

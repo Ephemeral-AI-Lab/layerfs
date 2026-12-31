@@ -105,9 +105,10 @@ mod linux {
                     &HistoryName::new(LANE).unwrap(),
                 )),
                 place: layerfs_protocol::daemon::MountPlace::default(),
+                options: layerfs_protocol::daemon::MountOptions::default(),
             })
             .unwrap();
-        let Reply::Bound { token, .. } = bound.reply else {
+        let Reply::Mounted { token, .. } = bound.reply else {
             panic!("binding: {:?}", bound.reply);
         };
         let operation = service.operation(token).unwrap();
@@ -201,9 +202,7 @@ mod linux {
             );
         }
         for token in tokens {
-            service
-                .execute_control(&Request::ReleaseUnattached(*token))
-                .unwrap();
+            service.unmount(*token).unwrap();
         }
         took
     }

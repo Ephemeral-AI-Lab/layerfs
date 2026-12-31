@@ -379,9 +379,9 @@ pub fn start_daemon(
         runtime: Some(env),
         daemon: Some(started),
         workspaces,
+        mount_protocol: crate::record::MOUNT_PROTOCOL,
         identity,
         controls: crate::route::daemon::channel::pool::Controls::new(control, dial),
-        mounts: Default::default(),
     };
     let recorded = crate::record::discovery::save_daemon(
         &state,

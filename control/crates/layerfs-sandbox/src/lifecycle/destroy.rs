@@ -522,6 +522,11 @@ pub(crate) fn destroy_daemon(
     for (json, _) in &workspaces {
         crate::record::unmount_guard::in_flight(json)?;
     }
+    for (_, workspace) in &workspaces {
+        if let Some(wsid) = workspace.id() {
+            crate::exec::settle::close_workspace_default(directory, id, wsid)?;
+        }
+    }
     let clear = || {
         let process = cfg!(target_os = "macos") || crate::record::built_ins::is_host(id);
         let home = process.then(|| directory.join("workspaces"));
@@ -576,7 +581,7 @@ pub(crate) fn destroy_daemon(
     let runtime = crate::lifecycle::registry::environment(host).ok();
     for (path, workspace) in &workspaces {
         if let Some(wsid) = workspace.id() {
-            crate::exec::settle::cancel_all(directory, id, Some(wsid))?;
+            crate::exec::settle::close_workspace_default(directory, id, wsid)?;
             crate::record::discovery::cleanup_commands(runtime.as_deref(), wsid)?;
         }
         let _sandbox = crate::record::lock_in(directory, id)?;

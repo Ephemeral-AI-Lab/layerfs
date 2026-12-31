@@ -41,13 +41,6 @@ fn fresh_commit(value: &Binding) -> Result<CommitKnowledge, Failure> {
 }
 
 impl Service {
-    /// A refused Attach has no discovery record to own pending cleanup.
-    /// Claim only an idle logical binding and wait for Close before replying.
-    pub(crate) fn release_unattached(&self, token: WorkspaceToken) -> Result<Success, Failure> {
-        let workspace = self.claim_unattached(token, false)?;
-        self.finish_unattached(token, workspace)
-    }
-
     pub(crate) fn claim_unattached(
         &self,
         token: WorkspaceToken,

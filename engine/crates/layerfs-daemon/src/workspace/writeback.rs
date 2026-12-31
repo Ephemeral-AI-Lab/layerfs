@@ -128,6 +128,17 @@ impl Service {
     /// and this daemon cannot serve, under its own `phase`
     /// (`attach:allow-other`, #1207): the same release of the bind before
     /// it, and the same `Unsupported` answer.
+    pub(crate) fn unsupported_mount(phase: &str, message: &str, released: bool) -> Reply {
+        Reply::SdkRefused(SdkRefusal {
+            code: "Unsupported".into(),
+            message: message.into(),
+            detail: SdkValue::map([
+                ("phase", SdkValue::text(phase)),
+                ("released", SdkValue::Bool(released)),
+            ]),
+        })
+    }
+
     pub(crate) fn refuse_attach(
         &self,
         token: WorkspaceToken,
@@ -136,14 +147,9 @@ impl Service {
     ) -> Result<Success, Failure> {
         let workspace = self.claim_unattached(token, true)?;
         let released = self.finish_unattached(token, workspace).is_ok();
-        Ok(Success::reply(Reply::SdkRefused(SdkRefusal {
-            code: "Unsupported".into(),
-            message: message.into(),
-            detail: SdkValue::map([
-                ("phase", SdkValue::text(phase)),
-                ("released", SdkValue::Bool(released)),
-            ]),
-        })))
+        Ok(Success::reply(Self::unsupported_mount(
+            phase, message, released,
+        )))
     }
     /// Answers [`layerfs_protocol::daemon::Request::Drain`]: a drain of a
     /// writeback Workspace, the client's write-back of one served over NFS

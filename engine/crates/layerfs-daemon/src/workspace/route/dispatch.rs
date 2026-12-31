@@ -117,7 +117,8 @@ impl Service {
                 workspace,
                 target,
                 place,
-            } => crate::telemetry::timed("sandbox.mount.bind", |timing| {
+                options,
+            } => crate::telemetry::timed("sandbox.mount", |timing| {
                 let intent = match target {
                     BindTarget::Id(branch) => BindIntent::Id(BindRequest {
                         workspace: *workspace,
@@ -129,7 +130,7 @@ impl Service {
                         branch: branch.clone(),
                     }),
                 };
-                self.mount(intent, place.clone(), timing)
+                self.mount(intent, place.clone(), options, timing)
             }),
             Request::Status(token) => self.status(*token),
             Request::Commit(control, attempt) => self.commit(control.token, |workspace, writeback| {
@@ -142,24 +143,8 @@ impl Service {
                 }, *attempt)
             }),
             Request::ResumeRelease(token) => self.resume_release(*token),
-        Request::ReleaseUnattached(token) => self.release_unattached(*token),
             Request::RevokeForUnmount(token) => self.revoke_for_unmount(*token),
             Request::DetachRevoked(token, ticket) => self.detach_revoked(*token, false, *ticket),
-            Request::Attach {
-                token,
-                writeback,
-                name,
-                target,
-                allow_other,
-            } => crate::telemetry::timed("sandbox.mount.attach", |timing| {
-                self.attach(
-                    *token,
-                    name.as_deref(),
-                    (*writeback, *allow_other),
-                    target.as_deref(),
-                    timing,
-                )
-            }),
             Request::Drain(token) => self.drain_request(*token),
         }
     }
@@ -170,8 +155,12 @@ impl Service {
         &self,
         intent: BindIntent,
         place: MountPlace,
+        options: &layerfs_protocol::daemon::MountOptions,
         timing: &layerfs_telemetry::timer::TimingScope<'_, layerfs_telemetry::timer::Active>,
     ) -> Result<Success, Failure> {
+        if let Some(refused) = self.precheck_mount_options(options) {
+            return Ok(Success::reply(refused));
+        }
         let workspace = intent.workspace();
         {
             let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
@@ -240,15 +229,6 @@ impl Service {
             .workspace
             .snapshot()
             .expect("new unshared binding metadata");
-        let success = Success {
-            reply: Reply::Bound {
-                token,
-                binding: snapshot.clone(),
-            },
-            commit: None,
-            observation_failure: None,
-            kernel: None,
-        };
         let installed = self.entries.lock().map(|mut entries| {
             entries.insert(
                 workspace,
@@ -256,7 +236,7 @@ impl Service {
                     retirement: None,
                     kernel: super::super::kernel::Kernel::Unattached,
                     workspace: Arc::new(bound.workspace),
-                    snapshot,
+                    snapshot: snapshot.clone(),
                     work: Work::Idle,
                     since_ms: super::super::registry::now_ms(),
                     epoch: 1,
@@ -268,13 +248,16 @@ impl Service {
             )
         });
         if installed.is_err() {
-            return Err(Failure::After {
-                phase: "control settlement",
-                cause: Box::new(Failure::Poisoned),
-                original: Box::new(success),
-            });
+            return Err(Failure::Poisoned);
         }
-        Ok(success)
+        self.attach(
+            token,
+            snapshot,
+            options.name.as_deref(),
+            (options.writeback, options.allow_other),
+            options.target.as_deref(),
+            timing,
+        )
     }
     fn commit(
         &self,

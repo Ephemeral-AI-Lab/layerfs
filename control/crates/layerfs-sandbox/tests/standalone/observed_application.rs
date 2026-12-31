@@ -362,15 +362,13 @@ fn configured_serial_low_water_reaches_a_mounted_create_on_both_startup_routes()
         assert_eq!(manifest.is_some(), route == "existing");
         assert!(served.daemon_sqlite.is_some());
         manifest = Some(served);
-        let bound = layerfs_sandbox::internal::workspace(&mut control)
-            .bind(
+        let mounted = layerfs_sandbox::internal::workspace(&mut control)
+            .mount(
                 WorkspaceId::from_authority([140 + run; 32]).unwrap(),
                 f.project.branch.branch.id,
             )
             .unwrap();
-        let ready = layerfs_sandbox::internal::workspace(&mut control)
-            .attach(bound.token)
-            .unwrap();
+        let (bound, ready) = (mounted.bound, mounted.ready);
         let guard = MountGuard(ready.directory.clone());
         let observe = |control: &mut Control| {
             observed_status(control, [21; 32], bound.token);
@@ -530,15 +528,13 @@ fn a_traced_commit_reports_its_save_and_handoff_walls() {
             existing_store: None,
         },
     );
-    let bound = layerfs_sandbox::internal::workspace(&mut control)
-        .bind(
+    let mounted = layerfs_sandbox::internal::workspace(&mut control)
+        .mount(
             WorkspaceId::from_authority([160; 32]).unwrap(),
             f.project.branch.branch.id,
         )
         .unwrap();
-    let ready = layerfs_sandbox::internal::workspace(&mut control)
-        .attach(bound.token)
-        .unwrap();
+    let (bound, ready) = (mounted.bound, mounted.ready);
     let guard = MountGuard(ready.directory.clone());
     let written = Command::new("bash")
         .arg("-c")

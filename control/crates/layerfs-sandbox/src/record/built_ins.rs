@@ -129,6 +129,13 @@ pub fn forget_gone(home: &Path, store: &str) -> Result<(), layerfs_protocol::sdk
         // the Workspace records a daemon that never recorded left
         for (json, workspace) in super::discovery::workspaces(&directory)? {
             if workspace.store() == Some(store) {
+                if let Some(wsid) = workspace.id() {
+                    crate::exec::settle::close_workspace_default(
+                        &directory,
+                        HOST_ENVIRONMENT,
+                        wsid,
+                    )?;
+                }
                 super::discovery::forget_records(&json)?;
             }
         }

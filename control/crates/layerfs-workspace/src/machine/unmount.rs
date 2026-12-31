@@ -1,5 +1,5 @@
 //! Destructive unmount and exact-generation cleanup.
-use super::{reclaim_if_gone, values};
+use super::{reclaim_store_if_gone, values};
 use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_home::reply::values::required;
 use layerfs_protocol::sdk::SdkRefusal;
@@ -58,22 +58,30 @@ fn unmount_inner(
     // its daemon definitively gone: it is closed with that daemon's
     // Workspaces, its stale mount detached first (one-root §3.4a); another
     // Store's record can name the same `--path` folder
-    let directory = layerfs_sandbox::record::discovery::sandbox_dir(host).ok();
+    use layerfs_sandbox::record::{discovery, unmount_guard};
+    let lookup_record = |directory: &std::path::Path| {
+        if let Some(id) = expected {
+            Ok(discovery::workspace_by_id(directory, id)?
+                .filter(|(_, record)| matches_path(record)))
+        } else {
+            discovery::find_workspace_by_field(directory, "path", path, matches_path)
+        }
+    };
+    let directory = discovery::sandbox_dir(host).ok();
     if let Some(directory) = directory.filter(|directory| directory.is_dir()) {
         let _owned_guard = take_turn(&directory)?;
+        let found = lookup_record(&directory)?;
         if let Some(id) = expected {
-            if !discovery::workspaces(&directory)?
-                .into_iter()
-                .any(|(_, record)| record.id() == Some(id) && matches_path(&record))
-            {
+            if found.is_none() {
                 return departed(&directory, id);
             }
         }
-        if let Some((store, handed)) = reclaim_if_gone(host, &directory, matches_path)? {
-            return Ok(values::unmounted_reclaimed(&store, &handed));
+        if let Some(store) = found.as_ref().and_then(|(_, record)| record.store()) {
+            if let Some((store, handed)) = reclaim_store_if_gone(host, &directory, store)? {
+                return Ok(values::unmounted_reclaimed(&store, &handed));
+            }
         }
     }
-    use layerfs_sandbox::record::{discovery, unmount_guard};
     let state = match layerfs_sandbox::lifecycle::registry::recovery(host) {
         Ok(state) => state,
         // No daemon of its Store runs here: it ended or crashed, and the
@@ -84,13 +92,7 @@ fn unmount_inner(
             let owned = take_turn(&directory)?;
             let turn = held.or(owned.as_ref()).expect("discovery turn");
             if let Some(id) = expected {
-                let records = discovery::workspaces(&directory)?;
-                if records
-                    .iter()
-                    .find(|(_, record)| matches_path(record))
-                    .and_then(|(_, record)| record.id())
-                    != Some(id)
-                {
+                if lookup_record(&directory)?.is_none() {
                     return departed(&directory, id);
                 }
             }
@@ -103,8 +105,104 @@ fn unmount_inner(
     use layerfs_protocol::daemon::{
         Activity, DETACH_RETRYABLE, RELEASE_PENDING, REVOKED_BEFORE_DETACH,
     };
-    let Some(token) = discovery::workspace_token(&state, path)? else {
+    let found = match expected {
+        Some(id) => discovery::workspace_by_id(&state.directory, id)?
+            .filter(|(_, record)| matches_path(record)),
+        None => discovery::workspace_record(&state, path)?,
+    };
+    let Some((_file, record)) = found else {
         return Err(refused("NotMounted", path));
+    };
+    let token = if record.namespace().is_some() {
+        discovery::token_of(&record)?
+    } else {
+        // A pending mount whose answer was lost has no namespace yet.
+        // Query the daemon registry on the reserved recovery connection.
+        let wsid = layerfs_home::reply::values::required(record.id(), "id")?.to_owned();
+        if let Some(id) = expected {
+            if wsid != id {
+                return departed(&state.directory, id);
+            }
+        }
+        match discovery::resolve_pending_mount(&state, &wsid, remaining()?)? {
+            discovery::PendingMount::Binding => {
+                return Err(refused(
+                    "Busy",
+                    format!(
+                        "Workspace {wsid} mount is still in progress; retry unmount once it settles"
+                    ),
+                ));
+            }
+            discovery::PendingMount::Absent => {
+                let guard = take_turn(&state.directory)?;
+                // Re-verify under the Sandbox discovery turn: a concurrent mount
+                // holds this turn while transitioning the pending record to a
+                // mounted record (or removing it on clean refusal).
+                match discovery::workspace_by_id(&state.directory, &wsid)? {
+                    None => {
+                        drop(guard);
+                        return Err(refused("NotMounted", path));
+                    }
+                    Some((_, current)) if current.namespace().is_some() => {
+                        drop(guard);
+                        discovery::token_of(&current)?
+                    }
+                    Some((current_file, _)) => {
+                        // Still pending with no concurrent mount holding the turn:
+                        // confirm the daemon still reports Absent before forgetting.
+                        match discovery::resolve_pending_mount(&state, &wsid, remaining()?)? {
+                            discovery::PendingMount::Absent => {
+                                layerfs_sandbox::exec::settle::close_workspace(
+                                    &state.directory,
+                                    &state.id,
+                                    &wsid,
+                                    deadline,
+                                )?;
+                                let _sandbox =
+                                    layerfs_sandbox::record::lock_in(&state.directory, &state.id)?;
+                                discovery::forget_records(&current_file)?;
+                                drop(guard);
+                                return Ok(values::unmounted(&Unmounted::Closed));
+                            }
+                            discovery::PendingMount::Binding => {
+                                drop(guard);
+                                return Err(refused(
+                                    "Busy",
+                                    format!(
+                                        "Workspace {wsid} mount is still in progress; retry unmount once it settles"
+                                    ),
+                                ));
+                            }
+                            discovery::PendingMount::Bound(namespace) => {
+                                drop(guard);
+                                let bytes = layerfs_protocol::sdk::unhex(&wsid)
+                                    .filter(|b| b.len() == 32)
+                                    .ok_or_else(|| {
+                                        refused("InvalidInput", "Workspace record id")
+                                    })?;
+                                let workspace = layerfs_history::WorkspaceId::from_slice(&bytes)
+                                    .map_err(layerfs_home::reply::outcome::failed)?;
+                                layerfs_protocol::daemon::WorkspaceToken {
+                                    workspace,
+                                    namespace,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            discovery::PendingMount::Bound(namespace) => {
+                let bytes = layerfs_protocol::sdk::unhex(&wsid)
+                    .filter(|b| b.len() == 32)
+                    .ok_or_else(|| refused("InvalidInput", "Workspace record id"))?;
+                let workspace = layerfs_history::WorkspaceId::from_slice(&bytes)
+                    .map_err(layerfs_home::reply::outcome::failed)?;
+                layerfs_protocol::daemon::WorkspaceToken {
+                    workspace,
+                    namespace,
+                }
+            }
+        }
     };
     let wsid = layerfs_protocol::sdk::hex(&token.workspace.to_bytes());
     if let Some(id) = expected {
@@ -121,9 +219,13 @@ fn unmount_inner(
     // the reserved connection, without blocking the Sandbox turn.
     let status = discovery::recovery_status(&state, token, remaining()?)?;
     let guard = take_turn(&state.directory)?;
-    if !owner.is_current(&discovery::workspace_file(&state, token))?
-        || discovery::workspace_token(&state, path)? != Some(token)
-    {
+    let still_same = discovery::workspace_by_id(&state.directory, &wsid)?.is_some_and(|(_, r)| {
+        r.store() == Some(state.store.as_str())
+            && r.path() == Some(path)
+            && r.id() == Some(wsid.as_str())
+            && r.namespace().is_none_or(|ns| ns == token.namespace)
+    });
+    if !owner.is_current(&discovery::workspace_file(&state, token))? || !still_same {
         return departed(&state.directory, &wsid);
     }
     if discovery::recorded_instance(&state.directory, &state.store)
@@ -230,10 +332,10 @@ fn unmount_inner(
                 unmount_guard::retain(&state, token, evidence)?;
             }
         }
-        layerfs_sandbox::exec::settle::settle_until(
+        layerfs_sandbox::exec::settle::close_workspace(
             &state.directory,
             &state.id,
-            Some(&wsid),
+            &wsid,
             deadline,
         )?;
         if detached {

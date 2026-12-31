@@ -20,12 +20,6 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 
-/// One mounted Workspace.
-pub struct Mount {
-    pub workspace: MountedWorkspace,
-    pub branch: String,
-}
-
 /// One live daemon: the daemon of Store `store` in Sandbox `id`.
 pub struct SandboxState {
     pub id: String,
@@ -41,9 +35,11 @@ pub struct SandboxState {
     pub daemon: Option<Box<crate::Daemon>>,
     /// The Workspaces it holds at most (K).
     pub workspaces: u32,
+    /// Mount protocol version recorded when this daemon was started (1 = legacy,
+    /// 2 = combined single Mount request).
+    pub mount_protocol: i64,
     pub identity: CommandIdentity,
     pub controls: crate::route::daemon::channel::pool::Controls,
-    pub mounts: Mutex<BTreeMap<String, Mount>>,
 }
 
 /// A live daemon's key: its Sandbox's folder and its Store.
@@ -116,17 +112,27 @@ fn forget_state(key: &DaemonKey, state: &Arc<SandboxState>) -> Result<(), SdkRef
 /// is the refusal of `reopen::gone`, and this process forgets it.
 pub fn environment(host: &Host) -> Result<Arc<crate::Sandbox>, SdkRefusal> {
     let directory = crate::record::discovery::sandbox_dir(host)?;
-    let known = lock(&ENVIRONMENTS)?.get(&directory).cloned();
+    environment_with(host, &directory, None)
+}
+
+pub(crate) fn environment_with(
+    host: &Host,
+    directory: &std::path::Path,
+    saved: Option<&crate::record::DaemonRecord>,
+) -> Result<Arc<crate::Sandbox>, SdkRefusal> {
+    let known = lock(&ENVIRONMENTS)?.get(directory).cloned();
     let runtime = match known {
         Some(runtime) => runtime,
         None => {
-            let runtime = Arc::new(crate::record::discovery::reopen_environment(host)?);
-            lock(&ENVIRONMENTS)?.insert(directory.clone(), runtime.clone());
+            let runtime = Arc::new(crate::record::discovery::reopen_environment_with(
+                host, directory, saved,
+            )?);
+            lock(&ENVIRONMENTS)?.insert(directory.to_path_buf(), runtime.clone());
             return Ok(runtime);
         }
     };
     if let Err(failure) = runtime.live() {
-        forget(&directory)?;
+        forget(directory)?;
         return Err(if failure.container_stopped() {
             crate::record::reopen::gone(host.sandbox()?, &runtime.identity().to_string(), true)
         } else {
@@ -275,51 +281,69 @@ impl SandboxState {
         })
     }
 
-    /// The token of the Workspace mounted at `path`.
+    /// The token of the Workspace mounted at `path`, reading only its own
+    /// record and never probing other Workspaces in the Sandbox.
     pub fn token(&self, path: &str) -> Result<WorkspaceToken, SdkRefusal> {
-        crate::record::unmount_guard::check(self, path)?;
-        self.mounted(path, |mount| mount.workspace.bound.token)
+        let token = self.unmount_token(path)?;
+        crate::record::unmount_guard::check_token(self, token)?;
+        Ok(token)
+    }
+
+    /// The token of the Workspace `record` names (without re-scanning disk),
+    /// checked against in-flight unmount/release guards.
+    pub fn token_of_record(
+        &self,
+        record: &crate::record::WorkspaceRecord,
+    ) -> Result<WorkspaceToken, SdkRefusal> {
+        let token = crate::record::discovery::token_of(record)?;
+        crate::record::unmount_guard::check_token(self, token)?;
+        Ok(token)
     }
 
     /// The token of the Workspace at `path` after unmount admission checked it.
     pub fn unmount_token(&self, path: &str) -> Result<WorkspaceToken, SdkRefusal> {
-        self.mounted(path, |mount| mount.workspace.bound.token)
+        crate::record::discovery::workspace_token(self, path)?
+            .ok_or_else(|| refused("NotMounted", format!("{}:{path} is not mounted", self.id)))
     }
 
-    /// The Workspace mounted at `path`: its binding and Ready receipt.
+    /// The Workspace mounted at `path`: its binding and Ready receipt, asked
+    /// once of its own daemon (never probing other Workspaces).
     pub fn workspace(&self, path: &str) -> Result<MountedWorkspace, SdkRefusal> {
-        crate::record::unmount_guard::check(self, path)?;
-        self.mounted(path, |mount| mount.workspace.clone())
+        let token = self.token(path)?;
+        let status = crate::internal::workspace(&mut *self.controls.lend()?)
+            .status(token)
+            .map_err(|failure| {
+                if matches!(
+                    &failure.cause,
+                    crate::OperationCause::Remote(r)
+                        if r.code == layerfs_protocol::daemon::ControlCode::Missing
+                ) {
+                    refused("NotMounted", format!("{}:{path} is not mounted", self.id))
+                } else {
+                    crate::route::daemon::refusal::failure(failure)
+                }
+            })?;
+        let Some(ready) = status.kernel.and_then(|k| k.ready) else {
+            return Err(refused(
+                "NotMounted",
+                format!("{}:{path} is not mounted", self.id),
+            ));
+        };
+        if ready.directory != path {
+            return Err(refused("StaleSandbox", "mount path mismatch"));
+        }
+        Ok(MountedWorkspace {
+            bound: crate::BoundWorkspace {
+                token,
+                binding: status.binding,
+            },
+            ready,
+        })
     }
 
     /// The kernel directory of the Workspace mounted at `path`.
     pub fn directory(&self, path: &str) -> Result<String, SdkRefusal> {
-        crate::record::unmount_guard::check(self, path)?;
-        self.mounted(path, |mount| mount.workspace.ready.directory.clone())
-    }
-
-    /// `pick` from the mount at `path`. A mount this process knows is used
-    /// while its shared record exists. Otherwise (an unknown path, or a
-    /// known one another process unmounted) the shared records are read
-    /// once, for whatever is mounted there now; the full refresh replaces
-    /// the table, so a stale entry goes with it.
-    fn mounted<T>(&self, path: &str, pick: impl Fn(&Mount) -> T) -> Result<T, SdkRefusal> {
-        let known = lock(&self.mounts)?
-            .get(path)
-            .map(|mount| (mount.workspace.bound.token, pick(mount)));
-        match known {
-            Some((token, value))
-                if crate::record::discovery::workspace_file(self, token).exists() =>
-            {
-                return Ok(value)
-            }
-            _ => {
-                crate::record::discovery::refresh(self)?;
-            }
-        }
-        lock(&self.mounts)?
-            .get(path)
-            .map(pick)
-            .ok_or_else(|| refused("NotMounted", format!("{}:{path} is not mounted", self.id)))
+        let _ = self.token(path)?;
+        Ok(path.to_owned())
     }
 }

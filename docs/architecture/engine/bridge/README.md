@@ -81,15 +81,15 @@ before sending the requested operation
 
 | Tag | `Request` | Daemon answer on success |
 | --- | --- | --- |
-| 1 | `Mount { workspace, target, place }`: `target` is `BindTarget::Id(branch)` (kind 1) or `BindTarget::Named { project, branch }` (kind 2); `place` is one flags byte and the names it marks (flags 0 knows none) | `Bound { token, binding }`; a named bind may answer `SdkRefused` `NoSuchProject` / `NoSuchBranch` |
-| 9 | `Attach { token, writeback, name, target, allow_other }`: one flags byte (bit 0 `writeback`, 1 `name`, 2 `target`, 3 `allow_other`), then the name and the target it marks | `Ready(ReadyMount)`; one that asks for writeback, a target or `allow_other` may answer `SdkRefused` `Unsupported` |
+| 33 | `Mount { workspace, target, place, writeback, name, mount_target, allow_other }`: combined single-request bind + kernel attach (issue #546); `target` is `BindTarget::Id(branch)` (kind 1) or `BindTarget::Named { project, branch }` (kind 2); `place` is one flags byte and the names it marks; attach flags byte carries `writeback` (bit 0), `name` (bit 1), `mount_target` (bit 2), and `allow_other` (bit 3). A failed attach rolls back the bind inside the daemon | `Mounted { token, binding, ready }` (reply tag 30; `ready` is `None` when the daemon runs without a kernel route); a named bind may answer `SdkRefused` `NoSuchProject` / `NoSuchBranch`, and an unsupported `writeback` / `allow_other` / `mount_target` answers `SdkRefused` `Unsupported` |
+| 1, 9, 31 | Retired (`Bind`-only `Mount`, separate `Attach`, and `ReleaseUnattached`; replaced by combined tag 33 in #546) | Reply tags 1 (`Bound`) and 10 (`Ready`) are retired too; never reuse. Daemons record `mount_protocol: 2` in their daemon record; clients refuse `mount` against older daemons (`mount_protocol < 2`) before sending while allowing `status`, `exec`, `commit`, and `unmount` |
 | 2 | `Commit(CommitControl, Option<CommitAttempt>)`: one presence byte, the 16-byte caller attempt when present, then the control | `Committed { outcome, merged, folded }` or `Conflict`. The caller never resends a Commit without its attempt. |
 | 3 | `Status(token)` | `Status(WorkspaceStatus)` |
 | 10 | Retired `Locate` | Reply tag 11 (`Located`) is retired too. Reject both tags. |
 | 19 | `Drain(token)` | `Drained(token)` |
 | 30 | `RevokeForUnmount(token)` | `Revoked(token, ticket)` |
 | 29 | `DetachRevoked(token, ticket)` | `ForceUnmounted` for a mount, `UnmountPending` for deferred logical cleanup |
-| 31 | `ReleaseUnattached(token)` | `Unmounted(token, CommitKnowledge)` after Close |
+| 31 | Retired `ReleaseUnattached` (rolled back inside daemon during tag 33 `Mount`) | Rejected as unknown |
 | 32 | `ResumeRelease(token)` | The retained detach receipt for the same generation |
 | 4, 11, 27 | Retired teardown requests | Reject these tags. Reply tag 4 still means `Unmounted`. |
 | 7 | `Hello(HelloRequest)` | `Hello(DaemonStatus)` |

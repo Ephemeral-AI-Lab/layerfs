@@ -454,22 +454,6 @@ pub fn close_held(
             };
             let bindings = validated.bound.entry(store.clone()).or_default();
             if let Some(state) = &state {
-                for cached in cached_bindings(state)? {
-                    match bindings.iter_mut().find(|known| known.path == cached.path) {
-                        Some(known) => {
-                            if known.bound.as_ref().map(|b| b.0)
-                                != cached.bound.as_ref().map(|b| b.0)
-                            {
-                                return Err(refused(
-                                    "Busy",
-                                    "Workspace binding changed during close",
-                                ));
-                            }
-                            known.bound = cached.bound;
-                        }
-                        None => bindings.push(cached),
-                    }
-                }
                 if let Err(refusal) = daemon_held(state, deadline, Some(bindings)) {
                     unconfirmed.push((store.clone(), refusal.message));
                 }
@@ -490,7 +474,7 @@ pub fn close_held(
         // intent while the SDK's ordinary 60 s admission wait runs out. One
         // shared deadline bounds every daemon's probes (#540).
         let wait = deadline.saturating_duration_since(std::time::Instant::now());
-        let mut paths = crate::record::discovery::refresh_within(&state, wait)?
+        let mut paths = crate::record::discovery::present_within(&state, wait)?
             .into_iter()
             .filter_map(|(path, presence)| {
                 (presence == crate::record::discovery::EntryPresence::Present).then_some(path)
@@ -612,26 +596,6 @@ fn daemon_held(
         }
     }
     Ok(total)
-}
-
-/// The live bindings this process already holds, with their Branch ids.
-fn cached_bindings(
-    state: &crate::lifecycle::registry::SandboxState,
-) -> Result<Vec<crate::lifecycle::mount_intents::Bound>, SdkRefusal> {
-    let mounts = lock(&state.mounts)?;
-    Ok(mounts
-        .iter()
-        .map(|(path, mount)| {
-            let bound = &mount.workspace.bound;
-            crate::lifecycle::mount_intents::Bound {
-                path: path.clone(),
-                bound: Some((
-                    bound.token.workspace.to_bytes(),
-                    crate::lifecycle::mount_intents::Branch::Id(bound.binding.branch.id),
-                )),
-            }
-        })
-        .collect())
 }
 
 /// Forgets Sandbox `id`, recorded in `directory` (its daemon record

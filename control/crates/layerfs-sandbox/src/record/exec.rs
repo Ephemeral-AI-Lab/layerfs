@@ -379,11 +379,53 @@ pub struct Running {
     ended: bool,
 }
 
+/// The closing marker file of Workspace `workspace` in Sandbox folder `dir`:
+/// written under the Sandbox record lock before any closing path stops the
+/// Workspace's commands, and checked by `exec` under the same lock before
+/// registering a new command.
+pub fn closed_marker(dir: &Path, workspace: &str) -> PathBuf {
+    workspace_dir(dir, workspace).join("closed")
+}
+
+/// Marks Workspace `workspace` closed under the caller's held Sandbox record
+/// lock so no new command may register after this point.
+pub(crate) fn mark_closed_locked(dir: &Path, workspace: &str) -> Result<()> {
+    let folder = workspace_dir(dir, workspace);
+    layerfs_home::disk::private_dir(&folder)?;
+    let marker = folder.join("closed");
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&marker)
+        .map_err(failed)?;
+    Ok(())
+}
+
+/// Whether Workspace `workspace` has been marked closed.
+pub fn is_closed(dir: &Path, workspace: &str) -> Result<bool> {
+    closed_marker(dir, workspace).try_exists().map_err(failed)
+}
+
 impl Running {
     /// Records `record` new. A live record of the same id is the same
     /// command id running: refused `Exists`. A stale one (its owner gone)
     /// is ended first and replaced ([`super::cancel::stale`]).
     pub fn start(dir: &Path, sandbox: &str, record: &ExecRecord) -> Result<Self> {
+        Self::start_checked(dir, sandbox, record, || Ok(()))
+    }
+
+    /// [`Self::start`], atomically checking that the Workspace is not marked
+    /// closed and running `admit` under the same short Sandbox record lock
+    /// before writing the command's record.
+    pub fn start_checked(
+        dir: &Path,
+        sandbox: &str,
+        record: &ExecRecord,
+        admit: impl FnOnce() -> Result<()>,
+    ) -> Result<Self> {
         let path = file(dir, &record.workspace, &record.id);
         let exists = |why: &str| {
             refused(
@@ -397,6 +439,10 @@ impl Running {
             )
         };
         let lock = lock_in(dir, sandbox)?;
+        if is_closed(dir, &record.workspace)? {
+            return Err(refused("NotMounted", &record.path));
+        }
+        admit()?;
         if let Some(found) = read(&path)? {
             if found.active() {
                 return Err(exists("already runs a command with"));
@@ -426,7 +472,7 @@ impl Running {
         let mut record = read(&self.path)
             .map_err(io)?
             .ok_or_else(|| std::io::Error::other("the command's record was removed"))?;
-        if record.cancel.is_some() {
+        if record.cancel.is_some() || is_closed(&self.dir, &record.workspace).unwrap_or(true) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Interrupted,
                 "the command was cancelled as it started",

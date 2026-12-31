@@ -22,11 +22,24 @@ pub fn call(
     path: Option<&str>,
     (exec_id, grace_ms): (Option<&str>, Option<i64>),
 ) -> layerfs_home::reply::outcome::Outcome {
+    call_recorded(host, path, None, (exec_id, grace_ms))
+}
+
+/// [`call`] with the already-read Workspace record, avoiding a second scan.
+pub fn call_recorded(
+    host: &layerfs_sandbox::route::machine::Host,
+    path: Option<&str>,
+    record: Option<&layerfs_sandbox::record::WorkspaceRecord>,
+    (exec_id, grace_ms): (Option<&str>, Option<i64>),
+) -> layerfs_home::reply::outcome::Outcome {
     let id = exec_id.map(ExecId::parse).transpose()?;
     grace(grace_ms)?;
     let state = layerfs_sandbox::lifecycle::registry::sandbox(host)?;
     let path = layerfs_home::reply::values::required(path, "path")?;
-    let token = state.token(path)?;
+    let token = match record {
+        Some(record) => state.token_of_record(record)?,
+        None => state.token(path)?,
+    };
     let workspace = layerfs_protocol::sdk::hex(&token.workspace.to_bytes());
     let commands = every(&state.directory, &state.id, &workspace, id.as_ref())?;
     Ok(listed_answer(&commands))

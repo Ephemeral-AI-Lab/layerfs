@@ -454,12 +454,12 @@ fn install(home: &Path, endpoint: std::net::SocketAddr, workspaces: u32) {
         runtime: None,
         daemon: None,
         workspaces,
+        mount_protocol: layerfs_sandbox::record::MOUNT_PROTOCOL,
         identity: layerfs_sandbox::CommandIdentity {
             uid: 1000,
             gid: 1000,
         },
         controls: Controls::new(dial.open().unwrap(), dial),
-        mounts: Default::default(),
     });
     SANDBOXES
         .lock()

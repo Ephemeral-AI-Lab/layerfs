@@ -52,6 +52,45 @@ impl Service {
                 "workspace registry changed during diagnostic pagination",
             );
         }
+        let row_of = |id: &layerfs_history::WorkspaceId, entry: &Entry| {
+            let (state, mounted, broken, namespace) = match entry {
+                Entry::Binding => ("binding", false, None, None),
+                Entry::Bound(binding) => (
+                    activity(binding.activity()),
+                    binding.mount_status().mounted,
+                    binding.broken(),
+                    Some(binding.workspace.route().namespace()),
+                ),
+            };
+            SdkValue::map([
+                (
+                    "workspace",
+                    SdkValue::text(layerfs_store_service::lookup::hex(&id.to_bytes())),
+                ),
+                ("activity", SdkValue::text(state)),
+                ("mounted", SdkValue::Bool(mounted)),
+                ("broken", SdkValue::opt_text(broken)),
+                ("namespace", namespace.map_or(SdkValue::Null, SdkValue::Int)),
+            ])
+        };
+        if let Some(target_hex) = call.args.get_text("workspace") {
+            let Some(bytes) = layerfs_protocol::sdk::unhex(target_hex) else {
+                return refused("InvalidInput", "diagnostic workspace id");
+            };
+            let Ok(target_id) = layerfs_history::WorkspaceId::from_slice(&bytes) else {
+                return refused("InvalidInput", "diagnostic workspace id");
+            };
+            let rows = entries
+                .get(&target_id)
+                .map(|entry| vec![row_of(&target_id, entry)])
+                .unwrap_or_default();
+            return Reply::Sdk(SdkValue::map([
+                ("generation", SdkValue::text(generation)),
+                ("total", SdkValue::Int(entries.len() as i64)),
+                ("next_offset", SdkValue::Null),
+                ("workspaces", SdkValue::List(rows)),
+            ]));
+        }
         if offset > entries.len() {
             return refused("InvalidInput", "diagnostic offset beyond registry");
         }
@@ -59,25 +98,7 @@ impl Service {
             .iter()
             .skip(offset)
             .take(PAGE)
-            .map(|(id, entry)| {
-                let (state, mounted, broken) = match entry {
-                    Entry::Binding => ("binding", false, None),
-                    Entry::Bound(binding) => (
-                        activity(binding.activity()),
-                        binding.mount_status().mounted,
-                        binding.broken(),
-                    ),
-                };
-                SdkValue::map([
-                    (
-                        "workspace",
-                        SdkValue::text(layerfs_store_service::lookup::hex(&id.to_bytes())),
-                    ),
-                    ("activity", SdkValue::text(state)),
-                    ("mounted", SdkValue::Bool(mounted)),
-                    ("broken", SdkValue::opt_text(broken)),
-                ])
-            })
+            .map(|(id, entry)| row_of(id, entry))
             .collect::<Vec<_>>();
         let next = offset + rows.len();
         Reply::Sdk(SdkValue::map([

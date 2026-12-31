@@ -221,22 +221,19 @@ pub(crate) fn branch(
     Ok((branch.id, branch.head_commit))
 }
 
-/// The newest Commit of `branch`, read on the held session; `None` when it
-/// has none.
+/// The newest Commit of `branch`, read in one round trip on the held
+/// session; `None` when it has none. Missing or retired Branch refuses
+/// `NoSuchBranch`.
 pub fn head(
     args: &OpenArgs,
     branch: layerfs_history::BranchId,
 ) -> Result<Option<layerfs_history::CommitId>> {
-    let page = held_of(args)?
+    let record = held_of(args)?
         .history
-        .commit_history(&layerfs_history::CommitHistoryRequest {
-            branch,
-            start: None,
-            cursor: None,
-            limit: 1,
-        })
-        .map_err(failed)?;
-    Ok(page.records.first().map(|record| record.id))
+        .branch(branch)
+        .map_err(failed)?
+        .ok_or_else(|| layerfs_home::reply::outcome::refused("NoSuchBranch", "Branch not found"))?;
+    Ok(record.head_commit)
 }
 
 /// The held session of the call's Store, opened if this process holds none.

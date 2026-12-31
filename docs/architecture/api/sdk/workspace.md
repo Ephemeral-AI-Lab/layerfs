@@ -229,7 +229,7 @@ mount always runs in the caller's process (`Executor::Local`) on this host's
 machine, whose `--workspaces` (`machine update <host machine> --workspaces K`) sets the daemons' K. It mounts at
 `<home>/sandbox/host/workspaces/<name>`, or at `--path P`, which must be an
 existing empty directory the caller owns: checked (and resolved to its real
-path) before any effect and sent as `Request::Attach`'s `target`; the
+path) before any effect and sent as `Request::Mount`'s `mount_target`; the
 daemon neither makes nor removes it, and the Workspace's record keeps the
 path. A host daemon is started with `DaemonSetup::idle_exit` (60 s, the
 guard `sandbox/.host.lock`, which placement and the mount hold): with
@@ -267,7 +267,7 @@ notice). It is refused `InvalidInput` without `--host` and `Unsupported`
 on macOS, each before any effect; a daemon that does not serve the
 `fuse-user` route refuses it `Unsupported` too. The worker frame carries
 `allow_other` only when true, and the daemon client then sends
-`Request::Attach { allow_other: true }` (flag bit 3). A daemon of an
+`Request::Mount { allow_other: true, .. }` (flag bit 3). A daemon of an
 earlier build cannot read this build's control records at all (`LFSC\x04`):
 it answers the version refusal and mounts nothing. This CLI never sends them to one: a host mount uses a daemon
 of this build (below), and a Sandbox mount refuses `--allow-other` first.
@@ -317,9 +317,10 @@ is reported to the writer and can refuse the next Commit. Unmount can
 discard cached writes even after a write-out failure. A merged Commit that changes a file the
 kernel still references is refused `Busy`. The worker frame carries
 `writeback` only when true; the daemon client then sends
-`Request::Attach { writeback: true, .. }`. Later calls read `writeback` from the daemon's Ready or
-Status receipt (`selected` bit `1 << 16`); the Workspace's record does not
-store it. The daemon refuses it `Unsupported` where it serves Workspaces
+`Request::Mount { writeback: true, .. }`. The Workspace's record keeps
+`writeback` and `base_layer` alongside `namespace` so `status` knows whether
+to drain and `commit` knows an unchanged fresh fork's base layer without
+probing sibling Workspaces. The daemon refuses it `Unsupported` where it serves Workspaces
 over NFS (macOS `macos-host`) or the kernel does not offer the capability,
 with no fallback. It tries to release the binding before replying. If release
 fails, the refusal reports `released: false`, names the Workspace

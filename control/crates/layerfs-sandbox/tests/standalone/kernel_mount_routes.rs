@@ -179,28 +179,23 @@ fn lost_bind_and_attach_acknowledgements_do_not_replay_operations() {
     let (mut control, worker) = session(&h);
     let mut api = layerfs_sandbox::internal::workspace(&mut control);
     // Only the test harness sees the token in the undelivered bind reply.
-    let bound = match lost(
+    let (bound, ready): (WorkspaceToken, ReadyMount) = match lost(
         &h,
         Request::Mount {
             workspace,
             target: layerfs_protocol::daemon::BindTarget::Id(h.branch),
             place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         },
     )
     .unwrap()
     .reply
     {
-        Reply::Bound { token, .. } => token,
-        other => panic!("{other:?}"),
-    };
-    let status = api.status(bound).unwrap();
-    assert_eq!(status.token, bound);
-    assert!(!status.kernel.unwrap().mounted);
-    // Observation replayed nothing, and a guessed re-bind is refused.
-    assert_eq!(refusal(api.bind(workspace, h.branch)).0, ControlCode::Busy);
-    // The daemon attached; the caller never learned the mount directory.
-    let ready: ReadyMount = match lost(&h, Request::attach(bound)).unwrap().reply {
-        Reply::Ready(ready) => *ready,
+        Reply::Mounted {
+            token,
+            ready: Some(ready),
+            ..
+        } => (token, *ready),
         other => panic!("{other:?}"),
     };
     let status = api.status(bound).unwrap().kernel.unwrap();
@@ -208,12 +203,8 @@ fn lost_bind_and_attach_acknowledgements_do_not_replay_operations() {
     assert_eq!(status.ready.as_ref(), Some(&ready));
     let root = PathBuf::from(&status.ready.unwrap().directory);
     whole_root(&root);
-    // An explicit second Attach is a refused new operation, never a second
-    // connection: the same mount incarnation is still the one serving.
-    assert_eq!(
-        refusal(api.attach(bound)),
-        (ControlCode::Invalid, "attach:admission".into())
-    );
+    // Observation replayed nothing, and a guessed re-mount is refused Busy.
+    assert_eq!(refusal(api.bind(workspace, h.branch)).0, ControlCode::Busy);
     assert_eq!(
         api.status(bound).unwrap().kernel.unwrap().ready,
         Some(ready)
@@ -226,34 +217,34 @@ fn lost_bind_and_attach_acknowledgements_do_not_replay_operations() {
     });
     assert!(!root.exists());
 
-    // SDK mount: two acknowledgements, bind then attach.
+    // SDK mount: one combined Request::Mount (bind + attach).
     let second = WorkspaceId::from_authority([8; 32]).unwrap();
     let mounted = api.mount(second, h.branch).unwrap();
     assert_eq!(mounted.bound.token, mounted.ready.token);
     whole_root(Path::new(&mounted.ready.directory));
-    // A failed second acknowledgement leaves the Workspace bound, unattached
-    // and usable for a later explicit attach.
-    let next = WorkspaceToken {
-        workspace: WorkspaceId::from_authority([9; 32]).unwrap(),
-        namespace: mounted.bound.token.namespace + 1,
-    };
-    let occupied = h.mounts.join(next.namespace.to_string());
+    // A failed attach undoes the binding synchronously inside the daemon:
+    // no mount, no entry, and a subsequent mount after clearing the directory succeeds.
+    let next_ws = WorkspaceId::from_authority([9; 32]).unwrap();
+    let next_ns = mounted.bound.token.namespace + 1;
+    let occupied = h.mounts.join(next_ns.to_string());
     fs::create_dir(&occupied).unwrap();
-    let failed = api.mount(next.workspace, h.branch).unwrap_err();
-    assert_eq!(failed.bound.as_ref().map(|bound| bound.token), Some(next));
+    let failed = api.mount(next_ws, h.branch).unwrap_err();
+    assert!(failed.bound.is_none());
     assert_eq!(
         refusal(Err::<(), _>(failed.failure)),
         (ControlCode::Failed, "attach:mount".into())
     );
-    let status = api.status(next).unwrap();
-    assert!(!status.kernel.unwrap().mounted);
+    assert!(matches!(
+        api.status(WorkspaceToken {
+            workspace: next_ws,
+            namespace: next_ns
+        }),
+        Err(err) if matches!(&err.cause, OperationCause::Remote(r) if r.code == ControlCode::Missing)
+    ));
     fs::remove_dir(&occupied).unwrap();
-    until("failed attach owner retired", || {
-        h.engine(next).maintenance_targets == 0
-    });
-    let attached = api.attach(next).unwrap();
-    whole_root(Path::new(&attached.directory));
-    for token in [next, mounted.bound.token] {
+    let retried = api.mount(next_ws, h.branch).unwrap();
+    whole_root(Path::new(&retried.ready.directory));
+    for token in [retried.bound.token, mounted.bound.token] {
         let ticket = api.revoke_for_unmount(token).unwrap();
         api.detach_revoked(token, ticket).unwrap();
     }
@@ -270,7 +261,7 @@ fn lost_bind_and_attach_acknowledgements_do_not_replay_operations() {
 #[test]
 fn fresh_mounts_repeat_and_one_mount_sustains_uncached_work() {
     let (kernel, installed, h) = installed("sustained");
-    let helper = h.bind(1);
+    let helper = h.mount(1).token;
     let idle = h.engine(helper);
     // Frequent fresh mounts: each binds the complete root, serves it, and
     // drains fully before the next. No connection, lane or directory is reused.

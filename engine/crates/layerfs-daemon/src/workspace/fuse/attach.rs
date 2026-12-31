@@ -22,9 +22,43 @@ impl Service {
     /// namespace number. `target` replaces the mount home's folder with an
     /// adopted empty directory. `allow_other` (#1207) is
     /// refused before any effect where [`Self::allow_other_refusal`] says.
+    /// Checks mount options that this daemon cannot serve before binding.
+    pub(crate) fn precheck_mount_options(
+        &self,
+        options: &layerfs_protocol::daemon::MountOptions,
+    ) -> Option<Reply> {
+        if options.allow_other {
+            if let Some(message) = self.allow_other_refusal() {
+                return Some(Self::unsupported_mount(
+                    "attach:allow-other",
+                    &message,
+                    true,
+                ));
+            }
+        }
+        if options.writeback {
+            if self.export.is_some() {
+                return Some(Self::unsupported_mount(
+                    "attach:writeback",
+                    "the kernel writeback cache is a FUSE mount profile; the NFS route has none",
+                    true,
+                ));
+            }
+            if self.kernel.is_none() {
+                return Some(Self::unsupported_mount(
+                    "attach:writeback",
+                    "the kernel writeback cache requires FUSE kernel serving, which this daemon has not assembled",
+                    true,
+                ));
+            }
+        }
+        None
+    }
+
     pub(crate) fn attach(
         &self,
         token: WorkspaceToken,
+        binding: layerfs_history::BranchSnapshot,
         name: Option<&str>,
         (writeback, allow_other): (bool, bool),
         target: Option<&str>,
@@ -43,22 +77,17 @@ impl Service {
                 );
             }
             return crate::telemetry::phase(timing, "kernel.attach", || {
-                self.attach_export(export, token, (name, target))
+                self.attach_export(export, token, binding, (name, target))
             });
         }
         let Some(serving) = &self.kernel else {
-            if writeback {
-                return self.refuse_writeback(
-                    token,
-                    "the kernel writeback cache requires FUSE kernel serving, which this daemon has not assembled",
-                );
-            }
-            return Err(Failure::Rejected(
-                ControlCode::Invalid,
-                "kernel serving not assembled",
-            ));
+            return Ok(Success::reply(Reply::Mounted {
+                token,
+                binding,
+                ready: None,
+            }));
         };
-        self.attach_kernel(token, writeback, |workspace| {
+        self.attach_kernel(token, binding, writeback, |workspace| {
             crate::telemetry::phase(timing, "kernel.attach", || {
                 self.attach_admitted(
                     serving,

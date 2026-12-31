@@ -285,14 +285,12 @@ fn r5_1_the_actual_daemon_commits_a_change_by_external_bash_and_a_fresh_mount_is
     assert_eq!(hello.phase, DaemonPhase::ControlReady);
     let branch = f.project.branch.branch.id;
 
-    // Logical bind, then the kernel Attach.
-    let bound = layerfs_sandbox::internal::workspace(&mut control)
-        .bind(WorkspaceId::from_authority([150; 32]).unwrap(), branch)
+    // One combined Mount (bind + kernel Attach).
+    let mounted = layerfs_sandbox::internal::workspace(&mut control)
+        .mount(WorkspaceId::from_authority([150; 32]).unwrap(), branch)
         .unwrap();
+    let (bound, ready) = (mounted.bound, mounted.ready);
     assert_eq!(bound.binding.branch.head_commit, None);
-    let ready = layerfs_sandbox::internal::workspace(&mut control)
-        .attach(bound.token)
-        .unwrap();
     let guard = MountGuard(ready.directory.clone());
     // From the shared control tree, or else the daemon's own beside its
     // Overlay file, as in a Sandbox container.
@@ -397,9 +395,10 @@ fn r5_1_the_actual_daemon_commits_a_change_by_external_bash_and_a_fresh_mount_is
 
     // A fresh Workspace of the Branch selects the committed root; its mount
     // is the replay, and the kernel's own table agrees with the model.
-    let fresh = layerfs_sandbox::internal::workspace(&mut control)
-        .bind(WorkspaceId::from_authority([151; 32]).unwrap(), branch)
+    let mounted = layerfs_sandbox::internal::workspace(&mut control)
+        .mount(WorkspaceId::from_authority([151; 32]).unwrap(), branch)
         .unwrap();
+    let (fresh, again) = (mounted.bound, mounted.ready);
     assert_eq!(
         (
             fresh.binding.effective_root,
@@ -407,9 +406,6 @@ fn r5_1_the_actual_daemon_commits_a_change_by_external_bash_and_a_fresh_mount_is
         ),
         (record.root, Some(record.id))
     );
-    let again = layerfs_sandbox::internal::workspace(&mut control)
-        .attach(fresh.token)
-        .unwrap();
     let guard = MountGuard(again.directory.clone());
     assert_ne!(again.token, ready.token);
     let mount = Path::new(&again.directory);

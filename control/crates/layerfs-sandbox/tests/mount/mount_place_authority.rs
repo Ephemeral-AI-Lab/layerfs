@@ -71,7 +71,7 @@ fn a_daemon_mount_records_the_home_place_and_its_tombstone_settles_it() {
     // One real daemon mount over its authenticated control channel.
     let service = f.service.clone();
     let (channel, worker) = support::pair(move |connection| {
-        for _ in 0..2 {
+        for _ in 0..3 {
             drop(serve::serve_one(&service, connection, |_, _, _| unreachable!()).unwrap());
         }
     });
@@ -112,8 +112,11 @@ fn a_daemon_mount_records_the_home_place_and_its_tombstone_settles_it() {
         .is_empty());
 
     // The owner's own unmount after the settlement finds no row to release.
+    let ticket = layerfs_sandbox::internal::workspace(&mut client)
+        .revoke_for_unmount(bound.token)
+        .expect("revoke settled mount");
     layerfs_sandbox::internal::workspace(&mut client)
-        .release_unattached(bound.token)
+        .detach_revoked(bound.token, ticket)
         .expect("the settled mount closes");
     worker.join();
     f.cleanup();

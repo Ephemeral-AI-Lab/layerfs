@@ -97,9 +97,10 @@ fn bind(fixture: &Fixture, id: u8) -> WorkspaceToken {
                 &HistoryName::new(LANE).unwrap(),
             )),
             place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         })
         .unwrap();
-    let Reply::Bound { token, .. } = bound.reply else {
+    let Reply::Mounted { token, .. } = bound.reply else {
         panic!("unexpected mount reply: {:?}", bound.reply);
     };
     token
@@ -358,9 +359,7 @@ fn teardown_panic_clears_closing_and_allows_force_unmount() {
     let outcome = {
         let _guard = arm(FaultPoint::TeardownClose);
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            fixture
-                .service
-                .execute_control(&Request::ReleaseUnattached(token))
+            fixture.service.unmount(token)
         }))
     };
     assert!(outcome.is_err(), "expected injected panic in TeardownClose");
@@ -404,7 +403,7 @@ fn reclaim_step_panic_clears_poison_and_running_deletes_overlay_and_continues() 
     // Releasing the broken binding deletes its overlay.
     let unmounted_a = fixture
         .service
-        .execute_control(&Request::ReleaseUnattached(token_a))
+        .unmount(token_a)
         .expect("discarding unmount after reclaim step panic must succeed");
     assert_eq!(
         unmounted_a.reply,
@@ -429,7 +428,7 @@ fn reclaim_step_panic_clears_poison_and_running_deletes_overlay_and_continues() 
     }
     let unmounted_b = fixture
         .service
-        .execute_control(&Request::ReleaseUnattached(token_b))
+        .unmount(token_b)
         .expect("Workspace B unmount succeeds after TurnLoop panic");
     assert_eq!(
         unmounted_b.reply,
@@ -448,7 +447,7 @@ fn reclaim_step_panic_clears_poison_and_running_deletes_overlay_and_continues() 
     });
     let unmounted_c = fixture
         .service
-        .execute_control(&Request::ReleaseUnattached(token_c))
+        .unmount(token_c)
         .expect("Workspace C unmount succeeds");
     assert_eq!(
         unmounted_c.reply,
@@ -523,7 +522,7 @@ fn a_fold_stopped_by_a_panic_is_not_tried_again_by_a_commit() {
     drop(operation);
     let unmounted = fixture
         .service
-        .execute_control(&Request::ReleaseUnattached(token))
+        .unmount(token)
         .expect("a stopped Workspace is unmounted with its changes discarded");
     assert_eq!(
         unmounted.reply,
@@ -590,7 +589,7 @@ fn make_room_panic_preserves_state_lock_and_allows_unmount() {
     );
     let unmounted = fixture
         .service
-        .execute_control(&Request::ReleaseUnattached(token))
+        .unmount(token)
         .expect("unmount after make_room panic succeeds cleanly");
     assert_eq!(
         unmounted.reply,
@@ -645,17 +644,21 @@ fn nfs_definite_refusal_allows_only_a_fresh_ticket_to_retry_detach() {
             workspace: WorkspaceId::from_authority([8; 32]).unwrap(),
             target: layerfs_protocol::daemon::BindTarget::Id(branch),
             place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         })
         .unwrap();
-    let Reply::Bound { token, .. } = bound.reply else {
+    let Reply::Mounted {
+        token,
+        ready: Some(_),
+        ..
+    } = bound.reply
+    else {
         panic!("unexpected mount reply: {:?}", bound.reply);
     };
     let overlay = sdk
         .host
         .directory
         .join(format!("{}.sqlite", token.namespace));
-    let attached = service.execute_control(&Request::attach(token)).unwrap();
-    assert!(matches!(attached.reply, Reply::Ready(_)));
 
     let call = |request| service.execute_control(&request).map(|done| done.reply);
     assert_eq!(
@@ -735,16 +738,19 @@ fn nfs_call_panic_breaks_only_its_workspace() {
     );
     let call = |request| service.execute_control(&request).map(|done| done.reply);
     let serve = |id: u8| {
-        let Reply::Bound { token, .. } = call(Request::Mount {
+        let Reply::Mounted {
+            token,
+            ready: Some(ready),
+            ..
+        } = call(Request::Mount {
             workspace: WorkspaceId::from_authority([id; 32]).unwrap(),
             target: layerfs_protocol::daemon::BindTarget::Id(branch),
             place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         })
-        .unwrap() else {
-            panic!("bind failed");
-        };
-        let Reply::Ready(ready) = call(Request::attach(token)).unwrap() else {
-            panic!("attach failed");
+        .unwrap()
+        else {
+            panic!("mount failed");
         };
         let port = ready.receipt.mount_id;
         let logged = std::fs::read_to_string(&log).unwrap();
@@ -847,21 +853,31 @@ fn interrupted_attach_never_becomes_a_clean_unattached_binding() {
         &fixture.sdk.owner,
         Arc::new(ExportServing::start(config)),
     );
-    let token = bind(&fixture, 13);
     let call = |request| {
         fixture
             .service
             .execute_control(&request)
             .map(|done| done.reply)
     };
+    let workspace = WorkspaceId::from_authority([13; 32]).unwrap();
     let fault = arm(FaultPoint::AttachMount);
-    assert!(
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(Request::attach(
-            token
-        ))))
-        .is_err()
-    );
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        call(Request::Mount {
+            workspace,
+            target: layerfs_protocol::daemon::BindTarget::Id(BranchId::named(
+                LayerStackId::from_authority([23; 16]),
+                &HistoryName::new(LANE).unwrap(),
+            )),
+            place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
+        })
+    }))
+    .is_err());
     drop(fault);
+    let token = layerfs_protocol::daemon::WorkspaceToken {
+        workspace,
+        namespace: 1,
+    };
     let Reply::Status(status) = call(Request::Status(token)).unwrap() else {
         panic!("missing status")
     };
@@ -869,8 +885,6 @@ fn interrupted_attach_never_becomes_a_clean_unattached_binding() {
     let mount = status.kernel.unwrap();
     assert!(!mount.mounted);
     assert!(!mount.detached && mount.ready.is_none());
-    assert!(call(Request::attach(token)).is_err());
-    assert!(call(Request::ReleaseUnattached(token)).is_err());
     let refusal = call(Request::RevokeForUnmount(token)).unwrap_err().wire();
     assert_eq!(refusal.code, ControlCode::Unknown);
     assert_eq!(refusal.phase, "force:admission");

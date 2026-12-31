@@ -140,10 +140,7 @@ fn serve(stream: TcpStream, seen: &Sent) {
                 note("commit");
                 Reply::Refused(broken_refusal())
             }
-            Request::Attach { .. } => {
-                note("attach");
-                Reply::Refused(broken_refusal())
-            }
+
             Request::RevokeForUnmount(token) => {
                 note("revoke");
                 Reply::Revoked(token, 17)
@@ -261,12 +258,12 @@ fn mounted() -> (PathBuf, Sent) {
         runtime: None,
         daemon: None,
         workspaces: 4,
+        mount_protocol: layerfs_sandbox::record::MOUNT_PROTOCOL,
         identity: layerfs_sandbox::CommandIdentity {
             uid: 1000,
             gid: 1000,
         },
         controls: Controls::new(dial.open().unwrap(), dial),
-        mounts: Default::default(),
     });
     SANDBOXES
         .lock()
@@ -322,14 +319,14 @@ fn broken_workspace_refuses_commit_and_allows_unmount() {
     let commit_with_fix = send::broken_fix(commit_err, "s1:agent");
     assert_broken_refusal_with_fix(&commit_with_fix, "commit");
 
-    // 3. Attach refusal maps identically to Failed + workspace:broken + fix.
-    let attach_failure = OperationFailure {
-        request: Request::attach(token()),
+    // 3. Drain refusal maps identically to Failed + workspace:broken + fix.
+    let drain_failure = OperationFailure {
+        request: Request::Drain(token()),
         cause: OperationCause::Remote(broken_refusal()),
     };
-    let attach_refused = daemon_refusal(&attach_failure).expect("remote broken refusal");
-    let attach_with_fix = send::broken_fix(attach_refused, "s1:agent");
-    assert_broken_refusal_with_fix(&attach_with_fix, "attach");
+    let drain_refused = daemon_refusal(&drain_failure).expect("remote broken refusal");
+    let drain_with_fix = send::broken_fix(drain_refused, "s1:agent");
+    assert_broken_refusal_with_fix(&drain_with_fix, "drain");
 
     // 4. Subsequent reaches the daemon (not blocked by unmount_guard) and succeeds.
     let forced = dispatch::call(

@@ -80,8 +80,11 @@ fn status(
         .unwrap()
 }
 fn close(client: &mut Control, token: WorkspaceToken) {
+    let ticket = layerfs_sandbox::internal::workspace(client)
+        .revoke_for_unmount(token)
+        .unwrap();
     layerfs_sandbox::internal::workspace(client)
-        .release_unattached(token)
+        .detach_revoked(token, ticket)
         .unwrap();
 }
 
@@ -110,7 +113,7 @@ fn serve(
                     );
                 }
             }
-            let done = matches!(served.call.request, Request::ReleaseUnattached(token) if token.workspace == last)
+            let done = matches!(served.call.request, Request::DetachRevoked(token, _) if token.workspace == last)
                 && served.outcome.is_ok();
             drop(served);
             if done {
@@ -147,7 +150,7 @@ fn control_busy_keeps_the_channel_healthy_for_a_later_explicit_call() {
     assert_eq!(first_byte(&f.service, token), b"Q");
     committed(&mut client, token);
     close(&mut client, token);
-    assert_eq!(worker.join(), 5);
+    assert_eq!(worker.join(), 6);
     f.cleanup();
 }
 #[test]
@@ -288,7 +291,7 @@ fn another_channel_observes_running_commit_and_refuses_release_before_effect() {
     let local = f.owner.client().observe_state(route).unwrap();
     assert!(local.captured.is_some(), "{local:?}");
     assert!(
-        matches!(observer.call(Request::ReleaseUnattached(token)).unwrap(), Reply::Refused(value) if value.code == ControlCode::Busy)
+        matches!(observer.call(Request::Commit(layerfs_protocol::daemon::CommitControl { caller: None, token, force: false, message: None, expected: None }, None)).unwrap(), Reply::Refused(value) if value.code == ControlCode::Busy)
     );
     observing.join();
     send_release.send(()).unwrap();
@@ -388,6 +391,7 @@ fn a_store_unknown_before_publication_folds_back_and_admits_a_commit() {
             })
             .unwrap(),
         );
+        drop(serve::serve_one(&service, connection, |_, _, _| unreachable!()).unwrap());
         drop(serve::serve_one(&service, connection, |_, _, _| unreachable!()).unwrap());
         original
     });
@@ -509,10 +513,11 @@ fn product_control_commit_captures_the_frontier_releases_its_owners_and_is_then_
             workspace: identity(87),
             target: layerfs_protocol::daemon::BindTarget::Id(branch),
             place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         })
         .unwrap();
     let (token, bound) = match &success.reply {
-        Reply::Bound { token, binding } => (*token, binding.clone()),
+        Reply::Mounted { token, binding, .. } => (*token, binding.clone()),
         other => panic!("{other:?}"),
     };
     drop(success);
@@ -626,22 +631,19 @@ fn product_control_commit_captures_the_frontier_releases_its_owners_and_is_then_
             workspace: identity(88),
             target: layerfs_protocol::daemon::BindTarget::Id(branch),
             place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         })
         .unwrap()
         .reply
     {
-        Reply::Bound { token, binding } => {
+        Reply::Mounted { token, binding, .. } => {
             assert_eq!(binding.effective_root, record.root);
             token
         }
         other => panic!("{other:?}"),
     };
-    f.service
-        .execute_control(&Request::ReleaseUnattached(other))
-        .unwrap();
-    f.service
-        .execute_control(&Request::ReleaseUnattached(token))
-        .unwrap();
+    f.service.unmount(other).unwrap();
+    f.service.unmount(token).unwrap();
     f.cleanup();
 }
 #[test]

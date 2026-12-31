@@ -263,9 +263,10 @@ fn mounted_writes(
                 &HistoryName::new(LANE).unwrap(),
             )),
             place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         })
         .unwrap();
-    let Reply::Bound { token, .. } = bound.reply else {
+    let Reply::Mounted { token, .. } = bound.reply else {
         panic!("binding: {:?}", bound.reply);
     };
     let operation = fixture.service.operation(token).unwrap();
@@ -400,10 +401,7 @@ fn commit_held(
             ms: start.elapsed().as_secs_f64() * 1000.0,
         }
     });
-    fixture
-        .service
-        .execute_control(&Request::ReleaseUnattached(token))
-        .unwrap();
+    fixture.service.unmount(token).unwrap();
     held
 }
 
@@ -428,10 +426,7 @@ fn commit_plain(fixture: &Fixture, token: layerfs_protocol::daemon::WorkspaceTok
         reply,
         ms: start.elapsed().as_secs_f64() * 1000.0,
     };
-    fixture
-        .service
-        .execute_control(&Request::ReleaseUnattached(token))
-        .unwrap();
+    fixture.service.unmount(token).unwrap();
     held
 }
 
@@ -792,9 +787,6 @@ fn a_text_past_the_lane_bound_is_refused_and_the_next_commit_merges_it() {
     assert!(published(&second), "{second:?}");
     assert_eq!(line(1), "LINE 000001 ");
     assert_eq!(line(17_000), "LINE 017000 ");
-    fixture
-        .service
-        .execute_control(&Request::ReleaseUnattached(token))
-        .unwrap();
+    fixture.service.unmount(token).unwrap();
     fixture.sdk.cleanup();
 }

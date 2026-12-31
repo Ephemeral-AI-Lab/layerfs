@@ -273,7 +273,7 @@ fn held_reference(name: &'static str, label: &str, mode: &str) {
     let service = &rig.harness.service;
     let generation = mounted::doctor_generation(service).expect("the doctor's generation");
     assert!(matches!(
-        service.execute_control(&Request::ReleaseUnattached(token)),
+        service.unmount(token),
         Err(Failure::Kernel(error)) if error.code == ControlCode::Busy
     ));
     assert!(matches!(
@@ -552,7 +552,7 @@ fn still_mounted_marks_aborted_session_broken_and_allows_force_retry() {
     assert!(matches!(
         harness
             .service
-            .execute_control(&Request::ReleaseUnattached(token)),
+            .unmount(token),
         Err(Failure::Kernel(error)) if error.code == ControlCode::Busy
     ));
     assert!(mount_entry(&ready.directory).is_some());

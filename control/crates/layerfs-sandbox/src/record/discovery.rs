@@ -10,11 +10,11 @@
 use crate::backend::select::NAMESPACES;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::backend::select::{LOCAL, NATIVE};
-use crate::lifecycle::registry::{Mount, SandboxState};
+use crate::lifecycle::registry::SandboxState;
 use crate::record::reopen::gone;
 use crate::record::{DaemonRecord, Local, SandboxRecord, WorkspaceRecord};
 use crate::route::machine::Host;
-use crate::{internal::workspace, BoundWorkspace, MountedWorkspace};
+use crate::{internal::workspace, MountedWorkspace};
 use crate::{CommandIdentity, Daemon, Sandbox};
 use layerfs_home::disk::{paths, read_record, write_entity};
 use layerfs_home::reply::outcome::{failed, refused};
@@ -268,7 +268,8 @@ pub fn save_daemon(
         labels: record.labels,
         network: None,
     })
-    .of_store(&state.store, state.workspaces);
+    .of_store(&state.store, state.workspaces)
+    .with_mount_protocol(state.mount_protocol);
     let _sandbox = crate::record::lock_in(&state.directory, &state.id)?;
     write_entity(&folder.join("record.json"), &value.to_record())
 }
@@ -320,17 +321,33 @@ pub fn route(runtime: &Sandbox) -> &'static str {
 /// Reopens the environment of the Sandbox a call names from its record,
 /// observed running once.
 pub fn reopen_environment(host: &Host) -> Result<Sandbox> {
-    let id = host.sandbox()?;
     let directory = sandbox_dir(host)?;
-    let Some(value) = started(&directory)? else {
-        return Err(refused(
-            "NoSuchSandbox",
-            format!("no Sandbox {id} runs on this machine"),
-        ));
+    reopen_environment_with(host, &directory, None)
+}
+
+pub(crate) fn reopen_environment_with(
+    host: &Host,
+    directory: &Path,
+    saved: Option<&DaemonRecord>,
+) -> Result<Sandbox> {
+    let id = host.sandbox()?;
+    let owned;
+    let value = match saved {
+        Some(value) => value,
+        None => {
+            let Some(loaded) = started(directory)? else {
+                return Err(refused(
+                    "NoSuchSandbox",
+                    format!("no Sandbox {id} runs on this machine"),
+                ));
+            };
+            private(directory, true)?;
+            owned = loaded;
+            &owned
+        }
     };
-    private(&directory, true)?;
     let container = layerfs_home::reply::values::required(value.container(), "container")?;
-    crate::record::reopen::recorded(host, id, &value)?
+    crate::record::reopen::recorded(host, id, value)?
         .reopen()
         .map(|runtime| *runtime)
         .map_err(|failure| {
@@ -405,7 +422,8 @@ pub(crate) fn open_recorded(
             format!("Sandbox {id}'s daemon of Store {store} has no keys"),
         )
     })?;
-    let runtime = crate::lifecycle::registry::environment(host)?;
+    let runtime =
+        crate::lifecycle::registry::environment_with(host, &directory, Some(environment))?;
     let daemon = owner.reopen().map_err(|failure| {
         if failure.container_stopped() {
             gone(id, container, true)
@@ -433,13 +451,10 @@ pub(crate) fn open_recorded(
         workspaces: value
             .workspaces()
             .unwrap_or(crate::lifecycle::serve::WORKSPACES),
+        mount_protocol: value.mount_protocol().unwrap_or(1),
         identity: recorded_identity(value),
         controls: crate::route::daemon::channel::pool::Controls::new(control, dial),
-        mounts: Default::default(),
     });
-    if let Some(wait) = wait {
-        refresh_within(&state, wait)?;
-    }
     Ok(state)
 }
 /// The command identity a Sandbox record names: a native Sandbox's is the
@@ -451,81 +466,50 @@ fn recorded_identity(value: &DaemonRecord) -> CommandIdentity {
         _ => CommandIdentity { uid: 501, gid: 20 },
     }
 }
-/// Refresh shared executor/mount metadata without repeating an operation.
-pub fn refresh(state: &SandboxState) -> Result<BTreeMap<String, EntryPresence>> {
-    refresh_within(state, crate::route::daemon::channel::pool::ADMISSION_WAIT)
-}
-
-pub fn refresh_within(
+/// Probes which recorded Workspaces of `state.store` the daemon still owns,
+/// bounded by `wait` (used by non-forced `sandbox close` only).
+pub fn present_within(
     state: &SandboxState,
     wait: std::time::Duration,
 ) -> Result<BTreeMap<String, EntryPresence>> {
     let deadline = std::time::Instant::now() + wait;
-    let mut mounts = std::collections::BTreeMap::new();
     let mut presence = BTreeMap::new();
     for (file, value) in workspaces(&state.directory)? {
         if value.store() != Some(state.store.as_str()) {
             continue;
         }
         let path = layerfs_home::reply::values::required(value.path(), "path")?.to_owned();
-        let token = token_of(&value)?;
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        let status = match workspace(&mut *state.controls.lend_within(remaining)?).status(token) {
-            Ok(status) => status,
-            // The daemon no longer owns this entry. It is the one fact a
-            // terminal call may act on (#538); the owner removes the record.
+        if value.namespace().is_none() {
+            let wsid = layerfs_home::reply::values::required(value.id(), "id")?;
+            let state_now = match resolve_pending_mount(state, wsid, remaining)? {
+                PendingMount::Absent => EntryPresence::Missing,
+                PendingMount::Binding | PendingMount::Bound(_) => EntryPresence::Present,
+            };
+            presence.insert(path, state_now);
+            continue;
+        }
+        let token = token_of(&value)?;
+        match workspace(&mut *state.controls.lend_within(remaining)?).status(token) {
+            Ok(_) => {}
             Err(failure) if absent(&failure) => {
                 presence.insert(path, EntryPresence::Missing);
                 continue;
             }
-            // its refusal, never the raw failure (an unreadable answer
-            // from a daemon of another build is a public refusal with a fix)
             Err(failure) => return Err(crate::route::daemon::refusal::failure(failure)),
         };
-        // A record removed while the probe ran names a Workspace this daemon
-        // no longer owns, whatever its answer was.
         if !file.exists() {
             presence.insert(path, EntryPresence::Missing);
             continue;
         }
-        presence.insert(path.clone(), EntryPresence::Present);
-        // A Ready receipt is the mount table's entry; `Unattached` (and any
-        // other phase without one) is still an entry the daemon owns, so it
-        // is `Present` without being dialable from the mount table.
-        let Some(ready) = status.kernel.and_then(|k| k.ready) else {
-            continue;
-        };
-        if ready.directory != path {
-            return Err(refused("StaleSandbox", "mount path mismatch"));
-        }
-        mounts.insert(
-            path,
-            Mount {
-                workspace: MountedWorkspace {
-                    bound: BoundWorkspace {
-                        token,
-                        binding: status.binding,
-                    },
-                    ready,
-                },
-                branch: layerfs_home::reply::values::required(value.branch(), "branch")?.to_owned(),
-            },
-        );
+        presence.insert(path, EntryPresence::Present);
     }
-    *layerfs_home::lock::mutex::lock(&state.mounts)? = mounts;
     Ok(presence)
 }
-/// The Workspace record in Sandbox folder `directory` whose path or name
-/// is `path` (a name when it is not absolute), if any.
-pub fn workspace_at(directory: &Path, path: &str) -> Result<Option<WorkspaceRecord>> {
-    let named = !path.starts_with('/');
-    Ok((workspaces(directory)?.into_iter())
-        .map(|(_, record)| record)
-        .find(|record| match named {
-            true => record.name() == Some(path),
-            false => record.path() == Some(path),
-        }))
-}
+pub use super::lookup::{
+    count_store_candidates, discovery_counts, find_workspace_by_field, find_workspace_by_name,
+    mount_inventory, reset_discovery_counts, workspace_at, workspace_by_id, MountInventory,
+};
 
 /// The token of the Workspace record at `path` in this daemon's Store: the
 /// dial token for an entry whose status is `Present` without a `ready`
@@ -681,7 +665,7 @@ pub(crate) fn forget_settled(
     let Some(wsid) = record.id() else {
         return Ok(());
     };
-    crate::exec::settle::cancel_all(directory, sandbox, Some(wsid))
+    crate::exec::settle::close_workspace_default(directory, sandbox, wsid)
 }
 /// Detach a lost mount in the host or the Sandbox's own mount namespace
 /// after settling its commands, as `reclaim_daemon` does.
@@ -712,7 +696,7 @@ fn clear_point(
 /// `workspace/<id>/` with any command record left in it, then the record
 /// itself, last, so a failure leaves it to be forgotten again. Under the
 /// Sandbox lock, which the caller holds.
-pub(crate) fn forget_records(json: &Path) -> Result<()> {
+pub fn forget_records(json: &Path) -> Result<()> {
     crate::record::unmount_guard::in_flight(json)?;
     let gone = |result: std::io::Result<()>| match result {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(failed(error)),
@@ -768,9 +752,7 @@ pub(crate) fn used_since(records: &[(PathBuf, WorkspaceRecord)], record: &Worksp
         .any(|(_, other)| other.path() == record.path() && other.created() > record.created())
 }
 /// A Workspace record's token: its id (64 hex digits) and namespace.
-pub(crate) fn token_of(
-    value: &WorkspaceRecord,
-) -> Result<layerfs_protocol::daemon::WorkspaceToken> {
+pub fn token_of(value: &WorkspaceRecord) -> Result<layerfs_protocol::daemon::WorkspaceToken> {
     let id = layerfs_home::reply::values::required(value.id(), "id")?;
     let bytes: Vec<u8> = (0..id.len())
         .step_by(2)
@@ -841,14 +823,141 @@ pub fn save_workspace(
     name: Option<&str>,
     caller: Option<&str>,
 ) -> Result<()> {
-    save_binding(
-        state,
-        mount.bound.token,
-        (project, branch),
-        &mount.ready.directory,
+    let token = mount.bound.token;
+    let id = layerfs_protocol::sdk::hex(&token.workspace.to_bytes());
+    let base_layer = layerfs_protocol::sdk::hex(mount.bound.binding.branch.base_layer.as_slice());
+    let record = WorkspaceRecord::mounted_by(
+        id,
         name,
+        (project, &state.store),
+        (branch, &mount.ready.directory),
+        token.namespace,
         caller,
     )
+    .with_mount_facts(base_layer, mount.writeback());
+    let _sandbox = crate::record::lock_in(&state.directory, &state.id)?;
+    record.write_for(
+        &workspace_file(state, token),
+        &state.controls.dial().instance,
+    )
+}
+
+/// Writes a pending Workspace record (`workspace/<id>.json`) before sending
+/// `Request::Mount`, under the short Sandbox record lock. If the mount answer
+/// is lost (`Unknown`), `workspace unmount` finds this record and resolves its
+/// daemon namespace via `resolve_pending_mount`.
+pub fn save_pending_workspace(
+    state: &SandboxState,
+    id: layerfs_history::WorkspaceId,
+    (project, branch): (&str, &str),
+    path: &str,
+    name: Option<&str>,
+    writeback: bool,
+    caller: Option<&str>,
+) -> Result<PathBuf> {
+    let hex = layerfs_protocol::sdk::hex(&id.to_bytes());
+    let file = state
+        .directory
+        .join("workspace")
+        .join(format!("{hex}.json"));
+    let record = WorkspaceRecord::pending_by(
+        hex,
+        name,
+        (project, &state.store),
+        (branch, path),
+        writeback,
+        caller,
+    );
+    let _sandbox = crate::record::lock_in(&state.directory, &state.id)?;
+    record.write_for(&file, &state.controls.dial().instance)?;
+    Ok(file)
+}
+
+/// Removes a pending Workspace record after a definite mount refusal proved
+/// nothing remained mounted or bound in the daemon.
+pub fn remove_pending_workspace(
+    state: &SandboxState,
+    id: layerfs_history::WorkspaceId,
+) -> Result<()> {
+    let hex = layerfs_protocol::sdk::hex(&id.to_bytes());
+    let file = state
+        .directory
+        .join("workspace")
+        .join(format!("{hex}.json"));
+    let _sandbox = crate::record::lock_in(&state.directory, &state.id)?;
+    forget_records(&file)
+}
+
+/// What the daemon's registry reports for a pending Workspace record whose
+/// mount answer was lost.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PendingMount {
+    /// Still binding inside the daemon; unmount refuses Busy.
+    Binding,
+    /// Bound (or mounted/revoked/broken) with this exact daemon namespace.
+    Bound(i64),
+    /// Not present in the daemon (never arrived, or rolled back cleanly).
+    Absent,
+}
+
+/// Looks up a pending Workspace record (`namespace == None`) in its daemon's
+/// registry on the reserved recovery connection so `workspace unmount` can
+/// detach and clear it after a lost mount answer.
+pub fn resolve_pending_mount(
+    state: &SandboxState,
+    wsid: &str,
+    wait: std::time::Duration,
+) -> Result<PendingMount> {
+    let args = SdkValue::map([("workspace", SdkValue::text(wsid))]);
+    let value = state
+        .controls
+        .dial()
+        .recovery(wait, |control| {
+            crate::route::daemon::channel::operator::call(
+                control,
+                crate::route::daemon::channel::operator::HELD,
+                args,
+            )
+        })?
+        .map_err(crate::route::daemon::refusal::sdk_error)?;
+    let Some(SdkValue::List(rows)) = value.get("workspaces") else {
+        return Ok(PendingMount::Absent);
+    };
+    let Some(row) = rows
+        .iter()
+        .find(|row| row.get_text("workspace") == Some(wsid))
+    else {
+        return Ok(PendingMount::Absent);
+    };
+    if row.get_text("activity") == Some("binding") {
+        return Ok(PendingMount::Binding);
+    }
+    match row.get_int("namespace") {
+        Some(ns) => Ok(PendingMount::Bound(ns)),
+        None => Ok(PendingMount::Binding),
+    }
+}
+
+/// Returns the matching Workspace record (file and parsed record) for `path`
+/// in `state`'s Sandbox belonging to `state.store`, including a pending mount
+/// record whose `namespace` is not yet set.
+pub fn workspace_record(
+    state: &SandboxState,
+    path: &str,
+) -> Result<Option<(PathBuf, WorkspaceRecord)>> {
+    let store = state.store.as_str();
+    if layerfs_home::names::is_workspace_id(path) {
+        return Ok(workspace_by_id(&state.directory, path)?
+            .filter(|(_, record)| record.store() == Some(store)));
+    }
+    if path.starts_with('/') {
+        return find_workspace_by_field(&state.directory, "path", path, |record| {
+            record.store() == Some(store) && record.path() == Some(path)
+        });
+    }
+    find_workspace_by_field(&state.directory, "name", path, |record| {
+        record.store() == Some(store) && record.name() == Some(path)
+    })
 }
 
 /// Preserve the exact generation for explicit cleanup, even when a failed

@@ -12,7 +12,6 @@
 //! place of the path, [`by_name`]).
 use super::values;
 use layerfs_history::{BranchId, CommitId, WorkspaceId};
-use layerfs_home::lock::mutex::lock;
 use layerfs_home::names::WorkspaceName;
 use layerfs_home::record::token::random;
 use layerfs_home::reply::outcome::shell_word;
@@ -22,7 +21,7 @@ use layerfs_protocol::daemon::CommitControl;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::internal::workspace;
 use layerfs_sandbox::lifecycle::mount_intents::Bound;
-use layerfs_sandbox::lifecycle::registry::{sandbox, Mount};
+use layerfs_sandbox::lifecycle::registry::sandbox;
 use layerfs_sandbox::lifecycle::serve::WORKSPACES;
 use layerfs_sandbox::record::{DaemonRecord, WorkspaceRecord};
 use layerfs_sandbox::route::daemon::refusal;
@@ -56,6 +55,44 @@ pub fn on_workspace(host: &Host, record: Option<&WorkspaceRecord>) -> Result<Hos
         ),
         None => Ok(host.clone()),
     }
+}
+
+/// [`on_workspace`] for operations that talk only to the Workspace's own
+/// daemon and never open a Store up front (`exec`, `cancel`, `commit`,
+/// `status`).
+pub fn on_workspace_daemon(host: &Host, record: Option<&WorkspaceRecord>) -> Host {
+    match record {
+        Some(record) => host.select_daemon(
+            record.store().unwrap_or(&host.store),
+            record.project().unwrap_or_default(),
+        ),
+        None => host.clone(),
+    }
+}
+
+/// Opens the Store arguments for `host`'s own Store on demand (used by `status`
+/// to read the Branch head, and by `commit --expected <prefix>` to resolve a
+/// short prefix). On a local host, resolves a PostgreSQL Store's URL only for
+/// this Store. Returns `Err` when the Store record or URL cannot be resolved.
+fn own_store_open(host: &Host) -> Result<layerfs_store::admin::open::args::OpenArgs, SdkRefusal> {
+    let mut selected = if host.store_record.is_some() && host.store_path.is_some() {
+        host.clone()
+    } else {
+        host.load_store(&host.store, &host.project)?
+    };
+    if selected.postgresql.is_none() {
+        if let Some(record) = selected.store_record.as_ref() {
+            if matches!(record.kind(), Ok(layerfs_protocol::StoreKind::Postgresql)) {
+                let (pg, _) = layerfs_sandbox::route::machine::send::reached(
+                    &selected.home,
+                    layerfs_home::names::HOST_MACHINE,
+                    record,
+                )?;
+                selected.postgresql = Some(pg);
+            }
+        }
+    }
+    Ok(selected.open_args())
 }
 
 /// A refusal of a mount after its placement: its detail says a daemon of
@@ -147,17 +184,36 @@ pub fn mount(
     let Some(saved) = layerfs_sandbox::record::discovery::started(&directory)? else {
         return Err(missing());
     };
+    // Single-pass inventory under the Sandbox guard: checks name collision,
+    // collects candidate records for this Store, and notes any `.release` /
+    // `.unmount` sidecars so happy-path mounts do 1 read_dir and 0 JSON parses.
+    let name_str = name.as_ref().map(WorkspaceName::as_str);
+    let mut inventory =
+        layerfs_sandbox::record::discovery::mount_inventory(&directory, name_str, &host.store)?;
     // a name held by a Workspace whose daemon is definitively gone is freed
     // first: that daemon's Workspaces are closed as placement closes them
     // (one-root §3.4a), so the same name mounts again
-    if let Some(name) = name.as_ref() {
-        let _ = reclaim_if_gone(host, &directory, |record| {
-            record.name() == Some(name.as_str())
-        })?;
+    if let Some(colliding_store) = inventory.name_collision.as_ref() {
+        if let Some(store) = colliding_store.as_deref() {
+            if reclaim_store_if_gone(host, &directory, store)?.is_some() {
+                inventory = layerfs_sandbox::record::discovery::mount_inventory(
+                    &directory,
+                    name_str,
+                    &host.store,
+                )?;
+            }
+        }
     }
-    let workspaces_now = layerfs_sandbox::record::discovery::workspaces(&directory)?;
-    // checked again under the guard, where it holds
-    free(sandbox, &workspaces_now, name.as_ref())?;
+    if inventory.name_collision.is_some() {
+        if let Some(name) = name.as_ref() {
+            return Err(layerfs_home::reply::outcome::refused(
+                "Exists",
+                format!(
+                    "Sandbox {sandbox} already has a Workspace named {name}: pick another name, or unmount `{sandbox}:{name}` first"
+                ),
+            ));
+        }
+    }
     let k = workspaces.unwrap_or(WORKSPACES);
     let (state, fresh) =
         layerfs_sandbox::route::place::place(host, k, force).map_err(|refusal| {
@@ -166,15 +222,19 @@ pub fn mount(
                 _ => refusal,
             }
         })?;
-    layerfs_sandbox::record::unmount_guard::prune(&state).map_err(placed)?;
+    if inventory.has_retired || fresh {
+        layerfs_sandbox::record::unmount_guard::prune(&state).map_err(placed)?;
+    }
     // a daemon started here ended the one before with its Workspaces
-    let workspaces_now = match fresh {
-        true => layerfs_sandbox::record::discovery::workspaces(&directory)?,
-        false => workspaces_now,
-    };
-    let held = (workspaces_now.iter())
-        .filter(|(_, record)| record.store() == Some(state.store.as_str()))
-        .count();
+    if fresh {
+        inventory =
+            layerfs_sandbox::record::discovery::mount_inventory(&directory, None, &state.store)?;
+    }
+    let held = layerfs_sandbox::record::discovery::count_store_candidates(
+        &inventory.store_candidates,
+        &state.store,
+        state.workspaces as usize,
+    );
     if held >= state.workspaces as usize && layerfs_sandbox::record::built_ins::is_host(sandbox) {
         let (k, machine) = (state.workspaces, layerfs_home::names::HOST_MACHINE);
         let refusal = layerfs_home::reply::outcome::refused(
@@ -206,17 +266,70 @@ pub fn mount(
         );
         return Err(placed(layerfs_home::reply::outcome::with_fix(refusal, fix)));
     }
+    if state.mount_protocol < layerfs_sandbox::record::MOUNT_PROTOCOL {
+        return Err(layerfs_sandbox::route::place::older_daemon(
+            &directory,
+            &state.store,
+        ));
+    }
     let project = host.project.as_str();
     let id = WorkspaceId::from_authority(random()?).map_err(failed)?;
+    let wsid_hex = layerfs_protocol::sdk::hex(&id.to_bytes());
+    let expected_path = target.map(str::to_owned).unwrap_or_else(|| {
+        use layerfs_sandbox::backend::select::{runtime_name, NAMESPACES};
+        let home_mounts = if runtime_name(&saved) == NAMESPACES {
+            std::path::PathBuf::from(layerfs_sandbox::SANDBOX_MOUNTS)
+        } else {
+            directory.join("workspaces")
+        };
+        home_mounts
+            .join(
+                name.as_ref()
+                    .map_or(wsid_hex.as_str(), WorkspaceName::as_str),
+            )
+            .to_string_lossy()
+            .into_owned()
+    });
+    // Write the Workspace record BEFORE sending Request::Mount so a lost
+    // answer still leaves a record `workspace unmount` can find and clear.
+    layerfs_sandbox::record::discovery::save_pending_workspace(
+        &state,
+        id,
+        (project, branch),
+        &expected_path,
+        name.as_ref().map(WorkspaceName::as_str),
+        writeback,
+        caller,
+    )
+    .map_err(placed)?;
     let mounted = {
-        let mut control = state.controls.lend().map_err(placed)?;
+        let mut control = match state.controls.lend() {
+            Ok(control) => control,
+            Err(error) => {
+                let _ = layerfs_sandbox::record::discovery::remove_pending_workspace(&state, id);
+                return Err(placed(error));
+            }
+        };
         // The place the mount records, from the records under the same home
         // the Store uses: this Sandbox's machine and generation and that
         // machine's current incarnation. The daemon that binds the mount
         // registers them beside its Workspace, so a later machine
         // incarnation or the Sandbox tombstone can prove the mount dead.
-        let home = layerfs_store::data::project::record::discovery::home_of(Some(&host.home))?;
-        let place = layerfs_sandbox::record::mount_place(&home, &directory, sandbox)?;
+        let home = match layerfs_store::data::project::record::discovery::home_of(Some(&host.home))
+        {
+            Ok(home) => home,
+            Err(error) => {
+                let _ = layerfs_sandbox::record::discovery::remove_pending_workspace(&state, id);
+                return Err(error);
+            }
+        };
+        let place = match layerfs_sandbox::record::mount_place(&home, &directory, sandbox) {
+            Ok(place) => place,
+            Err(error) => {
+                let _ = layerfs_sandbox::record::discovery::remove_pending_workspace(&state, id);
+                return Err(error);
+            }
+        };
         let mut api = workspace(&mut control)
             .placed(place)
             .with_writeback(writeback)
@@ -229,42 +342,10 @@ pub fn mount(
         )
         .map_err(|failure| {
             let place = (sandbox, host.store.as_str());
-            let stopped = match (&failure.bound, &failure.failure.cause) {
-                (Some(bound), OperationCause::Remote(error))
-                    if error.phase == "unmount:still_mounted" =>
-                {
-                    Some(bound.token)
-                }
-                _ => None,
-            };
-            let mut error = super::mount_failure::finish_mount_failure(&mut api, place, failure);
-            if let Some(token) = stopped {
-                use layerfs_sandbox::backend::select::{runtime_name, NAMESPACES};
-                use layerfs_sandbox::record::discovery;
-                // Preserve the binding. The daemon decides detach eligibility.
-                let home = if runtime_name(&saved) == NAMESPACES {
-                    std::path::PathBuf::from(layerfs_sandbox::SANDBOX_MOUNTS)
-                } else {
-                    directory.join("workspaces")
-                };
-                let name = name.as_ref().map(WorkspaceName::as_str);
-                let point =
-                    home.join(name.map_or_else(|| token.namespace.to_string(), str::to_owned));
-                let Some(path) = target.or_else(|| point.to_str()) else {
-                    return error;
-                };
-                error.detail = layerfs_home::disk::with_field(
-                    error.detail,
-                    "phase",
-                    SdkValue::text("unmount:still_mounted"),
-                );
-                if let Err(record) =
-                    discovery::save_binding(&state, token, (project, branch), path, name, caller)
-                {
-                    error
-                        .message
-                        .push_str(&format!("; cleanup record failed: {}", record.message));
-                }
+            let clean = super::mount_failure::is_definite_clean_failure(&failure);
+            let error = super::mount_failure::finish_mount_failure(place, &wsid_hex, failure);
+            if clean {
+                let _ = layerfs_sandbox::record::discovery::remove_pending_workspace(&state, id);
             }
             error
         })
@@ -303,13 +384,6 @@ pub fn mount(
         caller,
     )
     .map_err(placed)?;
-    lock(&state.mounts)?.insert(
-        mounted.ready.directory.clone(),
-        Mount {
-            workspace: mounted,
-            branch: branch.to_owned(),
-        },
-    );
     Ok(value)
 }
 
@@ -323,45 +397,19 @@ pub use super::mount_failure::still_bound;
 /// handed mount intents when it did. Any process not proven gone is left as it
 /// is. Under the Sandbox folder's guard, which
 /// the caller holds.
-fn reclaim_if_gone(
+fn reclaim_store_if_gone(
     host: &Host,
     directory: &std::path::Path,
-    matches: impl Fn(&WorkspaceRecord) -> bool,
+    store: &str,
 ) -> Result<Option<(String, Vec<Bound>)>, SdkRefusal> {
     use layerfs_sandbox::route::place::ProcessState;
-    let records = layerfs_sandbox::record::discovery::workspaces(directory)?;
-    let store = (records.iter())
-        .find(|(_, record)| matches(record))
-        .and_then(|(_, record)| record.store().map(str::to_owned));
-    let Some(store) = store else {
-        return Ok(None);
-    };
-    match layerfs_sandbox::route::place::look(directory, &store)?.0 {
+    match layerfs_sandbox::route::place::look(directory, store)?.0 {
         Some(ProcessState::Gone) => {
-            let handed = layerfs_sandbox::lifecycle::serve::reclaim_daemon_handed(host, &store)?;
-            Ok(Some((store, handed)))
+            let handed = layerfs_sandbox::lifecycle::serve::reclaim_daemon_handed(host, store)?;
+            Ok(Some((store.to_owned(), handed)))
         }
         _ => Ok(None),
     }
-}
-
-/// Refused `Exists` when one of Sandbox `sandbox`'s Workspace records
-/// carries `name` (#536 C3).
-fn free(
-    sandbox: &str,
-    records: &[(std::path::PathBuf, WorkspaceRecord)],
-    name: Option<&WorkspaceName>,
-) -> Result<(), SdkRefusal> {
-    let Some(name) = name else {
-        return Ok(());
-    };
-    if (records.iter()).any(|(_, record)| record.name() == Some(name.as_str())) {
-        return Err(layerfs_home::reply::outcome::refused(
-            "Exists",
-            format!("Sandbox {sandbox} already has a Workspace named {name}: pick another name, or unmount `{sandbox}:{name}` first"),
-        ));
-    }
-    Ok(())
 }
 
 /// The Workspace `path` names, by its name when it is not absolute (the
@@ -389,11 +437,12 @@ pub fn recorded(host: &Host, path: &str) -> Result<(String, Option<WorkspaceReco
         true => WorkspaceName::listed(path.to_owned()),
         false => WorkspaceName::parse(path)?,
     };
-    let records = layerfs_sandbox::record::discovery::workspaces(&directory)?;
-    let found = records.into_iter().find(|(_, record)| match id {
-        true => record.id() == Some(name.as_str()),
-        false => record.name() == Some(name.as_str()),
-    });
+    let found = match id {
+        true => layerfs_sandbox::record::discovery::workspace_by_id(&directory, name.as_str())?,
+        false => {
+            layerfs_sandbox::record::discovery::find_workspace_by_name(&directory, name.as_str())?
+        }
+    };
     let Some((_, record)) = found else {
         let sandbox = host.sandbox.as_deref().unwrap_or("");
         return Err(layerfs_home::reply::outcome::refused(
@@ -421,8 +470,21 @@ fn platform_of(record: &DaemonRecord) -> SdkValue {
 /// from one bounded overlay read ([`changed`]), and the Branch head from
 /// one newest-first History read in this process.
 pub fn status(host: &Host, path: Option<&str>, listing: Listing<'_>) -> Outcome {
-    let open = host.open_args();
-    status_with(host, (path, listing), &mut |branch, _| {
+    status_recorded(host, path, None, listing)
+}
+
+/// [`status`] with the already-read Workspace record, avoiding a second scan.
+/// Reads the Branch head from the Workspace's own Store only, in one trip;
+/// if that Store cannot be read, returns the local daemon status with
+/// `headMovedSinceMount: null` (`branch_moved: null`).
+pub fn status_recorded(
+    host: &Host,
+    path: Option<&str>,
+    record: Option<&WorkspaceRecord>,
+    listing: Listing<'_>,
+) -> Outcome {
+    status_with_record(host, (path, record, listing), &mut |branch, _| {
+        let open = own_store_open(host).ok()?;
         layerfs_store::data::branch::head(&open, branch).ok()
     })
 }
@@ -469,22 +531,97 @@ pub fn status_with(
     (path, listing): (Option<&str>, Listing<'_>),
     head_of: &mut HeadOf<'_>,
 ) -> Outcome {
+    status_with_record(host, (path, None, listing), head_of)
+}
+
+fn status_with_record(
+    host: &Host,
+    (path, record, listing): (Option<&str>, Option<&WorkspaceRecord>, Listing<'_>),
+    head_of: &mut HeadOf<'_>,
+) -> Outcome {
     let state = sandbox(host)?;
-    let mounted = state.workspace(required(path, "path")?)?;
+    let path = required(path, "path")?;
+    let owned_record;
+    let record = match record {
+        Some(record) => Some(record),
+        None => {
+            owned_record =
+                layerfs_sandbox::record::discovery::workspace_at(&state.directory, path)?;
+            owned_record.as_ref()
+        }
+    };
+    let token = match record {
+        Some(record) => state.token_of_record(record)?,
+        None => state.token(path)?,
+    };
+    let holds_writes = record
+        .and_then(WorkspaceRecord::writeback)
+        .map(|wb| wb || cfg!(target_os = "macos"));
     let mut control = state.controls.lend()?;
     // a writeback Workspace (its Ready receipt's bit 16) and one served over
     // NFS are drained first,
     // so its changes are what a Commit would take; a refused drain is shown
     // as `drain`, not the call's refusal
     let observed = workspace(&mut control)
-        .observe(&mounted)
-        .map_err(refusal::failure)?;
+        .observe_token(token, holds_writes)
+        .map_err(|failure| {
+            if matches!(
+                &failure.cause,
+                OperationCause::Remote(r)
+                    if r.code == layerfs_protocol::daemon::ControlCode::Missing
+            ) {
+                layerfs_home::reply::outcome::refused(
+                    "NotMounted",
+                    format!("{}:{path} is not mounted", state.id),
+                )
+            } else {
+                refusal::failure(failure)
+            }
+        })?;
     let status = observed.status;
-    let changes = changed(&mut control, required(path, "path")?, listing)?;
+    // When Status already proved the Workspace is idle, ready at `path`,
+    // unbroken, and has zero uncommitted overlay rows or pending merge,
+    // `list_changed` is guaranteed to return an empty non-partial list;
+    // skip the redundant second daemon RPC and its 4 overlay queries.
+    // A folded writeback merge can leave local.base_root == effective_root
+    // with zero dirty rows while `has_pending_merge()` is still true, so keep
+    // writeback (and detached) mounts on the full `list_changed` path.
+    let clean_idle = status.broken.is_none()
+        && status.activity == layerfs_protocol::daemon::Activity::Idle
+        && status.kernel.as_ref().is_some_and(|kernel| {
+            !kernel.detached
+                && kernel
+                    .ready
+                    .as_ref()
+                    .is_some_and(|ready| ready.directory == path && !ready.receipt.writeback())
+        })
+        && status.local.as_ref().is_some_and(|local| {
+            local.dirty_inodes == 0
+                && local.dirty_directory_entries == 0
+                && local.base_root == *status.binding.effective_root.as_bytes()
+        })
+        && listing.after.is_none()
+        && listing
+            .limit
+            .is_none_or(|limit| (1..=1000).contains(&limit));
+    let changes = if clean_idle {
+        SdkValue::map([
+            ("entries", SdkValue::List(Vec::new())),
+            ("partial", SdkValue::Bool(false)),
+            ("next", SdkValue::Null),
+            ("pendingMerge", SdkValue::Bool(false)),
+            ("activity", SdkValue::text("Idle")),
+            ("activityPhase", SdkValue::Null),
+            ("activitySinceMs", SdkValue::Null),
+        ])
+    } else {
+        changed(&mut control, path, listing)?
+    };
     drop(control);
-    let branch = lock(&state.mounts)?
-        .get(required(path, "path")?)
-        .map(|mount| mount.branch.clone());
+    let branch = record
+        .and_then(WorkspaceRecord::branch)
+        .map(str::to_owned)
+        .or_else(|| Some(status.binding.branch.name.as_str().to_owned()));
     let head = head_of(status.binding.branch.id, branch.as_deref());
     let mut value = values::status(&status, head);
     if let SdkValue::Map(fields) = &mut value {
@@ -534,31 +671,28 @@ pub fn commit(
     commit: (bool, Option<&str>, Option<&str>, bool),
     attempt: Option<layerfs_history::CommitAttempt>,
 ) -> Outcome {
-    let open = host.open_args();
+    commit_recorded(host, path, None, commit, attempt)
+}
+
+/// [`commit`] with the already-read Workspace record. Full `--expected` ids
+/// open no Store at all and are checked once in the engine; a short prefix is
+/// resolved against the Workspace's own Store (`service::read`).
+pub fn commit_recorded(
+    host: &Host,
+    path: Option<&str>,
+    record: Option<&WorkspaceRecord>,
+    commit: (bool, Option<&str>, Option<&str>, bool),
+    attempt: Option<layerfs_history::CommitAttempt>,
+) -> Outcome {
     let mut resolve = |text: &str| {
+        let open = own_store_open(host)?;
         let args = SdkValue::map([
             ("project", SdkValue::text(&host.project)),
             ("commit", SdkValue::text(text)),
         ]);
-        layerfs_store::admin::open::service::call("commit.get", &open, args)
+        layerfs_store::admin::open::service::read("commit.get", &open, args)
     };
-    commit_with(
-        host,
-        path,
-        commit,
-        attempt,
-        (
-            &mut |id, name| {
-                let args = SdkValue::map([
-                    ("project", SdkValue::text(&host.project)),
-                    ("name", SdkValue::text(name?)),
-                ]);
-                let listed = layerfs_store::admin::open::service::call("branch.list", &open, args);
-                listed_head(&listed.ok()?, id)
-            },
-            &mut resolve,
-        ),
-    )
+    commit_with_record(host, (path, record), commit, attempt, &mut resolve)
 }
 
 /// Reads a Branch's head as `branch get` answers it, given the Branch's id
@@ -645,50 +779,46 @@ fn expected_id(text: &str, resolve: &mut Resolve<'_>) -> Result<String, SdkRefus
 pub fn commit_with(
     host: &Host,
     path: Option<&str>,
+    commit: (bool, Option<&str>, Option<&str>, bool),
+    attempt: Option<layerfs_history::CommitAttempt>,
+    (_head_of, resolve): (&mut BranchHead<'_>, &mut Resolve<'_>),
+) -> Outcome {
+    commit_with_record(host, (path, None), commit, attempt, resolve)
+}
+
+fn commit_with_record(
+    host: &Host,
+    (path, record): (Option<&str>, Option<&WorkspaceRecord>),
     (force, expected, caller, detail): (bool, Option<&str>, Option<&str>, bool),
     attempt: Option<layerfs_history::CommitAttempt>,
-    (head_of, resolve): (&mut BranchHead<'_>, &mut Resolve<'_>),
+    resolve: &mut Resolve<'_>,
 ) -> Outcome {
     let state = sandbox(host)?;
     let path = required(path, "path")?;
-    let expected = expected
-        .map(|text| expected_id(text, resolve))
-        .transpose()?;
-    let expected = expected.as_deref();
-    let token = state.token(path)?;
-    let mut control = state.controls.lend()?;
-    let status = match expected {
-        Some(_) => Some(
-            workspace(&mut control)
-                .status(token)
-                .map_err(refusal::failure)?,
-        ),
-        None => None,
-    };
-    let branch = lock(&state.mounts)?
-        .get(path)
-        .map(|mount| mount.branch.clone());
-    if let (Some(expected), Some(status)) = (expected, &status) {
-        let head = head_of(status.binding.branch.id, branch.as_deref()).ok_or_else(|| {
-            layerfs_home::reply::outcome::refused(
-                "Unavailable",
-                "the Branch's head could not be read to check --expected; nothing was committed",
-            )
-        })?;
-        if head != expected {
-            let refusal = layerfs_home::reply::outcome::refused(
-                "Conflict",
-                format!(
-                    "the Branch's head is {head}, not --expected {expected}; nothing was committed"
-                ),
-            );
-            let refusal = with_next(refusal, "commit", SdkValue::text(head));
-            return Err(with_next(refusal, "conflicts", SdkValue::List(Vec::new())));
+    let owned_record;
+    let record = match record {
+        Some(record) => Some(record),
+        None => {
+            owned_record =
+                layerfs_sandbox::record::discovery::workspace_at(&state.directory, path)?;
+            owned_record.as_ref()
         }
-    }
+    };
+    let token = match record {
+        Some(record) => state.token_of_record(record)?,
+        None => state.token(path)?,
+    };
     let expected = expected
         .map(|text| {
-            layerfs_protocol::sdk::unhex(text)
+            // A full tagged NodeId (66 hex chars) is passed straight to the
+            // engine with no Store read; a short prefix resolves via `resolve`.
+            if let Some(node) = layerfs_protocol::sdk::unhex(text)
+                .and_then(|bytes| layerfs_history::NodeId::from_slice(&bytes).ok())
+            {
+                return Ok(node);
+            }
+            let full = expected_id(text, resolve)?;
+            layerfs_protocol::sdk::unhex(&full)
                 .and_then(|bytes| layerfs_history::NodeId::from_slice(&bytes).ok())
                 .ok_or_else(|| {
                     layerfs_home::reply::outcome::refused(
@@ -698,6 +828,7 @@ pub fn commit_with(
                 })
         })
         .transpose()?;
+    let mut control = state.controls.lend()?;
     let request = CommitControl {
         token,
         force,
@@ -705,28 +836,40 @@ pub fn commit_with(
         caller: caller.map(str::to_owned),
         expected,
     };
-    let mut workspace = workspace(&mut control);
     let scope = detail
         .then(layerfs_home::record::token::random)
         .transpose()?;
-    let (reply, telemetry) =
-        workspace
-            .commit_attempt(request, attempt, scope)
-            .map_err(|failure| match moved_from_expected(expected, &failure) {
-                Some(refusal) => refusal,
-                None => refusal::failure(failure),
-            })?;
+    let (reply, telemetry) = workspace(&mut control)
+        .commit_attempt(request, attempt, scope)
+        .map_err(|failure| match moved_from_expected(expected, &failure) {
+            Some(refusal) => refusal,
+            None => refusal::failure(failure),
+        })?;
     let mut value = values::commit(&reply)?;
     if let Some(telemetry) = telemetry {
         let timings = super::timings::timings(&telemetry);
         value = layerfs_home::disk::with_field(value, "timings", timings);
     }
-    // the Layer the Branch was forked at, from the mount this process
-    // holds (no read): an unchanged fresh fork's head (call surface 2.0)
-    let layer = lock(&state.mounts)?.get(path).map(|mount| {
-        let branch = &mount.workspace.bound.binding.branch;
-        layerfs_protocol::sdk::hex(branch.base_layer.as_slice())
-    });
+    let branch = record.and_then(WorkspaceRecord::branch).map(str::to_owned);
+    // the Layer the Branch was forked at, from the Workspace record (no read);
+    // for an older record without `base_layer`, fall back to one Status only on
+    // an unchanged fresh fork (`UpToDate` with `head: None`).
+    let mut layer = record
+        .and_then(WorkspaceRecord::base_layer)
+        .map(str::to_owned);
+    if layer.is_none()
+        && matches!(
+            &reply,
+            layerfs_sandbox::route::daemon::workspace::CommitReply::Committed { outcome, .. }
+                if matches!(outcome.as_ref(), layerfs_history::CommitOutcome::UpToDate { head: None, .. })
+        )
+    {
+        if let Ok(status) = workspace(&mut control).status(token) {
+            layer = Some(layerfs_protocol::sdk::hex(
+                status.binding.branch.base_layer.as_slice(),
+            ));
+        }
+    }
     let value = layerfs_home::disk::with_field(value, "baseLayer", SdkValue::opt_text(layer));
     Ok(layerfs_home::disk::with_field(
         value,

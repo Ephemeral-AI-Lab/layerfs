@@ -16,29 +16,17 @@ use layerfs_protocol::{
 fn a_refused_writeback_attach_releases_its_binding_and_overlay_file() {
     let f = fixture::Fixture::new("writeback-refusal");
     let branch = BranchId::from_bytes(f.host.project.manifest.branch).unwrap();
-    let token = match f
-        .service
-        .execute_control(&Request::Mount {
-            workspace: WorkspaceId::from_authority([121; 32]).unwrap(),
-            target: layerfs_protocol::daemon::BindTarget::Id(branch),
-            place: layerfs_protocol::daemon::MountPlace::default(),
-        })
-        .unwrap()
-        .reply
-    {
-        Reply::Bound { token, .. } => token,
-        other => panic!("{other:?}"),
-    };
-    let file = f.host.directory.join(format!("{}.sqlite", token.namespace));
-    assert!(file.is_file(), "the bind made the Workspace's overlay file");
+    let ws = WorkspaceId::from_authority([121; 32]).unwrap();
     let refused = f
         .service
-        .execute_control(&Request::Attach {
-            token,
-            writeback: true,
-            name: None,
-            target: None,
-            allow_other: false,
+        .execute_control(&Request::Mount {
+            workspace: ws,
+            target: layerfs_protocol::daemon::BindTarget::Id(branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions {
+                writeback: true,
+                ..Default::default()
+            },
         })
         .unwrap();
     match &refused.reply {
@@ -53,12 +41,19 @@ fn a_refused_writeback_attach_releases_its_binding_and_overlay_file() {
         other => panic!("{other:?}"),
     }
     drop(refused);
+    assert_eq!(f.service.workspaces(), Some(0));
+    let token = layerfs_protocol::daemon::WorkspaceToken {
+        workspace: ws,
+        namespace: 1,
+    };
     match f.service.execute_control(&Request::Status(token)) {
         Err(Failure::Rejected(ControlCode::Missing, _)) => {}
         other => panic!("the Workspace is still bound: {other:?}"),
     }
-    assert!(!file.exists(), "the overlay file is deleted");
-    // A Drain of the released Workspace is refused like any other request.
+    assert!(
+        !f.host.directory.join("1.sqlite").exists(),
+        "no overlay file left behind"
+    );
     assert!(f.service.execute_control(&Request::Drain(token)).is_err());
     f.cleanup();
 }
@@ -67,29 +62,22 @@ fn a_refused_writeback_attach_releases_its_binding_and_overlay_file() {
 fn an_allow_other_attach_off_the_fuse_user_route_releases_its_binding() {
     let f = fixture::Fixture::new("allow-other-refusal");
     let branch = BranchId::from_bytes(f.host.project.manifest.branch).unwrap();
-    let token = match f
-        .service
-        .execute_control(&Request::Mount {
-            workspace: WorkspaceId::from_authority([122; 32]).unwrap(),
-            target: layerfs_protocol::daemon::BindTarget::Id(branch),
-            place: layerfs_protocol::daemon::MountPlace::default(),
-        })
-        .unwrap()
-        .reply
-    {
-        Reply::Bound { token, .. } => token,
-        other => panic!("{other:?}"),
+    let ws = WorkspaceId::from_authority([122; 32]).unwrap();
+    let token = layerfs_protocol::daemon::WorkspaceToken {
+        workspace: ws,
+        namespace: 1,
     };
-    let file = f.host.directory.join(format!("{}.sqlite", token.namespace));
-    assert!(file.is_file(), "the bind made the Workspace's overlay file");
+    let file = f.host.directory.join("1.sqlite");
     let refused = f
         .service
-        .execute_control(&Request::Attach {
-            token,
-            writeback: false,
-            name: None,
-            target: None,
-            allow_other: true,
+        .execute_control(&Request::Mount {
+            workspace: ws,
+            target: layerfs_protocol::daemon::BindTarget::Id(branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions {
+                allow_other: true,
+                ..Default::default()
+            },
         })
         .unwrap();
     match &refused.reply {

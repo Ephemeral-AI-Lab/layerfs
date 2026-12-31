@@ -396,9 +396,10 @@ fn host_op(
         project,
         scope,
     } = asked;
-    // the Store it runs on (records layout 4): a mount's project's; a
-    // create's none; every other the first of the Sandbox's daemons', the
-    // others carried beside it ([`Host::select`] picks a Workspace's)
+    // the Store it runs on (records layout 4): a mount's project's;
+    // create, exec, cancel, commit and status take no Store up front (exec,
+    // cancel and commit ask only their Workspace's daemon; status opens only
+    // its Workspace's own Store to read the Branch head).
     let stores = record.stores();
     let target = match (&call, project.as_deref()) {
         (Call::Mount { .. }, Some(project)) => {
@@ -418,7 +419,15 @@ fn host_op(
             }
             Some(target)
         }
-        (Call::Create { .. }, _) => None,
+        (
+            Call::Create { .. }
+            | Call::Exec { .. }
+            | Call::ExecCancel { .. }
+            | Call::Commit { .. }
+            | Call::Status { .. }
+            | Call::Unmount { .. },
+            _,
+        ) => None,
         _ => stores
             .first()
             .map(|store| store_target(&home, store))
@@ -464,20 +473,54 @@ fn host_op(
         Some(target) => resolved(target)?,
         None => (None, None),
     };
-    // the Sandbox's other daemons' Stores, each with its server when the
-    // operation dials it (D3)
-    let mut others = Vec::new();
-    for store in &stores {
-        if target.as_ref().is_some_and(|target| &target.store == store) {
-            continue;
-        }
-        let other = store_target(&home, store)?;
-        let (postgresql, _) = resolved(&other)?;
-        others.push((other.store, other.record, postgresql));
-    }
     // a Sandbox's host operations run where its machine runs them, for
     // either Store kind (#535 §7.4)
     let mut executor = executor::on_machine(&home, machine)?;
+    let commit_prefix_expected = match &call {
+        Call::Commit {
+            expected: Some(text),
+            ..
+        } => layerfs_protocol::sdk::unhex(text)
+            .and_then(|bytes| layerfs_history::NodeId::from_slice(&bytes).ok())
+            .is_none(),
+        _ => false,
+    };
+    // the Sandbox's other daemons' Stores, each with its server when the
+    // operation dials it (D3). Exec, cancel and full-id Commit read no Store
+    // records at all. Status (and prefix-expected Commit) resolve records best
+    // effort on a remote worker so a broken Store A never blocks Store B, and
+    // resolve only the Workspace's own Store on demand locally.
+    let mut others = Vec::new();
+    match op {
+        Op::Exec | Op::ExecCancel | Op::Mount => {}
+        Op::Commit if !commit_prefix_expected => {}
+        Op::Status | Op::Commit | Op::Unmount => {
+            if matches!(executor, Executor::Worker(_)) {
+                for store in &stores {
+                    let Ok(other) = store_target(&home, store) else {
+                        continue;
+                    };
+                    let postgresql = match other.store_ref.kind() {
+                        StoreKind::Postgresql => reached(&home, machine, &other.record)
+                            .ok()
+                            .map(|(value, _)| value),
+                        _ => None,
+                    };
+                    others.push((other.store, other.record, postgresql));
+                }
+            }
+        }
+        _ => {
+            for store in &stores {
+                if target.as_ref().is_some_and(|target| &target.store == store) {
+                    continue;
+                }
+                let other = store_target(&home, store)?;
+                let (postgresql, _) = resolved(&other)?;
+                others.push((other.store, other.record, postgresql));
+            }
+        }
+    }
     // the image a create names: none on macOS native (R0), else resolved
     // and copied to the machine when it does not hold it yet (R1). A copy's
     // lock is held until this call returns, by when the Sandbox is built on
@@ -560,22 +603,24 @@ fn host_op(
                     RunRoot::Made,
                 )?
             };
-            // Unmount needs the lease but must reach the daemon even when
-            // a SQLite writer holds the Store lock. Reclaim opens on demand.
-            // Mount keeps its own lease until the daemon is recorded.
+            // Mount and Unmount need the Store lease until the daemon owns or
+            // finishes the call, but never read the client-side StoreService
+            // cache (the daemon opens and owns the Store). Skipping cache::hold
+            // avoids creating an unused 78 KiB temp overlay per mount.
             let (_lease, opened) = match &target {
                 None => (None, None),
                 Some(target) => {
                     let lease = layerfs_store::admin::open::lease::hold(&home, &target.store)?;
-                    match target.store_ref.kind() == StoreKind::Postgresql || op == Op::Unmount {
+                    match target.store_ref.kind() == StoreKind::Postgresql
+                        || matches!(op, Op::Unmount | Op::Mount)
+                    {
                         true => (Some(lease), None),
                         false => {
-                            let kept = (op == Op::Mount).then(|| lease.share());
                             let held = layerfs_store::admin::open::cache::hold(
                                 &host.open_args(),
                                 Some(lease),
                             )?;
-                            (kept, Some(held))
+                            (None, Some(held))
                         }
                     }
                 }
@@ -813,7 +858,7 @@ pub fn in_worker(
         ));
     }
     let postgresql = postgresql.filter(|_| pg);
-    let held = pg || !named || op == Op::Unmount;
+    let held = pg || !named || matches!(op, Op::Unmount | Op::Mount);
     let host = Host {
         reach_hint,
         others: selections,

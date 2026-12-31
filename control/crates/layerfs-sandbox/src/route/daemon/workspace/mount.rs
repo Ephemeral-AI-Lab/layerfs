@@ -125,15 +125,14 @@ impl fmt::Display for MountFailure {
     }
 }
 impl WorkspaceApi<'_> {
-    /// Two separately acknowledged attempts: bind, then attach. Each keeps its
-    /// own original failure; a failed attach leaves the Workspace bound.
+    /// One combined Mount request (bind + kernel attach). On a definite attach
+    /// failure the daemon undoes the binding itself before answering.
     pub fn mount(
         &mut self,
         workspace: WorkspaceId,
         branch: BranchId,
     ) -> Result<MountedWorkspace, Box<MountFailure>> {
-        let bound = self.bind(workspace, branch);
-        self.attached(bound, None)
+        self.mount_target(workspace, BindTarget::Id(branch), None)
     }
     /// [`Self::mount`] of Branch `branch` of project `project`, which the
     /// daemon finds by name (#64): the caller reads no Store. A Workspace
@@ -149,27 +148,41 @@ impl WorkspaceApi<'_> {
             project: project.to_owned(),
             branch: branch.to_owned(),
         };
-        let bound = self.bind_target(workspace, target);
-        self.attached(bound, name)
+        self.mount_target(workspace, target, name)
     }
-    /// The attach step of a mount whose bind answered `bound`.
-    fn attached(
+    fn mount_target(
         &mut self,
-        bound: Result<BoundWorkspace, Box<OperationFailure>>,
+        workspace: WorkspaceId,
+        target: BindTarget,
         name: Option<&str>,
     ) -> Result<MountedWorkspace, Box<MountFailure>> {
-        let bound = bound.map_err(|failure| {
+        let request = Request::Mount {
+            workspace,
+            target,
+            place: self.place.clone(),
+            options: layerfs_protocol::daemon::MountOptions {
+                writeback: self.writeback,
+                name: name.map(str::to_owned),
+                target: self.target.clone(),
+                allow_other: self.allow_other,
+            },
+        };
+        let fail = |failure| {
             Box::new(MountFailure {
                 bound: None,
                 failure,
             })
-        })?;
-        match self.attach_at(bound.token, name.map(str::to_owned)) {
-            Ok(ready) => Ok(MountedWorkspace { bound, ready }),
-            Err(failure) => Err(Box::new(MountFailure {
-                bound: Some(bound),
-                failure,
-            })),
+        };
+        match self.exchange(request.clone()).map_err(fail)? {
+            Reply::Mounted {
+                token,
+                binding,
+                ready: Some(ready),
+            } => Ok(MountedWorkspace {
+                bound: BoundWorkspace { token, binding },
+                ready: *ready,
+            }),
+            reply => Err(fail(OperationFailure::unexpected(request, reply))),
         }
     }
 }

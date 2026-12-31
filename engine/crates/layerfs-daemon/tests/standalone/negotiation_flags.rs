@@ -250,7 +250,7 @@ fn opcodes(receipt: &str) -> Vec<u64> {
 fn fp2_the_ready_receipt_is_exactly_the_section_8_1_profile_with_every_forbidden_flag_absent() {
     fusectl::mount();
     let rig = Rig::new("fp2-flags");
-    let helper = rig.harness.bind(1);
+    let helper = rig.harness.mount(1).token;
     assert_eq!(loop_threads(), 0, "no receive loop before the Attach");
     let ready = rig.mount(2);
     let guard = Mounted(ready.directory.clone());
@@ -448,10 +448,10 @@ fn fp2_the_ready_receipt_is_exactly_the_section_8_1_profile_with_every_forbidden
         loop_threads() == 0
     });
     let closed = rig.harness.release(helper).unwrap();
-    assert_eq!(
+    assert!(matches!(
         closed.reply,
-        Reply::Unmounted(helper, layerfs_protocol::daemon::CommitKnowledge::Absent)
-    );
+        Reply::ForceUnmounted(ref done) if done.token == helper && done.commit == layerfs_protocol::daemon::CommitKnowledge::Absent
+    ));
     drop(closed);
     rig.finish();
 }
@@ -472,7 +472,7 @@ fn fp2_the_ready_receipt_is_exactly_the_section_8_1_profile_with_every_forbidden
 #[test]
 fn fp2_the_kernel_sends_the_requests_of_a_connection_without_four_forbidden_capabilities() {
     let rig = Rig::new("fp2-behaviour");
-    let helper = rig.harness.bind(1);
+    let helper = rig.harness.mount(1).token;
     let ready = rig.mount(2);
     let guard = Mounted(ready.directory.clone());
     let mount = root(&ready);
@@ -544,10 +544,10 @@ fn fp2_the_kernel_sends_the_requests_of_a_connection_without_four_forbidden_capa
     );
     drop(guard);
     let closed = rig.harness.release(helper).unwrap();
-    assert_eq!(
+    assert!(matches!(
         closed.reply,
-        Reply::Unmounted(helper, layerfs_protocol::daemon::CommitKnowledge::Absent)
-    );
+        Reply::ForceUnmounted(ref done) if done.token == helper && done.commit == layerfs_protocol::daemon::CommitKnowledge::Absent
+    ));
     drop(closed);
     rig.finish();
 }
@@ -571,7 +571,7 @@ fn fp2_the_largest_read_and_write_frames_stay_within_the_negotiated_131072() {
     const LIMIT: u64 = 131_072;
     const LENGTH: usize = 1 << 20;
     let rig = Rig::new("fp2-maxima");
-    let helper = rig.harness.bind(1);
+    let helper = rig.harness.mount(1).token;
     let ready = rig.mount(2);
     let guard = Mounted(ready.directory.clone());
     let mount = root(&ready);
@@ -617,10 +617,10 @@ fn fp2_the_largest_read_and_write_frames_stay_within_the_negotiated_131072() {
     assert!(count(Opcode::Write) >= LENGTH as u64 / LIMIT, "{receipt}");
     drop(guard);
     let closed = rig.harness.release(helper).unwrap();
-    assert_eq!(
+    assert!(matches!(
         closed.reply,
-        Reply::Unmounted(helper, layerfs_protocol::daemon::CommitKnowledge::Absent)
-    );
+        Reply::ForceUnmounted(ref done) if done.token == helper && done.commit == layerfs_protocol::daemon::CommitKnowledge::Absent
+    ));
     drop(closed);
     rig.finish();
 }

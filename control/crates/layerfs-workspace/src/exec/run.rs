@@ -24,6 +24,8 @@ pub struct Exec<'a> {
     pub path: Option<&'a str>,
     /// The name its record gives it, for the command's record.
     pub name: Option<&'a str>,
+    /// Its already-read Workspace record, avoiding a second directory scan.
+    pub record: Option<&'a layerfs_sandbox::record::WorkspaceRecord>,
     /// The bash command.
     pub command: Option<&'a str>,
     /// The folder it starts in, as a path from the Workspace's root.
@@ -142,20 +144,41 @@ pub fn exec(host: &Host, exec: &Exec<'_>) -> Outcome {
         Some(id) => ExecId::parse(id)?,
         None => ExecId::mint()?,
     };
-    let mount = state.workspace(path)?;
-    let token = mount.bound.token;
-    let directory = mount.ready.directory;
+    let token = match exec.record {
+        Some(record) => state.token_of_record(record)?,
+        None => state.token(path)?,
+    };
     let workspace = layerfs_protocol::sdk::hex(&token.workspace.to_bytes());
-    // A cached Ready receipt alone does not prove the Workspace is still
-    // usable. This observation never drains a writeback mount.
-    // Keep this observation valid until Running::start. A revoke must
-    // either precede the probe or see the registered command.
+    // One observation of this Workspace only, never probing other Workspaces
+    // and never draining a writeback mount. Keep this observation valid until
+    // Running::start. A revoke must either precede the probe or see the
+    // registered command.
     let binding = layerfs_sandbox::record::discovery::workspace_file(&state, token);
     let admission = layerfs_home::lock::entity::try_existing(&binding, false)?
         .ok_or_else(|| refused("Busy", "Workspace binding unavailable"))?;
     let status = layerfs_sandbox::internal::workspace(&mut *state.controls.lend()?)
         .status(token)
-        .map_err(layerfs_sandbox::route::daemon::refusal::failure)?;
+        .map_err(|failure| {
+            if matches!(
+                &failure.cause,
+                layerfs_sandbox::OperationCause::Remote(r)
+                    if r.code == layerfs_protocol::daemon::ControlCode::Missing
+            ) {
+                refused("NotMounted", format!("{}:{path} is not mounted", state.id))
+            } else {
+                layerfs_sandbox::route::daemon::refusal::failure(failure)
+            }
+        })?;
+    let Some(ready) = status.kernel.and_then(|k| k.ready) else {
+        return Err(refused(
+            "NotMounted",
+            format!("{}:{path} is not mounted", state.id),
+        ));
+    };
+    if ready.directory != path {
+        return Err(refused("StaleSandbox", "mount path mismatch"));
+    }
+    let directory = ready.directory;
     if let Some(cause) = status.broken {
         return Err(SdkRefusal {
             code: "Failed".to_owned(),
@@ -195,17 +218,18 @@ pub fn exec(host: &Host, exec: &Exec<'_>) -> Outcome {
         command,
     );
     let running = {
-        // No process may register between revocation and final settlement.
-        // A launch already registered is cancelled at its spawn callback.
-        use layerfs_sandbox::record::{discovery, unmount_guard};
-        let _turn = discovery::guard(&state.directory)?;
-        if !admission.is_current(&binding)?
-            || discovery::workspace_token(&state, path)? != Some(token)
-        {
-            return Err(refused("NotMounted", path));
-        }
-        unmount_guard::check(&state, path)?;
-        Running::start(&state.directory, &state.id, &record)?
+        // Check the closed mark, binding liveness and unmount guard under the
+        // short Sandbox record lock only — never the Sandbox folder lock that
+        // mounts hold. Every closing path writes the closed mark under this
+        // same lock before stopping commands.
+        use layerfs_sandbox::record::unmount_guard;
+        Running::start_checked(&state.directory, &state.id, &record, || {
+            if !admission.is_current(&binding)? {
+                return Err(refused("NotMounted", path));
+            }
+            unmount_guard::check_token(&state, token)?;
+            Ok(())
+        })?
     };
     drop(admission);
     let mut handle: Option<Stop> = None;

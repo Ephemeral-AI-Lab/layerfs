@@ -106,11 +106,16 @@ fn revocation_and_pending_cleanup_have_distinct_receipts() {
     let mut obsolete = bytes.clone();
     obsolete[13] = 28;
     assert!(Call::decode(&obsolete).is_err());
-    let release = Call {
-        id: 3,
-        request: Request::ReleaseUnattached(token()),
-    };
-    assert_eq!(Call::decode(&release.encode().unwrap()).unwrap(), release);
+    // Retired request tags 1 (bind-only Mount), 9 (Attach), and 31 (ReleaseUnattached)
+    // are never reused and are rejected on decode.
+    for retired in [1u8, 9, 31] {
+        let mut old = bytes.clone();
+        old[13] = retired;
+        assert!(
+            Call::decode(&old).is_err(),
+            "retired tag {retired} must be rejected"
+        );
+    }
     assert_eq!(Call::decode(&bytes).unwrap(), call);
     bytes.pop();
     assert!(Call::decode(&bytes).is_err());

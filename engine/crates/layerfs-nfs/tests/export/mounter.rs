@@ -71,24 +71,21 @@ fn default_flush_commits_with_the_export_volume_and_refuses_without_it() {
     )));
     let service = rig.service(export);
     let workspace = WorkspaceId::from_authority([41; 32]).unwrap();
-    let token = match service
+    let (token, ready) = match service
         .execute_control(&Request::Mount {
             workspace,
             target: layerfs_protocol::daemon::BindTarget::Id(rig.branch),
             place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         })
         .unwrap()
         .reply
     {
-        Reply::Bound { token, .. } => token,
-        other => panic!("{other:?}"),
-    };
-    let ready = match service
-        .execute_control(&Request::attach(token))
-        .unwrap()
-        .reply
-    {
-        Reply::Ready(ready) => *ready,
+        Reply::Mounted {
+            token,
+            ready: Some(ready),
+            ..
+        } => (token, *ready),
         other => panic!("{other:?}"),
     };
     let port = u16::try_from(ready.receipt.mount_id).unwrap();

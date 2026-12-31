@@ -48,13 +48,20 @@ pub fn place(
         Some(ProcessState::Live) => {
             match held.map_or_else(|| registry::daemon_live(host, &host.store), Ok) {
                 Ok(state) => {
-                    if dials_this(host, &directory, &state.controls, force)? {
+                    if state.mount_protocol < crate::record::MOUNT_PROTOCOL {
+                        if !force {
+                            return Err(older_daemon(&directory, &host.store));
+                        }
+                        drop(state);
+                        crate::lifecycle::serve::reclaim_daemon(host, &host.store)?;
+                    } else if dials_this(host, &directory, &state.controls, force)? {
                         return Ok((state, false));
+                    } else {
+                        drop(state);
+                        // nothing is ended for a server this side cannot reach
+                        reaches(host)?;
+                        crate::lifecycle::serve::reclaim_daemon(host, &host.store)?;
                     }
-                    drop(state);
-                    // nothing is ended for a server this side cannot reach
-                    reaches(host)?;
-                    crate::lifecycle::serve::reclaim_daemon(host, &host.store)?;
                 }
                 // An operation failure never proves death. Only the caller's
                 // explicit force authorizes closing this live process.
@@ -113,6 +120,21 @@ pub fn look(
 /// refuses, or another Store's schema. One that made no connection said so
 /// itself (`Unavailable`). Its log stays in the detail.
 fn not_served(host: &Host, refusal: SdkRefusal) -> SdkRefusal {
+    if let Some(version) = layerfs_store::admin::status::state::outdated_status(&refusal) {
+        let mut out = layerfs_home::reply::outcome::refused(
+            layerfs_store::admin::status::state::OLD_STORE,
+            &version,
+        );
+        out.detail = refusal.detail;
+        if let Some(fix) = layerfs_store::admin::status::state::outdated_fix(
+            &host.store,
+            host.postgresql.is_some(),
+            &version,
+        ) {
+            out = layerfs_home::reply::outcome::with_fix(out, fix);
+        }
+        return out;
+    }
     if refusal.code != "Failed" {
         return refusal;
     }
@@ -283,6 +305,34 @@ fn other_login(directory: &std::path::Path, store: &str, serving: &[String]) -> 
     let refusal = with_fix(refusal, fix);
     let detail = layerfs_home::disk::with_field(refusal.detail, "daemon", SdkValue::Bool(true));
     let detail = layerfs_home::disk::with_field(detail, OTHER_LOGIN, SdkValue::Bool(true));
+    SdkRefusal { detail, ..refusal }
+}
+
+/// Refusal when a running daemon was started by an older LayerFS version that
+/// does not serve the combined `Request::Mount` (tag 33). Existing Workspaces
+/// can still commit and unmount because `LFSC\x04` was not raised.
+pub fn older_daemon(directory: &std::path::Path, store: &str) -> SdkRefusal {
+    use layerfs_home::reply::outcome::{refused, shell_word, with_fix};
+    let sandbox = (directory.file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let daemon = match crate::record::built_ins::is_host(sandbox) {
+        true => format!("this host's daemon of Store {store}"),
+        false => format!("Sandbox {sandbox}'s daemon of Store {store}"),
+    };
+    let refusal = refused(
+        "Unavailable",
+        format!(
+            "{daemon} was started by an older LayerFS version and cannot serve this mount \
+             request. Existing Workspaces on it can still commit and unmount; commit and \
+             unmount them, or replace the daemon with `workspace mount --force` (which closes \
+             its Workspaces)."
+        ),
+    );
+    let fix = format!("layerfs workspace list --sandbox {}", shell_word(sandbox));
+    let refusal = with_fix(refusal, fix);
+    let detail = layerfs_home::disk::with_field(refusal.detail, "daemon", SdkValue::Bool(true));
+    let detail = layerfs_home::disk::with_field(detail, "older_daemon", SdkValue::Bool(true));
     SdkRefusal { detail, ..refusal }
 }
 

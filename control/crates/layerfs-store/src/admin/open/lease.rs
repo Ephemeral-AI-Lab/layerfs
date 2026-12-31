@@ -33,6 +33,7 @@ use std::sync::{Arc, Mutex};
 struct Holder {
     _users: Option<EntityLock>,
     shared: bool,
+    claimed: usize,
 }
 
 static HELD: Mutex<BTreeMap<Arc<Path>, Holder>> = Mutex::new(BTreeMap::new());
@@ -41,14 +42,25 @@ const HOST_WORKER: &str = "host-worker";
 /// One use of a Store's lease; the last drop in this process removes it.
 pub struct Lease {
     path: Option<Arc<Path>>,
+    /// Whether this use came through [`claim`] (or shares one that did).
+    claimed: bool,
 }
 
 impl Lease {
     /// One more use of this process's same lease, which this one keeps held
     /// meanwhile: nothing is read or written.
     pub fn share(&self) -> Lease {
+        if self.claimed {
+            if let Some(path) = self.path.as_ref() {
+                let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(holder) = held.get_mut(path) {
+                    holder.claimed += 1;
+                }
+            }
+        }
         Lease {
             path: self.path.clone(),
+            claimed: self.claimed,
         }
     }
 
@@ -64,6 +76,11 @@ impl Lease {
             return Ok(true);
         };
         let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        if self.claimed {
+            if let Some(holder) = held.get_mut(&path) {
+                holder.claimed = holder.claimed.saturating_sub(1);
+            }
+        }
         // The registry and this closing lease each own a reference. Sharing
         // requires another live lease. Drop our reference under HELD so two
         // concurrent releases cannot both leave the unlink to the other.
@@ -100,7 +117,35 @@ pub fn claim(home: &Path, store: &str) -> Result<(Lease, StoreRecord)> {
     let record = StoreRecord::read(home, store)?.ok_or_else(none)?;
     record.unblocked()?;
     record.admit_machine(home)?;
-    Ok((claim_unblocked_locked(home, store)?, record))
+    let mut lease = claim_unblocked_locked(home, store)?;
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(holder) = lease.path.as_ref().and_then(|path| held.get_mut(path)) {
+        holder.claimed += 1;
+        lease.claimed = true;
+    }
+    drop(held);
+    Ok((lease, record))
+}
+
+/// One more use of this process's lease of Store `store` under `root` when
+/// a holder of it took it through [`claim`] (a call's checked admission,
+/// never an exclusive operation's lease): counted under the lock that
+/// counts its uses, so its last holder cannot release it in between, and
+/// with nothing read or written. `None` when this process holds no such
+/// lease.
+pub fn share_claimed(root: &Path, store: &str) -> Option<Lease> {
+    let path = paths::lease_dir(root, store).join(std::process::id().to_string());
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    let (existing, holder) = held.get_key_value(path.as_path())?;
+    if !holder.shared || holder.claimed == 0 {
+        return None;
+    }
+    let existing = existing.clone();
+    held.get_mut(&existing)?.claimed += 1;
+    Some(Lease {
+        path: Some(existing),
+        claimed: true,
+    })
 }
 
 /// Claims a lease after the caller checked the record under the Store lock.
@@ -116,7 +161,8 @@ pub fn hold_locked(root: &Path, store: &str) -> Result<Lease> {
 }
 
 /// The caller has closed its cache and checked legacy leases under lock.
-pub(crate) fn hold_exclusive_locked(root: &Path, store: &str) -> Result<Lease> {
+#[doc(hidden)]
+pub fn hold_exclusive_locked(root: &Path, store: &str) -> Result<Lease> {
     hold_role_locked(root, store, Role::Exclusive)
 }
 
@@ -207,6 +253,7 @@ fn hold_role_locked(root: &Path, store: &str, role: Role) -> Result<Lease> {
         }
         return Ok(Lease {
             path: Some(existing.clone()),
+            claimed: false,
         });
     }
     let users = match role {
@@ -234,9 +281,13 @@ fn hold_role_locked(root: &Path, store: &str, role: Role) -> Result<Lease> {
         Holder {
             _users: users,
             shared,
+            claimed: 0,
         },
     );
-    Ok(Lease { path: Some(path) })
+    Ok(Lease {
+        path: Some(path),
+        claimed: false,
+    })
 }
 
 /// Whether this process holds Store `store`'s lease under `root` now.

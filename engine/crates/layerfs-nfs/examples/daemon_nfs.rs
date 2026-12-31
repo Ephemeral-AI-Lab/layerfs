@@ -61,22 +61,18 @@ fn main() {
     }
     let service = rig.service(Arc::new(ExportServing::start(config)));
     let workspace = WorkspaceId::from_authority([41; 32]).unwrap();
-    let token = match service
-        .execute_control(&Request::Mount {
-            workspace,
-            target: layerfs_protocol::daemon::BindTarget::Id(rig.branch),
-            place: layerfs_protocol::daemon::MountPlace::default(),
-        })
-        .expect("Mount")
-        .reply
-    {
-        Reply::Bound { token, .. } => token,
-        other => panic!("{other:?}"),
-    };
-    println!("BOUND {token:?}");
-    let ready = match service.execute_control(&Request::attach(token)) {
+    let (token, ready) = match service.execute_control(&Request::Mount {
+        workspace,
+        target: layerfs_protocol::daemon::BindTarget::Id(rig.branch),
+        place: layerfs_protocol::daemon::MountPlace::default(),
+        options: layerfs_protocol::daemon::MountOptions::default(),
+    }) {
         Ok(success) => match success.reply {
-            Reply::Ready(ready) => *ready,
+            Reply::Mounted {
+                token,
+                ready: Some(ready),
+                ..
+            } => (token, *ready),
             other => panic!("{other:?}"),
         },
         Err(failure) => {

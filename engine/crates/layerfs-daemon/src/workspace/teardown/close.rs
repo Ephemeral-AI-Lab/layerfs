@@ -243,9 +243,32 @@ impl Service {
     /// each is refused `Unsupported` with its bind released, so a caller that
     /// asked for one never gets a mount without it.
     #[cfg(not(target_os = "linux"))]
+    pub(crate) fn precheck_mount_options(
+        &self,
+        options: &layerfs_protocol::daemon::MountOptions,
+    ) -> Option<Reply> {
+        if options.writeback {
+            return Some(Self::unsupported_mount(
+                "attach:writeback",
+                "the kernel writeback cache requires a FUSE mount, which requires Linux",
+                true,
+            ));
+        }
+        if options.allow_other {
+            return Some(Self::unsupported_mount(
+                "attach:allow-other",
+                Self::ALLOW_OTHER_OFF_ROUTE,
+                true,
+            ));
+        }
+        None
+    }
+
+    #[cfg(not(target_os = "linux"))]
     pub(crate) fn attach(
         &self,
         token: WorkspaceToken,
+        binding: layerfs_history::BranchSnapshot,
         name: Option<&str>,
         (writeback, allow_other): (bool, bool),
         target: Option<&str>,
@@ -261,12 +284,12 @@ impl Service {
             return self.refuse_attach(token, "attach:allow-other", Self::ALLOW_OTHER_OFF_ROUTE);
         }
         if let Some(export) = &self.export {
-            return self.attach_export(export, token, (name, target));
+            return self.attach_export(export, token, binding, (name, target));
         }
-        self.refuse_broken(token)?;
-        Err(Failure::Rejected(
-            layerfs_protocol::daemon::ControlCode::Invalid,
-            "kernel serving requires Linux",
-        ))
+        Ok(Success::reply(Reply::Mounted {
+            token,
+            binding,
+            ready: None,
+        }))
     }
 }

@@ -34,6 +34,7 @@ impl Service {
     pub(in crate::workspace) fn attach_kernel(
         &self,
         token: WorkspaceToken,
+        binding: layerfs_history::BranchSnapshot,
         writeback: bool,
         attach: impl FnOnce(&Arc<BoundWorkspace>) -> Result<(Kernel, ReadyMount), Stop>,
     ) -> Result<Success, Failure> {
@@ -44,10 +45,23 @@ impl Service {
         let outcome = match attach(&workspace) {
             Ok((kernel, ready)) => {
                 self.settle(token, kernel, Work::Idle);
-                Ok(Success::reply(Reply::Ready(Box::new(ready))))
+                Ok(Success::reply(Reply::Mounted {
+                    token,
+                    binding,
+                    ready: Some(Box::new(ready)),
+                }))
             }
             Err(Stop::Broken(kernel, failure)) => {
                 self.settle(token, kernel, Work::Broken { local: false });
+                // A broken entry stays in the daemon for explicit cleanup;
+                // answer Unknown so control keeps its Workspace record.
+                let failure = match failure {
+                    Failure::Kernel(mut k) if k.code != ControlCode::Unknown => {
+                        k.code = ControlCode::Unknown;
+                        Failure::Kernel(k)
+                    }
+                    other => other,
+                };
                 Err(failure)
             }
             Err(Stop::Unattached(failure)) => {
@@ -59,7 +73,23 @@ impl Service {
                         "the kernel does not offer the FUSE writeback cache",
                     )
                 } else {
-                    Err(failure)
+                    // Undo the fresh binding synchronously before answering so
+                    // no unattached Workspace or Store row remains.
+                    match self
+                        .claim_unattached(token, false)
+                        .and_then(|ws| self.finish_unattached(token, ws))
+                    {
+                        Ok(_) => Err(failure),
+                        Err(rollback) => Err(Failure::kernel(
+                            ControlCode::Unknown,
+                            "mount:rollback",
+                            format!(
+                                "{}; releasing the fresh binding failed too: {}",
+                                failure.wire().detail,
+                                rollback.wire().detail
+                            ),
+                        )),
+                    }
                 }
             }
             #[cfg(target_os = "linux")]

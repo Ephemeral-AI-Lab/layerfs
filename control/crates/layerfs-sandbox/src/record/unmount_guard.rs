@@ -70,16 +70,14 @@ pub(crate) fn preflight(directory: &Path) -> Result<(), SdkRefusal> {
 }
 
 pub fn check(state: &SandboxState, path: &str) -> Result<(), SdkRefusal> {
-    let cached = layerfs_home::lock::mutex::lock(&state.mounts)?
-        .get(path)
-        .map(|mount| mount.workspace.bound.token);
-    let token = match cached {
-        Some(token) if discovery::workspace_file(state, token).exists() => token,
-        _ => match discovery::workspace_token(state, path)? {
-            Some(token) => token,
-            None => return Ok(()),
-        },
+    let Some(token) = discovery::workspace_token(state, path)? else {
+        return Ok(());
     };
+    check_token(state, token)
+}
+
+/// [`check`] when the caller already holds the Workspace's token (no directory scan).
+pub fn check_token(state: &SandboxState, token: WorkspaceToken) -> Result<(), SdkRefusal> {
     let json = discovery::workspace_file(state, token);
     in_flight(&json)?;
     if json
@@ -193,9 +191,6 @@ pub fn cleanup(
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(failed(error)),
         _ => {}
     }
-    layerfs_home::lock::mutex::lock(&state.mounts)?.retain(|_, mount| {
-        layerfs_protocol::sdk::hex(&mount.workspace.bound.token.workspace.to_bytes()) != wsid
-    });
     forget_legacy(json)?;
     discovery::unlink_workspace(json)
 }

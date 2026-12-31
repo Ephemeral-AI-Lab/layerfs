@@ -16,6 +16,7 @@ mod daemon;
 pub mod discovery;
 mod entry;
 pub mod exec;
+mod lookup;
 #[doc(hidden)]
 pub mod reopen;
 mod sandbox;
@@ -28,7 +29,7 @@ mod turn;
 pub mod unmount_guard;
 mod workspace;
 
-pub use daemon::{DaemonRecord, Local};
+pub use daemon::{DaemonRecord, Local, MOUNT_PROTOCOL};
 pub use entry::DaemonEntry;
 pub(crate) use sandbox::lock_within;
 pub use sandbox::{

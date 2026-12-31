@@ -48,21 +48,54 @@ impl WorkspaceApi<'_> {
     /// its refusal is [`Observed::drain`]. Any other Drain failure (a lost
     /// or unreadable answer) is the read's failure, and no Status is sent.
     pub fn observe(&mut self, mount: &MountedWorkspace) -> Result<Observed, Box<OperationFailure>> {
-        let token = mount.bound.token;
-        let mut drain = None;
-        if mount.ready.receipt.holds_writes() {
-            match self.drain(token) {
-                Ok(()) => {}
+        self.observe_token(mount.bound.token, Some(mount.ready.receipt.holds_writes()))
+    }
+
+    /// [`Self::observe`] by token alone (without a cached `MountedWorkspace`).
+    /// When `holds_writes` is known `Some(false)`, sends only one Status RPC.
+    /// When `Some(true)`, drains first then reads Status. When `None` (an older
+    /// record without `writeback`), reads Status once and drains only if the
+    /// receipt reports `holds_writes()`.
+    pub fn observe_token(
+        &mut self,
+        token: WorkspaceToken,
+        holds_writes: Option<bool>,
+    ) -> Result<Observed, Box<OperationFailure>> {
+        let try_drain = |api: &mut Self| -> Result<Option<SdkRefusal>, Box<OperationFailure>> {
+            match api.drain(token) {
+                Ok(()) => Ok(None),
                 Err(failure) => match &failure.cause {
                     OperationCause::Remote(_)
                     | OperationCause::Unexpected(Reply::SdkRefused(_)) => {
-                        drain = crate::route::daemon::refusal::refusal(&failure);
+                        Ok(crate::route::daemon::refusal::refusal(&failure))
                     }
-                    _ => return Err(failure),
+                    _ => Err(failure),
                 },
             }
+        };
+        match holds_writes {
+            Some(true) => {
+                let drain = try_drain(self)?;
+                let status = self.status(token)?;
+                Ok(Observed { status, drain })
+            }
+            Some(false) | None => {
+                let status = self.status(token)?;
+                let needs_drain = status
+                    .kernel
+                    .as_ref()
+                    .and_then(|k| k.ready.as_ref())
+                    .is_some_and(|r| r.receipt.holds_writes());
+                if !needs_drain {
+                    return Ok(Observed {
+                        status,
+                        drain: None,
+                    });
+                }
+                let drain = try_drain(self)?;
+                let status = self.status(token)?;
+                Ok(Observed { status, drain })
+            }
         }
-        let status = self.status(token)?;
-        Ok(Observed { status, drain })
     }
 }

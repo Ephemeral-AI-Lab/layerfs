@@ -30,11 +30,12 @@ fn mount(service: &Service, branch: BranchId, tag: u8) -> WorkspaceToken {
             workspace: WorkspaceId::from_authority([tag; 32]).unwrap(),
             target: layerfs_protocol::daemon::BindTarget::Id(branch),
             place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         })
         .unwrap()
         .reply
     {
-        Reply::Bound { token, .. } => token,
+        Reply::Mounted { token, .. } => token,
         other => panic!("{other:?}"),
     }
 }
@@ -69,10 +70,7 @@ fn bound(label: &str, tag: u8) -> (fixture::Fixture, [WorkspaceToken; 2]) {
 /// Unmounts both Workspaces, then closes the Service and the Store.
 fn released(f: fixture::Fixture, [ours, theirs]: [WorkspaceToken; 2]) {
     for token in [ours, theirs] {
-        let closed = f
-            .service
-            .execute_control(&Request::ReleaseUnattached(token))
-            .unwrap();
+        let closed = f.service.unmount(token).unwrap();
         assert_eq!(
             closed.reply,
             Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)

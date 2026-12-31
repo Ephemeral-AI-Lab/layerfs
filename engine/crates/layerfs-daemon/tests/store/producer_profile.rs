@@ -191,10 +191,11 @@ fn published(harness: &Harness, fresh: &Cell<u8>, root: ObjectId) -> Flat {
             workspace: WorkspaceId::from_authority([tag; 32]).unwrap(),
             target: layerfs_protocol::daemon::BindTarget::Id(harness.branch),
             place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         })
         .unwrap();
     let token = match &bound.reply {
-        Reply::Bound { token, binding } => {
+        Reply::Mounted { token, binding, .. } => {
             assert_eq!(
                 binding.effective_root, root,
                 "a fresh bind selects the published root"
@@ -209,10 +210,10 @@ fn published(harness: &Harness, fresh: &Cell<u8>, root: ObjectId) -> Flat {
     assert!(operation.ports().failure().unwrap().is_none());
     drop(operation);
     let closed = harness.release(token).unwrap();
-    assert_eq!(
+    assert!(matches!(
         closed.reply,
-        Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
-    );
+        Reply::ForceUnmounted(ref done) if done.token == token && done.commit == layerfs_protocol::daemon::CommitKnowledge::Absent
+    ));
     flat
 }
 /// The writer's database file and its write-ahead log, as the kernel has them.

@@ -42,7 +42,7 @@ fn walk(f: &fixture::Fixture, root: &Path) -> (BTreeMap<u64, u64>, u64) {
 fn kernel_forget_arrives_on_a_live_connection_with_its_exact_decrement() {
     let reclaim = Reclaim::own();
     let (f, h) = harness("-forget");
-    let helper = h.bind(1);
+    let helper = h.mount(1).token;
     let ready = h.mount(2);
     let token = ready.token;
     let root = Path::new(&ready.directory);
@@ -117,7 +117,7 @@ fn kernel_forget_arrives_on_a_live_connection_with_its_exact_decrement() {
     });
     assert!(matches!(
         h.release(helper).unwrap().reply,
-        Reply::Unmounted(_, layerfs_protocol::daemon::CommitKnowledge::Absent)
+        Reply::ForceUnmounted(done) if done.token == helper && done.commit == layerfs_protocol::daemon::CommitKnowledge::Absent
     ));
     h.stop();
     f.cleanup();

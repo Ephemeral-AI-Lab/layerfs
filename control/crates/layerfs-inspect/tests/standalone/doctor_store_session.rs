@@ -256,6 +256,7 @@ fn mount(connection: &mut Connection, branch: BranchId) -> Reply {
             workspace,
             target: layerfs_protocol::daemon::BindTarget::Id(branch),
             place: layerfs_protocol::daemon::MountPlace::default(),
+            options: layerfs_protocol::daemon::MountOptions::default(),
         },
     )
 }
@@ -478,7 +479,7 @@ fn postgresql_reopens_after_idle_connections_end() {
     // the server ends the daemon's idle connections
     relay.cut();
     let bound = mount(&mut connection, branch);
-    assert!(matches!(bound, Reply::Bound { .. }), "{bound:?}");
+    assert!(matches!(bound, Reply::Mounted { .. }), "{bound:?}");
     let hello = exchange(
         &mut connection,
         3,
