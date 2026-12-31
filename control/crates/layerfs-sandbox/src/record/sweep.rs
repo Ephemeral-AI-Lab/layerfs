@@ -30,10 +30,14 @@
 //! runs (each Store's daemon, then the environment; each matched by its
 //! pid, start time and boot) is killed, then its run folder and its empty
 //! private root go ([`close_run`]: whole, outside the bounds below) and its
-//! record folder goes. What it cannot tell is a Sandbox's (a folder with no
-//! record, or one whose record cannot be read) it keeps, never deletes,
-//! and logs (`kept`); unknown folders in the run root are kept by the rules
-//! above.
+//! record folder goes. A Sandbox an earlier build recorded (another records
+//! layout) is never signalled: it is closed the same way when both init
+//! stages its record names are proven gone, and kept and logged otherwise.
+//! No daemon or command outlives the inner one, PID 1 of the namespace they
+//! run in. What it
+//! cannot tell is a Sandbox's (a folder with no record, or one whose record
+//! cannot be read) it keeps, never deletes, and logs (`kept`); unknown
+//! folders in the run root are kept by the rules above.
 //!
 //! A sweep is one attempt inside [`BOUNDS`] (20,000 directory entries or
 //! 2 s, the bounded walk the leftover listing used), and it never fails the
@@ -237,15 +241,20 @@ pub fn worker_start(root: &Path) -> Swept {
                 continue;
             }
         };
-        // An earlier-layout record is not this binary's to kill or clean:
-        // its runtime, run folder and record all stay for the administrator
-        // (#1732 layout 5); only an explicit remove forgets it, records-only.
-        if record.outdated() {
-            layerfs_home::disk::log_kept(root, "record", &folder, "an earlier layout's record");
-            continue;
-        }
-        end_processes(&folder, &record);
-        if let Some(daemon) = record.daemon() {
+        // An earlier-layout record is not this binary's to signal (#1732
+        // layout 5): its Sandbox is closed only once nothing of it runs.
+        let runtime = if record.outdated() {
+            let Some(runtime) = ended_earlier(&record) else {
+                let why = "an earlier layout's record, not proven ended";
+                layerfs_home::disk::log_kept(root, "record", &folder, why);
+                continue;
+            };
+            Some(runtime)
+        } else {
+            end_processes(&folder, &record);
+            record.daemon().cloned()
+        };
+        if let Some(daemon) = &runtime {
             let closed = close_run(root, &folder, daemon);
             let failed = !closed.failed.is_empty();
             swept.absorb(closed);
@@ -446,6 +455,32 @@ fn daemonless(root: &Path, folder: &Path) -> bool {
         Ok(None) => true,
         Err(_) => false,
     }
+}
+
+/// The runtime earlier-layout `record` names, once nothing of its Sandbox
+/// runs, as after the stop a `machine start` makes before its new worker
+/// (#1939): both its init stages are proven gone. The kernel ends every
+/// daemon and command of the Sandbox with the inner one, PID 1 of their
+/// namespace, so no daemon record is asked. `None` while a stage runs or
+/// cannot be told, and for the retired docker backend, whose container is
+/// not on this side.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn ended_earlier(record: &SandboxRecord) -> Option<crate::record::DaemonRecord> {
+    let (docker, runtime) = record.obsolete_worker();
+    let outer = crate::record::reopen::recorded_process(&runtime).ok()?;
+    let (pid, start) = runtime.inner()?;
+    let inner = layerfs_os::process::LocalProcess {
+        pid,
+        start,
+        ..outer
+    };
+    (!docker && outer.gone() && inner.gone()).then_some(runtime)
+}
+
+/// Elsewhere nothing can be told.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn ended_earlier(_record: &SandboxRecord) -> Option<crate::record::DaemonRecord> {
+    None
 }
 
 /// Kills each process the records of Sandbox folder `folder` name that
