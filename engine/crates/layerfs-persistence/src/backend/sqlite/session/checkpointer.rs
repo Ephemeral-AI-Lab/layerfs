@@ -175,6 +175,12 @@ fn checkpoint_result(
 /// statement is maintenance, not the Commit's work: it is not counted in the
 /// session's `SqlWork`.
 pub(crate) fn probe(connection: &Connection) -> Result<CheckpointOutcome, String> {
+    #[cfg(feature = "store-fault")]
+    crate::backend::fault::probed(
+        connection
+            .path()
+            .is_some_and(|path| matches!(Writer::try_acquire(Path::new(path)), Ok(None))),
+    );
     let work = RefCell::new(super::connection::SqlWork::default());
     checkpoint_result(
         "NOOP",
