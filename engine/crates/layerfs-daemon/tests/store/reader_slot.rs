@@ -67,10 +67,11 @@ fn pool_unknown_openings_take_all_pool_slots_and_refuse_without_opening() {
     let mount = |id: u8| {
         service.execute_control(&Request::Mount {
             workspace: WorkspaceId::from_authority([id; 32]).unwrap(),
-            branch: BranchId::named(
+            target: layerfs_protocol::daemon::BindTarget::Id(BranchId::named(
                 LayerStackId::from_authority([23; 16]),
                 &HistoryName::new(LANE).unwrap(),
-            ),
+            )),
+            place: layerfs_protocol::daemon::MountPlace::default(),
         })
     };
     let refused = |answer: &Result<_, _>, kind: &str| {

@@ -200,10 +200,11 @@ fn r5_9_a_still_dirty_mapped_page_is_outside_the_commit_and_in_the_next_after_ms
     let done = done.unwrap_or_else(|failure| panic!("first Commit: {failure:?}"));
     rig::receipt(&done, "R5-9-DIRTY first");
     let first = match &done.reply {
-        layerfs_protocol::daemon::Reply::Committed(layerfs_history::CommitOutcome::Committed {
-            record,
-            ..
-        }) => (**record).clone(),
+        layerfs_protocol::daemon::Reply::Committed {
+            outcome: layerfs_history::CommitOutcome::Committed { record, .. },
+            merged: None,
+            folded: false,
+        } => (**record).clone(),
         other => panic!("first Commit: {other:?}"),
     };
     assert_eq!(first.parent, bound.branch.head_commit);

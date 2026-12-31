@@ -74,7 +74,10 @@ fn failed_attach_release_never_returns_pending() {
         .service
         .execute_control(&Request::ReleaseUnattached(token))
         .unwrap();
-    assert_eq!(reply.reply, Reply::Unmounted(token));
+    assert_eq!(
+        reply.reply,
+        Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
+    );
     assert!(fixture.service.operation(token).is_err());
 }
 
@@ -83,10 +86,11 @@ fn workload(fixture: &Fixture, id: u8, writes: usize, files: usize) -> Workspace
         .service
         .execute_control(&Request::Mount {
             workspace: WorkspaceId::from_authority([id; 32]).unwrap(),
-            branch: BranchId::named(
+            target: layerfs_protocol::daemon::BindTarget::Id(BranchId::named(
                 LayerStackId::from_authority([23; 16]),
                 &HistoryName::new(LANE).unwrap(),
-            ),
+            )),
+            place: layerfs_protocol::daemon::MountPlace::default(),
         })
         .unwrap();
     let Reply::Bound { token, .. } = bound.reply else {
@@ -158,16 +162,26 @@ fn committed_of(fixture: &Fixture, id: u8, writes: usize) -> WorkspaceToken {
     let token = written_of(fixture, id, writes);
     let done = fixture
         .service
-        .execute_control(&Request::Commit(CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        }))
+        .execute_control(&Request::Commit(
+            CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        ))
         .unwrap_or_else(|failure| panic!("Commit: {failure:?}"));
     assert!(
-        matches!(done.reply, Reply::Committed(_)),
+        matches!(
+            done.reply,
+            Reply::Committed {
+                merged: None,
+                folded: false,
+                ..
+            }
+        ),
         "{:?}",
         done.reply
     );
@@ -201,7 +215,10 @@ fn an_unmount_after_a_commit_runs_none_of_its_reclamation() {
         .service
         .execute_control(&Request::ReleaseUnattached(token))
         .unwrap();
-    assert_eq!(closed.reply, Reply::Unmounted(token));
+    assert_eq!(
+        closed.reply,
+        Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
+    );
     drop(closed);
     assert_eq!(
         fixture.maintenance(),
@@ -244,7 +261,10 @@ fn a_released_hold_hands_the_queue_to_the_reclaim_thread() {
         .service
         .execute_control(&Request::ReleaseUnattached(token))
         .unwrap();
-    assert_eq!(closed.reply, Reply::Unmounted(token));
+    assert_eq!(
+        closed.reply,
+        Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
+    );
     drop(closed);
     fixture.cleanup();
 }
@@ -272,13 +292,15 @@ fn an_unmount_while_the_reclaim_thread_drains_is_clean() {
         .service
         .execute_control(&Request::ReleaseUnattached(token))
         .unwrap();
-    assert_eq!(closed.reply, Reply::Unmounted(token));
+    assert_eq!(
+        closed.reply,
+        Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
+    );
     let roster = fixture.sdk.owner.client();
     let gone = || {
         roster
             .observe_cleanup(None, route.namespace(), token.workspace.to_bytes())
             .unwrap()
-            == layerfs_overlay::CleanupState::Gone
     };
     assert!(gone(), "the file outlived the unmount");
     let stopped = fixture.maintenance();
@@ -327,15 +349,25 @@ fn terminal_overlay_cost() {
         if id % 2 == 0 {
             let done = fixture
                 .service
-                .execute_control(&Request::Commit(CommitControl {
-                    caller: None,
-                    token,
-                    force: false,
-                    message: None,
-                    expected: None,
-                }))
+                .execute_control(&Request::Commit(
+                    CommitControl {
+                        caller: None,
+                        token,
+                        force: false,
+                        message: None,
+                        expected: None,
+                    },
+                    None,
+                ))
                 .unwrap();
-            assert!(matches!(done.reply, Reply::Committed(_)));
+            assert!(matches!(
+                done.reply,
+                Reply::Committed {
+                    merged: None,
+                    folded: false,
+                    ..
+                }
+            ));
         }
         let commit = start.elapsed().as_micros();
         let before = fixture.maintenance();
@@ -354,7 +386,7 @@ fn terminal_overlay_cost() {
             .unwrap();
         assert!(matches!(
             result.reply,
-            Reply::Unmounted(t) | Reply::UnmountPending(t, _) if t == token
+            Reply::Unmounted(t, layerfs_protocol::daemon::CommitKnowledge::Absent) | Reply::UnmountPending(t, _) if t == token
         ));
         drop(result);
         let elapsed = start.elapsed().as_micros();
@@ -363,13 +395,12 @@ fn terminal_overlay_cost() {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_micros(50));
         }
-        while fixture
+        while !fixture
             .sdk
             .owner
             .client()
             .observe_cleanup(None, token.namespace, token.workspace.to_bytes())
             .unwrap()
-            != layerfs_overlay::CleanupState::Gone
         {
             assert!(Instant::now() < deadline, "backing held after departure");
             std::thread::sleep(Duration::from_micros(50));

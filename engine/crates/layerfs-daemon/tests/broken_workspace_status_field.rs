@@ -29,7 +29,8 @@ fn status_reports_broken_cause_only_for_the_broken_workspace() {
         &f.service
             .execute_control(&Request::Mount {
                 workspace: WorkspaceId::from_authority([0x51; 32]).unwrap(),
-                branch,
+                target: layerfs_protocol::daemon::BindTarget::Id(branch),
+                place: layerfs_protocol::daemon::MountPlace::default(),
             })
             .unwrap()
             .reply,
@@ -38,7 +39,8 @@ fn status_reports_broken_cause_only_for_the_broken_workspace() {
         &f.service
             .execute_control(&Request::Mount {
                 workspace: WorkspaceId::from_authority([0x52; 32]).unwrap(),
-                branch,
+                target: layerfs_protocol::daemon::BindTarget::Id(branch),
+                place: layerfs_protocol::daemon::MountPlace::default(),
             })
             .unwrap()
             .reply,

@@ -10,8 +10,8 @@
 //! - `workspace.listed` (error): recorded but not listed by its daemon, or
 //!   listed but not recorded.
 //! - `workspace.root` (error): its daemon holds it, but its root is not
-//!   mounted: the daemon's own observation of its kernel mount (`mounted`,
-//!   its mount phase `Ready`), not a `stat` of the root, which would block
+//!   mounted: the daemon's own observation of its kernel mount (`mounted`),
+//!   not a `stat` of the root, which would block
 //!   past any deadline on a mount that does not answer. A mount being made
 //!   or removed (`binding`, `attaching`, `closing`) is not a finding.
 //! - `workspace.activity` (error): a broken Workspace (its uncommitted

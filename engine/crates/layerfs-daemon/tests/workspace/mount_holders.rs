@@ -44,10 +44,12 @@ fn bound(f: &fixture::Fixture, request: Request) -> WorkspaceToken {
 fn bind_named_placed(f: &fixture::Fixture, tag: u8, place: MountPlace) -> WorkspaceToken {
     bound(
         f,
-        Request::MountNamedPlaced {
+        Request::Mount {
             workspace: WorkspaceId::from_authority([tag; 32]).unwrap(),
-            project: "project".to_owned(),
-            branch: "work".to_owned(),
+            target: layerfs_protocol::daemon::BindTarget::Named {
+                project: "project".to_owned(),
+                branch: "work".to_owned(),
+            },
             place,
         },
     )
@@ -57,10 +59,13 @@ fn bind_named_placed(f: &fixture::Fixture, tag: u8, place: MountPlace) -> Worksp
 fn bind_named(f: &fixture::Fixture, tag: u8) -> WorkspaceToken {
     bound(
         f,
-        Request::MountNamed {
+        Request::Mount {
             workspace: WorkspaceId::from_authority([tag; 32]).unwrap(),
-            project: "project".to_owned(),
-            branch: "work".to_owned(),
+            target: layerfs_protocol::daemon::BindTarget::Named {
+                project: "project".to_owned(),
+                branch: "work".to_owned(),
+            },
+            place: layerfs_protocol::daemon::MountPlace::default(),
         },
     )
 }
@@ -71,7 +76,10 @@ fn unmount(f: &fixture::Fixture, token: WorkspaceToken) {
         .execute_control(&Request::ReleaseUnattached(token))
         .unwrap()
         .reply;
-    assert_eq!(reply, Reply::Unmounted(token));
+    assert_eq!(
+        reply,
+        Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
+    );
 }
 
 /// The one holder a live mount leaves in `MountsActive`.

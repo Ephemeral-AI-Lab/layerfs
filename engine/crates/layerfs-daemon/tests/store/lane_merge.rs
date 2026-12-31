@@ -258,10 +258,11 @@ fn mounted_writes(
         .service
         .execute_control(&Request::Mount {
             workspace: WorkspaceId::from_authority([id; 32]).unwrap(),
-            branch: BranchId::named(
+            target: layerfs_protocol::daemon::BindTarget::Id(BranchId::named(
                 LayerStackId::from_authority([23; 16]),
                 &HistoryName::new(LANE).unwrap(),
-            ),
+            )),
+            place: layerfs_protocol::daemon::MountPlace::default(),
         })
         .unwrap();
     let Reply::Bound { token, .. } = bound.reply else {
@@ -373,13 +374,16 @@ fn commit_held(
         let worker = scope.spawn(|| {
             fixture
                 .service
-                .execute_control(&Request::Commit(CommitControl {
-                    caller: None,
-                    token,
-                    force: false,
-                    message: None,
-                    expected: None,
-                }))
+                .execute_control(&Request::Commit(
+                    CommitControl {
+                        caller: None,
+                        token,
+                        force: false,
+                        message: None,
+                        expected: None,
+                    },
+                    None,
+                ))
                 .map(|done| done.reply)
                 .map_err(|failure| format!("{failure:?}"))
         });
@@ -408,13 +412,16 @@ fn commit_plain(fixture: &Fixture, token: layerfs_protocol::daemon::WorkspaceTok
     let start = Instant::now();
     let reply = fixture
         .service
-        .execute_control(&Request::Commit(CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        }))
+        .execute_control(&Request::Commit(
+            CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        ))
         .map(|done| done.reply)
         .map_err(|failure| format!("{failure:?}"));
     let held = Held {
@@ -429,7 +436,18 @@ fn commit_plain(fixture: &Fixture, token: layerfs_protocol::daemon::WorkspaceTok
 }
 
 fn published(reply: &Result<Reply, String>) -> bool {
-    matches!(reply, Ok(Reply::Committed(_) | Reply::MergeCommitted(_)))
+    matches!(
+        reply,
+        Ok(Reply::Committed {
+            merged: None,
+            folded: false,
+            ..
+        } | Reply::Committed {
+            merged: Some(_),
+            folded: false,
+            ..
+        })
+    )
 }
 
 #[test]
@@ -707,13 +725,16 @@ fn commit(
 ) -> Result<Reply, String> {
     fixture
         .service
-        .execute_control(&Request::Commit(CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        }))
+        .execute_control(&Request::Commit(
+            CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        ))
         .map(|done| done.reply)
         .map_err(|failure| format!("{failure:?}"))
 }

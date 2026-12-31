@@ -8,9 +8,7 @@ use layerfs_daemon::workspace::{
 use layerfs_daemon::{Owner, OwnerConfig};
 use layerfs_history::{BranchId, WorkspaceId};
 use layerfs_overlay::ProfileConfig;
-use layerfs_protocol::daemon::{
-    CommitControl, ControlCode, DetachDisposition, Reply, Request, WorkspaceToken,
-};
+use layerfs_protocol::daemon::{CommitControl, ControlCode, Reply, Request, WorkspaceToken};
 use layerfs_storage::ReservationBlocks;
 use layerfs_store_service::telemetry::{mark_phases, PhaseMark, Recording};
 use layerfs_vfs::{Operation, Outcome, Position, Time};
@@ -101,7 +99,8 @@ fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
 fn mount(service: &Service, id: u8, branch: BranchId) -> Result<WorkspaceToken, Failure> {
     let done = service.execute_control(&Request::Mount {
         workspace: WorkspaceId::from_authority([id; 32]).unwrap(),
-        branch,
+        target: layerfs_protocol::daemon::BindTarget::Id(branch),
+        place: layerfs_protocol::daemon::MountPlace::default(),
     })?;
     match done.reply {
         Reply::Bound { token, .. } => Ok(token),
@@ -110,13 +109,16 @@ fn mount(service: &Service, id: u8, branch: BranchId) -> Result<WorkspaceToken, 
 }
 
 fn commit_request(token: WorkspaceToken, force: bool) -> Request {
-    Request::Commit(CommitControl {
-        caller: None,
-        token,
-        force,
-        message: None,
-        expected: None,
-    })
+    Request::Commit(
+        CommitControl {
+            caller: None,
+            token,
+            force,
+            message: None,
+            expected: None,
+        },
+        None,
+    )
 }
 
 fn write_file(service: &Service, token: WorkspaceToken, name: &str, bytes: &[u8]) {
@@ -203,7 +205,10 @@ fn g1_status_cleanup_pending_then_missing_keeps_replacement() {
     let old_overlay = fixture.directory.join(format!("{}.sqlite", old.namespace));
     assert!(old_overlay.exists());
     let unmounted = service.unmount(old).unwrap();
-    assert_eq!(unmounted.reply, Reply::Unmounted(old));
+    assert_eq!(
+        unmounted.reply,
+        Reply::Unmounted(old, layerfs_protocol::daemon::CommitKnowledge::Absent)
+    );
     assert!(old_overlay.exists(), "held operation keeps cleanup pending");
     match service.execute_control(&Request::Status(old)) {
         Err(Failure::Rejected(ControlCode::Busy, detail)) => {
@@ -221,7 +226,15 @@ fn g1_status_cleanup_pending_then_missing_keeps_replacement() {
     assert!(
         matches!(
             committed.reply,
-            Reply::Committed(_) | Reply::MergeCommitted(_)
+            Reply::Committed {
+                merged: None,
+                folded: false,
+                ..
+            } | Reply::Committed {
+                merged: Some(_),
+                folded: false,
+                ..
+            }
         ),
         "replacement commit: {:?}",
         committed.reply
@@ -256,7 +269,13 @@ fn g1_status_cleanup_pending_then_missing_keeps_replacement() {
     let operation = service.operation(replacement).unwrap();
     drop(operation);
     let closed = service.unmount(replacement).unwrap();
-    assert_eq!(closed.reply, Reply::Unmounted(replacement));
+    assert_eq!(
+        closed.reply,
+        Reply::Unmounted(
+            replacement,
+            layerfs_protocol::daemon::CommitKnowledge::Absent
+        )
+    );
     wait_until("replacement cleanup", || service.workspaces() == Some(0));
     drop(service);
     owner.stop().unwrap();
@@ -304,7 +323,7 @@ fn g3_lost_force_reply_spends_ticket_without_second_detach() {
     )));
     let service = Service::with_export(store.clone(), &owner, export.clone());
     let token = mount(&service, 0xb1, fixture.branch).unwrap();
-    let attached = service.execute_control(&Request::Attach(token)).unwrap();
+    let attached = service.execute_control(&Request::attach(token)).unwrap();
     assert!(
         matches!(attached.reply, Reply::Ready(_)),
         "attach: {:?}",
@@ -338,7 +357,6 @@ fn g3_lost_force_reply_spends_ticket_without_second_detach() {
     match &first.reply {
         Reply::ForceUnmounted(forced) => {
             assert_eq!(forced.token, token);
-            assert_eq!(forced.outcome.facts.detach, DetachDisposition::Detached);
         }
         other => panic!("expected ForceUnmounted, got {other:?}"),
     }

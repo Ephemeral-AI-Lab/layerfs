@@ -104,6 +104,7 @@ fn parallel_workspace_commits_keep_distinct_captures_and_one_admission_each() {
                     message: None,
                     expected: None,
                 },
+                None,
             ));
             let _ = tx.send((tag, result));
         }));
@@ -174,8 +175,16 @@ fn parallel_workspace_commits_keep_distinct_captures_and_one_admission_each() {
         }
         if let Ok(done) = result {
             let outcome = match done.reply {
-                Reply::Committed(outcome) => Some((outcome, false)),
-                Reply::MergeCommitted(merged) => Some((merged.outcome, true)),
+                Reply::Committed {
+                    outcome,
+                    merged: None,
+                    folded: false,
+                } => Some((outcome, false)),
+                Reply::Committed {
+                    outcome,
+                    merged: Some(_),
+                    folded: false,
+                } => Some((outcome, true)),
                 _ => None,
             };
             if let Some((CommitOutcome::Committed { record, .. }, merged)) = outcome {

@@ -1,7 +1,6 @@
 //! Explicit per-control numeric observations of existing counters only.
 pub(crate) use super::schema::{commit_parts, namespace_values, save_values, storage_values};
 
-use super::super::connection::slots::SlotClass;
 use super::super::Application;
 use crate::workspace::{Failure, Success};
 use layerfs_protocol::daemon::{Call, ControlCode, Request};
@@ -146,7 +145,7 @@ pub(super) type Observed = (
     Option<SdkValue>,
 );
 impl Application {
-    pub(crate) fn observed_control(&self, call: &Call, slot: usize, class: SlotClass) -> Observed {
+    pub(crate) fn observed_control(&self, call: &Call, slot: usize, reserved: bool) -> Observed {
         let operation = match call.request.without_observation() {
             Ok(operation) => operation,
             Err(_) => {
@@ -195,7 +194,7 @@ impl Application {
         let saves_before = saves.as_ref().map(|store| store.save_counters());
         let observed_before = observing.elapsed();
         let recording = traced.then(crate::telemetry::Recording::start);
-        let outcome = self.control_operation(operation, class);
+        let outcome = self.control_operation(operation, reserved);
         let reports = recording.map(crate::telemetry::Recording::finish);
         let observed_after = std::time::Instant::now();
         let sql = sessions
@@ -376,26 +375,21 @@ impl Application {
         Some(read(opened))
     }
 }
+/// Retired codes include Locate (10) and older Mount and Attach forms (16–19, 21).
 fn operation_code(operation: &Request) -> u64 {
     match operation {
         Request::Mount { .. } => 1,
-        Request::Commit(_) | Request::CommitAttempt(_, _) => 2,
+        Request::Commit(_, _) => 2,
         Request::Status(_) => 3,
         Request::Hello(_) => 7,
         Request::EndSession => 8,
-        Request::Attach(_) => 9,
-        Request::AttachNamed { .. } => 21,
-        Request::Locate(_) => 10,
+        Request::Attach { .. } => 9,
         Request::DetachRevoked(_, _) => 29,
         Request::RevokeForUnmount(_) => 30,
         Request::ResumeRelease(_) => 32,
         Request::ReleaseUnattached(_) => 31,
         Request::Observed { .. } => 12,
         Request::Sdk(_) => 15,
-        Request::MountNamed { .. } => 16,
-        Request::MountPlaced { .. } => 17,
-        Request::MountNamedPlaced { .. } => 18,
-        Request::AttachWith { .. } => 19,
         Request::Drain(_) => 20,
     }
 }

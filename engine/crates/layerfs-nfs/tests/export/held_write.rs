@@ -11,7 +11,7 @@ use layerfs_daemon::workspace::{
     ExportServing, ExportServingConfig, Failure, Helper, Mounter, Service,
 };
 use layerfs_history::WorkspaceId;
-use layerfs_protocol::daemon::{Activity, CommitControl, MountPhase, WorkspaceToken};
+use layerfs_protocol::daemon::{Activity, CommitControl, WorkspaceToken};
 use layerfs_protocol::daemon::{ControlCode, ReadyMount, Reply, Request};
 use std::{
     fs,
@@ -74,13 +74,14 @@ impl Served {
         let service = rig.service(Arc::new(ExportServing::start(config)));
         let bound = service.execute_control(&Request::Mount {
             workspace: WorkspaceId::from_authority([71; 32]).unwrap(),
-            branch: rig.branch,
+            target: layerfs_protocol::daemon::BindTarget::Id(rig.branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
         });
         let Reply::Bound { token, .. } = bound.unwrap().reply else {
             panic!("no binding");
         };
         let Reply::Ready(ready) = service
-            .execute_control(&Request::Attach(token))
+            .execute_control(&Request::attach(token))
             .unwrap()
             .reply
         else {
@@ -134,10 +135,10 @@ impl Served {
         assert!(matches!(closed.reply, Reply::ForceUnmounted(done) if done.token == self.token));
     }
 
-    fn phase(&self) -> MountPhase {
+    fn mounted(&self) -> bool {
         let status = self.service().execute_control(&Request::Status(self.token));
         match status.unwrap().reply {
-            Reply::Status(status) => status.kernel.expect("kernel block").phase,
+            Reply::Status(status) => status.kernel.expect("kernel block").mounted,
             other => panic!("{other:?}"),
         }
     }
@@ -203,7 +204,7 @@ fn failed_flush_refuses_drain_but_force_closes_the_listed_mount() {
         "{}",
         failure.detail
     );
-    assert_eq!(served.phase(), MountPhase::Ready);
+    assert!(served.mounted());
     assert!(Path::new(&served.ready.directory).is_dir());
     served.close();
 }
@@ -231,7 +232,7 @@ fn a_write_back_that_does_not_end_is_refused_at_the_deadline() {
         "{}",
         failure.detail
     );
-    assert_eq!(served.phase(), MountPhase::Ready);
+    assert!(served.mounted());
     assert!(started.elapsed() < Duration::from_secs(20));
     served.close();
 }
@@ -254,13 +255,16 @@ fn a_missing_program_does_not_refuse_a_clean_unmount() {
 #[test]
 fn nothing_is_asked_for_beside_a_running_commit() {
     let served = Served::new("beside", asking);
-    let commit = Request::Commit(CommitControl {
-        caller: None,
-        token: served.token,
-        force: false,
-        message: Some("held".into()),
-        expected: None,
-    });
+    let commit = Request::Commit(
+        CommitControl {
+            caller: None,
+            token: served.token,
+            force: false,
+            message: Some("held".into()),
+            expected: None,
+        },
+        None,
+    );
     std::thread::scope(|scope| {
         let call = scope.spawn(|| served.service().execute_control(&commit));
         let end = Instant::now() + Duration::from_secs(15);
@@ -285,7 +289,17 @@ fn nothing_is_asked_for_beside_a_running_commit() {
             panic!("no status");
         };
         assert_eq!(status.activity, Activity::Committing);
-        assert!(matches!(committed, Reply::Committed(_)), "{committed:?}");
+        assert!(
+            matches!(
+                committed,
+                Reply::Committed {
+                    merged: None,
+                    folded: false,
+                    ..
+                }
+            ),
+            "{committed:?}"
+        );
     });
 }
 
@@ -293,7 +307,7 @@ fn nothing_is_asked_for_beside_a_running_commit() {
 /// The original generation must remain charged until the Commit gives up.
 #[test]
 fn force_detaches_before_a_commits_nfs_flush_returns() {
-    use layerfs_protocol::daemon::{CommitKnowledge, DetachDisposition, ForcedCleanup};
+    use layerfs_protocol::daemon::{CommitKnowledge, ForcedCleanup};
 
     let served = Served::new("force-flush", asking);
     let token = served.token;
@@ -301,13 +315,16 @@ fn force_detaches_before_a_commits_nfs_flush_returns() {
     let service = served.service();
     std::thread::scope(|scope| {
         let call = scope.spawn(|| {
-            service.execute_control(&Request::Commit(CommitControl {
-                caller: None,
-                token,
-                force: false,
-                message: None,
-                expected: None,
-            }))
+            service.execute_control(&Request::Commit(
+                CommitControl {
+                    caller: None,
+                    token,
+                    force: false,
+                    message: None,
+                    expected: None,
+                },
+                None,
+            ))
         });
         let deadline = Instant::now() + Duration::from_secs(10);
         while !served.base.join("asked").exists() {
@@ -324,9 +341,8 @@ fn force_detaches_before_a_commits_nfs_flush_returns() {
         let Reply::ForceUnmounted(done) = detached.reply else {
             panic!("expected confirmed NFS detach");
         };
-        assert_eq!(done.outcome.facts.detach, DetachDisposition::Detached);
-        assert_eq!(done.outcome.facts.commit, CommitKnowledge::Unknown);
-        assert_eq!(done.outcome.cleanup, ForcedCleanup::Held);
+        assert_eq!(done.commit, CommitKnowledge::Unknown);
+        assert_eq!(done.cleanup, ForcedCleanup::Held);
         assert!(fs::read(served.base.join("table")).unwrap().is_empty());
         assert!(!call.is_finished());
         assert_eq!(service.workspaces(), Some(1));

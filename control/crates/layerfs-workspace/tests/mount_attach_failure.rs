@@ -64,7 +64,7 @@ enum Release {
 }
 
 /// The requests the stand-in was sent, in order, Hello and Status left out:
-/// `MountNamed <id>`, `AttachWith`, `Release <id>`.
+/// `MountNamed <id>`, `Attach`, `Release <id>`.
 type Sent = Arc<Mutex<Vec<String>>>;
 
 fn id(workspace: &WorkspaceId) -> String {
@@ -119,13 +119,13 @@ fn serve(stream: TcpStream, attach: Attach, release: Release, seen: &Sent) {
             Request::Hello(_) => Reply::Hello(DaemonStatus {
                 instance: DAEMON_INSTANCE,
                 phase: DaemonPhase::ControlReady,
-                overlay_sqlite: Some("3.51.0".into()),
-                store_sqlite: Some("3.51.0".into()),
                 store_session: layerfs_protocol::daemon::StoreSession::Unknown,
                 build: DaemonBuild::parse(&format!("unknown {EMPTY_SHA256}")).unwrap(),
             }),
-            Request::MountNamedPlaced {
-                workspace, branch, ..
+            Request::Mount {
+                workspace,
+                target: layerfs_protocol::daemon::BindTarget::Named { branch, .. },
+                ..
             } => {
                 seen.lock()
                     .unwrap()
@@ -141,8 +141,8 @@ fn serve(stream: TcpStream, attach: Attach, release: Release, seen: &Sent) {
                     },
                 }
             }
-            Request::AttachWith { .. } => {
-                seen.lock().unwrap().push("AttachWith".to_owned());
+            Request::Attach { .. } => {
+                seen.lock().unwrap().push("Attach".to_owned());
                 match attach {
                     Attach::Refused(code, phase, detail) => refused(code, phase, detail),
                     Attach::Drop | Attach::Unbound(_) | Attach::Full => break,
@@ -153,7 +153,9 @@ fn serve(stream: TcpStream, attach: Attach, release: Release, seen: &Sent) {
                     .unwrap()
                     .push(format!("Release {}", id(&token.workspace)));
                 match release {
-                    Release::Ok => Reply::Unmounted(token),
+                    Release::Ok => {
+                        Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
+                    }
                     Release::Absent => {
                         refused(ControlCode::Missing, "admission", "Workspace absent")
                     }
@@ -421,7 +423,7 @@ fn a_refused_attach_releases_the_workspace_the_mount_just_bound() {
             sent,
             [
                 format!("MountNamed {id}"),
-                "AttachWith".to_owned(),
+                "Attach".to_owned(),
                 format!("Release {id}")
             ],
             "{tag}"
@@ -472,7 +474,7 @@ fn a_refused_release_names_the_workspace_that_stays_bound() {
             sent,
             [
                 format!("MountNamed {id}"),
-                "AttachWith".to_owned(),
+                "Attach".to_owned(),
                 format!("Release {id}")
             ],
             "{tag}"
@@ -534,7 +536,7 @@ fn an_unknown_attach_sends_no_unmount() {
         let (sent, id) = asked(&sent);
         assert_eq!(
             sent,
-            [format!("MountNamed {id}"), "AttachWith".to_owned()],
+            [format!("MountNamed {id}"), "Attach".to_owned()],
             "{tag}"
         );
         assert!(

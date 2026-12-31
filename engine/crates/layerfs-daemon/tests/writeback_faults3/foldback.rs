@@ -87,13 +87,16 @@ fn setup(
                 let _ = opened.send(fd);
             }
         })));
-        let done = service.execute_control(&Request::Commit(CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        }));
+        let done = service.execute_control(&Request::Commit(
+            CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        ));
         mark_phases(None);
         let _ = finished.send(done);
     });
@@ -101,7 +104,7 @@ fn setup(
         .recv_timeout(Duration::from_secs(30))
         .expect("A's Commit did not return");
     assert!(
-        matches!(&done, Ok(done) if matches!(done.reply, layerfs_protocol::daemon::Reply::MergeFolded(_))),
+        matches!(&done, Ok(done) if matches!(done.reply, layerfs_protocol::daemon::Reply::Committed { merged: Some(_), folded: true, .. })),
         "A must confirm publication and warn about the local fold: {}",
         outcome(&done)
     );

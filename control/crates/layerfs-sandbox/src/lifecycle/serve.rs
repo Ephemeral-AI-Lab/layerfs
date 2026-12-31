@@ -63,9 +63,6 @@ pub fn setup(
         limits: DaemonLimits {
             connections: DAEMON_CONNECTIONS,
             handshake_ms: 2000,
-            // Retained for the `LFSD\x09` layout; ignored by the daemon.
-            idle_ttl_ms: 60_000,
-            request_deadline_ms: 3_600_000,
             // The daemon's shared immutable-object cache: a fixed bound, the
             // daemon's own default. 64 KiB held too few directory and inode
             // pages for lookups in a large directory to stay resident

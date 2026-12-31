@@ -1,8 +1,7 @@
-//! Which attach request a mount sends: `Attach` or `AttachNamed` without
-//! writeback, `AttachWith` with it, the Workspace's name kept either way.
-//! The host route names every mount, so a writeback mount that dropped to
-//! `AttachNamed` would silently lose its writeback. `allow_other` (#1207)
-//! is `AttachWith` too, never dropped.
+//! What the one attach request of a mount carries: the Workspace's name, the
+//! channel's writeback and `allow_other` (#1207), each kept, never dropped.
+//! The host route names every mount, so a named writeback mount must still
+//! ask for writeback.
 //!
 //! Nothing runs: a stand-in daemon answers Hello and refuses everything
 //! else, recording what it was sent.
@@ -41,8 +40,6 @@ fn serve(stream: TcpStream, seen: &Sent) {
             Request::Hello(_) => Reply::Hello(DaemonStatus {
                 instance: DAEMON_INSTANCE,
                 phase: DaemonPhase::ControlReady,
-                overlay_sqlite: Some("3.51.0".into()),
-                store_sqlite: Some("3.51.0".into()),
                 store_session: layerfs_protocol::daemon::StoreSession::Unknown,
                 build: layerfs_protocol::daemon::DaemonBuild {
                     stamp: "unknown".to_owned(),
@@ -114,17 +111,20 @@ fn token() -> WorkspaceToken {
 
 #[test]
 fn a_writeback_mount_asks_for_writeback_with_and_without_a_name() {
-    assert_eq!(sent(false, None), Request::Attach(token()));
+    assert_eq!(sent(false, None), Request::attach(token()));
     assert_eq!(
         sent(false, Some("feature-login")),
-        Request::AttachNamed {
+        Request::Attach {
             token: token(),
-            name: "feature-login".into(),
+            writeback: false,
+            name: Some("feature-login".into()),
+            target: None,
+            allow_other: false
         }
     );
     assert_eq!(
         sent(true, None),
-        Request::AttachWith {
+        Request::Attach {
             token: token(),
             writeback: true,
             name: None,
@@ -134,7 +134,7 @@ fn a_writeback_mount_asks_for_writeback_with_and_without_a_name() {
     );
     assert_eq!(
         sent(true, Some("feature-login")),
-        Request::AttachWith {
+        Request::Attach {
             token: token(),
             writeback: true,
             name: Some("feature-login".into()),
@@ -148,7 +148,7 @@ fn a_writeback_mount_asks_for_writeback_with_and_without_a_name() {
 fn an_allow_other_mount_asks_for_it_with_and_without_a_name() {
     assert_eq!(
         sent_with(false, true, None),
-        Request::AttachWith {
+        Request::Attach {
             token: token(),
             writeback: false,
             name: None,
@@ -158,7 +158,7 @@ fn an_allow_other_mount_asks_for_it_with_and_without_a_name() {
     );
     assert_eq!(
         sent_with(false, true, Some("feature-login")),
-        Request::AttachWith {
+        Request::Attach {
             token: token(),
             writeback: false,
             name: Some("feature-login".into()),

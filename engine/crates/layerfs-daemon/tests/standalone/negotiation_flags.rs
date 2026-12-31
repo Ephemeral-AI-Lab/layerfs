@@ -45,7 +45,7 @@
 //! Loops: section 8.1 said "Loops | 2" until 2026-10-10, when owner decision
 //! C-9 corrected it to the product's one receive loop per mount
 //! (`layerfs-fuse` `dispatch/types.rs`, `RECEIVE_SLOTS = 1`). The test asserts
-//! that the receipt, control Status and the process's own thread table agree
+//! that the receipt, the session observer and the process's own thread table agree
 //! on one. It counts every receive-loop thread of the process, so it is a
 //! binary of its own (#828): another test's mount would add to the count.
 #![cfg(target_os = "linux")]
@@ -63,7 +63,7 @@ mod mounted;
 #[path = "../support/mounted_commit.rs"]
 mod rig;
 use layerfs_fuse::request::Opcode;
-use layerfs_protocol::daemon::{MountPhase, Reply};
+use layerfs_protocol::daemon::Reply;
 use mounted::{mount_entry, until};
 use nix::{
     libc,
@@ -407,12 +407,12 @@ fn fp2_the_ready_receipt_is_exactly_the_section_8_1_profile_with_every_forbidden
     assert_eq!(congestion, u64::from(receipt.congestion_threshold));
     assert!(receipt.abort_bound, "the abort control was bound at Attach");
 
-    // Loops: section 8.1's one, in the receipt, control Status and the
+    // Loops: section 8.1's one, in the receipt, the session observer and the
     // kernel's thread table.
     let status = rig.harness.status(ready.token);
     let kernel = status.kernel.unwrap();
-    assert_eq!(kernel.phase, MountPhase::Ready);
-    let work = kernel.work.unwrap();
+    assert!(kernel.mounted);
+    let work = rig.harness.mount_work(ready.token);
     let threads = loop_threads();
     println!(
         "FP-2 loops: declared receive workers; receipt.loops={} status(loops_configured={} loops_entered={}) receive-loop threads in /proc/self/task={threads}",
@@ -448,7 +448,10 @@ fn fp2_the_ready_receipt_is_exactly_the_section_8_1_profile_with_every_forbidden
         loop_threads() == 0
     });
     let closed = rig.harness.release(helper).unwrap();
-    assert_eq!(closed.reply, Reply::Unmounted(helper));
+    assert_eq!(
+        closed.reply,
+        Reply::Unmounted(helper, layerfs_protocol::daemon::CommitKnowledge::Absent)
+    );
     drop(closed);
     rig.finish();
 }
@@ -502,14 +505,8 @@ fn fp2_the_kernel_sends_the_requests_of_a_connection_without_four_forbidden_capa
     drop(file);
     assert_eq!(fs::read(&path).unwrap(), b"xxxxx");
 
-    let work = rig
-        .harness
-        .status(ready.token)
-        .kernel
-        .unwrap()
-        .work
-        .unwrap();
-    assert_eq!((work.retained, work.terminal), (0, 0));
+    let work = rig.harness.mount_work(ready.token);
+    assert_eq!(work.terminal, 0);
     let receipt = rig.unmount(&ready);
     let counts = opcodes(&receipt);
     let count = |opcode: Opcode| counts[opcode as usize];
@@ -547,7 +544,10 @@ fn fp2_the_kernel_sends_the_requests_of_a_connection_without_four_forbidden_capa
     );
     drop(guard);
     let closed = rig.harness.release(helper).unwrap();
-    assert_eq!(closed.reply, Reply::Unmounted(helper));
+    assert_eq!(
+        closed.reply,
+        Reply::Unmounted(helper, layerfs_protocol::daemon::CommitKnowledge::Absent)
+    );
     drop(closed);
     rig.finish();
 }
@@ -617,7 +617,10 @@ fn fp2_the_largest_read_and_write_frames_stay_within_the_negotiated_131072() {
     assert!(count(Opcode::Write) >= LENGTH as u64 / LIMIT, "{receipt}");
     drop(guard);
     let closed = rig.harness.release(helper).unwrap();
-    assert_eq!(closed.reply, Reply::Unmounted(helper));
+    assert_eq!(
+        closed.reply,
+        Reply::Unmounted(helper, layerfs_protocol::daemon::CommitKnowledge::Absent)
+    );
     drop(closed);
     rig.finish();
 }

@@ -48,7 +48,8 @@ fn writeback_attach_without_kernel_serving_releases_binding() {
     let bound = plain
         .execute_control(&Request::Mount {
             workspace: WorkspaceId::from_authority([77; 32]).unwrap(),
-            branch: rig.harness.branch,
+            target: layerfs_protocol::daemon::BindTarget::Id(rig.harness.branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
         })
         .unwrap();
     let token = match bound.reply {
@@ -56,7 +57,7 @@ fn writeback_attach_without_kernel_serving_releases_binding() {
         other => panic!("{other:?}"),
     };
     let during = listing(&rig.fixture.directory);
-    let refused = plain.execute_control(&Request::AttachWith {
+    let refused = plain.execute_control(&Request::Attach {
         token,
         writeback: true,
         name: None,

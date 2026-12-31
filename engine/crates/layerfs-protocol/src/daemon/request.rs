@@ -5,7 +5,7 @@ use crate::{
     wire::{Reader, Writer},
 };
 use layerfs_history::{BranchId, WorkspaceId};
-pub(crate) const MAGIC: &[u8] = b"LFSC\x03";
+pub(crate) const MAGIC: &[u8] = b"LFSC\x04";
 /// A named mount's project and Branch names travel as given, invalid ones
 /// too (the daemon refuses them as its lookup does), up to the field limit.
 const NAME_FIELD: usize = u16::MAX as usize;
@@ -68,89 +68,57 @@ impl Call {
                 out.byte(7)?;
                 crate::daemon::hello::put_request(&mut out, value)?;
             }
-            Request::Mount { workspace, branch } => {
+            Request::Mount {
+                workspace,
+                target,
+                place,
+            } => {
                 out.byte(1)?;
                 out.put(&workspace.to_bytes())?;
-                out.put(&branch.to_bytes())?;
-            }
-            Request::MountNamed {
-                workspace,
-                project,
-                branch,
-            } => {
-                out.byte(15)?;
-                out.put(&workspace.to_bytes())?;
-                out.blob(project.as_bytes())?;
-                out.blob(branch.as_bytes())?;
-            }
-            Request::MountPlaced {
-                workspace,
-                branch,
-                place,
-            } => {
-                out.byte(16)?;
-                out.put(&workspace.to_bytes())?;
-                out.put(&branch.to_bytes())?;
-                put_place(&mut out, place)?;
-            }
-            Request::MountNamedPlaced {
-                workspace,
-                project,
-                branch,
-                place,
-            } => {
-                out.byte(17)?;
-                out.put(&workspace.to_bytes())?;
-                out.blob(project.as_bytes())?;
-                out.blob(branch.as_bytes())?;
+                match target {
+                    BindTarget::Id(branch) => {
+                        out.byte(1)?;
+                        out.put(&branch.to_bytes())?;
+                    }
+                    BindTarget::Named { project, branch } => {
+                        out.byte(2)?;
+                        out.blob(project.as_bytes())?;
+                        out.blob(branch.as_bytes())?;
+                    }
+                }
                 put_place(&mut out, place)?;
             }
             Request::Sdk(value) => {
                 out.byte(20)?;
                 crate::sdk::put_call(&mut out, value)?;
             }
-            Request::CommitAttempt(value, attempt) => {
-                out.byte(26)?;
-                out.put(attempt.as_slice())?;
-                crate::daemon::commit::put_commit_control(&mut out, value)?;
-            }
-            Request::Commit(value) => {
+            Request::Commit(value, attempt) => {
                 out.byte(2)?;
+                out.byte(u8::from(attempt.is_some()))?;
+                if let Some(attempt) = attempt {
+                    out.put(attempt.as_slice())?;
+                }
                 crate::daemon::commit::put_commit_control(&mut out, value)?;
             }
             Request::Status(token) => {
                 out.byte(3)?;
                 put_token(&mut out, *token)?;
             }
-            Request::Attach(token) => {
-                out.byte(9)?;
-                put_token(&mut out, *token)?;
-            }
-            Request::AttachNamed { token, name } => {
-                out.byte(18)?;
-                put_token(&mut out, *token)?;
-                out.blob(checked_mount_name(name)?.as_bytes())?;
-            }
-            Request::AttachWith {
+            Request::Attach {
                 token,
                 writeback,
                 name,
                 target,
                 allow_other,
             } => {
-                // Without a target the record keeps its original form (22);
-                // `allow_other` is its own pair of kinds (24, 25), so a
-                // mount without it is the record it always was (#1207).
-                let kind = match (*allow_other, target.is_some()) {
-                    (false, false) => 22,
-                    (false, true) => 23,
-                    (true, false) => 24,
-                    (true, true) => 25,
-                };
-                out.byte(kind)?;
+                out.byte(9)?;
                 put_token(&mut out, *token)?;
-                out.byte(u8::from(*writeback))?;
-                out.byte(u8::from(name.is_some()))?;
+                out.byte(
+                    u8::from(*writeback)
+                        | (u8::from(name.is_some()) << 1)
+                        | (u8::from(target.is_some()) << 2)
+                        | (u8::from(*allow_other) << 3),
+                )?;
                 if let Some(name) = name {
                     out.blob(checked_mount_name(name)?.as_bytes())?;
                 }
@@ -161,10 +129,6 @@ impl Call {
             Request::Drain(token) => {
                 out.byte(19)?;
                 put_token(&mut out, *token)?;
-            }
-            Request::Locate(workspace) => {
-                out.byte(10)?;
-                out.put(&workspace.to_bytes())?;
             }
             Request::DetachRevoked(token, ticket) => {
                 out.byte(29)?;
@@ -214,61 +178,58 @@ impl Call {
         } else {
             tag
         };
-        // 5, 6 and 14 belonged to requests removed in #1696; 13 belonged to
-        // Cleanup removed in #469; never use them again.
+        // Retired: 5, 6, 14 (#1696), Locate (10), Cleanup (13), and the
+        // Mount, Attach and Commit forms (15–18, 22–26) folded into 1, 9 and 2.
         let request = match tag {
             8 => Request::EndSession,
             7 => Request::Hello(crate::daemon::hello::request(&mut input)?),
             1 => Request::Mount {
                 workspace: history(WorkspaceId::from_authority(input.array()?))?,
-                branch: history(BranchId::from_bytes(input.array()?))?,
-            },
-            15 => Request::MountNamed {
-                workspace: history(WorkspaceId::from_authority(input.array()?))?,
-                project: input.text(NAME_FIELD)?,
-                branch: input.text(NAME_FIELD)?,
-            },
-            16 => Request::MountPlaced {
-                workspace: history(WorkspaceId::from_authority(input.array()?))?,
-                branch: history(BranchId::from_bytes(input.array()?))?,
+                target: match input.byte()? {
+                    1 => BindTarget::Id(history(BranchId::from_bytes(input.array()?))?),
+                    2 => BindTarget::Named {
+                        project: input.text(NAME_FIELD)?,
+                        branch: input.text(NAME_FIELD)?,
+                    },
+                    _ => return Err(ControlError("mount target kind")),
+                },
                 place: place(&mut input)?,
             },
-            17 => Request::MountNamedPlaced {
-                workspace: history(WorkspaceId::from_authority(input.array()?))?,
-                project: input.text(NAME_FIELD)?,
-                branch: input.text(NAME_FIELD)?,
-                place: place(&mut input)?,
-            },
-            26 => {
-                let attempt = layerfs_history::CommitAttempt::from_bytes(input.array()?);
-                Request::CommitAttempt(crate::daemon::commit::commit_control(&mut input)?, attempt)
+            2 => {
+                let attempt = match boolean(&mut input)? {
+                    true => Some(layerfs_history::CommitAttempt::from_bytes(input.array()?)),
+                    false => None,
+                };
+                Request::Commit(crate::daemon::commit::commit_control(&mut input)?, attempt)
             }
-            2 => Request::Commit(crate::daemon::commit::commit_control(&mut input)?),
             20 => Request::Sdk(crate::sdk::call(&mut input)?),
             3 => Request::Status(token(&mut input)?),
-            9 => Request::Attach(token(&mut input)?),
-            18 => Request::AttachNamed {
-                token: token(&mut input)?,
-                name: checked_mount_name(&input.text(MOUNT_NAME_LIMIT)?)?.to_owned(),
-            },
-            kind @ (22..=25) => Request::AttachWith {
-                token: token(&mut input)?,
-                writeback: boolean(&mut input)?,
-                name: match boolean(&mut input)? {
+            9 => {
+                let token = token(&mut input)?;
+                let flags = input.byte()?;
+                if flags & !0b1111 != 0 {
+                    return Err(ControlError("attach flags"));
+                }
+                let name = match flags & 2 != 0 {
                     true => Some(checked_mount_name(&input.text(MOUNT_NAME_LIMIT)?)?.to_owned()),
                     false => None,
-                },
-                target: match kind {
-                    23 | 25 => Some(
+                };
+                let target = match flags & 4 != 0 {
+                    true => Some(
                         checked_mount_target(&input.text(crate::daemon::MOUNT_DIRECTORY_LIMIT)?)?
                             .to_owned(),
                     ),
-                    _ => None,
-                },
-                allow_other: kind >= 24,
-            },
+                    false => None,
+                };
+                Request::Attach {
+                    token,
+                    writeback: flags & 1 != 0,
+                    name,
+                    target,
+                    allow_other: flags & 8 != 0,
+                }
+            }
             19 => Request::Drain(token(&mut input)?),
-            10 => Request::Locate(history(WorkspaceId::from_authority(input.array()?))?),
             29 => Request::DetachRevoked(token(&mut input)?, u64::from_be_bytes(input.array()?)),
             32 => Request::ResumeRelease(token(&mut input)?),
             31 => Request::ReleaseUnattached(token(&mut input)?),
@@ -445,105 +406,56 @@ pub enum Request {
     Mount {
         /// New authority incarnation.
         workspace: WorkspaceId,
-        /// Selected Branch.
-        branch: BranchId,
-    },
-    /// [`Request::Mount`] of the Branch a project and Branch name select
-    /// (#64): the daemon finds it on the new Workspace's own Store reader, so
-    /// the caller reads no Store. A missing project or Branch is answered
-    /// [`crate::control::Reply::SdkRefused`] `NoSuchProject` or
-    /// `NoSuchBranch`, as the Store service's lookup refuses it.
-    MountNamed {
-        /// New authority incarnation.
-        workspace: WorkspaceId,
-        /// The project's name, as the caller gave it.
-        project: String,
-        /// The Branch's name in that project, as the caller gave it.
-        branch: String,
-    },
-    /// [`Request::Mount`] whose caller knows the Sandbox and machine its
-    /// daemon serves: a live mount's holders then show all three.
-    MountPlaced {
-        /// New authority incarnation.
-        workspace: WorkspaceId,
-        /// Selected Branch.
-        branch: BranchId,
-        /// The Sandbox and machine the mount belongs to, as known.
-        place: MountPlace,
-    },
-    /// [`Request::MountNamed`] whose caller knows the Sandbox and machine
-    /// its daemon serves.
-    MountNamedPlaced {
-        /// New authority incarnation.
-        workspace: WorkspaceId,
-        /// The project's name, as the caller gave it.
-        project: String,
-        /// The Branch's name in that project, as the caller gave it.
-        branch: String,
-        /// The Sandbox and machine the mount belongs to, as known.
+        /// The Branch to bind, by id or by project and Branch name.
+        target: BindTarget,
+        /// The Sandbox and machine the mount belongs to, as known; the
+        /// default place knows neither.
         place: MountPlace,
     },
     /// One SDK call answered by a value or a typed SDK refusal.
     Sdk(crate::sdk::SdkCall),
     /// Capture the published frontier, construct it in the daemon, merge it
-    /// with a moved head unless forced, Save and publish.
-    Commit(crate::daemon::commit::CommitControl),
-    /// Commit under an identity already held by the caller. A distinct tag
-    /// makes an older decoder reject the call before admission.
-    CommitAttempt(
+    /// with a moved head unless forced, Save and publish; under the caller's
+    /// own Commit identity when it holds one.
+    Commit(
         crate::daemon::commit::CommitControl,
-        layerfs_history::CommitAttempt,
+        Option<layerfs_history::CommitAttempt>,
     ),
     /// Observe maintained local state without reading or refreshing the Store.
     Status(WorkspaceToken),
-    /// Mount the bound Workspace mountly; acknowledged only when it is Ready.
-    /// The kernel writeback cache stays off, as for [`Request::AttachWith`]
-    /// with `writeback: false`.
-    Attach(WorkspaceToken),
-    /// [`Request::Attach`] at the mount home's folder `name`, the
-    /// Workspace's own name (#846), instead of its namespace number: a
-    /// Workspace mounted again under one name lands on one path. `name` is
-    /// one [`checked_mount_name`]; a folder of that name that is still
-    /// there (an earlier mount not yet released) refuses the attach.
-    AttachNamed {
-        /// The bound Workspace, as for [`Request::Attach`].
-        token: WorkspaceToken,
-        /// Its mount home folder: the Workspace's own name.
-        name: String,
-    },
-    /// [`Request::Attach`] that selects the mount's kernel cache profile.
-    /// `writeback: true` asks the kernel for `FUSE_WRITEBACK_CACHE`; the
-    /// daemon refuses it `Unsupported` on the NFS route or when the kernel
-    /// does not offer it, with no fallback.
-    AttachWith {
+    /// Mount the bound Workspace; acknowledged only when it is Ready.
+    /// [`Request::attach`] is the plain form: the namespace number's folder,
+    /// no writeback, no explicit target and no `allow_other`.
+    Attach {
         /// The bound Workspace to mount.
         token: WorkspaceToken,
-        /// Negotiate the kernel writeback cache for this mount.
+        /// Negotiate the kernel writeback cache (`FUSE_WRITEBACK_CACHE`);
+        /// the daemon refuses it `Unsupported` on the NFS route or when the
+        /// kernel does not offer it, with no fallback.
         writeback: bool,
-        /// Its mount home folder, as for [`Request::AttachNamed`]; `None`
-        /// keeps the namespace number, as for [`Request::Attach`].
+        /// Its mount home folder `name`, the Workspace's own name (#846),
+        /// instead of its namespace number: a Workspace mounted again under
+        /// one name lands on one path. One [`checked_mount_name`]; a folder
+        /// of that name that is still there (an earlier mount not yet
+        /// released) refuses the attach.
         name: Option<String>,
         /// An explicit mount point instead of the mount home's folder: one
         /// [`checked_mount_target`], an existing empty directory the daemon
         /// adopts and never creates or removes (host mode `--path`). A
         /// target that is not an empty directory is refused before any
-        /// kernel effect. `None` keeps the mount home, and the record its
-        /// original form.
+        /// kernel effect.
         target: Option<String>,
         /// Mount with `allow_other` on the `fuse-user` route (host mode on
         /// Linux), so identities other than the owner's enter under kernel
         /// permission checks (#1207). The daemon refuses it `Unsupported`
         /// on any other route, or when `/etc/fuse.conf` does not allow it,
-        /// before any mount and with no fallback. Its own record kinds
-        /// (24, 25) keep a mount without it byte for byte as before.
+        /// before any mount and with no fallback.
         allow_other: bool,
     },
     /// Write out every page a writeback Workspace's kernel holds dirty for a
     /// file open for writing, answered when they reached the overlay. A
     /// no-op for a Workspace mounted without writeback.
     Drain(WorkspaceToken),
-    /// Observe one incarnation by identity alone; settles no original unknown.
-    Locate(WorkspaceId),
     /// Explicitly resume a refused Store release after terminal detach.
     ResumeRelease(WorkspaceToken),
     /// Synchronously release an idle binding after a definite Attach refusal.
@@ -553,7 +465,35 @@ pub enum Request {
     /// Consume this generation's most recently acknowledged detach ticket.
     DetachRevoked(WorkspaceToken, u64),
 }
+/// The Branch a [`Request::Mount`] binds.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BindTarget {
+    /// The selected Branch.
+    Id(BranchId),
+    /// The Branch a project and Branch name select (#64): the daemon finds
+    /// it on the new Workspace's own Store reader, so the caller reads no
+    /// Store. A missing project or Branch is answered
+    /// [`crate::control::Reply::SdkRefused`] `NoSuchProject` or
+    /// `NoSuchBranch`, as the Store service's lookup refuses it.
+    Named {
+        /// The project's name, as the caller gave it.
+        project: String,
+        /// The Branch's name in that project, as the caller gave it.
+        branch: String,
+    },
+}
 impl Request {
+    /// The plain [`Request::Attach`] of `token`.
+    #[must_use]
+    pub const fn attach(token: WorkspaceToken) -> Self {
+        Self::Attach {
+            token,
+            writeback: false,
+            name: None,
+            target: None,
+            allow_other: false,
+        }
+    }
     /// Returns the original operation after validating at most one observation
     /// layer. This validation never allocates, traverses or executes a request.
     pub fn without_observation(&self) -> Result<&Self, crate::provision::install::ControlError> {
@@ -602,14 +542,6 @@ pub enum Activity {
 /// One indexed engine state-row observation, with its own revision scope.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LocalObservation {
-    /// Original acknowledged local mutation revision.
-    pub revision: i64,
-    /// Active engine generation.
-    pub active: i64,
-    /// Retained capture generation, if any.
-    pub captured: Option<i64>,
-    /// Frozen capture revision, if any.
-    pub captured_revision: Option<i64>,
     /// Engine-installed immutable root at this row observation.
     pub base_root: [u8; 32],
     /// Maintained count of changed inodes that no Commit has installed, those
@@ -618,10 +550,6 @@ pub struct LocalObservation {
     pub dirty_inodes: u64,
     /// The same count of changed names.
     pub dirty_directory_entries: u64,
-    /// Original logical terminal state.
-    pub closed: bool,
-    /// Maintained base-source ownership count.
-    pub base_readers: u64,
 }
 /// Scoped bounded observations; registry metadata and engine row have distinct epochs.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -632,16 +560,11 @@ pub struct WorkspaceStatus {
     pub binding: BranchSnapshot,
     /// Disposition copied coherently with that binding.
     pub activity: Activity,
-    /// Control-owner state epoch; saturation does not reject operations.
-    pub epoch: u64,
-    /// True when the diagnostic epoch can no longer increase.
-    pub epoch_saturated: bool,
     /// Known publication retained after a local failure, when available.
     pub published: Option<CommitOutcome>,
-    /// Separately scoped indexed engine observation taken after the control copy.
+    /// Separately scoped indexed engine observation taken after the control
+    /// copy; absent when the engine refused the observation.
     pub local: Option<LocalObservation>,
-    /// Original engine observation refusal when local fields are unavailable.
-    pub local_failure: Option<ControlRefusal>,
     /// Why the Workspace is broken, when it is: its uncommitted changes are
     /// lost, and only a discarding or forced unmount ends it.
     pub broken: Option<String>,
@@ -695,13 +618,14 @@ pub enum Reply {
         binding: BranchSnapshot,
     },
     /// Original known history outcome after paired local installation.
-    Committed(CommitOutcome),
-    /// Published, with local edits folded over the old base.
-    Folded(CommitOutcome),
-    /// Same local warning, with the original merge decisions.
-    MergeFolded(Box<crate::daemon::commit::MergedCommit>),
-    /// A Commit published after merging with a moved head.
-    MergeCommitted(Box<crate::daemon::commit::MergedCommit>),
+    Committed {
+        /// The publication.
+        outcome: CommitOutcome,
+        /// The merge with a moved head this Commit made, when it made one.
+        merged: Option<Box<crate::daemon::commit::MergedCommit>>,
+        /// Published, with local edits folded over the old base.
+        folded: bool,
+    },
     /// The value an SDK call returned.
     Sdk(crate::sdk::SdkValue),
     /// A refused SDK call.
@@ -710,10 +634,9 @@ pub enum Reply {
     Conflict(Box<crate::daemon::commit::ConflictReport>),
     /// Bounded local observation with explicit owner scopes.
     Status(Box<WorkspaceStatus>),
-    /// Logical terminal close acknowledged; physical cleanup remains owner-driven.
-    Unmounted(WorkspaceToken),
-    /// Logical close with outstanding Commit knowledge but no forced kernel facts.
-    UnmountedWithCommit(WorkspaceToken, crate::daemon::CommitKnowledge),
+    /// Logical terminal close acknowledged, with its Commit knowledge
+    /// (`Absent` when none was retained); physical cleanup remains owner-driven.
+    Unmounted(WorkspaceToken, crate::daemon::CommitKnowledge),
     /// Logical detach succeeded. A worker still owns cleanup.
     UnmountPending(WorkspaceToken, crate::daemon::CommitKnowledge),
     /// Admission is closed for this token. No detach is implied.
@@ -725,8 +648,6 @@ pub enum Reply {
     Refused(ControlRefusal),
     /// Mounted, handshake complete and every receive loop serving.
     Ready(Box<crate::daemon::mount::ReadyMount>),
-    /// Registry observation for Locate; never a replayed Mount or Attach.
-    Located(Box<WorkspaceStatus>),
     /// Forced terminal close acknowledged with its dispositions and cleanup state.
     ForceUnmounted(Box<crate::daemon::forced::ForceUnmounted>),
     /// The answer to a traced observation: the operation's own reply,

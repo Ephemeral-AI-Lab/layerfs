@@ -69,8 +69,6 @@ fn setup(url: &str) -> DaemonSetup {
         limits: DaemonLimits {
             connections: 8,
             handshake_ms: 1_000,
-            idle_ttl_ms: 60_000,
-            request_deadline_ms: 60_000,
             cache_bytes: 1 << 20,
             namespaces: 4,
             pager_kib: 1024,
@@ -236,8 +234,6 @@ fn serve(stream: TcpStream, held: Option<i64>, sha256: [u8; 32], instance: [u8; 
             Request::Hello(_) => Reply::Hello(DaemonStatus {
                 instance,
                 phase: DaemonPhase::ControlReady,
-                overlay_sqlite: Some("3.51.0".to_owned()),
-                store_sqlite: Some("3.51.0".to_owned()),
                 store_session: StoreSession::Unknown,
                 build: DaemonBuild {
                     stamp: "unknown".to_owned(),

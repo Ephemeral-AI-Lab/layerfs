@@ -82,8 +82,6 @@ pub(crate) fn setup(directory: &Path) -> DaemonSetup {
         limits: DaemonLimits {
             connections: 8,
             handshake_ms: 10_000,
-            idle_ttl_ms: 60_000,
-            request_deadline_ms: 60_000,
             cache_bytes: 1024 * 1024,
             namespaces: 16,
             pager_kib: 1024,
@@ -182,7 +180,15 @@ fn hello_keeps_a_stale_session_after_a_local_workspace_status() {
     let launched = launch(folder, &setup, &[], false, true);
     let mut connection = control(launched.address.unwrap());
     let workspace = WorkspaceId::from_authority([51; 32]).unwrap();
-    let bound = exchange(&mut connection, 2, Request::Mount { workspace, branch });
+    let bound = exchange(
+        &mut connection,
+        2,
+        Request::Mount {
+            workspace,
+            target: layerfs_protocol::daemon::BindTarget::Id(branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
+        },
+    );
     let Reply::Bound { token, .. } = bound else {
         panic!("mount: {bound:?}");
     };
@@ -195,7 +201,8 @@ fn hello_keeps_a_stale_session_after_a_local_workspace_status() {
         3,
         Request::Mount {
             workspace: WorkspaceId::from_authority([52; 32]).unwrap(),
-            branch,
+            target: layerfs_protocol::daemon::BindTarget::Id(branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
         },
     );
     assert!(matches!(stale, Reply::Refused(_)), "{stale:?}");
@@ -394,7 +401,8 @@ fn a_bind_cancels_the_quiet_period() {
     let mut connection = control(launched.address.unwrap());
     let mount = Request::Mount {
         workspace: WorkspaceId::from_authority([91; 32]).unwrap(),
-        branch: BranchId::from_authority([55; 16]),
+        target: layerfs_protocol::daemon::BindTarget::Id(BranchId::from_authority([55; 16])),
+        place: layerfs_protocol::daemon::MountPlace::default(),
     };
     let token = match exchange(&mut connection, 2, mount) {
         Reply::Bound { token, .. } => token,
@@ -471,7 +479,8 @@ fn a_bound_workspace_leaves_the_watcher_asleep() {
     let mut connection = control(launched.address.unwrap());
     let mount = Request::Mount {
         workspace: WorkspaceId::from_authority([92; 32]).unwrap(),
-        branch: BranchId::from_authority([55; 16]),
+        target: layerfs_protocol::daemon::BindTarget::Id(BranchId::from_authority([55; 16])),
+        place: layerfs_protocol::daemon::MountPlace::default(),
     };
     let token = match exchange(&mut connection, 2, mount) {
         Reply::Bound { token, .. } => token,
@@ -547,11 +556,19 @@ fn a_drain_writes_back_in_a_child_of_the_daemon_s_program() {
     let launched = started(command, folder, true);
     let mut connection = control(launched.address.unwrap());
     let workspace = WorkspaceId::from_authority([53; 32]).unwrap();
-    let bound = exchange(&mut connection, 2, Request::Mount { workspace, branch });
+    let bound = exchange(
+        &mut connection,
+        2,
+        Request::Mount {
+            workspace,
+            target: layerfs_protocol::daemon::BindTarget::Id(branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
+        },
+    );
     let Reply::Bound { token, .. } = bound else {
         panic!("mount: {bound:?}");
     };
-    let ready = exchange(&mut connection, 3, Request::Attach(token));
+    let ready = exchange(&mut connection, 3, Request::attach(token));
     let Reply::Ready(ready) = ready else {
         panic!("attach: {ready:?}");
     };

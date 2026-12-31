@@ -20,8 +20,7 @@ use layerfs_daemon::workspace::{
 use layerfs_daemon::OwnerError;
 use layerfs_history::{BranchId, CommitOutcome, HistoryName, LayerStackId, WorkspaceId};
 use layerfs_protocol::daemon::{
-    Activity, CommitControl, ControlCode, DetachDisposition, ForcedCleanup, Reply, Request,
-    WorkspaceToken,
+    Activity, CommitControl, ControlCode, ForcedCleanup, Reply, Request, WorkspaceToken,
 };
 use layerfs_vfs::{Operation, Outcome, Position, Time};
 use std::path::PathBuf;
@@ -93,10 +92,11 @@ fn bind(fixture: &Fixture, id: u8) -> WorkspaceToken {
         .service
         .execute_control(&Request::Mount {
             workspace: WorkspaceId::from_authority([id; 32]).unwrap(),
-            branch: BranchId::named(
+            target: layerfs_protocol::daemon::BindTarget::Id(BranchId::named(
                 LayerStackId::from_authority([23; 16]),
                 &HistoryName::new(LANE).unwrap(),
-            ),
+            )),
+            place: layerfs_protocol::daemon::MountPlace::default(),
         })
         .unwrap();
     let Reply::Bound { token, .. } = bound.reply else {
@@ -154,16 +154,30 @@ fn mount_and_write(fixture: &Fixture, id: u8, writes: usize) -> WorkspaceToken {
 fn commit(fixture: &Fixture, token: WorkspaceToken) {
     let done = fixture
         .service
-        .execute_control(&Request::Commit(CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        }))
+        .execute_control(&Request::Commit(
+            CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        ))
         .unwrap_or_else(|failure| panic!("Commit failed: {failure:?}"));
     assert!(
-        matches!(done.reply, Reply::Committed(_) | Reply::MergeCommitted(_)),
+        matches!(
+            done.reply,
+            Reply::Committed {
+                merged: None,
+                folded: false,
+                ..
+            } | Reply::Committed {
+                merged: Some(_),
+                folded: false,
+                ..
+            }
+        ),
         "unexpected commit reply: {:?}",
         done.reply
     );
@@ -215,15 +229,16 @@ fn commit_panic_clears_committing_and_allows_force_unmount() {
     let outcome = {
         let _guard = arm(FaultPoint::CommitPublish);
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            fixture
-                .service
-                .execute_control(&Request::Commit(CommitControl {
+            fixture.service.execute_control(&Request::Commit(
+                CommitControl {
                     caller: None,
                     token,
                     force: false,
                     message: None,
                     expected: None,
-                }))
+                },
+                None,
+            ))
         }))
     };
     assert!(outcome.is_err(), "expected injected panic in CommitPublish");
@@ -256,15 +271,16 @@ fn post_publish_commit_panic_clears_committing_and_allows_force_unmount() {
     let outcome = {
         let _guard = arm(FaultPoint::CommitAfterRun);
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            fixture
-                .service
-                .execute_control(&Request::Commit(CommitControl {
+            fixture.service.execute_control(&Request::Commit(
+                CommitControl {
                     caller: None,
                     token,
                     force: false,
                     message: None,
                     expected: None,
-                }))
+                },
+                None,
+            ))
         }))
     };
     assert!(
@@ -300,13 +316,16 @@ fn post_publish_commit_panic_clears_committing_and_allows_force_unmount() {
 
     let retry_commit = fixture
         .service
-        .execute_control(&Request::Commit(CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        }))
+        .execute_control(&Request::Commit(
+            CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        ))
         .expect_err("second Commit refuses LocalFailure custody with published Commit evidence");
     assert!(
         matches!(
@@ -354,7 +373,7 @@ fn teardown_panic_clears_closing_and_allows_force_unmount() {
     let done = fixture.service.unmount(token).unwrap();
     assert_eq!(
         done.reply,
-        Reply::UnmountedWithCommit(token, layerfs_protocol::daemon::CommitKnowledge::Unknown)
+        Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Unknown)
     );
     assert!(!overlay.exists());
     fixture.cleanup();
@@ -387,7 +406,10 @@ fn reclaim_step_panic_clears_poison_and_running_deletes_overlay_and_continues() 
         .service
         .execute_control(&Request::ReleaseUnattached(token_a))
         .expect("discarding unmount after reclaim step panic must succeed");
-    assert_eq!(unmounted_a.reply, Reply::Unmounted(token_a));
+    assert_eq!(
+        unmounted_a.reply,
+        Reply::Unmounted(token_a, layerfs_protocol::daemon::CommitKnowledge::Absent)
+    );
     drop(unmounted_a);
     assert!(
         !overlay_a.exists(),
@@ -409,7 +431,10 @@ fn reclaim_step_panic_clears_poison_and_running_deletes_overlay_and_continues() 
         .service
         .execute_control(&Request::ReleaseUnattached(token_b))
         .expect("Workspace B unmount succeeds after TurnLoop panic");
-    assert_eq!(unmounted_b.reply, Reply::Unmounted(token_b));
+    assert_eq!(
+        unmounted_b.reply,
+        Reply::Unmounted(token_b, layerfs_protocol::daemon::CommitKnowledge::Absent)
+    );
     drop(unmounted_b);
     assert!(!overlay_b.exists());
 
@@ -425,7 +450,10 @@ fn reclaim_step_panic_clears_poison_and_running_deletes_overlay_and_continues() 
         .service
         .execute_control(&Request::ReleaseUnattached(token_c))
         .expect("Workspace C unmount succeeds");
-    assert_eq!(unmounted_c.reply, Reply::Unmounted(token_c));
+    assert_eq!(
+        unmounted_c.reply,
+        Reply::Unmounted(token_c, layerfs_protocol::daemon::CommitKnowledge::Absent)
+    );
     drop(unmounted_c);
     assert!(!overlay_c.exists());
     fixture.cleanup();
@@ -464,13 +492,16 @@ fn a_fold_stopped_by_a_panic_is_not_tried_again_by_a_commit() {
     for _ in 0..2 {
         let refused = fixture
             .service
-            .execute_control(&Request::Commit(CommitControl {
-                caller: None,
-                token,
-                force: false,
-                message: None,
-                expected: None,
-            }))
+            .execute_control(&Request::Commit(
+                CommitControl {
+                    caller: None,
+                    token,
+                    force: false,
+                    message: None,
+                    expected: None,
+                },
+                None,
+            ))
             .expect_err("the fold a Commit waits for is stopped");
         assert!(
             matches!(
@@ -494,7 +525,10 @@ fn a_fold_stopped_by_a_panic_is_not_tried_again_by_a_commit() {
         .service
         .execute_control(&Request::ReleaseUnattached(token))
         .expect("a stopped Workspace is unmounted with its changes discarded");
-    assert_eq!(unmounted.reply, Reply::Unmounted(token));
+    assert_eq!(
+        unmounted.reply,
+        Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
+    );
     assert!(!overlay.exists());
     fixture.cleanup();
 }
@@ -558,7 +592,10 @@ fn make_room_panic_preserves_state_lock_and_allows_unmount() {
         .service
         .execute_control(&Request::ReleaseUnattached(token))
         .expect("unmount after make_room panic succeeds cleanly");
-    assert_eq!(unmounted.reply, Reply::Unmounted(token));
+    assert_eq!(
+        unmounted.reply,
+        Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
+    );
     drop(unmounted);
     assert!(!overlay.exists());
     fixture.cleanup();
@@ -606,7 +643,8 @@ fn nfs_definite_refusal_allows_only_a_fresh_ticket_to_retry_detach() {
     let bound = service
         .execute_control(&Request::Mount {
             workspace: WorkspaceId::from_authority([8; 32]).unwrap(),
-            branch,
+            target: layerfs_protocol::daemon::BindTarget::Id(branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
         })
         .unwrap();
     let Reply::Bound { token, .. } = bound.reply else {
@@ -616,7 +654,7 @@ fn nfs_definite_refusal_allows_only_a_fresh_ticket_to_retry_detach() {
         .host
         .directory
         .join(format!("{}.sqlite", token.namespace));
-    let attached = service.execute_control(&Request::Attach(token)).unwrap();
+    let attached = service.execute_control(&Request::attach(token)).unwrap();
     assert!(matches!(attached.reply, Reply::Ready(_)));
 
     let call = |request| service.execute_control(&request).map(|done| done.reply);
@@ -644,9 +682,7 @@ fn nfs_definite_refusal_allows_only_a_fresh_ticket_to_retry_detach() {
         panic!("expected a pending detach receipt");
     };
     assert_eq!(pending.token, token);
-    assert_eq!(pending.outcome.facts.detach, DetachDisposition::Detached);
-    assert_eq!(pending.outcome.cleanup, ForcedCleanup::Held);
-    assert_eq!(pending.outcome.work.loops_joined, 0);
+    assert_eq!(pending.cleanup, ForcedCleanup::Held);
     let deadline = Instant::now() + Duration::from_secs(5);
     while overlay.try_exists().unwrap() {
         assert!(Instant::now() < deadline);
@@ -701,12 +737,13 @@ fn nfs_call_panic_breaks_only_its_workspace() {
     let serve = |id: u8| {
         let Reply::Bound { token, .. } = call(Request::Mount {
             workspace: WorkspaceId::from_authority([id; 32]).unwrap(),
-            branch,
+            target: layerfs_protocol::daemon::BindTarget::Id(branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
         })
         .unwrap() else {
             panic!("bind failed");
         };
-        let Reply::Ready(ready) = call(Request::Attach(token)).unwrap() else {
+        let Reply::Ready(ready) = call(Request::attach(token)).unwrap() else {
             panic!("attach failed");
         };
         let port = ready.receipt.mount_id;
@@ -735,13 +772,16 @@ fn nfs_call_panic_breaks_only_its_workspace() {
         .broken
         .expect("the fenced export breaks its Workspace");
     assert!(cause.contains("daemon-fault: ExportRequest"), "{cause}");
-    match call(Request::Commit(CommitControl {
-        caller: None,
-        token: broken,
-        force: false,
-        message: None,
-        expected: None,
-    })) {
+    match call(Request::Commit(
+        CommitControl {
+            caller: None,
+            token: broken,
+            force: false,
+            message: None,
+            expected: None,
+        },
+        None,
+    )) {
         Err(Failure::Kernel(refusal)) => assert_eq!(refusal.phase, "workspace:broken"),
         other => panic!("expected workspace:broken, got {other:?}"),
     }
@@ -754,22 +794,34 @@ fn nfs_call_panic_breaks_only_its_workspace() {
         panic!("missing status");
     };
     assert!(state.broken.is_none(), "{:?}", state.broken);
-    let committed = call(Request::Commit(CommitControl {
-        caller: None,
-        token: sibling,
-        force: false,
-        message: None,
-        expected: None,
-    }))
+    let committed = call(Request::Commit(
+        CommitControl {
+            caller: None,
+            token: sibling,
+            force: false,
+            message: None,
+            expected: None,
+        },
+        None,
+    ))
     .unwrap();
-    assert!(matches!(committed, Reply::Committed(_)), "{committed:?}");
+    assert!(
+        matches!(
+            committed,
+            Reply::Committed {
+                merged: None,
+                folded: false,
+                ..
+            }
+        ),
+        "{committed:?}"
+    );
 
     drop((first, second));
     for token in [broken, sibling] {
-        let Reply::ForceUnmounted(done) = service.unmount(token).unwrap().reply else {
+        let Reply::ForceUnmounted(_done) = service.unmount(token).unwrap().reply else {
             panic!("expected a detached receipt");
         };
-        assert_eq!(done.outcome.facts.detach, DetachDisposition::Detached);
     }
     until("both Workspaces closed", || service.workspaces() == Some(0));
     drop(service);
@@ -804,7 +856,7 @@ fn interrupted_attach_never_becomes_a_clean_unattached_binding() {
     };
     let fault = arm(FaultPoint::AttachMount);
     assert!(
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(Request::Attach(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(Request::attach(
             token
         ))))
         .is_err()
@@ -815,9 +867,9 @@ fn interrupted_attach_never_becomes_a_clean_unattached_binding() {
     };
     assert_eq!(status.activity, Activity::Uncertain);
     let mount = status.kernel.unwrap();
-    assert_eq!(mount.phase, layerfs_protocol::daemon::MountPhase::Attaching);
+    assert!(!mount.mounted);
     assert!(!mount.detached && mount.ready.is_none());
-    assert!(call(Request::Attach(token)).is_err());
+    assert!(call(Request::attach(token)).is_err());
     assert!(call(Request::ReleaseUnattached(token)).is_err());
     let refusal = call(Request::RevokeForUnmount(token)).unwrap_err().wire();
     assert_eq!(refusal.code, ControlCode::Unknown);

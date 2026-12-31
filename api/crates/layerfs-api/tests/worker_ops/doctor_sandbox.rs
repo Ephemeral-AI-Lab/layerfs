@@ -189,8 +189,6 @@ fn daemon(home: &Path, mode: Mode) -> (String, std::thread::JoinHandle<usize>) {
         let reply = Reply::Hello(DaemonStatus {
             instance: [9; 32],
             phase: DaemonPhase::ControlReady,
-            overlay_sqlite: Some("fixture-sqlite".into()),
-            store_sqlite: Some("fixture-sqlite".into()),
             store_session: StoreSession::Unknown,
             build: layerfs_protocol::daemon::DaemonBuild {
                 stamp: "unknown".to_owned(),

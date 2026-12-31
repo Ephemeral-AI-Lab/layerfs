@@ -43,6 +43,7 @@ ROOT_TARGETS = table(
     layerfs-inspect doctor_747
     layerfs-inspect reads files::a_mount_under_the_home_is_listed_from_the_table_and_never_entered
     layerfs-inspect reads files::what_is_not_a_file_or_folder_of_the_home_is_refused
+    layerfs-sandbox full_pool recovery_detaches_live_fuse_while_pool_and_daemon_are_full
     layerfs-sandbox kernel_application
     layerfs-sandbox kernel_commit
     layerfs-sandbox kernel_mount_routes

@@ -344,7 +344,9 @@ fn state_exceeding_eight_mib_reclaims_in_windows_without_reusing_a_released_owne
         Some(vec![3; 7])
     );
     db.close().unwrap();
-    assert_eq!(db.cleanup_state().unwrap(), CleanupState::Held);
+    let state = db.state().unwrap();
+    assert!(state.closed);
+    assert!(db.resources().unwrap().counts.owner_rows > 0);
     assert!(db
         .indexed_operation_record_get(second, key(1, 0))
         .unwrap()
@@ -355,8 +357,17 @@ fn state_exceeding_eight_mib_reclaims_in_windows_without_reusing_a_released_owne
     ));
     db.release_operation(second.owner).unwrap();
     maintain(&db, 50);
-    assert_eq!(db.cleanup_state().unwrap(), CleanupState::Queued);
-    let counts = db.resources().unwrap().counts;
+    let state = db.state().unwrap();
+    let resources = db.resources().unwrap();
+    assert!(state.closed);
+    assert!(state.captured.is_none());
+    assert_eq!(state.base_readers, 0);
+    assert_eq!(
+        (resources.counts.owner_rows, resources.counts.reply_tickets),
+        (0, 0)
+    );
+    assert!(db.retained_kernel_mount().unwrap().is_none());
+    let counts = resources.counts;
     assert_eq!(
         (counts.operation_record_rows, counts.operation_record_bytes),
         (0, 0)

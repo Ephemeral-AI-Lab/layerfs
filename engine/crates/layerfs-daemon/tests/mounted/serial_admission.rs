@@ -153,10 +153,7 @@ fn busy_initial_reservation_has_no_kernel_mount_effect() {
     let attach = rig.harness.try_attach(token);
     let busy = matches!(&attach, Err(Failure::History(error)) if matches!(error.cause(),HistoryError::Busy));
     let status = rig.harness.status(token);
-    let unattached = status
-        .kernel
-        .as_ref()
-        .is_some_and(|value| value.phase == layerfs_protocol::daemon::MountPhase::Unattached);
+    let unattached = status.kernel.as_ref().is_some_and(|value| !value.mounted);
     held.release();
     drop(attach);
     rig.harness.release(token).unwrap();

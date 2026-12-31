@@ -165,11 +165,18 @@ is still queued with the file.
 
 ## Terminal disposal
 
+The roster records each namespace's incarnation once. Its slot starts as
+`Starting`, then `Live` owns the connection owner directly. Retirement moves
+that owner out and installs `Retiring` under the same roster lock. The lock
+is released before stopping the owner or deleting the file. The slot counts
+against capacity until deletion succeeds. A failed deletion retains its
+cause and the slot.
+
 ```text
 close()             closed = true; no new mutation or acquisition;
                     queued maintenance is not drained
-cleanup_state()     Live | Held (kernel, capture, base readers, tickets,
-                    owners) | Queued | Gone
+state()             closed, held by a live kernel mount, capture, base
+                    readers, tickets or owners; the roster alone knows gone
 retire(namespace)   Backing.terminal(); checked close_database()
                     -> Backing.closed(); last Arc<Backing> dropped
                     -> identity re-checked, remove_file, slot removed
@@ -179,7 +186,7 @@ retire(namespace)   Backing.terminal(); checked close_database()
 | --- | --- |
 | Rows are not swept before deletion: the file goes as a whole | [`backing.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/roster/backing.rs) |
 | Unlink needs both marks and an unchanged device, inode and link count 1 | same |
-| A failed close keeps the connection (`CloseFailure`); a failed unlink keeps the file handle (`OwnerError::Deletion`) and the slot `Failed` | [`close.rs`](../../../../engine/crates/layerfs-overlay/src/backing/close.rs), [`workspaces.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/roster/workspaces.rs) |
+| A failed close keeps the connection (`CloseFailure`); a failed unlink keeps the file handle (`OwnerError::Deletion`) in the `Retiring` slot | [`close.rs`](../../../../engine/crates/layerfs-overlay/src/backing/close.rs), [`workspaces.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/roster/workspaces.rs) |
 | Daemon stop closes every connection with `terminal = false`, so files are not deleted | [`workspaces.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/roster/workspaces.rs) `stop` |
 
 ## Related

@@ -4,7 +4,7 @@ use crate::{BoundWorkspace, OperationFailure, WorkspaceApi};
 use layerfs_history::{BranchId, WorkspaceId};
 pub use layerfs_project::store::install;
 use layerfs_protocol::{
-    daemon::{MountPlace, ReadyMount, WorkspaceStatus, WorkspaceToken},
+    daemon::{MountPlace, ReadyMount, WorkspaceToken},
     duplex::Connection,
 };
 use std::ops::{Deref, DerefMut};
@@ -73,13 +73,6 @@ impl InternalWorkspaceApi<'_> {
     /// Original attachment for separately acknowledged ownership proofs.
     pub fn attach(&mut self, token: WorkspaceToken) -> Result<ReadyMount, Box<OperationFailure>> {
         self.0.attach(token)
-    }
-    /// Observes a lost mount acknowledgement without replay.
-    pub fn locate(
-        &mut self,
-        workspace: WorkspaceId,
-    ) -> Result<WorkspaceStatus, Box<OperationFailure>> {
-        self.0.locate(workspace)
     }
 }
 /// Transfers the original terminal connection only for its fence proof.

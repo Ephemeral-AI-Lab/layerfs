@@ -1,7 +1,7 @@
 //! Daemon roster selection and typed Workspace operations.
-use super::{super::jobs::OriginalInput, workspaces::CleanupTarget};
+use super::super::jobs::OriginalInput;
 use crate::{JobWork, OwnerClient, OwnerError, ServiceClass};
-use layerfs_overlay::{CleanupState, Resources};
+use layerfs_overlay::Resources;
 use layerfs_vfs::Route;
 impl OwnerClient {
     pub fn open(
@@ -55,23 +55,20 @@ impl OwnerClient {
             db.resources().map_err(OwnerError::Overlay)
         })
     }
+    /// Whether the closed Workspace's file is gone. A Retiring file whose
+    /// deletion failed answers that failure; any other file is not gone.
     pub fn observe_cleanup(
         &self,
         route: Option<Route>,
         namespace: i64,
         incarnation: [u8; 32],
-    ) -> Result<CleanupState, OwnerError> {
+    ) -> Result<bool, OwnerError> {
         if let Some(pool) = self.roster() {
-            return match pool.cleanup(namespace, incarnation)? {
-                CleanupTarget::Client(client) => {
-                    client.observe_cleanup(None, namespace, incarnation)
-                }
-                CleanupTarget::Gone => Ok(CleanupState::Gone),
-                CleanupTarget::Queued => Ok(CleanupState::Queued),
-            };
+            return pool.cleanup(namespace, incarnation);
         }
+        // An owner without a roster serves the file itself: it is not gone.
         self.call_observed(route, ServiceClass::General, None, move |db, _| {
-            db.cleanup_state().map_err(OwnerError::Overlay)
+            db.state().map(|_| false).map_err(OwnerError::Overlay)
         })
         .map(|(value, _)| value)
     }
