@@ -134,31 +134,19 @@ impl Database {
         self.schema(binding);
     }
 
-    /// The process ids of the backends other than this test's admin
-    /// connections.
+    /// The process ids of the sessions, without the server's own workers. A
+    /// closed session is among them until its process has ended, so two of
+    /// these are never equal for sure: ask which are new.
     fn pids(&self) -> std::collections::BTreeSet<i32> {
         let mut admin = postgres::Client::connect(&self.source, postgres::NoTls).unwrap();
         let rows = admin
             .query(
                 "SELECT pid FROM pg_stat_activity WHERE datname = $1 \
-                 AND pid <> pg_backend_pid()",
+                 AND backend_type = 'client backend'",
                 &[&self.name],
             )
             .unwrap();
         rows.iter().map(|row| row.get(0)).collect()
-    }
-
-    /// Backends other than this test's admin connections.
-    fn backends(&self) -> i64 {
-        let mut admin = postgres::Client::connect(&self.source, postgres::NoTls).unwrap();
-        let row = admin
-            .query_one(
-                "SELECT count(*) FROM pg_stat_activity WHERE datname = $1 \
-                 AND pid <> pg_backend_pid()",
-                &[&self.name],
-            )
-            .unwrap();
-        row.get(0)
     }
 }
 
@@ -224,7 +212,7 @@ fn a_late_call_at_an_old_revision_leaves_the_current_sessions() {
     let (database, home, open) = connected(&source);
     pool::run(&home, "pgs", "r1", &open, ok).unwrap();
     assert_eq!(pool::counts().idle, 1);
-    let before = database.backends();
+    let before = database.pids();
 
     // admitted at r0 before the record moved to r1, served after
     let ran = AtomicBool::new(false);
@@ -241,7 +229,7 @@ fn a_late_call_at_an_old_revision_leaves_the_current_sessions() {
     assert_eq!(pool::retire(&home, "pgs", "r0").unwrap(), 0);
     pool::run(&home, "pgs", "r1", &open, ok).unwrap();
     assert_eq!(pool::counts().idle, 1, "the r1 session is still held");
-    assert_eq!(database.backends(), before, "no new login");
+    assert!(database.pids().is_subset(&before), "no new login");
 
     // once the record moves on, the old login retires
     let record = StoreRecord::read(&home, "pgs").unwrap().unwrap();
@@ -368,7 +356,6 @@ fn three_stores_meet_the_process_bound_and_evict_idle_sessions() {
         call.join().unwrap().unwrap();
     }
     assert_eq!(pool::counts().idle, 3);
-    assert_eq!(two.backends(), 3);
 
     // Store one takes its four slots; a fifth is refused at once
     let ones: Vec<_> = (0..pool::PER_STORE)
@@ -392,10 +379,10 @@ fn three_stores_meet_the_process_bound_and_evict_idle_sessions() {
     );
     drop(evicting);
     let end = std::time::Instant::now() + Duration::from_secs(10);
-    while two.backends() != 2 && std::time::Instant::now() < end {
+    while two.pids().len() != 2 && std::time::Instant::now() < end {
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(two.backends(), 2, "the evicted session's backend ended");
+    assert_eq!(two.pids().len(), 2, "the evicted session's backend ended");
     // with no idle session left to close, a full process refuses at once
     let held: Vec<_> = (0..2)
         .map(|_| pool::reserve(&second, "pgs").expect("an idle session"))
@@ -444,9 +431,9 @@ fn a_first_read_slower_than_the_check_keeps_its_session() {
     // the first call opens the session and prepares the statement
     let answer = read_at(&home, "r1").unwrap();
     assert_eq!(read_at(&home, "r1").unwrap(), answer);
-    let before = database.pids();
     let limit = layerfs_persistence::READER_CHECK_TIMEOUT;
     let mut holder = postgres::Client::connect(&database.url(), postgres::NoTls).unwrap();
+    let before = database.pids();
     let lock = "BEGIN; LOCK TABLE layerfs.layer_stack IN ACCESS EXCLUSIVE MODE";
     holder.batch_execute(lock).unwrap();
     let release = std::thread::spawn(move || {
@@ -457,7 +444,8 @@ fn a_first_read_slower_than_the_check_keeps_its_session() {
     assert_eq!(read_at(&home, "r1").unwrap(), answer);
     assert!(started.elapsed() > limit, "the read had to wait");
     release.join().unwrap();
-    assert_eq!(database.pids(), before, "the same session, and no other");
+    assert!(database.pids().is_subset(&before), "no other session");
+    assert_eq!(pool::counts().idle, 1, "the session is kept");
     pool::close_idle(Duration::ZERO);
 }
 
@@ -556,7 +544,7 @@ fn an_upgrade_renews_the_login_revision() {
     let (database, home, _open) = connected(&source);
     read_at(&home, "r1").expect("a read at r1");
     let held = database.pids();
-    assert_eq!(held.len(), 1, "one held session");
+    assert_eq!(pool::counts().idle, 1, "one held session");
     let op = layerfs_home::record::intent::Op::begin("upgrade", "check", SdkValue::Null).unwrap();
     let related = layerfs_store::Related {
         store_idle: idle,
@@ -584,15 +572,17 @@ fn an_upgrade_renews_the_login_revision() {
     assert_eq!(late.code, "Conflict", "{late:?}");
     read_at(&home, &renewed).expect("a read at the renewed revision");
     let end = std::time::Instant::now() + Duration::from_secs(10);
-    while database.pids().intersection(&held).count() > 0 && std::time::Instant::now() < end {
+    let mut after = database.pids();
+    while (after.len() != 1 || !after.is_disjoint(&held)) && std::time::Instant::now() < end {
         std::thread::sleep(Duration::from_millis(20));
+        after = database.pids();
     }
-    let after = database.pids();
     assert!(
         after.is_disjoint(&held),
         "a session held before the upgrade served"
     );
     assert_eq!(after.len(), 1, "one new session");
+    assert_eq!(pool::counts().idle, 1, "and it is held");
     pool::close_idle(Duration::ZERO);
 }
 
@@ -617,7 +607,10 @@ fn write_sessions_stay_apart_and_keep_half_of_each_bound_for_reads() {
     let held = one.pids();
     pool::run_write(&first, "pgs", "r1", &open, ok).unwrap();
     pool::run(&first, "pgs", "r1", &open, ok).unwrap();
-    assert_eq!(one.pids(), held, "each kind's held session served again");
+    assert!(
+        one.pids().is_subset(&held),
+        "each kind's held session served again"
+    );
     assert_eq!(pool::counts().idle, 2);
 
     // a Store lends half its slots to writes; reads keep the rest
@@ -729,7 +722,7 @@ fn held_sessions_run_at_most_one_pooler_probe_and_reuse_without_reconnecting() {
         write_probe_1 <= 1,
         "held write session runs at most one pooler probe, got {write_probe_1}"
     );
-    let held_pids = database.pids();
+    let held = database.pids();
 
     let mut write_probe_2 = 0u64;
     let mut write_connects_2 = 0u64;
@@ -749,11 +742,8 @@ fn held_sessions_run_at_most_one_pooler_probe_and_reuse_without_reconnecting() {
         write_connects_2, write_connects_1,
         "reused held write session opens zero new connections"
     );
-    assert_eq!(
-        database.pids(),
-        held_pids,
-        "reused held sessions keep the exact server backends"
-    );
+    // a new session would count one connection of its own too
+    assert!(database.pids().is_subset(&held), "no new session");
     pool::close_idle(Duration::ZERO);
 }
 
