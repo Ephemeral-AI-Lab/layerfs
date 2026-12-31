@@ -214,8 +214,7 @@ fn code_of(name: &str, refusal: &SdkRefusal) -> SdkValue {
 mod host {
     use super::{failed, Probe, ANSWER, BUILD, RETAINED};
     use crate::doctor::verdict::{Reason, Status, Verdict};
-    use layerfs_home::disk::with_field;
-    use layerfs_machine::route::{start_failure, HostObservation, LAUNCH_MACHINE_START};
+    use layerfs_machine::route::HostObservation;
     use layerfs_machine::status::worker::{evidence, observe, TIMEOUT};
     use layerfs_protocol::sdk::SdkValue;
     use std::path::Path;
@@ -242,15 +241,8 @@ mod host {
         }
         let observed = observe(home, wait);
         match &observed {
-            // no worker listens: calls run directly, unless its last start
-            // failed (#833), which shows here while none listens
-            Absent | Stale => {
-                if let Some(record) = start_failure(home) {
-                    let message = start_failed(home, &record);
-                    let evidence = with_field(evidence(&observed), "start_failure", record);
-                    return error(ANSWER, message, evidence);
-                }
-            }
+            // no worker listens: calls run directly
+            Absent | Stale => {}
             // a worker holds its lifetime lock (starting, closing or
             // wedged) or a start holds the startup lock
             Owned => return Verdict::unchecked(Reason::Busy, Some(ANSWER)),
@@ -266,29 +258,6 @@ mod host {
             Ready(_) | Draining(_) => {}
         }
         retained(home)
-    }
-
-    /// The message of a recorded failed start, worded by its cause.
-    fn start_failed(home: &Path, record: &SdkValue) -> String {
-        let message = record.get_text("message").unwrap_or("unknown");
-        let host = layerfs_home::names::HOST_MACHINE;
-        let stopped = layerfs_machine::record::machine::MachineRecord::read(home, host)
-            .ok()
-            .flatten()
-            .is_some_and(|machine| machine.recorded_state() == Some("stopped"));
-        if stopped {
-            return format!(
-                "host machine {host} is stopped: calls are refused until it starts (the last host worker start failed: {message})"
-            );
-        }
-        match record.get_text("launch") {
-            Some(LAUNCH_MACHINE_START) => format!(
-                "the last `machine start {host}` failed before its worker published its endpoints: {message} (see log/worker.log)"
-            ),
-            _ => format!(
-                "the last background start of the host worker failed: {message}; calls run directly until a worker starts (see log/worker.log)"
-            ),
-        }
     }
 
     /// `worker.retained`: write outcomes the host worker kept because their

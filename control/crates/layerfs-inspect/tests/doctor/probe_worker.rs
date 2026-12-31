@@ -366,16 +366,18 @@ fn the_host_worker_s_error_says_machine_start_does_not_replace_it() {
     )
     .write(&home)
     .unwrap();
-    // no worker listens, and its last start failed (#833)
-    layerfs_machine::route::record_worker_start_failure(&home, "stand-in failure");
+    // a file where the control socket belongs is an unreachable endpoint
+    let control = paths::host_worker_control(&home);
+    std::fs::write(&control, b"").unwrap();
+    std::fs::set_permissions(
+        &control,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
     let found = worker(&home, host, probe::budget(Kind::Worker));
     is(&found, Status::Error, "worker.answer");
     assert!(
-        found
-            .message
-            .as_deref()
-            .unwrap()
-            .contains("stand-in failure"),
+        found.message.as_deref().unwrap().contains("not a socket"),
         "{found:?}"
     );
     // not the worker machines' remedy: `machine start` leaves a running host
@@ -384,6 +386,41 @@ fn the_host_worker_s_error_says_machine_start_does_not_replace_it() {
     assert_eq!(
         found.no_fix_reason.as_deref(),
         Some("no proven remedy (D6): `machine start` does not replace a running host worker; one of another build is refused until its idle exit; no proof test covers it here yet")
+    );
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn legacy_start_notes_do_not_affect_the_host_worker_probe() {
+    let home = home();
+    let host = layerfs_home::names::HOST_MACHINE;
+    layerfs_machine::record::machine::MachineRecord::built_in(
+        host,
+        "0123456789abcdef0123456789abcdef",
+    )
+    .write(&home)
+    .unwrap();
+    let dir = paths::machine_dir(&home, host);
+    write_record(
+        &dir.join("worker-starting.json"),
+        &SdkValue::map([("at", SdkValue::Int(1)), ("pid", SdkValue::Int(1))]),
+    )
+    .unwrap();
+    write_record(
+        &dir.join("worker-start-failed.json"),
+        &SdkValue::map([
+            ("at", SdkValue::Int(1)),
+            ("by", t("worker")),
+            ("launch", t("background")),
+            ("pid", SdkValue::Int(1)),
+            ("message", t("stand-in failure")),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(
+        worker(&home, host, probe::budget(Kind::Worker)),
+        Verdict::ok()
     );
     std::fs::remove_dir_all(home).unwrap();
 }

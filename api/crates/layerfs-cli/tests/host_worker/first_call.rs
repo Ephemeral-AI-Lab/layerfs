@@ -8,7 +8,7 @@ use crate::proof;
 use layerfs_api::home::paths;
 use layerfs_api::names::HOST_MACHINE;
 use layerfs_protocol::sdk::SdkValue;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -86,9 +86,6 @@ fn the_first_call_runs_direct_and_the_next_one_reaches_the_started_worker() {
             .unwrap()
             .then_some(())
     });
-    assert!(layerfs_api::worker::start_failure(&home.paths.home).is_none());
-    assert!(!paths::host_worker_start_pending(&home.paths.home).exists());
-
     let next = home.paths.home.join("next.jsonl");
     read_ok(&home.paths.home, &next);
     assert!(events(&next, "worker.route").is_empty());
@@ -148,8 +145,49 @@ fn concurrent_first_calls_start_one_worker() {
     home.drain();
 }
 
+fn failure_lines(log: &Path) -> usize {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains("background start failed: "))
+        .count()
+}
+
 #[test]
-fn a_failed_background_start_keeps_the_direct_answer_and_is_reported() {
+fn a_failed_background_start_keeps_the_direct_answer_and_logs_its_reason() {
+    let home = proof::create();
+    // a directory where the startup lock file belongs refuses the lock
+    let startup = paths::host_worker_startup_lock(&home.paths.home);
+    std::fs::create_dir(&startup).unwrap();
+    let log = paths::worker_log(&home.paths.home);
+    let trace = home.paths.home.join("failed.jsonl");
+    read_ok(&home.paths.home, &trace);
+    let routes = events(&trace, "worker.route");
+    assert_eq!(routes.len(), 1, "{routes:?}");
+    let reason = routes[0].get_text("reason").unwrap();
+    assert!(reason.starts_with("worker start failed: "), "{reason}");
+    assert!(!home.paths.socket.exists());
+    let text = std::fs::read_to_string(&log).expect("worker.log");
+    assert_eq!(failure_lines(&log), 1, "{text}");
+    assert!(
+        text.contains(reason.strip_prefix("worker start failed: ").unwrap()),
+        "{text}"
+    );
+
+    // once the lock path is usable, the next call starts the worker
+    std::fs::remove_dir(&startup).unwrap();
+    let again = home.paths.home.join("again.jsonl");
+    read_ok(&home.paths.home, &again);
+    let routes = events(&again, "worker.route");
+    assert_eq!(routes.len(), 1, "{routes:?}");
+    assert_eq!(routes[0].get_text("reason"), Some("worker started"));
+    ready(&home);
+    assert_eq!(failure_lines(&log), 1);
+    home.drain();
+}
+
+#[test]
+fn a_failed_background_start_without_an_openable_log_keeps_the_direct_answer() {
     let home = proof::create();
     // the worker's log cannot be opened, so the start fails at spawn
     let log = paths::worker_log(&home.paths.home);
@@ -164,22 +202,16 @@ fn a_failed_background_start_keeps_the_direct_answer_and_is_reported() {
     assert_eq!(routes.len(), 1, "{routes:?}");
     let reason = routes[0].get_text("reason").unwrap();
     assert!(reason.starts_with("worker start failed: "), "{reason}");
-    let record = layerfs_api::worker::start_failure(&home.paths.home).expect("a record");
-    assert_eq!(record.get_text("by"), Some("caller"), "{record:?}");
-    assert_eq!(record.get_text("launch"), Some("background"), "{record:?}");
-    assert!(!paths::host_worker_start_pending(&home.paths.home).exists());
-    assert!(
-        record.get_text("message").unwrap().contains("worker log"),
-        "{record:?}"
-    );
+    assert!(reason.contains("worker log"), "{reason}");
     assert!(!home.paths.socket.exists());
 
-    // once the start can succeed, the next call starts the worker, which
-    // removes the record when its endpoints are published
+    // once the log path is usable, the next call starts the worker
     std::fs::remove_dir(&log).unwrap();
-    read_ok(&home.paths.home, &trace);
+    let again = home.paths.home.join("again.jsonl");
+    read_ok(&home.paths.home, &again);
+    let routes = events(&again, "worker.route");
+    assert_eq!(routes[0].get_text("reason"), Some("worker started"));
     ready(&home);
-    assert!(layerfs_api::worker::start_failure(&home.paths.home).is_none());
     home.drain();
 }
 
@@ -239,48 +271,38 @@ fn a_descriptor_the_caller_was_given_does_not_stay_open_in_the_started_worker() 
 }
 
 #[test]
-fn a_worker_that_ends_before_publishing_is_reported() {
+fn start_notes_left_by_an_earlier_build_have_no_effect() {
     let home = proof::create();
-    // A background start writes its pending marker under the startup lock
-    // its worker then holds until it publishes; a worker killed first
-    // leaves the marker with that lock free.
-    let pending = paths::host_worker_start_pending(&home.paths.home);
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(pending.parent().unwrap())
-        .unwrap();
+    let dir = paths::machine_dir(&home.paths.home, HOST_MACHINE);
+    let pending = dir.join("worker-starting.json");
+    let failed = dir.join("worker-start-failed.json");
     layerfs_api::home::write_record(
         &pending,
         &SdkValue::map([("at", SdkValue::Int(1)), ("pid", SdkValue::Int(1))]),
     )
     .unwrap();
-    let record = layerfs_api::worker::start_failure(&home.paths.home).expect("a report");
-    assert_eq!(record.get_text("launch"), Some("background"), "{record:?}");
-    let message = record.get_text("message").unwrap();
-    assert!(message.contains("ended before publishing"), "{record:?}");
+    layerfs_api::home::write_record(
+        &failed,
+        &SdkValue::map([
+            ("at", SdkValue::Int(1)),
+            ("by", SdkValue::text("worker")),
+            ("launch", SdkValue::text("background")),
+            ("pid", SdkValue::Int(1)),
+            ("message", SdkValue::text("stand-in failure")),
+        ]),
+    )
+    .unwrap();
 
-    // while a start holds the startup lock, the marker is that start's
-    let startup = paths::host_worker_startup_lock(&home.paths.home);
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(startup)
-        .unwrap();
-    assert!(layerfs_api::home::flock::try_lock(&lock, true).unwrap());
-    assert!(layerfs_api::worker::start_failure(&home.paths.home).is_none());
-    layerfs_api::home::flock::unlock(&lock);
-    drop(lock);
-
-    // the next call starts a worker, which removes the marker once published
-    let trace = home.paths.home.join("next.jsonl");
+    // the next call starts a worker on its direct route; the leftover
+    // records neither fail the route nor block the worker
+    let trace = home.paths.home.join("legacy.jsonl");
     read_ok(&home.paths.home, &trace);
-    ready(&home);
-    assert!(!pending.exists());
-    assert!(layerfs_api::worker::start_failure(&home.paths.home).is_none());
+    let routes = events(&trace, "worker.route");
+    assert_eq!(routes.len(), 1, "{routes:?}");
+    assert_eq!(routes[0].get_text("reason"), Some("worker started"));
+    let ping = ready(&home);
+    assert!(ping.get_int("pid").is_some());
+    assert_eq!(failure_lines(&paths::worker_log(&home.paths.home)), 0);
     home.drain();
 }
 

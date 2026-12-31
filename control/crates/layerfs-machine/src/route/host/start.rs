@@ -8,25 +8,19 @@
 //! as its stdin: the worker keeps it until its endpoints are published, so
 //! concurrent first calls start one worker, and one that dies first frees
 //! it. A start that fails never fails the call: its reason is in the trace
-//! and in [`start_failure`]'s record (no doctor check reads it since #900:
-//! the host machine has no worker node). The caller
-//! writes a pending marker before it spawns; a worker that ends before it
-//! publishes, even by a signal, leaves the marker with the startup lock
-//! free, which [`start_failure`] reports as such.
+//! and, when the log can be opened, one line of `log/worker.log`.
 use super::client::{probe, Probe, Reached};
-use super::diagnostic::free_lock;
-use super::endpoint::{existing_socket, hold, HostPaths};
-use layerfs_home::disk::{self as home, paths};
+use super::endpoint::{existing_socket, hold, private_directory, HostPaths};
+use layerfs_home::disk::{self, paths};
 use layerfs_home::log::trace;
 use layerfs_home::reply::outcome::refused;
-use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_home::socket;
+use layerfs_protocol::sdk::SdkRefusal;
+use std::io::Write;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Child;
 use std::time::Instant;
-
-/// The longest failure message the record keeps, in bytes.
-pub const START_FAILURE_LIMIT: usize = 1024;
 
 /// The route reason of a call whose worker another caller is starting.
 const STARTING: &str = "worker starting";
@@ -35,16 +29,6 @@ const STARTING: &str = "worker starting";
 const HELD: &str = "worker not ready";
 /// The route reason of the call that started the worker.
 const STARTED: &str = "worker started";
-/// What a background start whose worker ended before publishing, leaving
-/// no record of its own (a signal, or an exit before it could write one),
-/// reports.
-const ENDED: &str = "the worker ended before publishing its endpoints (killed, or exited without a record); see log/worker.log";
-
-/// The record's `launch`: an ordinary call's background start, or
-/// `machine start`, which waited for the worker and was answered itself.
-pub const LAUNCH_BACKGROUND: &str = "background";
-/// See [`LAUNCH_BACKGROUND`].
-pub const LAUNCH_MACHINE_START: &str = "machine start";
 
 impl HostPaths {
     /// The route of an ordinary call that found no ready worker at `path`:
@@ -87,17 +71,6 @@ impl HostPaths {
             &self.home,
             layerfs_home::names::HOST_MACHINE,
         )?;
-        // From here this start is the one the record names: an earlier
-        // failure is superseded, and the marker outlives a worker that
-        // dies before it publishes.
-        let pending = SdkValue::map([
-            ("at", SdkValue::Int(home::now_ms())),
-            ("pid", SdkValue::Int(i64::from(std::process::id()))),
-        ]);
-        if let Err(refusal) = home::write_record(&self.pending(), &pending) {
-            return Ok(Err(self.start_failed(&refusal)));
-        }
-        let _ = std::fs::remove_file(paths::host_worker_start_failure(&self.home));
         // the waiter is admitted before the worker starts: one the OS
         // refuses refuses the start, with no worker to leave unreaped
         let reaper = Reaper::admit();
@@ -135,98 +108,27 @@ impl HostPaths {
         }
     }
 
-    fn pending(&self) -> PathBuf {
-        paths::host_worker_start_pending(&self.home)
-    }
-
-    /// Removes a pending marker an earlier background start left, before
-    /// `machine start` spawns a worker it waits for, so that worker's
-    /// failure is recorded as `machine start`'s.
-    pub(super) fn forget_pending_start(&self) {
-        let _ = std::fs::remove_file(self.pending());
-    }
-
-    /// Records a failed background start and names it as the route reason;
-    /// the start has ended, so its pending marker goes.
+    /// Names a failed background start as the route reason and appends it
+    /// to the worker's log when that log can be opened; best effort.
     fn start_failed(&self, refusal: &SdkRefusal) -> String {
-        record_start_failure(&self.home, "caller", LAUNCH_BACKGROUND, &refusal.message);
-        self.forget_pending_start();
+        append_start_failure(&self.home, &refusal.message);
         format!("worker start failed: {}", refusal.message)
     }
-
-    /// Records that this worker failed before publishing its endpoints
-    /// (`message`); best effort. See [`record_worker_start_failure`].
-    pub fn record_start_failure(&self, message: &str) {
-        record_worker_start_failure(&self.home, message);
-    }
-
-    /// Removes the record of an earlier failed start and the pending
-    /// marker of this one, once this worker's endpoints are published;
-    /// either not being there is fine.
-    pub fn clear_start_failure(&self) {
-        let _ = std::fs::remove_file(paths::host_worker_start_failure(&self.home));
-        self.forget_pending_start();
-    }
 }
 
-/// Records that the worker of `home` failed before publishing its
-/// endpoints (`message`), also when it could not read its home's identity
-/// or panicked; best effort. A pending marker says a background start
-/// launched it; without one, `machine start` did.
-pub fn record_worker_start_failure(home: &Path, message: &str) {
-    let launch = match paths::host_worker_start_pending(home).exists() {
-        true => LAUNCH_BACKGROUND,
-        false => LAUNCH_MACHINE_START,
+fn append_start_failure(home: &Path, message: &str) {
+    let folder = paths::log_dir(home);
+    if disk::private_dir(&folder).is_err() || private_directory(&folder).is_err() {
+        return;
+    }
+    let Ok(mut file) = socket::private_file(&paths::worker_log(home), true) else {
+        return;
     };
-    record_start_failure(home, "worker", launch, message);
-}
-
-fn record_start_failure(home: &Path, by: &str, launch: &str, message: &str) {
-    let mut message = message.to_owned();
-    if message.len() > START_FAILURE_LIMIT {
-        let mut end = START_FAILURE_LIMIT;
-        while !message.is_char_boundary(end) {
-            end -= 1;
-        }
-        message.truncate(end);
-    }
-    let record = SdkValue::map([
-        ("at", SdkValue::Int(home::now_ms())),
-        ("by", SdkValue::text(by)),
-        ("launch", SdkValue::text(launch)),
-        ("pid", SdkValue::Int(i64::from(std::process::id()))),
-        ("message", SdkValue::Text(message)),
-    ]);
-    let _ = home::write_record(&paths::host_worker_start_failure(home), &record);
-}
-
-/// The host worker's last failed start, if any: `{ at, by, launch, pid,
-/// message }`. Its record, or else a background start's pending marker
-/// whose worker ended without publishing (the startup lock is free),
-/// reported with the starting caller's `pid`. Read-only: a lock file that
-/// is not there is not made.
-pub fn start_failure(home: &Path) -> Option<SdkValue> {
-    if let Some(record) = home::read_record(&paths::host_worker_start_failure(home))
-        .ok()
-        .flatten()
-    {
-        return Some(record);
-    }
-    let pending = home::read_record(&paths::host_worker_start_pending(home))
-        .ok()
-        .flatten()?;
-    // The caller holds the startup lock from before it writes the marker,
-    // and its worker holds it until it publishes and removes the marker:
-    // a held lock is a start in progress. The probe's lock is released
-    // when dropped.
-    let _free = free_lock(&paths::host_worker_startup_lock(home)).ok()??;
-    Some(SdkValue::map([
-        ("at", pending.get("at").cloned().unwrap_or_default()),
-        ("by", SdkValue::text("worker")),
-        ("launch", SdkValue::text(LAUNCH_BACKGROUND)),
-        ("pid", pending.get("pid").cloned().unwrap_or_default()),
-        ("message", SdkValue::text(ENDED)),
-    ]))
+    let message = message.replace(['\n', '\r'], " ");
+    let _ = writeln!(
+        file,
+        "layerfs host worker: background start failed: {message}"
+    );
 }
 
 /// The host worker's waiter, admitted before the worker starts and handed

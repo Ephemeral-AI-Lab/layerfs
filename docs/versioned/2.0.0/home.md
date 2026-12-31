@@ -79,12 +79,6 @@ steps.
                                equal to the input, on the home's filesystem
   machine/<host>/retained/     host worker write outcomes a caller may not know,
                                <request id>.json each; at most 256; removed with `rm`
-  machine/<host>/worker-start-failed.json
-                               the host worker's last failed start; removed
-                               by the next worker that starts
-  machine/<host>/worker-starting.json
-                               a background start in progress; removed when its
-                               worker publishes its endpoints
   sandbox/<name>/              one per Sandbox; sandbox/host/ is the built-in host environment
     record.json                v, layout: 4, name, machine, environment, daemons, ..., op?
     daemon/<store>/record.json one daemon's record: what reopens it (the host machine, and machines reached directly)

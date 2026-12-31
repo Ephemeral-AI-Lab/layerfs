@@ -794,7 +794,7 @@ the call starts the worker in the background unless one is starting:
 | startup lock held | direct; nothing started: another caller is starting one | `worker starting` |
 | no lock held, `worker.lock` held | direct; nothing started: a worker without a published endpoint (exiting, or started by hand) | `worker not ready` |
 | both locks free | direct; this caller starts the worker | `worker started` |
-| the start failed | direct; the failure is recorded | `worker start failed: <message>` |
+| the start failed | direct; the reason is appended to `log/worker.log` when it can be opened | `worker start failed: <message>` |
 
 The host-worker planner records the reason of each pre-send direct fallback
 in `LAYERFS_TRACE` (`worker.route`, layerfs-project#290 R1). SQLite Stores on
@@ -812,33 +812,26 @@ and does not wait: the worker keeps the lock until all three endpoints are
 bound and private, then points stdin at `/dev/null`, so concurrent first
 calls start one worker and a worker that dies first frees the lock. The
 caller never waits for the child; a caller that lives on reaps it on
-a thread, started before the worker is spawned: one the OS refuses records a
+a thread, started before the worker is spawned: one the OS refuses logs a
 failed start and starts no worker. The spawn costs the call about 0.3 ms on
 Linux and 0.7 ms on macOS
 (#833 attribution); the worker is ready about 1 ms (Linux) or 6 ms (macOS)
 after it, so the next call is routed.
 
-A failed start never fails the call. The caller (spawn, lock or log
-failures) or the worker (any failure before its endpoints are published:
-its home's identity, its lifetime lock, the home lock, a stopped machine,
-a bind, or a panic, through a hook active until then) writes
-`machine/<host>/worker-start-failed.json`, `{ at, by, launch, pid,
-message }` (message at most 1 KiB; `launch` is `background` or
-`machine start`), and the trace line names it. Before it spawns, the
-caller writes `machine/<host>/worker-starting.json` (`{ at, pid }`, the
-caller's pid) under the startup lock and removes an earlier failure
-record: this start is the one reported from then on. The worker removes
-both once its endpoints are published, before it releases the startup
-lock. A worker that ends before that without a record (a signal) leaves
-the marker with the startup lock free, which reads as a failed start
-("the worker ended before publishing its endpoints"); a held startup lock
-means the start is still in progress. `machine start` removes a leftover
-marker before it spawns the worker it waits for. No doctor check reports
-the record: the host machine has no worker node in the doctor's tree, so
-the host worker's endpoint check went with #900, and `machine get --with
-live` shows the worker's health, not the record. A start that fails again
-is not backed off: each call that finds no worker tries once (an owner
-decision is pending).
+A failed start never fails the call. When the caller cannot start the
+worker (its lock, log, reaper thread or spawn fails), it appends one line
+naming the reason to `log/worker.log` if it can open that file, and the
+trace line names it. A worker that fails before publishing (its home's
+identity, its lifetime lock, the home lock, a stopped machine, a bind, or
+a panic) writes its error to its standard error, which is that same log;
+a worker that ends before publishing, even by a signal, leaves no start
+note behind and the next call that finds no worker tries once. Start
+notes an earlier build left are neither read nor removed. No doctor check
+reports a failed start: the host machine has no worker node in the
+doctor's tree, so the host worker's endpoint check went with #900, and
+`machine get --with live` shows the worker's health, not a start failure.
+A start that fails again is not backed off: each call that finds no worker
+tries once (an owner decision is pending).
 
 Each such call adds one trace line, `{event: "worker.route", op, worker,
 route: "direct", reason}`, and the step `background_start` (the time from

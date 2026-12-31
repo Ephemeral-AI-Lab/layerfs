@@ -311,7 +311,7 @@ fn incomplete_header_obeys_the_transfer_deadline() {
 /// An ordinary call that finds a socket not private yet while a worker
 /// holds the lifetime lock (a starting worker, or one exiting) has no ready
 /// worker: it goes direct at once (#833), sends nothing, starts nothing and
-/// leaves no start failure behind.
+/// writes no worker log line.
 #[test]
 fn a_worker_not_ready_routes_the_call_direct_with_nothing_sent() {
     let fixture = Fixture::new();
@@ -330,8 +330,8 @@ fn a_worker_not_ready_routes_the_call_direct_with_nothing_sent() {
         listener.accept().map(|_| ()).unwrap_err().kind(),
         io::ErrorKind::WouldBlock
     );
-    // the lifetime lock still has its one owner, and no start failed
+    // the lifetime lock still has its one owner, and no log line was written
     assert!(paths.try_hold().unwrap().is_none());
-    assert!(layerfs_machine::route::start_failure(&fixture.0).is_none());
+    assert!(!disk::paths::worker_log(&fixture.0).exists());
     paths.remove_endpoints(&guard).unwrap();
 }

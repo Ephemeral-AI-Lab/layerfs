@@ -406,7 +406,6 @@ impl HostPaths {
                         &self.home,
                         layerfs_home::names::HOST_MACHINE,
                     )?;
-                    self.forget_pending_start();
                     child = Some(self.spawn(None)?);
                 }
             }
