@@ -46,3 +46,42 @@ fn a_stale_lease_is_removed_once_and_a_live_one_kept() {
     assert_eq!(holders(home, "s").unwrap(), vec![LIVE]);
     assert_eq!(std::fs::read_to_string(&log).unwrap(), logged);
 }
+
+#[test]
+fn a_bootless_lease_with_another_start_time_is_stale() {
+    struct Child(std::process::Child);
+    impl Drop for Child {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let child = Child(
+        std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("/bin/sleep starts"),
+    );
+    let reused_pid = child.0.id();
+    let observed = layerfs_os::process::LocalProcess::observe(reused_pid).unwrap();
+    let other_start = if observed.start == 1 {
+        2
+    } else {
+        observed.start - 1
+    };
+
+    let root =
+        Root(std::env::temp_dir().join(format!("layerfs-lease-bootless-{}", std::process::id())));
+    let home = root.0.as_path();
+    let dir = paths::lease_dir(home, "s");
+    std::fs::create_dir_all(&dir).unwrap();
+    let matching = dir.join(reused_pid.to_string());
+    std::fs::write(&matching, format!("1 {}\n", observed.start)).unwrap();
+    assert_eq!(read_holders(home, "s").unwrap(), (vec![reused_pid], vec![]));
+
+    std::fs::write(&matching, format!("1 {other_start}\n")).unwrap();
+    assert_eq!(read_holders(home, "s").unwrap(), (vec![], vec![reused_pid]));
+    assert_eq!(holders(home, "s").unwrap(), Vec::<u32>::new());
+    assert!(!matching.exists());
+}

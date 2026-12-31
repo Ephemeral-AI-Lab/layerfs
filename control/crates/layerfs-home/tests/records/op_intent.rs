@@ -104,3 +104,56 @@ fn op_last_op_and_unowned_clear_ownership_and_build_summary() {
     assert_eq!(last.get_text("outcome"), Some("stopped"));
     assert!(last.get("uncertain").is_none(), "{last:?}");
 }
+
+#[test]
+fn a_recorded_start_time_without_a_boot_still_rejects_a_reused_pid() {
+    use layerfs_home::record::process::{alive_as, me, recorded_alive};
+
+    let pid = std::process::id();
+    let (start, _boot) = me().expect("this kernel reports process start time and boot id");
+    let other_start = if start == 1 { 2 } else { start - 1 };
+
+    assert!(alive_as(pid, Some(start), None));
+    assert!(!alive_as(pid, Some(other_start), None));
+
+    let op_with_owner = |owner: SdkValue| {
+        let op = SdkValue::map([
+            ("id", SdkValue::text("op-0000000000001843")),
+            ("name", SdkValue::text("store.remove")),
+            ("phase", SdkValue::text("delete")),
+            ("args", SdkValue::Null),
+            ("owner", owner),
+            ("started", SdkValue::Int(1)),
+            ("updated", SdkValue::Int(2)),
+            ("uncertain", SdkValue::Bool(false)),
+        ]);
+        Op::of(&SdkValue::map([
+            ("name", SdkValue::text("app")),
+            ("op", op),
+        ]))
+        .unwrap()
+    };
+
+    let reused_owner = SdkValue::map([
+        ("pid", SdkValue::Int(i64::from(pid))),
+        ("pid_start", SdkValue::text(other_start.to_string())),
+    ]);
+    assert!(!recorded_alive(&reused_owner));
+    let reused = op_with_owner(reused_owner);
+    assert!(!reused.owner_alive());
+    assert!(!reused.mine());
+    assert_eq!(reused.standing(), Standing::Stale);
+    reused
+        .blocks("store", "app", "store get", "store remove")
+        .unwrap();
+
+    let matching_owner = SdkValue::map([
+        ("pid", SdkValue::Int(i64::from(pid))),
+        ("pid_start", SdkValue::text(start.to_string())),
+    ]);
+    assert!(recorded_alive(&matching_owner));
+    let matching = op_with_owner(matching_owner);
+    assert!(matching.owner_alive());
+    assert!(matching.mine());
+    assert_eq!(matching.standing(), Standing::Running);
+}

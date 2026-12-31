@@ -81,19 +81,14 @@ pub fn recorded_owner_alive(
     alive_as(pid, Some(start), Some(boot))
 }
 
-/// Whether `pid` is alive and, when its start time and boot were recorded,
-/// still the same process.
+/// Whether `pid` is alive and, when its start time was recorded, still the
+/// same process.
 pub fn alive_as(pid: u32, start: Option<u64>, boot: Option<u128>) -> bool {
     if !alive(pid) {
         return false;
     }
-    match (start, boot) {
-        (Some(start), Some(boot)) => LocalProcess {
-            pid,
-            start,
-            boot: Some(boot),
-        }
-        .alive(),
-        _ => true,
+    match start {
+        Some(start) => LocalProcess { pid, start, boot }.alive(),
+        None => true,
     }
 }
