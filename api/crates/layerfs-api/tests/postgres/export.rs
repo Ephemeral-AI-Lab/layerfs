@@ -81,6 +81,145 @@ fn postgresql_historical_copy_before_export() {
     );
 }
 
+/// Files are read together here, ahead of the parts they fill. A lost file or
+/// folder, here or in the comparison, is met in its place all the same: a stop
+/// asked for before it wins. It was so before they were read together, too:
+/// that part is a guard. The trips show that what is lost is asked for once.
+#[test]
+fn postgresql_damage_refuses_after_the_entries_before_it() {
+    let Ok(url) = std::env::var("LAYERFS_TEST_POSTGRES_URL") else {
+        eprintln!("NOT_RUN: LAYERFS_TEST_POSTGRES_URL is unset");
+        return;
+    };
+    let db = TestDatabase::create(&url, "export_damage");
+    let dir = tempdir("damage");
+    let (home, source, out) = (dir.join("home"), dir.join("source"), dir.join("out"));
+    crate::root::made(&home);
+    fs::create_dir(&out).unwrap();
+    fs::create_dir_all(source.join("z")).unwrap();
+    // more than one part of files, a small one, then the folder
+    for i in 0..40 {
+        fs::write(source.join(format!("f{i:02}")), vec![i; 64 << 10]).unwrap();
+    }
+    fs::write(source.join("small"), "small").unwrap();
+    fs::create_dir(source.join("z/empty")).unwrap();
+    ok(
+        &home,
+        "store.connect",
+        &[
+            ("store", t("pg")),
+            ("url", t(&db.pg.address)),
+            ("user", t(&db.pg.user)),
+            ("password", t(&db.pg.password)),
+        ],
+    );
+    let project = ("project", t("pg/test"));
+    ok(
+        &home,
+        "project.init",
+        &[project.clone(), ("folder", t(source.to_str().unwrap()))],
+    );
+    let mut sql = db.pg.config.connect(postgres::NoTls).unwrap();
+    // the objects of one kind, the shortest first
+    let mut ids = |role: layerfs_content::ObjectRole| -> Vec<Vec<u8>> {
+        let query = format!(
+            "SELECT object_id FROM layerfs.object_location WHERE role={} ORDER BY canonical_length",
+            role.code()
+        );
+        let rows = sql.query(&query, &[]).unwrap();
+        rows.iter().map(|row| row.get(0)).collect()
+    };
+    let small = ids(layerfs_content::ObjectRole::WholeFile).remove(0);
+    let first = ids(layerfs_content::ObjectRole::DirectoryLeaf);
+    ok(
+        &home,
+        "branch.fork",
+        &[project.clone(), ("name", t("work"))],
+    );
+    let work = ok(
+        &home,
+        "file.write",
+        &[
+            project.clone(),
+            ("branch", t("work")),
+            ("path", t("/z/new")),
+            ("content", t("new")),
+        ],
+    );
+    let work = work.get_text("commit").unwrap();
+    let mut second = ids(layerfs_content::ObjectRole::DirectoryLeaf);
+    second.retain(|id| !first.contains(id));
+    assert_eq!(second.len(), 1);
+    // `/z` names one entry; the root, longer, comes after it
+    let folder = first[first.len() - 2].clone();
+    let dest = out.join("tree");
+    let named = |args: Vec<(&str, layerfs_protocol::sdk::SdkValue)>| {
+        layerfs_protocol::sdk::SdkValue::Map(
+            args.into_iter()
+                .map(|(name, value)| (name.to_owned(), value))
+                .collect(),
+        )
+    };
+    let export = |against: Option<&str>, cancel: bool| {
+        let stop = layerfs_api::Stop::new();
+        let mut args = vec![project.clone(), ("destination", t(dest.to_str().unwrap()))];
+        args.extend(against.map(|commit| ("build_against", t(commit))));
+        layerfs_api::call_with_stop(
+            Some(crate::root::root_of(&home)),
+            "project.export",
+            named(args),
+            &mut |event| {
+                let phase = event.get("progress").and_then(|p| p.get_text("phase"));
+                if cancel && phase == Some("export") {
+                    stop.request();
+                }
+            },
+            &stop,
+        )
+    };
+    let gone = vec![7u8; 32];
+    let mut set = |from: &Vec<u8>, to: &Vec<u8>| {
+        // an open Store keeps the pages it has read
+        layerfs_api::close();
+        let update = "UPDATE layerfs.object_location SET object_id=$2 WHERE object_id=$1";
+        assert_eq!(sql.execute(update, &[from, to]).unwrap(), 1);
+    };
+    let record = StoreRecord::of(&home, "pg").unwrap();
+    let open = OpenArgs::of_record(&home, "pg", &record)
+        .unwrap()
+        .with_project("test");
+    let mut asked = Vec::new();
+    for (what, lost, against) in [
+        ("file", &small, None),
+        ("folder", &folder, None),
+        ("compared folder", &second[0], Some(work)),
+    ] {
+        set(lost, &gone);
+        with_service(&open, |service| {
+            let before = trips(service);
+            let damaged = export(against, false).expect_err(what);
+            assert_ne!(damaged.code, "Stopped", "{what}");
+            asked.push(trips(service) - before);
+            Ok(())
+        })
+        .unwrap();
+        let stopped = export(against, true).unwrap_err();
+        assert_eq!(stopped.code, "Stopped", "{what}: {}", stopped.message);
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 0, "{what}");
+        set(&gone, lost);
+    }
+    assert_eq!(asked, [24, 22, 40], "trips of the refused exports");
+    export(Some(work), false).unwrap();
+    check_tree(&source, &dest);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Every round trip of the open Store so far.
+fn trips(service: &layerfs_store_service::StoreService) -> u64 {
+    let work = service.opened.diagnostics().unwrap();
+    work.writer.round_trips + work.readers.iter().map(|r| r.round_trips).sum::<u64>()
+}
+
 fn check_export(tag: &str, populate: impl FnOnce(&Path), copy: bool) {
     let Ok(url) = std::env::var("LAYERFS_TEST_POSTGRES_URL") else {
         eprintln!("NOT_RUN: LAYERFS_TEST_POSTGRES_URL is unset");
@@ -138,10 +277,7 @@ fn check_export(tag: &str, populate: impl FnOnce(&Path), copy: bool) {
         )
     });
     with_service(&open, |service| {
-        let total = || {
-            let work = service.opened.diagnostics().unwrap();
-            work.writer.round_trips + work.readers.iter().map(|r| r.round_trips).sum::<u64>()
-        };
+        let total = || trips(service);
         let before = total();
         if let Some(changed) = changed.as_ref() {
             let commit = initial.get_text("commit").unwrap();
@@ -170,7 +306,9 @@ fn check_export(tag: &str, populate: impl FnOnce(&Path), copy: bool) {
                 ],
             );
             assert_eq!(copied - before, 153, "isolated historical file.cp");
-            assert_eq!(total() - copied, 35, "export at the original commit");
+            // The copy left these files' packs in the reader, so the lookup of
+            // their lengths is the one trip that reading them together adds.
+            assert_eq!(total() - copied, 36, "export at the original commit");
             return Ok(());
         }
         if tag == "single" {
@@ -205,12 +343,12 @@ fn check_export(tag: &str, populate: impl FnOnce(&Path), copy: bool) {
                 ],
             );
             let copied = total();
-            assert_eq!(exported - before, 1389, "large project.export");
+            assert_eq!(exported - before, 240, "large project.export");
             assert_eq!(copied - exported, 3139, "large file.cp --from main");
         } else {
             assert_eq!(
                 exported - before,
-                49,
+                21,
                 "project.export on an open PostgreSQL Store"
             );
         }

@@ -8,6 +8,7 @@ layerfs-api	postgres	changed_login::a_changed_login_replaces_the_daemon_once_its
 layerfs-api	postgres	changed_login::a_daemon_another_process_started_is_used_and_not_ended	0.8
 layerfs-api	postgres	changed_login::a_forced_mount_over_a_full_daemon_of_an_earlier_login_settles_it	0.9
 layerfs-api	postgres	changed_login::a_server_silent_after_the_login_holds_the_mount_for_a_bounded_time	9.5
+layerfs-api	postgres	export::postgresql_damage_refuses_after_the_entries_before_it	2.1
 layerfs-api	postgres	export::postgresql_large_export_and_historical_copy	3.8
 layerfs-api	project	export::warm_cargo_rebuilds_when_exporting_an_older_snapshot_for_build	0.8
 layerfs-api	project	stats::budget_exhaustion_returns_partial_counts	0.7
