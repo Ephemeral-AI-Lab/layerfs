@@ -1,12 +1,5 @@
-//! Page discovery over the authoritative ID-named records. A missing index
-//! (including a read-only home) costs a scan, keeping only the next page's keys.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-mod cache;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-mod flat;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-mod sort;
-
+//! Page discovery over the authoritative ID-named records. Each listing scans
+//! the Sandbox's record folder directly, keeping only the next page's keys.
 use layerfs_home::reply::outcome::failed;
 use layerfs_protocol::sdk::SdkRefusal;
 use layerfs_sandbox::record::WorkspaceRecord;
@@ -22,7 +15,7 @@ fn key(record: &WorkspaceRecord) -> &str {
 }
 
 /// `remaining` includes the lookahead. When it is one, only existence is
-/// needed, so any qualifying record suffices, even in an unindexed Sandbox.
+/// needed, so any qualifying record suffices.
 pub(super) fn visit(
     dir: &Path,
     after: Option<&str>,
@@ -31,21 +24,6 @@ pub(super) fn visit(
     mut visit: impl FnMut(WorkspaceRecord) -> bool,
 ) -> Result<()> {
     let records = dir.join("workspace");
-    let source = match fs::metadata(&records) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(failed(e)),
-    };
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if let Some(index) = cache::open(dir, &source) {
-        return index.visit(&records, after, &mut visit);
-    }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let mut builder = if remaining > 1 {
-        cache::Builder::start(dir, &source)
-    } else {
-        None
-    };
     let mut keys = BTreeSet::new();
     let entries = match fs::read_dir(&records) {
         Ok(entries) => entries,
@@ -64,13 +42,6 @@ pub(super) fn visit(
             continue;
         };
         let name = key(&record);
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if builder
-            .as_mut()
-            .is_some_and(|b| b.insert(name, &file).is_err())
-        {
-            builder = None;
-        }
         if after.is_some_and(|a| name <= a) {
             continue;
         }
@@ -87,10 +58,6 @@ pub(super) fn visit(
         if keys.len() > remaining {
             keys.pop_last();
         }
-    }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if let Some(builder) = builder {
-        builder.finish(dir, &source);
     }
     for (_, file) in keys {
         if let Some(record) = WorkspaceRecord::read(&records.join(file))? {

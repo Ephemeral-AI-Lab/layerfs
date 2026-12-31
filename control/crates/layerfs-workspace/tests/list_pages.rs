@@ -78,9 +78,9 @@ fn worker_seeks_in_effective_name_order_and_observes_atomic_old_writer_changes()
     let first = worker(&fx.0, &["s"], None, 1);
     assert_eq!(rows(&first, "items", "workspace"), ["s:ws000"]);
     assert_eq!(first.get("more"), Some(&SdkValue::Bool(true)));
-    assert!(paths::sandbox_dir(&fx.0, "s")
+    assert!(!paths::sandbox_dir(&fx.0, "s")
         .join("workspace-list.index")
-        .is_file());
+        .exists());
     for i in 1..128 {
         let answer = worker(&fx.0, &["s"], Some(("s", &format!("ws{:03}", i - 1))), 1);
         assert_eq!(rows(&answer, "items", "workspace"), [format!("s:ws{i:03}")]);
@@ -171,40 +171,15 @@ fn public_pages_report_only_reached_sandboxes_including_a_newly_blocked_cursor_o
 }
 
 #[test]
-fn a_replaced_or_incomplete_index_is_rebuilt_from_the_id_records() {
-    let fx = Fixture::new("corrupt-cache");
-    fx.record("s", 1, Some("a"), "/a");
-    fx.record("s", 2, Some("b"), "/b");
-    let original = worker(&fx.0, &["s"], None, 2);
-    let dir = paths::sandbox_dir(&fx.0, "s");
-    let index = dir.join("workspace-list.index");
-    // An interrupted copy or an unrelated empty SQLite database cannot
-    // turn the authoritative list into an apparently successful empty page.
-    std::fs::write(&index, b"incomplete index").unwrap();
-    assert_eq!(worker(&fx.0, &["s"], None, 2), original);
-    std::fs::remove_file(dir.join("workspace-list.seal")).unwrap();
-    assert_eq!(worker(&fx.0, &["s"], None, 2), original);
-}
-
-#[test]
-fn read_only_inventory_can_return_a_page_without_creating_an_index() {
+fn read_only_inventory_answers_a_page_without_creating_an_index() {
     use std::os::unix::fs::PermissionsExt;
     let fx = Fixture::new("read-only");
     fx.record("s", 1, Some("z"), "/z");
     fx.record("s", 2, Some("a"), "/a");
     let dir = paths::sandbox_dir(&fx.0, "s");
-    // The build lock also keeps this a read-only-path test under root,
-    // whose open would otherwise bypass 0500 permissions.
-    let lock = layerfs_home::lock::entity::take(
-        &dir.join(".workspace-list.lock"),
-        std::time::Duration::ZERO,
-        "test owns cache lock",
-    )
-    .unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
     let first = worker(&fx.0, &["s"], None, 1);
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    drop(lock);
     assert_eq!(rows(&first, "items", "workspace"), ["s:a"]);
     assert_eq!(first.get("more"), Some(&SdkValue::Bool(true)));
     assert!(!dir.join("workspace-list.index").exists());
@@ -328,8 +303,7 @@ fn a_worker_prefix_merges_with_interleaved_local_sandboxes_at_the_byte_boundary(
 }
 
 #[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn inventories_crossing_either_sort_bound_seek_the_same_flat_index() {
+fn inventories_larger_than_a_page_keep_name_order_across_pages() {
     let fx = Fixture::new("spill");
     for i in (0..300).rev() {
         fx.record("count", 300 - i, Some(&format!("w{i:03}")), "/w");
@@ -343,9 +317,6 @@ fn inventories_crossing_either_sort_bound_seek_the_same_flat_index() {
     ] {
         let first = worker(&fx.0, &[s], None, 1);
         assert_eq!(first.get("more"), Some(&SdkValue::Bool(true)));
-        let index = paths::sandbox_dir(&fx.0, s).join("workspace-list.index");
-        let bytes = std::fs::read(index).unwrap();
-        assert_eq!(&bytes[..8], b"LFSWLI01");
         let end = worker(&fx.0, &[s], Some((s, after)), 1);
         assert_eq!(rows(&end, "items", "workspace"), [last]);
         assert_eq!(end.get("more"), Some(&SdkValue::Bool(false)));
@@ -353,23 +324,29 @@ fn inventories_crossing_either_sort_bound_seek_the_same_flat_index() {
 }
 
 #[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn either_nonregular_cache_sidecar_is_replaced_from_records() {
-    use std::os::unix::fs::symlink;
-    let fx = Fixture::new("nonregular");
+fn legacy_index_files_are_ignored_and_removed_with_the_sandbox() {
+    let fx = Fixture::new("legacy-index");
     fx.record("s", 1, Some("a"), "/a");
-    let answer = worker(&fx.0, &["s"], None, 1);
+    fx.record("s", 2, Some("b"), "/b");
     let dir = paths::sandbox_dir(&fx.0, "s");
-    for name in ["workspace-list.seal", "workspace-list.index"] {
-        let path = dir.join(name);
-        let copy = dir.join(format!("{name}.copy"));
-        std::fs::copy(&path, &copy).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        symlink(&copy, &path).unwrap();
-        assert_eq!(worker(&fx.0, &["s"], None, 1), answer);
-        assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
-        assert!(copy.is_file());
-    }
+    let index = dir.join("workspace-list.index");
+    let seal = dir.join("workspace-list.seal");
+    let stale_index = b"stale index from an earlier build";
+    let stale_seal = b"stale seal";
+    std::fs::write(&index, stale_index).unwrap();
+    std::fs::write(&seal, stale_seal).unwrap();
+    let first = worker(&fx.0, &["s"], None, 1);
+    assert_eq!(rows(&first, "items", "workspace"), ["s:a"]);
+    assert_eq!(first.get("more"), Some(&SdkValue::Bool(true)));
+    let next = worker(&fx.0, &["s"], Some(("s", "a")), 1);
+    assert_eq!(rows(&next, "items", "workspace"), ["s:b"]);
+    assert_eq!(next.get("more"), Some(&SdkValue::Bool(false)));
+    assert_eq!(std::fs::read(&index).unwrap(), stale_index);
+    assert_eq!(std::fs::read(&seal).unwrap(), stale_seal);
+    layerfs_sandbox::lifecycle::destroy::records_only(&dir).unwrap();
+    assert!(!dir.exists());
+    assert!(!index.exists());
+    assert!(!seal.exists());
 }
 
 /// `--project` and `--by` select rows before the page budget, in the record
