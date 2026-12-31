@@ -421,12 +421,6 @@ pub fn close_held(
     let deadline = std::time::Instant::now() + CLOSE_STATUS_WAIT;
     let mut mounted = Vec::new();
     let mut unconfirmed = Vec::new();
-    // Receipts belong to the Sandbox. Read them once under the guard.
-    let (recoverable, dialable) = if validated.daemons.values().any(|t| force || t.running) {
-        crate::record::unmount_guard::check_all_in(directory)?
-    } else {
-        Default::default()
-    };
     for (store, target) in &validated.daemons {
         let live = || {
             let key = (directory.to_owned(), store.clone());
@@ -496,48 +490,21 @@ pub fn close_held(
         // intent while the SDK's ordinary 60 s admission wait runs out. One
         // shared deadline bounds every daemon's probes (#540).
         let wait = deadline.saturating_duration_since(std::time::Instant::now());
-        let presence = crate::record::discovery::refresh_except_within(&state, &recoverable, wait)?;
-        let mut paths = lock(&state.mounts)?
-            .keys()
-            .filter(|path| !recoverable.contains(path))
-            .cloned()
+        let mut paths = crate::record::discovery::refresh_within(&state, wait)?
+            .into_iter()
+            .filter_map(|(path, presence)| {
+                (presence == crate::record::discovery::EntryPresence::Present).then_some(path)
+            })
             .collect::<Vec<_>>();
-        let present = presence
-            .iter()
-            .filter(|(_, state)| **state == crate::record::discovery::EntryPresence::Present)
-            .count();
-        for (path, state) in presence {
-            if state == crate::record::discovery::EntryPresence::Present
-                && !recoverable.contains(&path)
-                && !paths.contains(&path)
-            {
-                paths.push(path);
-            }
-        }
+        let present = paths.len();
         // These bindings have no record path to name. Their exact labels are
         // less important than retaining their custody and refusing the close.
         paths.extend((0..held.saturating_sub(present)).map(|n| format!("daemon-held-{n}")));
         mounted.extend(paths);
-        // A record a later call may still dial keeps its custody, even when
-        // the daemon reports no mount row for it: a non-force close must
-        // report it instead of stopping the runtime and deleting the
-        // Sandbox (#538).
-        for path in &dialable {
-            if !mounted.contains(path) {
-                mounted.push(path.clone());
-            }
-        }
     }
-    // A caller that keeps Workspace records sends the paths it holds; each
-    // record decides one: a pending attempt refuses the close, a terminal
-    // one is skipped, and anything still dialable (or with no record at all)
-    // stays mounted (#538).
     for path in held {
-        if mounted.contains(path) {
-            continue;
-        }
-        if crate::record::unmount_guard::held(directory, path)? {
-            mounted.push(path.to_owned());
+        if !mounted.contains(path) {
+            mounted.push(path.clone());
         }
     }
     if !mounted.is_empty() && !force {

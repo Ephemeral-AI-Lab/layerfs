@@ -139,6 +139,17 @@ impl WorkspaceRecord {
         write_entity(path, &self.fields.encode())
     }
 
+    pub(crate) fn write_for(&self, path: &Path, instance: &[u8; 32]) -> Result<()> {
+        write_entity(
+            path,
+            &layerfs_home::disk::with_field(
+                self.fields.encode(),
+                "instance",
+                SdkValue::text(layerfs_protocol::sdk::hex(instance)),
+            ),
+        )
+    }
+
     fn text(&self, pick: fn(&Field) -> Option<&String>) -> Option<&str> {
         self.fields.get(pick).map(String::as_str)
     }

@@ -94,24 +94,20 @@ pub fn daemon_record(directory: &Path, store: &str) -> Result<Option<DaemonRecor
 pub fn daemon_recorded(directory: &Path, store: &str) -> bool {
     matches!(daemon_record(directory, store), Ok(Some(_)))
 }
-pub(super) fn entries(dir: &Path) -> Result<Vec<PathBuf>> {
-    match fs::read_dir(dir) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(failed(error)),
-        Ok(items) => (items.map(|item| item.map(|item| item.path())))
-            .collect::<std::io::Result<_>>()
-            .map_err(failed),
-    }
-}
 /// The Stores whose daemons Sandbox folder `directory` records.
 pub fn daemon_stores(directory: &Path) -> Result<Vec<String>> {
+    let entries = match fs::read_dir(directory.join("daemon")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        other => other.map_err(failed)?,
+    };
     let mut stores = Vec::new();
-    for path in entries(&directory.join("daemon"))? {
-        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+    for entry in entries {
+        let entry = entry.map_err(failed)?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        if !name.starts_with('.') && path.join("record.json").is_file() {
-            stores.push(name.to_owned());
+        if !name.starts_with('.') && entry.path().join("record.json").is_file() {
+            stores.push(name);
         }
     }
     stores.sort();
@@ -457,38 +453,11 @@ fn recorded_identity(value: &DaemonRecord) -> CommandIdentity {
 }
 /// Refresh shared executor/mount metadata without repeating an operation.
 pub fn refresh(state: &SandboxState) -> Result<BTreeMap<String, EntryPresence>> {
-    refresh_except(state, &[])
+    refresh_within(state, crate::route::daemon::channel::pool::ADMISSION_WAIT)
 }
-/// [`refresh`], waiting at most `wait` in total for all status probes. An
-/// unmount uses a short bound so a refusing daemon returns its exact refusal
-/// instead of blocking behind the folder guard (#540).
+
 pub fn refresh_within(
     state: &SandboxState,
-    wait: std::time::Duration,
-) -> Result<BTreeMap<String, EntryPresence>> {
-    refresh_except_within(state, &[], wait)
-}
-/// Explicit Sandbox close may dispose retained unmounts without asking their
-/// daemon for a Ready receipt that no longer exists. Other records still
-/// undergo the ordinary refresh and MountsActive admission.
-pub fn refresh_except(
-    state: &SandboxState,
-    retained: &[String],
-) -> Result<BTreeMap<String, EntryPresence>> {
-    refresh_except_within(
-        state,
-        retained,
-        crate::route::daemon::channel::pool::ADMISSION_WAIT,
-    )
-}
-/// [`refresh_except`], waiting at most `wait` in total for all Workspace
-/// status probes. One deadline is shared by every Workspace, so N records
-/// cannot multiply the wait (#540). An explicit close uses a short wait so its
-/// `op` intent is not held for the whole admission wait while the daemon
-/// refuses connections.
-pub fn refresh_except_within(
-    state: &SandboxState,
-    retained: &[String],
     wait: std::time::Duration,
 ) -> Result<BTreeMap<String, EntryPresence>> {
     let deadline = std::time::Instant::now() + wait;
@@ -499,9 +468,6 @@ pub fn refresh_except_within(
             continue;
         }
         let path = layerfs_home::reply::values::required(value.path(), "path")?.to_owned();
-        if retained.iter().any(|kept| *kept == path) {
-            continue;
-        }
         let token = token_of(&value)?;
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         let status = match workspace(&mut *state.controls.lend_within(remaining)?).status(token) {
@@ -585,7 +551,7 @@ pub fn workspace_token(
 /// closed (Workspaces are ephemeral: a leftover is never resumed), as an
 /// unmount does it, under the Sandbox folder's guard:
 ///
-/// - an unmount of it that is still in flight answers as its record says
+/// - an unmount that holds the binding inode refuses concurrent cleanup
 ///   ([`forget_settled`]);
 /// - its commands are cancelled before its mount point is cleared
 ///   ([`clear_point`]). A point reused by another Workspace ([`used_since`])
@@ -706,16 +672,12 @@ fn remove_overlay(overlay: &Path) -> Result<()> {
 fn daemon_runs(directory: &Path, store: &str) -> Result<bool> {
     Ok(daemon_record(directory, store)?.is_some_and(|value| !process_gone(&value)))
 }
-/// What must hold before Workspace record `json` (`record`) of a daemon
-/// that no longer runs is forgotten in Sandbox `sandbox`'s folder
-/// `directory`, as before its unmount: an unmount of it still in flight
-/// (its `.unmount` record `Unmounting`, its lease held) refuses as that
-/// record says. Otherwise cancel its commands under the folder's guard.
+/// Refuse concurrent cleanup of the same binding before cancelling its commands.
 pub(crate) fn forget_settled(
     (sandbox, directory): (&str, &Path),
     (json, record): (&Path, &WorkspaceRecord),
 ) -> Result<()> {
-    crate::record::unmount_guard::in_flight(&json.with_extension("unmount"))?;
+    crate::record::unmount_guard::in_flight(json)?;
     let Some(wsid) = record.id() else {
         return Ok(());
     };
@@ -745,19 +707,18 @@ fn clear_point(
     })
 }
 /// Removes the records of forgotten Workspace record `json`
-/// (`workspace/<id>.json`): the unmount record and its lease beside it
-/// (`<id>.unmount`, `<id>.unmount-lock`, as `reclaim_daemon` removes the
-/// unmount record, #538: a stale one would answer a later Workspace at the
-/// same path and keep `sandbox remove` refused), its folder
+/// (`workspace/<id>.json`): remove auxiliary files first,
+/// including any pending release, legacy files and its folder
 /// `workspace/<id>/` with any command record left in it, then the record
 /// itself, last, so a failure leaves it to be forgotten again. Under the
 /// Sandbox lock, which the caller holds.
 pub(crate) fn forget_records(json: &Path) -> Result<()> {
-    crate::record::unmount_guard::in_flight(&json.with_extension("unmount"))?;
+    crate::record::unmount_guard::in_flight(json)?;
     let gone = |result: std::io::Result<()>| match result {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(failed(error)),
         _ => Ok(()),
     };
+    gone(fs::remove_file(json.with_extension("release")))?;
     gone(fs::remove_file(json.with_extension("unmount")))?;
     gone(fs::remove_file(json.with_extension("unmount-lock")))?;
     gone(fs::remove_dir_all(json.with_extension("")))?;
@@ -773,21 +734,22 @@ pub(crate) fn unlink_workspace(json: &Path) -> Result<()> {
     }
     Ok(())
 }
-/// Record discovery ignores hidden writes and non-JSON siblings.
-pub(super) fn json_files(directory: &Path) -> Result<impl Iterator<Item = PathBuf>> {
-    Ok(entries(directory)?.into_iter().filter(|path| {
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|name| !name.starts_with('.') && name.ends_with(".json"))
-    }))
-}
 /// The Workspace records in Sandbox folder `directory`
 /// (`workspace/<id>.json`), each with its file; one its owner removed after
 /// the listing is left out (#352 F-017), and so is one this build cannot
 /// read (skipped, kept on disk).
 pub fn workspaces(directory: &Path) -> Result<Vec<(PathBuf, WorkspaceRecord)>> {
     let mut found = Vec::new();
-    for path in json_files(&directory.join("workspace"))? {
+    let entries = match fs::read_dir(directory.join("workspace")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(found),
+        other => other.map_err(failed)?,
+    };
+    for item in entries {
+        let path = item.map_err(failed)?.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or(".");
+        if name.starts_with('.') || !name.ends_with(".json") {
+            continue;
+        }
         // a record this build cannot read (old junk, a torn write) is
         // skipped, never a reason to refuse, and never removed here
         if let Ok(Some(value)) = WorkspaceRecord::read(&path) {
@@ -810,8 +772,14 @@ pub(crate) fn token_of(
     value: &WorkspaceRecord,
 ) -> Result<layerfs_protocol::daemon::WorkspaceToken> {
     let id = layerfs_home::reply::values::required(value.id(), "id")?;
-    let bytes = layerfs_protocol::sdk::unhex(id)
-        .filter(|b| b.len() == 32)
+    let bytes: Vec<u8> = (0..id.len())
+        .step_by(2)
+        .map(|i| {
+            id.get(i..i + 2)
+                .and_then(|b| u8::from_str_radix(b, 16).ok())
+        })
+        .collect::<Option<_>>()
+        .filter(|b: &Vec<u8>| b.len() == 32)
         .ok_or_else(|| refused("InvalidInput", "Workspace record id"))?;
     Ok(layerfs_protocol::daemon::WorkspaceToken {
         workspace: layerfs_history::WorkspaceId::from_slice(&bytes).map_err(failed)?,
@@ -864,7 +832,7 @@ pub fn workspace_file(
 }
 /// Records the Workspace `mount` mounted of `branch` of `project` (in its
 /// daemon's Store), with its `name` if it has one: `{ v, id, name?,
-/// project, store, branch, path, namespace, created }`, after the mount
+/// project, store, branch, path, namespace, created, instance }`, after the mount
 /// succeeded, under the Sandbox lock (#536 §8).
 pub fn save_workspace(
     state: &SandboxState,
@@ -903,5 +871,8 @@ pub fn save_binding(
         caller,
     );
     let _sandbox = crate::record::lock_in(&state.directory, &state.id)?;
-    record.write(&workspace_file(state, token))
+    record.write_for(
+        &workspace_file(state, token),
+        &state.controls.dial().instance,
+    )
 }
