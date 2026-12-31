@@ -1,7 +1,7 @@
 //! Logical terminal control through the existing daemon lifetime owner.
 use super::WorkspaceApi;
 use crate::OperationFailure;
-use layerfs_protocol::daemon::{CommitKnowledge, ForcedOutcome, Reply, Request, WorkspaceToken};
+use layerfs_protocol::daemon::{CommitKnowledge, ForceUnmounted, Reply, Request, WorkspaceToken};
 
 /// The answer to a destructive unmount.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -13,7 +13,7 @@ pub enum Unmounted {
     /// Logical detach with a worker still holding resources.
     Pending(CommitKnowledge),
     /// A forced kernel teardown with its full receipt.
-    Forced(Box<ForcedOutcome>),
+    Forced(Box<ForceUnmounted>),
 }
 
 impl WorkspaceApi<'_> {
@@ -24,7 +24,7 @@ impl WorkspaceApi<'_> {
     ) -> Result<(), Box<OperationFailure>> {
         let request = Request::ReleaseUnattached(token);
         match self.exchange(request.clone())? {
-            Reply::Unmounted(closed) if closed == token => Ok(()),
+            Reply::Unmounted(closed, CommitKnowledge::Absent) if closed == token => Ok(()),
             reply => Err(OperationFailure::unexpected(request, reply)),
         }
     }
@@ -68,11 +68,13 @@ impl WorkspaceApi<'_> {
             Reply::UnmountPending(closed, commit) if closed == token => {
                 Ok(Unmounted::Pending(commit))
             }
-            Reply::ForceUnmounted(closed) => Ok(Unmounted::Forced(Box::new(closed.outcome))),
+            Reply::ForceUnmounted(closed) => Ok(Unmounted::Forced(closed)),
             // An entry with no kernel connection is only closed logically
             // (#538): there are no abort/detach facts to report.
-            Reply::Unmounted(closed) if closed == token => Ok(Unmounted::Closed),
-            Reply::UnmountedWithCommit(closed, commit) if closed == token => {
+            Reply::Unmounted(closed, CommitKnowledge::Absent) if closed == token => {
+                Ok(Unmounted::Closed)
+            }
+            Reply::Unmounted(closed, commit) if closed == token => {
                 Ok(Unmounted::ClosedWithCommit(commit))
             }
             reply => Err(OperationFailure::unexpected(request, reply)),

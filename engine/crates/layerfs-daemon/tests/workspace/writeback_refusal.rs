@@ -20,7 +20,8 @@ fn a_refused_writeback_attach_releases_its_binding_and_overlay_file() {
         .service
         .execute_control(&Request::Mount {
             workspace: WorkspaceId::from_authority([121; 32]).unwrap(),
-            branch,
+            target: layerfs_protocol::daemon::BindTarget::Id(branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
         })
         .unwrap()
         .reply
@@ -32,7 +33,7 @@ fn a_refused_writeback_attach_releases_its_binding_and_overlay_file() {
     assert!(file.is_file(), "the bind made the Workspace's overlay file");
     let refused = f
         .service
-        .execute_control(&Request::AttachWith {
+        .execute_control(&Request::Attach {
             token,
             writeback: true,
             name: None,
@@ -70,7 +71,8 @@ fn an_allow_other_attach_off_the_fuse_user_route_releases_its_binding() {
         .service
         .execute_control(&Request::Mount {
             workspace: WorkspaceId::from_authority([122; 32]).unwrap(),
-            branch,
+            target: layerfs_protocol::daemon::BindTarget::Id(branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
         })
         .unwrap()
         .reply
@@ -82,7 +84,7 @@ fn an_allow_other_attach_off_the_fuse_user_route_releases_its_binding() {
     assert!(file.is_file(), "the bind made the Workspace's overlay file");
     let refused = f
         .service
-        .execute_control(&Request::AttachWith {
+        .execute_control(&Request::Attach {
             token,
             writeback: false,
             name: None,

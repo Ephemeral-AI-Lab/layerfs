@@ -124,13 +124,16 @@ fn a_refused_drain_leaves_the_files_after_it_alone() {
     let (service, token) = (rig.harness.service.clone(), ready.token);
     let (tell, answer) = mpsc::channel();
     thread::spawn(move || {
-        let _ = tell.send(service.execute_control(&Request::Commit(CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        })));
+        let _ = tell.send(service.execute_control(&Request::Commit(
+            CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        )));
     });
     let refused = answer.recv_timeout(Duration::from_secs(5));
     let after = revision(&rig, ready.token);

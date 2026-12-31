@@ -183,13 +183,16 @@ fn original_lost_control_reply_is_not_replayed_or_settled_by_an_observer() {
     let failure = calling.join().unwrap().unwrap_err();
     assert_eq!(
         failure.request,
-        Request::Commit(layerfs_protocol::daemon::CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        })
+        Request::Commit(
+            layerfs_protocol::daemon::CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None
+        )
     );
     let OperationCause::Exchange(original) = &failure.cause else {
         panic!("expected original exchange custody: {failure:?}");
@@ -253,13 +256,16 @@ fn another_channel_observes_running_commit_and_refuses_release_before_effect() {
     let (token, original) = mount(&mut client, identity(88), branch);
     fixture::write(&f.service, token, b'R');
     let calling = std::thread::spawn(move || {
-        client.call(Request::Commit(layerfs_protocol::daemon::CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        }))
+        client.call(Request::Commit(
+            layerfs_protocol::daemon::CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        ))
     });
     entered.recv_timeout(Duration::from_secs(3)).unwrap();
     let service = f.service.clone();
@@ -274,8 +280,13 @@ fn another_channel_observes_running_commit_and_refuses_release_before_effect() {
     let observed = status(&mut observer, token);
     assert_eq!(observed.activity, Activity::Committing);
     assert_eq!(observed.binding, original);
-    assert!(observed.local.as_ref().unwrap().captured.is_some());
+    assert!(observed.local.is_some());
     assert_eq!(f.statements(), sql);
+    // The control Status no longer carries the capture: the Workspace's own
+    // engine row, observed on its owner, proves the running Commit holds it.
+    let route = f.service.operation(token).unwrap().workspace().route();
+    let local = f.owner.client().observe_state(route).unwrap();
+    assert!(local.captured.is_some(), "{local:?}");
     assert!(
         matches!(observer.call(Request::ReleaseUnattached(token)).unwrap(), Reply::Refused(value) if value.code == ControlCode::Busy)
     );
@@ -283,7 +294,11 @@ fn another_channel_observes_running_commit_and_refuses_release_before_effect() {
     send_release.send(()).unwrap();
     assert!(matches!(
         calling.join().unwrap().unwrap(),
-        Reply::Committed(CommitOutcome::Committed { .. })
+        Reply::Committed {
+            outcome: CommitOutcome::Committed { .. },
+            merged: None,
+            folded: false
+        }
     ));
     let completed = worker.join().unwrap();
     assert!(completed.outcome.is_ok());
@@ -325,16 +340,16 @@ fn an_original_local_unknown_blocks_another_commit_but_allows_unmount() {
     let (token, binding) = mount(&mut client, identity(89), branch);
     fixture::write(&f.service, token, b'U');
     assert!(
-        matches!(client.call(Request::Commit(layerfs_protocol::daemon::CommitControl { caller: None, token, force: false, message: None, expected: None })).unwrap(),Reply::Refused(value) if value.code==ControlCode::Unknown)
+        matches!(client.call(Request::Commit(layerfs_protocol::daemon::CommitControl { caller: None, token, force: false, message: None, expected: None }, None)).unwrap(),Reply::Refused(value) if value.code==ControlCode::Unknown)
     );
     let observed = status(&mut client, token);
     assert_eq!(observed.activity, Activity::Uncertain);
     assert_eq!(observed.binding, binding);
     assert!(observed.published.is_none());
-    assert!(observed.local.is_none() && observed.local_failure.is_some());
+    assert!(observed.local.is_none());
     assert!(observed.broken.is_some());
     assert!(
-        matches!(client.call(Request::Commit(layerfs_protocol::daemon::CommitControl { caller: None, token, force: false, message: None, expected: None })).unwrap(),Reply::Refused(value) if value.code == ControlCode::Failed && value.phase == "workspace:broken")
+        matches!(client.call(Request::Commit(layerfs_protocol::daemon::CommitControl { caller: None, token, force: false, message: None, expected: None }, None)).unwrap(),Reply::Refused(value) if value.code == ControlCode::Failed && value.phase == "workspace:broken")
     );
     destroy_unknown(&mut client, token);
     let retained = worker.join();
@@ -380,13 +395,16 @@ fn a_store_unknown_before_publication_folds_back_and_admits_a_commit() {
     let (token, binding) = mount(&mut client, identity(90), branch);
     fixture::write(&f.service, token, b'U');
     let reply = client
-        .call(Request::Commit(layerfs_protocol::daemon::CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        }))
+        .call(Request::Commit(
+            layerfs_protocol::daemon::CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        ))
         .unwrap();
     assert!(
         matches!(&reply, Reply::Refused(value) if value.code == ControlCode::Failed),
@@ -442,13 +460,16 @@ fn owner_loss_before_dispatch_prevents_publication() {
     let (token, binding) = mount(&mut client, identity(90), branch);
     fixture::write(&f.service, token, b'V');
     let calling = std::thread::spawn(move || {
-        let reply = client.call(Request::Commit(layerfs_protocol::daemon::CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        }));
+        let reply = client.call(Request::Commit(
+            layerfs_protocol::daemon::CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        ));
         (client, reply)
     });
     entered.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -465,7 +486,7 @@ fn owner_loss_before_dispatch_prevents_publication() {
     assert_eq!(observed.activity, Activity::Uncertain);
     assert_eq!(observed.binding, binding);
     assert!(observed.published.is_none());
-    assert!(observed.local.is_none() && observed.local_failure.is_some());
+    assert!(observed.local.is_none());
     assert_eq!(
         f.installed.opened.diagnostics().unwrap().writer.statements,
         before
@@ -486,7 +507,8 @@ fn product_control_commit_captures_the_frontier_releases_its_owners_and_is_then_
         .service
         .execute_control(&Request::Mount {
             workspace: identity(87),
-            branch,
+            target: layerfs_protocol::daemon::BindTarget::Id(branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
         })
         .unwrap();
     let (token, bound) = match &success.reply {
@@ -508,8 +530,8 @@ fn product_control_commit_captures_the_frontier_releases_its_owners_and_is_then_
     // A stale namespace is refused before admission, capture or Save.
     let sql = f.statements();
     assert!(matches!(
-        f.service
-            .execute_control(&Request::Commit(layerfs_protocol::daemon::CommitControl {
+        f.service.execute_control(&Request::Commit(
+            layerfs_protocol::daemon::CommitControl {
                 caller: None,
                 token: WorkspaceToken {
                     namespace: token.namespace + 1,
@@ -518,7 +540,9 @@ fn product_control_commit_captures_the_frontier_releases_its_owners_and_is_then_
                 force: false,
                 message: None,
                 expected: None,
-            })),
+            },
+            None
+        )),
         Err(layerfs_daemon::workspace::Failure::Rejected(
             ControlCode::Invalid,
             _
@@ -529,16 +553,23 @@ fn product_control_commit_captures_the_frontier_releases_its_owners_and_is_then_
     // The product route: no caller constructor exists on this path.
     let done = f
         .service
-        .execute_control(&Request::Commit(layerfs_protocol::daemon::CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        }))
+        .execute_control(&Request::Commit(
+            layerfs_protocol::daemon::CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        ))
         .unwrap();
     let record = match &done.reply {
-        Reply::Committed(CommitOutcome::Committed { record, .. }) => record.clone(),
+        Reply::Committed {
+            outcome: CommitOutcome::Committed { record, .. },
+            merged: None,
+            folded: false,
+        } => record.clone(),
         other => panic!("{other:?}"),
     };
     assert_ne!(record.root, bound.effective_root);
@@ -566,16 +597,19 @@ fn product_control_commit_captures_the_frontier_releases_its_owners_and_is_then_
     // Unchanged: the same head and root, no new Commit record.
     let again = f
         .service
-        .execute_control(&Request::Commit(layerfs_protocol::daemon::CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        }))
+        .execute_control(&Request::Commit(
+            layerfs_protocol::daemon::CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        ))
         .unwrap();
     assert!(
-        matches!(&again.reply, Reply::Committed(CommitOutcome::UpToDate { head: Some(head), root }) if *head == record.id && *root == record.root),
+        matches!(&again.reply, Reply::Committed { outcome: CommitOutcome::UpToDate { head: Some(head), root }, merged: None, folded: false } if *head == record.id && *root == record.root),
         "{:?}",
         again.reply
     );
@@ -590,7 +624,8 @@ fn product_control_commit_captures_the_frontier_releases_its_owners_and_is_then_
         .service
         .execute_control(&Request::Mount {
             workspace: identity(88),
-            branch,
+            target: layerfs_protocol::daemon::BindTarget::Id(branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
         })
         .unwrap()
         .reply
@@ -640,10 +675,13 @@ fn revocation_checks_tokens_and_detach_reports_pending_cleanup() {
         }),
         Err(Failure::Rejected(ControlCode::Missing, _))
     ));
-    // No effect: the same idle binding at the same epoch.
+    // No effect: the same idle binding and retained publication.
     let after = status(&mut client, token);
     assert_eq!(after.activity, Activity::Idle);
-    assert_eq!(after.epoch, before.epoch);
+    assert_eq!(
+        (&after.binding, &after.published, &after.broken),
+        (&before.binding, &before.published, &before.broken)
+    );
     assert_eq!(after.binding, binding);
     let mut api = layerfs_sandbox::internal::workspace(&mut client);
     let ticket = api.revoke_for_unmount(token).unwrap();
@@ -675,7 +713,7 @@ fn revocation_checks_tokens_and_detach_reports_pending_cleanup() {
     let served = worker.join();
     println!(
         "CONTROL_FORCE_UNATTACHED reply=UnmountPending reused_status=Missing stale_namespace=Invalid absent=Missing refusals_unchanged={} activity={:?} served={served}",
-        after.epoch == before.epoch,
+        (after.activity, &after.published) == (before.activity, &before.published),
         after.activity
     );
     f.cleanup();
@@ -716,13 +754,16 @@ fn a_definite_commit_failure_whose_capture_is_not_resolved_answers_unknown() {
     let (token, binding) = mount(&mut client, identity(93), branch);
     fixture::write(&f.service, token, b'W');
     let calling = std::thread::spawn(move || {
-        let reply = client.call(Request::Commit(layerfs_protocol::daemon::CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        }));
+        let reply = client.call(Request::Commit(
+            layerfs_protocol::daemon::CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        ));
         (client, reply)
     });
     entered.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -811,13 +852,16 @@ fn an_unresolved_moved_head_failure_is_answered_and_not_dropped() {
     let (token, _) = mount(&mut client, identity(94), branch);
     fixture::write(&f.service, token, b'W');
     let calling = std::thread::spawn(move || {
-        let reply = client.call(Request::Commit(layerfs_protocol::daemon::CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        }));
+        let reply = client.call(Request::Commit(
+            layerfs_protocol::daemon::CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        ));
         (client, reply)
     });
     entered.recv_timeout(Duration::from_secs(3)).unwrap();

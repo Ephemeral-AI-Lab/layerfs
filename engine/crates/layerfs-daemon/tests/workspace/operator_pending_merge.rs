@@ -28,7 +28,8 @@ fn mount(service: &Service, branch: BranchId, tag: u8) -> WorkspaceToken {
     match service
         .execute_control(&Request::Mount {
             workspace: WorkspaceId::from_authority([tag; 32]).unwrap(),
-            branch,
+            target: layerfs_protocol::daemon::BindTarget::Id(branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
         })
         .unwrap()
         .reply
@@ -72,7 +73,10 @@ fn released(f: fixture::Fixture, [ours, theirs]: [WorkspaceToken; 2]) {
             .service
             .execute_control(&Request::ReleaseUnattached(token))
             .unwrap();
-        assert_eq!(closed.reply, Reply::Unmounted(token));
+        assert_eq!(
+            closed.reply,
+            Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
+        );
     }
     f.cleanup();
 }
@@ -159,13 +163,16 @@ fn now() -> Time {
 /// One product Commit of the Workspace `token` names: its reply.
 fn commit(service: &Service, token: WorkspaceToken) -> Reply {
     service
-        .execute_control(&Request::Commit(CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        }))
+        .execute_control(&Request::Commit(
+            CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        ))
         .unwrap()
         .reply
 }
@@ -209,7 +216,14 @@ fn pending_merge(answer: &SdkValue, token: WorkspaceToken) -> bool {
 fn conflict(service: &Service, [ours, theirs]: [WorkspaceToken; 2], paths: &[String]) {
     write(service, ours, paths, "ours", true);
     write(service, theirs, paths, "theirs", true);
-    assert!(matches!(commit(service, theirs), Reply::Committed(_)));
+    assert!(matches!(
+        commit(service, theirs),
+        Reply::Committed {
+            merged: None,
+            folded: false,
+            ..
+        }
+    ));
     let Reply::Conflict(report) = commit(service, ours) else {
         panic!("the Commit did not conflict")
     };
@@ -239,7 +253,14 @@ fn pending_merge_is_false_then_true_then_false_with_and_without_history() {
 
     // `ours` resolves every file and publishes: no merge is pending any more.
     write(service, ours, &paths, "resolved", false);
-    assert!(matches!(commit(service, ours), Reply::Committed(_)));
+    assert!(matches!(
+        commit(service, ours),
+        Reply::Committed {
+            merged: None,
+            folded: false,
+            ..
+        }
+    ));
     for history in [false, true] {
         let answer = listed(service, history);
         assert!(!pending_merge(&answer, ours));

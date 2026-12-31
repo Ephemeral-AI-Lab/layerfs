@@ -154,8 +154,6 @@ fn serve(stream: TcpStream, answer: Behavior, seen: &Seen) {
                 Reply::Hello(DaemonStatus {
                     instance: DAEMON_INSTANCE,
                     phase: DaemonPhase::ControlReady,
-                    overlay_sqlite: Some("3.51.0".into()),
-                    store_sqlite: Some("3.51.0".into()),
                     store_session: layerfs_protocol::daemon::StoreSession::Unknown,
                     build: layerfs_protocol::daemon::DaemonBuild {
                         stamp: "unknown".to_owned(),

@@ -1,5 +1,5 @@
 //! Kernel half of one registry entry and its bounded status block.
-use layerfs_protocol::daemon::{MountPhase, MountStatus, WorkspaceToken};
+use layerfs_protocol::daemon::{MountStatus, WorkspaceToken};
 use std::{
     collections::BTreeSet,
     os::unix::fs::MetadataExt,
@@ -274,32 +274,23 @@ impl super::registry::Binding {
     }
     /// Maintained observations only: no syscall, SQL job or kernel request.
     pub(super) fn mount_status(&self) -> MountStatus {
-        let plain = |phase| MountStatus {
-            phase,
+        let plain = MountStatus {
+            mounted: false,
             ready: None,
             detached: false,
-            work: None,
         };
         if self.attaching() {
-            return plain(MountPhase::Attaching);
+            return plain;
         }
         match &self.kernel {
-            Kernel::Unattached => plain(MountPhase::Unattached),
+            Kernel::Unattached => plain,
             Kernel::Exported(exported) => super::nfs::export::block(exported),
             #[cfg(target_os = "linux")]
-            Kernel::Ready(attached) => {
-                let facts = attached.observer.facts();
-                MountStatus {
-                    phase: if attached.ready.is_some() && attached.session.is_some() {
-                        MountPhase::Ready
-                    } else {
-                        MountPhase::Unmounting
-                    },
-                    ready: attached.ready.clone(),
-                    detached: facts.detached,
-                    work: Some(super::fuse::dispatcher::work(&facts)),
-                }
-            }
+            Kernel::Ready(attached) => MountStatus {
+                mounted: attached.ready.is_some() && attached.session.is_some(),
+                ready: attached.ready.clone(),
+                detached: attached.observer.is_detached(),
+            },
         }
     }
 }

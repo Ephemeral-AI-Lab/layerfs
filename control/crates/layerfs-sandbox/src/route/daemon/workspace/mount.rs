@@ -13,14 +13,14 @@ pub struct WorkspaceApi<'a> {
     /// them. Both absent when the caller knows neither.
     pub place: MountPlace,
     /// A mount through this channel asks for the kernel's writeback cache
-    /// ([`Request::AttachWith`]); false keeps [`Request::Attach`].
+    /// ([`Request::Attach`]'s `writeback`).
     pub writeback: bool,
     /// The existing empty folder a mount through this channel attaches at
-    /// (a host mount's `--path`, [`Request::AttachWith`]'s `target`); none
+    /// (a host mount's `--path`, [`Request::Attach`]'s `target`); none
     /// mounts in the daemon's mount home.
     pub target: Option<String>,
     /// A mount through this channel asks for `allow_other` (a host mount's
-    /// `--allow-other`, #1207, [`Request::AttachWith`]); the daemon refuses
+    /// `--allow-other`, #1207, [`Request::Attach`]); the daemon refuses
     /// it off the `fuse-user` route or without `user_allow_other`.
     pub allow_other: bool,
 }

@@ -1,6 +1,6 @@
 //! One attempted authenticated control exchange, retaining the original unknown.
 use layerfs_protocol::{
-    daemon::{Answer, Call, Reply, Request},
+    daemon::{Answer, BindTarget, Call, CommitKnowledge, Reply, Request},
     duplex::{ChannelError, CloseHandle, Connection},
     provision::install::ControlError,
 };
@@ -195,6 +195,21 @@ impl Control {
         self.connection
     }
 }
+/// A control request the daemon may refuse with its SDK refusal: an Attach
+/// that asks for writeback, an explicit target or `allow_other` (one it
+/// cannot serve is `Unsupported`), and a Drain it could not finish.
+pub(crate) fn refusable(request: &Request) -> bool {
+    match request {
+        Request::Attach {
+            writeback,
+            target,
+            allow_other,
+            ..
+        } => *writeback || target.is_some() || *allow_other,
+        Request::Drain(_) => true,
+        _ => false,
+    }
+}
 fn matches_reply(request: &Request, reply: &Reply) -> bool {
     // only a traced request is answered with telemetry, around the reply it
     // would have had; without it when the two do not fit one record
@@ -212,47 +227,34 @@ fn matches_reply(request: &Request, reply: &Reply) -> bool {
         (Request::Hello(request), Reply::Hello(status)) => request
             .expected_instance
             .is_none_or(|expected| expected == status.instance),
-        (Request::Mount { workspace, branch }, Reply::Bound { token, binding }) => {
-            token.workspace == *workspace && binding.branch.id == *branch
+        (
+            Request::Mount {
+                workspace, target, ..
+            },
+            Reply::Bound { token, binding },
+        ) => {
+            token.workspace == *workspace
+                && match target {
+                    BindTarget::Id(branch) => binding.branch.id == *branch,
+                    BindTarget::Named { branch, .. } => binding.branch.name.as_str() == branch,
+                }
         }
         (
-            Request::MountNamed {
-                workspace, branch, ..
+            Request::Mount {
+                target: BindTarget::Named { .. },
+                ..
             },
-            Reply::Bound { token, binding },
-        ) => token.workspace == *workspace && binding.branch.name.as_str() == branch,
-        (Request::MountNamed { .. }, Reply::SdkRefused(_)) => true,
-        (
-            Request::MountPlaced {
-                workspace, branch, ..
-            },
-            Reply::Bound { token, binding },
-        ) => token.workspace == *workspace && binding.branch.id == *branch,
-        (
-            Request::MountNamedPlaced {
-                workspace, branch, ..
-            },
-            Reply::Bound { token, binding },
-        ) => token.workspace == *workspace && binding.branch.name.as_str() == branch,
-        (Request::MountNamedPlaced { .. }, Reply::SdkRefused(_)) => true,
-        (
-            Request::Commit(_) | Request::CommitAttempt(_, _),
-            Reply::Committed(_)
-            | Reply::MergeCommitted(_)
-            | Reply::Folded(_)
-            | Reply::MergeFolded(_)
-            | Reply::Conflict(_),
+            Reply::SdkRefused(_),
         ) => true,
+        (Request::Commit(_, _), Reply::Committed { .. } | Reply::Conflict(_)) => true,
         (Request::Status(token), Reply::Status(status)) => *token == status.token,
-        (
-            Request::Attach(token)
-            | Request::AttachNamed { token, .. }
-            | Request::AttachWith { token, .. },
-            Reply::Ready(ready),
-        ) => *token == ready.token,
-        (Request::AttachWith { .. } | Request::Drain(_), Reply::SdkRefused(_)) => true,
+        (Request::Attach { token, .. }, Reply::Ready(ready)) => *token == ready.token,
+        (request, Reply::SdkRefused(_)) if refusable(request) => true,
         (Request::Drain(token), Reply::Drained(drained)) => token == drained,
-        (Request::ReleaseUnattached(token), Reply::Unmounted(closed)) => token == closed,
+        // An unattached release never published anything: only Absent fits.
+        (Request::ReleaseUnattached(token), Reply::Unmounted(closed, CommitKnowledge::Absent)) => {
+            token == closed
+        }
         (Request::RevokeForUnmount(token), Reply::Revoked(revoked, _)) => token == revoked,
         (
             Request::ResumeRelease(token) | Request::DetachRevoked(token, _),
@@ -264,13 +266,7 @@ fn matches_reply(request: &Request, reply: &Reply) -> bool {
         ) => *token == closed.token,
         // A logical Close of an entry with no kernel connection is the same
         // terminal success (#538).
-        (
-            Request::DetachRevoked(token, _),
-            Reply::Unmounted(closed) | Reply::UnmountedWithCommit(closed, _),
-        ) => *token == *closed,
-        (Request::Locate(workspace), Reply::Located(status)) => {
-            *workspace == status.token.workspace
-        }
+        (Request::DetachRevoked(token, _), Reply::Unmounted(closed, _)) => *token == *closed,
         _ => false,
     }
 }

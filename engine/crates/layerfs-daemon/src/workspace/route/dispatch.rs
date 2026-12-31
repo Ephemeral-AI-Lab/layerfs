@@ -10,7 +10,8 @@ use layerfs_content::merge::{Conflict, ConflictKind};
 use layerfs_history::BranchSnapshot;
 use layerfs_overlay::Capture;
 use layerfs_protocol::daemon::{
-    ConflictReport, ControlCode, MergedCommit, MountPlace, Reply, Request, WorkspaceToken,
+    BindTarget, ConflictReport, ControlCode, MergedCommit, MountPlace, Reply, Request,
+    WorkspaceToken,
 };
 use layerfs_storage::Save;
 use layerfs_store_service::lookup::{no_branch as missing_branch, no_project as missing_project};
@@ -22,13 +23,17 @@ use std::sync::Arc;
 /// The reply of a Commit with a known result.
 fn committed(commit: &CommitSuccess) -> Reply {
     match (&commit.history, &commit.merge) {
-        (Some(outcome), None) => Reply::Committed(outcome.clone()),
-        (Some(outcome), Some(merge)) => Reply::MergeCommitted(Box::new(MergedCommit {
+        (Some(outcome), merge) => Reply::Committed {
             outcome: outcome.clone(),
-            from: merge.from,
-            head: merge.head,
-            lww: merge.lww.clone(),
-        })),
+            merged: merge.as_ref().map(|merge| {
+                Box::new(MergedCommit {
+                    from: merge.from,
+                    head: merge.head,
+                    lww: merge.lww.clone(),
+                })
+            }),
+            folded: false,
+        },
         (None, merge) => Reply::Conflict(Box::new(ConflictReport {
             head: merge.as_ref().and_then(|merge| merge.head),
             base: merge.as_ref().and_then(|merge| merge.from),
@@ -60,7 +65,7 @@ impl Service {
         ) -> Result<FilesystemRootId, CommitError>,
     ) -> Result<Success, Failure> {
         match request {
-            Request::Commit(control) => layerfs_persistence::one_call(|| {
+            Request::Commit(control, None) => layerfs_persistence::one_call(|| {
                 self.commit(control.token, |workspace, _| workspace.commit(construct))
             }),
             other => self.execute_control(other),
@@ -109,78 +114,39 @@ impl Service {
                 ControlCode::Invalid,
                 "daemon Hello requires application startup owner",
             )),
-            Request::Mount { workspace, branch } => {
-                crate::telemetry::timed("sandbox.mount.bind", |timing| {
-                    let request = BindRequest {
+            Request::Mount {
+                workspace,
+                target,
+                place,
+            } => crate::telemetry::timed("sandbox.mount.bind", |timing| {
+                let intent = match target {
+                    BindTarget::Id(branch) => BindIntent::Id(BindRequest {
                         workspace: *workspace,
                         branch: *branch,
-                    };
-                    self.mount(BindIntent::Id(request), MountPlace::default(), timing)
-                })
-            }
-            Request::MountPlaced {
-                workspace,
-                branch,
-                place,
-            } => crate::telemetry::timed("sandbox.mount.bind", |timing| {
-                let request = BindRequest {
-                    workspace: *workspace,
-                    branch: *branch,
+                    }),
+                    BindTarget::Named { project, branch } => BindIntent::Named(NamedBindRequest {
+                        workspace: *workspace,
+                        project: project.clone(),
+                        branch: branch.clone(),
+                    }),
                 };
-                self.mount(BindIntent::Id(request), place.clone(), timing)
-            }),
-            Request::MountNamed {
-                workspace,
-                project,
-                branch,
-            } => crate::telemetry::timed("sandbox.mount.bind", |timing| {
-                let request = NamedBindRequest {
-                    workspace: *workspace,
-                    project: project.clone(),
-                    branch: branch.clone(),
-                };
-                self.mount(BindIntent::Named(request), MountPlace::default(), timing)
-            }),
-            Request::MountNamedPlaced {
-                workspace,
-                project,
-                branch,
-                place,
-            } => crate::telemetry::timed("sandbox.mount.bind", |timing| {
-                let request = NamedBindRequest {
-                    workspace: *workspace,
-                    project: project.clone(),
-                    branch: branch.clone(),
-                };
-                self.mount(BindIntent::Named(request), place.clone(), timing)
+                self.mount(intent, place.clone(), timing)
             }),
             Request::Status(token) => self.status(*token),
-            Request::Commit(control) | Request::CommitAttempt(control, _) => self.commit(control.token, |workspace, writeback| {
-                let attempt = match request {
-                    Request::CommitAttempt(_, attempt) => Some(*attempt),
-                    _ => None,
-                };
+            Request::Commit(control, attempt) => self.commit(control.token, |workspace, writeback| {
                 workspace.commit_captured_attempt(&CommitOptions {
                     force: control.force,
                     message: control.message.clone(),
                     caller: control.caller.clone(),
                     expected: control.expected,
                     writeback,
-                }, attempt)
+                }, *attempt)
             }),
             Request::ResumeRelease(token) => self.resume_release(*token),
         Request::ReleaseUnattached(token) => self.release_unattached(*token),
             Request::RevokeForUnmount(token) => self.revoke_for_unmount(*token),
             Request::DetachRevoked(token, ticket) => self.detach_revoked(*token, false, *ticket),
-            Request::Attach(token) => crate::telemetry::timed("sandbox.mount.attach", |timing| {
-                self.attach(*token, None, (false, false), None, timing)
-            }),
-            Request::AttachNamed { token, name } => {
-                crate::telemetry::timed("sandbox.mount.attach", |timing| {
-                    self.attach(*token, Some(name.as_str()), (false, false), None, timing)
-                })
-            }
-            Request::AttachWith {
+            Request::Attach {
                 token,
                 writeback,
                 name,
@@ -196,7 +162,6 @@ impl Service {
                 )
             }),
             Request::Drain(token) => self.drain_request(*token),
-            Request::Locate(workspace) => self.locate(*workspace),
         }
     }
     /// Binds one new Workspace of the Branch `intent` selects. A named bind
@@ -440,14 +405,16 @@ impl Service {
                     && failed.published.is_some() =>
             {
                 let outcome = failed.published.take().expect("checked publication");
-                Ok(Success::reply(match failed.folded_merge {
-                    Some(merge) => Reply::MergeFolded(Box::new(MergedCommit {
-                        outcome,
-                        from: merge.from,
-                        head: merge.head,
-                        lww: merge.lww,
-                    })),
-                    None => Reply::Folded(outcome),
+                Ok(Success::reply(Reply::Committed {
+                    outcome,
+                    merged: failed.folded_merge.map(|merge| {
+                        Box::new(MergedCommit {
+                            from: merge.from,
+                            head: merge.head,
+                            lww: merge.lww,
+                        })
+                    }),
+                    folded: true,
                 }))
             }
             Err(failed) => match (&failed.error, failed.locally_settled, update) {

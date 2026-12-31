@@ -454,7 +454,8 @@ The client mounts `127.0.0.1:{export}` with the options of the daemon's
 (`rsize`/`wsize` are `TRANSFER_WINDOW`); elsewhere
 `vers=3,proto=tcp,port={port},mountport={port},mountproto=tcp,nolock,actimeo=60`
 ([`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs)).
-An NFS ready receipt has `abi_major == 0` and its `mount_id` is the port.
+An NFS ready receipt names the `Nfs` route, its connection facts are zero
+and its `mount_id` is the port.
 Forced teardown on this route is in
 [Daemon: Control calls](../daemon/control-calls.md#force).
 

@@ -370,7 +370,6 @@ fn unlinked_open_file_stays_in_place_without_migration_and_sweeps_to_baseline() 
         let seen = db.inode(serial).unwrap().unwrap();
         assert_eq!((seen.nlink, seen.size), (0, expect.len() as u64));
         assert_eq!(read_full_view(&db, open), expect, "round {round}");
-        assert_eq!(db.resources().unwrap().open.generation_waits, 0);
 
         db.release_base_source(source).unwrap();
         let capture = db.capture().unwrap();
@@ -401,7 +400,6 @@ fn unlinked_open_file_stays_in_place_without_migration_and_sweeps_to_baseline() 
 
     let end = db.resources().unwrap();
     assert_eq!(end.open.orphan_files, 0);
-    assert_eq!(end.open.generation_waits, 0);
     assert_eq!(end.counts.maintenance_targets, 0);
     assert_eq!(end.counts.payload_cells, 0);
     assert_eq!(end.counts.reference_rows, 0);
@@ -536,7 +534,6 @@ fn capture_and_readers_hold_the_queue_without_wake_items() {
 
         kernel_close_open_file(db, open).unwrap();
         assert_eq!(maintain_all(db), 0);
-        assert_eq!(db.resources().unwrap().open.generation_waits, 0);
         assert_eq!(db.resources().unwrap().open.orphan_files, 0);
         assert_eq!(db.resources().unwrap().counts.payload_cells, 1);
         (capture, reader)
@@ -608,18 +605,16 @@ fn capture_and_readers_hold_the_queue_without_wake_items() {
             db.read_captured(reader, 7, 0, 32).unwrap().unwrap().data,
             b"sealed bytes"
         );
-        assert_eq!(db.resources().unwrap().open.generation_waits, 0);
         db.release_captured_reader(reader).unwrap();
         maintain_all(&db);
         let end = db.resources().unwrap();
         assert_eq!(
             (
                 end.open.orphan_files,
-                end.open.generation_waits,
                 end.counts.payload_cells,
                 end.counts.maintenance_targets
             ),
-            (0, 0, 0, 0)
+            (0, 0, 0)
         );
     }
 
@@ -709,7 +704,6 @@ fn disk_full_preserves_custody_and_recovers_sweep_after_space_returns() {
     assert_eq!(after.counts, before.counts);
     assert_eq!(after.open, before.open);
     assert_eq!(after.open.orphan_files, 1);
-    assert_eq!(after.open.generation_waits, 0);
     db.check_file(open, true).unwrap();
     assert_eq!(read_full_view(&db, open), file.expect);
     assert_eq!(
@@ -743,12 +737,8 @@ fn disk_full_preserves_custody_and_recovers_sweep_after_space_returns() {
     maintain_all(&db);
     let end = db.resources().unwrap();
     assert_eq!(
-        (
-            end.open.orphan_files,
-            end.open.generation_waits,
-            end.counts.maintenance_targets
-        ),
-        (0, 0, 0)
+        (end.open.orphan_files, end.counts.maintenance_targets),
+        (0, 0)
     );
     db.close_database().unwrap();
     let conn = open_ro(&db_path(&temp));
@@ -764,12 +754,10 @@ fn disk_full_preserves_custody_and_recovers_sweep_after_space_returns() {
 }
 
 #[test]
-fn s4_generation_waits_stays_zero_and_open_requires_live_mount() {
+fn s4_open_state_requires_live_mount() {
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([31; 32]).unwrap();
-    assert_eq!(db.resources().unwrap().open.generation_waits, 0);
-    assert_eq!(db.resources().unwrap().open.values()[7], 0);
 
     let mount = db.create_kernel_mount_named(1, false).unwrap();
     let other_temp = Temp::new();
@@ -819,14 +807,10 @@ fn s4_generation_waits_stays_zero_and_open_requires_live_mount() {
     apply_put(&db, source, removed, None).unwrap();
     db.release_base_source(source).unwrap();
     maintain_all(&db);
-    assert_eq!(db.resources().unwrap().open.generation_waits, 0);
-    assert_eq!(db.resources().unwrap().open.values()[7], 0);
 
     db.kernel_close_file(mount, 9, file_handle.owner_id())
         .unwrap();
     maintain_all(&db);
-    assert_eq!(db.resources().unwrap().open.generation_waits, 0);
-    assert_eq!(db.resources().unwrap().open.values()[7], 0);
 
     db.revoke_kernel_mount(mount).unwrap();
     let after_revoke = db.open_kernel_visit(mount, 4, 9, false, |_, _| {
@@ -842,7 +826,6 @@ fn s4_generation_waits_stays_zero_and_open_requires_live_mount() {
     db.install(capture, [33; 32]).unwrap();
     db.release_captured_reader(reader).unwrap();
     maintain_all(&db);
-    assert_eq!(db.resources().unwrap().open.generation_waits, 0);
     assert_eq!(db.resources().unwrap().counts.maintenance_targets, 0);
 }
 

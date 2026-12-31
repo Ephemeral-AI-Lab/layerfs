@@ -210,7 +210,12 @@ fn foldback_lww() {
         conflict_of(&done)
     );
     if let Ok(ok) = &done {
-        if let Reply::MergeCommitted(merged) = &ok.reply {
+        if let Reply::Committed {
+            merged: Some(merged),
+            folded: false,
+            ..
+        } = &ok.reply
+        {
             let text: String = format!("{merged:?}");
             let at = text.find("lww").unwrap_or(0);
             println!(

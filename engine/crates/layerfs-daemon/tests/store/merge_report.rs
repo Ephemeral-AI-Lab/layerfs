@@ -21,10 +21,11 @@ fn mounted(service: &Service, id: u8) -> WorkspaceToken {
     let bound = service
         .execute_control(&Request::Mount {
             workspace: WorkspaceId::from_authority([id; 32]).unwrap(),
-            branch: BranchId::named(
+            target: layerfs_protocol::daemon::BindTarget::Id(BranchId::named(
                 LayerStackId::from_authority([23; 16]),
                 &HistoryName::new(LANE).unwrap(),
-            ),
+            )),
+            place: layerfs_protocol::daemon::MountPlace::default(),
         })
         .unwrap();
     let Reply::Bound { token, .. } = bound.reply else {
@@ -102,13 +103,16 @@ fn conflicted_commit(label: &str, id: u8, count: usize) -> (Vec<String>, bool) {
     changes.extend((0..count).map(|n| support::write(&format!("/f{n:05}"), "x\n")));
     sdk.apply(LANE, changes);
     let reply = service
-        .execute_control(&Request::Commit(CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        }))
+        .execute_control(&Request::Commit(
+            CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        ))
         .unwrap()
         .reply;
     let after = root_metadata();

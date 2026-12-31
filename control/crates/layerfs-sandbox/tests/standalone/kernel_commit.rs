@@ -36,9 +36,7 @@ mod rig;
 #[path = "../../../../../engine/crates/layerfs-daemon/tests/support/install/host.rs"]
 mod support;
 use layerfs_history::{BranchId, CommitOutcome, CommitRecord, WorkspaceId};
-use layerfs_protocol::daemon::{
-    Activity, DaemonPhase, HelloRequest, ReadyMount, Reply, Request, WorkspaceToken,
-};
+use layerfs_protocol::daemon::{Activity, DaemonPhase, HelloRequest, ReadyMount, Reply, Request};
 use layerfs_protocol::{
     duplex,
     provision::daemon_setup::{DaemonLimits, DaemonSetup},
@@ -61,7 +59,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::mpsc,
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// The executable is killed and reaped when the test ends, on every path.
@@ -124,8 +122,6 @@ fn start(f: &support::Fixture, mounts: &Path) -> (Process, SocketAddr) {
         limits: DaemonLimits {
             connections: 4,
             handshake_ms: 3000,
-            idle_ttl_ms: 60_000,
-            request_deadline_ms: 60_000,
             cache_bytes: 64 * 1024,
             namespaces: 8,
             pager_kib: 1024,
@@ -211,35 +207,8 @@ rm -f alias
 touch -d '2001-02-03 04:05:06.123456789 UTC' made/large.bin
 touch -d '2002-03-04 05:06:07 UTC' made/sub
 "#;
-/// Two consecutive observations of a connection with nothing received or
-/// admitted and no request completed in between. A readiness wait before the
-/// one Unmount, bounded; never a repeated attempt.
-fn quiet(control: &mut Control, token: WorkspaceToken) {
-    let deadline = Instant::now() + Duration::from_secs(8);
-    let mut last = None;
-    loop {
-        let work = layerfs_sandbox::internal::workspace(control)
-            .status(token)
-            .unwrap()
-            .kernel
-            .unwrap()
-            .work
-            .unwrap();
-        let now = (work.active, work.completed);
-        if work.active == 0 && last == Some(now) {
-            return;
-        }
-        last = Some(now);
-        assert!(
-            Instant::now() < deadline,
-            "the connection did not become quiet: {work:?}"
-        );
-        thread::sleep(Duration::from_millis(2));
-    }
-}
 /// The terminal Unmount through the executable, and the kernel's table after.
 fn unmount(control: &mut Control, ready: &ReadyMount) {
-    quiet(control, ready.token);
     let mut api = layerfs_sandbox::internal::workspace(control);
     let ticket = api.revoke_for_unmount(ready.token).unwrap();
     api.detach_revoked(ready.token, ticket).unwrap();
@@ -314,7 +283,6 @@ fn r5_1_the_actual_daemon_commits_a_change_by_external_bash_and_a_fresh_mount_is
         other => panic!("{other:?}"),
     };
     assert_eq!(hello.phase, DaemonPhase::ControlReady);
-    assert_eq!(hello.store_sqlite, installed.manifest.daemon_sqlite);
     let branch = f.project.branch.branch.id;
 
     // Logical bind, then the kernel Attach.
@@ -332,11 +300,10 @@ fn r5_1_the_actual_daemon_commits_a_change_by_external_bash_and_a_fresh_mount_is
     assert!(mounted_at(&ready.directory));
     let mount = Path::new(&ready.directory);
     println!(
-        "{name} STARTED executable={} pid={} listen={address} phase={:?} store_sqlite={} mount={} command_identity={COMMAND}:{COMMAND}",
+        "{name} STARTED executable={} pid={} listen={address} phase={:?} mount={} command_identity={COMMAND}:{COMMAND}",
         daemon_binary::path().display(),
         process.0.id(),
         hello.phase,
-        hello.store_sqlite.as_deref().unwrap(),
         ready.directory
     );
 

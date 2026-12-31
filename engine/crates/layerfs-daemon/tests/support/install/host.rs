@@ -21,6 +21,16 @@ pub struct Fixture {
     pub directory: PathBuf,
     pub project: SealedProject,
 }
+/// The test runner binds a fresh FUSE device and unlinks the original.
+/// A bind of the machine's own device must never let the daemon chmod it.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub fn private_fuse() -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    fs::symlink_metadata("/dev/fuse")
+        .is_ok_and(|node| node.file_type().is_char_device() && node.nlink() == 0)
+}
+
 /// The kernel's shared FUSE control tree, mounted once in this namespace.
 /// An actual daemon binds abort controls from it; without it the daemon
 /// mounts its own in the directory above its Overlay file's, here this

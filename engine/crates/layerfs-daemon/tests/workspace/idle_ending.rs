@@ -13,7 +13,8 @@ fn mount(f: &fixture::Fixture, tag: u8) -> Result<Reply, Failure> {
     f.service
         .execute_control(&Request::Mount {
             workspace: WorkspaceId::from_authority([tag; 32]).unwrap(),
-            branch,
+            target: layerfs_protocol::daemon::BindTarget::Id(branch),
+            place: layerfs_protocol::daemon::MountPlace::default(),
         })
         .map(|success| success.reply)
 }

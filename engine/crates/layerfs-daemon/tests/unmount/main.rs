@@ -33,3 +33,5 @@ mod rig;
 #[allow(dead_code)]
 #[path = "../support/gate/store.rs"]
 mod store_gate;
+#[cfg(target_os = "linux")]
+mod support;

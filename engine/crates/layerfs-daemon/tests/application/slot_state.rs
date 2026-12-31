@@ -82,10 +82,13 @@ fn recovery_request_admits_only_the_recovery_set() {
         method: "sandbox.list_workspaces".to_owned(),
         args: layerfs_protocol::sdk::SdkValue::Null,
     })));
-    assert!(!recovery_request(&Request::MountNamed {
+    assert!(!recovery_request(&Request::Mount {
         workspace: WorkspaceId::from_authority([2; 32]).unwrap(),
-        project: "project".to_owned(),
-        branch: "branch".to_owned(),
+        target: layerfs_protocol::daemon::BindTarget::Named {
+            project: "project".to_owned(),
+            branch: "branch".to_owned()
+        },
+        place: layerfs_protocol::daemon::MountPlace::default()
     }));
     assert!(!recovery_request(&Request::Commit(
         layerfs_protocol::daemon::CommitControl {
@@ -94,7 +97,8 @@ fn recovery_request_admits_only_the_recovery_set() {
             force: false,
             message: None,
             expected: None,
-        }
+        },
+        None
     )));
 }
 

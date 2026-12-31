@@ -8,8 +8,8 @@
 //! Workspace API, its control records and every engine and Store step are the
 //! ones the FUSE route uses:
 //!
-//! - Ready carries the same receipt record; an NFS receipt is recognized by
-//!   `abi_major == 0`, and its `mount_id` is the export's TCP port.
+//! - Ready carries the same receipt record; an NFS receipt names the `Nfs`
+//!   route, and its `mount_id` is the export's TCP port.
 //! - Commit first has the client write back what it buffered (the flush
 //!   helper, else the export volume's own flush: `sync_volume_np(...,
 //!   SYNC_VOLUME_WAIT)` on macOS, `sync(2)` elsewhere) and closes the
@@ -43,13 +43,14 @@ use super::{
     },
     helper::{export_path, listed, mounted_under, Address, Helpers, Ran},
 };
-use crate::workspace::registry::Work;
+use crate::workspace::registry::{Detach, Work};
 use layerfs_nfs::{ExportConfig, Server};
 use layerfs_overlay::KernelMount;
 use layerfs_protocol::daemon::{
-    AbortDisposition, CommitKnowledge, ControlCode, DetachDisposition, ForcedFacts, MountPhase,
-    MountReceipt, MountStatus, MountWork, ReadyMount, Reply, WorkspaceToken, MOUNT_DIRECTORY_LIMIT,
+    AbortDisposition, CommitKnowledge, ControlCode, MountReceipt, MountStatus, ReadyMount, Reply,
+    WorkspaceToken, MOUNT_DIRECTORY_LIMIT,
 };
+use layerfs_protocol::provision::daemon_setup::KernelRoute;
 use layerfs_store_service::store::BoundWorkspace;
 use std::{
     net::{IpAddr, Ipv4Addr, TcpListener},
@@ -274,36 +275,13 @@ impl ExportServing {
         }
     }
 }
-/// The maintained counters of a serving export.
-pub(super) fn work(server: &Server) -> MountWork {
-    let served = server.counters().iter().map(|count| count.calls).sum();
-    MountWork {
-        loops_configured: 1,
-        loops_entered: 1,
-        loops_exited: u16::from(server.exited()),
-        loops_joined: u16::from(server.joined()),
-        active: 0,
-        retained: u32::try_from(server.retained()).unwrap_or(u32::MAX),
-        completed: served,
-        served,
-        inline: 0,
-        refused: 0,
-        terminal: 0,
-        forget_units: server.collected(),
-    }
-}
 /// Only a confirmed detach starts shutdown. The accept thread may still be waking.
 pub(crate) fn block(exported: &Exported) -> MountStatus {
     let draining = exported.server.stopping();
     MountStatus {
-        phase: if draining {
-            MountPhase::Unmounting
-        } else {
-            MountPhase::Ready
-        },
+        mounted: !draining,
         ready: Some(exported.ready.clone()),
         detached: draining,
-        work: Some(work(&exported.server)),
     }
 }
 fn receipt(token: WorkspaceToken, directory: String, mount: KernelMount, port: u16) -> ReadyMount {
@@ -311,6 +289,7 @@ fn receipt(token: WorkspaceToken, directory: String, mount: KernelMount, port: u
         token,
         directory,
         receipt: MountReceipt {
+            route: KernelRoute::Nfs,
             mount: mount.owner_id(),
             root: mount.root_serial(),
             mount_id: u64::from(port),
@@ -628,9 +607,8 @@ impl Service {
         token: WorkspaceToken,
         workspace: &BoundWorkspace,
         exported: &Exported,
-    ) -> Result<MountWork, Failure> {
+    ) -> Result<(), Failure> {
         let released = exported.server.shutdown();
-        let stopped = work(&exported.server);
         self.revoke_kernel(workspace, exported.mount)?;
         if !exported.adopted {
             drop(std::fs::remove_dir(&exported.ready.directory));
@@ -648,7 +626,7 @@ impl Service {
             .lock()
             .map(|mut last| *last = Some((token, released)))
             .ok();
-        Ok(stopped)
+        Ok(())
     }
     /// Forced terminal unmount of an export-owning entry: the same
     /// before-effect guard as FUSE, one forced client unmount, then the
@@ -672,7 +650,7 @@ impl Service {
                 ));
             };
             let exported = exported.clone();
-            value.revoke().retry = None;
+            value.revoke();
             (value.workspace.clone(), exported, commit)
         };
         self.guard_custody(token, || {
@@ -681,13 +659,8 @@ impl Service {
                 exported.server.revoke();
                 return Err(self.still_mounted(token, commit, ran));
             }
-            let facts = ForcedFacts {
-                abort: AbortDisposition::Written,
-                detach: DetachDisposition::Detached,
-                commit,
-                fenced: 0,
-            };
-            let pending = Success::detached(token, &facts, work(&exported.server));
+            let abort = AbortDisposition::Written;
+            let pending = Success::detached(token, abort, &commit);
             // Bounded here; what is still running is joined by the teardown,
             // on the retirement thread when this one does not wait for it.
             let wait = if inline {
@@ -699,8 +672,8 @@ impl Service {
             };
             let drained = exported.server.try_shutdown(wait).is_some();
             self.after_detach(token, inline && drained, pending, move |service| {
-                let stopped = service.teardown_export(token, &workspace, &exported)?;
-                service.close_forced(token, &workspace, None, facts, stopped)
+                service.teardown_export(token, &workspace, &exported)?;
+                service.close_forced(token, &workspace, None, abort, commit)
             })
         })
     }
@@ -722,7 +695,7 @@ impl Service {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(value) = bound_mut(&mut entries, token) {
             if let Some(retired) = value.retirement.as_mut().filter(|_| retry) {
-                retired.retry = Some(commit);
+                retired.detach = Detach::Retryable(commit);
             }
             value.enter(Work::Broken { local: false });
             value.epoch = value.epoch.saturating_add(1);

@@ -45,11 +45,12 @@
 #![cfg(target_os = "linux")]
 use crate::installed;
 use crate::mounted;
+use crate::mounted::MountWork;
 use crate::rig;
 use layerfs_content::ObjectId;
 use layerfs_daemon::store::{PortError, Store, StoreReader};
 use layerfs_persistence::{SqliteHandles, SqlitePersistenceProfile, StorageProvider};
-use layerfs_protocol::daemon::{MountWork, WorkspaceToken};
+use layerfs_protocol::daemon::WorkspaceToken;
 use layerfs_storage::{
     location::PackInfo,
     port::{PackPersistence, PackReadChoice, PackReadPlan, PersistenceError},
@@ -114,7 +115,7 @@ fn eventually(mut condition: impl FnMut() -> bool) -> bool {
     }
 }
 fn work(harness: &Harness, token: WorkspaceToken) -> MountWork {
-    harness.status(token).kernel.unwrap().work.unwrap()
+    harness.mount_work(token)
 }
 /// Two consecutive observations of a connection with nothing received, no
 /// request admitted beyond those retained, and none completed in between.

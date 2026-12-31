@@ -86,8 +86,6 @@ fn serve(
                     Request::Hello(_) => Reply::Hello(DaemonStatus {
                         instance: [9; 32],
                         phase: DaemonPhase::ControlReady,
-                        overlay_sqlite: Some("fixture-sqlite".into()),
-                        store_sqlite: Some("fixture-sqlite".into()),
                         store_session: StoreSession::Quarantined,
                         build: layerfs_protocol::daemon::DaemonBuild {
                             stamp: "unknown".to_owned(),
@@ -232,13 +230,16 @@ fn an_uncertain_commit_outcome_is_workspace_activity_with_no_fix_reason() {
     std::fs::write(Path::new(&ready.directory).join("747.txt"), b"after\n").unwrap();
     // its Commit's outcome is not known: the daemon keeps custody
     let uncertain = harness.service.execute(
-        &Request::Commit(CommitControl {
-            caller: None,
-            token,
-            force: false,
-            message: None,
-            expected: None,
-        }),
+        &Request::Commit(
+            CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            },
+            None,
+        ),
         |_, _, _| {
             Err(CommitError::Workspace(
                 OverlayError::Uncertain {
@@ -289,7 +290,7 @@ fn an_uncertain_commit_outcome_is_workspace_activity_with_no_fix_reason() {
 
     let done = harness.try_unmount(token).unwrap();
     assert!(matches!(done.reply, Reply::ForceUnmounted(closed)
-        if closed.token == token && closed.outcome.facts.commit == layerfs_protocol::daemon::CommitKnowledge::Unknown));
+        if closed.token == token && closed.commit == layerfs_protocol::daemon::CommitKnowledge::Unknown));
     harness.stop_retained();
     drop(installed);
     let _ = std::fs::remove_dir_all(&home);

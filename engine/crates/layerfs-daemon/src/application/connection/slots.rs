@@ -73,12 +73,6 @@ impl Slots {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SlotClass {
-    Pool,
-    Reserved,
-}
-
 /// The recovery operation set the reserved slot serves once the daemon is
 /// ControlReady (#547 slice 3): revocation, detach, release, status, the operator read
 /// model, plus the writeback drain an unmount

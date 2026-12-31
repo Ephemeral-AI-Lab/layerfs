@@ -1,5 +1,5 @@
 //! Outside-in fault injection against Workspaces mounted with the kernel
-//! writeback cache (`AttachWith { writeback: true }`). Expectations come from
+//! writeback cache (`Attach { writeback: true }`). Expectations come from
 //! the documented writeback contract (drain and Commit interfaces), never from
 //! the implementation's own tests. Linux FUSE mount tests, one module per topic.
 #![cfg(target_os = "linux")]
@@ -57,8 +57,16 @@ pub const PAGE: usize = 4096;
 /// up to date); panics with the failure otherwise.
 pub fn tree_of(rig: &rig::Rig, done: &Success, what: &str) -> Flat {
     let outcome = match &done.reply {
-        Reply::Committed(outcome) => outcome,
-        Reply::MergeCommitted(merged) => &merged.outcome,
+        Reply::Committed {
+            outcome,
+            merged: None,
+            folded: false,
+        } => outcome,
+        Reply::Committed {
+            outcome,
+            merged: Some(_),
+            folded: false,
+        } => outcome,
         other => panic!("{what}: unexpected reply {other:?}"),
     };
     let root = match outcome {
@@ -91,6 +99,7 @@ pub fn bounded_commit(
                 message: None,
                 expected: None,
             },
+            None,
         ));
         let _ = send.send(done);
     });

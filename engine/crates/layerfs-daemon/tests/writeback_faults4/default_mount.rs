@@ -64,7 +64,21 @@ fn default_install_failure_then_discard() {
     assert!(status.broken.is_some() && status.published.is_some());
     let later = bounded_commit(&rig, a.token, "s10 later");
     assert!(matches!(later, Err(Failure::Kernel(k)) if k.phase == "workspace:broken"));
-    assert_eq!(rig.harness.status(a.token).epoch, status.epoch);
+    let after = rig.harness.status(a.token);
+    assert_eq!(
+        (
+            after.activity,
+            &after.binding,
+            &after.published,
+            &after.broken
+        ),
+        (
+            status.activity,
+            &status.binding,
+            &status.published,
+            &status.broken
+        )
+    );
     let discard = bounded_unmount(&rig, a.token, "s10 discard").unwrap();
     assert!(
         matches!(discard.reply, layerfs_protocol::daemon::Reply::ForceUnmounted(done) if done.token == a.token)

@@ -79,10 +79,14 @@ fn commit() -> CommitControl {
     }
 }
 fn unchanged() -> Reply {
-    Reply::Committed(CommitOutcome::UpToDate {
-        head: None,
-        root: ObjectId::for_bytes(b"root"),
-    })
+    Reply::Committed {
+        outcome: CommitOutcome::UpToDate {
+            head: None,
+            root: ObjectId::for_bytes(b"root"),
+        },
+        merged: None,
+        folded: false,
+    }
 }
 /// `workspace.commit --detail` (layerfs-project#343): one Commit inside one
 /// traced observation, its reply and telemetry apart. Telemetry the daemon
@@ -113,7 +117,7 @@ fn a_traced_commit_answers_its_own_reply_and_telemetry() {
                 call.request,
                 Request::Observed {
                     scope: [7; 32],
-                    request: Box::new(Request::Commit(commit())),
+                    request: Box::new(Request::Commit(commit(), None)),
                     traced: true,
                 }
             );
@@ -126,17 +130,27 @@ fn a_traced_commit_answers_its_own_reply_and_telemetry() {
     let mut workspace = layerfs_sandbox::internal::workspace(&mut control);
     for told in [Some(telemetry), None] {
         let (reply, given) = workspace.commit_traced(commit(), [7; 32]).unwrap();
-        assert!(matches!(reply, CommitReply::Committed(_)), "{reply:?}");
+        assert!(
+            matches!(
+                reply,
+                CommitReply::Committed {
+                    merged: None,
+                    folded: false,
+                    ..
+                }
+            ),
+            "{reply:?}"
+        );
         assert_eq!(given, told);
     }
     let failure = workspace.commit_traced(commit(), [7; 32]).unwrap_err();
-    assert_eq!(failure.request, Request::Commit(commit()));
+    assert_eq!(failure.request, Request::Commit(commit(), None));
     assert!(
         matches!(failure.cause, layerfs_sandbox::OperationCause::Remote(ref cause) if *cause == refusal)
     );
     // no answer: the outcome of a Commit that was sent is unknown
     let failure = workspace.commit_traced(commit(), [7; 32]).unwrap_err();
-    assert_eq!(failure.request, Request::Commit(commit()));
+    assert_eq!(failure.request, Request::Commit(commit(), None));
     assert!(
         matches!(failure.cause, layerfs_sandbox::OperationCause::Exchange(_)),
         "{failure:?}"
@@ -149,7 +163,7 @@ fn a_traced_commit_answers_its_own_reply_and_telemetry() {
 fn an_untraced_commit_refuses_a_traced_reply() {
     let (mut control, worker) = pair(|mut channel| {
         let call = Call::decode(channel.receive.receive().unwrap()).unwrap();
-        assert_eq!(call.request, Request::Commit(commit()));
+        assert_eq!(call.request, Request::Commit(commit(), None));
         let answer = Answer {
             id: call.id,
             reply: Reply::Observed {
@@ -182,7 +196,7 @@ fn an_untraced_observation_refuses_a_traced_reply() {
     let failed = control
         .call(Request::Observed {
             scope: [7; 32],
-            request: Box::new(Request::Commit(commit())),
+            request: Box::new(Request::Commit(commit(), None)),
             traced: false,
         })
         .unwrap_err();
@@ -214,7 +228,7 @@ fn detach_sends_the_ticket_returned_by_revocation() {
                     detail: "original owner retained".into(),
                 })
             } else {
-                Reply::Unmounted(token())
+                Reply::Unmounted(token(), layerfs_protocol::daemon::CommitKnowledge::Absent)
             };
             channel
                 .send
@@ -234,4 +248,80 @@ fn detach_sends_the_ticket_returned_by_revocation() {
         matches!(failure.cause, layerfs_sandbox::OperationCause::Remote(ref cause) if cause.code == ControlCode::Busy && cause.phase == "force:admission")
     );
     worker.join().unwrap();
+}
+/// A failed Attach is released only by a Close that kept no Commit
+/// knowledge: an exact-token `Unmounted` carrying `Unknown` or `Published`
+/// does not fit `ReleaseUnattached`, keeps the original reply and fences the
+/// channel. `DetachRevoked` still answers all three.
+#[test]
+fn release_unattached_accepts_only_absent_commit_knowledge() {
+    use layerfs_protocol::daemon::CommitKnowledge;
+    let published = || {
+        let Reply::Committed { outcome, .. } = unchanged() else {
+            unreachable!()
+        };
+        CommitKnowledge::Published(Box::new(outcome))
+    };
+    for knowledge in [CommitKnowledge::Unknown, published()] {
+        let sent = knowledge.clone();
+        let (mut control, worker) = pair(move |mut channel| {
+            let call = Call::decode(channel.receive.receive().unwrap()).unwrap();
+            assert_eq!(call.request, Request::ReleaseUnattached(token()));
+            let answer = Answer {
+                id: call.id,
+                reply: Reply::Unmounted(token(), sent),
+            };
+            channel.send.send(&answer.encode().unwrap()).unwrap();
+        });
+        let failure = layerfs_sandbox::internal::workspace(&mut control)
+            .release_unattached(token())
+            .unwrap_err();
+        let layerfs_sandbox::OperationCause::Exchange(ref failed) = failure.cause else {
+            panic!("{knowledge:?} was not refused by validation: {failure:?}");
+        };
+        assert_eq!(
+            (failed.attempted, failed.phase),
+            (true, ControlPhase::Validate)
+        );
+        assert_eq!(
+            failed.received.as_ref().map(|answer| &answer.reply),
+            Some(&Reply::Unmounted(token(), knowledge.clone()))
+        );
+        assert!(control.is_failed(), "{knowledge:?} left the channel usable");
+        worker.join().unwrap();
+    }
+    let (mut control, worker) = pair(|mut channel| {
+        let call = Call::decode(channel.receive.receive().unwrap()).unwrap();
+        assert_eq!(call.request, Request::ReleaseUnattached(token()));
+        let answer = Answer {
+            id: call.id,
+            reply: Reply::Unmounted(token(), CommitKnowledge::Absent),
+        };
+        channel.send.send(&answer.encode().unwrap()).unwrap();
+    });
+    layerfs_sandbox::internal::workspace(&mut control)
+        .release_unattached(token())
+        .unwrap();
+    assert!(!control.is_failed());
+    worker.join().unwrap();
+    for knowledge in [CommitKnowledge::Unknown, published()] {
+        let sent = knowledge.clone();
+        let (mut control, worker) = pair(move |mut channel| {
+            let call = Call::decode(channel.receive.receive().unwrap()).unwrap();
+            assert_eq!(call.request, Request::DetachRevoked(token(), 5));
+            let answer = Answer {
+                id: call.id,
+                reply: Reply::Unmounted(token(), sent),
+            };
+            channel.send.send(&answer.encode().unwrap()).unwrap();
+        });
+        assert_eq!(
+            layerfs_sandbox::internal::workspace(&mut control)
+                .detach_revoked(token(), 5)
+                .unwrap(),
+            layerfs_sandbox::Unmounted::ClosedWithCommit(knowledge)
+        );
+        assert!(!control.is_failed());
+        worker.join().unwrap();
+    }
 }

@@ -7,7 +7,7 @@ mod daemon_binary;
 #[path = "../../../../../engine/crates/layerfs-daemon/tests/support/install/host.rs"]
 mod support;
 use layerfs_history::WorkspaceId;
-use layerfs_protocol::daemon::{Answer, Call, CommitControl, Reply, Request, WorkspaceToken};
+use layerfs_protocol::daemon::{Answer, Call, CommitControl, Reply, Request};
 use layerfs_protocol::{
     duplex,
     provision::{
@@ -99,8 +99,6 @@ fn configure(f: &support::Fixture, deployment: &Deployment) -> PathBuf {
         limits: DaemonLimits {
             connections: 4,
             handshake_ms: 3000,
-            idle_ttl_ms: 60_000,
-            request_deadline_ms: 60_000,
             cache_bytes: 64 * 1024,
             namespaces: 8,
             pager_kib: 1024,
@@ -260,7 +258,17 @@ fn a_traced_commit_is_answered_with_its_telemetry() {
             [29; 32],
         )
         .unwrap();
-    assert!(matches!(reply, CommitReply::Committed(_)), "{reply:?}");
+    assert!(
+        matches!(
+            reply,
+            CommitReply::Committed {
+                merged: None,
+                folded: false,
+                ..
+            }
+        ),
+        "{reply:?}"
+    );
     let Some(SdkValue::Map(fields)) = telemetry else {
         panic!("the daemon answered no telemetry")
     };
@@ -293,32 +301,6 @@ fn section(log: &Path, section: u64) -> Vec<u64> {
 /// observation in the daemon's log (section 8, fifth value).
 fn serial_reservations(log: &Path) -> u64 {
     section(log, 8)[4]
-}
-/// Waits, bounded, until two consecutive Status replies show nothing received
-/// or admitted and no request completed in between: an Unmount is admitted
-/// on a quiet connection. Never a repeated attempt.
-fn quiet(control: &mut Control, token: WorkspaceToken) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(8);
-    let mut last = None;
-    loop {
-        let work = layerfs_sandbox::internal::workspace(control)
-            .status(token)
-            .unwrap()
-            .kernel
-            .unwrap()
-            .work
-            .unwrap();
-        let now = (work.active, work.completed);
-        if work.active == 0 && last == Some(now) {
-            return;
-        }
-        last = Some(now);
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the connection did not become quiet: {work:?}"
-        );
-        thread::sleep(Duration::from_millis(2));
-    }
 }
 /// Never leaves a kernel mount behind: one lazy umount(8), launched and
 /// reaped here, of a directory that is still a mount point.
@@ -421,8 +403,6 @@ fn configured_serial_low_water_reaches_a_mounted_create_on_both_startup_routes()
         println!(
             "LOW_WATER application route={route} configured={low_water}: store serial_reservations after 0..3 creates={counts:?} serials={serials:?}"
         );
-        // Unmount is admitted on a quiet connection: observe, bounded.
-        quiet(&mut control, bound.token);
         let mut api = layerfs_sandbox::internal::workspace(&mut control);
         let ticket = api.revoke_for_unmount(bound.token).unwrap();
         api.detach_revoked(bound.token, ticket).unwrap();
@@ -578,13 +558,16 @@ fn a_traced_commit_reports_its_save_and_handoff_walls() {
         id: 7,
         request: Request::Observed {
             scope: [23; 32],
-            request: Box::new(Request::Commit(CommitControl {
-                token: bound.token,
-                force: false,
-                message: None,
-                caller: None,
-                expected: None,
-            })),
+            request: Box::new(Request::Commit(
+                CommitControl {
+                    token: bound.token,
+                    force: false,
+                    message: None,
+                    caller: None,
+                    expected: None,
+                },
+                None,
+            )),
             traced: true,
         },
     };
@@ -595,7 +578,17 @@ fn a_traced_commit_reports_its_save_and_handoff_walls() {
     let Reply::Observed { reply, telemetry } = answer.reply else {
         panic!("not an observed reply");
     };
-    assert!(matches!(*reply, Reply::Committed(_)), "{reply:?}");
+    assert!(
+        matches!(
+            *reply,
+            Reply::Committed {
+                merged: None,
+                folded: false,
+                ..
+            }
+        ),
+        "{reply:?}"
+    );
     let Some(SdkValue::Map(save)) = telemetry.get("save") else {
         panic!("{telemetry:?}");
     };
@@ -612,7 +605,6 @@ fn a_traced_commit_reports_its_save_and_handoff_walls() {
         save[1] > 0 && save[18] > 0,
         "begin_wall_ns and handoff_accept_ns: {save:?}"
     );
-    quiet(&mut control, bound.token);
     let mut api = layerfs_sandbox::internal::workspace(&mut control);
     let ticket = api.revoke_for_unmount(bound.token).unwrap();
     api.detach_revoked(bound.token, ticket).unwrap();

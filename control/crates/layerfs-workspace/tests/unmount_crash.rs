@@ -16,13 +16,12 @@ use layerfs_history::{
 use layerfs_home::{disk::paths, secret::keys};
 use layerfs_protocol::daemon::{
     Activity, Answer, Call as ControlCall, ControlCode, ControlRefusal, DaemonPhase, DaemonStatus,
-    MountPhase, MountReceipt, MountStatus, MountWork, ReadyMount, Reply, Request, WorkspaceStatus,
-    WorkspaceToken,
+    MountReceipt, MountStatus, ReadyMount, Reply, Request, WorkspaceStatus, WorkspaceToken,
 };
 use layerfs_protocol::duplex;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::lifecycle::registry::{SandboxState, SANDBOXES};
-use layerfs_sandbox::record::unmount_guard::{begin_at, forceable, retryable};
+use layerfs_sandbox::record::unmount_guard::{begin_inner, forceable, retryable};
 use layerfs_sandbox::record::WorkspaceRecord;
 use layerfs_sandbox::route::daemon::channel::pool::{Controls, Dial};
 use layerfs_sandbox::route::machine::{Call, Host, Message};
@@ -83,6 +82,7 @@ fn token() -> WorkspaceToken {
 
 fn receipt() -> MountReceipt {
     MountReceipt {
+        route: layerfs_protocol::provision::daemon_setup::KernelRoute::Fuse,
         mount: 1,
         root: 1,
         mount_id: 1,
@@ -122,12 +122,8 @@ fn status(kernel: Option<MountStatus>) -> WorkspaceStatus {
             profile: layerfs_content::filesystem::profile_id(),
         },
         activity: Activity::Idle,
-        epoch: 1,
-        epoch_saturated: false,
         published: None,
-        local: None,
-        // a Status record carries an engine observation or its refusal
-        local_failure: Some(refused(ControlCode::Failed, "observe")),
+        local: None, // the engine refused the observation
         broken: None,
         kernel,
     }
@@ -144,23 +140,21 @@ fn broken_status() -> WorkspaceStatus {
 
 fn ready() -> MountStatus {
     MountStatus {
-        phase: MountPhase::Ready,
+        mounted: true,
         ready: Some(ReadyMount {
             token: token(),
             directory: MOUNT.to_owned(),
             receipt: receipt(),
         }),
         detached: false,
-        work: None,
     }
 }
 
 fn unattached() -> MountStatus {
     MountStatus {
-        phase: MountPhase::Unattached,
+        mounted: false,
         ready: None,
         detached: false,
-        work: None,
     }
 }
 
@@ -168,13 +162,9 @@ fn unattached() -> MountStatus {
 /// retains that request and refuses every later one.
 fn stopped() -> MountStatus {
     MountStatus {
-        phase: MountPhase::Ready,
+        mounted: true,
         ready: ready().ready,
         detached: false,
-        work: Some(MountWork {
-            retained: 1,
-            ..Default::default()
-        }),
     }
 }
 
@@ -221,8 +211,6 @@ fn serve(stream: TcpStream, mode: Arc<Mutex<Mode>>, seen: Sent) {
                 } else {
                     DaemonPhase::ControlReady
                 },
-                overlay_sqlite: Some("3.51.0".into()),
-                store_sqlite: Some("3.51.0".into()),
                 store_session: layerfs_protocol::daemon::StoreSession::Open,
                 build: layerfs_protocol::daemon::DaemonBuild {
                     stamp: "unknown".to_owned(),
@@ -300,7 +288,7 @@ fn serve(stream: TcpStream, mode: Arc<Mutex<Mode>>, seen: Sent) {
                 let state = mode.lock().unwrap().clone();
                 if state.clean_close {
                     mode.lock().unwrap().missing = true;
-                    Reply::Unmounted(token())
+                    Reply::Unmounted(token(), layerfs_protocol::daemon::CommitKnowledge::Absent)
                 } else if state.complete {
                     mode.lock().unwrap().missing = true;
                     Reply::UnmountPending(
@@ -504,7 +492,7 @@ fn seed_prior(home: &Path) -> PathBuf {
 /// ended before `finish`; the lease is released with the `Attempt`.
 fn seed_crash(home: &Path) -> PathBuf {
     let record = record_path(home);
-    let attempt = begin_at(record.clone(), MOUNT, true).unwrap();
+    let attempt = begin_inner(record.clone(), MOUNT, true, None).unwrap();
     assert_eq!(
         records::load(&record).unwrap().get_text("state"),
         Some("Unmounting")
@@ -736,17 +724,13 @@ fn a_stopped_mount_is_broken_failed_with_the_discarding_force_fix() {
         Some("ready")
     );
 
-    // An NFS export (`abi_major == 0`) keeps serving when `work.retained > 0`:
+    // An NFS export (the `Nfs` route) keeps serving after attachment:
     // it is never read as a stopped mount, and `LocalFailure` keeps its fix.
     let mut nfs_ready = ready();
     if let Some(ready) = nfs_ready.ready.as_mut() {
-        ready.receipt.abi_major = 0;
+        ready.receipt.route = layerfs_protocol::provision::daemon_setup::KernelRoute::Nfs;
         ready.receipt.abi_minor = 0;
     }
-    nfs_ready.work = Some(MountWork {
-        retained: 1,
-        ..Default::default()
-    });
     let nfs_idle = values::status(&status(Some(nfs_ready.clone())), None);
     assert_eq!(nfs_idle.get("broken"), Some(&SdkValue::Bool(false)));
     assert_eq!(
@@ -990,7 +974,6 @@ fn exact_id_repeats_pending_receipt_through_name_reuse_until_cleanup_is_proven()
     assert!(file.exists());
     assert_eq!(by_id().unwrap(), first);
     assert!(live.exists());
-    unmount_guard::check_in(&state.directory, MOUNT).unwrap();
     unmount_guard::check(&state, MOUNT).unwrap();
     assert!(unmount_guard::find_in(&state.directory, MOUNT)
         .unwrap()
@@ -1005,11 +988,13 @@ fn exact_id_repeats_pending_receipt_through_name_reuse_until_cleanup_is_proven()
     unmount_guard::prune(&state).unwrap();
     assert!(!file.exists());
     // A delayed missing reply must not recreate the pruned generation's lock.
-    unmount_guard::terminalize_missing(
+    unmount_guard::recover_terminal(
         &state,
         MOUNT,
         token(),
         std::time::Instant::now() + Duration::from_secs(1),
+        None,
+        None,
     )
     .unwrap();
     assert!(!file.with_extension("unmount-lock").exists());

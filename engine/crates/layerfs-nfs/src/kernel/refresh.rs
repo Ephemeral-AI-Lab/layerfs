@@ -21,13 +21,11 @@
 //! the very mode just marked, sent between the mark and the refresh's own
 //! chmod (microseconds apart, one inode at a time): that one is answered
 //! unchanged and the refresh's chmod that follows applies the same mode.
-use crate::kernel::{mutation::Sattr, Kernel};
+use crate::kernel::{mutation::Sattr, state::DEPTH, Kernel};
 use std::time::{Duration, Instant};
 
 /// How long one refresh mark waits for its SETATTR.
 pub const MARK_LIFE: Duration = Duration::from_secs(30);
-/// Directory depth one path is built to at most.
-const DEPTH: usize = 4096;
 /// The permission bits a mark compares.
 const PERMISSIONS: u32 = 0o7777;
 

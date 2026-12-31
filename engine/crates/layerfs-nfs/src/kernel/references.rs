@@ -2,9 +2,9 @@
 //! handed-out serial, recovered after collection, and given back when the
 //! serial's last name is gone.
 use super::state::{Kernel, Table, DEPTH, NAMES_HELD, RECENT_KEPT};
-use super::wait::wait;
 use crate::protocol::{attributes::Status, handle::HandleError};
 use layerfs_content::{filesystem::PathName, object::inode_leaf::InodeKind};
+use layerfs_vfs::ports::wait::wait;
 use layerfs_vfs::{requests::KernelRead, KernelReadOperation, ViewStat};
 use std::{
     collections::HashSet,
