@@ -8,17 +8,17 @@ use super::op;
 use super::op::clear_round;
 use super::op::persist_mark;
 use super::op::read_generation;
+use super::op::scalar;
 use super::op::scratch_name;
 use super::op::stage;
 use super::op::stop;
 use super::swap::swap;
 use super::sync::standby_precheck;
 use super::types::PostgresCompactError;
-use crate::backend::postgresql::acquisition::PostgresAcquisition;
 use crate::backend::postgresql::server::access::compaction_missing;
 use crate::backend::postgresql::session::connection::Session;
+use crate::backend::postgresql::session::transaction::{Mode, Transaction};
 use crate::backend::seam::Param;
-use crate::gc::admission::intents::{advisory_key, OwnerView};
 use crate::gc::compact::receipt;
 use crate::gc::compact::CompactFailpoint;
 use crate::gc::compact::CompactKeptWaste;
@@ -35,10 +35,7 @@ use layerfs_history::error::HistoryResult;
 use layerfs_history::records::GcIntent;
 use layerfs_history::records::GcIntentKind;
 use layerfs_history::records::GcScopeKind;
-use layerfs_history::CatalogId;
 use layerfs_history::HistoryCatalog;
-use layerfs_storage::port::acquisition::{Acquisition, AcquisitionError, Owner};
-use layerfs_storage::port::PersistenceError;
 use std::cell::Cell;
 use std::sync::Arc;
 
@@ -179,271 +176,54 @@ pub(crate) fn round(
     }))
 }
 
-fn pg_table_exists(
-    tx: &crate::backend::postgresql::session::transaction::Transaction<'_>,
-    schema: &str,
-    table: &str,
-) -> HistoryResult<bool> {
-    let name = format!("{schema}.{table}");
-    let rows = tx.query(
-        "SELECT (to_regclass($1) IS NOT NULL)::int",
-        vec![Param::Text(name)],
-    )?;
-    Ok(rows
-        .first()
-        .map(|row| row.get::<i64>(0))
-        .transpose()?
-        .unwrap_or(0)
-        != 0)
-}
-
-fn pg_acquisition_error(error: AcquisitionError) -> HistoryError {
-    match error {
-        AcquisitionError::Persistence(PersistenceError::Busy) => HistoryError::Busy,
-        AcquisitionError::Persistence(PersistenceError::Uncertain) => HistoryError::UnknownOutcome,
-        _ => HistoryError::Integrity("acquisition cleanup"),
-    }
-}
-
-/// Inspects working tables (`merge_*` and `init_*`) before compaction admission:
-/// live working rows refuse `BusyWorkingRows`; abandoned `init_*` rows left by
-/// dead owners (verified via advisory lock + `gc_intent` liveness) and their dead
-/// `'init'` `gc_intent` rows are discarded cleanly.
-pub(crate) fn prepare_working_rows(
-    session: &Arc<Session>,
-    schema: &str,
-    catalog_id: CatalogId,
-    acquisition: &PostgresAcquisition,
-) -> HistoryResult<()> {
-    let self_epoch = acquisition.active_epoch();
-    let owners = OwnerView::now();
-    let (
-        init_ops,
-        dead_intents,
-        orphan_entries,
-        orphan_host_files,
-        has_init_op,
-        has_init_entry,
-        has_init_host_file,
-        has_gc_intent,
-    ) = stage(session, |tx| {
-        for table in ["merge_operation", "merge_record"] {
-            if pg_table_exists(tx, schema, table)? {
-                let rows = tx.query(
-                    &format!("SELECT EXISTS(SELECT 1 FROM {schema}.{table})::int"),
-                    Vec::new(),
-                )?;
-                if rows
-                    .first()
-                    .map(|row| row.get::<i64>(0))
-                    .transpose()?
-                    .unwrap_or(0)
-                    != 0
-                {
-                    return Err(HistoryError::BusyWorkingRows(
-                            "compaction refused: live working rows remain in merge_operation/merge_record",
-                        ));
-                }
-            }
-        }
-        let has_init_op = pg_table_exists(tx, schema, "init_operation")?;
-        let has_init_entry = pg_table_exists(tx, schema, "init_entry")?;
-        let has_init_host_file = pg_table_exists(tx, schema, "init_host_file")?;
-        let has_gc_intent = pg_table_exists(tx, schema, "gc_intent")?;
-        let mut init_ops: Vec<(i64, i64, Vec<u8>)> = Vec::new();
-        if has_init_op {
-            let rows = tx.query(
-                    &format!(
-                        "SELECT operation_id, owner_epoch, stack_id FROM {schema}.init_operation ORDER BY operation_id"
-                    ),
-                    Vec::new(),
-                )?;
-            for row in rows {
-                init_ops.push((row.get(0)?, row.get(1)?, row.get(2)?));
-            }
-        }
-        struct InitIntentRow {
-            op_id: Vec<u8>,
-            scope_id: Vec<u8>,
-            state: String,
-            runtime: Option<String>,
-            boot: Option<String>,
-        }
-        let mut intents: Vec<InitIntentRow> = Vec::new();
-        if !init_ops.is_empty() && has_gc_intent {
-            let rows = tx.query(
-                    &format!(
-                        "SELECT op_id, scope_id, state, owner_runtime, owner_boot FROM {schema}.gc_intent \
-                         WHERE state <> 'done' AND kind = 'init' AND scope_kind = 'project'"
-                    ),
-                    Vec::new(),
-                )?;
-            for row in rows {
-                intents.push(InitIntentRow {
-                    op_id: row.get(0)?,
-                    scope_id: row.get(1)?,
-                    state: row.get(2)?,
-                    runtime: row.get(3)?,
-                    boot: row.get(4)?,
-                });
-            }
-        }
-        let mut dead_intents: Vec<(Vec<u8>, i64)> = Vec::new();
-        for (_op_id, owner_epoch, stack_id) in &init_ops {
-            let epoch = u64::try_from(*owner_epoch)
-                .map_err(|_| HistoryError::Integrity("init operation owner epoch"))?;
-            if self_epoch != 0 && epoch == self_epoch {
-                return Err(HistoryError::BusyWorkingRows(
-                        "compaction refused: live working rows remain in init_operation/init_entry/init_host_file",
-                    ));
-            }
-            let mut scope = vec![49u8];
-            scope.extend_from_slice(stack_id);
-            let key = advisory_key(catalog_id, 2, &scope);
-            let locked = tx.query(
-                "SELECT pg_try_advisory_xact_lock($1::bigint)::int",
-                vec![Param::I64(key)],
-            )?;
-            if locked
-                .first()
-                .map(|row| row.get::<i64>(0))
-                .transpose()?
-                .unwrap_or(0)
-                != 1
-            {
-                return Err(HistoryError::BusyWorkingRows(
-                        "compaction refused: live working rows remain in init_operation/init_entry/init_host_file",
-                    ));
-            }
-            for intent in &intents {
-                if intent.scope_id != scope {
-                    continue;
-                }
-                if intent.state == "live"
-                    && intent.runtime.is_some()
-                    && intent.boot.is_some()
-                    && !owners.owner_dead(intent.runtime.as_deref(), intent.boot.as_deref(), false)
-                {
-                    return Err(HistoryError::BusyWorkingRows(
-                            "compaction refused: live working rows remain in init_operation/init_entry/init_host_file",
-                        ));
-                }
-                if !dead_intents.iter().any(|(id, _)| id == &intent.op_id) {
-                    dead_intents.push((intent.op_id.clone(), key));
-                }
-            }
-        }
-        let orphan_entries = if has_init_entry {
-            let sql = if has_init_op {
-                format!(
-                        "SELECT EXISTS(SELECT 1 FROM {schema}.init_entry e WHERE NOT EXISTS (SELECT 1 FROM {schema}.init_operation o WHERE o.operation_id = e.operation_id))::int"
-                    )
-            } else {
-                format!("SELECT EXISTS(SELECT 1 FROM {schema}.init_entry)::int")
-            };
-            tx.query(&sql, Vec::new())?
-                .first()
-                .map(|row| row.get::<i64>(0))
-                .transpose()?
-                .unwrap_or(0)
-                != 0
-        } else {
-            false
+/// Drops what dead imports left: their labels, and the rows of their working
+/// tables. The caller holds the Store key alone. An import takes that key
+/// shared before it writes its label, keeps it on its one connection until it
+/// ends, and never reopens, so every import label here is dead whatever host
+/// its owner ran on. Only one that this session holds itself is not: its key
+/// does not exclude our own claim, so it stays and the registration refuses.
+/// Mounts and merges do reopen, so their labels are left to the registration.
+///
+/// It runs only on the connection of `epoch`, which took the key: a session
+/// that reopened no longer holds it, and could take a live import for dead.
+fn discard_dead_imports(session: &Arc<Session>, schema: &str, epoch: u64) -> HistoryResult<()> {
+    let body = |tx: &Transaction<'_>| {
+        // Inside the turn: another thread may register an import before it.
+        let held = session.held_op_ids()?;
+        // A reader of the working tables must not hold the call for ever.
+        tx.batch(&format!(
+            "SET LOCAL lock_timeout TO {}",
+            session.settings.lock_timeout_ms
+        ))?;
+        // A `done` label is the operator's audit.
+        let labels = |head: &str| {
+            let sql = format!(
+                "{head} FROM {schema}.gc_intent \
+                  WHERE kind='init' AND state<>'done' AND op_id<>ALL($1::bytea[])"
+            );
+            tx.typed(&sql, &[&held], held.len() as u64 * 16)
         };
-        let orphan_host_files = if has_init_host_file {
-            let sql = if has_init_op {
-                format!(
-                        "SELECT EXISTS(SELECT 1 FROM {schema}.init_host_file h WHERE NOT EXISTS (SELECT 1 FROM {schema}.init_operation o WHERE o.operation_id = h.operation_id))::int"
-                    )
-            } else {
-                format!("SELECT EXISTS(SELECT 1 FROM {schema}.init_host_file)::int")
-            };
-            tx.query(&sql, Vec::new())?
-                .first()
-                .map(|row| row.get::<i64>(0))
-                .transpose()?
-                .unwrap_or(0)
-                != 0
-        } else {
-            false
-        };
-        Ok((
-            init_ops,
-            dead_intents,
-            orphan_entries,
-            orphan_host_files,
-            has_init_op,
-            has_init_entry,
-            has_init_host_file,
-            has_gc_intent,
-        ))
-    })?;
-    if init_ops.is_empty() && !orphan_entries && !orphan_host_files {
-        return Ok(());
-    }
-    for (op_id, owner_epoch, _) in &init_ops {
-        let operation =
-            u64::try_from(*op_id).map_err(|_| HistoryError::Integrity("init operation id"))?;
-        let epoch = u64::try_from(*owner_epoch)
-            .map_err(|_| HistoryError::Integrity("init operation owner epoch"))?;
-        let owner = Owner { operation, epoch };
-        loop {
-            match acquisition.discard_abandoned(owner, 4096) {
-                Ok(discarded) if discarded.remaining_rows == 0 => break,
-                Ok(_) => {}
-                Err(AcquisitionError::Stale) => break,
-                Err(error) => return Err(pg_acquisition_error(error)),
-            }
+        // Read first: a DELETE locks the table even when it finds nothing.
+        if !labels("SELECT 1")?.is_empty() {
+            labels("DELETE")?;
         }
-    }
-    if !dead_intents.is_empty() || orphan_entries || orphan_host_files {
-        stage(session, |tx| {
-            if orphan_host_files && has_init_host_file {
-                let sql = if has_init_op {
-                    format!(
-                        "DELETE FROM {schema}.init_host_file h WHERE NOT EXISTS (SELECT 1 FROM {schema}.init_operation o WHERE o.operation_id = h.operation_id)"
-                    )
-                } else {
-                    format!("DELETE FROM {schema}.init_host_file")
-                };
-                tx.query(&sql, Vec::new())?;
-            }
-            if orphan_entries && has_init_entry {
-                let sql = if has_init_op {
-                    format!(
-                        "DELETE FROM {schema}.init_entry e WHERE NOT EXISTS (SELECT 1 FROM {schema}.init_operation o WHERE o.operation_id = e.operation_id)"
-                    )
-                } else {
-                    format!("DELETE FROM {schema}.init_entry")
-                };
-                tx.query(&sql, Vec::new())?;
-            }
-            if has_gc_intent {
-                for (intent_op_id, key) in &dead_intents {
-                    let locked = tx.query(
-                        "SELECT pg_try_advisory_xact_lock($1::bigint)::int",
-                        vec![Param::I64(*key)],
-                    )?;
-                    if locked
-                        .first()
-                        .map(|row| row.get::<i64>(0))
-                        .transpose()?
-                        .unwrap_or(0)
-                        == 1
-                    {
-                        tx.query(
-                            &format!(
-                                "DELETE FROM {schema}.gc_intent WHERE op_id = $1 AND state <> 'done'"
-                            ),
-                            vec![Param::Bytes(intent_op_id.clone())],
-                        )?;
-                    }
-                }
-            }
-            Ok(())
-        })?;
-    }
-    Ok(())
+        let table = vec![Param::Text(format!("{schema}.init_operation"))];
+        // An import of this session needs its rows, whatever its label says.
+        if !held.is_empty() || scalar(tx, "SELECT (to_regclass($1) IS NOT NULL)::int", table)? == 0
+        {
+            return Ok(());
+        }
+        let rows = format!("SELECT EXISTS(SELECT 1 FROM {schema}.init_operation)::int");
+        if scalar(tx, &rows, Vec::new())? != 0 {
+            // One statement for the three: the other two reference the first.
+            tx.batch(&format!(
+                "TRUNCATE {schema}.init_operation, {schema}.init_entry, \
+                          {schema}.init_host_file CONTINUE IDENTITY"
+            ))?;
+        }
+        Ok(())
+    };
+    session.run_turn(Mode::Stage, Some(epoch), body, |_, _| {})
 }
 
 /// Runs one §8 PostgreSQL Store compaction on this Store's session.
@@ -516,14 +296,6 @@ impl PostgresHandles {
             return Err(HistoryError::Unsupported(missing).into());
         }
         standby_precheck(&session, &request.op_id)?;
-        // §5: discard abandoned init_* working rows left by dead owners,
-        // and refuse any live init/merge working rows with an explicit message.
-        prepare_working_rows(
-            &session,
-            &schema,
-            self.history.catalog_id,
-            &self.acquisition,
-        )?;
         // §8 lost `COMMIT`: a recorded owner that no longer holds the
         // exclusive Store key may have lost its COMMIT reply. Resolve it on a
         // second connection before the key is taken; a recorded owner that
@@ -542,6 +314,7 @@ impl PostgresHandles {
             std::sync::atomic::Ordering::SeqCst,
         );
         metrics.generation_before = u64::try_from(generation).unwrap_or(0);
+        discard_dead_imports(&session, &schema, claim.epoch)?;
         if let Some(receipt) = settle_leftover(&session, &schema, metrics)? {
             return Ok(receipt);
         }
