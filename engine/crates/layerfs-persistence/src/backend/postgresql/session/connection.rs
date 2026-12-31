@@ -804,6 +804,12 @@ impl Session {
             .is_some_and(|ops| ops.contains_key(op))
     }
 
+    /// Every op this session holds advisory keys for.
+    pub(crate) fn held_op_ids(&self) -> Result<Vec<Vec<u8>>, BackendError> {
+        let held = self.held_ops.lock().map_err(|_| BackendError::Unknown)?;
+        Ok(held.keys().map(|op| op.to_vec()).collect())
+    }
+
     /// Closes this session's admission queue and any lazy mount admission peer.
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
