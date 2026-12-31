@@ -35,7 +35,7 @@
 //!
 //! The machine unmount refreshes before its first `find` and, when the
 //! daemon no longer owns the entry, writes a detached terminal under the
-//! exclusive `.unmount-lock` ([`terminalize_missing`]); `inspect`/`find`
+//! exclusive `.unmount-lock` ([`recover_terminal`]); `inspect`/`find`
 //! stay non-dialing readers.
 use crate::lifecycle::registry::SandboxState;
 use crate::record::{discovery, WorkspaceRecord};
@@ -306,11 +306,6 @@ pub fn find_token(
     inspect(&record(state, token))
 }
 
-/// [`check`] in Sandbox folder `directory`, with no live Sandbox: a caller
-/// that sends the Workspace's command to its machine (#535 G4).
-pub fn check_in(directory: &std::path::Path, path: &str) -> Result<(), SdkRefusal> {
-    check_record(find_in(directory, path)?)
-}
 /// A retained terminal receipt can outlive the path occupant. Once a
 /// new Workspace exists only its own lease can block operations on it.
 fn current_record(directory: &std::path::Path, path: &str) -> Result<Option<PathBuf>, SdkRefusal> {
@@ -343,16 +338,6 @@ pub fn find_in(directory: &std::path::Path, path: &str) -> Result<Option<SdkValu
         Some(file) => inspect(&file),
         None => Ok(None),
     }
-}
-/// Reconcile only the token the daemon proved absent. A competing
-/// publisher keeps its lease and the caller reads its progress.
-pub fn terminalize_missing(
-    state: &SandboxState,
-    path: &str,
-    token: WorkspaceToken,
-    deadline: std::time::Instant,
-) -> Result<(), SdkRefusal> {
-    recover_terminal(state, path, token, deadline, None, None)
 }
 
 /// Finish a missing token or resume its saved release under the generation lease.
