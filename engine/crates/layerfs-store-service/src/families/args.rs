@@ -390,6 +390,16 @@ pub fn stack(store: &Arc<Store>, args: &SdkValue) -> Result<LayerStackRecord, Sd
     lookup::project(store, text(args, "project")?)
 }
 
+/// Refuses numbered `page` pagination on file read methods.
+pub fn reject_page(value: &SdkValue) -> Result<(), SdkRefusal> {
+    if value.get("page").is_some() {
+        return Err(invalid(
+            "page is not supported; use cursor pagination or pagePos",
+        ));
+    }
+    Ok(())
+}
+
 /// Safe numeric page arguments. Offset skipping is linear and uses bounded windows.
 pub fn paging(value: &SdkValue) -> Result<(usize, u64), SdkRefusal> {
     if value.get("page").is_some() {

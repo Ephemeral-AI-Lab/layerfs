@@ -126,8 +126,8 @@ fn first_changed_inherited_file_is_modified_and_provenance_includes_init() {
 }
 
 #[test]
-fn supporting_reads_return_pins_and_numbered_queries_do_not_skip_matches() {
-    let f = Fixture::new("file-numbered-reads", |source| {
+fn supporting_reads_return_pins_and_cursor_queries_do_not_skip_matches() {
+    let f = Fixture::new("file-cursor-reads", |source| {
         for name in ["a", "b", "c"] {
             fs::write(source.join(name), format!("needle {name}\n")).unwrap();
         }
@@ -138,7 +138,6 @@ fn supporting_reads_return_pins_and_numbered_queries_do_not_skip_matches() {
         vec![
             ("branch", t("main")),
             ("path", t("/")),
-            ("page", integer(1)),
             ("pageSize", integer(1)),
         ],
     );
@@ -150,28 +149,74 @@ fn supporting_reads_return_pins_and_numbered_queries_do_not_skip_matches() {
             ("branch", t("main")),
             ("commit", t(&pin)),
             ("path", t("/")),
-            ("page", integer(2)),
+            ("afterName", t(list.get_text("nextAfterName").unwrap())),
             ("pageSize", integer(1)),
         ],
     );
     assert_eq!(items(&second)[0].get_text("name"), Some("b"));
-    for method in ["file.glob", "file.grep"] {
-        let pattern = if method == "file.glob" { "*" } else { "needle" };
-        let result = f.call(
-            method,
-            vec![
-                ("branch", t("main")),
-                ("commit", t(&pin)),
-                ("path", t("/")),
-                ("pattern", t(pattern)),
-                ("page", integer(2)),
-                ("pageSize", integer(1)),
-            ],
-        );
-        assert_eq!(result.get("at").unwrap().get_text("id"), Some(pin.as_str()));
-        assert_eq!(items(&result).len(), 1);
-        assert!(result.get_bool("hasMore"));
-    }
+    let glob_first = f.call(
+        "file.glob",
+        vec![
+            ("branch", t("main")),
+            ("commit", t(&pin)),
+            ("path", t("/")),
+            ("pattern", t("*")),
+            ("pageSize", integer(1)),
+        ],
+    );
+    let glob_second = f.call(
+        "file.glob",
+        vec![
+            ("branch", t("main")),
+            ("commit", t(&pin)),
+            ("path", t("/")),
+            ("pattern", t("*")),
+            (
+                "afterPath",
+                t(glob_first.get_text("nextAfterPath").unwrap()),
+            ),
+            ("pageSize", integer(1)),
+        ],
+    );
+    assert_eq!(
+        glob_second.get("at").unwrap().get_text("id"),
+        Some(pin.as_str())
+    );
+    assert_eq!(items(&glob_second).len(), 1);
+    assert_eq!(items(&glob_second)[0].get_text("path"), Some("/b"));
+    assert!(glob_second.get_bool("hasMore"));
+
+    let grep_first = f.call(
+        "file.grep",
+        vec![
+            ("branch", t("main")),
+            ("commit", t(&pin)),
+            ("path", t("/")),
+            ("pattern", t("needle")),
+            ("pageSize", integer(1)),
+        ],
+    );
+    let resume = grep_first.get("nextResume").unwrap();
+    let grep_second = f.call(
+        "file.grep",
+        vec![
+            ("branch", t("main")),
+            ("commit", t(&pin)),
+            ("path", t("/")),
+            ("pattern", t("needle")),
+            ("afterPath", t(resume.get_text("path").unwrap())),
+            ("afterDone", SdkValue::Bool(resume.get_bool("done"))),
+            ("pageSize", integer(1)),
+        ],
+    );
+    assert_eq!(
+        grep_second.get("at").unwrap().get_text("id"),
+        Some(pin.as_str())
+    );
+    assert_eq!(items(&grep_second).len(), 1);
+    assert_eq!(items(&grep_second)[0].get_text("path"), Some("/b"));
+    assert!(grep_second.get_bool("hasMore"));
+
     for method in ["file.read", "file.stat"] {
         let result = f.call(
             method,

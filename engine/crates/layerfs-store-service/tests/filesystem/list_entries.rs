@@ -140,3 +140,49 @@ fn list_after_name_resumes_in_constant_work_and_keeps_page_pos_compat() {
     assert_eq!(legacy.get_text("nextAfterName"), Some("e0104.txt"));
     fixture.cleanup();
 }
+
+#[test]
+fn cursor_list_and_glob_traverse_10020_entries_in_50_item_pages() {
+    let fixture = Fixture::new("sdk-cursor-10020", |source| {
+        for n in 0..10_020 {
+            fs::write(source.join(format!("f{n:05}")), b"").unwrap();
+        }
+        10_020
+    });
+    for (method, pattern, cursor_arg, next_field) in [
+        ("file.list", None, "afterName", "nextAfterName"),
+        ("file.glob", Some("/f*"), "afterPath", "nextAfterPath"),
+    ] {
+        let mut count = 0usize;
+        let mut cursor: Option<String> = None;
+        for page_num in 1..=201 {
+            let mut args = vec![
+                ("branch", SdkValue::text("main")),
+                ("path", SdkValue::text("/")),
+                ("pageSize", SdkValue::Int(50)),
+            ];
+            if let Some(pat) = pattern {
+                args.push(("pattern", SdkValue::text(pat)));
+            }
+            if let Some(after) = &cursor {
+                args.push((cursor_arg, SdkValue::text(after)));
+            }
+            let result = fixture.call(method, args);
+            let page_items = items(&result);
+            for (offset, row) in page_items.iter().enumerate() {
+                let expected = format!("/f{:05}", count + offset);
+                assert_eq!(row.get_text("path"), Some(expected.as_str()));
+            }
+            count += page_items.len();
+            assert_eq!(
+                result.get_bool("hasMore"),
+                page_num < 201,
+                "{method} page {page_num}"
+            );
+            cursor = result.get_text(next_field).map(str::to_owned);
+            assert_eq!(cursor.is_some(), page_num < 201, "{method} page {page_num}");
+        }
+        assert_eq!(count, 10_020, "{method}");
+    }
+    fixture.cleanup();
+}

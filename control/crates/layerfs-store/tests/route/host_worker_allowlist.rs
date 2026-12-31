@@ -197,10 +197,44 @@ fn read_arguments_are_bounded() {
             ("unexpectedField", SdkValue::Bool(true)),
         ])
     ));
+    assert!(refused(
+        "file.grep",
+        SdkValue::map([
+            ("branch", main()),
+            ("pattern", needle()),
+            ("page", SdkValue::Int(1)),
+        ])
+    ));
 
     assert!(!refused(
         "file.glob",
         SdkValue::map([("branch", main()), ("pattern", SdkValue::text("**/*.txt"))])
+    ));
+    assert!(refused(
+        "file.glob",
+        SdkValue::map([
+            ("branch", main()),
+            ("pattern", SdkValue::text("**/*.txt")),
+            ("page", SdkValue::Int(1)),
+        ])
+    ));
+    assert!(refused(
+        "file.list",
+        SdkValue::map([
+            ("branch", main()),
+            ("path", SdkValue::text("/")),
+            ("pageSize", SdkValue::Int(50)),
+            ("page", SdkValue::Int(1)),
+        ])
+    ));
+    assert!(!refused(
+        "file.history",
+        SdkValue::map([
+            ("branch", main()),
+            ("path", SdkValue::text("/a.txt")),
+            ("page", SdkValue::Int(1)),
+            ("pageSize", SdkValue::Int(20)),
+        ])
     ));
     let _ = std::fs::remove_dir_all(&home);
 }

@@ -874,12 +874,23 @@ fn reads(r: &mut Run) {
         let page = vec![int("pageSize", 100), int("pagePos", pos)];
         r.on(OK, "file.list", "/wide", page);
     }
-    r.on(
-        OK,
-        "file.list",
-        "/wide",
-        vec![int("page", 3), int("pageSize", 250)],
-    );
+    let first = r.on(OK, "file.list", "/wide", vec![int("pageSize", 250)]);
+    if let Some(after) = first.get_text("nextAfterName").map(str::to_owned) {
+        let second = r.on(
+            OK,
+            "file.list",
+            "/wide",
+            vec![text("afterName", &after), int("pageSize", 250)],
+        );
+        if let Some(after) = second.get_text("nextAfterName").map(str::to_owned) {
+            r.on(
+                OK,
+                "file.list",
+                "/wide",
+                vec![text("afterName", &after), int("pageSize", 250)],
+            );
+        }
+    }
     r.on(no("NotDirectory"), "file.list", "/hard/orig.txt", vec![]);
     r.on(no("Removed"), "file.list", "/hide/dir", vec![]);
     r.on(
@@ -899,8 +910,20 @@ fn reads(r: &mut Run) {
     r.on(OK, "file.glob", "/", vec![pattern("**/*.txt")]);
     r.on(OK, "file.glob", "/hide", vec![pattern("**")]);
     r.on(OK, "file.glob", "/src/d02", vec![pattern("f01*")]);
-    let page = vec![pattern("w05*"), int("page", 2), int("pageSize", 40)];
-    r.on(OK, "file.glob", "/wide", page);
+    let first = r.on(
+        OK,
+        "file.glob",
+        "/wide",
+        vec![pattern("w05*"), int("pageSize", 40)],
+    );
+    if let Some(after) = first.get_text("nextAfterPath").map(str::to_owned) {
+        let page = vec![
+            pattern("w05*"),
+            text("afterPath", &after),
+            int("pageSize", 40),
+        ];
+        r.on(OK, "file.glob", "/wide", page);
+    }
     r.on(OK, "file.glob", "/same", vec![pattern("**/n3")]);
     r.on(no("Removed"), "file.glob", "/hide/dir", vec![pattern("*")]);
 
@@ -909,8 +932,30 @@ fn reads(r: &mut Run) {
     r.on(OK, "file.grep", "/hide", vec![pattern("needle")]);
     let folded = vec![pattern("NEEDLE"), flag("ignoreCase", true)];
     r.on(OK, "file.grep", "/text", folded);
-    let page = vec![pattern("lima"), int("page", 2), int("pageSize", 10)];
-    r.on(OK, "file.grep", "/src", page);
+    let first = r.on(
+        OK,
+        "file.grep",
+        "/src",
+        vec![pattern("lima"), int("pageSize", 10)],
+    );
+    if let Some(resume) = first.get("nextResume") {
+        let mut page = vec![pattern("lima"), int("pageSize", 10)];
+        for (field, arg) in [
+            ("path", "afterPath"),
+            ("root", "afterRoot"),
+            ("offset", "afterOffset"),
+            ("line", "afterLine"),
+            ("following", "afterFollowing"),
+            ("proof", "afterProof"),
+            ("done", "afterDone"),
+            ("skipped", "afterSkipped"),
+        ] {
+            if let Some(value) = resume.get(field) {
+                page.push((arg, value.clone()));
+            }
+        }
+        r.on(OK, "file.grep", "/src", page);
+    }
     r.on(no("InvalidInput"), "file.grep", "bad", vec![pattern("")]);
     r.on(no("Removed"), "file.grep", "/hide/dir", vec![pattern("c")]);
 
@@ -1255,8 +1300,11 @@ fn window_scenario(r: &mut Run) {
     ] {
         r.on(OK, "file.stat", path, vec![]);
     }
-    for page in [1, 82, 83, 84] {
-        let page = vec![int("page", page), int("pageSize", 50)];
+    for after in [None, Some("e04049"), Some("e04099"), Some("e04149")] {
+        let mut page = vec![int("pageSize", 50)];
+        if let Some(name) = after {
+            page.push(text("afterName", name));
+        }
         r.on(OK, "file.list", "/flat", page);
     }
     r.on(OK, "file.list", "/links", vec![]);

@@ -188,27 +188,10 @@ pub fn matches_from(
     .map_err(window::without_scan_detail)
 }
 
-/// Literal matching with an actual delivered-byte budget; the legacy wrapper is unchanged.
-/// With `fold`, ASCII letters match in either case: the search runs over
-/// a lowercased copy of each part, as long as the part, and lines are
-/// taken from the part itself.
-#[allow(clippy::too_many_arguments)]
-pub fn matches_bounded(
-    reader: &dyn AuthenticatedObjects,
-    entry: &EntryFacts,
-    view: Option<FileView>,
-    prefix: usize,
-    pattern: &str,
-    fold: bool,
-    budget: u64,
-    visit: impl FnMut(u64, Line) -> Result<bool, SdkRefusal>,
-) -> Result<window::Scan, SdkRefusal> {
-    matches_bounded_from(
-        reader, entry, view, prefix, pattern, fold, 0, 1, budget, visit,
-    )
-}
-
-/// [`matches_bounded`] resumed from a known `(start_offset, start_line)` line boundary.
+/// Literal matching with an actual delivered-byte budget, resumed from a known
+/// `(start_offset, start_line)` line boundary. With `fold`, ASCII letters match
+/// in either case over a lowercased copy of each part while lines come from the
+/// original part.
 #[allow(clippy::too_many_arguments)]
 pub fn matches_bounded_from(
     reader: &dyn AuthenticatedObjects,
