@@ -11,7 +11,7 @@ use crate::{
     provision::install::ControlError,
     wire::{Reader, Writer},
 };
-const MAGIC: &[u8] = b"LFSA\x05";
+const MAGIC: &[u8] = b"LFSA\x06";
 impl Answer {
     /// Encodes one bounded original result; publication is independent of delivery.
     pub fn encode(&self) -> Result<Vec<u8>, ControlError> {

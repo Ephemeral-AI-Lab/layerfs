@@ -5,7 +5,6 @@ use super::super::{
 };
 use crate::workspace::registry::Work;
 use layerfs_content::filesystem::FilesystemRootId;
-use layerfs_content::merge::{Conflict, ConflictKind};
 use layerfs_history::BranchSnapshot;
 use layerfs_overlay::Capture;
 use layerfs_protocol::daemon::{
@@ -28,26 +27,30 @@ fn committed(commit: &CommitSuccess) -> Reply {
                 Box::new(MergedCommit {
                     from: merge.from,
                     head: merge.head,
+                    lww_count: merge.lww.len(),
                     lww: merge.lww.clone(),
                 })
             }),
             folded: false,
         },
-        (None, merge) => Reply::Conflict(Box::new(ConflictReport {
-            head: merge.as_ref().and_then(|merge| merge.head),
-            base: merge.as_ref().and_then(|merge| merge.from),
-            markers: false,
-            conflicts: merge
-                .as_ref()
-                .map(|m| m.conflicts.clone())
-                .unwrap_or_default(),
-            lww: merge.as_ref().map(|m| m.lww.clone()).unwrap_or_default(),
-            written: merge
-                .as_ref()
-                .map(|m| m.written.clone())
-                .unwrap_or_default(),
-            truncated: merge.as_ref().is_some_and(|m| m.written_truncated),
-        })),
+        (None, merge) => {
+            let conflicts = merge.as_ref().map_or(&[][..], |m| m.conflicts.as_slice());
+            let (conflict_count, markers_written) = ConflictReport::totals(conflicts);
+            Reply::Conflict(Box::new(ConflictReport {
+                head: merge.as_ref().and_then(|merge| merge.head),
+                base: merge.as_ref().and_then(|merge| merge.from),
+                markers: false,
+                conflict_count,
+                markers_written,
+                conflicts: conflicts.to_vec(),
+                lww: merge.as_ref().map(|m| m.lww.clone()).unwrap_or_default(),
+                written: merge
+                    .as_ref()
+                    .map(|m| m.written.clone())
+                    .unwrap_or_default(),
+                truncated: merge.as_ref().is_some_and(|m| m.written_truncated),
+            }))
+        }
     }
 }
 impl Service {
@@ -409,6 +412,7 @@ impl Service {
                         Box::new(MergedCommit {
                             from: merge.from,
                             head: merge.head,
+                            lww_count: merge.lww.len(),
                             lww: merge.lww,
                         })
                     }),
@@ -419,22 +423,9 @@ impl Service {
                 // A definite refusal for unresolved markers is this Commit's
                 // answer, not a failure: nothing was published.
                 (CommitError::Markers(paths), true, Ok(())) => {
-                    Ok(Success::reply(Reply::Conflict(Box::new(ConflictReport {
-                        head: failed.binding.as_ref().and_then(|b| b.branch.head_commit),
-                        base: failed.binding.as_ref().and_then(|b| b.branch.head_commit),
-                        markers: true,
-                        conflicts: paths
-                            .iter()
-                            .map(|path| Conflict {
-                                path: path.clone(),
-                                kind: ConflictKind::Markers,
-                                hunks: Vec::new(),
-                            })
-                            .collect(),
-                        lww: Vec::new(),
-                        written: Vec::new(),
-                        truncated: false,
-                    }))))
+                    let head = failed.binding.as_ref().and_then(|b| b.branch.head_commit);
+                    let report = ConflictReport::remaining_markers(head, paths);
+                    Ok(Success::reply(Reply::Conflict(Box::new(report))))
                 }
                 _ => Err(Failure::Commit(failed)),
             },

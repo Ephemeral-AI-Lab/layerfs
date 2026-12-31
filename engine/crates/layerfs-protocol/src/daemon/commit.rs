@@ -56,7 +56,9 @@ pub struct MergedCommit {
     pub from: Option<CommitId>,
     /// Head it merged with.
     pub head: Option<CommitId>,
-    /// `.lww` decisions.
+    /// Original decision count, including the tail omitted on the wire.
+    pub lww_count: usize,
+    /// Decisions that fit in this record.
     pub lww: Vec<LwwDecision>,
 }
 
@@ -69,6 +71,10 @@ pub struct ConflictReport {
     pub base: Option<CommitId>,
     /// True when files still hold marker blocks (no merge ran).
     pub markers: bool,
+    /// Conflicting paths before the control record was bounded.
+    pub conflict_count: usize,
+    /// Paths given markers by this merge, before any hunks were omitted.
+    pub markers_written: usize,
     /// Conflicting paths.
     pub conflicts: Vec<Conflict>,
     /// `.lww` decisions.
@@ -77,6 +83,51 @@ pub struct ConflictReport {
     pub written: Vec<String>,
     /// True when some entries or lines did not fit.
     pub truncated: bool,
+}
+
+impl ConflictReport {
+    /// A marker search can fall back to the sorted original paths, with
+    /// one entry for each conflict kind on the same file.
+    pub fn remaining_markers(head: Option<CommitId>, paths: &[String]) -> Self {
+        let conflicts: Vec<_> = paths
+            .chunk_by(|a, b| a == b)
+            .map(|group| Conflict {
+                path: group[0].clone(),
+                kind: ConflictKind::Markers,
+                hunks: Vec::new(),
+            })
+            .collect();
+        Self {
+            head,
+            base: head,
+            markers: true,
+            conflict_count: conflicts.len(),
+            markers_written: 0,
+            conflicts,
+            lww: Vec::new(),
+            written: Vec::new(),
+            truncated: false,
+        }
+    }
+
+    /// The merge sorts conflicts by path, then by kind. A file with a
+    /// content and a mode conflict still appears once in the path list.
+    pub fn by_path(conflicts: &[Conflict]) -> impl Iterator<Item = &[Conflict]> {
+        conflicts.chunk_by(|a, b| a.path == b.path)
+    }
+
+    /// Count paths and paths given markers while a text deletion conflict
+    /// still has its hunk. The control record can omit that hunk.
+    pub fn totals(conflicts: &[Conflict]) -> (usize, usize) {
+        let marked = |c: &Conflict| match c.kind {
+            ConflictKind::Content | ConflictKind::AddAdd => true,
+            ConflictKind::ModifyDelete | ConflictKind::DeleteModify => !c.hunks.is_empty(),
+            _ => false,
+        };
+        Self::by_path(conflicts).fold((0, 0), |(paths, written), group| {
+            (paths + 1, written + usize::from(group.iter().any(marked)))
+        })
+    }
 }
 
 pub(crate) fn put_commit_control(
@@ -159,15 +210,29 @@ fn put_clipped(out: &mut Writer, value: &str) -> Result<(), ControlError> {
 pub(crate) fn put_merged(out: &mut Writer, value: &MergedCommit) -> Result<(), ControlError> {
     put_head(out, value.from)?;
     put_head(out, value.head)?;
-    put_lww(out, &value.lww).map(|_| ())
+    put_lww(out, &value.lww)?;
+    out.put(&(value.lww_count as u64).to_be_bytes())
 }
 
 pub(crate) fn merged(input: &mut Reader<'_>) -> Result<MergedCommit, ControlError> {
+    let from = head(input)?;
+    let head = head(input)?;
+    let lww = lww(input)?;
     Ok(MergedCommit {
-        from: head(input)?,
-        head: head(input)?,
-        lww: lww(input)?,
+        from,
+        head,
+        lww_count: total(input, lww.len())?,
+        lww,
     })
+}
+
+/// A total is metadata, never an allocation size. It must cover the
+/// decoded prefix and fit the signed integer used by SDK answers.
+fn total(input: &mut Reader<'_>, kept: usize) -> Result<usize, ControlError> {
+    usize::try_from(u64::from_be_bytes(input.array()?))
+        .ok()
+        .filter(|&n| n >= kept && n <= isize::MAX as usize)
+        .ok_or(ControlError("merge total"))
 }
 
 const KINDS: [ConflictKind; 10] = [
@@ -228,6 +293,7 @@ pub(crate) fn put_report(out: &mut Writer, value: &ConflictReport) -> Result<(),
     let mut headers: usize = value.conflicts[..kept].iter().map(header_size).sum();
     for conflict in &value.conflicts[..kept] {
         headers -= header_size(conflict);
+        truncated |= conflict.path.len() > TEXT_FIELD_LIMIT;
         put_clipped(out, &conflict.path)?;
         let kind = KINDS.iter().position(|kind| *kind == conflict.kind);
         out.byte(kind.map_or(0, |index| index as u8 + 1))?;
@@ -249,7 +315,9 @@ pub(crate) fn put_report(out: &mut Writer, value: &ConflictReport) -> Result<(),
     for path in &value.written[..written] {
         put_clipped(out, path)?;
     }
-    out.byte(u8::from(truncated))
+    out.byte(u8::from(truncated))?;
+    out.put(&(value.conflict_count as u64).to_be_bytes())?;
+    out.put(&(value.markers_written as u64).to_be_bytes())
 }
 
 pub(crate) fn report(input: &mut Reader<'_>) -> Result<ConflictReport, ControlError> {
@@ -282,13 +350,25 @@ pub(crate) fn report(input: &mut Reader<'_>) -> Result<ConflictReport, ControlEr
     }
     let lww = lww(input)?;
     let written = lines(input)?;
+    let truncated = boolean(input)?;
+    let (paths, marked) = ConflictReport::totals(&conflicts);
+    let conflict_count = total(input, paths)?;
+    let markers_written = total(input, marked)?;
+    if (!truncated && (conflict_count != paths || markers_written != marked))
+        || markers_written > conflict_count
+        || (markers && markers_written != 0)
+    {
+        return Err(ControlError("conflict totals"));
+    }
     Ok(ConflictReport {
+        conflict_count,
+        markers_written,
         head,
         base,
         markers,
         conflicts,
         lww,
         written,
-        truncated: boolean(input)?,
+        truncated,
     })
 }

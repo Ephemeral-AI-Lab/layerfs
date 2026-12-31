@@ -6,7 +6,9 @@
 //! codes. A daemon control refusal is the Sandbox's
 //! (`layerfs_sandbox::route::daemon::refusal`).
 use layerfs_history::{CommitId, CommitOutcome};
-use layerfs_protocol::daemon::{CommitKnowledge, ConflictReport, ForceUnmounted, WorkspaceStatus};
+use layerfs_protocol::daemon::{
+    CommitKnowledge, ConflictReport, ForceUnmounted, MergedCommit, WorkspaceStatus,
+};
 use layerfs_protocol::sdk::{
     commit_value, conflicts, conflicts_truncated, hex, lww, lww_truncated,
 };
@@ -96,13 +98,15 @@ pub fn status(status: &WorkspaceStatus, current_head: Option<Option<CommitId>>) 
     ])
 }
 
-fn outcome(
-    outcome: &CommitOutcome,
-    merged: SdkValue,
-    lww_value: SdkValue,
-    lww_omitted: bool,
-) -> SdkValue {
-    match outcome {
+fn outcome(outcome: &CommitOutcome, merge: Option<&MergedCommit>) -> SdkValue {
+    let merged = merge.map_or(SdkValue::Null, |done| {
+        SdkValue::map([("from", head(done.from)), ("head", head(done.head))])
+    });
+    let decisions = merge.map_or(&[][..], |done| done.lww.as_slice());
+    let total = merge.map_or(0, |done| done.lww_count);
+    let lww_omitted = total > decisions.len() || lww_truncated(decisions);
+    let lww_value = lww(decisions);
+    let value = match outcome {
         CommitOutcome::Committed { record, displaced } => SdkValue::map([
             ("kind", SdkValue::text("Committed")),
             ("head", SdkValue::text(hex(record.id.as_slice()))),
@@ -120,6 +124,11 @@ fn outcome(
             ("lww", lww_value),
             ("lwwTruncated", SdkValue::Bool(lww_omitted)),
         ]),
+    };
+    if lww_omitted {
+        layerfs_home::disk::with_field(value, "overwrittenCount", SdkValue::Int(total as i64))
+    } else {
+        value
     }
 }
 
@@ -129,24 +138,9 @@ pub fn commit(reply: &CommitReply) -> Result<SdkValue, SdkRefusal> {
     let value = match reply {
         CommitReply::Committed {
             outcome: done,
-            merged: None,
+            merged,
             ..
-        } => Ok(outcome(
-            done,
-            SdkValue::Null,
-            SdkValue::List(Vec::new()),
-            false,
-        )),
-        CommitReply::Committed {
-            outcome: done,
-            merged: Some(merge),
-            ..
-        } => Ok(outcome(
-            done,
-            SdkValue::map([("from", head(merge.from)), ("head", head(merge.head))]),
-            lww(&merge.lww),
-            lww_truncated(&merge.lww),
-        )),
+        } => Ok(outcome(done, merged.as_deref())),
         CommitReply::Conflict(report) => Err(SdkRefusal {
             code: "Conflict".to_owned(),
             message: conflict_message(report),
@@ -159,11 +153,7 @@ pub fn commit(reply: &CommitReply) -> Result<SdkValue, SdkRefusal> {
                 ("merged", SdkValue::Bool(!report.markers)),
                 (
                     "markersWritten",
-                    SdkValue::Int(if report.markers {
-                        0
-                    } else {
-                        marked(report) as i64
-                    }),
+                    SdkValue::Int(report.markers_written as i64),
                 ),
                 ("conflicts", conflicts(&report.conflicts)),
                 ("lww", lww(&report.lww)),
@@ -184,10 +174,11 @@ pub fn commit(reply: &CommitReply) -> Result<SdkValue, SdkRefusal> {
                 // 2.0): the head, the first 20 conflicting paths, and their
                 // count only when the list was cut
                 ("next", {
-                    let paths = (report.conflicts.iter())
-                        .map(|conflict| SdkValue::text(&conflict.path))
+                    let paths = ConflictReport::by_path(&report.conflicts)
+                        .take(layerfs_home::reply::values::SHOWN)
+                        .map(|group| SdkValue::text(&group[0].path))
                         .collect();
-                    let total = report.conflicts.len();
+                    let total = report.conflict_count;
                     let (conflicts, count) =
                         layerfs_home::reply::values::shown(paths, total, false);
                     let mut next = vec![("commit", head(report.head)), ("conflicts", conflicts)];
@@ -209,25 +200,11 @@ pub fn commit(reply: &CommitReply) -> Result<SdkValue, SdkRefusal> {
     })
 }
 
-/// The conflicts of `report` the merge wrote marker blocks into: a text
-/// file both sides changed or added, and the kept side of a text file one
-/// side deleted (its hunk is the whole file). A binary, too-large, type or
-/// mode conflict keeps one side's entry unmarked.
-fn marked(report: &ConflictReport) -> usize {
-    (report.conflicts.iter())
-        .filter(|conflict| match conflict.kind.as_str() {
-            "content" | "add/add" => true,
-            "modify/delete" | "delete/modify" => !conflict.hunks.is_empty(),
-            _ => false,
-        })
-        .count()
-}
-
 /// The message of a refused Commit: what is in the Workspace now and the
 /// two ways on. A merge that conflicted is installed in the Workspace,
 /// which then follows the new head; nothing is published either way.
 pub fn conflict_message(report: &ConflictReport) -> String {
-    let count = report.conflicts.len();
+    let count = report.conflict_count;
     let redo = "or unmount and create a fresh Workspace at the head to redo the change there";
     if report.markers {
         return format!(
@@ -235,7 +212,7 @@ pub fn conflict_message(report: &ConflictReport) -> String {
              committed. Remove every marker block and commit again, {redo}"
         );
     }
-    let marked = marked(report);
+    let marked = report.markers_written;
     let unmarked = count - marked;
     let held = match (marked, unmarked) {
         (marked, 0) => format!("conflict markers in {marked} of them"),

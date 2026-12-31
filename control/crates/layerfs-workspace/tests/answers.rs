@@ -334,7 +334,7 @@ fn refused_commit(
     conflicts: Vec<(&str, layerfs_content::merge::ConflictKind, usize)>,
 ) -> layerfs_protocol::sdk::SdkRefusal {
     use layerfs_content::merge::{Conflict, Hunk};
-    let conflicts = (conflicts.into_iter())
+    let conflicts: Vec<_> = (conflicts.into_iter())
         .map(|(path, kind, hunks)| Conflict {
             path: path.to_owned(),
             kind,
@@ -347,10 +347,14 @@ fn refused_commit(
                 .collect(),
         })
         .collect();
+    let (conflict_count, markers_written) =
+        layerfs_protocol::daemon::ConflictReport::totals(&conflicts);
     let report = layerfs_protocol::daemon::ConflictReport {
         head: None,
         base: None,
         markers,
+        conflict_count,
+        markers_written,
         conflicts,
         lww: Vec::new(),
         written: vec!["/package.json".to_owned()],
@@ -463,6 +467,7 @@ fn folded_merge_preserves_the_head_and_warns_without_a_refusal() {
         root: layerfs_content::ObjectId::for_bytes(b"fold"),
     });
     let merged = Box::new(MergedCommit {
+        lww_count: 0,
         from: None,
         head: Some(head),
         lww: Vec::new(),

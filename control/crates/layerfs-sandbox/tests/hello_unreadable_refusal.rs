@@ -81,7 +81,7 @@ fn a_pre_attempt_daemon_gets_only_hello() {
         )
         .unwrap();
         let hello = channel.receive.receive().unwrap();
-        assert_eq!(&hello[..5], b"LFSC\x04");
+        assert_eq!(&hello[..5], b"LFSC\x05");
         assert_eq!(hello[13], 7);
         let mut refusal = layerfs_protocol::daemon::Answer {
             id: u64::from_be_bytes(hello[5..13].try_into().unwrap()),
@@ -108,17 +108,17 @@ fn a_pre_attempt_daemon_gets_only_hello() {
 
 #[test]
 fn dial_open_and_open_within_return_readable_failed_refusal_for_unreadable_hello() {
-    let mut old_magic_hello = b"LFSA\x04".to_vec();
+    let mut old_magic_hello = b"LFSA\x05".to_vec();
     old_magic_hello.extend_from_slice(&1u64.to_be_bytes());
     old_magic_hello.push(8);
     old_magic_hello.extend_from_slice(&DAEMON_INSTANCE);
 
-    let mut malformed_current_magic = b"LFSA\x05".to_vec();
+    let mut malformed_current_magic = b"LFSA\x06".to_vec();
     malformed_current_magic.extend_from_slice(&1u64.to_be_bytes());
     malformed_current_magic.push(0xfe);
 
     for (label, bytes) in [
-        ("previous-magic-LFSA-v4", old_magic_hello),
+        ("previous-magic-LFSA-v5", old_magic_hello),
         ("malformed-current-reply", malformed_current_magic),
     ] {
         let endpoint = spawn_unreadable_hello_server(bytes);

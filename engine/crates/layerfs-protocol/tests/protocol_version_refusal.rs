@@ -15,10 +15,10 @@ fn version_refusal_answers_other_versions_with_readable_hello_version_refusal() 
     }
     .encode()
     .unwrap();
-    old_hello[4] = 3;
+    old_hello[4] = 4;
 
-    let bytes = version_refusal(&old_hello).expect("mismatched LFSC\\x03 frame gets a refusal");
-    assert_eq!(&bytes[..5], b"LFSA\x05");
+    let bytes = version_refusal(&old_hello).expect("mismatched LFSC\\x04 frame gets a refusal");
+    assert_eq!(&bytes[..5], b"LFSA\x06");
     let answer = Answer::decode(&bytes).unwrap();
     assert_eq!(answer.id, 42);
     let Reply::Refused(refusal) = answer.reply else {
@@ -56,5 +56,5 @@ fn version_refusal_ignores_current_protocol_and_non_control_frames() {
     .unwrap();
     assert_eq!(version_refusal(&current), None);
     assert_eq!(version_refusal(b"HTTP/1.1 200 OK"), None);
-    assert_eq!(version_refusal(b"LFSC\x03"), None);
+    assert_eq!(version_refusal(b"LFSC\x04"), None);
 }

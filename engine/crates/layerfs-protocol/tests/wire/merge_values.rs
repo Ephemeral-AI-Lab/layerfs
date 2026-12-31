@@ -128,6 +128,8 @@ fn conflict_reply_flags_clipped_hunk_lines() {
                 head: None,
                 base: None,
                 markers: false,
+                conflict_count: 1,
+                markers_written: 1,
                 conflicts: vec![Conflict {
                     path: "/src/file.txt".into(),
                     kind: ConflictKind::Content,
@@ -165,12 +167,15 @@ fn hunk(index: usize) -> Hunk {
 }
 
 fn conflict_answer(conflicts: Vec<Conflict>, written: Vec<String>) -> Answer {
+    let (conflict_count, markers_written) = ConflictReport::totals(&conflicts);
     Answer {
         id: 7,
         reply: Reply::Conflict(Box::new(ConflictReport {
             head: None,
             base: None,
             markers: false,
+            conflict_count,
+            markers_written,
             conflicts,
             lww: Vec::new(),
             written,
@@ -293,4 +298,94 @@ fn many_files_of_ten_hunks_and_paths_without_hunks_fit_one_record() {
         let report = round_trip(&conflict_answer(conflicts, Vec::new()));
         assert!(report.truncated, "{files} files");
     }
+}
+
+#[test]
+fn a_clipped_delete_hunk_still_counts_as_a_marked_path() {
+    let conflict = Conflict {
+        path: "/deleted".into(),
+        kind: ConflictKind::ModifyDelete,
+        hunks: vec![Hunk {
+            line: 1,
+            ours: vec!["x".repeat(4096); 18],
+            theirs: vec![],
+        }],
+    };
+    let report = round_trip(&conflict_answer(vec![conflict], vec![]));
+    assert!(report.truncated);
+    assert!(report.conflicts[0].hunks.is_empty());
+    assert_eq!(report.conflict_count, 1);
+    assert_eq!(report.markers_written, 1);
+    let mut inconsistent = report;
+    inconsistent.conflicts[0].kind = ConflictKind::Content;
+    inconsistent.markers_written = 0;
+    let answer = Answer {
+        id: 3,
+        reply: Reply::Conflict(Box::new(inconsistent)),
+    };
+    assert!(Answer::decode(&answer.encode().unwrap()).is_err());
+}
+
+#[test]
+fn invalid_merge_totals_are_refused() {
+    let answer = conflict_answer(
+        vec![Conflict {
+            path: "/binary".into(),
+            kind: ConflictKind::Binary,
+            hunks: vec![],
+        }],
+        vec![],
+    );
+    let bytes = answer.encode().unwrap();
+    let pos = bytes.len() - 16;
+    for (conflicts, marked) in [(0u64, 0u64), (2, 0), (1, 1), (1, 2), (u64::MAX, 0)] {
+        let mut wrong = bytes.clone();
+        wrong[pos..pos + 8].copy_from_slice(&conflicts.to_be_bytes());
+        wrong[pos + 8..].copy_from_slice(&marked.to_be_bytes());
+        assert!(Answer::decode(&wrong).is_err());
+    }
+}
+
+#[test]
+fn merged_total_must_cover_the_prefix_and_fit_an_sdk_integer() {
+    use layerfs_protocol::daemon::MergedCommit;
+    let merge = MergedCommit {
+        from: None,
+        head: None,
+        lww_count: 1,
+        lww: vec![LwwDecision {
+            path: "/one".to_owned(),
+            rule: "*".to_owned(),
+            kept_ours: true,
+            deleted: false,
+        }],
+    };
+    let reply = Reply::Committed {
+        outcome: layerfs_history::CommitOutcome::UpToDate {
+            head: None,
+            root: layerfs_content::ObjectId::for_bytes(b"root"),
+        },
+        merged: Some(Box::new(merge)),
+        folded: false,
+    };
+    let mut bytes = Answer { id: 1, reply }.encode().unwrap();
+    let pos = bytes.len() - 8;
+    for count in [0, u64::MAX] {
+        bytes[pos..].copy_from_slice(&count.to_be_bytes());
+        assert!(Answer::decode(&bytes).is_err());
+    }
+}
+
+#[test]
+fn remaining_markers_count_each_fallback_path_once() {
+    let paths = ["/a".to_owned(), "/a".to_owned(), "/b".to_owned()];
+    let report = ConflictReport::remaining_markers(None, &paths);
+    let decoded = round_trip(&Answer {
+        id: 2,
+        reply: Reply::Conflict(Box::new(report)),
+    });
+    assert!(decoded.markers && !decoded.truncated);
+    assert_eq!((decoded.conflict_count, decoded.markers_written), (2, 0));
+    let names: Vec<_> = decoded.conflicts.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(names, ["/a", "/b"]);
 }

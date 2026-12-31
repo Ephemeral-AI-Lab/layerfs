@@ -30,7 +30,7 @@ by [Control: Machines](../../control/machines/workers-and-reach.md).
      record = u16 BE length | AEAD(plaintext <= 65 519) | 16-byte tag
 
  first record (InitialRecord::decode, by magic)
-   "LFSC\x04" Call { id, Request }  --> Answer { id, Reply }  "LFSA\x05"
+   "LFSC\x05" Call { id, Request }  --> Answer { id, Reply }  "LFSA\x06"
    "LFSI\x01" StoreManifest         --> InstallReply           "LFSR\x01"
               file bytes ... "LFSF\x01" INSTALL_FINISH
 
@@ -57,21 +57,20 @@ by [Control: Machines](../../control/machines/workers-and-reach.md).
 ### Control records
 
 ```text
-Call   = "LFSC\x04" | id u64 BE (nonzero) | [12|21, scope[32]] | tag | fields
-Answer = "LFSA\x05" | id u64 BE           | reply kind          | fields
+Call   = "LFSC\x05" | id u64 BE (nonzero) | [12|21, scope[32]] | tag | fields
+Answer = "LFSA\x06" | id u64 BE           | reply kind          | fields
 ```
 
-The versions moved from `LFSC\x03` / `LFSA\x04` to reject older peers
-after retired fields and states (among them the mount phase and the
-`Queued` forced cleanup) left the wire records (and `LFSD\x0a` replaces
-`LFSD\x09` for the shortened setup limits). The same bump folds the
-alternative Mount, Attach, Commit, Status, Committed and Unmounted forms into
-one record each and drops control fields no caller read (#469); a retired
-tag fails decoding. There is no compatibility period. A first record that is a control call of another
+The request and answer versions both moved from `LFSC\x04` / `LFSA\x05`
+for the Commit diagnostic totals (#1930). A request version change is needed
+even though only replies gained fields, so both directions stop at Hello
+before any Commit can run. Setup stays at `LFSD\x0a`. The unified
+Mount, Attach, Commit, Status, Committed and Unmounted records still reject
+retired tags. There is no compatibility period. A first record that is a control call of another
 version (`LFSC` with another version byte) is answered, before the
 connection closes, `Refused { Failed, phase: "hello:version" }` in this
 build's form (`version_refusal`). When reopening a Sandbox, the previous
-client rejects the `LFSA\x05` magic and reports `Failed` with
+client rejects the `LFSA\x06` magic and reports `Failed` with
 `layerfs home doctor` as the fix. It would treat EOF as a busy daemon
 and a `Failed` reply encoded in its own format as a temporary refusal.
 The current client also reports an unreadable Hello or premature EOF
@@ -116,7 +115,7 @@ decoding. `ForcedCleanup` has no gap since #469: the value of the retired
 | `WorkspaceStatus` | token, last acknowledged binding, `Activity` (`Idle`, `Committing`, `Closing`, `Uncertain`, `LocalFailure`, `Attaching`), `published`, `LocalObservation` (`base_root`, `dirty_inodes`, `dirty_directory_entries`; absent when the engine refused the observation), `broken` (the cause, when the Workspace is broken), then one optional `MountStatus` block | [`request.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/request.rs) |
 | `MountStatus`, `ReadyMount`, `MountReceipt` | `mounted` reports a ready FUSE session still held in the registry or an NFS export before shutdown. FUSE clears it while attempting detach and restores it on confirmed refusal. NFS keeps it set during the client helper call. `ready` and `detached` are absent and false both while unattached and during an Attach, which only `Activity` (`Attaching`) tells apart. The retired phase tags 2 to 7 fail decoding as a boolean. The detached bit records confirmed detach; mount directory at most `MOUNT_DIRECTORY_LIMIT` 1 024 bytes; the receipt names its `KernelRoute` (`Fuse` 0, `Nfs` 1, `FuseUser` 2; `holds_writes` is writeback or `Nfs`), then the negotiated kernel facts (all zero but the window on NFS) | [`mount.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/mount.rs) |
 | `ForceUnmounted` | one flat record: token, `abort`, `commit` (`CommitKnowledge`), `ForcedCleanup` (`Held` 1, `Gone` 2, `Unobserved` 3, renumbered by #469). The teardown's counters are not here: a FUSE observation carries them in sections 24 (receive loops), 25 (requests), 26 (opcodes) and 27 (abort); for an NFS Workspace those sections are `unavailable` | [`forced.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/forced.rs) |
-| `ConflictReport`, `MergedCommit` | `MergedCommit` holds the merge decisions only (`from`, `head`, `lww`); its publication is the `Committed` reply's `outcome`. Text fields carry up to `TEXT_FIELD_LIMIT` (4,096 bytes). The conflict report always fits one control record: it keeps the leading conflicts whose headers fit, then each one's leading hunks, whole, while they fit beside the headers still to come. It sets `truncated` when conflicts or hunks are omitted or a hunk line is clipped. | [`commit.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/commit.rs) |
+| `ConflictReport`, `MergedCommit` | `MergedCommit` holds the merge decisions only (`from`, `head`, `lww`, `lww_count`); its publication is the `Committed` reply's `outcome`. Text fields carry up to `TEXT_FIELD_LIMIT` (4,096 bytes). The conflict report always fits one control record: it keeps the leading conflicts whose headers fit, then each one's leading hunks, whole, while they fit beside the headers still to come. It sets `truncated` when conflicts or hunks are omitted or a path or hunk line is clipped. The merged record ends with the original decision count. The conflict record ends with the original distinct path count and the number of paths given markers by this attempt (zero for remaining markers). These unsigned 64-bit big-endian totals use reserved trailer space. The decoder reads only the bounded lists and checks the totals without allocating from them. | [`commit.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/commit.rs) |
 | `HelloRequest`, `DaemonStatus` | `expected_instance` (never zero), `wait_for_store`; status = instance, `DaemonPhase` (`InstallPending` 1, `Installing` 2, `Retained` 3, `ControlReady` 4, `Recovery` 5: ready, on the reserved slot), then one `StoreSession` byte (`Unknown` 0, `NotOpen` 1, `Open` 2, `Quarantined` 3, `Uncertain` 4, `Stale` 5; only the byte 0 reads `Unknown`, and an answer without the byte or with a larger one is refused; [Daemon](../daemon/README.md#phases-and-hello)), then the `build` it runs, which the answer must carry | [`hello.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/hello.rs) |
 
 ### SDK values

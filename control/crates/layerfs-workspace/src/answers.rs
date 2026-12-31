@@ -59,8 +59,12 @@ pub fn committed(answer: &SdkValue) -> SdkValue {
     let made = take(answer, "commit");
     let merged = take(answer, "merged");
     let cut = answer.get_bool("lwwTruncated");
+    let total = answer
+        .get_int("overwrittenCount")
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or_default();
     let (overwritten, overwritten_count) =
-        layerfs_home::reply::values::shown(paths(&take(answer, "lww")), 0, cut);
+        layerfs_home::reply::values::shown(paths(&take(answer, "lww")), total, cut);
     let created = made.get_int("time").map_or(SdkValue::Null, |ms| {
         SdkValue::Text(layerfs_home::reply::time::iso(ms))
     });

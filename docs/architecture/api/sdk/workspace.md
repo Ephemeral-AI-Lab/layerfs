@@ -268,7 +268,7 @@ on macOS, each before any effect; a daemon that does not serve the
 `fuse-user` route refuses it `Unsupported` too. The worker frame carries
 `allow_other` only when true, and the daemon client then sends
 `Request::Attach { allow_other: true }` (flag bit 3). A daemon of an
-earlier build cannot read this build's control records at all (`LFSC\x04`):
+earlier build cannot read this build's control records at all (`LFSC\x05`):
 it answers the version refusal and mounts nothing. This CLI never sends them to one: a host mount uses a daemon
 of this build (below), and a Sandbox mount refuses `--allow-other` first.
 Nothing records it: the mount's options (`/proc/self/mountinfo`) show it.
@@ -563,7 +563,10 @@ The Workspace stays mounted.
 
 When the Branch moved since the mount the changes are merged first
 (`merged: true`; `overwritten` lists the paths a newer-write-wins rule
-decided, the first 20, then `overwritten_count`); `--force` commits over the
+decided, up to 20). When either the daemon or SDK cuts the list,
+`overwritten_count` gives the total before both limits, even with
+`--detail`. Complete lists have no count in the short form and a null
+count in the long form. `--force` commits over the
 moved head instead, and `displaced`, in both forms, is the head it replaced.
 Keep that id: the displaced Commit is no longer in this Branch's history, so
 the Branch's lists do not show it and `branch fork` from this Branch refuses it
@@ -619,7 +622,7 @@ Commit's time goes, not on every Commit. The short form is not traced.
 
 | Refusal | When |
 | --- | --- |
-| `Conflict` | a path conflicts, or the head is not `--expected`; nothing is committed. It carries `commit` (the head), `conflicts` (the first 20 paths) and `conflicts_count`. A conflicted merge is installed in the Workspace, which then follows the new head: the message says so and names both ways on, for example "the head moved and 2 file(s) conflict with this Workspace; nothing was committed. The Workspace now holds the merge with the new head (commit): the head's changes, and conflict markers in 2 of them. Fix those files and commit again, or unmount and mount again at the head to redo the change there". `detail.merged` is true then and `detail.markersWritten` counts the files given marker blocks (a binary, too-large, type or mode conflict keeps one side's version unmarked); `detail.markers` is true only for a Commit refused because marker blocks an earlier merge left remain ("1 file(s) still contain conflict markers from an earlier merge; nothing was committed. Remove every marker block and commit again, or unmount and mount again at the head to redo the change there"), when no merge ran |
+| `Conflict` | a path conflicts, or the head is not `--expected`; nothing is committed. It carries `commit` (the head), `conflicts` (up to 20 paths) and, for a shortened list, `conflicts_count` (all conflicting paths, including those omitted by the daemon). A file with several conflict kinds appears once in that path list. The detail keeps each kind that fits. The message and marker counts use the full result even if hunks or paths were omitted. A conflicted merge is installed in the Workspace, which then follows the new head: the message says so and names both ways on, for example "the head moved and 2 file(s) conflict with this Workspace; nothing was committed. The Workspace now holds the merge with the new head (commit): the head's changes, and conflict markers in 2 of them. Fix those files and commit again, or unmount and mount again at the head to redo the change there". `detail.merged` is true then and `detail.markersWritten` counts the files given marker blocks (a binary, too-large, type or mode conflict keeps one side's version unmarked); `detail.markers` is true only for a Commit refused because marker blocks an earlier merge left remain ("1 file(s) still contain conflict markers from an earlier merge; nothing was committed. Remove every marker block and commit again, or unmount and mount again at the head to redo the change there"), when no merge ran |
 | `InvalidInput` | an `--expected` prefix several Commits start with (`matches`) |
 | `Busy` | another control operation runs on the Workspace ([`workspace/registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs)); or, `--writeback`, a file open for writing was renamed or linked while the Commit wrote out cached data: nothing was published, commit again; or the head moved again during the Commit and changed a file this Commit changed too, one of whose versions is past the 1 MiB the publication lane merges and within the 8 MiB the merge before it merges, and whose first 8,000 bytes are text (`LaneText`, #1265): nothing was published, commit again and the merge before the lane decides it |
 | `Unknown` | Publication could not be confirmed. Look up the attempt ID. An absent result remains inconclusive. No subsequent Commit or unmount repairs this attempt. |
