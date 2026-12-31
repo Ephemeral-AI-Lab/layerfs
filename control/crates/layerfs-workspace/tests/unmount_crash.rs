@@ -22,7 +22,7 @@ use layerfs_protocol::daemon::{
 use layerfs_protocol::duplex;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::lifecycle::registry::{SandboxState, SANDBOXES};
-use layerfs_sandbox::record::unmount_guard::{begin_at, forceable, retryable};
+use layerfs_sandbox::record::unmount_guard::{begin_inner, forceable, retryable};
 use layerfs_sandbox::record::WorkspaceRecord;
 use layerfs_sandbox::route::daemon::channel::pool::{Controls, Dial};
 use layerfs_sandbox::route::machine::{Call, Host, Message};
@@ -504,7 +504,7 @@ fn seed_prior(home: &Path) -> PathBuf {
 /// ended before `finish`; the lease is released with the `Attempt`.
 fn seed_crash(home: &Path) -> PathBuf {
     let record = record_path(home);
-    let attempt = begin_at(record.clone(), MOUNT, true).unwrap();
+    let attempt = begin_inner(record.clone(), MOUNT, true, None).unwrap();
     assert_eq!(
         records::load(&record).unwrap().get_text("state"),
         Some("Unmounting")

@@ -565,14 +565,11 @@ pub fn begin(
         Some(state.controls.dial().instance),
     )
 }
-/// [`begin`] at the record file `path_record` (a Workspace's
-/// `workspace/<id>.unmount`), holding its lease and replacing the record it
-/// found with this attempt's `Unmounting` record.
-pub fn begin_at(path_record: PathBuf, path: &str, forced: bool) -> Result<Attempt, SdkRefusal> {
-    begin_inner(path_record, path, forced, None)
-}
-
-fn begin_inner(
+/// Like [`begin`], at the record file `path_record` (a Workspace's
+/// `workspace/<id>.unmount`): holds its lease and replaces the record it
+/// found with this attempt's `Unmounting` record. `instance` names the daemon
+/// instance revoking the Workspace, or `None` outside daemon revocation.
+pub fn begin_inner(
     path_record: PathBuf,
     path: &str,
     forced: bool,

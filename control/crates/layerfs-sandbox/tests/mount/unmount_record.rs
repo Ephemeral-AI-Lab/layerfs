@@ -4,7 +4,7 @@ use layerfs_history::WorkspaceId;
 use layerfs_protocol::daemon::{ControlCode, ControlRefusal, Request, WorkspaceToken};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::record::unmount_guard::{
-    admits, begin_at, cancel, find_in, finish, forceable, repeat, retryable,
+    admits, begin_inner, cancel, find_in, finish, forceable, repeat, retryable,
 };
 use layerfs_sandbox::{OperationCause, OperationFailure};
 use layerfs_store::data::project::record::discovery;
@@ -95,7 +95,7 @@ fn a_busy_force_keeps_the_record_it_replaced() {
     let file = record_file(&dir);
     let prior = completed();
     discovery::save(&file, prior.clone()).unwrap();
-    let attempt = begin_at(file.clone(), "/w", true).unwrap();
+    let attempt = begin_inner(file.clone(), "/w", true, None).unwrap();
     assert_eq!(
         discovery::load(&file).unwrap().get_text("state"),
         Some("Unmounting")
@@ -112,7 +112,7 @@ fn a_dirty_force_keeps_the_record_it_replaced() {
     let file = record_file(&dir);
     let prior = completed();
     discovery::save(&file, prior.clone()).unwrap();
-    let attempt = begin_at(file.clone(), "/w", true).unwrap();
+    let attempt = begin_inner(file.clone(), "/w", true, None).unwrap();
     finish(&attempt, "/w", &Err(refused("Dirty")), false).unwrap();
     assert_restored(&file, &prior);
     drop(attempt);
@@ -125,7 +125,7 @@ fn a_call_that_sent_nothing_keeps_the_record_it_replaced() {
     let file = record_file(&dir);
     let prior = completed();
     discovery::save(&file, prior.clone()).unwrap();
-    let attempt = begin_at(file.clone(), "/w", false).unwrap();
+    let attempt = begin_inner(file.clone(), "/w", false, None).unwrap();
     cancel(&attempt).unwrap();
     assert_restored(&file, &prior);
     drop(attempt);
@@ -136,7 +136,7 @@ fn a_call_that_sent_nothing_keeps_the_record_it_replaced() {
 fn a_first_attempt_that_does_not_run_leaves_no_record() {
     let dir = fixture("first");
     let file = record_file(&dir);
-    let attempt = begin_at(file.clone(), "/w", false).unwrap();
+    let attempt = begin_inner(file.clone(), "/w", false, None).unwrap();
     finish(&attempt, "/w", &Err(refused("Busy")), false).unwrap();
     assert!(!file.exists());
     assert!(!file.with_extension("unmount-lock").exists());
@@ -171,7 +171,7 @@ fn legacy_teardown_records_keep_their_original_stage() {
     for (stage, forceable_stage) in [("Detach", true), ("Join", false)] {
         let dir = fixture(&format!("stage-{stage}"));
         let file = record_file(&dir);
-        let attempt = begin_at(file.clone(), "/w", false).unwrap();
+        let attempt = begin_inner(file.clone(), "/w", false, None).unwrap();
         finish(&attempt, "/w", &Err(refusal_at(stage)), false).unwrap();
         let kept = discovery::load(&file).unwrap();
         assert_eq!(kept.get_text("stage"), Some(stage));
@@ -200,7 +200,7 @@ fn legacy_records_allow_only_a_retryable_detach() {
         }
         let dir = fixture(&format!("retry-{label}"));
         let file = record_file(&dir);
-        let attempt = begin_at(file.clone(), "/w", true).unwrap();
+        let attempt = begin_inner(file.clone(), "/w", true, None).unwrap();
         finish(&attempt, "/w", &Err(refusal), false).unwrap();
         let kept = discovery::load(&file).unwrap();
         assert_eq!(retryable(&kept), expected, "{label}: {kept:?}");
@@ -259,7 +259,7 @@ fn a_version_zero_record_is_answered_and_never_forced() {
 fn a_current_record_answers_every_version_zero_field() {
     let dir = fixture("version-one");
     let file = record_file(&dir);
-    let attempt = begin_at(file.clone(), "/w", false).unwrap();
+    let attempt = begin_inner(file.clone(), "/w", false, None).unwrap();
     finish(&attempt, "/w", &Err(refusal_at("Detach")), false).unwrap();
     let value = discovery::load(&file).unwrap();
     assert_eq!(value.get_int("v"), Some(1));
@@ -302,7 +302,7 @@ fn a_newer_record_is_rejected_before_replacement() {
     discovery::save(&file, SdkValue::Map(fields)).unwrap();
     let prior = std::fs::read(&file).unwrap();
     assert_eq!(find_in(&dir, "/w").unwrap_err().code, "Unknown");
-    assert!(begin_at(file.clone(), "/w", true).is_err());
+    assert!(begin_inner(file.clone(), "/w", true, None).is_err());
     assert_eq!(std::fs::read(&file).unwrap(), prior);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -331,14 +331,14 @@ fn a_refusal_before_any_effect_keeps_no_record() {
         assert_eq!(refusal.code, "Failed");
         let dir = fixture(&format!("before-{}", phase.replace(':', "-")));
         let file = record_file(&dir);
-        let attempt = begin_at(file.clone(), "/w", false).unwrap();
+        let attempt = begin_inner(file.clone(), "/w", false, None).unwrap();
         finish(&attempt, "/w", &Err(refusal.clone()), false).unwrap();
         assert!(!file.exists(), "{phase}");
         assert!(!file.with_extension("unmount-lock").exists(), "{phase}");
         drop(attempt);
         let prior = completed();
         discovery::save(&file, prior.clone()).unwrap();
-        let attempt = begin_at(file.clone(), "/w", true).unwrap();
+        let attempt = begin_inner(file.clone(), "/w", true, None).unwrap();
         finish(&attempt, "/w", &Err(refusal), false).unwrap();
         assert_restored(&file, &prior);
         drop(attempt);
@@ -351,7 +351,7 @@ fn repeat_preserves_unknown_and_held_during_cleanup_and_after_failure() {
     use layerfs_sandbox::record::unmount_guard::settled;
     let dir = fixture("pending-receipt");
     let file = record_file(&dir);
-    let attempt = begin_at(file.clone(), "/w", true).unwrap();
+    let attempt = begin_inner(file.clone(), "/w", true, None).unwrap();
     let receipt = SdkValue::map([
         ("kind", SdkValue::text("ForceUnmounted")),
         ("abort", SdkValue::text("Written")),
