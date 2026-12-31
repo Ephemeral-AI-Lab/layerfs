@@ -380,10 +380,8 @@ fn timed_out_helper_when_mount_remains_stays_retained_reaps_zombie_without_repla
                 let kernel = status.kernel.expect("kernel block");
                 assert!(kernel.mounted);
                 assert!(!kernel.detached);
-                let work = kernel.work.expect("mount work");
-                assert_eq!(work.loops_entered, 1);
-                assert_eq!(work.loops_exited, 0);
-                assert_eq!(work.loops_joined, 0);
+                let (_, exited, joined) = service.export_activity(token).unwrap();
+                assert!(!exited && !joined);
             }
             other => panic!("{other:?}"),
         }

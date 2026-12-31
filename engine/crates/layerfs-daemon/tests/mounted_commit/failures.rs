@@ -449,7 +449,7 @@ impl Fx {
 fn quiet(harness: &Harness, token: WorkspaceToken) {
     let mut last = None;
     until("connection quiescent", || {
-        let work = harness.status(token).kernel.unwrap().work.unwrap();
+        let work = harness.mount_work(token);
         let now = (work.active, work.completed);
         let settled = work.active == 0 && last == Some(now);
         last = Some(now);

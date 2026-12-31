@@ -267,9 +267,6 @@ fn matches_reply(request: &Request, reply: &Reply) -> bool {
         // A logical Close of an entry with no kernel connection is the same
         // terminal success (#538).
         (Request::DetachRevoked(token, _), Reply::Unmounted(closed, _)) => *token == *closed,
-        (Request::Locate(workspace), Reply::Located(status)) => {
-            *workspace == status.token.workspace
-        }
         _ => false,
     }
 }

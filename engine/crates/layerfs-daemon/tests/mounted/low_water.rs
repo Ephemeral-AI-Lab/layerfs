@@ -212,7 +212,7 @@ fn within(limit: Duration, mut condition: impl FnMut() -> bool) -> bool {
 fn quiet_within(harness: &Harness, token: WorkspaceToken, limit: Duration) -> bool {
     let mut last = None;
     within(limit, || {
-        let work = harness.status(token).kernel.unwrap().work.unwrap();
+        let work = harness.mount_work(token);
         let now = (work.active, work.completed);
         let settled = work.active == 0 && last == Some(now);
         last = Some(now);
@@ -223,13 +223,10 @@ fn quiet_within(harness: &Harness, token: WorkspaceToken, limit: Duration) -> bo
 /// kept anything retained or terminal.
 fn engine(fx: &Fx, token: WorkspaceToken, limit: Duration) -> (bool, Option<i64>, bool) {
     let quiet = quiet_within(&fx.harness, token, limit);
-    let status = fx.harness.status(token);
     (
         quiet,
         fx.harness.try_local(token).map(|local| local.revision),
-        status
-            .kernel
-            .and_then(|kernel| kernel.work)
+        crate::mounted::mount_work(&fx.harness.service, token)
             .is_some_and(|work| work.terminal == 0),
     )
 }

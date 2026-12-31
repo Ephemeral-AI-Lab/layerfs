@@ -85,7 +85,6 @@ pub(crate) fn held(token: WorkspaceToken, directory: String) -> WorkspaceStatus 
                 ..ready
             }),
             detached: false,
-            work: None,
         }),
         ..status()
     }

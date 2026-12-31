@@ -210,16 +210,9 @@ fn concurrent_remove_dir_all_of_a_hardlink_tree_keeps_the_mount_serving() {
     let removed = started.elapsed();
     let failures = std::mem::take(&mut *failures.lock().unwrap());
     until("connection quiescent", || {
-        harness
-            .status(ready.token)
-            .kernel
-            .unwrap()
-            .work
-            .unwrap()
-            .active
-            == 0
+        harness.mount_work(ready.token).active == 0
     });
-    let work = harness.status(token).kernel.unwrap().work.unwrap();
+    let work = harness.mount_work(token);
     let stopped = stopped_by(&harness, token);
     println!(
         "#1426 mounting={mounting:?} packages={PACKAGES} removers={REMOVERS} removed_in={removed:?} failures={} work={work:?} stopped={stopped:?} custody={:?}",
@@ -246,14 +239,7 @@ fn concurrent_remove_dir_all_of_a_hardlink_tree_keeps_the_mount_serving() {
         1
     );
     until("connection quiescent after check", || {
-        harness
-            .status(ready.token)
-            .kernel
-            .unwrap()
-            .work
-            .unwrap()
-            .active
-            == 0
+        harness.mount_work(ready.token).active == 0
     });
     harness.unmount(&ready);
     harness.stop();

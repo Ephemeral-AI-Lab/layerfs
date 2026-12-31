@@ -74,46 +74,17 @@ pub struct ReadyMount {
     /// Kernel identity and negotiation facts.
     pub receipt: MountReceipt,
 }
-/// Maintained mount request and loop counters; no scan and no syscall.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct MountWork {
-    /// Receive loops configured for this connection.
-    pub loops_configured: u16,
-    /// Loops that entered service.
-    pub loops_entered: u16,
-    /// Loops that have exited.
-    pub loops_exited: u16,
-    /// Loops known joined.
-    pub loops_joined: u16,
-    /// Requests executing on this mount's plain workers.
-    pub active: u32,
-    /// Requests that reached a disposition.
-    pub completed: u64,
-    /// Kernel frames served on this mount's receive workers.
-    pub served: u64,
-    /// Kernel frames answered inline with no engine or Store work.
-    pub inline: u64,
-    /// Kernel frames refused by declared policy.
-    pub refused: u64,
-    /// Kernel frames answered with a terminal error after receive stopped.
-    pub terminal: u64,
-    /// Bounded lookup-decrement ownership units, distinct from frames.
-    pub forget_units: u64,
-}
 /// Bounded mount block of a status observation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MountStatus {
-    /// The kernel mount is attached, its handshake complete and every
-    /// receive loop serving. False while unattached, while one Attach is in
-    /// flight and once a terminal unmount owns the mount; `ready` and
-    /// `detached` tell those apart.
+    /// A ready FUSE session is held or an attached NFS export has not
+    /// begun shutdown. FUSE takes its session before attempting detach.
+    /// Only `detached` confirms the result.
     pub mounted: bool,
     /// Original Ready receipt while a connection is owned.
     pub ready: Option<ReadyMount>,
     /// Kernel detach is known for the owned connection.
     pub detached: bool,
-    /// Maintained counters while a connection is owned.
-    pub work: Option<MountWork>,
 }
 fn put_receipt(out: &mut Writer, value: &MountReceipt) -> Result<(), ControlError> {
     put_route(out, value.route)?;
@@ -182,65 +153,13 @@ pub(crate) fn ready(input: &mut Reader<'_>) -> Result<ReadyMount, ControlError> 
     }
     Ok(value)
 }
-pub(crate) fn put_work(out: &mut Writer, value: &MountWork) -> Result<(), ControlError> {
-    for field in [
-        value.loops_configured,
-        value.loops_entered,
-        value.loops_exited,
-        value.loops_joined,
-    ] {
-        out.put(&field.to_be_bytes())?;
-    }
-    out.put(&value.active.to_be_bytes())?;
-    for field in [
-        value.completed,
-        value.served,
-        value.inline,
-        value.refused,
-        value.terminal,
-        value.forget_units,
-    ] {
-        out.put(&field.to_be_bytes())?;
-    }
-    Ok(())
-}
-pub(crate) fn work(input: &mut Reader<'_>) -> Result<MountWork, ControlError> {
-    Ok(MountWork {
-        loops_configured: u16::from_be_bytes(input.array()?),
-        loops_entered: u16::from_be_bytes(input.array()?),
-        loops_exited: u16::from_be_bytes(input.array()?),
-        loops_joined: u16::from_be_bytes(input.array()?),
-        active: u32::from_be_bytes(input.array()?),
-        completed: u64::from_be_bytes(input.array()?),
-        served: u64::from_be_bytes(input.array()?),
-        inline: u64::from_be_bytes(input.array()?),
-        refused: u64::from_be_bytes(input.array()?),
-        terminal: u64::from_be_bytes(input.array()?),
-        forget_units: u64::from_be_bytes(input.array()?),
-    })
-}
-fn put_optional_work(out: &mut Writer, value: &Option<MountWork>) -> Result<(), ControlError> {
-    out.byte(u8::from(value.is_some()))?;
-    match value {
-        Some(value) => put_work(out, value),
-        None => Ok(()),
-    }
-}
-fn optional_work(input: &mut Reader<'_>) -> Result<Option<MountWork>, ControlError> {
-    if boolean(input)? {
-        Ok(Some(work(input)?))
-    } else {
-        Ok(None)
-    }
-}
 pub(crate) fn put_mount(out: &mut Writer, value: &MountStatus) -> Result<(), ControlError> {
     out.byte(u8::from(value.mounted))?;
     out.byte(u8::from(value.ready.is_some()))?;
     if let Some(ready) = &value.ready {
         put_ready(out, ready)?;
     }
-    out.byte(u8::from(value.detached))?;
-    put_optional_work(out, &value.work)
+    out.byte(u8::from(value.detached))
 }
 pub(crate) fn mount(input: &mut Reader<'_>) -> Result<MountStatus, ControlError> {
     let mounted = boolean(input)?;
@@ -253,6 +172,5 @@ pub(crate) fn mount(input: &mut Reader<'_>) -> Result<MountStatus, ControlError>
         mounted,
         ready,
         detached: boolean(input)?,
-        work: optional_work(input)?,
     })
 }

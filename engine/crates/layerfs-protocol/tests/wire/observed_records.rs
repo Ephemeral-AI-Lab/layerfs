@@ -57,7 +57,6 @@ fn one_checked_scoped_layer_preserves_point_request_capacity() {
         Request::Status(token),
         Request::RevokeForUnmount(token),
         Request::attach(token),
-        Request::Locate(token.workspace),
     ] {
         let ordinary = Call {
             id: 1,
@@ -79,16 +78,11 @@ fn one_checked_scoped_layer_preserves_point_request_capacity() {
         expected.splice(14..14, [7; 32]);
         assert_eq!(bytes, expected);
         assert_eq!(bytes.len(), ordinary.len() + 33);
-        if !matches!(
-            observed.request.without_observation().unwrap(),
-            Request::Locate(_)
-        ) {
-            assert_eq!(
-                bytes.capacity(),
-                ordinary.capacity(),
-                "point control encoding allocation grew"
-            );
-        }
+        assert_eq!(
+            bytes.capacity(),
+            ordinary.capacity(),
+            "point control encoding allocation grew"
+        );
         assert_eq!(Call::decode(&bytes).unwrap(), observed);
         for end in 0..bytes.len() {
             assert!(Call::decode(&bytes[..end]).is_err());
@@ -107,6 +101,9 @@ fn one_checked_scoped_layer_preserves_point_request_capacity() {
         .unwrap(),
         old
     );
+    let mut retired = prefix(b"LFSC\x04", 10);
+    retired.extend_from_slice(&token.workspace.to_bytes());
+    assert_eq!(Call::decode(&retired).unwrap_err().0, "control operation");
 }
 #[test]
 fn observed_lifecycle_and_nesting_are_rejected_before_inner_decode() {

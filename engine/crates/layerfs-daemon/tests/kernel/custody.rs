@@ -46,7 +46,7 @@ fn kernel_forget_arrives_on_a_live_connection_with_its_exact_decrement() {
     let ready = h.mount(2);
     let token = ready.token;
     let root = Path::new(&ready.directory);
-    let work = || h.status(token).kernel.unwrap().work.unwrap();
+    let work = || h.mount_work(token);
     let quiet = || {
         let work = work();
         work.active == 0

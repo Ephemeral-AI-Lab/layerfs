@@ -106,7 +106,6 @@ fn broken_status(activity: Activity) -> WorkspaceStatus {
                 receipt,
             }),
             detached: false,
-            work: None,
         }),
     }
 }

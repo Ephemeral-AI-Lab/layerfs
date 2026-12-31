@@ -10,7 +10,7 @@ use super::super::{
 use super::kernel_detach::{abort_disposition, still_mounted_refusal};
 #[cfg(target_os = "linux")]
 use crate::store::BoundWorkspace;
-use crate::workspace::registry::Work;
+use crate::workspace::registry::{Detach, Work};
 #[cfg(target_os = "linux")]
 use layerfs_fuse::session::KernelSession;
 use layerfs_protocol::daemon::{CommitKnowledge, ControlCode, WorkspaceToken};
@@ -111,25 +111,13 @@ impl Service {
         let ticket = previous.checked_add(1).ok_or_else(|| {
             Failure::kernel(ControlCode::Failed, ADMISSION, "detach ticket exhausted")
         })?;
-        // A previously authorized dispatch can finish while the original
-        // detach is failing. Carry its result into this generation's retry.
-        let latest = |commit: &CommitKnowledge| match (commit, &value.published) {
-            (CommitKnowledge::Unknown, Some(done)) => {
-                CommitKnowledge::Published(Box::new(done.clone()))
-            }
-            _ => commit.clone(),
-        };
-        let commit = match &value.retirement {
-            Some(retired) if retired.staged.is_some() => {
-                latest(retired.staged.as_ref().expect("staged"))
-            }
-            Some(retired) if retired.retry.is_some() && value.kernel.mounted() => {
-                latest(retired.retry.as_ref().expect("retryable"))
-            }
-            Some(retired) => match &value.kernel {
+        let commit = match value.retirement.as_ref().map(|r| &r.detach) {
+            Some(Detach::Staged(commit)) => value.latest(commit),
+            Some(Detach::Retryable(commit)) if value.kernel.mounted() => value.latest(commit),
+            Some(_) => match &value.kernel {
                 // An interrupted logical release never owned a kernel mount.
                 Kernel::Unattached
-                    if retired.ticket == 0 && matches!(value.work, Work::Broken { .. }) =>
+                    if previous == 0 && matches!(value.work, Work::Broken { .. }) =>
                 {
                     value.closing_commit()
                 }
@@ -152,9 +140,8 @@ impl Service {
             None => fresh_commit(value)?,
         };
         let retired = value.revoke();
-        retired.retry = None;
         retired.ticket = ticket;
-        retired.staged = Some(commit);
+        retired.detach = Detach::Staged(commit);
         Ok(ticket)
     }
 
@@ -204,7 +191,7 @@ impl Service {
                     "terminal unmount already admitted",
                 )
             })?;
-            value.revoke().retry = None;
+            value.revoke();
             let workspace = value.workspace.clone();
             drop(entries);
             self.guard_custody(token, || {
@@ -243,7 +230,7 @@ impl Service {
                     unreachable!("detach owns this binding")
                 };
                 attached.session = Some(still_mounted.session);
-                value.retirement.as_mut().expect("revoked").retry = Some(commit);
+                value.retirement.as_mut().expect("revoked").detach = Detach::Retryable(commit);
                 return Err(still_mounted_refusal(detail));
             }
         };

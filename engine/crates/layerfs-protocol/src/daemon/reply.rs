@@ -96,10 +96,6 @@ impl Answer {
                 out.byte(10)?;
                 put_ready(&mut out, value)?;
             }
-            Reply::Located(value) => {
-                out.byte(11)?;
-                put_status(&mut out, value)?;
-            }
             Reply::ForceUnmounted(value) => {
                 out.byte(14)?;
                 put_forced(&mut out, value)?;
@@ -122,10 +118,9 @@ impl Answer {
         } else {
             None
         };
-        // 5, 6 and 17 belonged to replies removed in #1696; 16 belonged to
-        // Cleanup removed in #469; 13, 18 and 25 to 27 were the Status,
-        // Committed and Unmounted forms folded into tags 3, 2 and 4 (#469).
-        // Never use them again.
+        // Retired: 5, 6, 17 (#1696), Located (11), teardown (12, 15),
+        // Cleanup (16), and Status, Committed and Unmounted forms (13, 18,
+        // 25–27) folded into 3, 2 and 4.
         let reply = match tag {
             9 => Reply::SessionEnded,
             8 => Reply::Hello(crate::daemon::hello::status(&mut input)?),
@@ -151,8 +146,6 @@ impl Answer {
             24 => Reply::Drained(token(&mut input)?),
             7 => Reply::Refused(refusal(&mut input)?),
             10 => Reply::Ready(Box::new(ready(&mut input)?)),
-            11 => Reply::Located(Box::new(status(&mut input)?)),
-            // Tags 12 and 15 are retired. Never reinterpret an old teardown reply.
             14 => Reply::ForceUnmounted(Box::new(forced(&mut input)?)),
             _ => return Err(ControlError("control reply")),
         };
@@ -241,7 +234,6 @@ fn put_status(out: &mut Writer, value: &WorkspaceStatus) -> Result<(), ControlEr
     if let Some(cause) = &value.broken {
         out.blob(cause.as_bytes())?;
     }
-    // One optional mount block, the same for Status and Located.
     out.byte(u8::from(value.kernel.is_some()))?;
     match &value.kernel {
         Some(mount) => put_mount(out, mount),

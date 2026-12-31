@@ -95,7 +95,7 @@ fn main() {
                 Ok(Reply::Status(status)) => println!(
                     "STATUS mounted={:?} work={:?} dirty_inodes={:?} held={:?}",
                     status.kernel.as_ref().map(|k| k.mounted),
-                    status.kernel.as_ref().and_then(|k| k.work),
+                    service.export_activity(token),
                     status.local.as_ref().map(|l| l.dirty_inodes),
                     service.export_held(token)
                 ),

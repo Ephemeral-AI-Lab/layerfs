@@ -172,7 +172,7 @@ fn ready_mount_serves_the_complete_root_to_unregistered_access_then_drains() {
     let kernel = status.kernel.unwrap();
     assert!(kernel.mounted);
     assert_eq!(kernel.ready.as_ref(), Some(&ready));
-    let work = kernel.work.unwrap();
+    let work = h.mount_work(token);
     assert_eq!(
         (work.loops_configured, work.loops_entered, work.loops_exited),
         (LOOPS, LOOPS, 0)
@@ -201,7 +201,7 @@ fn ready_mount_serves_the_complete_root_to_unregistered_access_then_drains() {
     let backing = command(COMMAND, "cat", &f.directory.join("overlay.sqlite"));
     println!("BACKING_READ_BY_COMMAND status={:?}", backing.status.code());
 
-    let served = h.status(token).kernel.unwrap().work.unwrap();
+    let served = h.mount_work(token);
     // FLUSH, FSYNC and FSYNCDIR are refused once each with ENOSYS, beside
     // the two remaining refusals of `mutating::refusals`; symlink LINK now
     // succeeds and is proven separately. None is an inline reply.
@@ -249,10 +249,6 @@ fn ready_mount_serves_the_complete_root_to_unregistered_access_then_drains() {
             Err(Failure::Rejected(ControlCode::Missing, _))
         ));
     }
-    assert!(matches!(
-        h.service.execute_control(&Request::Locate(token.workspace)),
-        Err(Failure::Rejected(ControlCode::Missing, _))
-    ));
     // Indexed retirement and namespace deletion finish as bounded owner work.
     until("kernel ownership retired", || {
         h.engine(helper).namespaces == 1 && lookups(&h, helper) <= before

@@ -27,9 +27,7 @@ pub use forced::{AbortDisposition, CommitKnowledge, ForceUnmounted, ForcedCleanu
 pub use hello::{
     version_refusal, DaemonBuild, DaemonPhase, DaemonStatus, HelloRequest, StoreSession,
 };
-pub use mount::{
-    MountReceipt, MountStatus, MountWork, ReadyMount, MOUNT_DIRECTORY_LIMIT, WRITEBACK_CACHE,
-};
+pub use mount::{MountReceipt, MountStatus, ReadyMount, MOUNT_DIRECTORY_LIMIT, WRITEBACK_CACHE};
 pub use request::{checked_mount_name, checked_mount_target, MOUNT_NAME_LIMIT};
 pub use request::{
     Activity, Answer, BindTarget, Call, ControlCode, ControlRefusal, LocalObservation, MountPlace,

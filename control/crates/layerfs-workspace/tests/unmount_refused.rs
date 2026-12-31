@@ -88,7 +88,6 @@ fn status() -> WorkspaceStatus {
                 receipt,
             }),
             detached: false,
-            work: None,
         }),
     }
 }

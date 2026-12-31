@@ -37,11 +37,12 @@
 //! (`layerfs-fuse` `request/inline.rs`).
 #![cfg(target_os = "linux")]
 use crate::mounted;
+use crate::mounted::MountWork;
 use crate::reclaim::Reclaim;
 use crate::rig;
 use layerfs_daemon::OwnerClient;
 use layerfs_overlay::KernelMount;
-use layerfs_protocol::daemon::{MountWork, Reply, Request, WorkspaceToken};
+use layerfs_protocol::daemon::{Reply, Request, WorkspaceToken};
 use layerfs_vfs::Route;
 use mounted::{mount_entry, Harness};
 use rig::{root, stamp_tree, Rig};
@@ -176,7 +177,7 @@ fn seen(client: &OwnerClient) -> Seen {
     }
 }
 fn work(harness: &Harness, token: WorkspaceToken) -> MountWork {
-    harness.status(token).kernel.unwrap().work.unwrap()
+    harness.mount_work(token)
 }
 /// Two consecutive observations with nothing received or admitted and no
 /// request completed in between. A readiness wait before one attempt.
@@ -323,14 +324,10 @@ fn refused_at_the_service(reduced: Reduced) {
         stolen.owner_details
     );
 
-    // The kernel's own FORGET of the inode, delivered and disposed. Every
-    // Status and every count observation of the test is itself one owner
-    // job (`control/status.rs`, `|job_client: &layerfs_daemon::OwnerClient, job_route| job_client.state(job_route)`; `|job_client: &layerfs_daemon::OwnerClient, job_route| job_client.resources(job_route)`), so
-    // they are counted and subtracted.
-    let (mut requests, mut observations) = (0, 0);
+    // Session counters and the doctor's stopped cause do not submit owner jobs.
+    let mut requests = 0;
     before("the kernel's FORGET unit was delivered", RECLAIM, || {
         requests += 1;
-        observations += 1;
         reclaim.request();
         // The unit is counted before it takes a receive slot and its failure
         // is kept after: only the retained cause, published with the
@@ -339,23 +336,22 @@ fn refused_at_the_service(reduced: Reduced) {
         now.forget_units == 1 && now.active == 0 && stopped_by(h, token).is_some()
     });
     let refused = work(h, token);
+    // Count before the resource observation below submits its own job.
+    let submitted = client.diagnostics().unwrap().jobs.iter().sum::<u64>() - jobs;
     let after = seen(observed.overlay());
     let cause = stopped_by(h, token);
     println!("{name}: the doctor's row: stopped={cause:?}");
     checks.that(cause.is_some(), || {
         format!("{name}: the doctor's row does not say the mount stopped")
     });
-    // One Status call and one resource observation of this Workspace.
-    observations += 2;
-    let submitted = client.diagnostics().unwrap().jobs.iter().sum::<u64>() - jobs - observations;
     println!(
-        "{name}: reclaim_requests={requests} kernel work {staged:?} -> {refused:?} owner_jobs_since_staged={submitted} (beside the test's {observations} observations) engine_counts_equal_reduced={}",
+        "{name}: reclaim_requests={requests} kernel work {staged:?} -> {refused:?} owner_jobs_since_staged={submitted} engine_counts_equal_reduced={}",
         after == stolen
     );
     // Refused and retained: the unit is kept with its failure, uncompleted,
     // and its receive worker is free.
     checks.that(
-        (refused.forget_units, refused.active) == (1, 0)
+        (refused.forget_units, refused.active, refused.retained) == (1, 0, 1)
             && refused.terminal == 0
             && refused.completed == staged.completed
             && refused.served == staged.served + 1,

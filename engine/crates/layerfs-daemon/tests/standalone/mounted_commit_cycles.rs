@@ -122,7 +122,7 @@ fn eventually(mut condition: impl FnMut() -> bool) -> bool {
 fn quiet(rig: &Rig, token: WorkspaceToken) -> bool {
     let mut last = None;
     eventually(|| {
-        let work = rig.harness.status(token).kernel.unwrap().work.unwrap();
+        let work = rig.harness.mount_work(token);
         let now = (work.active, work.completed);
         let settled = work.active == 0 && last == Some(now);
         last = Some(now);
@@ -1068,12 +1068,6 @@ fn simultaneous_mounts_over_related_roots_are_isolated_and_a_stale_token_never_r
         ControlCode::Missing,
         "the unmounted Workspace's token",
     );
-    assert!(matches!(
-        rig.harness
-            .service
-            .execute_control(&Request::Locate(k.token.workspace)),
-        Err(Failure::Rejected(ControlCode::Missing, _))
-    ));
     // Its identity with a live namespace is not redirected to that namespace.
     for ready in [&a, &f, &d] {
         refused(

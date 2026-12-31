@@ -162,7 +162,6 @@ impl Service {
                 )
             }),
             Request::Drain(token) => self.drain_request(*token),
-            Request::Locate(workspace) => self.locate(*workspace),
         }
     }
     /// Binds one new Workspace of the Branch `intent` selects. A named bind

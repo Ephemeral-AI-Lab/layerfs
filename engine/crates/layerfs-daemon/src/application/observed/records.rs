@@ -375,8 +375,7 @@ impl Application {
         Some(read(opened))
     }
 }
-/// 16 to 19 and 21 named the Mount and Attach forms folded into 1 and 9
-/// (#469); never use them again.
+/// Retired codes include Locate (10) and older Mount and Attach forms (16–19, 21).
 fn operation_code(operation: &Request) -> u64 {
     match operation {
         Request::Mount { .. } => 1,
@@ -385,7 +384,6 @@ fn operation_code(operation: &Request) -> u64 {
         Request::Hello(_) => 7,
         Request::EndSession => 8,
         Request::Attach { .. } => 9,
-        Request::Locate(_) => 10,
         Request::DetachRevoked(_, _) => 29,
         Request::RevokeForUnmount(_) => 30,
         Request::ResumeRelease(_) => 32,

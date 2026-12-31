@@ -46,7 +46,7 @@ fn serving(rig: &Rig, a: &ReadyMount, what: &str) {
     assert!(status.broken.is_none(), "{what}: {:?}", status.broken);
     let kernel = status.kernel.unwrap();
     assert!(kernel.mounted, "{what}: {kernel:?}");
-    let work = kernel.work.unwrap();
+    let work = rig.harness.mount_work(a.token);
     assert_eq!(work.terminal, 0, "{what}: {work:?}");
 }
 /// The held process waits for its release, then runs `checks` in its cwd;

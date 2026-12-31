@@ -1,5 +1,5 @@
 //! Daemon roster selection and typed Workspace operations.
-use super::{super::jobs::OriginalInput, workspaces::CleanupTarget};
+use super::super::jobs::OriginalInput;
 use crate::{JobWork, OwnerClient, OwnerError, ServiceClass};
 use layerfs_overlay::Resources;
 use layerfs_vfs::Route;
@@ -64,13 +64,7 @@ impl OwnerClient {
         incarnation: [u8; 32],
     ) -> Result<bool, OwnerError> {
         if let Some(pool) = self.roster() {
-            return match pool.cleanup(namespace, incarnation)? {
-                CleanupTarget::Client(client) => {
-                    client.observe_cleanup(None, namespace, incarnation)
-                }
-                CleanupTarget::Gone => Ok(true),
-                CleanupTarget::Queued => Ok(false),
-            };
+            return pool.cleanup(namespace, incarnation);
         }
         // An owner without a roster serves the file itself: it is not gone.
         self.call_observed(route, ServiceClass::General, None, move |db, _| {

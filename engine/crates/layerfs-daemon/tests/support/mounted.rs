@@ -71,7 +71,47 @@ pub struct Harness {
     /// Dropped last, after the service and serving it outlives.
     _serial: Serial,
 }
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MountWork {
+    pub loops_configured: u16,
+    pub loops_entered: u16,
+    pub loops_exited: u16,
+    pub loops_joined: u16,
+    pub active: u32,
+    pub retained: usize,
+    pub completed: u64,
+    pub served: u64,
+    pub inline: u64,
+    pub refused: u64,
+    pub terminal: u64,
+    pub forget_units: u64,
+}
+
+pub fn mount_work(service: &Service, token: WorkspaceToken) -> Option<MountWork> {
+    let facts = service.observed_kernel(token).ok()??.facts();
+    let lane = facts.work.ok()?;
+    let loops = facts.loops?;
+    Some(MountWork {
+        loops_configured: loops.configured.try_into().unwrap(),
+        loops_entered: loops.entered.try_into().unwrap(),
+        loops_exited: loops.exited.try_into().unwrap(),
+        loops_joined: loops.joined.try_into().unwrap(),
+        active: lane.active.try_into().unwrap(),
+        retained: lane.retained,
+        completed: lane.completed,
+        served: facts.opcodes.served,
+        inline: facts.opcodes.inline,
+        refused: facts.opcodes.refused,
+        terminal: facts.opcodes.terminal,
+        forget_units: facts.opcodes.forget_units,
+    })
+}
+
 impl Harness {
+    pub fn mount_work(&self, token: WorkspaceToken) -> MountWork {
+        mount_work(&self.service, token).expect("serving FUSE session")
+    }
+
     pub fn new(store: Arc<Store>, directory: &Path, branch: BranchId) -> Self {
         Self::with_profile_command(
             store,
@@ -339,7 +379,6 @@ impl Harness {
         };
         assert_eq!(closed.token, ready.token);
         if let Some(receipt) = &done.kernel {
-            assert!(format!("{receipt:?}").contains("Drained"), "{receipt:?}");
             assert_eq!((receipt.work.active, receipt.work.retained), (0, 0));
         } else {
             assert_eq!(

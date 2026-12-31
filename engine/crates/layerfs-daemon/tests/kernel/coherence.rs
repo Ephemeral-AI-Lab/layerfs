@@ -138,8 +138,8 @@ fn shared_mapping_stores_are_published_and_never_change_size() {
     agree(&path, &content, "map, close, store, exit");
 
     quiet(&h, ready.token);
-    let work = h.status(ready.token).kernel.unwrap().work.unwrap();
-    assert_eq!(work.terminal, 0);
+    let work = h.mount_work(ready.token);
+    assert_eq!((work.retained, work.terminal), (0, 0));
     let receipt = unmounted(&h, &ready);
     let counts = opcodes(&receipt);
     let stores = mutating::counter(&receipt, "store_units");
@@ -355,8 +355,8 @@ fn removed_references_keep_exact_state_without_open_custody() {
 
     drop((reference, directory, replaced, alias, writer, fresh, old));
     quiet(&h, ready.token);
-    let work = h.status(ready.token).kernel.unwrap().work.unwrap();
-    assert_eq!(work.terminal, 0);
+    let work = h.mount_work(ready.token);
+    assert_eq!((work.retained, work.terminal), (0, 0));
     unmounted(&h, &ready);
     h.stop();
     f.cleanup();
@@ -436,10 +436,10 @@ fn a_lookup_racing_create_unlink_and_rename_never_binds_a_stale_inode() {
         empty.load(Ordering::Relaxed),
     );
     quiet(&h, ready.token);
-    let work = h.status(ready.token).kernel.unwrap().work.unwrap();
+    let work = h.mount_work(ready.token);
     println!("KERNEL_LOOKUP_RACE rounds={ROUNDS} found_missed_empty={observed:?} work={work:?}");
     assert!(observed.0 > 0, "the readers observed nothing");
-    assert_eq!(work.terminal, 0);
+    assert_eq!((work.retained, work.terminal), (0, 0));
     unmounted(&h, &ready);
     h.stop();
     f.cleanup();
@@ -569,8 +569,8 @@ fn size_never_shrinks_under_concurrent_append_and_refusals_stay_refused() {
     assert_eq!(fs::metadata(&path).unwrap().len(), (all.len() + 400) as u64);
 
     quiet(&h, ready.token);
-    let work = h.status(ready.token).kernel.unwrap().work.unwrap();
-    assert_eq!(work.terminal, 0);
+    let work = h.mount_work(ready.token);
+    assert_eq!((work.retained, work.terminal), (0, 0));
     let receipt = unmounted(&h, &ready);
     let counts = opcodes(&receipt);
     let count = |opcode: Opcode| counts[opcode as usize];
@@ -687,8 +687,8 @@ fn mutations_racing_the_status_probe_keep_normal_results_and_persist() {
         Activity::Idle,
         "control admission reopened"
     );
-    let work = status.kernel.unwrap().work.unwrap();
-    assert_eq!(work.terminal, 0);
+    let work = h.mount_work(token);
+    assert_eq!((work.retained, work.terminal), (0, 0));
     println!("KERNEL_PROBE_RACE probes={PROBES} records={records} work={work:?}");
     assert!(resident.try_wait().unwrap().is_none());
     resident.kill().unwrap();

@@ -130,10 +130,6 @@ impl Call {
                 out.byte(19)?;
                 put_token(&mut out, *token)?;
             }
-            Request::Locate(workspace) => {
-                out.byte(10)?;
-                out.put(&workspace.to_bytes())?;
-            }
             Request::DetachRevoked(token, ticket) => {
                 out.byte(29)?;
                 put_token(&mut out, *token)?;
@@ -182,10 +178,8 @@ impl Call {
         } else {
             tag
         };
-        // 5, 6 and 14 belonged to requests removed in #1696; 13 belonged to
-        // Cleanup removed in #469; 15 to 18 and 22 to 26 were the Mount,
-        // Attach and Commit forms folded into tags 1, 9 and 2 (#469). Never
-        // use them again.
+        // Retired: 5, 6, 14 (#1696), Locate (10), Cleanup (13), and the
+        // Mount, Attach and Commit forms (15–18, 22–26) folded into 1, 9 and 2.
         let request = match tag {
             8 => Request::EndSession,
             7 => Request::Hello(crate::daemon::hello::request(&mut input)?),
@@ -236,7 +230,6 @@ impl Call {
                 }
             }
             19 => Request::Drain(token(&mut input)?),
-            10 => Request::Locate(history(WorkspaceId::from_authority(input.array()?))?),
             29 => Request::DetachRevoked(token(&mut input)?, u64::from_be_bytes(input.array()?)),
             32 => Request::ResumeRelease(token(&mut input)?),
             31 => Request::ReleaseUnattached(token(&mut input)?),
@@ -463,8 +456,6 @@ pub enum Request {
     /// file open for writing, answered when they reached the overlay. A
     /// no-op for a Workspace mounted without writeback.
     Drain(WorkspaceToken),
-    /// Observe one incarnation by identity alone; settles no original unknown.
-    Locate(WorkspaceId),
     /// Explicitly resume a refused Store release after terminal detach.
     ResumeRelease(WorkspaceToken),
     /// Synchronously release an idle binding after a definite Attach refusal.
@@ -657,8 +648,6 @@ pub enum Reply {
     Refused(ControlRefusal),
     /// Mounted, handshake complete and every receive loop serving.
     Ready(Box<crate::daemon::mount::ReadyMount>),
-    /// Registry observation for Locate; never a replayed Mount or Attach.
-    Located(Box<WorkspaceStatus>),
     /// Forced terminal close acknowledged with its dispositions and cleanup state.
     ForceUnmounted(Box<crate::daemon::forced::ForceUnmounted>),
     /// The answer to a traced observation: the operation's own reply,

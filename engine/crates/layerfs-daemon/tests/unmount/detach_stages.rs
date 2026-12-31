@@ -6,6 +6,7 @@ use crate::holds;
 use crate::installed;
 use crate::mounted;
 use crate::store_gate::{Gate, Gated};
+use crate::support::{before, exited, quiet, reap, Checks, Mounted, WAIT};
 #[path = "../support/kernel/read_pressure.rs"]
 mod read_pressure;
 use layerfs_daemon::{
@@ -16,9 +17,9 @@ use layerfs_fuse::request::Opcode;
 use layerfs_history::HistoryCatalog;
 use layerfs_overlay::{KernelMount, KernelMountState, StoredCounts};
 use layerfs_persistence::SqliteHandles;
-use layerfs_protocol::daemon::{Activity, MountWork, ReadyMount, Reply, WorkspaceToken};
+use layerfs_protocol::daemon::{Activity, ReadyMount, Reply, WorkspaceToken};
 use layerfs_storage::{port::PackPersistence, ReservationBlocks, Storage};
-use mounted::{mount_entry, Harness, COMMAND};
+use mounted::{mount_entry, Harness, MountWork, COMMAND};
 use std::{
     fs::{self},
     io::{BufRead, BufReader, Write},
@@ -33,81 +34,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Every bounded readiness or completion observation of the tests.
-const WAIT: Duration = Duration::from_secs(5);
 /// Bounded indexed retirement after a complete drain.
 const LONG: Duration = Duration::from_secs(20);
-
-fn before(what: &str, wait: Duration, mut condition: impl FnMut() -> bool) {
-    let deadline = Instant::now() + wait;
-    while !condition() {
-        assert!(
-            Instant::now() < deadline,
-            "bounded observation expired: {what}"
-        );
-        thread::sleep(Duration::from_millis(2));
-    }
-}
-fn within(what: &str, condition: impl FnMut() -> bool) {
-    before(what, WAIT, condition)
-}
-/// Never leaves a kernel mount behind: if the test unwinds, one lazy
-/// umount(8) launched and reaped by the test detaches what is still there.
-struct Mounted(String);
-impl Drop for Mounted {
-    fn drop(&mut self) {
-        if mount_entry(&self.0).is_some() {
-            let done = Process::new("umount").arg("-l").arg(&self.0).output();
-            println!(
-                "FP-21 GUARD lazy umount of {} by the test: {:?}",
-                self.0,
-                done.map(|output| output.status)
-            );
-        }
-    }
-}
-/// Product expectations that did not hold, reported after every hold is
-/// returned and every mount is gone, so a deviation leaves its whole evidence.
-#[derive(Default)]
-struct Checks(Vec<String>);
-impl Checks {
-    fn that(&mut self, holds: bool, what: impl FnOnce() -> String) {
-        if !holds {
-            let what = what();
-            println!("FP-21 DEVIATION {what}");
-            self.0.push(what);
-        }
-    }
-    fn done(self, name: &str) {
-        assert!(
-            self.0.is_empty(),
-            "{name}: {} product expectations did not hold: {:#?}",
-            self.0.len(),
-            self.0
-        );
-    }
-}
 
 /// The engine's stored counts beside the open state it keeps in memory.
 type Rows = (StoredCounts, layerfs_overlay::OpenStateCounts);
 fn engine_rows(harness: &Harness, through: WorkspaceToken) -> Rows {
     let resources = harness.engine_resources(through);
     (resources.counts, resources.open)
-}
-fn work(harness: &Harness, token: WorkspaceToken) -> MountWork {
-    harness.status(token).kernel.unwrap().work.unwrap()
-}
-/// Two consecutive observations with nothing received or admitted and no
-/// request completed in between. A readiness wait before one attempt.
-fn quiet(harness: &Harness, token: WorkspaceToken) {
-    let mut last = None;
-    within("connection quiescent", || {
-        let now = work(harness, token);
-        let settled = now.active == 0 && last == Some(now.completed);
-        last = Some(now.completed);
-        thread::sleep(Duration::from_millis(10));
-        settled
-    });
 }
 /// One owner job of the test, attempted once after a bounded wait for a free
 /// slot of its class, and awaited within the same bound.
@@ -149,21 +83,6 @@ fn cleanup(client: &OwnerClient, token: WorkspaceToken) -> bool {
         .observe_cleanup(None, token.namespace, token.workspace.to_bytes())
         .unwrap_or_else(|error| panic!("{error:?}"))
 }
-/// Per-opcode frame counts out of a Debug-rendered drain receipt.
-fn opcodes(receipt: &str) -> Vec<u64> {
-    let key = "OpcodeWork { opcodes: [";
-    let at = receipt.find(key).unwrap_or_else(|| panic!("{receipt}")) + key.len();
-    let end = at + receipt[at..].find(']').unwrap();
-    receipt[at..end]
-        .split(", ")
-        .map(|count| count.parse().unwrap())
-        .collect()
-}
-
-// ------------------------------------------------------------ Close retained
-
-// ------------------------------------------- OPEN and READDIR in a provider
-
 const DIRECTORY: &str = "cold";
 const FILE: &str = "cold/held.bin";
 const NAMES: [&str; 3] = ["a.txt", "b.txt", "held.bin"];
@@ -220,17 +139,6 @@ struct Open(Arc<Gate>);
 impl Drop for Open {
     fn drop(&mut self) {
         self.0.release();
-    }
-}
-/// The child's exit status, or `None` if it has not exited within `wait`.
-fn exited(child: &mut Child, wait: Duration) -> Option<ExitStatus> {
-    let deadline = Instant::now() + wait;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Some(status),
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(2)),
-            _ => return None,
-        }
     }
 }
 /// One `CALLER` process. Killed and reaped, bounded, on drop.
@@ -300,10 +208,7 @@ impl Drop for Caller {
     fn drop(&mut self) {
         drop(self.input.take());
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            if exited(&mut child, Duration::from_secs(3)).is_none() {
-                println!("FP-21 GUARD caller {} is not reaped", child.id());
-            }
+            reap(&mut child, "caller");
         }
     }
 }
@@ -441,7 +346,7 @@ impl Staged {
         }
     }
     fn work(&self) -> MountWork {
-        work(&self.harness, self.ready.token)
+        self.harness.mount_work(self.ready.token)
     }
     fn caller(&mut self) -> &mut Caller {
         self.caller.as_mut().unwrap()
@@ -639,11 +544,10 @@ fn unmount_beside(held: Held) {
     let after = staged.work();
     assert_eq!(after.terminal, 0, "{after:?}");
 
-    // The same Unmount now completes, and the Workspace's rows retire.
+    // The request has finished. Unmount and check actual frame counts.
     let done = staged.harness.unmount(&staged.ready);
-    let receipt = format!("{:?}", done.kernel);
-    drop(done);
-    let frames = opcodes(&receipt);
+    let receipt = done.kernel.expect("drain receipt");
+    let frames = receipt.opcodes.opcodes;
     let count = |opcode: Opcode| frames[opcode as usize];
     println!(
         "{name}: Unmounted: receipt_opcodes(lookup={} open={} read={} release={} opendir={} readdir={} releasedir={})",
@@ -657,13 +561,13 @@ fn unmount_beside(held: Held) {
     );
     match held {
         Held::Open => {
-            assert_eq!(count(Opcode::Open), 1, "one OPEN in all: {receipt}");
-            assert_eq!(count(Opcode::Release), 1, "{receipt}");
+            assert_eq!(count(Opcode::Open), 1, "one OPEN in all: {receipt:?}");
+            assert_eq!(count(Opcode::Release), 1, "{receipt:?}");
             assert_eq!(count(Opcode::Opendir) + count(Opcode::Readdir), 0);
         }
         Held::Readdir => {
-            assert_eq!(count(Opcode::Opendir), 1, "one OPENDIR in all: {receipt}");
-            assert!(count(Opcode::Readdir) >= 1, "{receipt}");
+            assert_eq!(count(Opcode::Opendir), 1, "one OPENDIR in all: {receipt:?}");
+            assert!(count(Opcode::Readdir) >= 1, "{receipt:?}");
             assert_eq!(count(Opcode::Open) + count(Opcode::Read), 0);
         }
     }
@@ -673,22 +577,16 @@ fn unmount_beside(held: Held) {
     checks.done(&name);
 }
 
-/// FP-21, OPEN inside its Store read across detach attempts. The deciding
-/// visit has not run, so the engine holds nothing of the request; the
-/// kernel's busy answer while the caller is in `open` and the lane's count
-/// are what stand before `Revoke` and Close.
+/// FP-21, OPEN inside its Store read across status observations.
 #[test]
 fn fp21_unmount_beside_an_open_inside_its_store_read_retires_nothing_and_the_open_then_succeeds() {
     unmount_beside(Held::Open);
 }
 
-/// FP-21, READDIR inside the Store read of its window's inherited names,
-/// across detach attempts.
+/// FP-21, READDIR inside its Store read across status observations.
 #[test]
 fn fp21_unmount_beside_a_readdir_inside_its_store_read_retires_nothing_and_the_listing_is_exact() {
     unmount_beside(Held::Readdir);
 }
-
-// ------------------------------------------------- FORGET behind credits
 
 use layerfs_vfs::Route;

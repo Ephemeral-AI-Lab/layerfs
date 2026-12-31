@@ -135,7 +135,7 @@ fn write_append_and_truncate_are_exact_in_cache_and_daemon() {
     drop((truncated, file));
 
     quiet(&h, ready.token);
-    let work = h.status(ready.token).kernel.unwrap().work.unwrap();
+    let work = h.mount_work(ready.token);
     assert_eq!(work.terminal, 0);
     println!("KERNEL_WRITE work={work:?}");
     unmounted(&h, &ready);
@@ -407,7 +407,7 @@ fn namespace_mutations_are_visible_at_once_and_refusals_stay_refused() {
     assert_eq!(direct(&root.join("cmddir/in")), b"da");
 
     quiet(&h, ready.token);
-    let work = h.status(ready.token).kernel.unwrap().work.unwrap();
+    let work = h.mount_work(ready.token);
     assert_eq!(work.terminal, 0);
     println!("KERNEL_NAMES work={work:?}");
     unmounted(&h, &ready);

@@ -1,11 +1,11 @@
 //! Per-mount kernel serving configuration, and the exact owners an entry keeps.
 use super::super::kernel::KernelConfig;
 use layerfs_fuse::{
-    session::{KernelSession, SessionFacts, SessionObserver},
+    session::{KernelSession, SessionObserver},
     DispatchError, MountRequests,
 };
 use layerfs_overlay::KernelMount;
-use layerfs_protocol::daemon::{MountReceipt, MountWork, ReadyMount, WorkspaceToken};
+use layerfs_protocol::daemon::{MountReceipt, ReadyMount, WorkspaceToken};
 use layerfs_protocol::provision::daemon_setup::KernelRoute;
 use std::fmt;
 
@@ -49,29 +49,6 @@ impl Attached {
             session: Some(session),
             ready,
         }
-    }
-}
-fn narrow(value: usize) -> u32 {
-    u32::try_from(value).unwrap_or(u32::MAX)
-}
-pub(crate) fn work(facts: &SessionFacts) -> MountWork {
-    let lane = facts.work.unwrap_or_default();
-    let count = |value: usize| u16::try_from(value).unwrap_or(u16::MAX);
-    let (configured, entered, exited, joined) = facts.loops.map_or((0, 0, 0, 0), |loops| {
-        (loops.configured, loops.entered, loops.exited, loops.joined)
-    });
-    MountWork {
-        loops_configured: count(configured),
-        loops_entered: count(entered),
-        loops_exited: count(exited),
-        loops_joined: count(joined),
-        active: narrow(lane.active),
-        completed: lane.completed,
-        served: facts.opcodes.served,
-        inline: facts.opcodes.inline,
-        refused: facts.opcodes.refused,
-        terminal: facts.opcodes.terminal,
-        forget_units: facts.opcodes.forget_units,
     }
 }
 /// Built only from a serving session: negotiation and mount entry are present.

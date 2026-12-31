@@ -39,7 +39,7 @@ OPERATIONS = {
     7: "Hello",
     8: "EndSession",
     9: "Attach",
-    10: "Locate",
+    10: "Locate",  # retired, older traces only
     11: "ForceUnmount",
     12: "Observed",
     13: "Cleanup",

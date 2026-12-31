@@ -195,7 +195,7 @@ fn quiet(harness: &Harness, token: WorkspaceToken) -> bool {
 fn quiet_within(harness: &Harness, token: WorkspaceToken, limit: Duration) -> bool {
     let mut last = None;
     within(limit, || {
-        let work = harness.status(token).kernel.unwrap().work.unwrap();
+        let work = harness.mount_work(token);
         let now = (work.active, work.completed);
         let settled = work.active == 0 && last == Some(now);
         last = Some(now);
@@ -533,7 +533,7 @@ fn a_create_with_no_serial_range_under_a_held_store_writer_is_eagain_with_no_eff
                 .try_local(token)
                 .map(|local| (local.revision, local.dirty_inodes)),
             status.local.is_none(),
-            status.kernel.and_then(|kernel| kernel.work),
+            crate::mounted::mount_work(&fx.harness.service, token),
         )
     };
 

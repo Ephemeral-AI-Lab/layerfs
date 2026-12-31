@@ -196,8 +196,8 @@ fn workspace_control_over_the_nfs_route() {
         .reply
     {
         Reply::Status(status) => {
-            let block = status.kernel.unwrap();
-            assert!(block.work.unwrap().served > 10, "{block:?}");
+            assert!(status.kernel.unwrap().mounted);
+            assert!(service.export_activity(token).unwrap().0 > 10);
             assert!(status.local.unwrap().dirty_inodes > 0);
         }
         other => panic!("{other:?}"),

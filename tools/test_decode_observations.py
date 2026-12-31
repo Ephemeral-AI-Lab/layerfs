@@ -54,6 +54,7 @@ class DecoderTests(unittest.TestCase):
             4: "Unmount",
             5: "Fork",
             6: "History",
+            10: "Locate",
             11: "ForceUnmount",
             13: "Cleanup",
             14: "Branches",
@@ -71,6 +72,7 @@ class DecoderTests(unittest.TestCase):
         for code, expected in [
             (2, "Commit"),
             (5, "Fork"),
+            (10, "Locate"),
             (11, "ForceUnmount"),
             (13, "Cleanup"),
             (16, "MountNamed"),

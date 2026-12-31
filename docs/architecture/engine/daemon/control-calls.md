@@ -20,7 +20,7 @@ once on its connection's worker thread; a refusal is
 | `Attach` | Kernel mount over FUSE or NFS; an `Attach` with a `name` uses the Workspace's name as the mount home folder. `Attach { target: Some(path) }` (host mode `--path`) mounts on an explicit directory instead: `checked_mount_target` (absolute, no `.`/`..`, not `/`, at most `MOUNT_DIRECTORY_LIMIT` bytes) before send; the daemon refuses `Invalid` at `attach:target`, before any effect, a target that is missing, a symbolic link, not a directory, already a mount point (its device differs from its parent's), on 9p (Linux; WSL2 serves the Windows drives under `/mnt` with it, and fusermount3 mounts on none), not empty, or held by another Workspace of this daemon, adopts it under its canonical path (Ready's `directory`) and holds it (`Targets::reserve`: every filesystem check runs outside the daemon's target lock, which is held only to read or insert into the held set, so a target under a hung mount stalls only its own attach and a release never waits on I/O; two attaches that pass the checks meet at the insert, the second refused), until that Workspace's kernel is known detached or its binding goes (a retained or uncertain attach keeps it held); a binding that cannot take the hold refuses the attach before any kernel effect, and a poisoned registry answers `Poisoned`. Known gap, a documented follow-up: the mount-point check compares `st_dev` with the parent only, so a bind mount of the same filesystem is not detected; never creates it and never removes it at unmount or on a failed attach; a name it also carries plays no part in the path. `Attach { writeback: true }` negotiates the FUSE writeback cache; the NFS route, a daemon without FUSE serving and a kernel that does not offer it refuse `SdkRefused` `Unsupported` (detail `phase: attach:writeback`, `released`), after an unmount released the bind, since the caller sends none: with discard when no kernel connection or export ever served the binding (its overlay holds only its bind's marker-frontier whiteouts), so `released: false` then means only a failed close; without discard for one served before, kept with `released: false` when it has changes. `Attach { allow_other: true }` (a host mount's `--allow-other`, #1207) adds `allow_other` to the `fuse-user` route's `fusermount3` options; it is refused the same way at `attach:allow-other`, before any kernel effect, when the daemon's mounts are not `Mounting::User` or `/etc/fuse.conf` does not hold `user_allow_other` (read by `layerfs_os::share`; the message names the line and `share::ADD_USER_ALLOW_OTHER`, the commands that add it safely, #1227). Only a binding a plain Attach could still admit is released; any other (attached, busy or in custody) is refused as a second Attach is, with no effect | [`attach.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/fuse/attach.rs), [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs), [`kernel.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/kernel.rs), [`writeback.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/writeback.rs) |
 | `Drain` | A writeback Workspace: write out the kernel's dirty pages of every file open for writing, each opened by a name the kernel gave it ([FUSE](../kernel-routes/fuse.md#writeback-mounts)), answered `Drained(token)`; a refusal is at `drain`: `Busy` for a file it cannot reach, `Failed` for a failed `fsync` ([FUSE](../kernel-routes/fuse.md#writeback-mounts)). A Workspace served over NFS: the host's client writes back what it holds, the same flush a Commit starts with, on macOS in a helper that is ended after `HELPER_WAIT` (`flush_client`), refused `Failed` at `drain`; nothing while the Workspace is not `Idle`. Nothing for any other bound Workspace. The control route sends it before `Status`; the reserved recovery slot serves it as it serves `Status`. On a writeback mount it lasts as long as the kernel's write-out of the dirty bytes | [`writeback.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/writeback.rs), [`flush.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/flush.rs) |
 | `Commit` | A writeback Workspace drains first ([Commit](../commit/README.md)); capture, construct, merge or publish, install; after the answer, what the released reader left is handed to the [reclaim thread](../overlay/lifetimes.md#maintenance) | [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
-| `Status`, `Locate` | Observe; settle nothing | [`get.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/get.rs) |
+| `Status` | Observe; settle nothing | [`get.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/get.rs) |
 | `RevokeForUnmount`, `DetachRevoked` | Revoke the exact generation, then detach with its ticket. | [Unmount](#unmount) |
 | `ReleaseUnattached`, `ResumeRelease` | Release an idle binding or resume a refused cleanup after detach. | [Unmount](#unmount) |
 
@@ -112,8 +112,7 @@ moved meanwhile may be missing from it. Each page checks its own reads
 
 | Call | Reads | Settles |
 | --- | --- | --- |
-| `Status(token)` | Registry copy (binding, activity, last publication, `MountStatus` from maintained counters: no syscall, SQL job or kernel request) and one engine `observe_state()` job, which drains no queued maintenance (#679); `local` carries its base root and dirty counts | Nothing; a failed engine read leaves `local` absent and its cause in the daemon's observation records |
-| `Locate(workspace)` | Finds the token, then `Status` | Nothing |
+| `Status(token)` | Registry copy (binding, activity, last publication, `MountStatus` from the receipt and attachment state, without sampling request or loop counters) and one engine `observe_state()` job, which drains no queued maintenance (#679); `local` carries its base root and dirty counts | Nothing; a failed engine read leaves `local` absent and its cause in the daemon's observation records |
 
 Source: [`get.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/get.rs),
 [`kernel.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/kernel.rs).
@@ -186,8 +185,10 @@ Public unmount permanently destroys the Workspace and discards uncommitted edits
    remote publication.
 
 Only a staged ticket or confirmed retryable custody permits recovery after a
-lost detach reply. Both routes report `mounted: false` during teardown. Check the
-detached bit independently before treating a target as free. Unknown Commit knowledge alone never authorizes another detach.
+lost detach reply. FUSE takes its session during detach and restores it on
+confirmed refusal. NFS reports mounted until shutdown begins. Only
+`detached` confirms detach. Check activity and failure separately.
+Unknown Commit knowledge alone never authorizes another detach.
 Control compares the persisted witness before adding elapsed time to an
 abandoned call's diagnostics, including for old records without attempt IDs.
 It checks the witness, Workspace token and daemon instance again under
@@ -251,7 +252,8 @@ for the same completion before releasing the generation and its Store intent.
 
 FUSE and NFS return `Held` while a Commit or worker owns the pending Close.
 After kernel teardown, both routes close the binding and observe cleanup once.
-The receipt carries no counters. The FUSE drain counters stay in the
+Neither Status nor the unmount reply carries counters. Live FUSE work and NFS
+activity are observed in process. The FUSE drain counters stay in the
 in-process `Drained` receipt, and a traced call's FUSE observation carries
 them in its own sections: 24 the receive loops, 25 the requests (active,
 retained, completed), 26 the opcodes and 27 the abort. An NFS (`Exported`)

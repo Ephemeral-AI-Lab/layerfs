@@ -56,16 +56,13 @@ fn the_status_record_keeps_its_bytes_within_the_protocol_version() {
     let observed = [
         frozen(Reply::Status(Box::new(status(true)))),
         frozen(Reply::Status(Box::new(status(false)))),
-        // Located carries the same record under its own tag (11)
-        frozen(Reply::Located(Box::new(status(true)))),
     ];
     let expected = FROZEN.map(|(digest, len)| (digest.to_owned(), len));
     assert_eq!(observed, expected, "the Status record's layout moved");
 }
 
-/// Observed with a local observation, without one (an engine refusal), and
-/// Located, which shares the Status codec since #469.
-const FROZEN: [(&str, usize); 3] = [
+/// Status with and without a local observation.
+const FROZEN: [(&str, usize); 2] = [
     (
         "763fb5576ae5d40e6f57eb5b54b85be946fb1b39588cb79e02104aed5e6a3851",
         377,
@@ -73,9 +70,5 @@ const FROZEN: [(&str, usize); 3] = [
     (
         "43d4ef6ffe0bdcb2ce1318319bc97c080c8e500c9e2ae686d1fe73d11413612b",
         329,
-    ),
-    (
-        "f1c864835a65f1b19c3d093c1d017f26eaac28e40689d95e6860de8edea307c7",
-        377,
     ),
 ];

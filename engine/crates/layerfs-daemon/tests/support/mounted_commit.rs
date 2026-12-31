@@ -285,13 +285,7 @@ impl Rig {
     /// drain; returns the drain receipt text.
     pub fn unmount(&self, ready: &ReadyMount) -> String {
         until("connection quiescent", || {
-            let work = self
-                .harness
-                .status(ready.token)
-                .kernel
-                .unwrap()
-                .work
-                .unwrap();
+            let work = self.harness.mount_work(ready.token);
             work.active == 0
         });
         format!("{:?}", self.harness.unmount(ready).kernel)

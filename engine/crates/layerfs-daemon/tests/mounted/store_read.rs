@@ -20,6 +20,7 @@ use crate::reclaim::kept;
 #[allow(dead_code)]
 #[path = "../support/gate/store.rs"]
 mod store_gate;
+use crate::mounted::MountWork;
 use layerfs_daemon::{
     store::{Store, StoreReader},
     OwnerClient,
@@ -27,7 +28,7 @@ use layerfs_daemon::{
 use layerfs_overlay::{KernelMount, KernelMountState, StoredCounts};
 use layerfs_persistence::SqliteHandles;
 use layerfs_protocol::daemon::{
-    AbortDisposition, Activity, MountWork, ReadyMount, Reply, Request, WorkspaceToken,
+    AbortDisposition, Activity, ReadyMount, Reply, Request, WorkspaceToken,
 };
 use layerfs_protocol::sdk::{SdkCall, SdkValue};
 use layerfs_storage::{port::PackPersistence, ReservationBlocks, Storage};
@@ -288,7 +289,7 @@ fn cleanup(client: &OwnerClient, token: WorkspaceToken) -> bool {
 fn quiet(harness: &Harness, token: WorkspaceToken) {
     let mut last = None;
     within("connection quiescent", || {
-        let now = harness.status(token).kernel.unwrap().work.unwrap();
+        let now = harness.mount_work(token);
         let settled = now.active == 0 && last == Some(now.completed);
         last = Some(now.completed);
         thread::sleep(Duration::from_millis(10));
@@ -408,8 +409,7 @@ impl Staged {
         }
     }
     fn work(&self) -> MountWork {
-        let status = self.harness.status(self.ready.token);
-        status.kernel.unwrap().work.unwrap()
+        self.harness.mount_work(self.ready.token)
     }
     fn quiet(&self) {
         quiet(&self.harness, self.ready.token);

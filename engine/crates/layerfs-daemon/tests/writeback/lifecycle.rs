@@ -19,8 +19,7 @@ fn rig(label: &str) -> Rig {
 }
 fn quiet(rig: &Rig, ready: &ReadyMount) {
     until("connection quiescent", || {
-        let status = rig.harness.status(ready.token);
-        status.kernel.unwrap().work.unwrap().active == 0
+        rig.harness.mount_work(ready.token).active == 0
     });
 }
 

@@ -45,7 +45,7 @@
 //! Loops: section 8.1 said "Loops | 2" until 2026-10-10, when owner decision
 //! C-9 corrected it to the product's one receive loop per mount
 //! (`layerfs-fuse` `dispatch/types.rs`, `RECEIVE_SLOTS = 1`). The test asserts
-//! that the receipt, control Status and the process's own thread table agree
+//! that the receipt, the session observer and the process's own thread table agree
 //! on one. It counts every receive-loop thread of the process, so it is a
 //! binary of its own (#828): another test's mount would add to the count.
 #![cfg(target_os = "linux")]
@@ -407,12 +407,12 @@ fn fp2_the_ready_receipt_is_exactly_the_section_8_1_profile_with_every_forbidden
     assert_eq!(congestion, u64::from(receipt.congestion_threshold));
     assert!(receipt.abort_bound, "the abort control was bound at Attach");
 
-    // Loops: section 8.1's one, in the receipt, control Status and the
+    // Loops: section 8.1's one, in the receipt, the session observer and the
     // kernel's thread table.
     let status = rig.harness.status(ready.token);
     let kernel = status.kernel.unwrap();
     assert!(kernel.mounted);
-    let work = kernel.work.unwrap();
+    let work = rig.harness.mount_work(ready.token);
     let threads = loop_threads();
     println!(
         "FP-2 loops: declared receive workers; receipt.loops={} status(loops_configured={} loops_entered={}) receive-loop threads in /proc/self/task={threads}",
@@ -505,13 +505,7 @@ fn fp2_the_kernel_sends_the_requests_of_a_connection_without_four_forbidden_capa
     drop(file);
     assert_eq!(fs::read(&path).unwrap(), b"xxxxx");
 
-    let work = rig
-        .harness
-        .status(ready.token)
-        .kernel
-        .unwrap()
-        .work
-        .unwrap();
+    let work = rig.harness.mount_work(ready.token);
     assert_eq!(work.terminal, 0);
     let receipt = rig.unmount(&ready);
     let counts = opcodes(&receipt);

@@ -154,7 +154,6 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
             allow_other: true,
         },
         Request::Drain(token),
-        Request::Locate(token.workspace),
     ];
     for (index, request) in commands.into_iter().enumerate() {
         let call = Call {
@@ -424,19 +423,6 @@ fn duplex_replies(binding: &BranchSnapshot, token: WorkspaceToken) -> Vec<Reply>
             abort_bound: true,
         },
     };
-    let work = MountWork {
-        loops_configured: 2,
-        loops_entered: 2,
-        loops_exited: 1,
-        loops_joined: 0,
-        active: 2,
-        completed: u64::MAX,
-        served: 12,
-        inline: 5,
-        refused: 6,
-        terminal: 7,
-        forget_units: 9,
-    };
     let status = |activity, kernel| WorkspaceStatus {
         token,
         binding: binding.clone(),
@@ -446,11 +432,10 @@ fn duplex_replies(binding: &BranchSnapshot, token: WorkspaceToken) -> Vec<Reply>
         broken: None,
         kernel,
     };
-    let kernel = |mounted, ready, detached, work| MountStatus {
+    let kernel = |mounted, ready, detached| MountStatus {
         mounted,
         ready,
         detached,
-        work,
     };
     vec![
         Reply::Ready(Box::new(ready.clone())),
@@ -462,16 +447,16 @@ fn duplex_replies(binding: &BranchSnapshot, token: WorkspaceToken) -> Vec<Reply>
         })),
         Reply::Status(Box::new(status(
             Activity::Attaching,
-            Some(kernel(false, None, false, None)),
+            Some(kernel(false, None, false)),
         ))),
         Reply::Status(Box::new(status(
             Activity::Idle,
-            Some(kernel(true, Some(ready.clone()), false, Some(work))),
+            Some(kernel(true, Some(ready.clone()), false)),
         ))),
-        Reply::Located(Box::new(status(Activity::Idle, None))),
-        Reply::Located(Box::new(status(
+        Reply::Status(Box::new(status(Activity::Idle, None))),
+        Reply::Status(Box::new(status(
             Activity::Closing,
-            Some(kernel(false, Some(ready), true, Some(work))),
+            Some(kernel(false, Some(ready), true)),
         ))),
     ]
 }
@@ -503,7 +488,6 @@ fn duplex_block_is_additive_and_bounded_fields_are_refused_before_send() {
         mounted: false,
         ready: None,
         detached: false,
-        work: None,
     });
     let additive = Answer {
         id: 9,
@@ -515,8 +499,8 @@ fn duplex_block_is_additive_and_bounded_fields_are_refused_before_send() {
     // without one is not a decodable prefix of the record with one.
     // Five magic bytes and the eight-byte correlation precede the reply tag.
     let tag = 13;
-    // Stale peers cannot reinterpret either retired reply as a live result.
-    for retired in [12, 13, 15] {
+    // Stale peers cannot reinterpret a retired reply as a live result.
+    for retired in [11, 12, 13, 15] {
         let mut old = original.clone();
         old[tag] = retired;
         assert_eq!(Answer::decode(&old).unwrap_err().0, "control reply");

@@ -16,13 +16,12 @@ use layerfs_history::{
 use layerfs_home::{disk::paths, secret::keys};
 use layerfs_protocol::daemon::{
     Activity, Answer, Call as ControlCall, ControlCode, ControlRefusal, DaemonPhase, DaemonStatus,
-    MountReceipt, MountStatus, MountWork, ReadyMount, Reply, Request, WorkspaceStatus,
-    WorkspaceToken,
+    MountReceipt, MountStatus, ReadyMount, Reply, Request, WorkspaceStatus, WorkspaceToken,
 };
 use layerfs_protocol::duplex;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::lifecycle::registry::{SandboxState, SANDBOXES};
-use layerfs_sandbox::record::unmount_guard::{begin_at, forceable, retryable};
+use layerfs_sandbox::record::unmount_guard::{begin_inner, forceable, retryable};
 use layerfs_sandbox::record::WorkspaceRecord;
 use layerfs_sandbox::route::daemon::channel::pool::{Controls, Dial};
 use layerfs_sandbox::route::machine::{Call, Host, Message};
@@ -148,7 +147,6 @@ fn ready() -> MountStatus {
             receipt: receipt(),
         }),
         detached: false,
-        work: None,
     }
 }
 
@@ -157,7 +155,6 @@ fn unattached() -> MountStatus {
         mounted: false,
         ready: None,
         detached: false,
-        work: None,
     }
 }
 
@@ -168,7 +165,6 @@ fn stopped() -> MountStatus {
         mounted: true,
         ready: ready().ready,
         detached: false,
-        work: Some(MountWork::default()),
     }
 }
 
@@ -496,7 +492,7 @@ fn seed_prior(home: &Path) -> PathBuf {
 /// ended before `finish`; the lease is released with the `Attempt`.
 fn seed_crash(home: &Path) -> PathBuf {
     let record = record_path(home);
-    let attempt = begin_at(record.clone(), MOUNT, true).unwrap();
+    let attempt = begin_inner(record.clone(), MOUNT, true, None).unwrap();
     assert_eq!(
         records::load(&record).unwrap().get_text("state"),
         Some("Unmounting")
@@ -728,14 +724,13 @@ fn a_stopped_mount_is_broken_failed_with_the_discarding_force_fix() {
         Some("ready")
     );
 
-    // An NFS export (the `Nfs` route) keeps serving with a work record:
+    // An NFS export (the `Nfs` route) keeps serving after attachment:
     // it is never read as a stopped mount, and `LocalFailure` keeps its fix.
     let mut nfs_ready = ready();
     if let Some(ready) = nfs_ready.ready.as_mut() {
         ready.receipt.route = layerfs_protocol::provision::daemon_setup::KernelRoute::Nfs;
         ready.receipt.abi_minor = 0;
     }
-    nfs_ready.work = Some(MountWork::default());
     let nfs_idle = values::status(&status(Some(nfs_ready.clone())), None);
     assert_eq!(nfs_idle.get("broken"), Some(&SdkValue::Bool(false)));
     assert_eq!(
@@ -979,7 +974,6 @@ fn exact_id_repeats_pending_receipt_through_name_reuse_until_cleanup_is_proven()
     assert!(file.exists());
     assert_eq!(by_id().unwrap(), first);
     assert!(live.exists());
-    unmount_guard::check_in(&state.directory, MOUNT).unwrap();
     unmount_guard::check(&state, MOUNT).unwrap();
     assert!(unmount_guard::find_in(&state.directory, MOUNT)
         .unwrap()
@@ -994,11 +988,13 @@ fn exact_id_repeats_pending_receipt_through_name_reuse_until_cleanup_is_proven()
     unmount_guard::prune(&state).unwrap();
     assert!(!file.exists());
     // A delayed missing reply must not recreate the pruned generation's lock.
-    unmount_guard::terminalize_missing(
+    unmount_guard::recover_terminal(
         &state,
         MOUNT,
         token(),
         std::time::Instant::now() + Duration::from_secs(1),
+        None,
+        None,
     )
     .unwrap();
     assert!(!file.with_extension("unmount-lock").exists());

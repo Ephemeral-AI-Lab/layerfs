@@ -512,12 +512,7 @@ impl Scene {
 
         let (service, token) = (self.service(), self.token);
         eventually(WAIT, "the connection is quiet", move || {
-            matches!(
-                service.execute_control(&Request::Status(token)),
-                Ok(done) if matches!(&done.reply, Reply::Status(status)
-                    if status.kernel.as_ref().and_then(|kernel| kernel.work)
-                        .is_some_and(|work| work.active == 0))
-            )
+            crate::mounted::mount_work(&service, token).is_some_and(|work| work.active == 0)
         })?;
         let (service, token) = (self.service(), self.token);
         let (unmounted, receipt) = bounded(2 * WAIT, move || match service.unmount(token) {

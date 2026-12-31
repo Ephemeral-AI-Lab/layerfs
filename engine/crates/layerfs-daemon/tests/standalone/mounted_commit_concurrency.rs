@@ -57,6 +57,7 @@ mod mounted;
 #[allow(dead_code)]
 #[path = "../support/mounted_commit.rs"]
 mod rig;
+use crate::mounted::MountWork;
 use history_gate::{Hold, Point};
 use layerfs_daemon::{
     store::{Store, StoreReader},
@@ -66,7 +67,7 @@ use layerfs_daemon::{
 use layerfs_history::{CommitOutcome, CommitRecord};
 use layerfs_persistence::SqliteHandles;
 use layerfs_protocol::daemon::{
-    Activity, MountWork, ReadyMount, Reply, Request, WorkspaceStatus, WorkspaceToken,
+    Activity, ReadyMount, Reply, Request, WorkspaceStatus, WorkspaceToken,
 };
 use layerfs_storage::{ReservationBlocks, Storage};
 use layerfs_vfs::Route;
@@ -420,7 +421,7 @@ fn engine(owner: &OwnerClient, route: Route) -> Option<(bool, [u8; 32])> {
     Some((done.captured.is_some(), done.base_root))
 }
 fn work(rig: &Rig, token: WorkspaceToken) -> MountWork {
-    rig.harness.status(token).kernel.unwrap().work.unwrap()
+    rig.harness.mount_work(token)
 }
 fn completed(before: &OwnerWork, after: &OwnerWork) -> [u64; 3] {
     std::array::from_fn(|class| after.jobs[class] - before.jobs[class])
@@ -679,7 +680,7 @@ fn r6_1_twenty_four_processes_read_and_write_through_three_commits() {
         let (current, peaks) = (current.clone(), peaks.clone());
         Sampler::start(Duration::from_millis(2), move || {
             let commit = current.load(Ordering::SeqCst);
-            let Some(now) = status(&service, token).and_then(|status| status.kernel?.work) else {
+            let Some(now) = crate::mounted::mount_work(&service, token) else {
                 return;
             };
             // Counted for a Commit only if it was still the current one
@@ -1361,7 +1362,7 @@ fn r6_6_finite_arrivals_on_two_workspaces_both_finish() {
         let service = rig.harness.service.clone();
         let (token_a, token_b, together) = (a.token, b.token, together.clone());
         Sampler::start(Duration::from_millis(1), move || {
-            let count = |token| Some(status(&service, token)?.kernel?.work?.completed);
+            let count = |token| Some(crate::mounted::mount_work(&service, token)?.completed);
             let (Some(a), Some(b)) = (count(token_a), count(token_b)) else {
                 return;
             };
@@ -1621,7 +1622,7 @@ fn readers_on_two_workspaces_read_exact_bytes_while_one_is_written() {
         let service = rig.harness.service.clone();
         let (token_a, token_b, together) = (a.token, b.token, together.clone());
         Sampler::start(Duration::from_millis(1), move || {
-            let count = |token| Some(status(&service, token)?.kernel?.work?.completed);
+            let count = |token| Some(crate::mounted::mount_work(&service, token)?.completed);
             let (Some(a), Some(b)) = (count(token_a), count(token_b)) else {
                 return;
             };

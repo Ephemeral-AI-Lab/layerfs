@@ -818,11 +818,7 @@ fn stopped(
     when: &str,
     error: &dyn std::fmt::Display,
 ) -> ! {
-    let work = rig
-        .harness
-        .status(ready.token)
-        .kernel
-        .and_then(|kernel| kernel.work);
+    let work = crate::mounted::mount_work(&rig.harness.service, ready.token);
     println!("MOUNT STOPPED {when}: {error}");
     println!("MOUNT STOPPED work={work:?}");
     if let Some(mut writer) = writer {

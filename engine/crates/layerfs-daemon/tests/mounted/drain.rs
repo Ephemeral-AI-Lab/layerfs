@@ -18,11 +18,12 @@
 #[path = "../support/kernel/holds.rs"]
 mod holds;
 use crate::mounted;
+use crate::mounted::MountWork;
 use crate::reclaim::Reclaim;
 use crate::rig;
 use layerfs_fuse::request::Opcode;
 use layerfs_overlay::StoredCounts;
-use layerfs_protocol::daemon::{MountWork, Reply, WorkspaceToken};
+use layerfs_protocol::daemon::{Reply, WorkspaceToken};
 use layerfs_store_service::OwnerClient;
 use mounted::mount_entry;
 use nix::libc;
@@ -102,7 +103,7 @@ impl Drop for Mounted {
 }
 
 fn work(rig: &Rig, token: WorkspaceToken) -> MountWork {
-    rig.harness.status(token).kernel.unwrap().work.unwrap()
+    rig.harness.mount_work(token)
 }
 /// Two consecutive observations with nothing received or admitted and no
 /// request completed in between.

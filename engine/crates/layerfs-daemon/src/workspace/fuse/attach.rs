@@ -8,7 +8,7 @@ use super::{
     },
     dispatcher::{ready, Attached, KernelServing},
 };
-use crate::workspace::registry::Work;
+use crate::workspace::registry::{Detach, Work};
 use layerfs_fuse::{
     attributes::Identity,
     mount::Mounting,
@@ -116,7 +116,7 @@ impl Service {
             Err(Stop::Mounted(session, detail)) => {
                 let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
                 let value = bound_mut(&mut entries, token)?;
-                value.revoke().retry = Some(CommitKnowledge::Absent);
+                value.revoke().detach = Detach::Retryable(CommitKnowledge::Absent);
                 value.kernel = Kernel::Ready(Box::new(Attached::new(*session, None)));
                 Err(Failure::Kernel(Box::new(KernelFailure {
                     code: ControlCode::Unknown,

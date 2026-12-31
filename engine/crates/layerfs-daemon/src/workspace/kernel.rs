@@ -278,7 +278,6 @@ impl super::registry::Binding {
             mounted: false,
             ready: None,
             detached: false,
-            work: None,
         };
         if self.attaching() {
             return plain;
@@ -287,15 +286,11 @@ impl super::registry::Binding {
             Kernel::Unattached => plain,
             Kernel::Exported(exported) => super::nfs::export::block(exported),
             #[cfg(target_os = "linux")]
-            Kernel::Ready(attached) => {
-                let facts = attached.observer.facts();
-                MountStatus {
-                    mounted: attached.ready.is_some() && attached.session.is_some(),
-                    ready: attached.ready.clone(),
-                    detached: facts.detached,
-                    work: Some(super::fuse::dispatcher::work(&facts)),
-                }
-            }
+            Kernel::Ready(attached) => MountStatus {
+                mounted: attached.ready.is_some() && attached.session.is_some(),
+                ready: attached.ready.clone(),
+                detached: attached.observer.is_detached(),
+            },
         }
     }
 }

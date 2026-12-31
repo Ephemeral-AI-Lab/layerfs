@@ -586,12 +586,7 @@ fn reserved_slot_revokes_and_detaches_with_all_32_connections_held() {
 #[cfg(target_os = "linux")]
 #[test]
 fn reserved_slot_detaches_live_fuse_with_all_32_connections_held() {
-    // The daemon closes the /dev/fuse it finds to every other user, so never the machine's.
-    let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap();
-    let own = mounts
-        .lines()
-        .any(|line| line.split(' ').nth(4) == Some("/dev/fuse"));
-    if !own || !nix::unistd::Uid::effective().is_root() {
+    if !nix::unistd::Uid::effective().is_root() || !host::private_fuse() {
         eprintln!("NOT_RUN: needs root and a /dev/fuse of its own: `run_tests.py default --mount`");
         return;
     }

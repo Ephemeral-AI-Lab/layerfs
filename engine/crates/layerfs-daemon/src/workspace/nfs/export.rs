@@ -43,12 +43,12 @@ use super::{
     },
     helper::{export_path, listed, mounted_under, Address, Helpers, Ran},
 };
-use crate::workspace::registry::Work;
+use crate::workspace::registry::{Detach, Work};
 use layerfs_nfs::{ExportConfig, Server};
 use layerfs_overlay::KernelMount;
 use layerfs_protocol::daemon::{
-    AbortDisposition, CommitKnowledge, ControlCode, MountReceipt, MountStatus, MountWork,
-    ReadyMount, Reply, WorkspaceToken, MOUNT_DIRECTORY_LIMIT,
+    AbortDisposition, CommitKnowledge, ControlCode, MountReceipt, MountStatus, ReadyMount, Reply,
+    WorkspaceToken, MOUNT_DIRECTORY_LIMIT,
 };
 use layerfs_protocol::provision::daemon_setup::KernelRoute;
 use layerfs_store_service::store::BoundWorkspace;
@@ -275,23 +275,6 @@ impl ExportServing {
         }
     }
 }
-/// The maintained counters of a serving export.
-pub(super) fn work(server: &Server) -> MountWork {
-    let served = server.counters().iter().map(|count| count.calls).sum();
-    MountWork {
-        loops_configured: 1,
-        loops_entered: 1,
-        loops_exited: u16::from(server.exited()),
-        loops_joined: u16::from(server.joined()),
-        active: 0,
-        completed: served,
-        served,
-        inline: 0,
-        refused: 0,
-        terminal: 0,
-        forget_units: server.collected(),
-    }
-}
 /// Only a confirmed detach starts shutdown. The accept thread may still be waking.
 pub(crate) fn block(exported: &Exported) -> MountStatus {
     let draining = exported.server.stopping();
@@ -299,7 +282,6 @@ pub(crate) fn block(exported: &Exported) -> MountStatus {
         mounted: !draining,
         ready: Some(exported.ready.clone()),
         detached: draining,
-        work: Some(work(&exported.server)),
     }
 }
 fn receipt(token: WorkspaceToken, directory: String, mount: KernelMount, port: u16) -> ReadyMount {
@@ -668,7 +650,7 @@ impl Service {
                 ));
             };
             let exported = exported.clone();
-            value.revoke().retry = None;
+            value.revoke();
             (value.workspace.clone(), exported, commit)
         };
         self.guard_custody(token, || {
@@ -713,7 +695,7 @@ impl Service {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(value) = bound_mut(&mut entries, token) {
             if let Some(retired) = value.retirement.as_mut().filter(|_| retry) {
-                retired.retry = Some(commit);
+                retired.detach = Detach::Retryable(commit);
             }
             value.enter(Work::Broken { local: false });
             value.epoch = value.epoch.saturating_add(1);
