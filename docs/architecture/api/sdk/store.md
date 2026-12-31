@@ -1,6 +1,6 @@
 # store family
 
-> **Status:** Current architecture guide for LayerFS 2.0.1; maintained with the source.
+> **Status:** Current architecture guide for LayerFS 2.0.2; maintained with the source.
 
 The `store` calls: list and read Stores, create a sqlite Store, connect a PostgreSQL database as a Store with its login, attach machines to it, move, remove, compact, upgrade and check a Store, within the [SDK](README.md). `store.doctor` is one of [the doctors](../../control/doctor/README.md).
 
