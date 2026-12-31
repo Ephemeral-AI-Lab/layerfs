@@ -990,7 +990,6 @@ fn exact_id_repeats_pending_receipt_through_name_reuse_until_cleanup_is_proven()
     assert!(file.exists());
     assert_eq!(by_id().unwrap(), first);
     assert!(live.exists());
-    unmount_guard::check_in(&state.directory, MOUNT).unwrap();
     unmount_guard::check(&state, MOUNT).unwrap();
     assert!(unmount_guard::find_in(&state.directory, MOUNT)
         .unwrap()
@@ -1005,11 +1004,13 @@ fn exact_id_repeats_pending_receipt_through_name_reuse_until_cleanup_is_proven()
     unmount_guard::prune(&state).unwrap();
     assert!(!file.exists());
     // A delayed missing reply must not recreate the pruned generation's lock.
-    unmount_guard::terminalize_missing(
+    unmount_guard::recover_terminal(
         &state,
         MOUNT,
         token(),
         std::time::Instant::now() + Duration::from_secs(1),
+        None,
+        None,
     )
     .unwrap();
     assert!(!file.with_extension("unmount-lock").exists());
