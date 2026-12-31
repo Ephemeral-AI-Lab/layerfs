@@ -76,7 +76,7 @@ pub fn forget_daemon(directory: &std::path::Path, store: &str) -> Result<(), Sdk
 /// ended the daemon this process reached and started another: a state of the
 /// earlier one says nothing of what runs, so it is forgotten and the caller
 /// reopens the daemon from its records.
-fn known(key: &DaemonKey) -> Result<Option<Arc<SandboxState>>, SdkRefusal> {
+pub(super) fn known(key: &DaemonKey) -> Result<Option<Arc<SandboxState>>, SdkRefusal> {
     let Some(state) = lock(&SANDBOXES)?.get(key).cloned() else {
         return Ok(None);
     };

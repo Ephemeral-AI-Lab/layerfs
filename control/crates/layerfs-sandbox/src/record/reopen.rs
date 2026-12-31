@@ -508,8 +508,8 @@ pub fn recorded_daemon(host: &Host, id: &str, value: &DaemonRecord) -> Result<Re
 
 impl RecordedDaemon {
     /// The daemon, observed running once (it starts nothing).
-    pub fn reopen(self) -> std::result::Result<crate::Daemon, Box<WireFailure>> {
-        crate::Daemon::reopen(self.directory, self.id, &self.record, self.process)
+    pub fn reopen(&self) -> std::result::Result<crate::Daemon, Box<WireFailure>> {
+        crate::Daemon::reopen(self.directory.clone(), self.id, &self.record, self.process)
     }
     /// The daemon found stopped: only its one Delete is admitted.
     pub fn stopped(self) -> crate::Daemon {

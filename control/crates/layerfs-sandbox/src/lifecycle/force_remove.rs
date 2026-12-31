@@ -104,13 +104,12 @@ pub(crate) fn close_held(
     }
     let home_record = crate::record::SandboxRecord::read(&host.home, &id)?;
     let destroyed = if resume {
-        crate::lifecycle::destroy::resume(host, directory, &[])?
+        crate::lifecycle::destroy::resume(host, directory)?
     } else {
         crate::lifecycle::destroy::destroy(
             host,
             directory,
             crate::lifecycle::destroy::Runtime::Stop(0),
-            &[],
         )?
     };
     let mut answer = vec![
