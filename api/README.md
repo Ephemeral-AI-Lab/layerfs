@@ -97,48 +97,80 @@ with the Sandbox name and the returned path to read text. Pass each
 
 ## Builds
 
-Run `npm --prefix api run build:native` on the macOS/Linux host that loads the
-addon. It uses Cargo +1.85.1, `--locked --release`, and the repository
-ARM64 inputs. Dependencies download on a cold Cargo cache; set
-`CARGO_NET_OFFLINE=true` to build without the network once the cache holds them. `-- --debug` selects dev. The artifact is atomically renamed into
-place at `node/layerfs.node`, beside the package's `src`. `CARGO_TARGET_DIR` must
-stay inside this worktree; `LAYERFS_NATIVE_OUTPUT` can select a separate platform
-artifact. The package loads that file, or the one `LAYERFS_NATIVE` names, and
-nothing else: it does not look in the source tree, and a missing addon is an
-error that says how to build it. `npm --prefix api run gen:types` regenerates
-`node/src/index.d.ts` after a change to the call table.
+For local development on macOS or Linux, run these from the repository root.
+Node 22 or later and Rust 1.85.1 are required. Linux builds need the OpenSSL
+development files for PostgreSQL. Both Store engines are always built.
+
+```bash
+npm --prefix api run build:native              # writes api/node/layerfs.node
+npm --prefix api run gen:types                 # after a call table change
+cargo +1.85.1 build --release --locked -p layerfs-cli
+```
+
+The [addon build](scripts/native-addon.mjs) uses Cargo with `--locked --release`.
+Use `-- --debug` for a development build or `-- --features tls` to enable
+HTTPS remotes (the CLI also accepts `--features tls` at build time).
+A cold Cargo cache needs the network. Once populated, use
+`CARGO_NET_OFFLINE=true` to build offline. Keep `CARGO_TARGET_DIR` in the
+worktree. `LAYERFS_NATIVE_OUTPUT` overrides the output path for either build.
+To load that file, set `LAYERFS_NATIVE` to its path. The default lookup order
+is in the [SDK guide](node/README.md#platforms-and-addon-loading).
 
 ### Package and install
 
-Each artifact is for the OS, CPU and C library it was built on (a Linux build
-needs at least the glibc of its build host). Set `$OUT` to the absolute path
-of an existing directory for the tarball. For publishing, see
-[front ends: packaging and release](../docs/architecture/api/front-ends/README.md#packaging-and-release).
+The main package ships JavaScript and types. Each optional package ships
+one addon. Use the same reviewed source for the [four targets](scripts/node-targets.mjs).
+
+| Cargo target | Package | File |
+| --- | --- | --- |
+| `aarch64-apple-darwin` | `@layerfs/node-darwin-arm64` | `layerfs.darwin-arm64.node` |
+| `x86_64-apple-darwin` | `@layerfs/node-darwin-x64` | `layerfs.darwin-x64.node` |
+| `x86_64-unknown-linux-gnu` | `@layerfs/node-linux-x64-gnu` | `layerfs.linux-x64-gnu.node` |
+| `aarch64-unknown-linux-gnu` | `@layerfs/node-linux-arm64-gnu` | `layerfs.linux-arm64-gnu.node` |
+
+Install the Rust target and its linker and SDK first. For example, on Apple
+Silicon with Xcode, build the Intel addon with these commands.
 
 ```bash
-npm --prefix api run build:native                           # node/layerfs.node
-(cd api/node && npm pack --pack-destination "$OUT")         # layerfs-node-2.0.1.tgz
-npm install "$OUT/layerfs-node-2.0.1.tgz"                   # in an empty project
-
-cargo +1.85.1 build --release --locked -p layerfs-cli       # target/release/layerfs, one file
+rustup target add --toolchain 1.85.1 x86_64-apple-darwin
+npm --prefix api run build:native -- --target x86_64-apple-darwin
 ```
 
-`npm pack` fails when `node/layerfs.node` is missing, so a tarball never lacks
-its addon. `node/package.json` declares `os: ["linux"]`, `cpu: ["x64"]` and
-`libc: ["glibc"]`, so npm refuses another platform with `EBADPLATFORM`; npm
-cannot check the glibc version, so an older glibc installs and fails to load.
-macOS, Windows, Linux arm64 and musl need a per-platform prebuild scheme that
-is not built; [`node/README.md`](node/README.md) is the npm page. Every
-addon and command is built with both Store engines, SQLite and
-PostgreSQL; PostgreSQL links the system's TLS library through `native-tls`, so
-a Linux build needs the OpenSSL development files. TLS for `https://` remotes
-is opt-in at build time; without it such a call is refused `Unsupported`:
+Targeted builds write to `node-prebuilds/` in the Cargo target directory
+(`target/` by default). This Linux x64 example uses Ubuntu 22.04's
+`libssl-dev` static archives. Use the target's libraries, headers and notice.
 
 ```bash
-npm --prefix api run build:native -- --features tls
-cargo +1.85.1 build --release --locked -p layerfs-cli --features tls
+OPENSSL_STATIC=1 OPENSSL_LIB_DIR=/usr/lib/x86_64-linux-gnu OPENSSL_INCLUDE_DIR=/usr/include \
+  npm --prefix api run build:native -- --target x86_64-unknown-linux-gnu
+OUT=$(mktemp -d)
+node api/scripts/node-packages.mjs --out "$OUT" --pack --target x86_64-unknown-linux-gnu \
+  --openssl-copyright /usr/share/doc/libssl-dev/copyright
 ```
 
+In an empty project on that platform, install both local archives together.
+Keep `LAYERFS_NATIVE` unset to exercise the installed addon.
+
+```bash
+npm install --offline "$OUT"/*.tgz
+node --input-type=module -e 'import { table } from "@layerfs/node"; console.log(table.length)'
+```
+
+Check the dependency list and required glibc symbols on each Linux binary.
+Some distributions build OpenSSL with extra static dependencies. Inspect
+`pkg-config --static --libs openssl` on the builder and verify the import
+even when the binary has no dynamic dependency on libssl or libcrypto.
+
+For a full set, collect all four filenames in one directory and omit
+`--target` from the [staging command](scripts/node-packages.mjs).
+Use `--artifacts <dir>` to read from a different directory and
+`--openssl-copyright <file>` for Linux static builds. The output directory must
+be new or empty. Omit `--pack` to stage directories without creating archives.
+The default version comes from [the SDK manifest](node/package.json).
+`--version 2.0.0-nightly.20261227`, for example, changes only the staged
+versions and all four exact pins. Each native package checks its addon at
+`prepack`. Staging and packing make no registry changes.
+See [packaging and release](../docs/architecture/api/front-ends/README.md#packaging-and-release).
 
 A sqlite Store opens with WAL and synchronous=NORMAL (owner, 2026-11-17; its
 safety gate has not run). Durable execution is NOT_RUN — disabled by owner until

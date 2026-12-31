@@ -153,19 +153,25 @@ nine `quiet` calls write none.
 
 | Artifact | Built by | Contents | Platform |
 | --- | --- | --- | --- |
-| `@layerfs/cli` 2.0.0-rc.1 ([`api/cli`](../../../../api/cli/package.json)) | `cargo +1.85.1 build --release --locked -p layerfs-cli`, copy to `api/cli/bin/layerfs`, `npm pack` (`prepack` refuses without the binary) | `bin/layerfs`, `LICENSE`, `README.md`, `package.json` | `os` linux, `cpu` x64, `libc` glibc; Node 22 or later |
+| `@layerfs/cli` ([`api/cli`](../../../../api/cli/package.json)) | `cargo +1.85.1 build --release --locked -p layerfs-cli`, copy to `api/cli/bin/layerfs`, `npm pack` (`prepack` refuses without the binary) | `bin/layerfs`, `LICENSE`, `README.md`, `package.json` | `os` linux, `cpu` x64, `libc` glibc; Node 22 or later |
 | CLI tarball | [`cli-dist.mjs`](../../../../api/scripts/cli-dist.mjs) `<output-dir>`: release build with paths remapped, then `layerfs-<version>-x86_64-unknown-linux-gnu.tar.gz` and `SHA256SUMS` | `layerfs`, `LICENSE`, `README.md` | runs on linux x64 only; the Cargo target must stay in the worktree |
-| `@layerfs/node` 2.0.0-rc.1 ([`api/node`](../../../../api/node/package.json)) | [`native-addon.mjs`](../../../../api/scripts/native-addon.mjs) (release by default), `npm pack` in `api/node` (`prepack` refuses without `layerfs.node`) | `src/` (with `index.d.ts`), `layerfs.node`, `LICENSE`, `README.md`, `package.json` | linux, x64, glibc; Node 22 or later |
-| `@layerfs/mcp` 2.0.0 | not packed | | private |
+| [`@layerfs/node`](../../../../api/node/package.json) | [stage](../../../../api/scripts/node-packages.mjs) then `npm pack` in the staged `node` directory | `src/` (JavaScript and `index.d.ts`), `LICENSE`, `README.md`, `package.json` | macOS and Linux, x64 and arm64, Node 22 or later |
+| [`@layerfs/node-*`](../../../../api/scripts/node-targets.mjs) | [build](../../../../api/scripts/native-addon.mjs) with `--target`, [stage](../../../../api/scripts/node-packages.mjs) then `npm pack` in each native directory | one `.node` file as `main`, licence, README, manifest and optional Linux `OpenSSL.copyright`. `prepack` checks for the binary | `darwin-arm64`, `darwin-x64`, `linux-x64-gnu`, `linux-arm64-gnu` |
+| `@layerfs/mcp` | not packed | | private |
 
-Both npm packages publish under the `rc` tag with public access
-(`npm publish --tag rc --access public`); npm also sets `latest` on a
-package's first publish. npm checks the libc family, not its version: a glibc
-older than the one the binary was built against installs and then fails to
-load. Publishing, logging in and rollback are the owner's steps; no token or
-`.npmrc` belongs in the repository, a command line or a log. A published
-version is never reused: roll back by `npm deprecate`, by moving a dist-tag,
-or by `npm unpublish` within npm's policy.
+The [SDK manifest](../../../../api/node/package.json) pins all four optional
+dependencies to its own version. The [staging command](../../../../api/scripts/node-packages.mjs)
+applies a single stable or prerelease version to the staged manifests and pins.
+It accepts one target for a local check or all four for distribution.
+`--pack` runs `npm pack` offline in each staged directory. Only the Linux
+binary packages declare `libc: ["glibc"]`. The loader checks for a glibc
+runtime, and the system loader enforces the binary's symbol versions.
+See [addon selection](bindings.md#addon-selection) and the
+[build and pack commands](../../../../api/README.md#package-and-install).
+
+Publishing, logging in and rollback are the owner's steps. Keep credentials
+out of the repository, command line and logs. A published version is never
+reused.
 
 ## Demonstration
 

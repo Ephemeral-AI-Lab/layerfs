@@ -40,7 +40,7 @@ api/crates/layerfs-node (cdylib, napi 2.16, napi4)
 api/node/src
   index.js    table, families, client(), bind(), close(),
               default export (all ten families) and named family exports
-  native.js   loads layerfs.node and routes queued messages to their callers
+  native.js   loads one addon and routes queued messages to their callers
   values.js   encode / decode: exact whole numbers, {"base64": ...}
   errors.js   LayerFSError { code, message, fix, detail, ...next-call fields }
   index.d.ts  generated from the table
@@ -69,8 +69,8 @@ lfs.file.read(p, b, path, {..})
 | Values in | `bigint` as exact digits (the library refuses past signed 64 bits); `number` only when safe or a fraction; `NaN`, `±Infinity`, unsafe integers, `Map`, `Set`, `ArrayBuffer`, typed arrays other than `Uint8Array`, `DataView`, functions, symbols, cycles and lone surrogates refused `InvalidInput` before any call; `Uint8Array`/`Buffer` → `{ base64 }` | [`values.js`](../../../../api/node/src/values.js) |
 | Values out | A whole number is a `number` when safe, else a `bigint`. A map whose only key is `base64` with base64 text is bytes both ways. The [`workspace.exec` answer](../calls/errors-and-events.md#workspaceexec-output) carries each output stream as a `string` or a `Buffer` | [`values.js`](../../../../api/node/src/values.js) |
 | Outside the table | `close()` only, synchronous, answering how many Stores it closed. The seven doctors are table calls (`layerfs.home.doctor()`, …); the 1.x `doctor()` function and `doctor.fix` were removed with no alias | [`index.js`](../../../../api/node/src/index.js) |
-| Loading | the file `LAYERFS_NATIVE` names, else `layerfs.node` beside `src`; nothing else is tried. A missing or unloadable file throws one error naming the path, `platform/arch`, the Node version and how to build | [`native.js`](../../../../api/node/src/native.js) |
-| Build | `npm --prefix api run build:native` runs `cargo +1.85.1 build --locked [--release] -p layerfs-node` (dependencies download on a cold cache; for offline operation set `CARGO_NET_OFFLINE=true` after pre-populating the cache with `cargo +1.85.1 fetch --locked` while online; `--debug` for dev; `--features tls` opt-in; PostgreSQL is always built) and copies the result to `api/node/layerfs.node`, or `LAYERFS_NATIVE_OUTPUT`, through a staged rename. On `darwin` the build injects `-C strip=none` into `RUSTFLAGS` unless the caller already set a strip value in any spelling rustc accepts, because rustc's own strip mis-aligns the Mach-O LINKEDIT table that dyld on macOS 27 validates (rust-lang/rust#157750). Only `darwin` and `linux`; a set `CARGO_BUILD_TARGET` or a target outside the worktree is refused | [`native-addon.mjs`](../../../../api/scripts/native-addon.mjs) |
+| Loading | [Addon selection](#addon-selection) runs once on import. The selected file must load or the import fails | [`native.js`](../../../../api/node/src/native.js) |
+| Build | `npm --prefix api run build:native` runs `cargo +1.85.1 build --locked [--release] -p layerfs-node`. Use `--debug` for dev, `--features tls` for HTTPS remotes. PostgreSQL is always built. A set `CARGO_BUILD_TARGET` or a Cargo target directory outside the worktree is refused | [`native-addon.mjs`](../../../../api/scripts/native-addon.mjs) |
 | Typings | [`index.d.ts`](../../../../api/node/src/index.d.ts) declares one interface per family. Positional types follow the argument kind (e.g. `content` accepts `string \| Uint8Array`). `CallOptions` includes `detail`, `with`, `log_tag`, `caller` and `signal`. Calls with sections narrow `with` to their names. Each call returns `Promise<Result>` because the table has no result schema. Run `npm --prefix api run gen:types` to regenerate or append `-- --check` to compare | [`node-types.mjs`](../../../../api/scripts/node-types.mjs) |
 
 The package is an ES module, MIT, for Node 22 or later (exact whole numbers
@@ -78,6 +78,38 @@ use `JSON.rawJSON` and the source text of `JSON.parse`)
 ([`package.json`](../../../../api/node/package.json)). The workspace root
 [`api/package.json`](../../../../api/package.json) (`layerfs-js`, private)
 links it and holds the build and type scripts.
+
+### Addon selection
+
+```text
+LAYERFS_NATIVE set?  yes --> named file (relative to working directory)
+       |
+       no
+       v
+local layerfs.node?  yes --> api/node/layerfs.node
+       |
+       no
+       v
+OS + Node CPU + Linux glibc check --> resolve one @layerfs/node-* package
+```
+
+The [loader](../../../../api/node/src/native.js) uses Node's package resolution
+from the SDK. It directs Windows users to WSL2 and rejects Linux without
+`process.report.getReport().header.glibcVersionRuntime`. If the package is
+missing, the error names the matching package and the local build command.
+A load failure preserves the cause and identifies the file, platform, CPU and
+Node version. A failed override or local build stops selection.
+
+The [build script](../../../../api/scripts/native-addon.mjs) copies the host
+build beside `src/` through a staged rename. With `--target <rust-triple>`, it
+takes the library from Cargo's target-specific directory and writes the
+[platform filename](../../../../api/scripts/node-targets.mjs) under
+`node-prebuilds/` in the Cargo target directory. `LAYERFS_NATIVE_OUTPUT`
+overrides either destination. The target determines the library suffix and
+[ARMv8 flags](../../../../.cargo/config.toml). For both macOS targets the
+default `-C strip=none` avoids a misaligned Mach-O LINKEDIT string pool
+(rust-lang/rust#157750). A caller's explicit strip setting takes precedence.
+The script passes Linux OpenSSL build settings through to Cargo.
 
 ### Cancellation
 
@@ -110,7 +142,9 @@ An abort signal alone does not terminate the running command.
 | [`events.test.mjs`](../../../../api/node/test/calls/events.test.mjs), [`progress.test.mjs`](../../../../api/node/test/calls/progress.test.mjs) | handler failures, delivery before settling, an already aborted signal, `Stopped` details and cancellation isolated to one of two concurrent calls |
 | [`verify.test.mjs`](../../../../api/node/test/calls/verify.test.mjs) | a cancelled verification returns a partial report while another verification completes |
 | [`values.test.mjs`](../../../../api/node/test/native/values.test.mjs) | exact `bigint`, refused values, bytes and the one-key map |
-| [`native.test.mjs`](../../../../api/node/test/native/native.test.mjs) | a missing addon is one clear error; `LAYERFS_NATIVE` wins; no fallback is tried |
+| [`native.test.mjs`](../../../../api/node/test/native/native.test.mjs) | override and local precedence, all four package names, platform diagnostics and failed loads |
+| [`build.test.mjs`](../../../../api/node/test/native/build.test.mjs) | host and target Cargo arguments, environment and output paths with a recording stand-in |
+| [`node-packages.test.mjs`](../../../../api/node/test/drift/node-packages.test.mjs) | stable and prerelease staging, missing binary refusal, tarball contents and a clean offline SDK import |
 | [`package.test.mjs`](../../../../api/node/test/drift/package.test.mjs) | licence, file list, `engines`, and `index.d.ts` equal to what the table generates |
 | [`close.test.mjs`](../../../../api/node/test/calls/close.test.mjs) | `close()`, the one function outside the table |
 | [`concurrency.test.mjs`](../../../../api/node/test/calls/concurrency.test.mjs) | eight calls blocked in a read leave a fast call and `fs.readFile` runnable in a child Node with a pool of four; a Node Worker can shut down while its native calls complete and the parent can still make calls |

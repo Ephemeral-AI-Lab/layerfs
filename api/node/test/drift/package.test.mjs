@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import * as layerfs from "../../src/index.js";
 import { families, table } from "../../src/index.js";
@@ -22,9 +22,15 @@ test("the licence is the repository's MIT, shipped with the package", () => {
 });
 
 test("the package names its repository, platform and npm page", () => {
-  assert.deepEqual(manifest.os, ["linux"]);
-  assert.deepEqual(manifest.cpu, ["x64"]);
-  assert.deepEqual(manifest.libc, ["glibc"]);
+  assert.deepEqual(manifest.os, ["darwin", "linux"]);
+  assert.deepEqual(manifest.cpu, ["x64", "arm64"]);
+  assert.equal(manifest.libc, undefined);
+  assert.deepEqual(manifest.optionalDependencies, {
+    "@layerfs/node-darwin-arm64": manifest.version,
+    "@layerfs/node-darwin-x64": manifest.version,
+    "@layerfs/node-linux-x64-gnu": manifest.version,
+    "@layerfs/node-linux-arm64-gnu": manifest.version,
+  });
   assert.equal(manifest.repository.type, "git");
   assert.equal(manifest.repository.url, "git+https://github.com/Ephemeral-AI-Lab/layerfs.git");
   assert.equal(manifest.repository.directory, "api/node");
@@ -112,14 +118,12 @@ test("every call, argument and option of the table is in the typings", () => {
   }
 });
 
-test("the package ships its source, typings, addon and licence, and requires Node 22", () => {
+test("the package ships source, typings and licence without a local addon, and requires Node 22", () => {
   assert.equal(manifest.engines.node, ">=22");
-  const pack = spawnSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], { cwd: here("../.."), encoding: "utf8", timeout: 60_000 });
+  assert.equal(manifest.scripts.prepack, undefined);
+  const pack = spawnSync("npm", ["pack", "--dry-run", "--json"], { cwd: here("../.."), encoding: "utf8", timeout: 60_000 });
   assert.equal(pack.status, 0, pack.stderr);
   const files = JSON.parse(pack.stdout)[0].files.map((file) => file.path).sort();
-  // `--ignore-scripts` keeps this runnable before the addon is built; when it
-  // is built, the tarball must carry it, and nothing else may appear.
   const expected = ["LICENSE", "README.md", "package.json", "src/errors.js", "src/index.d.ts", "src/index.js", "src/native.js", "src/values.js"];
-  if (existsSync(here("../../layerfs.node"))) expected.push("layerfs.node");
   assert.deepEqual(files, expected.sort(), `the tarball is exactly ${expected.join(", ")}`);
 });
