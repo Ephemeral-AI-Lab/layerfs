@@ -246,7 +246,7 @@ fn rows_an_orphan_reads_part_the_page_and_stay_for_its_release() {
     let held = (100..300).filter(|serial| read(*serial)).count() as u64;
     assert_eq!(left(&db), [held, 0, held, 0, 0]);
     for serial in (100..300).filter(|serial| read(*serial)) {
-        db.kernel_forget(mount, serial, 1).unwrap();
+        db.kernel_forget_owner(mount, serial, 1, None).unwrap();
     }
     maintain(&db);
     assert_eq!(left(&db), [0; 5]);

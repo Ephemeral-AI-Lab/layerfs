@@ -99,6 +99,15 @@ unknown call suggests the closest one in its family
 | `--progress` | calls declaring [`on_progress`](../calls/errors-and-events.md#progress-events) | a status line on a terminal stderr (`phase: send  120 MiB/512 MiB  23%  (40 MiB/s, ~10s left)`: the share done and, once the phase has run 1 s, the time left, for a byte phase with a known total; the rate is the phase's own, measured from its first event, so each phase of `store.move` or `backup.create` starts it again), else one JSON line per event on stderr, unchanged; `LAYERFS_PROGRESS_JSON` forces JSON lines |
 | `--scope <folder>`, `--scope-project`, `--scope-branch` | all | a folder scope; `--scope` needs `--scope-project`; a bad scope is a refusal (125), the flags alone are exit 2 |
 
+A call or option planned for removal
+([README](../../../../README.md#planned-removals)) still works. The command
+first writes one plain text line on stderr, with `--json` too: what a later
+release removes, and what to use instead when this build has it
+([`planned_removals.rs`](../../../../api/crates/layerfs-cli/src/planned_removals.rs)).
+Stdout and the exit code stay the same; a `--json` refusal is then the last line
+of stderr, and the JSON lines of `--progress` start at the second line. Help and a wrong command line write no such line. Node and MCP do not
+warn.
+
 `layerfs help [<family> [<call>]]` and `layerfs <family> <call> -h` print
 usage lines built from the entry ([`help.rs`](../../../../api/crates/layerfs-cli/src/help.rs)):
 `<name>` required, `[name]` optional (as the rows write it), `[--name <name>]` per option (`[--name]`

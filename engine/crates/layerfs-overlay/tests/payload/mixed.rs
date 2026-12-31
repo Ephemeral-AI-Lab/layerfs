@@ -433,7 +433,7 @@ impl<'a> Mixed<'a> {
                     .kernel_close_file(mixed.mount, open.serial(), open.owner_id())
             });
         }
-        self.insist(|mixed| mixed.db.kernel_forget(mixed.mount, serial, 1));
+        self.insist(|mixed| mixed.db.kernel_forget_owner(mixed.mount, serial, 1, None));
     }
     /// A release a full overlay has no row for is asked for again.
     fn insist(&mut self, job: impl Fn(&Self) -> OverlayResult<()>) {

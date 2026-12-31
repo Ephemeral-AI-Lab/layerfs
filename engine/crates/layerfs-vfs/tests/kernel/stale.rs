@@ -579,7 +579,7 @@ fn a_writeback_install_refuses_a_changed_file_the_kernel_references_and_installs
         "nothing installed"
     );
     // The same prepared install, once: the kernel forgot the file.
-    b.overlay.kernel_forget(mount, 2, 1).unwrap();
+    b.overlay.kernel_forget_owner(mount, 2, 1, None).unwrap();
     b.workspace
         .install_prepared_base(&b.overlay, prepared)
         .expect("installs once the kernel forgot the file");
@@ -632,7 +632,7 @@ fn a_writeback_mount_records_the_kernel_names_of_the_files_it_references() {
     // An unlink removes that one name only; FORGET removes the rest.
     assert!(mutate(&b, mount, 32, 1, unlink(1, "alias")).is_ok());
     assert_eq!(names(2), vec![path(&["store", "moved"])]);
-    b.overlay.kernel_forget(mount, 2, 2).unwrap();
+    b.overlay.kernel_forget_owner(mount, 2, 2, None).unwrap();
     assert!(names(2).is_empty());
     // A mount without writeback records none.
     b.overlay.revoke_kernel_mount(mount).unwrap();

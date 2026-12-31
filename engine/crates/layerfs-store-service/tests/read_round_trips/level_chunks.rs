@@ -94,7 +94,6 @@ fn wide_chunks(mut store: Store) {
             std::fs::write(source.join(format!("{folder}/{folder}-{name}")), b"x").unwrap();
         }
     }
-    rt::freeze_times(&source);
     store.init(&source, &mut |_, _| {});
     let opened = store.open("wide");
     let before = opened.work();

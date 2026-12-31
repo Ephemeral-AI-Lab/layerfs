@@ -30,6 +30,16 @@ pub(crate) use contract::types;
 pub use backing::accounting::{Resources, StoredCounts};
 pub use backing::physical::{AllocationState, AllocationWork, ClosedFile};
 pub use backing::startup::{Creation, CreationWork};
+/// The indexed operation_record statements, for the tests of their plans.
+#[doc(hidden)]
+pub use backing::statements::{
+    INDEXED_OPERATION_RECORD_ALL_KEYS, INDEXED_OPERATION_RECORD_DELETE,
+    INDEXED_OPERATION_RECORD_DELETE_OPERATION, INDEXED_OPERATION_RECORD_DELETE_REST,
+    INDEXED_OPERATION_RECORD_ENTRIES, INDEXED_OPERATION_RECORD_ENTRIES_AFTER,
+    INDEXED_OPERATION_RECORD_GET, INDEXED_OPERATION_RECORD_KEYS_AFTER,
+    INDEXED_OPERATION_RECORD_PUT, INDEXED_OPERATION_RECORD_RANGE,
+    INDEXED_OPERATION_RECORD_RECLAIM_OPERATION,
+};
 pub use compound::SourceRows;
 pub use contract::custody::{CapturedReader, OpenFile, OperationOwner};
 pub use contract::kernel::{
@@ -67,6 +77,6 @@ pub use types::{
     BaseSource, Binding, Capture, Cell, Changes, ClaimedRange, DirectoryEntry,
     DirectoryEntryChange, DirectoryEntryWindow, Generation, Inode, InodeKind, LocalRead,
     NameLayers, PayloadWrite, Publication, ReferenceRange, WorkspaceState, WriteClaims, CELL_BYTES,
-    COMPOUND_DIRECTORY_ENTRIES, COMPOUND_INODES, MASK_BYTES, OPERATION_RECORD_BYTES, PAGE_ROWS,
-    READ_REFERENCES, READ_WINDOW, RECORD_ROWS, RUN_BYTES, WRITE_CLAIMS, WRITE_WINDOW,
+    MASK_BYTES, OPERATION_RECORD_BYTES, PAGE_ROWS, READ_REFERENCES, READ_WINDOW, RECORD_ROWS,
+    RUN_BYTES, WRITE_CLAIMS, WRITE_WINDOW,
 };

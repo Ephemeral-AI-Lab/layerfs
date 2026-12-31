@@ -1,9 +1,11 @@
 # LayerFS documentation
 
-> **Status:** Current documentation entry point; LayerFS 2.0 is out as `v2.0.1`.
+> **Status:** Current documentation entry point; LayerFS 2.0 is out as `v2.0.2`.
 
-## LayerFS 2.0 (`v2.0.1`)
+## LayerFS 2.0 (`v2.0.2`)
 
+- [2.0.2 release record](release-notes/2.0.2/README.md): fewer Workspace
+  states, speed on PostgreSQL, compatibility and known problems
 - [2.0.1 release record](release-notes/2.0.1/README.md): what changed since
   2.0.0, the PostgreSQL Store upgrade, checks and known problems
 - [2.0.0 release record](release-notes/2.0.0/README.md): what changed since

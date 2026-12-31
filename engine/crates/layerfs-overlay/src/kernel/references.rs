@@ -182,11 +182,9 @@ impl Overlay {
     }
     /// Exact no-reply kernel decrement. Failure retains the original caller's
     /// record; it never compensates an unavailable send/delivery outcome.
-    pub fn kernel_forget(&self, mount: KernelMount, serial: u64, count: u64) -> OverlayResult<()> {
-        self.kernel_forget_owner(mount, serial, count, None)
-    }
-    /// An abandoned recovered reference may release only the lookup owner
-    /// that supplied it. A last unlink can already have retired that owner.
+    /// An abandoned recovered reference (`lookup_owner`) may release only the
+    /// lookup owner that supplied it. A last unlink can already have retired
+    /// that owner.
     pub fn kernel_forget_owner(
         &self,
         mount: KernelMount,

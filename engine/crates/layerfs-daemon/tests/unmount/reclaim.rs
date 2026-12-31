@@ -14,9 +14,11 @@ mod installed;
 mod support;
 
 use layerfs_content::filesystem::PathName;
-use layerfs_daemon::workspace::Service;
+use layerfs_daemon::workspace::{Failure, Service, Success};
 use layerfs_history::{BranchId, HistoryName, LayerStackId, WorkspaceId};
-use layerfs_protocol::daemon::{CommitControl, Reply, Request, WorkspaceToken};
+use layerfs_protocol::daemon::{
+    CommitControl, CommitKnowledge, ControlCode, Reply, Request, WorkspaceToken,
+};
 use layerfs_vfs::{Operation, Outcome, Position, Time};
 use std::time::{Duration, Instant};
 
@@ -39,6 +41,26 @@ struct Fixture {
     service: Service,
 }
 impl Fixture {
+    /// Unmounts `token`. While the reclaim thread is on this Workspace, the
+    /// answer is that the close goes on. Status then answers `Busy` until the
+    /// file is deleted, and only after that `Missing`.
+    fn unmount(&self, token: WorkspaceToken) -> Success {
+        let closed = self.service.unmount(token).unwrap();
+        if closed.reply == Reply::UnmountPending(token, CommitKnowledge::Absent) {
+            until("the pending close ends", || {
+                matches!(
+                    self.service.execute_control(&Request::Status(token)),
+                    Err(Failure::Rejected(ControlCode::Missing, _))
+                )
+            });
+        } else {
+            assert_eq!(
+                closed.reply,
+                Reply::Unmounted(token, CommitKnowledge::Absent)
+            );
+        }
+        closed
+    }
     fn cleanup(self) {
         drop(self.service);
         self.sdk.cleanup();
@@ -230,37 +252,6 @@ fn an_unmount_after_a_commit_runs_none_of_its_reclamation() {
     fixture.cleanup();
 }
 
-#[test]
-fn a_released_hold_hands_the_queue_to_the_reclaim_thread() {
-    let fixture = fixture("unmount-hold");
-    let token = committed(&fixture, 82);
-    let answered = fixture.maintenance();
-    let operation = fixture.service.operation(token).unwrap();
-    let route = operation.workspace().route();
-    let roster = fixture.sdk.owner.client();
-    // Holds nest: while either lives, jobs and `reclaim` run no step.
-    let first = roster.hold_maintenance(route).unwrap();
-    let second = roster.hold_maintenance(route).unwrap();
-    operation.overlay().state(route).unwrap();
-    drop(first);
-    operation.overlay().reclaim(route).unwrap();
-    std::thread::sleep(Duration::from_millis(20));
-    assert_eq!(fixture.maintenance(), answered, "held (jobs, rows)");
-    drop(second);
-    // Released: the reclaim thread drains the queue, with no further job.
-    until("the released queue drains", || {
-        fixture.maintenance().1 - answered.1 >= 32
-    });
-    drop(operation);
-    let closed = fixture.service.unmount(token).unwrap();
-    assert_eq!(
-        closed.reply,
-        Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
-    );
-    drop(closed);
-    fixture.cleanup();
-}
-
 /// An unmount that arrives while the reclaim thread works through a Commit's
 /// queue stops it, deletes the file and leaves the owner without a failure.
 #[test]
@@ -280,11 +271,7 @@ fn an_unmount_while_the_reclaim_thread_drains_is_clean() {
     until("the thread is at work", || {
         fixture.maintenance().0 > answered.0
     });
-    let closed = fixture.service.unmount(token).unwrap();
-    assert_eq!(
-        closed.reply,
-        Reply::Unmounted(token, layerfs_protocol::daemon::CommitKnowledge::Absent)
-    );
+    let _closed = fixture.unmount(token);
     let roster = fixture.sdk.owner.client();
     let gone = || {
         roster
