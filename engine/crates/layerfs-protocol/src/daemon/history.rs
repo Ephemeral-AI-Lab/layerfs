@@ -23,19 +23,34 @@ pub(crate) fn boolean(input: &mut Reader<'_>) -> Result<bool, ControlError> {
         _ => Err(ControlError("control boolean")),
     }
 }
-pub(crate) fn put_head(out: &mut Writer, value: Option<CommitId>) -> Result<(), ControlError> {
-    out.byte(u8::from(value.is_some()))?;
-    if let Some(id) = value {
-        out.put(&id.to_bytes())?;
+impl Reader<'_> {
+    pub(super) fn optional<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, ControlError>,
+    ) -> Result<Option<T>, ControlError> {
+        boolean(self)?.then(|| read(self)).transpose()
     }
-    Ok(())
+}
+
+impl Writer {
+    pub(super) fn optional<T>(
+        &mut self,
+        value: Option<T>,
+        write: impl FnOnce(&mut Self, T) -> Result<(), ControlError>,
+    ) -> Result<(), ControlError> {
+        self.byte(u8::from(value.is_some()))?;
+        if let Some(value) = value {
+            write(self, value)?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn put_head(out: &mut Writer, value: Option<CommitId>) -> Result<(), ControlError> {
+    out.optional(value, |out, id| out.put(&id.to_bytes()))
 }
 pub(crate) fn head(input: &mut Reader<'_>) -> Result<Option<CommitId>, ControlError> {
-    if boolean(input)? {
-        Ok(Some(history(CommitId::from_bytes(input.array()?))?))
-    } else {
-        Ok(None)
-    }
+    input.optional(|input| history(CommitId::from_bytes(input.array()?)))
 }
 pub(crate) fn put_token(out: &mut Writer, value: WorkspaceToken) -> Result<(), ControlError> {
     if value.namespace <= 0 {
@@ -63,10 +78,7 @@ pub(crate) fn put_binding(out: &mut Writer, value: &BranchSnapshot) -> Result<()
     out.put(&b.base_layer.to_bytes())?;
     put_head(out, b.head_commit)?;
     put_node(out, b.forked_from)?;
-    out.byte(u8::from(value.head_root.is_some()))?;
-    if let Some(root) = value.head_root {
-        out.put(&root.to_bytes())?;
-    }
+    out.optional(value.head_root, |out, root| out.put(&root.to_bytes()))?;
     for id in [
         value.base_root,
         value.effective_root,
@@ -78,27 +90,16 @@ pub(crate) fn put_binding(out: &mut Writer, value: &BranchSnapshot) -> Result<()
     Ok(())
 }
 pub(crate) fn binding(input: &mut Reader<'_>) -> Result<BranchSnapshot, ControlError> {
-    let id = history(BranchId::from_bytes(input.array()?))?;
-    let stack = history(LayerStackId::from_bytes(input.array()?))?;
-    let name = history(HistoryName::new(&input.text(63)?))?;
-    let base_layer = history(LayerId::from_bytes(input.array()?))?;
-    let head_commit = head(input)?;
-    let forked_from = node(input)?;
-    let head_root = if boolean(input)? {
-        Some(object(input)?)
-    } else {
-        None
-    };
     Ok(BranchSnapshot {
         branch: BranchRecord {
-            id,
-            stack,
-            name,
-            base_layer,
-            head_commit,
-            forked_from,
+            id: history(BranchId::from_bytes(input.array()?))?,
+            stack: history(LayerStackId::from_bytes(input.array()?))?,
+            name: history(HistoryName::new(&input.text(63)?))?,
+            base_layer: history(LayerId::from_bytes(input.array()?))?,
+            head_commit: head(input)?,
+            forked_from: node(input)?,
         },
-        head_root,
+        head_root: input.optional(object)?,
         base_root: object(input)?,
         effective_root: object(input)?,
         scope: object(input)?,
@@ -114,27 +115,39 @@ pub(crate) fn put_commit(out: &mut Writer, value: &CommitRecord) -> Result<(), C
     put_node(out, value.second_parent)?;
     put_meta(out, &value.meta)
 }
+pub(super) fn put_description(
+    out: &mut Writer,
+    message: Option<&str>,
+    caller: Option<&str>,
+) -> Result<(), ControlError> {
+    for (text, limit, error) in [
+        (message, MAXIMUM_MESSAGE_BYTES, "Commit message"),
+        (caller, MAXIMUM_CALLER_BYTES, "Commit caller"),
+    ] {
+        out.optional(text, |out, text| {
+            if text.len() > limit {
+                return Err(ControlError(error));
+            }
+            out.blob(text.as_bytes())
+        })?;
+    }
+    Ok(())
+}
+
+pub(super) fn description(
+    input: &mut Reader<'_>,
+) -> Result<(Option<String>, Option<String>), ControlError> {
+    Ok((
+        input.optional(|input| input.text(MAXIMUM_MESSAGE_BYTES))?,
+        input.optional(|input| input.text(MAXIMUM_CALLER_BYTES))?,
+    ))
+}
+
 /// Commit metadata: Branch, via, message, caller, merge origin and time.
 pub(crate) fn put_meta(out: &mut Writer, value: &CommitMeta) -> Result<(), ControlError> {
-    out.byte(u8::from(value.branch.is_some()))?;
-    if let Some(branch) = value.branch {
-        out.put(&branch.to_bytes())?;
-    }
+    out.optional(value.branch, |out, branch| out.put(&branch.to_bytes()))?;
     out.byte(value.via.code())?;
-    out.byte(u8::from(value.message.is_some()))?;
-    if let Some(text) = &value.message {
-        if text.len() > MAXIMUM_MESSAGE_BYTES {
-            return Err(ControlError("Commit message"));
-        }
-        out.blob(text.as_bytes())?;
-    }
-    out.byte(u8::from(value.caller.is_some()))?;
-    if let Some(text) = &value.caller {
-        if text.len() > MAXIMUM_CALLER_BYTES {
-            return Err(ControlError("Commit caller"));
-        }
-        out.blob(text.as_bytes())?;
-    }
+    put_description(out, value.message.as_deref(), value.caller.as_deref())?;
     put_node(out, value.merged_from)?;
     out.put(&value.time_ms.to_be_bytes())?;
     for count in [
@@ -151,25 +164,9 @@ pub(crate) fn put_meta(out: &mut Writer, value: &CommitMeta) -> Result<(), Contr
     out.byte(u8::from(value.lww_truncated || !value.lww.is_empty()))
 }
 pub(crate) fn meta(input: &mut Reader<'_>) -> Result<CommitMeta, ControlError> {
-    let branch = if boolean(input)? {
-        Some(history(BranchId::from_bytes(input.array()?))?)
-    } else {
-        None
-    };
+    let branch = input.optional(|input| history(BranchId::from_bytes(input.array()?)))?;
     let via = history(CommitVia::from_code(input.byte()?))?;
-    let mut text = || -> Result<Option<String>, ControlError> {
-        if boolean(input)? {
-            Ok(Some(input.text(MAXIMUM_MESSAGE_BYTES)?))
-        } else {
-            Ok(None)
-        }
-    };
-    let message = text()?;
-    let caller = if boolean(input)? {
-        Some(input.text(MAXIMUM_CALLER_BYTES)?)
-    } else {
-        None
-    };
+    let (message, caller) = description(input)?;
     Ok(CommitMeta {
         branch,
         via,
@@ -194,18 +191,10 @@ pub(crate) fn meta(input: &mut Reader<'_>) -> Result<CommitMeta, ControlError> {
     })
 }
 pub(crate) fn put_node(out: &mut Writer, value: Option<NodeId>) -> Result<(), ControlError> {
-    out.byte(u8::from(value.is_some()))?;
-    if let Some(id) = value {
-        out.put(id.as_slice())?;
-    }
-    Ok(())
+    out.optional(value, |out, id| out.put(id.as_slice()))
 }
 pub(crate) fn node(input: &mut Reader<'_>) -> Result<Option<NodeId>, ControlError> {
-    if boolean(input)? {
-        Ok(Some(history(NodeId::from_slice(&input.array::<33>()?))?))
-    } else {
-        Ok(None)
-    }
+    input.optional(|input| history(NodeId::from_slice(&input.array::<33>()?)))
 }
 pub(crate) fn commit(input: &mut Reader<'_>) -> Result<CommitRecord, ControlError> {
     Ok(CommitRecord {
@@ -243,23 +232,6 @@ pub(crate) fn outcome(input: &mut Reader<'_>) -> Result<CommitOutcome, ControlEr
             root: object(input)?,
         }),
         _ => Err(ControlError("Commit outcome")),
-    }
-}
-pub(crate) fn put_publication(
-    out: &mut Writer,
-    value: &Option<CommitOutcome>,
-) -> Result<(), ControlError> {
-    out.byte(u8::from(value.is_some()))?;
-    if let Some(value) = value {
-        put_outcome(out, value)?;
-    }
-    Ok(())
-}
-pub(crate) fn publication(input: &mut Reader<'_>) -> Result<Option<CommitOutcome>, ControlError> {
-    if boolean(input)? {
-        Ok(Some(outcome(input)?))
-    } else {
-        Ok(None)
     }
 }
 pub(crate) fn put_moved(out: &mut Writer, value: &MovedState) -> Result<(), ControlError> {

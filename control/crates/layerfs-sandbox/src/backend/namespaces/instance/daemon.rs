@@ -10,6 +10,7 @@
 //! Nothing is retried, and a failure returns what it made so the caller
 //! can stop and delete it once.
 use super::handle::Sandbox;
+use crate::spawn::Teardown;
 use crate::spawn::{listener, search_path::search_path, LocalPaths};
 use crate::{ContainerId, LocalRecord, RuntimeError, WireFailure};
 use layerfs_os::process::LocalProcess;
@@ -17,7 +18,7 @@ use nix::fcntl::OFlag;
 use nix::sys::signal::Signal;
 use std::{
     fs::{self, OpenOptions},
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, Write},
     net::{Ipv4Addr, SocketAddr},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -38,9 +39,7 @@ pub struct Daemon {
     labels: Vec<(String, String)>,
     process: Option<LocalProcess>,
     port: u16,
-    stop_attempted: bool,
-    stopped: bool,
-    delete_attempted: bool,
+    teardown: Teardown,
 }
 
 /// A failed daemon start: what it made (its folder, and its process once
@@ -111,9 +110,7 @@ fn reclaim_unrecorded(env: &Sandbox, paths: &LocalPaths) -> Result<(), RuntimeEr
             labels: Vec::new(),
             process,
             port: 0,
-            stop_attempted: false,
-            stopped: false,
-            delete_attempted: false,
+            teardown: Teardown::Open,
         };
         Ok(crate::Daemon::Namespaces(Box::new(daemon)))
     })
@@ -174,9 +171,7 @@ impl Daemon {
             labels: request.labels.clone(),
             process: None,
             port: 0,
-            stop_attempted: false,
-            stopped: false,
-            delete_attempted: false,
+            teardown: Teardown::Open,
         };
         let prepared = (|| -> Result<(PathBuf, fs::File), RuntimeError> {
             for file in [&paths.config, &paths.overlay] {
@@ -262,8 +257,7 @@ impl Daemon {
     /// A recorded daemon found gone: only its one Delete is admitted.
     pub(crate) fn stopped(directory: PathBuf, id: ContainerId, record: &LocalRecord) -> Self {
         let mut daemon = Self::recorded(directory, id, record);
-        daemon.stop_attempted = true;
-        daemon.stopped = true;
+        daemon.teardown = Teardown::Stopped;
         daemon
     }
 
@@ -272,15 +266,9 @@ impl Daemon {
             id,
             paths: LocalPaths::at(directory),
             labels: record.labels.clone(),
-            process: Some(LocalProcess {
-                pid: record.pid,
-                start: record.start_time,
-                boot: record.boot,
-            }),
+            process: Some(record.process()),
             port: record.port,
-            stop_attempted: false,
-            stopped: false,
-            delete_attempted: false,
+            teardown: Teardown::Open,
         }
     }
 
@@ -301,24 +289,13 @@ impl Daemon {
 
     /// The facts its record keeps, for reopening this exact daemon later.
     pub fn local_record(&self) -> Option<LocalRecord> {
-        let process = self.process?;
-        Some(LocalRecord {
-            name: self.paths.directory.file_name()?.to_str()?.to_owned(),
-            pid: process.pid,
-            start_time: process.start,
-            boot: process.boot,
-            port: self.port,
-            labels: self.labels.clone(),
-        })
+        LocalRecord::capture(self.directory(), self.process()?, self.port, &self.labels)
     }
 
     /// Its recorded endpoint, used for operations only. Exact-process
     /// evidence, never this address, decides whether it is gone.
     pub fn endpoint(&self) -> Result<SocketAddr, Box<WireFailure>> {
-        if self.process.is_none() {
-            return Err(self.invalid("running endpoint admission"));
-        }
-        if self.port == 0 || self.stop_attempted || self.delete_attempted {
+        if self.process.is_none() || self.port == 0 || self.teardown != Teardown::Open {
             return Err(self.invalid("running endpoint admission"));
         }
         Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, self.port)))
@@ -328,10 +305,10 @@ impl Daemon {
     /// Workspaces' mounts are in the Sandbox's own mount namespace and end
     /// with it; its Sandbox's inner stage reaps it.
     pub fn stop(&mut self, seconds: u16) -> Result<(), Box<WireFailure>> {
-        if self.stop_attempted || self.delete_attempted {
+        if self.teardown != Teardown::Open {
             return Err(self.invalid("original namespaces daemon Stop admission"));
         }
-        self.stop_attempted = true;
+        self.teardown = Teardown::StopAttempted;
         if let Some(process) = self.process {
             for (signal, wait) in [
                 (Signal::SIGTERM, Duration::from_secs(u64::from(seconds))),
@@ -348,16 +325,16 @@ impl Daemon {
                 return Err(self.invalid("namespaces daemon still runs after KILL"));
             }
         }
-        self.stopped = true;
+        self.teardown = Teardown::Stopped;
         Ok(())
     }
 
     /// Deletes its folder once, after a known stop.
     pub fn delete(&mut self) -> Result<(), Box<WireFailure>> {
-        if self.delete_attempted || (self.process.is_some() && !self.stopped) {
+        if !self.teardown.can_delete(self.process.is_some()) {
             return Err(self.invalid("original namespaces daemon Delete admission"));
         }
-        self.delete_attempted = true;
+        self.teardown = Teardown::DeleteAttempted;
         if self.process.is_some_and(LocalProcess::alive) {
             return Err(self.invalid("namespaces daemon runs again; nothing was deleted"));
         }
@@ -370,26 +347,7 @@ impl Daemon {
 
     /// Its log's last `lines` lines, keeping only the final `cap` bytes.
     pub fn log_tail(&self, lines: u16, cap: usize) -> Result<Vec<u8>, Box<WireFailure>> {
-        let read = || -> io::Result<Vec<u8>> {
-            let mut file = OpenOptions::new()
-                .read(true)
-                .custom_flags(OFlag::O_NOFOLLOW.bits())
-                .open(&self.paths.log)?;
-            let length = file.metadata()?.len();
-            let window = (cap as u64).saturating_mul(4).max(64 * 1024);
-            file.seek(SeekFrom::Start(length.saturating_sub(window)))?;
-            let mut bytes = Vec::new();
-            file.take(window).read_to_end(&mut bytes)?;
-            Ok(bytes)
-        };
-        let bytes = read().map_err(|error| self.io(error))?;
-        let body = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
-        let start = (body.iter().enumerate().rev())
-            .filter(|(_, b)| **b == b'\n')
-            .nth(usize::from(lines).saturating_sub(1))
-            .map_or(0, |(i, _)| i + 1);
-        let tail = &bytes[start..];
-        Ok(tail[tail.len().saturating_sub(cap)..].to_vec())
+        crate::spawn::log_tail(&self.paths.log, lines, cap).map_err(|error| self.io(error))
     }
 
     fn invalid(&self, message: &'static str) -> Box<WireFailure> {
@@ -401,18 +359,7 @@ impl Daemon {
     }
 
     fn failure(&self, cause: RuntimeError) -> Box<WireFailure> {
-        Box::new(WireFailure {
-            attempted: false,
-            sent_bytes: 0,
-            request_header_bytes: 0,
-            sent_body_bytes: 0,
-            pending_request: Default::default(),
-            status: None,
-            cause,
-            fence_error: None,
-            observed_container: None,
-            requested_container: Some(self.id),
-        })
+        WireFailure::requested(self.id, cause)
     }
 }
 

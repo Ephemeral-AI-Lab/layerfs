@@ -8,13 +8,11 @@ use super::super::{
 };
 #[cfg(target_os = "linux")]
 use super::kernel_detach::{abort_disposition, still_mounted_refusal};
-#[cfg(target_os = "linux")]
 use crate::store::BoundWorkspace;
 use crate::workspace::registry::{Detach, Work};
 #[cfg(target_os = "linux")]
 use layerfs_fuse::session::KernelSession;
-use layerfs_protocol::daemon::{CommitKnowledge, ControlCode, WorkspaceToken};
-#[cfg(target_os = "linux")]
+use layerfs_protocol::daemon::{CommitKnowledge, ControlCode, Reply, WorkspaceToken};
 use std::sync::Arc;
 
 const ADMISSION: &str = "force:admission";
@@ -54,7 +52,7 @@ impl Service {
         &self,
         token: WorkspaceToken,
         refused_attach: bool,
-    ) -> Result<std::sync::Arc<crate::store::BoundWorkspace>, Failure> {
+    ) -> Result<Arc<BoundWorkspace>, Failure> {
         let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
         let value = bound_mut(&mut entries, token)?;
         if refused_attach {
@@ -85,7 +83,7 @@ impl Service {
     pub(crate) fn finish_unattached(
         &self,
         token: WorkspaceToken,
-        workspace: std::sync::Arc<crate::store::BoundWorkspace>,
+        workspace: Arc<BoundWorkspace>,
     ) -> Result<Success, Failure> {
         self.guard_custody(token, || {
             self.close_logical(token, &workspace, CommitKnowledge::Absent)
@@ -97,9 +95,7 @@ impl Service {
     /// Lost replies can be reconciled with the same generation only.
     pub(crate) fn revoke_for_unmount(&self, token: WorkspaceToken) -> Result<Success, Failure> {
         let ticket = self.stage_unmount(token)?;
-        Ok(Success::reply(layerfs_protocol::daemon::Reply::Revoked(
-            token, ticket,
-        )))
+        Ok(Success::reply(Reply::Revoked(token, ticket)))
     }
 
     pub(crate) fn stage_unmount(&self, token: WorkspaceToken) -> Result<u64, Failure> {
@@ -156,59 +152,47 @@ impl Service {
         let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
         let value = bound_mut(&mut entries, token)?;
         let commit = value.check_detach(ticket)?;
-        if matches!(value.kernel, Kernel::Unattached) {
-            let workspace = value.workspace.clone();
-            value.revoke();
-            drop(entries);
-            return self.guard_custody(token, || {
-                let pending = Success::reply(layerfs_protocol::daemon::Reply::UnmountPending(
-                    token,
-                    commit.clone(),
-                ));
-                self.after_detach(token, inline, pending, move |service| {
-                    service.close_logical(token, &workspace, commit)
+        let workspace = value.workspace.clone();
+        // Consume the ticket and take its exact owner in one critical section.
+        // Only FUSE moves a session. The entry keeps observing an NFS export.
+        match &mut value.kernel {
+            Kernel::Unattached => {
+                value.revoke();
+                drop(entries);
+                self.guard_custody(token, || {
+                    let pending = Success::reply(Reply::UnmountPending(token, commit.clone()));
+                    self.after_detach(token, inline, pending, move |service| {
+                        service.close_logical(token, &workspace, commit)
+                    })
                 })
-            });
+            }
+            Kernel::Exported(exported) => {
+                let exported = exported.clone();
+                value.revoke();
+                drop(entries);
+                self.guard_custody(token, || {
+                    self.force_export(token, inline, workspace, exported, commit)
+                })
+            }
+            #[cfg(target_os = "linux")]
+            Kernel::Ready(attached) => {
+                let session = attached.session.take().ok_or_else(|| {
+                    Failure::kernel(
+                        ControlCode::Busy,
+                        ADMISSION,
+                        "terminal unmount already admitted",
+                    )
+                })?;
+                value.revoke();
+                drop(entries);
+                self.guard_custody(token, || {
+                    self.force_admitted(token, inline, workspace, session, commit)
+                })
+            }
         }
-        if self.export.is_some() {
-            drop(entries);
-            // The export owner rechecks the ticket when taking custody.
-            return self.force_export(token, inline, ticket);
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let Kernel::Ready(attached) = &mut value.kernel else {
-                return Err(Failure::kernel(
-                    ControlCode::Busy,
-                    ADMISSION,
-                    "no FUSE session",
-                ));
-            };
-            let session = attached.session.take().ok_or_else(|| {
-                Failure::kernel(
-                    ControlCode::Busy,
-                    ADMISSION,
-                    "terminal unmount already admitted",
-                )
-            })?;
-            value.revoke();
-            let workspace = value.workspace.clone();
-            drop(entries);
-            self.guard_custody(token, || {
-                self.force_admitted(token, inline, workspace, session, commit)
-            })
-        }
-        #[cfg(not(target_os = "linux"))]
-        Err(Failure::kernel(
-            ControlCode::Invalid,
-            ADMISSION,
-            "kernel serving requires Linux",
-        ))
     }
-}
 
-#[cfg(target_os = "linux")]
-impl Service {
+    #[cfg(target_os = "linux")]
     fn force_admitted(
         &self,
         token: WorkspaceToken,

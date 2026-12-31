@@ -1,6 +1,5 @@
 //! Explicit control operations with short local admission and original receipts.
 use super::super::{
-    receipts::KernelFailure,
     registry::{bound_mut, Binding, Entry, UnwindGuard},
     Failure, Service, Success,
 };
@@ -178,12 +177,11 @@ impl Service {
             let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
             // An idle ending decided under this lock: refused before any effect.
             if self.is_ending() {
-                return Err(Failure::Kernel(Box::new(KernelFailure {
-                    code: ControlCode::Busy,
-                    phase: "mount:ending",
-                    detail: "the daemon is ending after its idle period; start another".into(),
-                    evidence: None,
-                })));
+                return Err(Failure::kernel(
+                    ControlCode::Busy,
+                    "mount:ending",
+                    "the daemon is ending after its idle period; start another",
+                ));
             }
             if entries.contains_key(&workspace) {
                 return Err(Failure::Rejected(
@@ -441,39 +439,6 @@ impl Service {
                 _ => Err(Failure::Commit(failed)),
             },
         }
-    }
-    /// Poison recovery stores this exact owner only; a poisoned registry never
-    /// authorizes another product operation.
-    pub(crate) fn settle(
-        &self,
-        token: WorkspaceToken,
-        kernel: super::super::kernel::Kernel,
-        activity: Work,
-    ) {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Ok(binding) = bound_mut(&mut entries, token) {
-            if activity == Work::Idle && matches!(kernel, super::super::kernel::Kernel::Unattached)
-            {
-                binding.attach_started = false;
-                binding.target = None;
-            }
-            binding.kernel = kernel;
-            binding.enter(activity);
-            binding.epoch = binding.epoch.saturating_add(1);
-        }
-    }
-    /// Hands an attach's hold on its explicit mount point to its binding,
-    /// before any kernel effect, so the hold lasts until it is detached. A
-    /// binding that cannot take it refuses the attach (the hold is
-    /// released); a poisoned registry answers `Poisoned` as elsewhere.
-    pub(crate) fn hold_target(
-        &self,
-        token: WorkspaceToken,
-        reserved: Option<super::super::kernel::Reserved>,
-    ) -> Result<(), Failure> {
-        let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
-        bound_mut(&mut entries, token)?.target = reserved;
-        Ok(())
     }
     /// After a Commit's answer, hands the overlay reclamation its releases
     /// left queued to the overlay's `layerfs-reclaim` thread and returns: one

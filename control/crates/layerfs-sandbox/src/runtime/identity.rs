@@ -1,10 +1,12 @@
 //! Validated full Engine IDs; never a prefix, name, PID or guessed path.
 use super::RuntimeError;
 use std::fmt;
+/// Exact acknowledged container identity, never a name/prefix selector.
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
-struct EngineId([u8; 64]);
-impl EngineId {
-    fn parse(value: &str) -> Result<Self, RuntimeError> {
+pub struct ContainerId([u8; 64]);
+impl ContainerId {
+    /// Validates a full acknowledged Engine identity.
+    pub fn parse(value: &str) -> Result<Self, RuntimeError> {
         if value.len() != 64
             || !value
                 .bytes()
@@ -17,21 +19,9 @@ impl EngineId {
         bytes.copy_from_slice(value.as_bytes());
         Ok(Self(bytes))
     }
-    fn text(&self) -> &str {
-        std::str::from_utf8(&self.0).expect("validated ASCII identity")
-    }
-}
-/// Exact acknowledged container identity, never a name/prefix selector.
-#[derive(Clone, Copy, Eq, PartialEq, Hash)]
-pub struct ContainerId(EngineId);
-impl ContainerId {
-    /// Validates a full acknowledged Engine identity.
-    pub fn parse(value: &str) -> Result<Self, RuntimeError> {
-        EngineId::parse(value).map(Self)
-    }
     /// Exact Engine path component.
     pub fn as_str(&self) -> &str {
-        self.0.text()
+        std::str::from_utf8(&self.0).expect("validated ASCII identity")
     }
     /// A fresh random identity in the Engine's form (64 lowercase hex, not
     /// all zero), so records, names and the cgroup directory treat a local

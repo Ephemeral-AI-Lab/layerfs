@@ -12,23 +12,8 @@ impl WorkspaceApi<'_> {
     ) -> Result<BoundWorkspace, Box<OperationFailure>> {
         self.bind_target(workspace, BindTarget::Id(branch))
     }
-    /// [`Self::bind`] of Branch `branch` of project `project`, found by the
-    /// daemon on the Workspace's own Store reader (#64). A missing project or
-    /// Branch is the daemon's `SdkRefused` answer, kept as it came.
-    pub(crate) fn bind_named(
-        &mut self,
-        workspace: WorkspaceId,
-        project: &str,
-        branch: &str,
-    ) -> Result<BoundWorkspace, Box<OperationFailure>> {
-        let target = BindTarget::Named {
-            project: project.to_owned(),
-            branch: branch.to_owned(),
-        };
-        self.bind_target(workspace, target)
-    }
     /// The one bind request, with the place this channel knows.
-    fn bind_target(
+    pub(super) fn bind_target(
         &mut self,
         workspace: WorkspaceId,
         target: BindTarget,
@@ -43,9 +28,7 @@ impl WorkspaceApi<'_> {
             reply => Err(OperationFailure::unexpected(request, reply)),
         }
     }
-}
 
-impl WorkspaceApi<'_> {
     /// Attaches one bound Workspace once. Ready means the kernel mount exists,
     /// the handshake completed and every receive loop is serving. A lost reply
     /// leaves the outcome unknown. Read status by token and never replay it.
@@ -65,7 +48,7 @@ impl WorkspaceApi<'_> {
     }
     /// The one attach request, with this channel's writeback, target and
     /// `allow_other`.
-    fn attach_at(
+    pub(super) fn attach_at(
         &mut self,
         token: WorkspaceToken,
         name: Option<String>,

@@ -260,8 +260,8 @@ impl Service {
         if allow_other {
             return self.refuse_attach(token, "attach:allow-other", Self::ALLOW_OTHER_OFF_ROUTE);
         }
-        if let Some(export) = self.export.clone() {
-            return self.attach_export(&export, token, (name, target));
+        if let Some(export) = &self.export {
+            return self.attach_export(export, token, (name, target));
         }
         self.refuse_broken(token)?;
         Err(Failure::Rejected(

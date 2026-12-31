@@ -1,7 +1,9 @@
 //! Logical binding and kernel mount acknowledgements.
 use crate::{internal::Control, OperationFailure};
 use layerfs_history::{BranchId, BranchSnapshot, WorkspaceId};
-use layerfs_protocol::daemon::{MountPlace, ReadyMount, Reply, Request, WorkspaceToken};
+use layerfs_protocol::daemon::{
+    BindTarget, MountPlace, ReadyMount, Reply, Request, WorkspaceToken,
+};
 use std::fmt;
 
 /// Explicit filesystem operations on one caller-owned sequential control channel.
@@ -31,7 +33,6 @@ impl<'a> WorkspaceApi<'a> {
         Self::from_control(&mut sandbox.control)
     }
     /// Borrows an authenticated control channel directly.
-    #[cfg(unix)]
     pub fn from_control(control: &'a mut Control) -> Self {
         Self {
             control,
@@ -144,7 +145,11 @@ impl WorkspaceApi<'_> {
         (project, branch): (&str, &str),
         name: Option<&str>,
     ) -> Result<MountedWorkspace, Box<MountFailure>> {
-        let bound = self.bind_named(workspace, project, branch);
+        let target = BindTarget::Named {
+            project: project.to_owned(),
+            branch: branch.to_owned(),
+        };
+        let bound = self.bind_target(workspace, target);
         self.attached(bound, name)
     }
     /// The attach step of a mount whose bind answered `bound`.
@@ -159,11 +164,7 @@ impl WorkspaceApi<'_> {
                 failure,
             })
         })?;
-        let ready = match name {
-            Some(name) => self.attach_named(bound.token, name),
-            None => self.attach(bound.token),
-        };
-        match ready {
+        match self.attach_at(bound.token, name.map(str::to_owned)) {
             Ok(ready) => Ok(MountedWorkspace { bound, ready }),
             Err(failure) => Err(Box::new(MountFailure {
                 bound: Some(bound),

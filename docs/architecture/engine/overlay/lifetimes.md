@@ -107,6 +107,12 @@ last reference goes:
 | 3 | `OPERATION_RECORD` | `release_operation` | Deletes one envelope of an operation's records with one statement; the last one ends the item. What the first envelope leaves goes whole if it can (below) |
 | 4 | `SWEEP` | Unlink of an unheld file; the last release of an orphan; a shrink that discards more than a page | One bounded page of one file: full layer removal (cells, pieces, staircase rows, then a removable inode row) or the rows a shrink hid (cells, pieces, dominated steps), sharing the page across stages |
 
+A shrink walks the cell and piece indexes separately in descending offset
+order. Both use the same visibility check and drop consecutive hidden rows
+in runs. Each visited row uses one slot, including a row kept in place.
+Only removed payload adds stored bytes to the receipt. Full layer removal
+reserves a row for the final inode check when dropping pieces and steps.
+
 The disposable overlay schema (42) stores four kinds. Every item stays in
 primary key order. A maintenance turn checks the Workspace capture and the
 existing captured reader table before selecting a task. When either still

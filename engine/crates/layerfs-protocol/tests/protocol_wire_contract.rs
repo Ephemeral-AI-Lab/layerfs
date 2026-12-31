@@ -133,3 +133,37 @@ fn revocation_and_pending_cleanup_have_distinct_receipts() {
         assert!(Answer::decode(&bytes).is_err());
     }
 }
+
+#[test]
+fn commit_text_flags_and_field_order_are_stable() {
+    use layerfs_protocol::daemon::CommitControl;
+
+    let token = token();
+    let call = Call {
+        id: 42,
+        request: Request::Commit(
+            CommitControl {
+                token,
+                force: true,
+                message: Some(String::new()),
+                caller: Some("abc".into()),
+                expected: None,
+            },
+            None,
+        ),
+    };
+    let mut bytes = prefix(b"LFSC\x04", call.id, 2);
+    bytes.push(0); // no attempt
+    bytes.extend_from_slice(&token.workspace.to_bytes());
+    bytes.extend_from_slice(&token.namespace.to_be_bytes());
+    bytes.push(1); // force
+    let message = bytes.len();
+    bytes.extend_from_slice(b"\x01\x00\x00\x01\x00\x03abc\x00");
+    assert_eq!(call.encode().unwrap(), bytes);
+    assert_eq!(Call::decode(&bytes).unwrap(), call);
+    for flag in [message, message + 3] {
+        let mut invalid = bytes.clone();
+        invalid[flag] = 2;
+        assert!(Call::decode(&invalid).is_err());
+    }
+}

@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 /// A serving export and the mount the host client holds of it.
 pub(crate) struct Exported {
+    pub(super) serving: Arc<super::export::ExportServing>,
     pub server: Server,
     pub mount: KernelMount,
     pub ready: ReadyMount,
