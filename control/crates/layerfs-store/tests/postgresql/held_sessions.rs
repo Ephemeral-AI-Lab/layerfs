@@ -535,6 +535,64 @@ fn compaction_status_and_recovery_read_the_recorded_schema() {
     );
 }
 
+/// A compaction killed in its mark leaves this home's record and a label in
+/// the Store. After a reboot nothing here can tell the label's owner from a
+/// live one elsewhere. The Store key can: it refuses while the run's session
+/// lives, and then the next compaction clears both.
+#[test]
+fn a_compaction_that_died_before_a_reboot_does_not_refuse_the_next() {
+    use layerfs_history::{GcIntent, GcIntentKind, GcScopeKind, HistoryCatalog};
+    use layerfs_store::admin::{maintenance::compact::compact_with, record::intent};
+
+    let Some(source) = url() else { return };
+    let _serial = serial();
+    pool::close_idle(Duration::ZERO);
+    let (database, home, _open) = connected(&source);
+    let mut client = postgres::Client::connect(&database.url(), postgres::NoTls).unwrap();
+    let mut one = |sql: &str| client.query_one(sql, &[]).unwrap();
+    let catalog: Vec<u8> = one("SELECT catalog_id FROM layerfs.history_meta").get(0);
+    let compact = || {
+        let related = layerfs_store::Related {
+            store_idle: idle,
+            store_idle_except: None,
+            can_remove_project: idle,
+        };
+        let mut sink = |_| {};
+        let mut events = layerfs_home::reply::events::Events::new(&mut sink);
+        compact_with(&home, &mut events, "pgs", related)
+    };
+    for (uncertain, code) in [(false, "Busy"), (true, "Unresolved")] {
+        let op = intent::mark(&home, "pgs", intent::COMPACT, "mark", SdkValue::Null)
+            .unwrap()
+            .unwrap();
+        intent::leave(&home, "pgs", &op, "lost reply").unwrap();
+        let (kind, scope) = (GcIntentKind::Compaction, GcScopeKind::Store);
+        let label = GcIntent::operation([7; 16], kind, scope, catalog.clone())
+            .owned(Some("pid:1@1@ns:1"), Some("boot:0:another"));
+        let selection = PostgresSelection::new(database.url(), "layerfs");
+        let run = PostgresHandles::open_writable(&selection, BINDING, [71; 32]).unwrap();
+        run.history.gc_register(&label).unwrap();
+        if uncertain {
+            assert!(run.history.gc_mark_uncertain(&[7; 16]).unwrap());
+        }
+        let refused = compact().unwrap_err();
+        assert_eq!(refused.code, code, "{refused:?}");
+
+        drop(run);
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        let held = "SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND \
+                    database=(SELECT oid FROM pg_database WHERE datname=current_database())";
+        while one(held).get::<_, i64>(0) > 0 {
+            assert!(std::time::Instant::now() < end, "the session did not end");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        compact().unwrap_or_else(|refusal| panic!("{code}: {refusal:?}"));
+        let labels: i64 = one("SELECT count(*) FROM layerfs.gc_intent").get(0);
+        assert_eq!(labels, 0, "{code}");
+        assert!(StoreRecord::of(&home, "pgs").unwrap().op().is_none());
+    }
+}
+
 #[test]
 fn an_upgrade_renews_the_login_revision() {
     let Some(source) = url() else { return };

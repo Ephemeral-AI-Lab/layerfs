@@ -176,19 +176,25 @@ pub(crate) fn round(
     }))
 }
 
-/// Drops what dead imports left: their labels, and the rows of their working
-/// tables. The caller holds the Store key alone. An import takes that key
-/// shared before it writes its label, keeps it on its one connection until it
-/// ends, and never reopens, so every import label here is dead whatever host
-/// its owner ran on. Only one that this session holds itself is not: its key
-/// does not exclude our own claim, so it stays and the registration refuses.
+/// Drops what dead imports left, their labels and the rows of their working
+/// tables, and the label of a compaction that died in its mark. The caller
+/// holds the Store key alone. An import takes that key shared before it writes
+/// its label, keeps it on its one connection until it ends, and never reopens,
+/// so every import label here is dead whatever host its owner ran on. Only one
+/// that this session holds itself is not: its key does not exclude our own
+/// claim, so it stays and the registration refuses.
 /// Mounts and merges do reopen, so their labels are left to the registration.
+///
+/// A compaction holds the key alone from before its label until it ends, on a
+/// session that never reopens, so its label is dead here too. It goes only when
+/// there is no op record: with one it keeps imports out until `settle_leftover`
+/// has settled the record.
 ///
 /// It runs only on the connection of `epoch`, which took the key: a session
 /// that reopened no longer holds it, and could take a live import for dead.
-fn discard_dead_imports(session: &Arc<Session>, schema: &str, epoch: u64) -> HistoryResult<()> {
+fn discard_dead_work(session: &Arc<Session>, schema: &str, epoch: u64) -> HistoryResult<()> {
     let body = |tx: &Transaction<'_>| {
-        // Inside the turn: another thread may register an import before it.
+        // Inside the turn: another thread may register one before it.
         let held = session.held_op_ids()?;
         // A reader of the working tables must not hold the call for ever.
         tx.batch(&format!(
@@ -199,7 +205,9 @@ fn discard_dead_imports(session: &Arc<Session>, schema: &str, epoch: u64) -> His
         let labels = |head: &str| {
             let sql = format!(
                 "{head} FROM {schema}.gc_intent \
-                  WHERE kind='init' AND state<>'done' AND op_id<>ALL($1::bytea[])"
+                  WHERE (kind='init' OR kind='compaction' \
+                         AND NOT EXISTS(SELECT 1 FROM {schema}.gc_op)) \
+                    AND state<>'done' AND op_id<>ALL($1::bytea[])"
             );
             tx.typed(&sql, &[&held], held.len() as u64 * 16)
         };
@@ -314,7 +322,7 @@ impl PostgresHandles {
             std::sync::atomic::Ordering::SeqCst,
         );
         metrics.generation_before = u64::try_from(generation).unwrap_or(0);
-        discard_dead_imports(&session, &schema, claim.epoch)?;
+        discard_dead_work(&session, &schema, claim.epoch)?;
         if let Some(receipt) = settle_leftover(&session, &schema, metrics)? {
             return Ok(receipt);
         }

@@ -258,9 +258,12 @@ pub(crate) fn recover(
             let url = store::url(record)?;
             let schema = upgrade::postgresql_schema(record)?;
             match layerfs_persistence::postgresql_compact_status(&url, &schema) {
-                Ok(None) => settled(),
-                Ok(Some(pg_op)) if pg_op.status().state == "busy" => running(),
-                Ok(Some(_)) => settled(),
+                // The server still runs a session that wrote its record.
+                Ok(Some(run)) if !run.intent_only && run.status().state == "busy" => running(),
+                // A label alone proves nothing: this home's run may have left
+                // it before a reboot. The run is over, and one of another home
+                // holds the Store key, which refuses a compaction.
+                Ok(_) => settled(),
                 // the server's own error, never `Busy` (N10)
                 Err(error) => Err(unanswered(store, op, &error)),
             }

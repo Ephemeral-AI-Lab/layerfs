@@ -1000,13 +1000,13 @@ A refusal preserves the settled generation and the operation ID. A later
 explicit compaction can claim the key and finish the release without
 marking, swapping, or settling the totals again.
 
-#### Dead imports
+#### Dead imports and compactions
 
 A killed import leaves its `gc_intent` label, and may leave rows in the three
 `init_*` tables. A compaction removes both in one transaction, right after it
 has claimed the Store key and read the generation
 ([`compact/run.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/compact/run.rs)
-`discard_dead_imports`). It asks no boot id and no process id, so an import
+`discard_dead_work`). It asks no boot id and no process id, so an import
 killed on another host or in a container blocks nothing:
 
 - An import takes the Store key shared before it writes its label and holds it
@@ -1026,8 +1026,20 @@ killed on another host or in a container blocks nothing:
 - What dead imports left goes also when their label is marked uncertain, since
   nothing can still commit for them, and also when the compaction is refused
   afterwards, for example by a mount.
+- The computer that died is no exception after a reboot, nor one that lost only
+  its connection: its home's marker of the dead call gives way to the key
+  ([`compact.rs`](../../../../control/crates/layerfs-store/src/admin/maintenance/compact.rs)
+  `recover`).
+- A compaction holds the key alone from before its label until it ends, and its
+  session never reopens either. One that died in its mark left no `gc_op`
+  record, only its label, which goes the same way, also when it is marked
+  uncertain. With a record, the label stays until the record is settled. Until
+  the next compaction such a label still refuses imports, mounts and removals,
+  unless it is not marked uncertain and the caller can tell that its owner is
+  dead, as on the same computer before a reboot.
 - Labels of mounts and merges stay: those sessions reopen and take their keys
-  again. `done` labels stay as the operator's audit.
+  again. Labels of removals stay too, and `done` labels as the operator's
+  audit.
 - The rows go with one `TRUNCATE ... CONTINUE IDENTITY`, so no operation id is
   used twice. A reader that holds one of the tables longer than `lock_timeout`
   makes the call `Busy`, and neither labels nor rows have changed.
@@ -2359,7 +2371,7 @@ reuses an operation id
 | --- | --- | --- |
 | [`open_check.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql_session/open_check.rs) | `LAYERFS_TEST_POSTGRES_URL=… cargo +1.85.1 test --locked -p layerfs-persistence --test postgresql_session open_check` | `Full` and `Light` refusals |
 | [`acquisition_compaction.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql_gc/acquisition_compaction.rs) | `LAYERFS_TEST_POSTGRES_URL=… cargo +1.85.1 test --locked -p layerfs-persistence --test postgresql_gc acquisition_compaction` | Compaction after the last release, never touching a live operation |
-| [`dead_imports.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql_gc/dead_imports.rs) | same, `--test postgresql_gc dead_imports` | [Dead imports](#dead-imports): a label and rows of a killed import on another host go; a live import (also one marked uncertain, or registered by the same session meanwhile), a mount, a merge and a slow reader refuse |
+| [`dead_imports.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql_gc/dead_imports.rs) | same, `--test postgresql_gc dead_imports` | [Dead imports and compactions](#dead-imports-and-compactions): a label and rows of a killed import on another host go, and the label of a compaction killed in its mark; a live import (also one marked uncertain, or registered by the same session meanwhile), a mount, a merge and a slow reader refuse |
 | [`placement.rs`](../../../../engine/crates/layerfs-persistence/tests/acquisition/placement.rs) | `LAYERFS_TEST_POSTGRES_URL=… cargo +1.85.1 test --locked -p layerfs-persistence --test acquisition placement` | Set-window placement gives the per-row loop's first refusal, rows and charges (repeated names and positions, unsigned positions, stored-row dependencies, all-hardlink and large mixed directories), both backends |
 | [`placement_fault.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql_acquisition/placement_fault.rs) | same, `--test postgresql_acquisition placement_fault` | Drop and kill at every step of a placement unit's replies (`fault_proxy::steps`): the unit is atomic, never replayed |
 | [`placement_reads.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql_acquisition/placement_reads.rs) | same, `--test postgresql_acquisition placement_reads` | One directory placed in many small windows reads each child a few times, with no statistics and with those of an earlier operation (counted, not timed) |

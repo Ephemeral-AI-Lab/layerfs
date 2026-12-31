@@ -38,5 +38,8 @@ own progress lists. The common call table and admission matrix are unchanged.
 The engine alone decides that an Init is dead before it removes what the Init
 left. SQLite proves the owner dead. PostgreSQL holds the Store key alone, which
 no live Init allows
-([Dead imports](../../engine/store/postgresql.md#dead-imports)). A home marker
-or a failed status probe grants no such authority.
+([Dead imports and compactions](../../engine/store/postgresql.md#dead-imports-and-compactions)). A home marker
+or a failed status probe grants no such authority. So the marker of a PostgreSQL
+compaction whose process is gone goes when the server answers, unless a session
+of the server still runs the recorded rebuild: a label alone, also one this
+computer left before a reboot, does not keep it, and the key decides.
