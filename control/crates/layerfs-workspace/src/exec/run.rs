@@ -190,7 +190,7 @@ pub fn exec(host: &Host, exec: &Exec<'_>) -> Outcome {
         folder,
         exec: id.to_string(),
     });
-    // its stop handle is recorded once the command runs in it
+    // its stop handle is recorded before the command runs
     let record = ExecRecord::new(&id, &workspace, (&directory, exec.record.name())).started_by(
         exec.tag,
         exec.caller,

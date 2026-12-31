@@ -241,7 +241,12 @@ fn a_command_that_cannot_start_says_why_and_leaves_nothing() {
         (nowhere, "/bin/echo"),
         (request(&["no-such-program"]), "no-such-program"),
     ] {
-        let mut told = |_: &Stop| -> std::io::Result<()> { panic!("it never ran") };
+        // told before its process tries: the handle then names nothing
+        let mut handle = None;
+        let mut told = |stop: &Stop| -> std::io::Result<()> {
+            handle = Some(stop.clone());
+            Ok(())
+        };
         let slot = ExecSlot {
             workspace: "ws1",
             exec: "e1",
@@ -257,6 +262,8 @@ fn a_command_that_cannot_start_says_why_and_leaves_nothing() {
                  such file or directory (os error 2)"
             )
         );
+        let stop = handle.expect("its handle");
+        assert!(!layerfs_sandbox::cancel::running(&stop).unwrap());
         assert!(!group.join("ws-ws1").join("exec-e1").exists());
     }
     sandbox.stop(5).unwrap();

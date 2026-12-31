@@ -42,10 +42,11 @@ impl Sandbox {
     /// runs and closed on root exit, or `/dev/null` with none. The exit
     /// code is 128 + the signal for a command a signal ended, as the Engine
     /// reports it; the process id is diagnostic only. A `slot` is told the
-    /// command's stop handle, its process group and leader, before its
-    /// output is read; a slot that fails ends the group at once. One that
-    /// refuses it as interrupted (a cancel came first) lets the command run
-    /// on to that end, which its exit code then reports. The thread that
+    /// command's stop handle, its process group and leader, while its
+    /// process is [`held`], and only then does it become the command; a slot
+    /// that fails ends the group at once. One that refuses it as interrupted
+    /// (a cancel came first) lets the process run on to that end, which its
+    /// exit code then reports. The thread that
     /// waits for the command is admitted before the command starts: one the
     /// OS refuses is the error, with nothing launched.
     pub fn run_in(
@@ -57,9 +58,15 @@ impl Sandbox {
     ) -> Result<ExecExit, Box<WireFailure>> {
         request.check().map_err(|cause| self.failure(cause))?;
         self.live()?;
-        let mut command = Command::new(&request.arguments[0]);
+        let mut command = match &slot {
+            Some(_) => held(request),
+            None => {
+                let mut command = Command::new(&request.arguments[0]);
+                command.args(&request.arguments[1..]);
+                command
+            }
+        };
         command
-            .args(&request.arguments[1..])
             .env_clear()
             .env("PATH", host_search_path())
             .envs(user_environment())
@@ -68,9 +75,9 @@ impl Sandbox {
             .uid(request.identity.uid)
             .gid(request.identity.gid)
             .process_group(0)
-            .stdin(match request.stdin {
-                Some(_) => Stdio::piped(),
-                None => Stdio::null(),
+            .stdin(match request.stdin.is_some() || slot.is_some() {
+                true => Stdio::piped(),
+                false => Stdio::null(),
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -99,7 +106,7 @@ impl Sandbox {
             failure.attempted = true;
             failure
         };
-        // named before anything is waited for: the leader is not reaped
+        // named before it is released: the leader is not reaped
         // before the wait below, so it is observable even once it exited
         let named = LocalProcess::observe(pid)
             .and_then(|leader| groups::name(self.directory(), leader).map(|()| leader));
@@ -111,13 +118,21 @@ impl Sandbox {
             _ => Ok(()),
         };
         let leader = match (named, told) {
-            (Ok(leader), Ok(())) => leader,
-            // a cancel came before the handle was told: the command ends
-            // here and runs on to that end, which its exit reports
+            (Ok(leader), Ok(())) => {
+                if let (Some(_), Some(stdin)) = (&slot, &mut child.stdin) {
+                    // the line `held` waits for; one that ended meanwhile
+                    // does not read it: its exit says so
+                    let _ = stdin.write_all(b"\n");
+                }
+                leader
+            }
+            // a cancel came before the handle was told: the process ends
+            // here, by the kill or with its input, and its exit reports it
             (Ok(leader), Err(error)) if error.kind() == io::ErrorKind::Interrupted => {
                 if let Ok(group) = process::pid(pid) {
                     let _ = killpg(group, Signal::SIGKILL);
                 }
+                child.stdin = None;
                 leader
             }
             (Err(error), _) | (_, Err(error)) => return Err(ended(child, error)),
@@ -149,6 +164,33 @@ impl Sandbox {
             output_held: driven.output_held,
         })
     }
+}
+
+/// `request` held in a `bash` until its caller has recorded how to stop it
+/// and writes a line: the same process then becomes the command. A caller
+/// that is gone before that ends its input, and the command never runs. The
+/// command of a Workspace is a `bash` too, so one that is missing is the same
+/// error. `-p` takes no function, option or start file from the environment,
+/// where a function named `read` would let the command run at once, and
+/// `--norc` not the `.bashrc` that bash runs when `SSH_CLIENT` is set; the two
+/// lists of options `-p` would not pass on go through `env`.
+fn held(request: &ExecRequest) -> Command {
+    let input = match request.stdin {
+        Some(_) => "",
+        None => " </dev/null",
+    };
+    let mut command = Command::new("bash");
+    command.args(["--norc", "-p", "-c"]);
+    command.arg(format!(r#"TMOUT=0 read -r _ && exec "$@"{input}"#));
+    command.arg("bash");
+    let options =
+        |entry: &&String| entry.starts_with("SHELLOPTS=") || entry.starts_with("BASHOPTS=");
+    let options: Vec<_> = request.environment.iter().filter(options).collect();
+    if !options.is_empty() {
+        command.arg("/usr/bin/env").args(options);
+    }
+    command.args(&request.arguments);
+    command
 }
 
 /// The caller's Rust and Git locations, when present, so a command

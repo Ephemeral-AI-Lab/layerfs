@@ -458,11 +458,12 @@ impl Running {
         })
     }
 
-    /// Records the command's stop handle once it is known: once the
-    /// command runs in it, so a cancel before that finds no handle and is
+    /// Records the command's stop handle once it is known and before the
+    /// command runs: a record without one, whose owner is gone, is of a
+    /// command that never ran. A cancel before that finds no handle and is
     /// answered as one this owner carries out. Such a cancel, marked
     /// first, is refused here as interrupted: the runtime then ends the
-    /// command at once.
+    /// process that was to become the command.
     pub fn spawned(&self, stop: &Stop) -> std::io::Result<()> {
         let io = |refusal: SdkRefusal| std::io::Error::other(refusal.message);
         let _sandbox = lock_in(&self.dir, &self.sandbox).map_err(io)?;
