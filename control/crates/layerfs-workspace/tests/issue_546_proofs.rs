@@ -768,7 +768,7 @@ fn part2_zero_commands_outlive_a_close() {
             exec_record::is_closed(&fx.directory, &ws_id).unwrap(),
             "round {round}: closed marker must be set"
         );
-        let surviving: Vec<_> = exec_record::running(&fx.directory)
+        let surviving: Vec<_> = exec_record::running(&fx.directory, None)
             .unwrap_or_default()
             .into_iter()
             .filter(|r| r.workspace == ws_id)

@@ -121,7 +121,7 @@ the daemon. A record with no name (mounted before every Workspace had one)
 is listed as `<sandbox>:<id>`, its record's id, the handle `workspace
 unmount` takes for it (by its path when a worker of an earlier build sends
 no id), and ordered by its path. Rows are ordered by Sandbox, then name;
-the cursor carries `--sandbox`, `--project` and `--by`. `caller` is the mount record's caller; `running` is the running commands' exec ids, and `commands` uses the `sandbox get` command row form. When the Sandbox's exec records cannot be read, `running` and `commands` are null (unknown), as in `sandbox get`, never an empty list.
+the cursor carries `--sandbox`, `--project` and `--by`. `caller` is the mount record's caller; `running` is the running commands' exec ids, and `commands` uses the `sandbox get` command row form. When the Workspace's own exec records cannot be read, `running` and `commands` are null (unknown), as in `sandbox get`, never an empty list.
 
 The caller passes the cursor and page budget to each record owner. Each
 returns its ordered prefix and whether it found another row. The caller
@@ -129,22 +129,29 @@ merges those prefixes, since Sandbox names on different machines can
 interleave. A failure is reported on the page that reaches its Sandbox,
 including when the Sandbox that supplied the cursor becomes unavailable.
 
-The owner seeks the name (the path for a legacy unnamed Workspace) in
-a private, rebuildable ordered index beside the Sandbox's `workspace/`
-folder. The ID-named mount records remain authoritative. Atomic record
-replacement and removal change the directory's identity or timestamps.
-On Linux and macOS the disposable index is an offset table followed by
-ordered filename/name pairs. A page binary-searches this file. Its builder
-sorts up to 256 keys and 32 KiB of name/filename bytes in memory, spilling
-larger inventories to a private temporary SQLite sorter with a 256 KiB
-pager cache target. A rename publishes the complete file; a seal names the
-source directory and the exact index file. Only a matching index written
-on a strictly later filesystem tick is reused. Mounts and unmounts continue
-while a stable inventory is indexed; an ambiguous start tick requires the
-Sandbox lock to build that index. A read-only or busy home can answer from
-the records, keeping only enough keys for the remaining page and lookahead.
-The same scan serves platforms without these directory identity and time
-facts. A matching index needs payload reads only for the page and lookahead.
+The owner lists the Sandbox's ID-named mount records directly from its
+`workspace/` folder, which remains authoritative. Each request scans the
+directory once, reading each record once, and keeps only the records the
+page may still take, ordered by name (the path for a legacy unnamed
+Workspace) and filename: at most the remaining page's rows and lookahead,
+and none past the record whose lower-bound row bytes (the text fields its
+row shows; a `store` or `project` alone is not shown) already fill the
+page's byte budget, plus the lookahead. A kept record holds only the fields
+its row shows (unknown fields are dropped when it is read), while that
+text stays within twice the page budget; past that only the filename is
+kept, and the record is read again when emitted and refused `Failed`
+(`workspace.list: mount record changed during listing`) when its name
+changed in between, or when it is gone and later records were left out by
+the bytes kept for it. When the page is already full, the scan
+stops at the first qualifying record to set `more`: it builds no row and
+reads no command record. A row reads only its own Workspace's command
+records (`workspace/<id>/exec/`), and only those that name that Workspace;
+when they cannot be read its `running` and `commands` are null. The caller merges a worker's ordered rows with
+its own in one linear pass (it sorts only rows an earlier worker sent
+unordered). The same scan serves every platform. No ordered index, seal,
+temporary file or build lock is written beside the records, so a
+read-only home answers and a directory left with an older build's index
+files is read from the records alone.
 
 ```console
 $ layerfs workspace list

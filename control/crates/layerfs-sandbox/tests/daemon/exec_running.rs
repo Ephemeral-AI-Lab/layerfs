@@ -103,7 +103,11 @@ fn a_record_keeps_its_tag_and_program_and_one_from_before_them_decodes() {
 #[test]
 fn running_lists_the_commands_whose_owner_still_runs() {
     let dir = folder("live");
-    assert_eq!(running(&dir), Some(Vec::new()), "no record folder yet");
+    assert_eq!(
+        running(&dir, None),
+        Some(Vec::new()),
+        "no record folder yet"
+    );
 
     // two commands this process owns, in two Workspaces, and their order
     let start = |id: &str, workspace: &str, started: i64| {
@@ -137,7 +141,7 @@ fn running_lists_the_commands_whose_owner_still_runs() {
     );
 
     let ids = |dir: &PathBuf| -> Vec<(String, String)> {
-        (running(dir).unwrap().into_iter())
+        (running(dir, None).unwrap().into_iter())
             .map(|record| (record.id, record.workspace))
             .collect()
     };
@@ -155,6 +159,6 @@ fn running_lists_the_commands_whose_owner_still_runs() {
 
     // records that cannot be read: not an empty list
     std::fs::write(exec::file(&dir, "aa", "e-broken"), b"{").unwrap();
-    assert_eq!(running(&dir), None);
+    assert_eq!(running(&dir, None), None);
     std::fs::remove_dir_all(&dir).unwrap();
 }

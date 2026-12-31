@@ -179,7 +179,7 @@ fn listed(answer: SdkValue, directory: &std::path::Path) -> Outcome {
             .find(|(_, r)| path.is_some() && r.path() == path)
             .map(|(_, r)| r)
     };
-    let commands = crate::record::exec::running(directory);
+    let commands = crate::record::exec::running(directory, None);
     let running_in = |workspace: Option<&str>| match &commands {
         None => SdkValue::Null,
         Some(commands) => SdkValue::List(

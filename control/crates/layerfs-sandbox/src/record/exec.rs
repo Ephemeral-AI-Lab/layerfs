@@ -322,16 +322,19 @@ pub fn listed(dir: &Path, workspace: Option<&str>) -> Result<Vec<(PathBuf, ExecR
     Ok(found)
 }
 
-/// The commands still running in Sandbox folder `dir`, oldest first: every
+/// The commands still running in Sandbox folder `dir`, of Workspace
+/// `workspace` (only records in its folder that name it) or of all its
+/// Workspaces ([`listed`]), oldest first: every
 /// record active by [`ExecRecord::active`] (its owner process runs, or a
 /// `detached` record with live descendants), the rule
 /// `sandbox.remove` and `workspace.unmount` refuse `Busy` by
 /// ([`super::cancel::settle`]). An ended stale/detached record is left out and
 /// left alone: this is a read, and the next cancel, settle, unmount or close
 /// ends/reaps it. `None` when the records cannot be read.
-pub fn running(dir: &Path) -> Option<Vec<ExecRecord>> {
-    let mut live: Vec<ExecRecord> = (listed(dir, None).ok()?.into_iter())
+pub fn running(dir: &Path, workspace: Option<&str>) -> Option<Vec<ExecRecord>> {
+    let mut live: Vec<ExecRecord> = (listed(dir, workspace).ok()?.into_iter())
         .map(|(_, record)| record)
+        .filter(|record| workspace.is_none_or(|id| record.workspace == id))
         .filter(ExecRecord::active)
         .collect();
     live.sort_by(|a, b| (a.started, &a.id).cmp(&(b.started, &b.id)));

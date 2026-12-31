@@ -193,7 +193,7 @@ pub(super) fn removed_held(
     let force = request.force;
     // the commands this home records, which a forced remove cancels first
     let running = match force {
-        true => crate::record::exec::running(&found.dir(home)).unwrap_or_default(),
+        true => crate::record::exec::running(&found.dir(home), None).unwrap_or_default(),
         false => Vec::new(),
     };
     let first = if running.is_empty() { "stop" } else { "cancel" };

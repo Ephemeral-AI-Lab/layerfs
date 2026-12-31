@@ -227,7 +227,7 @@ fn a_detached_exec_record_is_cancelled_settled_and_reaped_when_descendant_ends()
     let file = exec::file(&dir, WORKSPACE, id.as_str());
     let stored = exec::read(&file).unwrap().expect("detached record kept");
     assert!(stored.detached);
-    assert_eq!(exec::running(&dir).unwrap().len(), 1);
+    assert_eq!(exec::running(&dir, None).unwrap().len(), 1);
 
     // Without force, settle refuses Busy while the detached descendant still runs.
     let busy = settle(&dir, "s1", false).unwrap_err();
@@ -241,7 +241,7 @@ fn a_detached_exec_record_is_cancelled_settled_and_reaped_when_descendant_ends()
     assert_eq!(outcome, Outcome::Cancelled("SIGTERM"));
     reaper.join().unwrap();
     assert!(exec::read(&file).unwrap().is_none());
-    assert!(exec::running(&dir).unwrap().is_empty());
+    assert!(exec::running(&dir, None).unwrap().is_empty());
 
     // A detached record whose descendant already exited is reaped cleanly by settle(force=false).
     let mut done = Command::new("/bin/sh")
@@ -263,7 +263,7 @@ fn a_detached_exec_record_is_cancelled_settled_and_reaped_when_descendant_ends()
     assert!(!running2.finish(true).unwrap());
     let file2 = exec::file(&dir, WORKSPACE, id2.as_str());
     assert!(exec::read(&file2).unwrap().unwrap().detached);
-    assert!(exec::running(&dir).unwrap().is_empty());
+    assert!(exec::running(&dir, None).unwrap().is_empty());
 
     settle(&dir, "s1", false).unwrap();
     assert!(exec::read(&file2).unwrap().is_none());

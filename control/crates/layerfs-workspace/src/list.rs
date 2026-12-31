@@ -14,13 +14,14 @@
 //! and the last row's place.
 mod index;
 
+use index::Projected;
 use layerfs_home::disk::paths;
 use layerfs_home::json;
 use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_home::reply::state::State;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::record::discovery;
-use layerfs_sandbox::record::{sandboxes, SandboxRecord, WorkspaceRecord};
+use layerfs_sandbox::record::{sandboxes, SandboxRecord};
 use layerfs_store::admin::route::executor::{self, Executor};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -62,14 +63,14 @@ struct Select<'a> {
 }
 
 impl Select<'_> {
-    fn record(&self, record: &WorkspaceRecord) -> bool {
+    fn record(&self, record: &Projected) -> bool {
         if let Some(project) = self.project {
-            if record.qualified().as_deref() != Some(project) {
+            if record.qualified.as_deref() != Some(project) {
                 return false;
             }
         }
         if let Some(by) = self.by {
-            if !layerfs_home::log::calls::by_matches(by, record.caller()) {
+            if !layerfs_home::log::calls::by_matches(by, record.caller.as_deref()) {
                 return false;
             }
         }
@@ -98,47 +99,54 @@ impl Select<'_> {
     }
 }
 
-/// One Workspace row: its Sandbox, name and record.
+/// One Workspace row: its Sandbox, name, value and the value's printed
+/// bytes, the page budget it costs.
 struct Row {
     sandbox: String,
     name: String,
     item: SdkValue,
+    bytes: usize,
 }
 
-/// The row of Workspace record `record` of Sandbox `sandbox` (of project
-/// `project`). A record from before every Workspace had a name is ordered
-/// by its path, as the page index keys it, and shown by its id, the handle
-/// its unmount takes (`<sandbox>:<id>`), or by its path when the worker
-/// that kept it sent no id (an earlier build).
-fn row(sandbox: &str, record: &SdkValue) -> Row {
-    // records layout 4: each Workspace names its own project
-    let project = record.get_text("project");
-    let name = (record.get_text("name").or(record.get_text("path")))
-        .unwrap_or("")
-        .to_owned();
-    let handle = (record.get_text("name"))
-        .or(record.get_text("id"))
-        .unwrap_or(&name);
-    let mounted = record.get_int("created").map_or(SdkValue::Null, |ms| {
-        SdkValue::Text(layerfs_home::reply::time::iso(ms))
-    });
-    let copied = |name: &str| record.get(name).cloned().unwrap_or_default();
-    let item = SdkValue::map([
-        ("workspace", SdkValue::Text(format!("{sandbox}:{handle}"))),
-        ("branch", record.get("branch").cloned().unwrap_or_default()),
-        ("sandbox", SdkValue::text(sandbox)),
-        ("project", SdkValue::opt_text(project)),
-        ("path", record.get("path").cloned().unwrap_or_default()),
-        ("mounted_at", mounted),
-        ("caller", copied("caller")),
-        ("running", copied("running")),
-        ("commands", copied("commands")),
-        ("id", copied("id")),
-    ]);
-    Row {
-        sandbox: sandbox.to_owned(),
-        name,
-        item,
+impl Row {
+    fn new(sandbox: &str, name: &str, item: SdkValue) -> Self {
+        Self {
+            sandbox: sandbox.to_owned(),
+            name: name.to_owned(),
+            bytes: json::print(&item).len(),
+            item,
+        }
+    }
+
+    /// The row of Workspace record `record` of Sandbox `sandbox`, in Sandbox
+    /// folder `dir`. A record from before every Workspace had a name is
+    /// ordered by its path ([`Projected::key`]) and shown by its id, the
+    /// handle its unmount takes (`<sandbox>:<id>`).
+    fn of(sandbox: &str, dir: &Path, record: &Projected) -> Self {
+        let name = record.key();
+        let id = record.id.as_deref();
+        let handle = record.name.as_deref().or(id).unwrap_or(name);
+        let (running, commands) = commands(dir, id);
+        let mounted = record.created.map_or(SdkValue::Null, |ms| {
+            SdkValue::Text(layerfs_home::reply::time::iso(ms))
+        });
+        let item = SdkValue::map([
+            ("workspace", SdkValue::Text(format!("{sandbox}:{handle}"))),
+            ("branch", SdkValue::opt_text(record.branch.as_deref())),
+            ("sandbox", SdkValue::text(sandbox)),
+            ("project", SdkValue::opt_text(record.qualified.as_deref())),
+            ("path", SdkValue::opt_text(record.path.as_deref())),
+            ("mounted_at", mounted),
+            ("caller", SdkValue::opt_text(record.caller.as_deref())),
+            ("running", running),
+            ("commands", commands),
+            ("id", SdkValue::opt_text(id)),
+        ]);
+        Self::new(sandbox, name, item)
+    }
+
+    fn place(&self) -> (&str, &str) {
+        (&self.sandbox, &self.name)
     }
 }
 
@@ -161,12 +169,18 @@ impl Page {
         }
     }
 
+    /// Whether the page takes no more rows: the next one only shows there
+    /// is another page.
+    fn at_capacity(&self) -> bool {
+        self.rows.len() == self.limit || self.bytes > PAGE_BYTES
+    }
+
     fn push(&mut self, row: Row) -> bool {
-        if self.rows.len() == self.limit || self.bytes > PAGE_BYTES {
+        if self.at_capacity() {
             self.more = true;
             return false;
         }
-        self.bytes += json::print(&row.item).len();
+        self.bytes += row.bytes;
         self.rows.push(row);
         true
     }
@@ -184,31 +198,40 @@ impl Page {
         let key = after
             .filter(|(at, _)| at == name)
             .map(|(_, key)| key.as_str());
-        let remaining = if self.bytes > PAGE_BYTES {
-            1
-        } else {
-            self.limit - self.rows.len() + 1
+        let remaining = match self.at_capacity() {
+            true => 1,
+            false => self.limit - self.rows.len() + 1,
         };
-        // the Sandbox's running commands, read once: each Workspace row
-        // names its own (`None` when unreadable: unknown); filtered rows
-        // cost no page budget
-        let live = layerfs_sandbox::record::exec::running(dir);
-        let filtered = |record: &WorkspaceRecord| select.record(record);
-        index::visit(dir, key, remaining, &filtered, |record| {
-            if !select.record(&record) {
-                return true;
+        let room = PAGE_BYTES - self.bytes.min(PAGE_BYTES);
+        let filtered = |record: &Projected| select.record(record);
+        // a record past a full page only shows there is another: no row is
+        // built and no command record read for it
+        index::visit(dir, (key, remaining, room), &filtered, |record| {
+            if self.at_capacity() {
+                self.more = true;
+                return false;
             }
-            self.push(row(name, &shown(&record, live.as_deref())))
+            self.push(Row::of(name, dir, &record))
         })
     }
 
+    /// Merges `other`, a worker's rows, into this page's: both are in page
+    /// order (a worker of an earlier build may send its rows unordered).
     fn merge(&mut self, mut other: Vec<Row>, more: bool) {
-        other.append(&mut self.rows);
-        other.sort_unstable_by(|a, b| (&a.sandbox, &a.name).cmp(&(&b.sandbox, &b.name)));
+        if !other.is_sorted_by(|a, b| a.place() <= b.place()) {
+            other.sort_unstable_by(|a, b| a.place().cmp(&b.place()));
+        }
+        let mut mine = std::mem::take(&mut self.rows).into_iter().peekable();
+        let mut other = other.into_iter().peekable();
         self.bytes = 0;
         self.more |= more;
-        for row in other {
-            if !self.push(row) {
+        loop {
+            let row = match (mine.peek(), other.peek()) {
+                (Some(a), Some(b)) if b.place() < a.place() => other.next(),
+                (Some(_), _) => mine.next(),
+                (None, _) => other.next(),
+            };
+            if !row.is_some_and(|row| self.push(row)) {
                 break;
             }
         }
@@ -219,63 +242,56 @@ impl Page {
 /// branch, path, created, caller, running, commands }`.
 fn records_in(dir: &Path) -> Result<Vec<SdkValue>> {
     let found = discovery::workspaces(dir)?;
-    let live = layerfs_sandbox::record::exec::running(dir);
     Ok((found.iter())
-        .map(|(_, record)| shown(record, live.as_deref()))
+        .map(|(_, record)| {
+            let (running, commands) = commands(dir, record.id());
+            SdkValue::map([
+                ("name", SdkValue::opt_text(record.name())),
+                ("id", SdkValue::opt_text(record.id())),
+                ("project", SdkValue::opt_text(record.qualified())),
+                ("branch", SdkValue::opt_text(record.branch())),
+                ("path", SdkValue::opt_text(record.path())),
+                (
+                    "created",
+                    record.created().map_or(SdkValue::Null, SdkValue::Int),
+                ),
+                ("caller", SdkValue::opt_text(record.caller())),
+                ("running", running),
+                ("commands", commands),
+            ])
+        })
         .collect())
 }
 
-/// `running` and `commands` are null (unknown) when the Sandbox's exec
-/// records could not be read (`live` is `None`), as in `sandbox.get`.
-fn shown(
-    record: &WorkspaceRecord,
-    live: Option<&[layerfs_sandbox::record::exec::ExecRecord]>,
-) -> SdkValue {
-    let Some(live) = live else {
-        return fields(record, SdkValue::Null, SdkValue::Null);
+/// The `running` and `commands` of Workspace `id`, from its own command
+/// records in Sandbox folder `dir`: both null (unknown) when they could not
+/// be read, as in `sandbox.get`.
+fn commands(dir: &Path, id: Option<&str>) -> (SdkValue, SdkValue) {
+    let live = match id {
+        Some(id) => layerfs_sandbox::record::exec::running(dir, Some(id)),
+        None => Some(Vec::new()),
     };
-    let mine: Vec<&layerfs_sandbox::record::exec::ExecRecord> = (live.iter())
-        .filter(|command| Some(command.workspace.as_str()) == record.id())
+    let Some(live) = live else {
+        return (SdkValue::Null, SdkValue::Null);
+    };
+    let running = (live.iter())
+        .map(|command| SdkValue::text(&command.id))
         .collect();
-    let running = SdkValue::List(
-        (mine.iter())
-            .map(|command| SdkValue::text(&command.id))
-            .collect(),
-    );
-    let commands = SdkValue::List(
-        (mine.iter())
-            .map(|command| {
-                SdkValue::map([
-                    ("exec", SdkValue::text(&command.id)),
-                    (
-                        "started_at",
-                        SdkValue::text(layerfs_home::reply::time::iso(command.started)),
-                    ),
-                    ("program", SdkValue::opt_text(command.program.clone())),
-                    ("tag", SdkValue::opt_text(command.tag.clone())),
-                    ("caller", SdkValue::opt_text(command.caller.clone())),
-                ])
-            })
-            .collect(),
-    );
-    fields(record, running, commands)
-}
-
-fn fields(record: &WorkspaceRecord, running: SdkValue, commands: SdkValue) -> SdkValue {
-    SdkValue::map([
-        ("name", SdkValue::opt_text(record.name())),
-        ("id", SdkValue::opt_text(record.id())),
-        ("project", SdkValue::opt_text(record.qualified())),
-        ("branch", SdkValue::opt_text(record.branch())),
-        ("path", SdkValue::opt_text(record.path())),
-        (
-            "created",
-            record.created().map_or(SdkValue::Null, SdkValue::Int),
-        ),
-        ("caller", SdkValue::opt_text(record.caller())),
-        ("running", running),
-        ("commands", commands),
-    ])
+    let commands = (live.into_iter())
+        .map(|command| {
+            SdkValue::map([
+                ("exec", SdkValue::Text(command.id)),
+                (
+                    "started_at",
+                    SdkValue::text(layerfs_home::reply::time::iso(command.started)),
+                ),
+                ("program", SdkValue::opt_text(command.program)),
+                ("tag", SdkValue::opt_text(command.tag)),
+                ("caller", SdkValue::opt_text(command.caller)),
+            ])
+        })
+        .collect();
+    (SdkValue::List(running), SdkValue::List(commands))
 }
 
 /// Answers an ordered group of Sandboxes from this worker's records. A paged
@@ -363,7 +379,9 @@ fn may_hold(home: &Path, record: &SandboxRecord, select: &Select<'_>) -> bool {
         return true;
     }
     match discovery::workspaces(&record.dir(home)) {
-        Ok(found) => found.iter().any(|(_, kept)| select.record(kept)),
+        Ok(found) => found
+            .iter()
+            .any(|(_, kept)| select.record(&Projected::of(kept))),
         Err(_) => true,
     }
 }
@@ -609,17 +627,13 @@ pub fn list(home: &Path, request: &ListRequest) -> Outcome {
                     .ok_or_else(|| {
                         refused("Failed", "workspace.list: missing worker row handle")
                     })?;
-                rows.push(Row {
-                    sandbox: sandbox.to_owned(),
-                    name: name.to_owned(),
-                    item: item.clone(),
-                });
+                rows.push(Row::new(sandbox, name, item.clone()));
             }
         }
         rows.retain(|r| {
             after
                 .as_ref()
-                .is_none_or(|(s, n)| (&r.sandbox, &r.name) > (s, n))
+                .is_none_or(|(s, n)| r.place() > (s.as_str(), n.as_str()))
         });
         rows.retain(|r| select.value(&r.item));
         page.merge(rows, answer.get("more") == Some(&SdkValue::Bool(true)));
